@@ -174,7 +174,7 @@ fn a_change_adopts_the_spare_into_its_generation() {
     let message = json!({"config":serde_json::from_slice::<Value>(&config.encode().unwrap()).unwrap(),
         "audio":crate::config::WallpaperAudio::default().value(),
         "request":ticket.request,"connection":ticket.connection,"controller_audio":false});
-    let worker = fixture
+    let (worker, _) = fixture
         .server
         .launch_worker(&assignment, ticket, &token, message, None, source)
         .unwrap();

@@ -378,6 +378,50 @@ fn a_show_the_process_never_took_falls_back_to_a_new_process() {
     poll_until(&mut fixture, settled);
 }
 
+/// The sound of a launch starts with the content that took it. A parked
+/// process that refused its show took nothing: no sound starts at its position
+/// or with its layers, and the process started instead begins anew
+/// (`launch_recorded`).
+#[test]
+fn a_hosted_sound_starts_only_with_the_process_that_took_the_launch() {
+    for refused in [true, false] {
+        let mut fixture = fixture();
+        let first = scene(&fixture, "A", "first");
+        let second = scene(&fixture, "A", "second");
+        fixture.server.set_test_volume(&first, 50, false);
+        let mut old_peer = showing(&mut fixture, &first);
+        let sound = fixture.server.wallpaper_audio_for(&first);
+        let old = fixture.server.active.get_mut("A").unwrap();
+        old.launched.sound = sound;
+        old.token = "0123456789abcdef0123456789abcdef".into();
+        old.sound_layers = Some(audio::CarriedLayers::default());
+        switch(&mut fixture, &mut old_peer, &second);
+
+        let server = &mut fixture.server;
+        let ticket = server.state.begin(first.clone(), Instant::now()).unwrap();
+        if refused {
+            drop(old_peer);
+            let Err(error) = server.spawn(&first, ticket) else {
+                panic!("the CPU fixture has no scope for a new process");
+            };
+            assert!(
+                format!("{error:#}").contains("a scope for the process"),
+                "the launch goes on to a new process: {error:#}"
+            );
+            assert!(server.audio.is_empty(), "a sound started for nobody");
+            poll_until(&mut fixture, settled);
+            continue;
+        }
+        let worker = server.spawn(&first, ticket).unwrap();
+        assert!(worker.audio_hosted);
+        server.candidates.insert("A".into(), worker);
+        assert_eq!(read(&mut old_peer)["sound"]["controller_audio"], true);
+        assert!(server.audio.contains_key("A"), "its sound starts");
+        server.stop_all_controller_audio();
+        assert_eq!(server.release_controller_audio(DEADLINE), 0);
+    }
+}
+
 /// The fallback swaps the generation's scope: the parked process goes with
 /// its own, the launch's process gets a new one.
 #[test]

@@ -181,6 +181,7 @@ fn run(scenario: &Scenario) -> Run {
         initial: key,
         initial_presented: true,
         initial_ready: true,
+        standing_since: None,
         active,
         path: Path::Initial(
             Reserve::new(

@@ -127,6 +127,7 @@ fn failed_b_clock_preserves_a_waits_for_cancelled_join_and_terminal_backpressure
         initial: a,
         initial_presented: false,
         initial_ready: true,
+        standing_since: None,
         active,
         candidate: Some(Candidate {
             key: b,
@@ -407,6 +408,7 @@ fn empty_replacement_preserves_the_playing_reserve_and_acknowledges_after_join()
         initial: a,
         initial_presented: true,
         initial_ready: true,
+        standing_since: None,
         active,
         candidate: Some(Candidate {
             key: b,

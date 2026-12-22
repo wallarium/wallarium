@@ -120,6 +120,7 @@ fn run_with_mute(scenario: Scenario, mute_at: Option<Duration>) -> Run {
         initial: key,
         initial_presented: true,
         initial_ready: true,
+        standing_since: None,
         active,
         path: Path::Initial(
             Reserve::new(key, Gain::new(1., false).unwrap(), RESERVE_CAP_FRAMES).unwrap(),

@@ -2001,13 +2001,12 @@ impl Server {
             // candidate starts its own once the old sound is gone, and its
             // first committed frames start it, as a fresh generation's.
             let clock = candidate.clock.take();
-            self.prepare_controller_audio_clock(
+            self.prepare_group_audio(
                 &candidate.owner,
                 &candidate.worker.launched.sound,
                 candidate.worker.ticket,
                 &candidate.endpoint,
                 clock,
-                Default::default(),
             )?;
             candidate.audio_started = true;
         }
@@ -3804,7 +3803,7 @@ impl Server {
             let config = shared.encode()?;
             let member_tickets:Vec<_>=members.iter().map(|member|json!({"output":member.expected.address.output,"request":member.expected.address.ticket.request,"connection":member.expected.address.ticket.connection})).collect();
             let message = json!({"config":serde_json::from_slice::<Value>(&config)?,"audio":sound.value(),"shared_group":specification.id,"members":member_tickets,"request":ticket.request,"connection":ticket.connection,"controller_audio":clock.is_some(),"analysis_held":candidate,"recovered_subset":specification.members.len() < configured,"audio_endpoint":clock.is_some().then_some(&token)});
-            let worker = self.launch_worker(
+            let (worker, _) = self.launch_worker(
                 &owner,
                 ticket,
                 &token,
@@ -4752,24 +4751,22 @@ impl Server {
                     && self.group_audio_accepts(&group.owner.output, &group.worker.launched.sound)
                 {
                     let clock = group.clock.take();
-                    self.prepare_controller_audio_clock(
+                    self.prepare_group_audio(
                         &group.owner,
                         &group.worker.launched.sound,
                         group.worker.ticket,
                         &group.endpoint,
                         clock,
-                        Default::default(),
                     )?;
                     group.audio_started = true;
                 }
             } else if let Some(clock) = group.clock.take() {
-                self.prepare_controller_audio_clock(
+                self.prepare_group_audio(
                     &group.owner,
                     &group.worker.launched.sound,
                     group.worker.ticket,
                     &group.endpoint,
                     Some(clock),
-                    Default::default(),
                 )?;
                 group.audio_started = true;
             }

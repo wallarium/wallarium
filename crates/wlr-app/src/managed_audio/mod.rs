@@ -140,6 +140,10 @@ impl SourceKey {
         self
     }
 
+    pub(crate) fn request(self) -> u64 {
+        self.request.get()
+    }
+
     pub(crate) fn new(request: u64, epoch: u64) -> Result<Self> {
         Ok(Self {
             request: NonZeroU64::new(request)

@@ -185,7 +185,7 @@ fn launch_recorded(
         "audio":crate::config::WallpaperAudio::default().value(),
         "request":ticket.request,"connection":ticket.connection,"controller_audio":hosted,
         "audio_endpoint":hosted.then_some(token)});
-    let worker = server.launch_worker(
+    let (worker, resume) = server.launch_worker(
         &assignment,
         ticket,
         token,
@@ -193,6 +193,10 @@ fn launch_recorded(
         receiver,
         owned_scope::LaunchSource::Exec,
     )?;
+    assert!(
+        resume.position.is_zero() && resume.layers.is_none(),
+        "new content"
+    );
     let path = fixture
         .root
         .join(format!("endpoint-{}.json", worker.owned.id()));

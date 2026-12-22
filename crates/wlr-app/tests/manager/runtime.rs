@@ -6540,12 +6540,7 @@ mod audio_withdrawal {
         // The worker-launch seam bypasses the hosted audio bootstrap.
         let ticket = server.candidates["A"].ticket;
         let _clock = server
-            .prepare_controller_audio(
-                &unmuted,
-                ticket,
-                "00000000000000000000000000000000",
-                Default::default(),
-            )
+            .prepare_controller_audio(&unmuted, ticket, "00000000000000000000000000000000")
             .unwrap()
             .expect("hosted audio clock");
         server.candidates.get_mut("A").unwrap().audio_hosted = true;

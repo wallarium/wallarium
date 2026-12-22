@@ -111,6 +111,24 @@ pub(super) struct Slot {
     handover_pending: bool,
 }
 
+/// The hosted sound of one launch before it starts
+/// ([`Server::hosted_source`]): its source, the actor's end of the renderer's
+/// clock and, for an independent output, the playback lease.
+pub(super) struct HostedSource {
+    output: String,
+    actor_epoch: u64,
+    key: audio::SourceKey,
+    gain: audio::Gain,
+    audible: bool,
+    rate: u16,
+    sink: Option<String>,
+    paths: SourcePaths,
+    recipe: audio::Recipe,
+    clock: audio::ipc::Writer,
+    lease: PathBuf,
+    owned_group: Option<crate::audio::GroupClient>,
+}
+
 /// The sound of an independent output failed past its actor's retries and
 /// was detached in place: the worker keeps its picture on local time and runs
 /// without sound until the next user action replaces it (decisions `groups/sound-failure-keeps-picture`, `audio/independent-sound-failure-keeps-picture`).
@@ -563,26 +581,50 @@ impl Server {
         !self.audio.contains_key(name)
     }
 
+    /// CPU test input only: [`Self::hosted_source`] started at once.
+    #[cfg(test)]
     pub(super) fn prepare_controller_audio(
         &mut self,
         assignment: &Assignment,
         ticket: Ticket,
         endpoint: &str,
-        resume: audio::Resume,
     ) -> Result<Option<std::os::unix::net::UnixDatagram>> {
         let sound = self.wallpaper_audio_for(assignment);
-        self.prepare_controller_audio_clock(assignment, &sound, ticket, endpoint, None, resume)
+        let Some((source, receiver)) =
+            self.hosted_source(assignment, &sound, ticket, endpoint, None)?
+        else {
+            return Ok(None);
+        };
+        self.start_hosted_source(source, audio::Resume::default())?;
+        Ok(receiver)
     }
-    /// `resume`: where the renderer's picture stands, so where its sound starts.
-    pub(super) fn prepare_controller_audio_clock(
+    /// Starts the hosted sound of a Shared root that runs already, on the
+    /// clock its bootstrap announced; its content starts from the beginning.
+    pub(super) fn prepare_group_audio(
+        &mut self,
+        assignment: &Assignment,
+        sound: &crate::config::WallpaperAudio,
+        ticket: Ticket,
+        endpoint: &str,
+        clock: Option<audio::ipc::Writer>,
+    ) -> Result<()> {
+        if let Some((source, _)) = self.hosted_source(assignment, sound, ticket, endpoint, clock)? {
+            self.start_hosted_source(source, audio::Resume::default())?;
+        }
+        Ok(())
+    }
+    /// Decides whether the manager hosts the sound of launch `ticket` and
+    /// takes what that needs, without a sound yet: the renderer's clock
+    /// endpoint goes out with the launch, and where the sound starts is known
+    /// only once a process took it ([`Self::start_hosted_source`]).
+    pub(super) fn hosted_source(
         &mut self,
         assignment: &Assignment,
         sound: &crate::config::WallpaperAudio,
         ticket: Ticket,
         endpoint: &str,
         provided: Option<audio::ipc::Writer>,
-        resume: audio::Resume,
-    ) -> Result<Option<std::os::unix::net::UnixDatagram>> {
+    ) -> Result<Option<(HostedSource, Option<std::os::unix::net::UnixDatagram>)>> {
         // Resolve the recipe and take the lease from the same selected directory.
         let project = crate::audio::canonical_project(&assignment.project)?;
         let resolved = crate::project_selection::resolve(&project, &assignment.dependencies)?;
@@ -625,8 +667,7 @@ impl Server {
             .map_or(ticket.request, |slot| slot.actor_epoch);
         self.recovery
             .bind_audio(&assignment.output, ticket.request, actor_epoch);
-        let key =
-            audio::SourceKey::new(ticket.request, ticket.request)?.starting_at(resume.position);
+        let key = audio::SourceKey::new(ticket.request, ticket.request)?;
         let audible = sound.audible() && !sound.mute;
         let gain = audio::Gain::new(f32::from(sound.volume) / 100., sound.mute)?;
         let paths = SourcePaths::with_project(project, assignment.assets.as_deref());
@@ -654,8 +695,7 @@ impl Server {
                 (clock, Some(receiver))
             }
         };
-        let muted = self.desktop.muted();
-        if let Some(slot) = self.audio.get_mut(&assignment.output) {
+        if let Some(slot) = self.audio.get(&assignment.output) {
             ensure!(
                 slot.phase == Phase::Live && !slot.desktop_paused && !slot.finishing,
                 "audio source is not ready for replacement"
@@ -664,27 +704,71 @@ impl Server {
                 slot.matches_assignment(assignment, sound, &paths),
                 "stop owned Scene audio before changing its sink or source"
             );
-            let continuation = slot.handover_old_visual.is_some();
             ensure!(
-                !continuation || slot.paths.same_source(&paths),
+                slot.handover_old_visual.is_none() || slot.paths.same_source(&paths),
                 "audio handover source changed before preparation"
             );
-            if let Err(fault) = slot.set_desktop_muted(muted) {
-                self.record_audio_command_failure(&assignment.output, &fault)?;
-                return Err(fault);
-            }
             // Reserve this synchronous slot (and one for a rate change) before
             // declaring possible delivery. A later flush/disconnect error keeps
             // Submitted conservatively.
             ensure!(slot.pending.len() < 7, "audio intent queue exceeded");
+        }
+        Ok(Some((
+            HostedSource {
+                output: assignment.output.clone(),
+                actor_epoch,
+                key,
+                gain,
+                audible,
+                rate,
+                sink: sound.sink.clone(),
+                paths,
+                recipe,
+                clock,
+                lease,
+                owned_group,
+            },
+            receiver,
+        )))
+    }
+
+    /// Starts the sound of `source` for a renderer whose picture stands at
+    /// `resume`: a new actor, or a replacement in the running one.
+    pub(super) fn start_hosted_source(
+        &mut self,
+        source: HostedSource,
+        resume: audio::Resume,
+    ) -> Result<()> {
+        let HostedSource {
+            output: name,
+            actor_epoch,
+            key,
+            gain,
+            audible,
+            rate,
+            sink,
+            paths,
+            recipe,
+            clock,
+            lease,
+            owned_group,
+        } = source;
+        let request = key.request();
+        let key = key.starting_at(resume.position);
+        let muted = self.desktop.muted();
+        if let Some(slot) = self.audio.get_mut(&name) {
+            let continuation = slot.handover_old_visual.is_some();
+            if let Err(fault) = slot.set_desktop_muted(muted) {
+                self.record_audio_command_failure(&name, &fault)?;
+                return Err(fault);
+            }
             // The replacement prepares while the running generation's
             // picture and sound play on, and the actor keeps one rate: the
             // new rate waits for the replacement's irreversible step
             // (decisions `audio/group-rate-at-cut`,
             // `audio/independent-rate-at-retirement`).
             slot.cut_rate = Some(rate);
-            self.recovery
-                .submit_audio(&assignment.output, ticket.request, actor_epoch);
+            self.recovery.submit_audio(&name, request, actor_epoch);
             slot.send(AudioCommand::Prepare(Box::new(audio::Preparation {
                 key,
                 gain,
@@ -695,7 +779,7 @@ impl Server {
             })))?;
             slot.prepared_paths = Some(paths);
             slot.prepared_audible = Some(audible);
-            slot.request = ticket.request;
+            slot.request = request;
             slot.phase = Phase::Preparing;
             slot.ready = false;
             slot.reserve_ready = false;
@@ -705,15 +789,14 @@ impl Server {
                 Some(client) => client,
                 None => crate::audio::GroupPolicy::new(&lease, None)?.client(),
             };
-            self.recovery
-                .submit_audio(&assignment.output, ticket.request, actor_epoch);
+            self.recovery.submit_audio(&name, request, actor_epoch);
             let output = match audio::Output::spawn(
                 audio::Start {
                     key,
                     gain,
                     recipe,
                     group,
-                    sink: sound.sink.clone(),
+                    sink: sink.clone(),
                     clock,
                     rate,
                     muted,
@@ -723,26 +806,23 @@ impl Server {
             ) {
                 Ok(output) => output,
                 Err(error) => {
-                    self.recovery.failed_actor_spawn(
-                        &assignment.output,
-                        ticket.request,
-                        actor_epoch,
-                    );
+                    self.recovery
+                        .failed_actor_spawn(&name, request, actor_epoch);
                     return Err(error);
                 }
             };
             self.audio.insert(
-                assignment.output.clone(),
+                name,
                 Slot {
                     output,
                     paths,
                     prepared_paths: None,
                     active_audible: audible,
                     prepared_audible: None,
-                    sink: sound.sink.clone(),
+                    sink,
                     actor_epoch,
-                    active_request: ticket.request,
-                    request: ticket.request,
+                    active_request: request,
+                    request,
                     phase: Phase::Initial,
                     ready: false,
                     reserve_ready: false,
@@ -774,7 +854,7 @@ impl Server {
                 },
             );
         }
-        Ok(receiver)
+        Ok(())
     }
 
     /// Keeps the group's running sound when its owner leaves
@@ -2058,7 +2138,7 @@ impl Server {
     }
     /// A make-before-break candidate of `key` can prepare its source next to
     /// the running sound: it is live and takes a replacement
-    /// (`prepare_controller_audio_clock`).
+    /// (`hosted_source`).
     pub(super) fn group_audio_replaceable(&self, key: &str) -> bool {
         self.audio.get(key).is_some_and(|slot| {
             slot.phase == Phase::Live

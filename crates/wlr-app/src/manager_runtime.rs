@@ -5578,28 +5578,35 @@ impl Server {
         &mut self,
         assignment: &Assignment,
         ticket: Ticket,
-        mut source: owned_scope::LaunchSource,
+        source: owned_scope::LaunchSource,
     ) -> Result<Worker> {
-        // Content launched anew starts from the beginning.
-        let (token, resume) = match &mut source {
-            owned_scope::LaunchSource::Exec => (worker_token()?, Default::default()),
-            owned_scope::LaunchSource::Spare(spare) => (spare.token.clone(), Default::default()),
-            owned_scope::LaunchSource::Parked(parked) => {
-                (parked.token.clone(), std::mem::take(&mut parked.resume))
-            }
+        let token = match &source {
+            owned_scope::LaunchSource::Exec => worker_token()?,
+            owned_scope::LaunchSource::Spare(spare) => spare.token.clone(),
+            owned_scope::LaunchSource::Parked(parked) => parked.token.clone(),
         };
-        let audio_receiver = self.prepare_controller_audio(assignment, ticket, &token, resume)?;
-        let audio_hosted = audio_receiver.is_some();
+        let sound = self.wallpaper_audio_for(assignment);
+        let (hosted, audio_receiver) = self
+            .hosted_source(assignment, &sound, ticket, &token, None)?
+            .unzip();
+        let audio_receiver = audio_receiver.flatten();
+        let audio_hosted = hosted.is_some();
         let config = Config {
             assignments: vec![assignment.clone()],
         };
-        let sound = self.wallpaper_audio_for(assignment);
         let message = json!({"config":serde_json::from_slice::<Value>(&config.encode()?)?,
             "audio":sound.value(),
             "request":ticket.request,"connection":ticket.connection,"controller_audio":audio_hosted,
             "audio_endpoint":audio_hosted.then_some(&token)});
-        let mut worker =
+        let (mut worker, resume) =
             self.launch_worker(assignment, ticket, &token, message, audio_receiver, source)?;
+        // Only now it is known whose content the sound belongs to.
+        if let Some(hosted) = hosted
+            && let Err(error) = self.start_hosted_source(hosted, resume)
+        {
+            self.quarantine_failed_launch(worker, &error);
+            return Err(error);
+        }
         worker.launched.sound = sound;
         worker.transaction_revision = self.rejections.owed(&assignment.output);
         Ok(worker)
@@ -5726,6 +5733,9 @@ impl Server {
         (takes, takes && self.pointer_wanted(assignment))
     }
 
+    /// Starts or adopts the process of launch `ticket` and opens it. Returns
+    /// it with where its content stands: only a parked process that took its
+    /// show goes on, any other starts from the beginning.
     fn launch_worker(
         &mut self,
         assignment: &Assignment,
@@ -5734,7 +5744,7 @@ impl Server {
         mut message: Value,
         audio_receiver: Option<std::os::unix::net::UnixDatagram>,
         source: owned_scope::LaunchSource,
-    ) -> Result<Worker> {
+    ) -> Result<(Worker, crate::managed_audio::Resume)> {
         // The endpoint travels with the bootstrap that announces it.
         ensure!(
             audio_receiver.is_some() == (message["controller_audio"] == true),
@@ -5769,7 +5779,10 @@ impl Server {
             Bootstrap,
             /// A parked process took its `show`; media newer than
             /// `media_sent` follows by the media poll.
-            Shown { media_sent: Option<u64> },
+            Shown {
+                media_sent: Option<u64>,
+                resume: crate::managed_audio::Resume,
+            },
         }
         let (owned, stream, opening) = match source {
             owned_scope::LaunchSource::Exec => {
@@ -5786,8 +5799,11 @@ impl Server {
                 match self.send_worker_show(&parked.stream, &message, audio_endpoint) {
                     Ok(()) => {
                         self.note_adoption(assignment, ticket, root.id(), latency::Origin::Parked);
-                        let media_sent = parked.media_sent;
-                        (root, parked.stream, Opening::Shown { media_sent })
+                        let opening = Opening::Shown {
+                            media_sent: parked.media_sent,
+                            resume: parked.resume,
+                        };
+                        (root, parked.stream, opening)
                     }
                     Err(error) => {
                         // It never took its show: it is evicted and this
@@ -5862,28 +5878,36 @@ impl Server {
         self.recovery.launch_finished(ticket);
         let audio_endpoint = audio_receiver.as_ref().map(std::os::fd::AsFd::as_fd);
         let authorized = match opening {
-            Opening::Shown { media_sent } => {
+            Opening::Shown { media_sent, resume } => {
                 worker.media_sent = media_sent;
-                Ok(())
+                Ok(resume)
             }
-            Opening::Bootstrap => {
-                self.send_worker_bootstrap(&mut worker, kind, message, audio_endpoint)
-            }
+            Opening::Bootstrap => self
+                .send_worker_bootstrap(&mut worker, kind, message, audio_endpoint)
+                .map(|()| Default::default()),
         };
         // Sent with the bootstrap or not at all: the manager keeps no copy.
         drop(audio_receiver);
-        if let Err(error) = authorized {
-            let _ = stop_worker(&mut worker);
-            worker.error = Some(bounded(&error));
-            self.quarantine.push(worker); // Never lose a live owned child on setup failure.
-            return Err(error);
-        }
+        let resume = match authorized {
+            Ok(resume) => resume,
+            Err(error) => {
+                self.quarantine_failed_launch(worker, &error);
+                return Err(error);
+            }
+        };
         if muted {
             // A worker can inherit mute and need an unmute before its first policy delivery.
             self.desktop_delivery
                 .insert((ticket.request, worker.sequence), json!({"muted":true}));
         }
-        Ok(worker)
+        Ok((worker, resume))
+    }
+
+    /// Never loses the live owned child of a launch whose setup failed.
+    fn quarantine_failed_launch(&mut self, mut worker: Worker, error: &anyhow::Error) {
+        let _ = stop_worker(&mut worker);
+        worker.error = Some(bounded(error));
+        self.quarantine.push(worker);
     }
 
     /// The root of launch `ticket` adopted from a process that showed

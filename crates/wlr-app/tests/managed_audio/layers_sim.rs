@@ -158,6 +158,7 @@ impl Harness {
             initial: key,
             initial_presented: true,
             initial_ready: true,
+            standing_since: None,
             active,
             candidate: None,
             retired: Vec::new(),
@@ -227,7 +228,7 @@ impl Harness {
         if self.starving {
             return;
         }
-        let reserve = self.actor.path.handoff_mut().unwrap().active_mut();
+        let reserve = self.actor.path.active_mut();
         while reserve.has_credit() {
             let (ordinal, first_media_frame) = reserve.cursor();
             let admitted = reserve
@@ -247,7 +248,7 @@ impl Harness {
         let Some(layers) = self.respawn else {
             return;
         };
-        let reserve = self.actor.path.handoff_mut().unwrap().active_mut();
+        let reserve = self.actor.path.active_mut();
         if reserve.mixer().is_some() {
             return;
         }
@@ -642,6 +643,88 @@ fn a_new_actor_resumes_the_layers_where_the_picture_stands() {
         }
         assert_eq!(shown.ended.last().expect("end report"), &[(2, 0)]);
     }
+}
+
+impl Harness {
+    /// Before the first native open: the source is filled but not reported
+    /// ready, its stream will open on the returned sink.
+    fn unopened(layers: Vec<LayerSpec<Synth>>) -> (Self, SimulatedOutput) {
+        let mut rig = Self::new(None);
+        let sink = SimulatedOutput::new(rig.base).unwrap();
+        sink.capture();
+        rig.actor.recovery = Recovery::simulated(vec![Ok(sink.clone())]);
+        rig.restarted = Some(sink.clone());
+        let gain = Gain::new(1., false).unwrap();
+        let mut reserve = Reserve::new(rig.actor.initial, gain, RESERVE_CAP_FRAMES).unwrap();
+        let (mut feeder, setup) = Feeder::new(layers, 11).unwrap();
+        reserve.attach_layers(setup);
+        while feeder.pump().unwrap() {}
+        rig.feeder = Some(feeder);
+        rig.actor.path = Path::Initial(reserve);
+        rig.actor.initial_ready = false;
+        (rig, sink)
+    }
+}
+
+/// The desktop pauses an output before its sound opened: nothing sounds
+/// however long it lasts, it is no failure to start, and the sound plays from
+/// the source's first frame after the pause.
+#[test]
+fn a_pause_before_the_stream_opens_loses_nothing_of_the_sound() {
+    let (mut rig, sink) = Harness::unopened(intro_and_counter());
+    rig.actor.command(Command::Pause(true)).unwrap();
+    rig.run_until(START_LIMIT * 2, 0.);
+    assert!(rig.actor.active_clock.cut_receipt().is_some(), "opened");
+    assert_eq!(sink.position(), Duration::ZERO, "silent while paused");
+    assert!(
+        rig.clock
+            .iter()
+            .all(|(frame, running)| *frame == 0 && !running)
+    );
+    assert!(!rig.actor.path.degraded(), "a pause is no failure");
+
+    sink.set_now(rig.base + rig.t);
+    rig.actor.command(Command::Pause(false)).unwrap();
+    let resumed = START_LIMIT * 2 + Duration::from_millis(500);
+    rig.run_until(resumed, 0.);
+    assert!(!rig.actor.path.degraded());
+    assert!(sink.position() > Duration::from_millis(400), "it plays");
+    let heard: Vec<f32> = sink
+        .take_captured()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|frame| frame[0])
+        .collect();
+    // The single of the first 100 ms, whole, and then the loop's counter.
+    let ramp = RAMP_FRAMES as usize;
+    assert!(heard[ramp..4_800].iter().all(|sample| *sample >= 0.5));
+    let at = 6_000;
+    assert!((heard[at] / 1e-6 - at as f32).abs() <= 2., "{}", heard[at]);
+}
+
+/// A decoder that hangs before the first sound does not hold the picture for
+/// long: it goes on by itself, the status hears why, and a restarted source
+/// joins it where it is.
+#[test]
+fn a_sound_that_does_not_start_in_time_releases_its_picture() {
+    let (mut rig, sink) = Harness::unopened(intro_and_counter());
+    rig.respawn = Some(intro_and_counter);
+    let _ = rig.gate.0.try_send(());
+    rig.starving = true;
+    rig.run_until(START_LIMIT - Duration::from_millis(50), 0.);
+    assert!(rig.actor.active_clock.cut_receipt().is_none(), "standing");
+    assert!(!rig.actor.path.degraded());
+    rig.run_until(START_LIMIT + Duration::from_millis(500), 0.);
+    let episode = rig.actor.path.episode().expect("degraded");
+    assert_eq!(episode.reason, DegradeReason::Starved);
+    let (frame, running) = *rig.clock.last().expect("the picture's clock");
+    assert!(running && frame > 19_200, "the picture runs: {frame}");
+    rig.starving = false;
+    rig.run_until(START_LIMIT + Duration::from_millis(1_500), 0.);
+    assert!(!rig.actor.path.degraded(), "the sound joined");
+    assert!(sink.position() > Duration::from_millis(300));
+    assert!(rig.actor.path.handoff().unwrap().native_base() > 19_200);
 }
 
 /// A finite sound that is over where its picture stands has nothing to play:

@@ -48,6 +48,11 @@ const UNDERRUN_WARN_INTERVAL: Duration = Duration::from_secs(10);
 /// gap holds only until the server's next timing reply) and keeps a still
 /// picture to half a second instead of the former two.
 const DEGRADE_AFTER: Duration = Duration::from_millis(500);
+/// How long a presented picture stands still for its first sound
+/// ([`Running::start_overdue`]). One track needs 0.12–0.17 s to its first PCM,
+/// eight tracks 1.4 s (measured, cold files alike): twice the heaviest scene,
+/// so that a loaded machine does not restart a source about to be ready.
+const START_LIMIT: Duration = Duration::from_secs(3);
 /// Consecutive failed restart attempts that end the actor's own recovery
 /// with `Fault` ("attempts exhausted"); the manager then runs the group
 /// without sound (decision `groups/sound-failure-keeps-picture`).
@@ -617,6 +622,8 @@ struct Running {
     initial: SourceKey,
     initial_presented: bool,
     initial_ready: bool,
+    /// Since when the presented picture stands for the first sound.
+    standing_since: Option<Instant>,
     active: Worker,
     path: Path,
     candidate: Option<Candidate>,
@@ -882,6 +889,7 @@ impl Running {
             initial: start.key,
             initial_presented: false,
             initial_ready: false,
+            standing_since: None,
             active: Worker::spawn(start.key, Arc::clone(&recipe), rate.hint.clone())?,
             path: Path::Initial(reserve),
             candidate: None,
@@ -1452,16 +1460,21 @@ impl Running {
                 self.active.cancel();
             }
         }
+        if self.initial_presented && self.recovery.token.is_none() {
+            self.recovery.token = self.group.poll(now)?.map(str::to_owned);
+        }
+        if self.start_overdue(now) {
+            return self.degrade(
+                now,
+                DegradeReason::Starved,
+                format!("no sound {} s after its picture", START_LIMIT.as_secs()),
+            );
+        }
         if let Path::Initial(_) = self.path
             && self.initial_ready
             && self.initial_presented
-            && let Some(group) = match &self.recovery.token {
-                // Only a test actor starts with its token (no real lease).
-                Some(token) => Some(token.clone()),
-                None => self.group.poll(now)?.map(str::to_owned),
-            }
+            && let Some(group) = self.recovery.token.clone()
         {
-            self.recovery.token = Some(group.clone());
             match self.recovery.open(self.sink.clone(), &group) {
                 Ok(playback) => {
                     let generation = NonZeroU64::new(playback.snapshot().generation)
@@ -1553,6 +1566,26 @@ impl Running {
             }
         }
         Ok(())
+    }
+
+    /// The presented picture stands on its frame until the first native clock
+    /// observation. Past [`START_LIMIT`] of that — a hung or slow decoder, or
+    /// an audio server that does not answer — it goes on without the sound,
+    /// which joins it like after any long stall. A paused output and one whose
+    /// group lease someone else holds wait for no sound of this actor.
+    fn start_overdue(&mut self, now: Instant) -> bool {
+        let standing = self.initial_presented
+            && !self.paused()
+            && self.recovery.token.is_some()
+            && !self.path.degraded()
+            && self.active_request == self.initial.request
+            && self.active_clock.observation().is_none();
+        if !standing {
+            self.standing_since = None;
+            return false;
+        }
+        let since = *self.standing_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= START_LIMIT
     }
 
     /// Feed and observe the current native stream. Every failure of the audio
