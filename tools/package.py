@@ -978,8 +978,24 @@ def gui_state(data_home):
     return value
 
 
+def stop_trays(control, releases):
+    """Stop the trays that run from the releases directory; notes for the user, never raises."""
+    notes = []
+    try:
+        names = sorted(os.listdir(releases))
+        binaries = [f"{releases}/{name}/bin/wallarium-tray" for name in names]
+        for row in control.running(binaries):
+            # Tray units of another installation are listed too.
+            if row["binary"] in binaries:
+                control.stop(row)
+                notes.append(f"stopped the tray {row['unit'] or 'PID %d' % row['pid']}")
+    except (PackageError, OSError) as error:
+        notes.append(f"the tray was not stopped ({error}); quit it from its menu")
+    return notes
+
+
 def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_config=None,
-                  environ=None, out=sys.stdout):
+                  environ=None, out=sys.stdout, tray_control=None):
     locations = gui_locations(data_home, niri_config, environ)
     state = gui_state(locations["data_home"])
     recorded = state["files"] if state is not None else {}
@@ -1008,11 +1024,14 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
     state_path = locations["data_home"] + "/" + GUI_STATE
     if state is not None:
         changes.append(Change(state_path, None))
-    notes.append("running tray/picker processes are not stopped; quit them from the tray menu")
+    notes.append("a running tray of this installation is stopped; a running picker is not, close its window")
     title = "gui-uninstall:"
     if dry_run:
         return run_gui(title, changes, notes, True, out)
     with gui_lock(locations["data_home"]):
+        if state is not None:
+            for note in stop_trays(tray_control or TrayControl(environ), os.path.dirname(state["release"])):
+                out.write(note + "\n")
         result = run_gui(title, changes, notes, False, out)
         # A wallpaper type is a directory: an empty one would stay in Plasma's folder.
         for folder in ("/contents/ui", "/contents", ""):

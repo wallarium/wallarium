@@ -113,6 +113,7 @@ class GuiFixture(unittest.TestCase):
 
     def uninstall(self, **options):
         out = io.StringIO()
+        options.setdefault("tray_control", FakeTray())
         result = package.gui_uninstall(data_home=str(self.data), niri_config=str(self.config), out=out, **options)
         return result, out.getvalue()
 
@@ -629,6 +630,33 @@ class TrayRestartTests(GuiFixture):
         self.assertIn("NOT running", text)
         result, _ = self.install(self.make_release("rel-b"), tray_control=FakeTray(fail_start="no systemd-run"))
         self.assertEqual(result["tray"]["error"], "no systemd-run")
+
+
+class UninstallStopsTheTray(GuiFixture):
+    def test_trays_of_this_installation_are_stopped_and_others_are_not(self):
+        self.install()
+        other = self.make_release("rel-older")
+        rows = [{"unit": "wallarium-tray-1.service", "pid": 1, "binary": f"{self.release}/bin/wallarium-tray"},
+                {"unit": None, "pid": 2, "binary": f"{other}/bin/wallarium-tray"},
+                {"unit": "wallarium-tray-3.service", "pid": 3, "binary": "/usr/lib/wallarium/bin/wallarium-tray"}]
+        tray = FakeTray(running=rows)
+        _, text = self.uninstall(dry_run=True, tray_control=tray)
+        self.assertEqual(tray.calls, [])
+        _, text = self.uninstall(tray_control=tray)
+        self.assertEqual([call for call in tray.calls if call[0] == "stop"],
+                         [("stop", "wallarium-tray-1.service"), ("stop", 2)])
+        self.assertIn("stopped the tray wallarium-tray-1.service\nstopped the tray PID 2\n", text)
+
+    def test_a_tray_that_does_not_stop_does_not_stop_the_uninstall(self):
+        self.install()
+        tray = FakeTray(running=[{"unit": None, "pid": 2, "binary": f"{self.release}/bin/wallarium-tray"}])
+
+        def refuse(row):
+            raise package.PackageError("tray PID 2 did not exit")
+        tray.stop = refuse
+        _, text = self.uninstall(tray_control=tray)
+        self.assertIn("the tray was not stopped (tray PID 2 did not exit)", text)
+        self.assertFalse((self.data / "applications/wallarium-picker.desktop").exists())
 
 
 class TrayControlTests(unittest.TestCase):
