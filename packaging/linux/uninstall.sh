@@ -120,6 +120,8 @@ fi
 
 remove "$opt"
 remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION"
+# install.sh killed while it copied the browser runtime.
+remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION.partial"
 rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
 
 if [ "$purge" = 1 ]; then

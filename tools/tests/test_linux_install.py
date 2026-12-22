@@ -86,6 +86,14 @@ class LinuxInstall(unittest.TestCase):
             for path in (*other, link, target):
                 self.assertTrue(path.exists(), path)
 
+    def test_uninstall_removes_a_half_copied_browser_runtime(self):
+        self.assertEqual(self.install().returncode, 0)
+        runtime = self.home / ".local/share/wallarium/runtime"
+        (runtime / "cef135-135.0.17.partial/locales").mkdir(parents=True)
+        gone = self.run_script("uninstall.sh")
+        self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
+        self.assertFalse(runtime.exists())
+
     def test_install_reinstall_and_uninstall(self):
         done = self.install()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
