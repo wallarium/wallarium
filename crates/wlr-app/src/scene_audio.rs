@@ -336,8 +336,8 @@ impl SceneSounds {
         scene: &wlr_content::Scene,
         options: wlr_audio::PlaybackOptions,
         group: crate::audio::GroupClient,
+        cancel: wlr_video::PrepareCancel,
     ) -> Result<Option<Self>> {
-        let cancel = wlr_video::PrepareCancel::new();
         let mut sources = Vec::new();
         for (index, sound) in scene.sounds.iter().enumerate() {
             cancel.check()?;

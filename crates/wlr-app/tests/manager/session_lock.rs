@@ -265,9 +265,19 @@ fn session_lock_wakes_on_every_change() {
         Some(Waker::from(Arc::clone(&count))),
     )
     .unwrap();
-    wait_for(&monitor, Some(false), "logind");
-    let before = count.0.load(Ordering::SeqCst);
+    // A change is published first and wakes after that, so the wake of a
+    // snapshot seen here can still be on its way.
+    let woken_for = |locked: bool| {
+        let revision = wait_for(&monitor, Some(locked), "logind").revision;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count.0.load(Ordering::SeqCst) < revision {
+            assert!(Instant::now() < deadline, "no wake for {revision}");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(count.0.load(Ordering::SeqCst), revision, "one wake each");
+        revision
+    };
+    let before = woken_for(false);
     bus.set_locked(true);
-    wait_for(&monitor, Some(true), "logind");
-    assert_eq!(count.0.load(Ordering::SeqCst), before + 1);
+    assert_eq!(woken_for(true), before + 1);
 }

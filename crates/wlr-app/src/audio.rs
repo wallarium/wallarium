@@ -926,6 +926,14 @@ mod tests {
         assert!(fixture.acquire().is_owner());
     }
 
+    /// Tells the test that a preparation ended.
+    struct PreparationEnd(std::sync::mpsc::Sender<()>);
+    impl std::task::Wake for PreparationEnd {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
     #[test]
     fn managed_scene_sound_prepares_cpu_before_ready_without_opening_held_native_route() {
         let fixture = Fixture::new();
@@ -975,6 +983,8 @@ mod tests {
                 muted: false,
             },
             policy.client(),
+            // Two FFmpeg processes start here. The test is not about how fast.
+            wlr_video::PrepareCancel::within(Duration::from_secs(120)),
         )
         .unwrap()
         .unwrap();
@@ -982,16 +992,18 @@ mod tests {
             !sounds.prepared_for_activation(),
             "unjoined CPU preparation cannot retire old audio"
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !sounds.prepared_for_activation() {
-            let result = sounds.update(Duration::ZERO);
-            if result.is_err() || Instant::now() >= deadline {
-                let cleanup = sounds.stop();
-                sounds.finish_shutdown(cleanup.is_err());
-                panic!("CPU preparation did not become ready: {result:?}; cleanup {cleanup:?}");
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        let (sender, ended) = std::sync::mpsc::channel();
+        sounds.set_preparation_waker(&std::task::Waker::from(Arc::new(PreparationEnd(sender))));
+        ended
+            .recv_timeout(Duration::from_secs(150))
+            .expect("the preparation ends within its budget");
+        let result = sounds.update(Duration::ZERO);
+        if !sounds.prepared_for_activation() {
+            let cleanup = sounds.stop();
+            sounds.finish_shutdown(cleanup.is_err());
+            panic!("CPU preparation did not become ready: {result:?}; cleanup {cleanup:?}");
         }
+        result.unwrap();
         // Further updates must retain CPU readiness with native permission closed.
         sounds.update(Duration::from_millis(100)).unwrap();
         assert!(sounds.prepared_for_activation());

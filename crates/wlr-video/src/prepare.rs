@@ -8,18 +8,25 @@ use std::{
     },
     time::{Duration, Instant},
 };
-/// Cloneable cancellation sharing one five-second overall preparation deadline.
+/// Cloneable cancellation sharing one overall preparation deadline.
 #[derive(Debug, Clone)]
 pub struct PrepareCancel {
     cancelled: Arc<AtomicBool>,
+    started: Instant,
     deadline: Instant,
 }
 impl PrepareCancel {
-    /// Start one overall budget; cloning never extends its deadline.
+    /// Start one overall budget of five seconds; cloning never extends its deadline.
     pub fn new() -> Self {
+        Self::within(Duration::from_secs(5))
+    }
+    /// Start one overall budget of `budget`; cloning never extends its deadline.
+    pub fn within(budget: Duration) -> Self {
+        let started = Instant::now();
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + Duration::from_secs(5),
+            started,
+            deadline: started + budget,
         }
     }
     // Diagnostic checks retain the exact original error and deadline. Owner
@@ -53,7 +60,7 @@ impl PrepareCancel {
         if matches!(result, Err(VideoError::Timeout("preparing audio"))) {
             let now = Instant::now();
             on_timeout(
-                now.saturating_duration_since(self.deadline - Duration::from_secs(5)),
+                now.saturating_duration_since(self.started),
                 now.saturating_duration_since(started),
             );
         }
@@ -64,7 +71,7 @@ impl PrepareCancel {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
-    /// Check cancellation and the original shared five-second preparation deadline.
+    /// Check cancellation and the original shared preparation deadline.
     ///
     /// Repeated checks and cloned controls never restart or extend the budget.
     /// Use the same control across snapshot copying, probing and first-data waits.
@@ -122,8 +129,10 @@ mod tests {
     #[test]
     fn timeout_diagnostic_observes_original_budget_once_without_consuming_error() {
         let now = Instant::now();
+        let expired = now - Duration::from_millis(1);
         let owner = PrepareCancel {
-            deadline: now - Duration::from_millis(1),
+            started: expired - Duration::from_secs(5),
+            deadline: expired,
             ..PrepareCancel::new()
         };
         let shared = owner.clone();
