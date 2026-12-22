@@ -223,6 +223,25 @@ pub struct OutputStatus {
     /// reports (no process, waiting for the output, the first second).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<FrameStats>,
+    /// Wallpapers this output showed recently whose processes are kept,
+    /// paused and without a surface, to show them again without a launch
+    /// (decision `manager/output-change-parked-processes`); most recently
+    /// parked first. Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked: Vec<ParkedWallpaper>,
+}
+
+/// A wallpaper whose display process is kept after a change of its output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedWallpaper {
+    /// Project of the assignment the process showed.
+    pub project: PathBuf,
+    /// Preset of that assignment, if it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<PathBuf>,
+    /// GPU memory of its content by the process's own budget when it
+    /// parked, in bytes: an accounted size, not a driver measurement.
+    pub gpu_bytes: u64,
 }
 
 /// Measured frame rate of one output (decision `protocol/status-frame-stats`):

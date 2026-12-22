@@ -60,6 +60,12 @@ Applying changes only the wallpaper: frame rate, placement and other monitor set
 several monitors show the same wallpaper, the service may draw it once for all of them (see
 [shared process](configuration.md#shared-process)); you do not have to choose.
 
+After a change the service may keep the previous scene or video loaded and paused, so that going
+back to it on the same monitor does not load it again. Kept wallpapers use memory: at most 5 per
+monitor and 8 in all, for up to 10 minutes after the last change. If memory is short at the moment
+of the change, the previous wallpaper is closed at once. Web wallpapers, wallpapers drawn by a shared
+process and, when hardware decoding is installed, videos are not kept.
+
 ### Properties and presets
 
 **Properties** lists the wallpaper's own settings in the author's order: sliders, switches,

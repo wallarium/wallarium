@@ -1918,6 +1918,37 @@ fn last_rejected_wire_shape() {
     );
 }
 
+/// Wire shape of the parked wallpapers of an output: absent without any, in
+/// the manager's order, with the preset only when there is one.
+#[test]
+fn parked_wire_shape() {
+    use wlr_control::protocol::ParkedWallpaper;
+    let rain = ParkedWallpaper {
+        project: "/w/rain".into(),
+        preset: None,
+        gpu_bytes: 64 << 20,
+    };
+    let night = ParkedWallpaper {
+        preset: Some("/w/rain-night".into()),
+        gpu_bytes: 0,
+        ..rain.clone()
+    };
+    let mut status = sample_status();
+    let wire = serde_json::to_value(&status).unwrap();
+    assert!(wire["outputs"][0].get("parked").is_none(), "{wire}");
+    let decoded: wlr_control::protocol::Status = serde_json::from_value(wire).unwrap();
+    assert!(decoded.outputs[0].parked.is_empty());
+
+    status.outputs[0].parked = vec![night, rain];
+    let wire = serde_json::to_value(&status).unwrap();
+    assert_eq!(
+        wire["outputs"][0]["parked"],
+        json!([{"project":"/w/rain","preset":"/w/rain-night","gpu_bytes":0},
+            {"project":"/w/rain","gpu_bytes":67_108_864}])
+    );
+    round_trip(&status);
+}
+
 /// `Stage` derives `Default` only for literals; a status without `stage` must not
 /// read as `stopped` (decision `protocol/playback-rate-field`: the UI never invents a stage).
 #[test]

@@ -798,3 +798,51 @@ fn settings_evict_every_parked_process() {
     );
     poll_until(&mut fixture, settled);
 }
+
+/// The status names the parked wallpapers on the output they showed on,
+/// most recently parked first, and drops them once they are evicted.
+#[test]
+fn status_lists_the_parked_wallpapers_of_each_output() {
+    use wlr_control::protocol::ParkedWallpaper;
+    let mut fixture = fixture();
+    for output in ["A", "B"] {
+        let shown = scene(&fixture, output, "shown");
+        fixture.server.desired.insert(output.into(), shown);
+        fixture.server.enabled.insert(output.into());
+    }
+    let parked_of = |fixture: &Fixture| -> BTreeMap<String, Vec<ParkedWallpaper>> {
+        fixture
+            .server
+            .wire_status(&mut control::WireCache::default())
+            .outputs
+            .into_iter()
+            .map(|output| (output.name, output.parked))
+            .collect()
+    };
+    let first = scene(&fixture, "A", "first");
+    let mut second = scene(&fixture, "A", "second");
+    second.preset = Some(fixture.root.join("night"));
+    park_direct(&mut fixture, &first, 64 << 20);
+    park_direct(&mut fixture, &second, 32 << 20);
+    let status = parked_of(&fixture);
+    assert_eq!(
+        status["A"],
+        [
+            ParkedWallpaper {
+                project: second.project.clone(),
+                preset: second.preset.clone(),
+                gpu_bytes: 32 << 20,
+            },
+            ParkedWallpaper {
+                project: first.project.clone(),
+                preset: None,
+                gpu_bytes: 64 << 20,
+            },
+        ]
+    );
+    assert!(status["B"].is_empty());
+
+    fixture.server.recovery.evict_parked(EvictReason::Settings);
+    assert!(parked_of(&fixture)["A"].is_empty(), "evicted");
+    poll_until(&mut fixture, settled);
+}

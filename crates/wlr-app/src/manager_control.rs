@@ -1677,6 +1677,7 @@ impl Server {
                         .and_then(|worker| worker.frame_stats)
                         .or_else(|| self.group_member_frame_stats(name))
                         .map(crate::manager::frame_stats_wire),
+                    parked: self.recovery.parked_wire(name),
                 }
             })
             .collect();

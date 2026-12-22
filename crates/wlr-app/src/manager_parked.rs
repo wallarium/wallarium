@@ -541,6 +541,26 @@ impl Recovery {
             .collect()
     }
 
+    /// The parked processes of `output` for the status, most recently parked
+    /// first. Their memory is left out: it moves with every reading, and
+    /// each published snapshot would differ from the previous one.
+    pub(in crate::manager_runtime) fn parked_wire(
+        &self,
+        output: &str,
+    ) -> Vec<wlr_control::protocol::ParkedWallpaper> {
+        self.parked
+            .parked
+            .iter()
+            .rev()
+            .filter(|parked| parked.key.assignment.output == output)
+            .map(|parked| wlr_control::protocol::ParkedWallpaper {
+                project: parked.key.assignment.project.clone(),
+                preset: parked.key.assignment.preset.clone(),
+                gpu_bytes: parked.report.gpu_bytes,
+            })
+            .collect()
+    }
+
     /// Ends an expired activity window, removes the parked processes that
     /// died and settles evicted ones. One whose end cannot be observed is
     /// given up and makes the shutdown unclean. Memory pressure only refuses
