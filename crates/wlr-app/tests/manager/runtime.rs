@@ -10763,3 +10763,7 @@ fn worker_waiting_for_its_bootstrap_stops_on_sigterm() {
     assert!(status.success(), "{status:?}");
     assert!(signalled.elapsed() < Duration::from_secs(4));
 }
+
+#[cfg(target_os = "linux")]
+#[path = "compositor_restart.rs"]
+mod compositor_restart;

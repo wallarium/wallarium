@@ -4792,6 +4792,7 @@ impl Server {
                     || self.recovery.partial_output(name)
                     || (!self.active.contains_key(name) && self.recovery.has_output(name))
                     || !self.output_audio_launch_ready(&assignment)
+                    || self.compositor_away()
                 {
                     self.launches
                         .insert(group_runtime::Launch::Output(name.clone()));
@@ -5116,9 +5117,18 @@ impl Server {
                 })
     }
 
-    /// The owed launch waits for a monitor: it stays owed as long as that
-    /// takes, and the next start launches the same saved intent.
+    /// The compositor is starting again; every launch waits for it.
+    pub(crate) fn compositor_away(&self) -> bool {
+        self.output_source.display == output_registry::Display::CompositorAway
+    }
+
+    /// The owed launch waits for a monitor, or for a compositor to show any:
+    /// it stays owed as long as that takes, and the next start launches the
+    /// same saved intent.
     fn launch_waits_for_output(&self, launch: &group_runtime::Launch) -> bool {
+        if self.compositor_away() {
+            return true;
+        }
         match launch {
             // Its process is there already, next to the one it replaces.
             group_runtime::Launch::Output(name) => self
@@ -6372,7 +6382,7 @@ impl Server {
             if (observation_failed || worker.exit.is_some())
                 && !matches!(worker.stage, Stage::Retiring | Stage::Failed)
             {
-                if !worker.compositor_lost && !worker.confirmed_resource_exhaustion() {
+                if !worker.confirmed_resource_exhaustion() {
                     self.recovery.failed_active(&worker);
                 }
                 self.controller_audio_owner_failed(&name, worker.ticket.request);
@@ -6538,7 +6548,9 @@ impl Server {
                 worker.report_failure(reason, "candidate cancelled after compositor loss");
                 self.cancel_controller_candidate(&name);
                 self.state.cancel_ticket(&name, worker.ticket);
-                if carries_sound {
+                // The assignment is not at fault: the restart shows it.
+                self.recovery.failed_active(&worker);
+                if carries_sound && !self.recovery.retry_pending(&name) {
                     self.fail_transaction(
                         &rejection::Subject::Output(name.clone()),
                         wlr_control::protocol::RejectedCode::ActivationFailed,
@@ -6603,14 +6615,21 @@ impl Server {
                         // of the same assignment once both workers are reaped
                         // with confirmed cleanup (decision
                         // `manager/retry-once-after-destructive-retirement`).
-                        let retry = irreversible
-                            && !withdrawal_started
-                            && worker.stage != Stage::CleanupUnconfirmed
-                            && worker.clean != Some(false)
-                            && self.recovery.proves_extinction(worker.ticket)
-                            && !self.output_held_by_group(&name)
-                            && self.desired_group_of(&name).is_none()
-                            && self.recovery.arm_retry_after_retirement(&name);
+                        // A lost compositor is no fault of the assignment: it
+                        // takes the ordinary bounded restart.
+                        let retry = if worker.compositor_lost {
+                            self.recovery.failed_active(&worker);
+                            self.recovery.retry_pending(&name)
+                        } else {
+                            irreversible
+                                && !withdrawal_started
+                                && worker.stage != Stage::CleanupUnconfirmed
+                                && worker.clean != Some(false)
+                                && self.recovery.proves_extinction(worker.ticket)
+                                && !self.output_held_by_group(&name)
+                                && self.desired_group_of(&name).is_none()
+                                && self.recovery.arm_retry_after_retirement(&name)
+                        };
                         if !retry {
                             self.recovery.block(&name, reason);
                         }

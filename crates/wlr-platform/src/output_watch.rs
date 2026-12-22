@@ -63,9 +63,11 @@ pub enum WatchedOutputs {
     /// Nothing: before the first complete round, or after the watch failed.
     #[default]
     Unknown,
-    /// The compositor closed the connection and none has answered since: it
-    /// is starting again, or the session is over. Nothing can be shown.
+    /// The compositor closed the connection and starts again on the same
+    /// socket, but has not answered yet.
     CompositorLost,
+    /// The compositor is gone for good, and the watch ended with the session.
+    SessionOver,
     /// The connected outputs.
     Connected(Vec<OutputDescription>),
 }
@@ -130,9 +132,10 @@ impl OutputWatch {
                     })
                     .inspect_err(|_| publish(WatchedOutputs::CompositorLost))
                 });
-                if ended.is_err() {
-                    publish(WatchedOutputs::Unknown);
-                }
+                publish(match ended {
+                    Ok(()) => WatchedOutputs::SessionOver,
+                    Err(_) => WatchedOutputs::Unknown,
+                });
             })?;
         Ok(Self {
             stop,

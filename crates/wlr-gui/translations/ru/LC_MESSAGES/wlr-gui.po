@@ -1265,8 +1265,8 @@ msgstr "Обои упали, не показав первый кадр; пере
 msgid "The reason is in the details. Fix it and press “Recover”, or choose another wallpaper."
 msgstr "Причина — в подробностях. Устраните её и нажмите «Восстановить» или выберите другие обои."
 
-msgid "The wallpaper kept crashing, so automatic restart stopped."
-msgstr "Обои падали раз за разом, и автоматический перезапуск остановлен."
+msgid "The wallpaper or the desktop kept crashing, so automatic restart stopped."
+msgstr "Обои или рабочий стол падали раз за разом, и автоматический перезапуск остановлен."
 
 msgid "Press “Recover” to start it again; if it keeps crashing, choose another wallpaper."
 msgstr "Нажмите «Восстановить», чтобы запустить их снова; если падения повторятся, выберите другие обои."

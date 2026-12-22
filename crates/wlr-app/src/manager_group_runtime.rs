@@ -3464,12 +3464,23 @@ impl Server {
         let mut separated = self.separating.contains(&group.specification.id);
         if compositor_lost {
             group.crashed = true;
-            let outputs = self.generation_outputs(group);
-            self.fail_outputs(
-                &outputs,
-                wlr_control::protocol::RejectedCode::ActivationFailed,
-                &reason,
-            );
+            if crashed_now {
+                // No fault of the wallpaper or its sound: the bounded restart
+                // shows the same assignment, first frame or not.
+                self.group_audio
+                    .entry(group.specification.id.clone())
+                    .or_default()
+                    .other_failure = true;
+                self.recovery.failed_active(&group.worker);
+            }
+            if !self.recovery.retry_pending(&group.owner.output) {
+                let outputs = self.generation_outputs(group);
+                self.fail_outputs(
+                    &outputs,
+                    wlr_control::protocol::RejectedCode::ActivationFailed,
+                    &reason,
+                );
+            }
         } else if crashed_now {
             group.crashed = true;
             let health = self

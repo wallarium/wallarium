@@ -1721,6 +1721,9 @@ impl Server {
         if self.quiesce.is_some() || self.recovery.shutdown_started() {
             return Ok(());
         }
+        if self.compositor_away() {
+            return Ok(());
+        }
         let launches: Vec<Launch> = self.launches.iter().cloned().collect();
         for launch in launches {
             let launched = match &launch {

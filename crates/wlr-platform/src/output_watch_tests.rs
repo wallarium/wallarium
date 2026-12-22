@@ -34,7 +34,9 @@ fn names(snapshot: &OutputsSnapshot) -> Option<Vec<String>> {
         WatchedOutputs::Connected(outputs) => {
             Some(outputs.iter().map(|output| output.name.clone()).collect())
         }
-        WatchedOutputs::Unknown | WatchedOutputs::CompositorLost => None,
+        WatchedOutputs::Unknown | WatchedOutputs::CompositorLost | WatchedOutputs::SessionOver => {
+            None
+        }
     }
 }
 
@@ -77,10 +79,11 @@ fn output_watch_ends_with_the_session() {
     wait_for(&watch, "DP-1");
     display.end_session();
     drop(compositor);
-    wait_lost(&watch);
+    eventually("the end is published", || {
+        (watch.snapshot().outputs == WatchedOutputs::SessionOver).then_some(())
+    });
     let thread = watch.join.as_ref().unwrap();
     eventually("the watch ends", || thread.is_finished().then_some(()));
-    assert_eq!(watch.snapshot().outputs, WatchedOutputs::CompositorLost);
 }
 
 /// A refusal is this client's fault: connecting again would repeat it.

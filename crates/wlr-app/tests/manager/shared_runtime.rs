@@ -3789,6 +3789,71 @@ fn members_of(status: &wlr_control::protocol::Status) -> [&wlr_control::protocol
     [output_of(status, "A"), output_of(status, "B")]
 }
 
+/// Decision `manager/compositor-loss-is-a-restart`: the group takes the same
+/// bounded restart as a crashed one, but not before a compositor answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_group_returns_once_the_compositor_is_back() {
+    use std::io::Write as _;
+    use wlr_control::protocol::RestartState;
+    use wlr_platform::{OutputsSnapshot, WatchedOutputs};
+
+    let mut fixture = restart_fixture();
+    let root = fixture.base.root.clone();
+    let mut group = fixture.group.take().unwrap();
+    let request = group.worker.ticket.request;
+    let receipt = json!({"event":"retired","request":request,"ok":false,"clean":true,
+        "cause":"compositor-lost","error":"Wayland connection lost"});
+    fixture
+        .peer
+        .write_all(format!("{receipt}\n").as_bytes())
+        .unwrap();
+    kill_root(&mut group);
+    let server = &mut fixture.base.server;
+    let watch = |server: &mut Server, outputs| {
+        server.output_source.watch_snapshot = Some(OutputsSnapshot {
+            revision: server.output_source.watch_revision + 1,
+            outputs,
+        });
+        server.poll_outputs().unwrap();
+    };
+    watch(server, WatchedOutputs::CompositorLost);
+    server.groups.insert("desk".into(), group);
+    server.poll_groups().unwrap();
+    assert!(server.groups["desk"].crashed);
+    assert!(server.recovery.auto_restarting(RESTART_KEY));
+    let now = Instant::now();
+    server.test_extinguish(RESTART_KEY, request, now).unwrap();
+    server.poll_groups().unwrap();
+    assert!(server.groups.is_empty());
+    assert_eq!(
+        server.group_restart("desk").unwrap().state,
+        RestartState::Waiting
+    );
+    assert!(
+        server
+            .state
+            .outputs
+            .values()
+            .all(|output| output.recovery_required.is_none())
+    );
+
+    server.recovery.test_capability(&root);
+    let due = now + Duration::from_secs(1);
+    server.restart_automatically(due).unwrap();
+    assert!(
+        server.recovery.retry_due(RESTART_KEY, due, true),
+        "nothing is launched on a dead display"
+    );
+    watch(server, WatchedOutputs::Connected(Vec::new()));
+    server.restart_automatically(due).unwrap();
+    // The attempt: this CPU capability refuses kernel admission.
+    assert_eq!(
+        server.group_restart("desk").unwrap().state,
+        RestartState::Blocked
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
