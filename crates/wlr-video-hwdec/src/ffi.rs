@@ -1,9 +1,10 @@
 //! Safe owner of the VA-API shim (`shim.c`): the only `unsafe` of the decode helper.
 //!
 //! `shim.c` is compiled once per supported FFmpeg major; [`Ffmpeg::load`] picks the
-//! copy whose libraries the system has, and only a loaded one opens decoders. The shim owns every libav object; Rust holds one opaque pointer and copies
-//! fixed `#[repr(C)]` results. Nothing calls back into Rust, so no panic can
-//! cross the boundary.
+//! copy whose libraries the system has, and only a loaded one opens decoders. The
+//! shim owns every libav object; Rust holds one opaque pointer and copies fixed
+//! `#[repr(C)]` results. Nothing calls back into Rust, so no panic can cross the
+//! boundary.
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, CString, c_char};

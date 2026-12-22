@@ -30,9 +30,7 @@ fn main() {
         return;
     }
     let majors: Vec<Vec<PathBuf>> = match std::env::var_os(INCLUDE_ENV) {
-        Some(list) => std::env::split_paths(&list)
-            .map(|directory| vec![directory])
-            .collect(),
+        Some(list) => std::env::split_paths(&list).map(listed_headers).collect(),
         None => match installed_headers() {
             Ok(includes) => vec![includes],
             Err(error) => {
@@ -54,6 +52,19 @@ fn main() {
     std::fs::write(Path::new(&output).join("shims.rs"), table(majors.len()))
         .expect("OUT_DIR is writable");
     println!("cargo:rustc-cfg=wlr_video_hwdec_shim");
+}
+
+/// One directory of `WLR_VIDEO_FFMPEG_INCLUDE`. Without FFmpeg headers in it the
+/// compiler would silently take the system's, so that is a build error.
+fn listed_headers(directory: PathBuf) -> Vec<PathBuf> {
+    let version = directory.join("libavcodec/version_major.h");
+    assert!(
+        version.is_file(),
+        "{INCLUDE_ENV}: {} does not exist; every entry must hold the headers of one FFmpeg major",
+        version.display()
+    );
+    println!("cargo:rerun-if-changed={}", version.display());
+    vec![directory]
 }
 
 /// Include directories of the installed FFmpeg; nothing is linked.
