@@ -450,7 +450,10 @@ fn header(kind: CacheKind, key: &CacheKey, body: &[u8]) -> [u8; HEADER_BYTES] {
 }
 
 /// Read size of a body: each piece is hashed while it is still in the CPU cache.
-const READ_CHUNK: u64 = 128 << 10;
+const READ_CHUNK: usize = 128 << 10;
+/// A body this large is hashed on a thread of its own while it is read: both take
+/// about as long, and a scene waits for the images it reads.
+const PARALLEL_BYTES: usize = 1 << 20;
 
 /// The body of an entry of `bytes`, when the header matches `kind` and `key`
 /// and the body its length and hash. The header is checked before the body is
@@ -479,22 +482,66 @@ fn read_body(
         Err(rejection) => return Ok(Err(rejection)),
     };
     let length = usize::try_from(length).expect("a size within the entry cap fits in usize");
-    let mut body = Vec::with_capacity(length);
-    let mut actual = Sha256::new();
-    while body.len() < length {
-        let start = body.len();
-        file.take(READ_CHUNK.min((length - start) as u64))
-            .read_to_end(&mut body)?;
-        if body.len() == start {
-            // A renamed entry is never written again, but the file shrank.
-            return Ok(Err(Rejection::Truncated));
+    let mut body = vec![0; length];
+    let actual = if length < PARALLEL_BYTES {
+        let mut actual = Sha256::new();
+        read_chunks(file, &mut body, |chunk| actual.update(chunk))?.then(|| actual.finalize())
+    } else {
+        read_and_hash(file, &mut body)?
+    };
+    Ok(match actual {
+        // A renamed entry is never written again, but the file shrank.
+        None => Err(Rejection::Truncated),
+        Some(actual) if actual.as_slice() != hash => Err(Rejection::BodyHash),
+        Some(_) => Ok(body),
+    })
+}
+
+/// Fills `body` from `file`, handing over each piece as it is read. `false` when
+/// the file ends first.
+fn read_chunks<'body>(
+    mut file: &std::fs::File,
+    body: &'body mut [u8],
+    mut each: impl FnMut(&'body [u8]),
+) -> std::io::Result<bool> {
+    use std::io::Read as _;
+
+    for chunk in body.chunks_mut(READ_CHUNK) {
+        match file.read_exact(chunk) {
+            Ok(()) => each(chunk),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error),
         }
-        actual.update(&body[start..]);
     }
-    if actual.finalize().as_slice() != hash {
-        return Ok(Err(Rejection::BodyHash));
-    }
-    Ok(Ok(body))
+    Ok(true)
+}
+
+/// Fills `body` from `file` and hashes it meanwhile on another thread; `None`
+/// when the file ends first.
+fn read_and_hash(
+    file: &std::fs::File,
+    body: &mut [u8],
+) -> std::io::Result<Option<sha2::digest::Output<Sha256>>> {
+    std::thread::scope(|scope| {
+        let (read, chunks) = std::sync::mpsc::channel::<&[u8]>();
+        let hashing = std::thread::Builder::new()
+            .name("scene-cache-hash".into())
+            .spawn_scoped(scope, move || {
+                let mut hash = Sha256::new();
+                for chunk in chunks {
+                    hash.update(chunk);
+                }
+                hash.finalize()
+            })?;
+        let whole = read_chunks(file, body, |chunk| {
+            read.send(chunk).expect("the hash thread takes every chunk");
+        })?;
+        drop(read); // The hash is complete.
+        let hash = hashing
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        Ok(whole.then_some(hash))
+    })
 }
 
 /// The body hash in `header`, when the rest of it matches `kind`, `key` and a
@@ -1137,22 +1184,25 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary directory");
         let cache =
             DiskCache::open_at(root.path(), CacheKind::DecodedTextures).expect("cache directory");
-        let body: Vec<u8> = (0..3 * READ_CHUNK + 5).map(|at| (at % 251) as u8).collect();
-        let key = cache.key(ENGINE, b"pixels");
-        cache.put(&key, &body).expect("put");
-        let Lookup::Hit(read) = cache.get(&key).expect("get") else {
-            panic!("the stored body is a hit")
-        };
-        assert!(read == body);
+        // Hashed inline, and on a thread of its own.
+        for length in [3 * READ_CHUNK + 5, PARALLEL_BYTES + READ_CHUNK + 5] {
+            let body: Vec<u8> = (0..length).map(|at| (at % 251) as u8).collect();
+            let key = cache.key(ENGINE, b"pixels");
+            cache.put(&key, &body).expect("put");
+            let Lookup::Hit(read) = cache.get(&key).expect("get") else {
+                panic!("the stored body is a hit")
+            };
+            assert!(read == body);
 
-        let path = entry_path(&cache, &key);
-        let mut bytes = std::fs::read(&path).expect("entry");
-        *bytes.last_mut().expect("body") ^= 1;
-        std::fs::write(&path, bytes).expect("damaged entry");
-        assert_eq!(
-            cache.get(&key).expect("get"),
-            Lookup::Rejected(Rejection::BodyHash)
-        );
+            let path = entry_path(&cache, &key);
+            let mut bytes = std::fs::read(&path).expect("entry");
+            *bytes.last_mut().expect("body") ^= 1;
+            std::fs::write(&path, bytes).expect("damaged entry");
+            assert_eq!(
+                cache.get(&key).expect("get"),
+                Lookup::Rejected(Rejection::BodyHash)
+            );
+        }
     }
 
     #[test]

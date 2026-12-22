@@ -365,6 +365,35 @@ fn a_parked_scene_with_hosted_sound_and_analysis_wakes_nothing() {
     park_and_show(start, &control, events, Some(actor));
 }
 
+/// A Scene whose decoded image goes to the disk cache after the first frame: the
+/// writer has stored it by the time the process parks, and then sleeps.
+#[test]
+#[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
+fn a_parked_scene_that_stored_its_image_wakes_nothing() {
+    use crate::image_cache::tests::{load_scene, project, quiet_cache};
+    let (root, base) = (project(2), tempfile::tempdir().expect("cache base"));
+    let images = Arc::new(quiet_cache(base.path()));
+    let mut scene = load_scene(root.path(), Some(images.clone()), 1);
+    let mut scripts =
+        crate::scene_script_host::Factory::new(None, 60, None).expect("script factory");
+    let (control, events) = control();
+    let stop = control.stop_token();
+    let start = GroupStart::Scene(crate::scene_producer::Start {
+        scene: &mut scene,
+        scripts: &mut scripts,
+        management: Some(&control),
+        stop: &stop,
+        monitor: None,
+        sound: None,
+        placement: wlr_render::Placement::default(),
+        images: Some(images.clone()),
+    });
+    park_and_show(start, &control, events, None);
+    let stored = base.path().join("wallarium/scene-cache/decoded-textures");
+    let entries = std::fs::read_dir(stored).expect("store").count();
+    assert_eq!(entries, 1, "stored while the process lives");
+}
+
 /// A Scene whose scripts run in a live script session.
 #[test]
 #[ignore = "needs a Vulkan GPU and the script worker; run with --features bench -- --ignored"]

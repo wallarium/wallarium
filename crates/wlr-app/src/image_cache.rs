@@ -9,9 +9,13 @@
 //! A miss costs the load the lookup, and the encoded image is set aside. After
 //! a shown frame ([`ImageCache::store_waiting`]) the writer decodes it again and
 //! stores the pixels: copying a 4K image's pixels during the load takes the load
-//! longer. A wallpaper that never showed a frame stores nothing.
+//! longer. A wallpaper that never showed a frame stores nothing, and a process
+//! that stops leaves the images it has not begun for the next show.
 
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use wlr_content::{
     DecodedImages, EncodedImage,
@@ -30,6 +34,9 @@ pub(crate) struct ImageCache {
     store: CacheStore,
     /// Missed images, stored after the next shown frame.
     waiting: Mutex<Vec<(CacheKey, EncodedImage)>>,
+    /// Set when the cache goes: the writer then skips the images it has not
+    /// begun. Decoding up to 64 MiB of them would hold up the stop for seconds.
+    closing: Arc<AtomicBool>,
 }
 
 impl ImageCache {
@@ -39,10 +46,11 @@ impl ImageCache {
         CacheStore::open_user(CacheKind::DecodedTextures).map(Self::new)
     }
 
-    fn new(store: CacheStore) -> Self {
+    pub(crate) fn new(store: CacheStore) -> Self {
         Self {
             store,
             waiting: Mutex::default(),
+            closing: Arc::default(),
         }
     }
 
@@ -50,8 +58,12 @@ impl ImageCache {
     /// a present; costs a lock when nothing was missed.
     pub(crate) fn store_waiting(&self) {
         for (key, image) in std::mem::take(&mut *self.waiting()) {
-            // An image the load could not decode is not stored either.
+            let closing = Arc::clone(&self.closing);
             self.store.put(key, image.bytes().len(), move || {
+                if closing.load(Ordering::Relaxed) {
+                    return None;
+                }
+                // An image the load could not decode is not stored either.
                 image.decode("TEX mip zero").ok()
             });
         }
@@ -59,6 +71,9 @@ impl ImageCache {
 
     fn set_aside(&self, key: CacheKey, image: &EncodedImage) {
         let mut waiting = self.waiting();
+        if waiting.iter().any(|(known, _)| *known == key) {
+            return;
+        }
         let held: usize = waiting.iter().map(|(_, image)| image.bytes().len()).sum();
         if held + image.bytes().len() <= WAITING_BYTES {
             waiting.push((key, image.clone()));
@@ -69,6 +84,13 @@ impl ImageCache {
         self.waiting
             .lock()
             .expect("no code panics while it holds the waiting images")
+    }
+}
+
+impl Drop for ImageCache {
+    fn drop(&mut self) {
+        // Dropping the store then waits for the image being stored, if any.
+        self.closing.store(true, Ordering::Relaxed);
     }
 }
 
@@ -98,4 +120,4 @@ impl DecodedImages for ImageCache {
 
 #[cfg(test)]
 #[path = "../tests/image_cache/store.rs"]
-mod tests;
+pub(crate) mod tests;

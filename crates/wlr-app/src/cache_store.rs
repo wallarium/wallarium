@@ -5,6 +5,7 @@
 use std::{
     ffi::OsString,
     fmt, io,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -161,10 +162,17 @@ impl CacheWriter {
                 let waiting = Arc::clone(&waiting);
                 move || {
                     for Write { key, held, body } in received {
-                        if let Some(body) = body()
-                            && let Err(error) = files.cache.put(&key, &body)
-                        {
-                            files.report("write failed", &error);
+                        // A body may run a decoder on content or a driver: its
+                        // panic costs this result, not the ones behind it.
+                        let made = catch_unwind(AssertUnwindSafe(body));
+                        match made {
+                            Ok(None) => {}
+                            Ok(Some(body)) => {
+                                if let Err(error) = files.cache.put(&key, &body) {
+                                    files.report("write failed", &error);
+                                }
+                            }
+                            Err(_) => files.report("write failed", &"making the result panicked"),
                         }
                         waiting.fetch_sub(held, Ordering::Relaxed);
                     }
@@ -193,7 +201,7 @@ impl CacheWriter {
         if let Some((queue, _)) = &self.running
             && queue.send(write).is_err()
         {
-            // The thread panicked (reported by the hook): nothing is stored.
+            // The journal panicked and ended the thread: nothing is stored.
             self.waiting.fetch_sub(held, Ordering::Relaxed);
         }
     }
@@ -205,11 +213,9 @@ impl Drop for CacheWriter {
             return;
         };
         drop(queue); // The writer finishes what is queued, then ends.
-        if let Err(panic) = thread.join()
-            && !thread::panicking()
-        {
-            std::panic::resume_unwind(panic);
-        }
+        // Only a panicking journal ends the thread early, reported by the hook. The
+        // cache is optional: that is no reason to fail a process that is stopping.
+        drop(thread.join());
     }
 }
 
@@ -249,6 +255,28 @@ mod tests {
         assert_eq!(reading.get(&kept), Found::Hit(b"body".to_vec()));
         assert_eq!(reading.get(&none), Found::Miss);
         assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_result_whose_making_panics_costs_only_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let (writing, lines) = store(root.path());
+        let (first, second) = (writing.key(b"engine", b"1"), writing.key(b"engine", b"2"));
+        // It holds all of the waiting memory: the second fits once that is free.
+        writing.put(first, WAITING_BYTES, || panic!("a decoder bug"));
+        while writing.writer.waiting.load(Ordering::Relaxed) != 0 {
+            thread::yield_now();
+        }
+        writing.put(second, WAITING_BYTES, || Some(b"second".to_vec()));
+        drop(writing);
+
+        let (reading, _) = store(root.path());
+        assert_eq!(reading.get(&first), Found::Miss);
+        assert_eq!(reading.get(&second), Found::Hit(b"second".to_vec()));
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["scene cache: shader-results write failed: making the result panicked"]
+        );
     }
 
     #[test]
