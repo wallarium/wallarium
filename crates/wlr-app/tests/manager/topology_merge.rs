@@ -501,6 +501,80 @@ fn an_unknown_output_shown_by_its_process_is_present_for_the_merge() {
     assert!(!server.group_output_present("a", "B"), "nothing shows it");
 }
 
+/// Start-up with one wallpaper gone (an unsubscribed project): that output
+/// alone fails with its reason and keeps its enabled intent; the others start,
+/// separate or in a Shared process (decision `manager/restore-per-output`).
+#[test]
+fn restore_starts_the_outputs_next_to_a_missing_wallpaper() {
+    use wlr_control::protocol::ProblemCode;
+
+    for (shared, preset) in [(false, false), (false, true), (true, false), (true, true)] {
+        runtime::assume_group_launches(true);
+        let mut fixture = fixture();
+        let a = fixture.scene_assignment("A");
+        let mut gone = fixture.scene_assignment("C");
+        let removed = if preset {
+            // The wallpaper is there; the preset over it was unsubscribed.
+            let directory = fixture.root.join("preset");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(
+                directory.join("project.json"),
+                br#"{"dependency":"base","preset":{}}"#,
+            )
+            .unwrap();
+            gone.preset = Some(directory.clone());
+            directory
+        } else {
+            gone.project.clone()
+        };
+        let mut assignments = vec![a.clone(), gone.clone()];
+        if shared {
+            assignments.push(on(&a, "B"));
+        }
+        fixture.install(assignments.clone());
+        let server = &mut fixture.server;
+        server.enabled = assignments
+            .iter()
+            .map(|assignment| assignment.output.clone())
+            .collect();
+        let enabled = server.enabled.clone();
+        server.persist(None, false).unwrap();
+        std::fs::remove_dir_all(&removed).unwrap();
+        if !shared {
+            let (worker, peer) = fixture.cpu_worker("A");
+            std::mem::forget(peer);
+            runtime::hand_in_output_candidate(worker);
+        }
+        let server = &mut fixture.server;
+        server
+            .restore_intent(&wlr_platform::StopToken::default())
+            .expect("the missing wallpaper is its output's failure");
+        server.run_accepted_work();
+
+        let failure = server.state.outputs["C"].last_failure.as_ref().unwrap();
+        assert_eq!(failure.code, ProblemCode::RestoreFailed);
+        let message = failure.message.as_deref().unwrap();
+        assert!(message.contains("No such file"), "{message}");
+        assert!(server.state.outputs["C"].recovery_required.is_none());
+        assert!(!server.candidates.contains_key("C"));
+        assert!(server.last_error.is_none());
+        if shared {
+            assert_eq!(groups(server), [group("a", &["A", "B"])]);
+            assert!(
+                runtime::launches().contains(&"a".to_owned())
+                    || server.launches.contains(&Launch::Group("a".into()))
+            );
+        } else {
+            assert!(server.candidates.contains_key("A"));
+        }
+        assert_eq!(server.enabled, enabled);
+        assert_eq!(server.desired["C"], gone);
+        let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+        assert_eq!(saved["enabled"], json!(enabled));
+        assert_eq!(saved["failures"]["C"]["code"], "restore-failed");
+    }
+}
+
 /// A command does not touch outputs with another assignment.
 #[test]
 fn a_merge_leaves_other_outputs_alone() {

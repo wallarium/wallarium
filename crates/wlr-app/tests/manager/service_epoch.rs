@@ -1011,9 +1011,8 @@ fn service_epoch_systemctl_unsupported_probe_reason_is_bounded_durable_and_obser
         .unwrap()
         .to_owned();
     assert!(reason.starts_with("actual current service probe failed: missing service ExecStart:"));
-    assert_eq!(
-        reason.chars().count(),
-        2048,
+    assert!(
+        reason.len() == 2048 && reason.ends_with('…'),
         "probe diagnostics use the existing bounded error contract"
     );
     let saved: Value =

@@ -828,7 +828,8 @@ fn status_diagnostics_fit_the_store_without_splitting_utf8() {
     let limit = wlr_control::protocol::MAX_PROBLEM_MESSAGE_BYTES;
     let prefix = "a".repeat(limit - 1);
     let problem = crate::manager::problem(ProblemCode::LaunchFailed, &format!("{prefix}é"));
-    assert_eq!(problem.message.as_deref(), Some(prefix.as_str()));
+    let cut = format!("{}…", "a".repeat(limit - "…".len()));
+    assert_eq!(problem.message.as_deref(), Some(cut.as_str()));
     assert_eq!(
         crate::config::saved_failure(&json!(problem)).unwrap(),
         problem

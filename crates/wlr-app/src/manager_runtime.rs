@@ -2116,8 +2116,10 @@ impl Worker {
         }
         diagnostic.push_str("; first_error=");
         diagnostic.push_str(self.error.as_deref().unwrap_or("none"));
-        // At most 1024 Unicode scalars keeps saved failures within 4096 bytes.
-        diagnostic.chars().take(1024).collect()
+        crate::manager::bounded_text(
+            &diagnostic,
+            wlr_control::protocol::MAX_PROBLEM_MESSAGE_BYTES,
+        )
     }
 
     fn failure<'a>(&'a self, code: ProblemCode, reason: &'a str) -> (ProblemCode, Cow<'a, str>) {
@@ -2238,13 +2240,6 @@ impl Worker {
             || self.clean.is_some()
             || self.error.is_some()
             || self.stop_error.is_some()
-    }
-
-    /// Its output is not there: the process holds no surface and owes no step
-    /// of a change, whatever it shows and whether it ever did (decision
-    /// `manager/quiesce-waits-for-output`).
-    fn waits_for_output(&self) -> bool {
-        self.stage == Stage::Waiting && self.deadline.is_none() && !self.failed_or_finished()
     }
 
     fn keeps_running(&self) -> bool {
@@ -2562,19 +2557,8 @@ fn refresh_quiesce_events<T>(
     owner: &mut T,
     worker_of: fn(&mut T) -> &mut Worker,
     status_only: impl Fn(&T, &Value) -> bool,
-    apply: impl FnMut(&mut T, Value) -> Result<()>,
-    changed: &'static str,
-) -> Result<()> {
-    refresh_quiesce_events_with_retirement(owner, worker_of, status_only, apply, changed, false)
-}
-
-fn refresh_quiesce_events_with_retirement<T>(
-    owner: &mut T,
-    worker_of: fn(&mut T) -> &mut Worker,
-    status_only: impl Fn(&T, &Value) -> bool,
     mut apply: impl FnMut(&mut T, Value) -> Result<()>,
     changed: &'static str,
-    allow_retirement: bool,
 ) -> Result<()> {
     let worker = worker_of(owner);
     ensure!(
@@ -2597,10 +2581,6 @@ fn refresh_quiesce_events_with_retirement<T>(
             rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
         ) {
             Ok((count, _)) if count != 0 && budget != 0 && room != 0 => count,
-            Ok((0, _)) if allow_retirement => {
-                worker.closed = true;
-                return Ok(());
-            }
             Ok(_) => bail!("{changed}"),
             Err(rustix::io::Errno::INTR) => continue,
             Err(rustix::io::Errno::AGAIN) => {
@@ -2615,10 +2595,6 @@ fn refresh_quiesce_events_with_retirement<T>(
                     tv_nsec: 0,
                 };
                 let exited = rustix::event::poll(&mut ready, Some(&timeout))? != 0;
-                if exited && allow_retirement {
-                    worker.exit = worker.owned.try_wait()?;
-                    return Ok(());
-                }
                 ensure!(buffered == 0 && !exited, "{changed}");
                 return Ok(());
             }
@@ -2631,14 +2607,6 @@ fn refresh_quiesce_events_with_retirement<T>(
         for line in pending.split_inclusive(|&byte| byte == b'\n') {
             let json = line.strip_suffix(b"\n").context(changed)?;
             let event: Value = serde_json::from_slice(json).context(changed)?;
-            if allow_retirement
-                && event["request"] == worker_of(owner).ticket.request
-                && is_worker_terminal_receipt(&event)
-            {
-                // The accepted shutdown, or ordinary poll after a refused
-                // offer, owns these receipts and all subsequent events.
-                return Ok(());
-            }
             ensure!(status_only(owner, &event), "{changed}");
             let consume = line
                 .len()
@@ -3019,6 +2987,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     eprintln!("{}", server.installation.summary());
     server.service_epoch = Some(service_epoch);
     server.recovery = recovery;
+    server.settle_previous_cleanup();
     // Everything `status` reports is set before the Hub's first snapshot:
     // `status` is answered from it outside the queue, so state set later would
     // change the status without any request (decision `power/desktop-policy-before-first-snapshot`).
@@ -3437,7 +3406,9 @@ fn bounded(error: &anyhow::Error) -> String {
 }
 
 fn bounded_reason(reason: &str) -> String {
-    reason.chars().take(2048).collect()
+    /// Holds a worker's whole reason (`manager::wire_reason`) with its context.
+    const REASON_BYTES: usize = 2048;
+    crate::manager::bounded_text(reason, REASON_BYTES)
 }
 
 #[cfg(test)]
@@ -3894,6 +3865,38 @@ impl Server {
         })
     }
 
+    /// The start-up census found nothing in the service older than this
+    /// manager, so no process of an earlier one is left. A saved requirement
+    /// that only doubted the end of such a process is answered by that; one
+    /// that waits for the user (a restart limit, a wallpaper that failed
+    /// before its first frame) stays (decision `manager/quiesce-refuses-by-fact`).
+    fn settle_previous_cleanup(&mut self) {
+        if self.unclean_owner
+            || !self
+                .service_epoch
+                .as_ref()
+                .is_some_and(service_recovery::Epoch::previous_processes_gone)
+        {
+            return;
+        }
+        for (name, output) in &mut self.state.outputs {
+            if !output.recovery_required.as_ref().is_some_and(|problem| {
+                matches!(
+                    problem.code,
+                    ProblemCode::CleanupUnconfirmed | ProblemCode::ObservationFailed
+                )
+            }) {
+                continue;
+            }
+            eprintln!(
+                "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
+            );
+            output.clear_recovery();
+            self.saved_output_recovery.remove(name);
+            self.store_owed = true;
+        }
+    }
+
     /// Applies this boot's saved desired state through the ordinary command
     /// path on an internal connection: only the saved-enabled outputs start
     /// (`saved_intent_decision`, or the recovered epoch's exactly-once
@@ -4012,16 +4015,23 @@ impl Server {
                 .outputs
                 .iter()
                 .filter_map(|(name, output)| {
-                    Self::persistable_recovery_requirement(output)
+                    self.persistable_recovery_requirement(name, output)
                         .map(|problem| (name.clone(), problem.clone()))
                 })
                 .collect(),
         );
     }
 
-    fn persistable_recovery_requirement(
-        output: &crate::manager::Output,
-    ) -> Option<&wlr_control::protocol::Problem> {
+    /// The requirement the next manager keeps. One whose automatic restart
+    /// still waits needs nobody: the next start is that restart.
+    fn persistable_recovery_requirement<'a>(
+        &self,
+        name: &str,
+        output: &'a crate::manager::Output,
+    ) -> Option<&'a wlr_control::protocol::Problem> {
+        if self.recovery.retry_pending(name) {
+            return None;
+        }
         output.recovery_required.as_ref().filter(|problem| {
             output.group_cleanup_ticket.is_none()
                 && output.stale_cleanup_ticket.is_none()
@@ -4044,7 +4054,7 @@ impl Server {
                     match &self.stop_output_recovery {
                         Some(required) => required.get(name),
                         None if self.saved_output_recovery.contains(name) => {
-                            Self::persistable_recovery_requirement(output)
+                            self.persistable_recovery_requirement(name, output)
                         }
                         None => None,
                     }
@@ -4236,7 +4246,7 @@ impl Server {
     ) -> Result<()> {
         // Only restore_intent constructs this origin (decision
         // `manager/serve-starts-saved-intent`).
-        let (restore, startup_subset) = if let ManagerCommand::Apply {
+        let (restore, startup_subset, held) = if let ManagerCommand::Apply {
             config,
             origin: ApplyOrigin::Restore,
             ..
@@ -4257,11 +4267,17 @@ impl Server {
             };
             match decision {
                 service_recovery::StartupApply::Hold => return conn.finish(self),
-                service_recovery::StartupApply::Subset(enabled) => (true, Some(enabled)),
-                service_recovery::StartupApply::Ordinary => (true, None),
+                service_recovery::StartupApply::Subset(enabled) => {
+                    let held = self.held_at_restore(&enabled)?;
+                    (true, Some(enabled), held)
+                }
+                service_recovery::StartupApply::Ordinary => {
+                    let all = self.desired.keys().cloned().collect();
+                    (true, None, self.held_at_restore(&all)?)
+                }
             }
         } else {
-            (false, None)
+            (false, None, BTreeSet::new())
         };
         if matches!(command, ManagerCommand::Quiesce) {
             return self.accept_quiesce(conn, stop);
@@ -4386,6 +4402,7 @@ impl Server {
             stop,
             &command,
             startup_subset.as_ref(),
+            &held,
             blocked_sound_outputs,
         )? {
             return Ok(());
@@ -4456,9 +4473,7 @@ impl Server {
                     .as_ref()
                     .is_none_or(|enabled| enabled.contains(&assignment.output))
             })
-            // A saved independent recovery requirement holds that output's
-            // launch. Its assignment and enabled intent stay in the Store.
-            .filter(|assignment| !restore || !self.output_requires_recovery(&assignment.output))
+            .filter(|assignment| !held.contains(&assignment.output))
             .collect();
         if restore && assignments.is_empty() {
             return conn.finish(self);
@@ -4799,11 +4814,11 @@ impl Server {
                     continue;
                 }
                 let ticket = self.state.begin(assignment.clone(), Instant::now())?;
-                if let Some(history) = self.recovery.history(&assignment.output) {
+                if let Some(reason) = self.recovery.last_failure(&assignment.output) {
                     self.state.failed(
                         &assignment.output,
                         wlr_control::protocol::ProblemCode::ProcessExited,
-                        &history,
+                        &reason,
                     )?;
                 }
                 if let Err(error) = self.spawn_output_candidate(&assignment, ticket) {
@@ -4873,6 +4888,72 @@ impl Server {
         self.settle_transactions();
     }
 
+    /// Whether `assignment` can be shown here at all: its project and preset
+    /// resolve, the installation has the helpers of its kind, and it takes the
+    /// assignment's rate and placement. Independent of what runs now.
+    fn check_content(&self, assignment: &Assignment) -> Result<wlr_content::ProjectKind> {
+        let resolved = crate::project_selection::resolve_assignment(assignment).context(
+            control::Refusal::new(
+                ErrorCode::PreflightFailed,
+                "manager selected project preflight",
+            ),
+        )?;
+        let metadata = resolved.project();
+        // A rate the project cannot play is refused, never dropped or clamped
+        // (also when only the project changed and the rate was kept).
+        crate::playback_rate::check(assignment.rate(), metadata.kind()).map_err(|error| {
+            anyhow::Error::new(control::Refusal::new(
+                ErrorCode::InvalidRequest,
+                format!("output {}: {error}", assignment.output),
+            ))
+        })?;
+        // Scene and Web need the installation's helpers (decision `packaging/untrusted-path-type-unavailable`).
+        self.installation.check(metadata.kind()).map_err(|why| {
+            anyhow::Error::new(control::Refusal::new(
+                ErrorCode::PreflightFailed,
+                install::Installation::refusal(metadata.kind(), &why),
+            ))
+        })?;
+        // A placement the project cannot show is refused, never dropped
+        // (also when only the project changed and the placement was kept).
+        crate::placement::check(&assignment.fit, assignment.position, metadata.kind()).map_err(
+            |error| {
+                anyhow::Error::new(control::Refusal::new(
+                    ErrorCode::InvalidRequest,
+                    format!("output {}: {error}", assignment.output),
+                ))
+            },
+        )?;
+        Ok(metadata.kind())
+    }
+
+    /// The outputs among `enabled` whose launch the start-up restore holds:
+    /// one with a saved recovery requirement, and one whose wallpaper cannot
+    /// be shown now (an unsubscribed project, a preset without its base). The
+    /// latter gets its own failure. Every assignment and its enabled intent
+    /// stay in the Store, and the other outputs start (decision
+    /// `manager/restore-per-output`).
+    fn held_at_restore(&mut self, enabled: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let mut held = BTreeSet::new();
+        for name in enabled {
+            if !self.output_requires_recovery(name) {
+                let Some(assignment) = self.desired.get(name) else {
+                    continue;
+                };
+                let Err(error) = self.check_content(assignment) else {
+                    continue;
+                };
+                let reason = bounded(&error);
+                eprintln!("manager output {name}: not started: {reason}");
+                self.state
+                    .failed(name, ProblemCode::RestoreFailed, &reason)?;
+                self.store_owed = true;
+            }
+            held.insert(name.clone());
+        }
+        Ok(held)
+    }
+
     /// Checks one independent assignment before an `apply`, `start` or
     /// `recover` offer: no incompatible launch or transaction holds the
     /// output, the project resolves for a background, and recovery is not
@@ -4924,38 +5005,7 @@ impl Server {
                 "output has a pending transaction; stop it before replacing"
             )
         );
-        let resolved = crate::project_selection::resolve_assignment(assignment).context(
-            control::Refusal::new(
-                ErrorCode::PreflightFailed,
-                "manager selected project preflight",
-            ),
-        )?;
-        let metadata = resolved.project();
-        // A rate the project cannot play is refused, never dropped or clamped
-        // (also when only the project changed and the rate was kept).
-        crate::playback_rate::check(assignment.rate(), metadata.kind()).map_err(|error| {
-            anyhow::Error::new(control::Refusal::new(
-                ErrorCode::InvalidRequest,
-                format!("output {}: {error}", assignment.output),
-            ))
-        })?;
-        // Scene and Web need the installation's helpers (decision `packaging/untrusted-path-type-unavailable`).
-        self.installation.check(metadata.kind()).map_err(|why| {
-            anyhow::Error::new(control::Refusal::new(
-                ErrorCode::PreflightFailed,
-                install::Installation::refusal(metadata.kind(), &why),
-            ))
-        })?;
-        // A placement the project cannot show is refused, never dropped
-        // (also when only the project changed and the placement was kept).
-        crate::placement::check(&assignment.fit, assignment.position, metadata.kind()).map_err(
-            |error| {
-                anyhow::Error::new(control::Refusal::new(
-                    ErrorCode::InvalidRequest,
-                    format!("output {}: {error}", assignment.output),
-                ))
-            },
-        )?;
+        let kind = self.check_content(assignment)?;
         // `renewed`: a new intent for the output, which clears its recovery
         // requirement like `recover` (`Server::commit_desired`).
         if activation != Activation::Recover && !renewed {
@@ -4970,7 +5020,7 @@ impl Server {
                     || (activation == Activation::Apply
                         && self.recovery.can_defer(&assignment.output)
                         && matches!(
-                            metadata.kind(),
+                            kind,
                             wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Video
                         ))
                     || self
@@ -5025,159 +5075,18 @@ impl Server {
         Ok(failures)
     }
 
-    fn refresh_quiesce_workers(&mut self, shared: bool) -> Result<()> {
-        const ACTIVE_CHANGED: &str = "active worker changed before quiesce acceptance";
-        let names: Vec<_> = self.active.keys().cloned().collect();
-        for name in names {
-            if !shared
-                && self.active.get(&name).is_some_and(|worker| {
-                    worker.stage == Stage::Retiring || worker.failed_or_finished()
-                })
-            {
-                continue;
-            }
-            let Some(mut worker) = self.active.remove(&name) else {
-                continue;
-            };
-            let refreshed = refresh_quiesce_events_with_retirement(
-                &mut worker,
-                |worker| worker,
-                |worker, event| {
-                    event["request"] == worker.ticket.request
-                        && (video_without_audio(event)
-                            || matches!(
-                                event["event"].as_str(),
-                                Some(
-                                    // Its output went away as the service stops.
-                                    "waiting-for-output"
-                                        | "frame-stats"
-                                        | "frame-interval"
-                                        | "audio-analysis"
-                                        | "playback-rate"
-                                        | "pointer-input"
-                                        | "desktop-stacking"
-                                        | "property"
-                                )
-                            ))
-                },
-                |worker, event| {
-                    self.active_worker_event(&name, worker, &event)
-                        .context(ACTIVE_CHANGED)
-                },
-                ACTIVE_CHANGED,
-                !shared,
-            );
-            self.active.insert(name, worker);
-            refreshed?;
-        }
-        for worker in self.candidates.values_mut() {
-            if !shared && worker.failed_or_finished() {
-                continue;
-            }
-            // Refusal must not consume a live candidate's Configure/Prepared:
-            // ordinary poll still owns those transitions after this request.
-            let mut byte = [0];
-            let pending = match rustix::net::recv(
-                &worker.stream,
-                &mut byte,
-                rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
-            ) {
-                Ok((count, _)) => Some(count),
-                Err(rustix::io::Errno::AGAIN) => None,
-                Err(error) => return Err(error.into()),
-            };
-            if worker.owned.try_wait()?.is_some() || pending == Some(0) {
-                apply_worker_events(worker, record_retirement)?;
-            }
-            ensure!(
-                pending.is_none()
-                    && worker.input.is_empty()
-                    && !worker.closed
-                    && worker.exit.is_none(),
-                "candidate worker changed before quiesce acceptance"
-            );
-        }
-        Ok(())
-    }
-
-    /// The candidate waits for its output with the assignment the saved intent
-    /// holds: the next start launches it again. This is no cleanup receipt:
-    /// shutdown still owns the process and awaits its terminal proof, even if
-    /// the output returns meanwhile.
-    fn candidate_waits_with_intent(&self, name: &str, worker: &Worker) -> bool {
-        worker.waits_for_output()
-            && self.enabled.contains(name)
-            && self
-                .state
-                .outputs
-                .get(name)
-                .and_then(|output| output.slot(worker.ticket))
-                .is_some_and(|slot| {
-                    slot.awaits_output() && self.desired.get(name) == Some(&slot.assignment)
-                })
-    }
-
     /// The compositor is starting again; every launch waits for it.
     pub(crate) fn compositor_away(&self) -> bool {
         self.output_source.display == output_registry::Display::CompositorAway
     }
 
-    /// The owed launch waits for a monitor, or for a compositor to show any:
-    /// it stays owed as long as that takes, and the next start launches the
-    /// same saved intent.
-    fn launch_waits_for_output(&self, launch: &group_runtime::Launch) -> bool {
-        if self.compositor_away() {
-            return true;
-        }
-        match launch {
-            // Its process is there already, next to the one it replaces.
-            group_runtime::Launch::Output(name) => self
-                .candidates
-                .get(name)
-                .is_some_and(|worker| self.candidate_waits_with_intent(name, worker)),
-            group_runtime::Launch::Group(id) => self.group_launch_waits_for_outputs(id),
-        }
-    }
-
     fn shared_quiesce_state(&self) -> Result<Option<Value>> {
-        // Nothing owned (every process, scope and audio actor proven retired):
-        // a failed group, its restart backoff or exhausted limit and a
-        // manager error leave nothing to retire, so the service stops as a
-        // clean quiesce (decision `groups/execstop-dead-shared-clean-quiesce`). The next start is an ordinary start of
-        // the saved intent, as `systemctl restart` always was.
-        let idle = self.owns_nothing();
+        self.quiesce_can_certify()?;
         // Make-before-break candidates before `RetiringOld` are aborted once
-        // the quiesce is accepted (decision `shared/group-candidate-generation-scope`):
-        // their scope and the launch they owe do not refuse it.
-        let aborting = self.quiesce_abortable_candidates();
-        let aborting_requests: Vec<u64> = aborting.iter().map(|(_, request)| *request).collect();
-        let launches_settled = self.launches.iter().all(|launch| {
-            self.launch_waits_for_output(launch)
-                || matches!(launch, group_runtime::Launch::Group(id)
-                    if aborting.iter().any(|(candidate, _)| candidate == id))
-        });
-        // Independent outputs next to groups: stably active, or waiting for
-        // their output, as in the independent quiesce.
-        let independent_settled = self.active.values().all(|worker| {
-            (worker.stage == Stage::Active || worker.waits_for_output())
-                && worker.exit.is_none()
-                && worker.clean.is_none()
-                && worker.stop_error.is_none()
-        }) && self
-            .candidates
-            .iter()
-            .all(|(name, worker)| self.candidate_waits_with_intent(name, worker));
+        // the quiesce is accepted (decision `shared/group-candidate-generation-scope`).
         ensure!(
-            !self.unclean_owner
-                && !self.uncertain
-                && self.quarantine.is_empty()
-                && independent_settled
-                && launches_settled
-                && !self.group_candidate_committing()
-                && (idle
-                    || (self.last_error.is_none()
-                        && !self.recovery.unfinished_besides(&aborting_requests)
-                        && self.shared_outputs_quiesce_settled())),
+            !self.group_candidate_committing()
+                && (self.owns_nothing() || self.shared_outputs_quiesce_settled()),
             "Shared state is not settled for service quiesce"
         );
         ensure!(
@@ -5237,86 +5146,52 @@ impl Server {
     }
     /// The code of a refused quiesce readiness check (decision `protocol/quiesce-refusal-codes`):
     /// `durability-uncertain` while the Store is uncertain, `recovery-required`
-    /// while an error or unfinished owned work needs `recover`, otherwise
+    /// while cleanup of an earlier manager or generation is unproven, otherwise
     /// `pending-transaction` (work in progress; retry after it settles).
-    fn quiesce_not_ready(&self, shared: bool, error: anyhow::Error) -> anyhow::Error {
+    fn quiesce_not_ready(&self, error: anyhow::Error) -> anyhow::Error {
         let code = if self.uncertain {
             ErrorCode::DurabilityUncertain
-        } else if self.last_error.is_some()
-            || self.unclean_owner
-            || (shared && self.recovery.unfinished())
-        {
+        } else if self.unclean_owner || self.recovery.shutdown_unclean() {
             ErrorCode::RecoveryRequired
         } else {
             ErrorCode::PendingTransaction
         };
         control::refuse_as(code, error)
     }
-    /// Refreshes the workers and reads the state a quiesce would save.
+    /// What the shutdown behind a quiesce cannot make good: the outcome of an
+    /// earlier write, the processes of an earlier manager and a generation
+    /// released without proof of its end. Everything this
+    /// manager owns is stopped by that shutdown, which certifies only proven
+    /// cleanup (decision `manager/quiesce-refuses-by-fact`). So neither
+    /// `recovery-required`, a restart backoff, an owed launch or `last_error`
+    /// refuses a quiesce, nor does an independent process at any stage.
+    fn quiesce_can_certify(&self) -> Result<()> {
+        ensure!(
+            !self.unclean_owner && !self.uncertain && !self.recovery.shutdown_unclean(),
+            "manager requires recovery before quiesce"
+        );
+        Ok(())
+    }
+    /// Refreshes the Shared roots and reads the state a quiesce would save.
     fn quiesce_ready(&mut self, shared: bool) -> Result<Option<Value>> {
         let ready = (|| {
             if shared {
                 self.refresh_shared_quiesce()?;
             }
-            self.refresh_quiesce_workers(shared)?;
             if shared {
                 self.shared_quiesce_state()
             } else {
                 self.quiesce_state()
             }
         })();
-        ready.map_err(|error| self.quiesce_not_ready(shared, error))
+        ready.map_err(|error| self.quiesce_not_ready(error))
     }
     fn quiesce_state(&self) -> Result<Option<Value>> {
         ensure!(
             self.shared_desired.is_none(),
             "Shared state requires service quiesce"
         );
-        // `last_error` is the manager fault. Output failures live on each output.
-        ensure!(
-            !self.unclean_owner && !self.uncertain && self.last_error.is_none(),
-            "manager requires recovery before quiesce"
-        );
-        for (name, worker) in &self.candidates {
-            ensure!(
-                worker.failed_or_finished() || self.candidate_waits_with_intent(name, worker),
-                "manager has unfinished owned work"
-            );
-        }
-        let failed_output = |name: &str| {
-            self.output_requires_recovery(name)
-                || self
-                    .recovery
-                    .episode(name)
-                    .is_some_and(|episode| episode.retry_pending() || episode.awaits_recover())
-                || self
-                    .active
-                    .get(name)
-                    .is_some_and(Worker::failed_or_finished)
-                || self
-                    .candidates
-                    .get(name)
-                    .is_some_and(Worker::failed_or_finished)
-                || self
-                    .quarantine
-                    .iter()
-                    .any(|worker| worker.output == name && worker.failed_or_finished())
-        };
-        ensure!(
-            self.state.outputs.iter().all(|(name, output)| {
-                output.pending.is_none()
-                    || self.candidates.contains_key(name)
-                    || failed_output(name)
-            }) && self.launches.iter().all(|launch| {
-                self.launch_waits_for_output(launch)
-                    || matches!(launch, group_runtime::Launch::Output(name) if failed_output(name))
-            }) && self.active.values().all(|worker| matches!(
-                worker.stage,
-                Stage::Active | Stage::Retiring
-            ) || worker.waits_for_output()
-                || worker.failed_or_finished()),
-            "manager has unfinished owned work"
-        );
+        self.quiesce_can_certify()?;
         let saved = self
             .store
             .read()?

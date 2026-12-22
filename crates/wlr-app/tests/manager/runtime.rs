@@ -2323,8 +2323,7 @@ fn receipt_ok_false_after_sigterm_with_empty_scope_is_clean() {
             failure
         );
         if fenced && exit_code != 0 {
-            let history: Value = serde_json::from_str(failure).unwrap();
-            let receipt = &history["receipts"][0];
+            let receipt = retirement_receipt(server, "A");
             assert_eq!(receipt["clean_receipt"], true);
             assert_eq!(receipt["root_exit"], WorkerExit::Code(exit_code).value());
         }
@@ -2350,13 +2349,9 @@ fn scoped_worker_without_receipt_after_sigterm_is_clean_when_scope_empty() {
     assert!(server.owns_nothing());
     let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(saved["runtime_active"], false);
-    let history: Value =
-        serde_json::from_str(saved["failures"]["A"]["message"].as_str().unwrap()).unwrap();
-    assert_eq!(history["receipts"][0]["clean_receipt"], Value::Null);
-    assert_eq!(
-        history["receipts"][0]["root_exit"],
-        WorkerExit::Code(1).value()
-    );
+    let receipt = retirement_receipt(server, "A");
+    assert_eq!(receipt["clean_receipt"], Value::Null);
+    assert_eq!(receipt["root_exit"], WorkerExit::Code(1).value());
 }
 
 #[cfg(target_os = "linux")]
@@ -2401,9 +2396,8 @@ fn worker_signal_exit_with_proven_cleanup_is_clean() {
         assert_eq!(saved["runtime_active"], false);
         let failure = saved["failures"]["A"]["message"].as_str().unwrap();
         if fenced {
-            let history: Value = serde_json::from_str(failure).unwrap();
             assert_eq!(
-                history["receipts"][0]["root_exit"]["signal"],
+                retirement_receipt(server, "A")["root_exit"]["signal"],
                 rustix::process::Signal::USR1.as_raw()
             );
         } else {
@@ -2453,10 +2447,9 @@ fn failed_output_with_live_worker_terminates_clean() {
             failure
         );
         if fenced {
-            let history: Value = serde_json::from_str(failure).unwrap();
             // This receipt is written only after the manager observed Worker.exit.
             assert_eq!(
-                history["receipts"][0]["root_exit"],
+                retirement_receipt(&fixture.server, "A")["root_exit"],
                 WorkerExit::Code(3).value()
             );
         }
@@ -2485,8 +2478,7 @@ fn failed_output_worker_past_deadline_is_unclean() {
     assert_eq!(saved["runtime_active"], true);
     let failure = saved["failures"]["A"]["message"].as_str().unwrap();
     assert!(failure.contains(CONTROLLED_OUTPUT_FAILURE), "{failure}");
-    let history: Value = serde_json::from_str(failure).unwrap();
-    let receipt = &history["receipts"][0];
+    let receipt = retirement_receipt(&fixture.server, "A");
     assert_eq!(receipt["clean_receipt"], false);
     assert_eq!(receipt["root_exit"]["kind"], "signal");
     assert_eq!(
@@ -3839,10 +3831,7 @@ fn poll_worker_end(fixture: &mut Fixture, recovery_first: bool, empty_scope: Opt
         "enabled": saved["enabled"],
     });
     if let Some((request, identity)) = scope {
-        let message = outcome["failures"]["A"]["message"].as_str().unwrap();
-        let mut history: Value = serde_json::from_str(message).unwrap();
-        assert_eq!(history["receipts"].as_array().unwrap().len(), 1);
-        let receipt = &mut history["receipts"][0];
+        let mut receipt = retirement_receipt(&fixture.server, "A");
         assert_eq!(receipt["kind"], "scope-extinct");
         assert_eq!(receipt["request"], request);
         assert!(receipt["clean_receipt"].is_null());
@@ -3851,7 +3840,7 @@ fn poll_worker_end(fixture: &mut Fixture, recovery_first: bool, empty_scope: Opt
         // Each run owns a different directory. Check the actual identity
         // above, then compare the remaining bytes of the projected Store.
         receipt["scope"] = Value::Null;
-        outcome["failures"]["A"]["message"] = json!(history.to_string());
+        outcome["receipt"] = receipt;
     }
     outcome
 }
@@ -3998,12 +3987,14 @@ fn active_without_clean_receipt_saves_the_same_outcome_in_both_poll_orders() {
             );
             assert_eq!(outcome["enabled"], json!([]));
             assert_eq!(outcome["failures"]["A"]["code"], "cleanup-unconfirmed");
-            assert!(
-                outcome["failures"]["A"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains(r#""code":3"#)
-            );
+            // The reason the generation was closed with, once it is retired.
+            let expected = if scope_empty {
+                "retirement requested"
+            } else {
+                r#""code":3"#
+            };
+            let message = outcome["failures"]["A"]["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{message}");
             let bytes = serde_json::to_vec(&outcome).unwrap();
             if let Some(expected) = &poll_first {
                 assert_eq!(
@@ -4120,19 +4111,14 @@ fn assert_saved_retirement_observation<'a>(server: &'a Server, reason: &str) -> 
         .expect("retirement failure was lost");
     assert_eq!(failure.code, ProblemCode::ProcessExited);
     let message = failure.message.as_deref().unwrap();
-    let scope_history = serde_json::from_str::<Value>(message).ok();
-    let observation = scope_history
-        .as_ref()
-        .and_then(|history| history["worker_failure"].as_str())
-        .unwrap_or(message);
-    assert!(observation.starts_with(reason), "{message}");
+    assert!(message.starts_with(reason), "{message}");
     for detail in [
         r#""code":0"#,
         "clean_retirement=Some(true)",
         "stop_observation_error=worker receipt request mismatch",
         "first_error=worker receipt request mismatch",
     ] {
-        assert!(observation.contains(detail), "{message}");
+        assert!(message.contains(detail), "{message}");
     }
     let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(saved["failures"]["A"]["message"], message);
@@ -4307,11 +4293,10 @@ fn scope_history_keeps_quarantine_observation_after_clean_exit() {
     server.poll_workers().unwrap();
     assert!(server.quarantine.is_empty());
     assert!(!server.runtime_active());
-    let diagnostic =
-        assert_saved_retirement_observation(server, "owned worker failed during retirement");
-    let history: Value = serde_json::from_str(diagnostic).unwrap();
-    assert_eq!(history["receipts"][0]["kind"], "scope-extinct");
-    assert_eq!(history["receipts"][0]["clean_receipt"], true);
+    assert_saved_retirement_observation(server, "owned worker failed during retirement");
+    let receipt = retirement_receipt(server, "A");
+    assert_eq!(receipt["kind"], "scope-extinct");
+    assert_eq!(receipt["clean_receipt"], true);
 }
 
 #[test]
@@ -4495,7 +4480,7 @@ fn package_quiesce_preserves_history_order_failures_and_disabled_outputs() {
 }
 
 #[test]
-fn package_quiesce_refuses_manager_errors_and_healthy_pending_changes_before_offer() {
+fn quiesce_refuses_only_what_a_shutdown_cannot_prove() {
     let mut fixture = Fixture::new();
     assert!(fixture.server.quiesce_state().unwrap().is_none());
     fixture.server.uncertain = true;
@@ -4505,18 +4490,18 @@ fn package_quiesce_refuses_manager_errors_and_healthy_pending_changes_before_off
         wlr_control::protocol::ProblemCode::InternalError,
         "write failed",
     ));
-    assert!(fixture.server.quiesce_state().is_err());
-    fixture.server.last_error = None;
+    assert!(
+        fixture.server.quiesce_state().is_ok(),
+        "a diagnostic holds nothing"
+    );
     fixture.server.unclean_owner = true;
     assert!(fixture.server.quiesce_state().is_err());
     fixture.server.unclean_owner = false;
-    let assignment = fixture.assignment("A");
-    fixture
-        .server
-        .state
-        .begin(assignment, Instant::now())
-        .unwrap();
-    assert!(fixture.server.quiesce_state().is_err());
+    fixture.server.recovery.mark_shutdown_unclean();
+    assert!(
+        fixture.server.quiesce_state().is_err(),
+        "a generation was released without proof of its end"
+    );
 }
 
 fn accept_independent_quiesce(server: &mut Server) {
@@ -4570,7 +4555,7 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
         .state
         .cleanup_refused(
             "A",
-            ProblemCode::CleanupUnconfirmed,
+            ProblemCode::RestartExhausted,
             "explicit recovery needed",
         )
         .unwrap();
@@ -4580,15 +4565,12 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
         .unwrap();
     let last_failure = server.state.outputs["A"].last_failure.clone().unwrap();
     let recovery_required = server.state.outputs["A"].recovery_required.clone().unwrap();
-    server.recovery.test_retired("A", Instant::now());
-    assert!(server.recovery.retry_pending("A"));
     assert!(server.owns_nothing());
 
     accept_independent_quiesce(server);
     server
         .terminate(None, &wlr_platform::StopToken::default())
         .unwrap();
-    assert!(!server.recovery.retry_pending("A"));
     let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(saved["revision"], before["revision"].as_u64().unwrap() + 1);
     assert_eq!(saved["runtime_active"], false);
@@ -4622,6 +4604,68 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
     next.persist(None, false).unwrap();
     let rewritten = recovery_state(&next.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(rewritten["failures"], saved["failures"]);
+}
+
+/// What a new service can answer itself does not survive the old one: a
+/// doubt about the end of a process, and a requirement whose automatic
+/// restart was only waiting. A restart limit still waits for the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
+    use wlr_control::protocol::ProblemCode;
+
+    for attested in [true, false] {
+        let mut fixture = Fixture::new();
+        let assignments: Vec<_> = ["A", "B", "C"]
+            .map(|name| fixture.scene_assignment(name))
+            .into();
+        fixture.install(assignments);
+        let server = &mut fixture.server;
+        server.enabled = ["A", "B", "C"].map(String::from).into();
+        for (name, code) in [
+            ("A", ProblemCode::CleanupUnconfirmed),
+            ("B", ProblemCode::RestartExhausted),
+            ("C", ProblemCode::ProcessExited),
+        ] {
+            server
+                .state
+                .cleanup_refused(name, code, "before the stop")
+                .unwrap();
+        }
+        server.recovery.test_retired("C", Instant::now());
+        assert!(server.recovery.retry_pending("C"));
+        accept_independent_quiesce(server);
+        server
+            .terminate(None, &wlr_platform::StopToken::default())
+            .unwrap();
+
+        let directory = server.directory.clone();
+        let spare = fixture.root.join("spare-restore");
+        let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+        drop(std::mem::replace(&mut fixture.server, placeholder));
+        let store = Store::reopen(&directory).unwrap();
+        let epoch = attested
+            .then(|| service_recovery::synthetic_bootstrap(&store, &directory, 100).unwrap());
+        let mut next = Server::restore(store, &directory, false).unwrap();
+        next.service_epoch = epoch;
+        next.settle_previous_cleanup();
+        let required = |name: &str| {
+            next.state.outputs[name]
+                .recovery_required
+                .as_ref()
+                .map(|problem| problem.code.clone())
+        };
+        assert_eq!(
+            required("A"),
+            (!attested).then_some(ProblemCode::CleanupUnconfirmed),
+            "without the census nobody proved the old process gone"
+        );
+        assert_eq!(required("B"), Some(ProblemCode::RestartExhausted));
+        assert_eq!(required("C"), None);
+        for name in ["A", "B", "C"] {
+            assert!(next.state.outputs[name].last_failure.is_some(), "{name}");
+        }
+    }
 }
 
 /// The final SIGTERM write carries a recovery requirement recorded before
@@ -5453,19 +5497,22 @@ fn quiesce_stops_live_failed_worker_and_certifies() {
         let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
         assert_eq!(saved["runtime_active"], false);
         assert_eq!(saved["revision"], revision + 1);
+        // With its scope the output was about to restart by itself: the next
+        // start is that restart. Without one it waits for the user.
         assert_eq!(
             saved["failures"]["A"]["recovery_required"]["message"],
-            failure
+            json!((!fenced).then_some(failure))
         );
         let diagnostic = saved["failures"]["A"]["message"].as_str().unwrap();
         assert!(diagnostic.contains(failure), "{diagnostic}");
         if fenced {
-            let history: Value = serde_json::from_str(diagnostic).unwrap();
             assert_eq!(
-                history["receipts"][0]["root_exit"],
-                WorkerExit::Code(3).value()
+                diagnostic, failure,
+                "the process's own reason, nothing else"
             );
-            assert!(history["receipts"][0]["clean_receipt"].is_null());
+            let receipt = retirement_receipt(server, "A");
+            assert_eq!(receipt["root_exit"], WorkerExit::Code(3).value());
+            assert!(receipt["clean_receipt"].is_null());
             assert!(
                 !fixture
                     .root
@@ -7242,49 +7289,80 @@ fn closed_recovery_worker_records_retirement_after_malformed_event() {
     assert_eq!(worker.error.as_deref(), Some(parse_error.as_str()));
 }
 
-// не запускался
-#[test]
-fn refresh_quiesce_workers_records_active_frame_stats_and_leaves_retirement_unread() {
-    let mut fixture = Fixture::new();
-    let (worker, mut peer) = fixture.cpu_worker("A");
-    let request = worker.ticket.request;
-    fixture.server.active.insert("A".into(), worker);
-    let stats = json!({"event":"frame-stats","request":request,
-        "fps_tenths":599,"discarded_tenths":null,"source":"commit"});
-    let receipt = json!({"event":"retired","request":request,"clean":true,"ok":true,"error":null});
-
-    send(&mut peer, &stats).unwrap();
-    fixture.server.refresh_quiesce_workers(false).unwrap();
-    assert_eq!(
-        fixture.server.active["A"].frame_stats,
-        Some(crate::manager::frame_stats_from(&stats).unwrap())
-    );
-
-    send(&mut peer, &receipt).unwrap();
-    fixture.server.refresh_quiesce_workers(false).unwrap();
-    let error = fixture.server.refresh_quiesce_workers(true).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "active worker changed before quiesce acceptance"
-    );
-    let worker = fixture.server.active.get_mut("A").unwrap();
-    assert!(worker.clean.is_none());
-    assert_eq!(worker.events().unwrap(), vec![receipt]);
+/// The only retirement receipt of `name`, from the diagnostics.
+fn retirement_receipt(server: &Server, name: &str) -> Value {
+    let status = server.recovery.status();
+    let episode = status["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|episode| episode["output"] == name)
+        .expect("an episode of the output");
+    let history = episode["history"].as_array().unwrap();
+    assert_eq!(history.len(), 1, "{episode}");
+    history[0].clone()
 }
 
-// не запускался
+/// The reason a process gives reaches the status, the Store and the receipt
+/// whole: it was cut to 64 characters inside a JSON of receipts.
+#[cfg(target_os = "linux")]
 #[test]
-fn refresh_quiesce_workers_preserves_active_handler_failure_for_poll() {
+fn the_reason_of_a_crash_is_kept_whole() {
+    let reason = format!(
+        "GPU initialization failed: no suitable graphics adapter found; {}",
+        "é".repeat(400)
+    );
     let mut fixture = Fixture::new();
-    let (worker, mut peer) = fixture.cpu_worker("A");
-    let request = worker.ticket.request;
-    fixture.server.active.insert("A".into(), worker);
-    let bad_interval = json!({"event":"frame-interval","request":request,"interval_ns":0});
-    send(&mut peer, &bad_interval).unwrap();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment]);
+    let (mut worker, peer) = fixture.failing_worker("A");
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    server
+        .recovery
+        .test_hold_removable_generation("A", worker.ticket, &fixture.root);
+    worker.owned.request_stop().unwrap();
+    wait_for_cpu_worker_exit(&mut worker);
+    worker.exit = None;
+    server.active.insert("A".into(), worker);
+    let mut peer = peer;
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":1,"clean":false,"ok":false,"error":reason}),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.recovery.last_failure("A").is_none() {
+        assert!(Instant::now() < deadline, "the generation did not retire");
+        let _ = server.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let status = server.wire_status(&mut Default::default());
+    let output = &status.outputs[0];
+    let shown = output.last_failure.as_ref().unwrap();
+    assert_eq!(shown.message.as_deref(), Some(reason.as_str()));
+    let recovery = output
+        .recovery
+        .as_ref()
+        .unwrap()
+        .message
+        .as_deref()
+        .unwrap();
+    assert!(recovery.contains(&reason), "{recovery}");
+    assert_eq!(retirement_receipt(server, "A")["failure"], reason);
+    let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(saved["failures"]["A"]["message"], reason);
+}
 
-    assert!(fixture.server.refresh_quiesce_workers(false).is_err());
-    let worker = fixture.server.active.get_mut("A").unwrap();
-    assert_eq!(worker.events().unwrap(), vec![bad_interval]);
+#[test]
+fn a_cut_reason_ends_between_characters_with_a_mark() {
+    assert_eq!(crate::manager::bounded_text("éé", 4), "éé");
+    assert_eq!(crate::manager::bounded_text("ééé", 5), "é…");
+    let long = "é".repeat(4096);
+    let problem = crate::manager::problem(ProblemCode::ProcessExited, &long);
+    let message = problem.message.unwrap();
+    assert!(message.len() <= wlr_control::protocol::MAX_PROBLEM_MESSAGE_BYTES);
+    assert!(message.ends_with("é…"));
 }
 
 fn settled_quiesce_fixture() -> (Fixture, UnixStream, UnixStream) {
@@ -7350,125 +7428,32 @@ fn settled_quiesce_fixture() -> (Fixture, UnixStream, UnixStream) {
     (fixture, active_peer, absent_peer)
 }
 
+/// An independent process is stopped at whatever stage it is, and the
+/// certificate follows the proof of its end alone (decision
+/// `manager/quiesce-refuses-by-fact`). What it reports meanwhile grants
+/// nothing: the saved intent is the next start's.
 #[test]
-fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
-    for boundary in ["before-offer", "before-accept", "exited"] {
-        let (mut fixture, _active_peer, mut absent_peer) = settled_quiesce_fixture();
-        let original = fixture.server.store.read().unwrap().unwrap();
-        let request = fixture.server.candidates["B"].ticket.request;
-        let configuring = json!({"event":"configuring","request":request,"sequence":1});
-        if boundary == "exited" {
-            send(
-                &mut absent_peer,
-                &json!({"event":"retired","request":request,"clean":true,"ok":true}),
-            )
-            .unwrap();
-            let worker = fixture.server.candidates.get_mut("B").unwrap();
-            worker.owned.request_stop().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while worker.owned.try_wait().unwrap().is_none() {
-                assert!(Instant::now() < deadline, "owned child exit deadline");
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(worker.exit.is_none(), "controller lifetime cache is stale");
-        } else if boundary == "before-offer" {
-            send(&mut absent_peer, &configuring).unwrap();
-        }
-        let (controller, mut client) = UnixStream::pair().unwrap();
-        let event = configuring.clone(); // Independent immutable wire expectation.
-        let peer = thread::spawn(move || {
-            if boundary == "before-accept" {
-                let accept = read_offer(&mut client);
-                send(&mut absent_peer, &event).unwrap();
-                write_frame(&mut client, &accept).unwrap();
-            }
-            absent_peer
-        });
-        let error =
-            dispatch_request(&mut fixture.server, &controller, Request::Quiesce {}).unwrap_err();
-        let _absent_peer = peer.join().unwrap();
-        assert!(error.to_string().contains("candidate worker changed"));
-        assert!(fixture.server.quiesce.is_none());
-        assert_eq!(fixture.server.store.read().unwrap().unwrap(), original);
-        if boundary == "exited" {
-            let worker = &fixture.server.candidates["B"];
-            assert!(worker.exit.unwrap().success());
-            assert_eq!(worker.clean, Some(true), "actual terminal frame retained");
-        } else {
-            // A second request still refuses; neither refresh swallowed the
-            // transition needed by ordinary polling after the refusal.
-            assert!(fixture.server.refresh_quiesce_workers(false).is_err());
-            assert_eq!(
-                fixture
-                    .server
-                    .candidates
-                    .get_mut("B")
-                    .unwrap()
-                    .events()
-                    .unwrap(),
-                vec![configuring]
-            );
-        }
-    }
-    for clean in [true, false] {
+fn quiesce_stops_an_independent_candidate_at_any_stage_by_its_receipt() {
+    let stages = [
+        Stage::Waiting,
+        Stage::Launched,
+        Stage::Content,
+        Stage::Preparing,
+        Stage::Prepared,
+        Stage::Submitted,
+        Stage::RetiringOld,
+        Stage::Confirming,
+        Stage::AudioHandoff,
+    ];
+    for (stage, clean) in stages
+        .into_iter()
+        .map(|stage| (stage, true))
+        .chain([(Stage::Waiting, false), (Stage::Preparing, false)])
+    {
         let (mut fixture, mut active_peer, mut absent_peer) = settled_quiesce_fixture();
         let original = fixture.server.store.read().unwrap().unwrap();
         let saved: Value = serde_json::from_slice(&original).unwrap();
-        assert_eq!(fixture.server.quiesce_state().unwrap(), Some(saved.clone()));
-        let refused = |fixture: &Fixture| {
-            assert!(fixture.server.quiesce_state().is_err());
-            assert!(fixture.server.quiesce.is_none());
-            assert_eq!(fixture.server.store.read().unwrap().unwrap(), original);
-        };
-        for stage in [
-            Stage::Launched,
-            Stage::Content,
-            Stage::Preparing,
-            Stage::Prepared,
-            Stage::Submitted,
-            Stage::Retiring,
-        ] {
-            fixture.server.candidates.get_mut("B").unwrap().stage = stage;
-            refused(&fixture);
-        }
-        fixture.server.candidates.get_mut("B").unwrap().stage = Stage::Waiting;
-        fixture
-            .server
-            .state
-            .outputs
-            .get_mut("B")
-            .unwrap()
-            .pending
-            .as_mut()
-            .unwrap()
-            .ticket
-            .request += 1;
-        refused(&fixture);
-        fixture
-            .server
-            .state
-            .outputs
-            .get_mut("B")
-            .unwrap()
-            .pending
-            .as_mut()
-            .unwrap()
-            .ticket
-            .request -= 1;
-        let original_fps = fixture.server.desired["B"].fps;
-        fixture.server.desired.get_mut("B").unwrap().fps = if original_fps == 24 { 30 } else { 24 };
-        refused(&fixture);
-        fixture.server.desired.get_mut("B").unwrap().fps = original_fps;
-        fixture.server.enabled.remove("B");
-        refused(&fixture);
-        fixture.server.enabled.insert("B".into());
-        let absent = fixture.server.candidates.remove("B").unwrap();
-        fixture.server.quarantine.push(absent);
-        refused(&fixture);
-        let absent = fixture.server.quarantine.pop().unwrap();
-        fixture.server.candidates.insert("B".into(), absent);
-        assert_eq!(fixture.server.quiesce_state().unwrap(), Some(saved.clone()));
-
+        fixture.server.candidates.get_mut("B").unwrap().stage = stage;
         let request = fixture.server.candidates["B"].ticket.request;
         let active_request = fixture.server.active["A"].ticket.request;
         let (controller, mut client) = UnixStream::pair().unwrap();

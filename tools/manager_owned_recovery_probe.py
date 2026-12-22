@@ -111,16 +111,6 @@ def history(status, name, old):
     return receipt
 
 
-def parse_recovery_diagnostic(message, field):
-    require(isinstance(message, str), f"{field} must be a JSON string")
-    try:
-        diagnostic = json.loads(message)
-    except json.JSONDecodeError as error:
-        raise RuntimeError(f"{field} contains invalid JSON: {error}") from error
-    require(isinstance(diagnostic, dict), f"{field} must contain a JSON object")
-    return diagnostic
-
-
 def cgroup(pid):
     values = [line[3:] for line in base.trial.bounded_read(
         Path("/proc") / str(pid) / "cgroup").decode().splitlines() if line.startswith("0::")]
@@ -250,9 +240,9 @@ class OwnedRecoveryProbe(base.Probe):
             require(not current.get("last_failure") and not current.get("recovery"),
                     "untyped intermediate failure; qualification refused")
             return None
-        failure = parse_recovery_diagnostic(current.get("last_failure"), "status diagnostics last_failure")
-        require(failure == {"episode": "unclean-scope-extinction", "failures": 1, "receipts": [receipt]},
-                "retained failure history changed")
+        # The reason the user reads; the receipt itself is only in the diagnostics.
+        failure = current.get("last_failure")
+        require(isinstance(failure, str) and bool(failure), "status has no failure reason")
         persisted = base.read_json(self.state / "manager.json")
         require(isinstance(persisted, dict) and isinstance(persisted.get("failures"), dict),
                 "Store failures must be an object")
@@ -260,10 +250,10 @@ class OwnedRecoveryProbe(base.Probe):
         field = f"Store failures[{self.output!r}]"
         require(isinstance(saved, dict), f"{field} must be a Problem object")
         require(saved.get("code") == "process-exited", f"{field}.code must be process-exited")
-        require(parse_recovery_diagnostic(saved.get("message"), f"{field}.message") == failure,
-                "ScopeExtinct history not present in durable Store")
-        require(self.result.get("recovery_history", failure) == failure, "first recovery history changed")
-        self.result["recovery_history"] = copy.deepcopy(failure)
+        require(saved.get("message") == failure, f"{field}.message is not the reason in the status")
+        require(self.result.get("recovery_history", receipt) == receipt, "first recovery history changed")
+        self.result["recovery_history"] = copy.deepcopy(receipt)
+        self.result["recovery_reason"] = failure
         require(select.select([old["pidfd"]], [], [], 0)[0] and not old["path"].exists(),
                 "ScopeExtinct preceded actual old pidfd exit/scope removal")
         require(not any(item["request"] == old["generation"]["request"]
@@ -338,8 +328,8 @@ class OwnedRecoveryProbe(base.Probe):
             current = row(status, output)
             if current["stage"] == "stopped":
                 base.require_stopped(current, confirmed)
-                failure = parse_recovery_diagnostic(current.get("last_failure"), "status diagnostics last_failure")
-                require(failure == self.result["recovery_history"] and not current.get("recovery"),
+                require(current.get("last_failure") == self.result["recovery_reason"]
+                        and not current.get("recovery"),
                         "Stop lost retained history or has unconfirmed recovery")
                 pin = self.current_stop_pin
                 if (select.select([pin["pidfd"]], [], [], 0)[0] and not pin["path"].exists()

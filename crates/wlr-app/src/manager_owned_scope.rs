@@ -178,6 +178,13 @@ struct ScopeExtinct {
     exit: Option<Value>,
     failure: String,
 }
+/// The end of a generation whose process reported no reason.
+pub(super) const UNREPORTED_END: &str = "generation ended without clean receipt";
+
+/// The reason in a receipt; a generation that reported none still ended.
+fn receipt_failure(failure: Option<&str>) -> String {
+    failure.unwrap_or(UNREPORTED_END).to_owned()
+}
 impl ScopeExtinct {
     fn value(&self) -> Value {
         json!({"kind":"scope-extinct","request":self.request,"output":self.output,"scope":self.identity,"clean_receipt":self.clean,"root_created":self.root_created,"root_exit":self.exit,"failure":self.failure,"orphan_wait":"not-claimed"})
@@ -308,18 +315,14 @@ impl Generation {
             clean: self.clean,
             root_created: self.root_created,
             exit: self.exit.clone(),
-            failure: self
-                .failure
-                .as_deref()
-                .unwrap_or("generation ended without clean receipt")
-                .chars()
-                .take(64)
-                .collect(),
+            failure: receipt_failure(self.failure.as_deref()),
         }))
     }
-    fn close(&mut self, reason: &str, now: Instant) {
-        self.failure
-            .get_or_insert_with(|| reason.chars().take(512).collect());
+    /// The first reason stays; a later one is a consequence.
+    fn close(&mut self, reason: Option<&str>, now: Instant) {
+        if let Some(reason) = reason {
+            self.failure.get_or_insert_with(|| bounded_reason(reason));
+        }
         self.begin_retirement(now);
     }
     fn begin_retirement(&mut self, now: Instant) {
@@ -863,7 +866,10 @@ impl Recovery {
             .get_mut(&ticket.request)
             .expect("just registered group");
         if generation.scope.is_none() {
-            generation.close("shared launch has no held generation scope", Instant::now());
+            generation.close(
+                Some("shared launch has no held generation scope"),
+                Instant::now(),
+            );
             bail!(
                 "shared launch requires an actual held generation scope before audio/bootstrap/child"
             );
@@ -917,7 +923,7 @@ impl Recovery {
     }
     pub(super) fn close(&mut self, ticket: Ticket, reason: &str, now: Instant) {
         if let Some(generation) = self.generations.get_mut(&ticket.request) {
-            generation.close(reason, now);
+            generation.close(Some(reason), now);
         }
     }
     pub(super) fn closed(&self, ticket: Ticket) -> bool {
@@ -945,7 +951,7 @@ impl Recovery {
             }
             if cleanup_only && let Some(reason) = worker.shutdown_failure() {
                 if worker.error.is_some() {
-                    generation.failure = Some(reason.chars().take(512).collect());
+                    generation.failure = Some(bounded_reason(reason));
                 } else {
                     generation.failure.get_or_insert_with(|| reason.into());
                 }
@@ -956,13 +962,7 @@ impl Recovery {
                     Stage::Retiring | Stage::Failed | Stage::CleanupUnconfirmed
                 ) || worker.exit.is_some())
             {
-                generation.close(
-                    worker
-                        .error
-                        .as_deref()
-                        .unwrap_or("owned generation retired"),
-                    Instant::now(),
-                );
+                generation.close(worker.error.as_deref(), Instant::now());
             }
         }
     }
@@ -973,26 +973,14 @@ impl Recovery {
         if generation.role != Role::Ordinary {
             // A candidate's failure is a rejected assignment, a superseded
             // generation's is its own history: neither is the key's episode.
-            generation.close(
-                worker
-                    .error
-                    .as_deref()
-                    .unwrap_or("generation ended unexpectedly"),
-                Instant::now(),
-            );
+            generation.close(worker.error.as_deref(), Instant::now());
             return;
         }
         let current = self.intents.get(&generation.output).copied().unwrap_or(0);
         if generation.intent != current || generation.scope.is_none() {
             return;
         }
-        generation.close(
-            worker
-                .error
-                .as_deref()
-                .unwrap_or("active generation ended unexpectedly"),
-            Instant::now(),
-        );
+        generation.close(worker.error.as_deref(), Instant::now());
         self.episodes
             .entry(generation.output.clone())
             .or_insert_with(|| Episode::new(current, true))
@@ -1049,29 +1037,25 @@ impl Recovery {
             .get(&ticket.request)
             .and_then(|generation| generation.scope.as_ref())
     }
-    /// Also while a group switch is in progress (a candidate or superseded
-    /// generation is held): that is not a settled quiesce.
-    pub(super) fn unfinished(&self) -> bool {
-        self.unfinished_besides(&[])
-    }
-    /// [`Self::unfinished`] apart from the generations `aborting`: make-before-break
-    /// candidates a Shared quiesce aborts once accepted (decision
-    /// `shared/group-candidate-generation-scope`). Their retirement is still
-    /// awaited and proven like any other generation's before the certificate.
-    pub(super) fn unfinished_besides(&self, aborting: &[u64]) -> bool {
-        self.episodes
-            .values()
-            .any(|episode| matches!(episode.phase, RetryPhase::Retiring | RetryPhase::Backoff(_)))
-            || self
-                .generations
-                .iter()
-                .filter(|(request, _)| !aborting.contains(request))
-                .any(|(_, generation)| {
-                    generation.closed
-                        || generation.launch_pending
-                        || generation.partial.is_some()
-                        || generation.role != Role::Ordinary
-                })
+    /// Every held generation of a Shared process is a running root in `roots`
+    /// or one of the candidates `aborting`, which an accepted quiesce stops
+    /// (decision `shared/group-candidate-generation-scope`). Any other still
+    /// retires or launches, and its receipts are not the certificate's.
+    /// Restart episodes hold no process and do not count.
+    pub(super) fn groups_settled(&self, roots: &BTreeSet<u64>, aborting: &[(String, u64)]) -> bool {
+        self.generations
+            .iter()
+            .filter(|(request, generation)| {
+                generation.output.starts_with("@shared:")
+                    && !aborting.iter().any(|(_, candidate)| candidate == *request)
+            })
+            .all(|(request, generation)| {
+                roots.contains(request)
+                    && !generation.closed
+                    && !generation.launch_pending
+                    && generation.partial.is_none()
+                    && generation.role == Role::Ordinary
+            })
     }
     /// Some held generation or episode is being retired: scope emptiness and
     /// the retry of a durable write have no fd, so the loop polls them.
@@ -1086,12 +1070,6 @@ impl Recovery {
                 .episodes
                 .values()
                 .any(|episode| matches!(episode.phase, RetryPhase::Retiring))
-    }
-    /// Every held generation is one of `requests`.
-    pub(super) fn holds_only(&self, requests: &BTreeSet<u64>) -> bool {
-        self.generations
-            .keys()
-            .all(|request| requests.contains(request))
     }
     pub(super) fn has_owners(&self) -> bool {
         !self.generations.is_empty() || self.spares.retiring() || self.parked.retiring()
@@ -1211,7 +1189,7 @@ impl Recovery {
     }
     /// The terminal receipt of a retired candidate or superseded generation
     /// (`clean-scope-retired` or `scope-extinct`); an ordinary generation's
-    /// history is its key's episode ([`Self::history`]).
+    /// history is its key's episode.
     pub(super) fn generation_history(&self, request: u64) -> Option<&Value> {
         self.receipts
             .iter()
@@ -1254,15 +1232,11 @@ impl Recovery {
             generation.output == name && (generation.partial.is_some() || generation.launch_pending)
         })
     }
-    pub(super) fn history(&self, name: &str) -> Option<String> {
-        self.history_value(name).map(|history| history.to_string())
-    }
-    fn history_value(&self, name: &str) -> Option<Value> {
-        self.episodes.get(name).filter(|episode|!episode.history.is_empty()).map(|episode| {
-            // Three compact receipts fit the existing V1 bounded failure field;
-            // a serialized receipt is history, never restart authority.
-            json!({"episode":"unclean-scope-extinction","failures":episode.budget.failures,"receipts":episode.history})
-        })
+    /// Why the last retired generation of `name` ended. Its receipts stay in
+    /// the diagnostics (`owned_recovery.episodes[].history`).
+    pub(super) fn last_failure(&self, name: &str) -> Option<String> {
+        let receipt = self.episodes.get(name)?.history.last()?;
+        receipt["failure"].as_str().map(str::to_owned)
     }
 }
 
@@ -1439,69 +1413,48 @@ impl Server {
         let compositor_lost = proofs
             .iter()
             .any(|proof| self.recovery.generations[&proof.request].compositor_lost);
-        let mut history = self
-            .recovery
-            .history_value(&name)
-            .expect("retirement history");
-        let mut diagnostic = history.to_string();
-        ensure!(
-            diagnostic.len() <= 4096,
-            "scope retirement history exceeds V1 failure bound"
-        );
-        // Run exit handling before adding history. Quarantine retains the
-        // reaped handles until the Store records the proof.
+        // Quarantine retains the reaped handles until the Store records the outcome.
         for proof in &proofs {
             self.retire_independent_worker(proof.request)?;
         }
         if name.starts_with("@shared:") {
-            self.group_scope_history(&name, &diagnostic)?;
+            let reason = proofs
+                .iter()
+                .rev()
+                .find_map(|proof| self.recovery.generations[&proof.request].failure.clone());
+            self.group_scope_failure(&name, reason.as_deref())?;
         } else {
-            // Scope receipts extend the history and keep the exit's failure code.
-            let failure = self
+            // What the process or its stop reported. Without either, the exit
+            // recorded above says more than the receipt does.
+            let reason = proofs.iter().rev().find_map(|proof| {
+                let generation = &self.recovery.generations[&proof.request];
+                generation
+                    .retirement_observation
+                    .as_ref()
+                    .filter(|_| clean_exit(proof.clean, proof.exit.as_ref()))
+                    .or(generation.failure.as_ref())
+                    .cloned()
+            });
+            let recorded = self
                 .state
                 .outputs
                 .get(&name)
                 .and_then(|output| output.last_failure.as_ref());
-            let observation = proofs
-                .iter()
-                .rev()
-                .filter(|proof| clean_exit(proof.clean, proof.exit.as_ref()))
-                .find_map(|proof| {
-                    self.recovery.generations[&proof.request]
-                        .retirement_observation
-                        .as_deref()
-                });
-            let reason = observation.or_else(|| {
-                if !self.recovery.shutdown_started() {
-                    return None;
-                }
-                proofs.iter().rev().find_map(|proof| {
-                    self.recovery.generations[&proof.request]
-                        .failure
-                        .as_deref()
-                        .filter(|reason| *reason != proof.failure.as_str())
-                })
-            });
-            if let Some(reason) = reason {
-                // The compact scope receipt only keeps the start of the cause.
-                history["worker_failure"] = json!(reason);
-                let full = history.to_string();
-                diagnostic = if full.len() <= 4096 {
-                    full
-                } else {
-                    observation
-                        .or_else(|| failure.and_then(|failure| failure.message.as_deref()))
-                        .unwrap_or(reason)
-                        .into()
-                };
-            }
-            let code = failure.map_or(
+            // Keeps the failure code of the exit.
+            let code = recorded.map_or(
                 wlr_control::protocol::ProblemCode::ProcessExited,
                 |failure| failure.code.clone(),
             );
-            self.state.failed(&name, code, &diagnostic)?;
-            if compositor_lost && self.recovery.exhausted(&name) {
-                self.give_up_after_compositor_loss(&name)?;
+            let reason = match (reason, recorded) {
+                (Some(reason), _) => Some(reason),
+                (None, Some(_)) => None,
+                (None, None) => self.recovery.last_failure(&name),
+            };
+            if let Some(reason) = reason {
+                self.state.failed(&name, code, &reason)?;
+            }
+            if self.recovery.exhausted(&name) && !self.recovery.shutdown_started() {
+                self.give_up_restarts(&name, compositor_lost)?;
             }
         }
         // Independent quiesce commits these receipts in the certificate save.
@@ -1540,15 +1493,26 @@ impl Server {
         }
         Ok(())
     }
-    /// The restart of independent `name` stopped at its limit with a lost
-    /// compositor. A crashed process has recorded its recovery requirement
-    /// at its exit; a lost compositor is one only now.
-    fn give_up_after_compositor_loss(&mut self, name: &str) -> Result<()> {
+    /// The restart of independent `name` stopped at its limit. From here the
+    /// output waits for the user: the requirement names the limit, not the end
+    /// of the last process, and outlives this service. The reason of the last
+    /// failure stays beside it.
+    fn give_up_restarts(&mut self, name: &str, compositor_lost: bool) -> Result<()> {
         let (failures, window) = self.recovery.episodes.get(name).map_or((0, 0), |episode| {
             (episode.budget.failures, episode.budget.recent.len())
         });
+        let what = if compositor_lost {
+            "lost its compositor"
+        } else {
+            "failed"
+        };
+        let last_failure = self
+            .state
+            .outputs
+            .get(name)
+            .and_then(|output| output.last_failure.clone());
         let reason = format!(
-            "automatic restart stopped: the wallpaper process lost its compositor again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
+            "automatic restart stopped: the wallpaper process {what} again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
         );
         journal(&format!("manager output {name}: {reason}"));
         self.state.cleanup_refused(
@@ -1556,6 +1520,11 @@ impl Server {
             wlr_control::protocol::ProblemCode::RestartExhausted,
             &reason,
         )?;
+        if let Some(output) = self.state.outputs.get_mut(name)
+            && last_failure.is_some()
+        {
+            output.last_failure = last_failure;
+        }
         self.fail_transaction(
             &rejection::Subject::Output(name.to_owned()),
             wlr_control::protocol::RejectedCode::RecoveryRequired,
@@ -1807,13 +1776,7 @@ impl Server {
                         clean: generation.clean,
                         root_created: generation.root_created,
                         exit: generation.exit.clone(),
-                        failure: generation
-                            .failure
-                            .as_deref()
-                            .unwrap_or("generation ended without clean receipt")
-                            .chars()
-                            .take(64)
-                            .collect(),
+                        failure: receipt_failure(generation.failure.as_deref()),
                     }
                     .value()
                 } else {
@@ -2054,11 +2017,11 @@ impl Server {
                 ticket.request
             ));
         }
-        if let Some(history) = self.recovery.history(&name) {
+        if let Some(reason) = self.recovery.last_failure(&name) {
             self.state.failed(
                 &name,
                 wlr_control::protocol::ProblemCode::ProcessExited,
-                &history,
+                &reason,
             )?;
         }
         // Existing spawn registration/admission is reused. Content or
@@ -2103,13 +2066,7 @@ impl Server {
             clean: generation.clean,
             root_created: true,
             exit: generation.exit.clone(),
-            failure: generation
-                .failure
-                .as_deref()
-                .unwrap_or("generation ended without clean receipt")
-                .chars()
-                .take(64)
-                .collect(),
+            failure: receipt_failure(generation.failure.as_deref()),
         };
         self.consume_scope_extinction(name.to_owned(), vec![proof], now)
     }
@@ -2270,7 +2227,7 @@ impl Recovery {
     pub(super) fn block(&mut self, name: &str, reason: &str) {
         if let Some(episode) = self.episodes.get_mut(name) {
             episode.auto_retry = false;
-            episode.phase = RetryPhase::Blocked(reason.chars().take(512).collect());
+            episode.phase = RetryPhase::Blocked(bounded_reason(reason));
         }
     }
     /// Ends a deferred launch along with its presentation debt.
@@ -2314,7 +2271,7 @@ impl Recovery {
             .values_mut()
             .filter(|generation| generation.output == name)
         {
-            generation.close("superseded by current Apply", Instant::now());
+            generation.close(None, Instant::now());
         }
     }
     #[cfg(test)]
@@ -2523,7 +2480,7 @@ impl Recovery {
         self.evict_parked(EvictReason::Stop);
         let mut result = crate::web::finish(self.force_spares(), self.force_parked());
         for generation in self.generations.values_mut() {
-            generation.close("manager shutdown escalated to SIGKILL", now);
+            generation.close(Some("manager shutdown escalated to SIGKILL"), now);
             generation.force_at = Some(now);
             if let Some(root) = &mut generation.partial {
                 result = crate::web::finish(result, root.force_kill());
@@ -2576,7 +2533,7 @@ impl Recovery {
             if mode.cleanup_only_for(&generation.output) {
                 generation.begin_retirement(now);
             } else {
-                generation.close("manager shutdown", now);
+                generation.close(None, now);
             }
         }
     }

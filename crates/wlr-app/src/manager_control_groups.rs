@@ -63,11 +63,22 @@ pub(in crate::manager_runtime) fn check_shared_content(
             ))
         })?;
     }
-    shared.plan().map_err(|error| {
-        anyhow::Error::new(Refusal::new(
-            ErrorCode::Internal,
-            format!("topology plan holds a group its content does not allow: {error:#}"),
-        ))
-    })?;
+    // Only the groups that start: a wallpaper of another output can be gone.
+    for group in shared.specifications().iter().filter(|group| {
+        group
+            .members
+            .iter()
+            .any(|member| touched.contains(&member.output))
+    }) {
+        shared
+            .group_only(&group.id)
+            .and_then(|group| group.plan().map(drop))
+            .map_err(|error| {
+                anyhow::Error::new(Refusal::new(
+                    ErrorCode::Internal,
+                    format!("topology plan holds a group its content does not allow: {error:#}"),
+                ))
+            })?;
+    }
     Ok(())
 }
