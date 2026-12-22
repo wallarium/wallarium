@@ -50,6 +50,8 @@ mod outputs;
 mod platform;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod schedule;
+#[cfg(unix)]
+mod session_lock;
 #[cfg(feature = "sim")]
 pub mod sim;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -60,6 +62,8 @@ mod vblank;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod visual;
 mod wake;
+#[cfg(target_os = "linux")]
+mod wayland_watch;
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
@@ -91,6 +95,8 @@ pub use platform::{MeasurementSession, run_with_measurement};
 pub use toplevels::watch_toplevels;
 pub use toplevels::{MAX_TOPLEVELS, Toplevel, ToplevelError, ToplevelLayout};
 
+#[cfg(unix)]
+pub use session_lock::{SessionLockError, watch_session_lock};
 pub use surface_input::{
     PointerCancelReason, PointerPolicy, SurfaceInputEvent, SurfaceInputGeometry,
     SurfaceInputIdentity, SurfacePointerEvent, SurfacePointerKind,
