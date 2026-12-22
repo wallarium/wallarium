@@ -287,6 +287,12 @@ FFI известны allocator, владелец и срок жизни.
   compositor в wlr-platform (`CompositorProfile`: KWin, общий и X11). На Wayland
   профиль определяется по глобалам registry; в X11-сеансе он X11 (layer shell
   и namespace нет). Host видит только имя профиля и namespace.
+- Место обоев рядом с окном рабочего стола Plasma держит
+  `wlr_platform::desktop::PlasmaDesktop`: один поток manager'а с соединением к шине
+  сеанса, скрипт KWin (порядок окон и отчёт) и вопрос plasmashell о типе обоев. Итог —
+  тот же `DesktopStacking`, что и на X11. Запускается по профилю KWin, пока есть хотя бы
+  одно назначение, и не зависит от политики пауз. Загрузка скриптов в KWin одна на оба
+  скрипта (`desktop/kwin_script.rs`).
 - Профиль рабочего стола X11 — тоже в wlr-platform: менеджер рабочего стола
   (nemo-desktop, xfdesktop, caja) определяется по окнам `DESKTOP` из стопки
   оконного менеджера, правило стыковки — чистая функция порядка окон

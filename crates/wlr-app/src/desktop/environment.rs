@@ -14,7 +14,7 @@ use std::{path::PathBuf, time::Duration};
 use serde_json::{Value, json};
 use wlr_platform::{
     dbus,
-    desktop::{Adapter, IdleSource, LayoutEndpoint, valid_display},
+    desktop::{Adapter, IdleSource, LayoutEndpoint, PlasmaEndpoint, valid_display},
 };
 
 /// An X11 session first (no `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`, a
@@ -86,15 +86,34 @@ fn kwin(set: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<LayoutEndpoi
     if !kde {
         return None;
     }
+    let PlasmaEndpoint { bus, runtime } = kwin_scripts(set)?;
+    Some(LayoutEndpoint::Snapshot(Adapter::KWin { bus, runtime }))
+}
+
+/// What a script in KWin needs: the session bus and the private directory
+/// for the script file.
+fn kwin_scripts(set: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PlasmaEndpoint> {
     let runtime = PathBuf::from(set("XDG_RUNTIME_DIR")?);
     if !runtime.is_absolute() {
         return None;
     }
-    let bus = dbus::session_bus(set)?;
-    Some(LayoutEndpoint::Snapshot(Adapter::KWin {
-        bus,
+    Some(PlasmaEndpoint {
+        bus: dbus::session_bus(set)?,
         runtime: runtime.join(wlr_control::discovery::RUNTIME_DIR_NAME),
-    }))
+    })
+}
+
+/// KWin's scripting for the wallpaper's place next to Plasma's desktop: by
+/// the compositor `profile`, which also types the wallpaper's surface, never
+/// by the session variables, which may be left over from another session.
+pub(crate) fn plasma(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    profile: Option<wlr_platform::CompositorProfile>,
+) -> Option<PlasmaEndpoint> {
+    if profile != Some(wlr_platform::CompositorProfile::KWin) {
+        return None;
+    }
+    kwin_scripts(&|name: &str| var(name).filter(|value| !value.is_empty()))
 }
 
 /// [`layout_from_vars`], else, on a Wayland display whose compositor
@@ -147,6 +166,8 @@ pub(crate) enum IdleEndpoint {
 pub(crate) struct Environment {
     /// Compositor layout adapter.
     pub(crate) layout: Option<LayoutEndpoint>,
+    /// KWin's scripting, when the compositor is KWin.
+    pub(crate) plasma: Option<PlasmaEndpoint>,
     /// A Wayland display to ask for `ext-idle-notify`.
     pub(crate) wayland: bool,
     /// The X display of an X11 session, for the XSync idle counter.
@@ -223,6 +244,10 @@ impl Environment {
             .as_ref()
             .is_some_and(|compositor| compositor.foreign_toplevel);
         Self {
+            plasma: plasma(
+                |name| std::env::var_os(name),
+                compositor.as_ref().map(|compositor| compositor.profile),
+            ),
             layout: select_layout(|name| std::env::var_os(name), foreign_toplevel),
             wayland,
             x11: display,
@@ -251,6 +276,7 @@ impl Environment {
     pub(crate) fn unsupported() -> Self {
         Self {
             layout: None,
+            plasma: None,
             wayland: false,
             x11: None,
             system_bus: None,

@@ -117,11 +117,36 @@ impl LoadedScript {
         Ok(Some(()))
     }
 
+    /// The name it is loaded under.
+    pub(crate) fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
     /// The script answered: KWin has read the file.
     pub(crate) fn ran(&mut self) {
         if let Some(file) = self.file.take() {
             let _ = fs::remove_file(file);
         }
+    }
+
+    /// Unloads the script and waits until KWin did, so that the script that
+    /// replaces it never runs next to it: KWin deletes an unloaded script
+    /// only when it returns to its event loop, and until then the old one
+    /// still answers KWin's signals. `None` on stop.
+    pub(crate) fn remove(
+        mut self,
+        link: &mut Link<'_, '_>,
+        owner: &str,
+    ) -> Result<Option<()>, DesktopError> {
+        self.ran();
+        let reply = link.call(
+            owner,
+            SCRIPTING_PATH,
+            SCRIPTING,
+            "unloadScript",
+            &[&self.plugin],
+        )?;
+        Ok(reply.map(drop))
     }
 
     /// Best effort, no reply awaited: a stopped monitor must not wait on

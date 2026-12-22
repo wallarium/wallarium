@@ -103,6 +103,10 @@ GUI_BINARIES = ("wallarium-picker", "wallarium-tray")
 GUI_DESKTOP = ("wallarium-picker.desktop", "wallarium-tray.desktop")
 GUI_ICON = "wallarium"
 GUI_PNG_SIZES = (22, 32, 48, 64, 128, 256)
+# The Plasma wallpaper type that shows the wallpaper under the desktop icons (decision
+# `platform/plasma-wallpaper-type`): file of the data directory -> its place in the installed package.
+PLASMA_WALLPAPER = "plasma/wallpapers/io.github.wallarium"
+PLASMA_FILES = {"plasma/metadata.json": "metadata.json", "plasma/main.qml": "contents/ui/main.qml"}
 GUI_LICENSES = ("Slint-Royalty-free-2.0.md", "ksni-UNLICENSE.txt")
 GUI_STATE = "wallarium/gui-install.json"
 ROLE_PATHS = {"engine": "bin/wallarium"}
@@ -144,6 +148,7 @@ def gui_release_files():
     rows["share/gui/" + GUI_ICON + ".svg"] = GUI_ICON + ".svg"
     for size in GUI_PNG_SIZES:
         rows[f"share/gui/icons/{GUI_ICON}-{size}.png"] = f"icons/{GUI_ICON}-{size}.png"
+    rows.update({"share/gui/" + name: name for name in PLASMA_FILES})
     for name in GUI_LICENSES:
         rows["share/licenses/" + name] = "licenses/" + name
     return rows
@@ -722,6 +727,8 @@ def gui_targets(data_home):
     for size in GUI_PNG_SIZES:
         rows[f"{data_home}/icons/hicolor/{size}x{size}/apps/{GUI_ICON}.png"] = \
             f"share/gui/icons/{GUI_ICON}-{size}.png"
+    for source, target in PLASMA_FILES.items():
+        rows[f"{data_home}/{PLASMA_WALLPAPER}/{target}"] = "share/gui/" + source
     return rows
 
 
@@ -1005,7 +1012,12 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
     if dry_run:
         return run_gui(title, changes, notes, True, out)
     with gui_lock(locations["data_home"]):
-        return run_gui(title, changes, notes, False, out)
+        result = run_gui(title, changes, notes, False, out)
+        # A wallpaper type is a directory: an empty one would stay in Plasma's folder.
+        for folder in ("/contents/ui", "/contents", ""):
+            with contextlib.suppress(OSError):
+                os.rmdir(locations["data_home"] + "/" + PLASMA_WALLPAPER + folder)
+        return result
 
 
 def main():

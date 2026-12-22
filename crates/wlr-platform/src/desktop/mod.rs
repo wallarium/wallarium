@@ -26,6 +26,11 @@ mod kwin_script;
 #[cfg(target_os = "linux")]
 mod niri;
 #[cfg(target_os = "linux")]
+mod plasma;
+#[cfg(not(target_os = "linux"))]
+#[path = "plasma_unsupported.rs"]
+mod plasma;
+#[cfg(target_os = "linux")]
 mod reconnect;
 #[cfg(target_os = "linux")]
 mod shell_feed;
@@ -43,6 +48,7 @@ mod x11;
 mod x11_idle;
 
 pub use idle_watch::IdleWatch;
+pub use plasma::PlasmaDesktop;
 
 /// Wallpaper visibility of one output as a layout source classifies it.
 /// `Unknown` never sets a reason: the wallpaper counts as open and runs at
@@ -171,6 +177,16 @@ pub enum Adapter {
 pub enum IdleSource {
     /// The XSync `IDLETIME` counter of this X display.
     X11(String),
+}
+
+/// A KWin session whose wallpaper shares the desktop with plasmashell
+/// ([`PlasmaDesktop`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlasmaEndpoint {
+    /// The session bus socket.
+    pub bus: PathBuf,
+    /// The private directory for the script file.
+    pub runtime: PathBuf,
 }
 
 /// Largest `DISPLAY` value accepted from the environment.

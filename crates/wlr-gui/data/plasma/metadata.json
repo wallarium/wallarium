@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Wallarium"
+            }
+        ],
+        "Description": "Shows the wallpaper Wallarium plays, under the desktop icons",
+        "Description[ru]": "Показывает обои, которые играет Wallarium, под значками рабочего стола",
+        "Icon": "wallarium",
+        "Id": "io.github.wallarium",
+        "License": "GPL-3.0",
+        "Name": "Wallarium",
+        "Website": "https://github.com/wallarium/wallarium"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

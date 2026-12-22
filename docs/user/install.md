@@ -93,7 +93,8 @@ The installer works in your home directory without root and requires an absolute
 - puts the engine and its helpers in a versioned folder under `~/.local/opt/wallarium/releases/`;
 - installs the service launcher `~/.local/bin/wallarium-session` and the systemd user unit
   `~/.config/systemd/user/wallarium.service`;
-- adds **Wallarium** (the picker) and **Wallarium tray** to your application menu;
+- adds **Wallarium** (the picker) and **Wallarium tray** to your application menu, and the wallpaper
+  type **Wallarium** to KDE Plasma;
 - records the installation in `~/.local/share/wallarium/install.json`;
 - links `wallarium`, `wallarium-picker` and `wallarium-tray` into `~/.local/bin`;
 - on a Wayland session, starts the service and the tray (`--no-start` skips that;
@@ -200,8 +201,25 @@ exec systemctl --user import-environment SWAYSOCK && wallarium-session start
 exec wallarium-tray --wait-for-host 30
 ```
 
-**KDE Plasma:** System Settings, Autostart, Add, Add Login Script, and pick a small script that runs
-`wallarium-session start`. Add **Wallarium tray** as an autostart application if you want the icon.
+**KDE Plasma:** create `~/.config/autostart/wallarium.desktop` with the absolute path of the launcher
+(replace `/home/you`; with the AUR package it is `/usr/bin/wallarium-session`):
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Wallarium
+Exec=/home/you/.local/bin/wallarium-session start
+OnlyShowIn=KDE;
+```
+
+For the tray icon, open System Settings, Autostart, Add, Add Application, and pick **Wallarium tray**.
+
+Plasma draws its own picture, icons and widgets on the desktop. To see the icons on top of your
+wallpaper, right-click the desktop, open **Desktop and Wallpaper** and choose the wallpaper type
+**Wallarium** (the installer adds it; do this once per monitor and activity). With any other type the
+wallpaper covers the icons, and the picker says so on the Monitors page. While Wallarium is not
+running, a desktop of the type Wallarium is black. Choose another type before you uninstall
+Wallarium.
 
 **Cinnamon, MATE, XFCE (X11, experimental):** the AUR package installs an autostart entry for these
 desktops. With the release archive, create `~/.config/autostart/wallarium.desktop` yourself, with

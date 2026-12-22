@@ -25,7 +25,7 @@
 //! (`desktop/environment.rs`) chooses the adapter. A running layout source
 //! is a [`LayoutSource`] (niri, snapshot adapters; `TestSource` in tests).
 //! The manager runtime sees a set of sources and the policy sees updates.
-use wlr_platform::desktop::{IdleWatch, LayoutEndpoint, LayoutSource, Size};
+use wlr_platform::desktop::{IdleWatch, LayoutEndpoint, LayoutSource, PlasmaDesktop, Size};
 #[cfg(test)]
 use wlr_platform::desktop::{Layout, Visibility};
 
@@ -63,6 +63,9 @@ pub(crate) struct Wants {
     pub(crate) locked: bool,
     pub(crate) battery: bool,
     pub(crate) other_audio: bool,
+    /// Some output has a wallpaper, whose place next to the desktop's own
+    /// window has to be held. No policy: independent of the mode.
+    pub(crate) stacking: bool,
 }
 
 impl Wants {
@@ -72,12 +75,17 @@ impl Wants {
         assignments: impl IntoIterator<Item = &'a OutputPower>,
         audible_playback: bool,
     ) -> Self {
+        let mut assignments = assignments.into_iter().peekable();
+        let stacking = assignments.peek().is_some();
         if mode != Mode::Auto {
-            return Self::default();
+            return Self {
+                stacking,
+                ..Self::default()
+            };
         }
         Self {
+            stacking,
             layout: assignments
-                .into_iter()
                 .any(|power| power.occluded != Action::Off || power.fullscreen != Action::Off),
             idle: (manager.idle != Action::Off)
                 .then(|| Duration::from_secs(u64::from(manager.idle_after_s))),
@@ -253,6 +261,7 @@ pub(crate) struct Signals {
     layout: Option<Box<dyn LayoutSource>>,
     layout_seen: Option<(u64, u64)>,
     layout_ended: bool,
+    plasma: Option<PlasmaDesktop>,
     idle: Tracked<Idle>,
     locked: Tracked<Lock>,
     battery: Tracked<power_supply::Monitor>,
@@ -267,6 +276,7 @@ impl Signals {
             layout: None,
             layout_seen: None,
             layout_ended: false,
+            plasma: None,
             idle: Tracked::default(),
             locked: Tracked::default(),
             battery: Tracked::default(),
@@ -275,7 +285,7 @@ impl Signals {
     }
 
     /// Requests stop for all desktop monitors and hands their joins to the manager.
-    pub(crate) fn request_close(&mut self) -> [Option<crate::thread_stop::ObserverThread>; 6] {
+    pub(crate) fn request_close(&mut self) -> [Option<crate::thread_stop::ObserverThread>; 7] {
         use crate::thread_stop::drop_observer;
 
         let mut locked = self.locked.monitor.take();
@@ -301,6 +311,9 @@ impl Signals {
             self.layout
                 .take()
                 .map(|source| ("layout", drop_observer(source))),
+            self.plasma
+                .take()
+                .map(|source| ("plasma desktop", drop_observer(source))),
             self.idle
                 .monitor
                 .take()
@@ -343,6 +356,19 @@ impl Signals {
                     LayoutEndpoint::Snapshot(_) => "starting layout watcher",
                 }) {
                 Ok(source) => self.layout = Some(source),
+                Err(error) => failed(error),
+            }
+        }
+        if !wants.stacking {
+            self.plasma = None;
+        } else if !previous.stacking
+            && self.plasma.is_none()
+            && let Some(endpoint) = &environment.plasma
+        {
+            match PlasmaDesktop::start(endpoint.clone(), waker.task())
+                .context("starting Plasma desktop watcher")
+            {
+                Ok(plasma) => self.plasma = Some(plasma),
                 Err(error) => failed(error),
             }
         }
@@ -479,6 +505,13 @@ impl Signals {
         self.locked.seen = None;
         self.battery.seen = None;
         self.other_audio.seen = None;
+    }
+
+    /// Where the wallpaper of `output` stands next to Plasma's desktop
+    /// window; `None` outside KWin and while it has no surface there.
+    pub(crate) fn stacking(&self, output: &str) -> Option<wlr_control::protocol::DesktopStacking> {
+        let stacking = self.plasma.as_ref()?.stacking(output)?;
+        Some(crate::manager::desktop_stacking_status(stacking))
     }
 
     /// Whether a layout source runs (its reasons may change on their own).

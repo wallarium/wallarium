@@ -4,6 +4,7 @@
 #   ~/.local/bin/wallarium-session              service launcher (engine-install)
 #   ~/.config/systemd/user/wallarium.service    user unit, not enabled
 #   ~/.local/share/wallarium/install.json       paths the manager, picker and tray read
+#   ~/.local/share/plasma/wallpapers/...        wallpaper type for KDE Plasma
 #   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
@@ -363,6 +364,12 @@ say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
 if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
 say "Start the service from your graphical session: wallarium-session start"
 say "  niri: spawn-at-startup \"wallarium-session\" \"start\" in the niri config starts it at login"
+case ":${XDG_CURRENT_DESKTOP:-}:" in
+*:KDE:*)
+	say "  KDE Plasma: to see the desktop icons over the wallpaper, right-click the desktop, open"
+	say "  \"Desktop and Wallpaper\" and choose the wallpaper type \"Wallarium\""
+	;;
+esac
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac

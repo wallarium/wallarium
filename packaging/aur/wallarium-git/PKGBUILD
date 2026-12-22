@@ -160,6 +160,10 @@ package() {
     install -Dm0644 "crates/wlr-gui/data/icons/wallarium-${size}.png" \
       "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/wallarium.png"
   done
+  # The Plasma wallpaper type (decision `platform/plasma-wallpaper-type`).
+  local plasma="${pkgdir}/usr/share/plasma/wallpapers/io.github.wallarium"
+  install -Dm0644 crates/wlr-gui/data/plasma/metadata.json "${plasma}/metadata.json"
+  install -Dm0644 crates/wlr-gui/data/plasma/main.qml "${plasma}/contents/ui/main.qml"
 
   install -Dm0644 -t "${pkgdir}/usr/share/licenses/${pkgname}" \
     LICENSE THIRD-PARTY-NOTICES.md \

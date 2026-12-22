@@ -1,13 +1,14 @@
-// The X11 desktop profile of a monitor (`outputs[].desktop`, platform commit db693b34):
+// The desktop profile (X11, KDE Plasma) of a monitor (`outputs[].desktop`, platform commit db693b34):
 // notices in the monitor card, a badge on the map and a quiet line naming the
 // desktop manager. Codes come from src/desktop_warning.rs; absent profile
-// (Wayland, not reported yet) — `present` false, nothing is shown.
+// (other Wayland desktops, not reported yet) — `present` false, nothing is shown.
 
 import { Reveal } from "notice.slint";
 import { Theme } from "theme.slint";
 import { Callout, DetailsLink, Icon, Notice } from "widgets.slint";
 
-// manager: -1 none, 0 nemo-desktop, 1 xfdesktop, 2 caja, 3 unknown program.
+// manager: -1 none, 0 nemo-desktop, 1 xfdesktop, 2 caja, 3 unknown program,
+// 4 Plasma.
 // rule: 0 below the manager, 1 above it, 2 bottom of the stack.
 // notices: 0 icons hidden, 1 unknown desktop manager, 2 stacking not held.
 // codes: the profile as codes, for "Details".
@@ -25,11 +26,17 @@ export global DesktopText {
         if code == 1 { return "xfdesktop (XFCE)"; }
         if code == 2 { return "caja (MATE)"; }
         if code == 3 { return @tr("an unknown program"); }
+        if code == 4 { return "KDE Plasma"; }
         return @tr("no desktop icons program");
     }
 
     // The quiet line under the monitor's resolution.
     public pure function line(d: DesktopInfo) -> string {
+        if d.manager == 4 {
+            return d.rule == 0
+                ? @tr("KDE Plasma, wallpaper under the desktop icons")
+                : @tr("KDE Plasma, wallpaper above the desktop icons");
+        }
         if d.rule == 0 { return @tr("X11 desktop: {}, wallpaper under its icons", DesktopText.manager(d.manager)); }
         if d.rule == 1 { return @tr("X11 desktop: {}, wallpaper above its window", DesktopText.manager(d.manager)); }
         if d.rule == 2 { return @tr("X11 desktop: {}, wallpaper at the bottom of the window stack", DesktopText.manager(d.manager)); }
@@ -45,6 +52,7 @@ export global DesktopText {
 
     public pure function what(notice: int, who: int) -> string {
         if notice == 0 {
+            if who == 4 { return @tr("Plasma draws its own picture on the desktop, so the wallpaper stands above it together with the icons, or it would not be seen."); }
             return who >= 0 && who <= 2
                 ? @tr("{} draws an opaque desktop, so the wallpaper stands above its window, or it would not be seen.", DesktopText.manager(who))
                 : @tr("The desktop program draws an opaque desktop, so the wallpaper stands above its window, or it would not be seen.");
@@ -54,7 +62,8 @@ export global DesktopText {
         return "";
     }
 
-    public pure function todo(notice: int) -> string {
+    public pure function todo(notice: int, who: int) -> string {
+        if notice == 0 && who == 4 { return @tr("To see the icons, right-click the desktop, open “Desktop and Wallpaper” and choose the wallpaper type “Wallarium” for this monitor."); }
         if notice == 0 { return @tr("If you need the icons on this monitor, remove the wallpaper from it. The engine does not change or stop other programs."); }
         if notice == 1 { return @tr("If that window shows something you need, remove the wallpaper from this monitor or close that program."); }
         if notice == 2 { return @tr("Close the other wallpaper program if one is running. The order is checked again on every change of windows."); }
@@ -103,7 +112,7 @@ export component DesktopNotices inherits VerticalLayout {
             title: DesktopText.title(card.displayed-notice);
             text: DesktopText.what(card.displayed-notice, card.shown ? root.desktop.manager : card.last-manager);
             Text {
-                text: DesktopText.todo(card.displayed-notice);
+                text: DesktopText.todo(card.displayed-notice, card.shown ? root.desktop.manager : card.last-manager);
                 color: Theme.muted;
                 font-size: Theme.font-s;
                 wrap: word-wrap;

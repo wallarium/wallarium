@@ -1,4 +1,5 @@
-//! A session bus for tests of the snapshot feeds: one client, one owner.
+//! A session bus for tests of the D-Bus adapters: one client and the owners
+//! of the names it watches.
 use std::{
     io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -105,7 +106,23 @@ pub(crate) struct FakeSessionBus {
 }
 
 impl FakeSessionBus {
-    pub(crate) fn start(path: &Path, address: Address, owned: bool, mut answer: Methods) -> Self {
+    pub(crate) fn start(path: &Path, address: Address, owned: bool, answer: Methods) -> Self {
+        Self::with_names(
+            path,
+            address,
+            &[(address.name, owned.then_some(OWNER))],
+            answer,
+        )
+    }
+
+    /// A bus where the client watches `names`, each with its owner now.
+    pub(crate) fn with_names(
+        path: &Path,
+        address: Address,
+        names: &[(&'static str, Option<&'static str>)],
+        mut answer: Methods,
+    ) -> Self {
+        let names = names.to_vec();
         let listener = UnixListener::bind(path).unwrap();
         let writer = Arc::new(Mutex::new(None::<UnixStream>));
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -144,15 +161,25 @@ impl FakeSessionBus {
                             Some(reply(serial, call.serial, BUS, &signature, &body))
                         }
                         "AddMatch" => {
-                            assert!(arguments[0].contains(&format!("arg0='{}'", address.name)));
+                            assert!(
+                                names.iter().any(|(name, _)| arguments[0].contains(name)),
+                                "{arguments:?}"
+                            );
                             Some(reply(serial, call.serial, BUS, "", &[]))
                         }
-                        "GetNameOwner" if owned => {
-                            assert_eq!(arguments, [address.name]);
-                            let (signature, body) = strings(&[OWNER]);
-                            Some(reply(serial, call.serial, BUS, &signature, &body))
+                        "GetNameOwner" => {
+                            let (_, owner) = names
+                                .iter()
+                                .find(|(name, _)| arguments == [*name])
+                                .expect("a watched name");
+                            Some(match owner {
+                                Some(owner) => {
+                                    let (signature, body) = strings(&[owner]);
+                                    reply(serial, call.serial, BUS, &signature, &body)
+                                }
+                                None => refusal(serial, call.serial, BUS),
+                            })
                         }
-                        "GetNameOwner" => Some(refusal(serial, call.serial, BUS)),
                         _ => answer(&call).map(|answer| match answer {
                             Answer::Return(signature, body) => {
                                 reply(serial, call.serial, OWNER, signature, &body)
@@ -196,6 +223,10 @@ impl FakeSessionBus {
     }
     /// The owner's `Snapshot(text)` call as `sender` sends it; its serial.
     pub(crate) fn snapshot(&self, sender: &str, text: &str) -> u32 {
+        self.deliver(sender, SNAPSHOT, text)
+    }
+    /// The call `member(text)` on the feed's object as `sender` sends it.
+    pub(crate) fn deliver(&self, sender: &str, member: &str, text: &str) -> u32 {
         let serial = self.next_serial();
         let (signature, body) = strings(&[text]);
         self.write(&message_from(
@@ -204,7 +235,7 @@ impl FakeSessionBus {
                 serial,
                 self.address.path,
                 self.address.interface,
-                SNAPSHOT,
+                member,
             ),
             sender,
             &signature,
@@ -212,9 +243,18 @@ impl FakeSessionBus {
         ));
         serial
     }
+    /// A signal without arguments the client reads.
+    pub(crate) fn signal(&self, sender: &str, path: &str, interface: &str, member: &str) {
+        let mut header = header(SIGNAL, self.next_serial(), path, interface, member);
+        header.destination = None;
+        self.write(&message_from(&header, sender, "", &[]));
+    }
     pub(crate) fn owner_changed(&self, old: &str, new: &str) {
+        self.name_changed(self.address.name, old, new);
+    }
+    pub(crate) fn name_changed(&self, name: &str, old: &str, new: &str) {
         let serial = self.next_serial();
-        let (signature, body) = strings(&[self.address.name, old, new]);
+        let (signature, body) = strings(&[name, old, new]);
         let mut header = header(SIGNAL, serial, BUS_PATH, BUS, "NameOwnerChanged");
         header.destination = None;
         self.write(&message_from(&header, BUS, &signature, &body));

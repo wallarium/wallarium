@@ -32,7 +32,8 @@ glibc 2.39 или новее, python3 (сам установщик), загру�
    включается), `~/.local/share/wallarium/install.json`. Для установки нужен
    абсолютный `XDG_RUNTIME_DIR`. В сеансе Wayland сервис запускается.
 4. Ставит окно выбора обоев и трей (`gui-install`): пункты меню и значки в
-   `~/.local/share`; трей запускается, если в сеансе есть область уведомлений.
+   `~/.local/share`, тип обоев «Wallarium» для KDE Plasma; трей запускается, если в сеансе
+   есть область уведомлений.
 5. Создаёт ссылки `~/.local/bin/{wallarium,wallarium-picker,wallarium-tray}`.
 
 Флаги:

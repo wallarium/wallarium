@@ -1,7 +1,7 @@
 //! Desktop signal sources: each starts only when the configuration wants it
 //! and the desktop provides it, independently of the others, and only
 //! changes reach the policy.
-use super::environment::{layout_from_vars, select_layout, x11_session};
+use super::environment::{layout_from_vars, plasma, select_layout, x11_session};
 use super::*;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::desktop_policy::Reason;
@@ -108,8 +108,11 @@ fn desktop_signals_wants_follow_the_switch_the_policies_and_the_assignments() {
     let open = OutputPower::default();
     assert_eq!(
         Wants::of(Mode::Off, manager, [&open], false),
-        Wants::default(),
-        "desktop-policy off wants nothing"
+        Wants {
+            stacking: true,
+            ..Wants::default()
+        },
+        "desktop-policy off: only the wallpaper's place is held"
     );
     let wants = Wants::of(Mode::Auto, manager, [], false);
     assert_eq!(
@@ -120,6 +123,7 @@ fn desktop_signals_wants_follow_the_switch_the_policies_and_the_assignments() {
             locked: true,
             battery: false,
             other_audio: false,
+            stacking: false,
         },
         "no assignment needs the layout; battery is off by default"
     );
@@ -1028,4 +1032,34 @@ fn desktop_signals_foreign_toplevel_is_chosen_only_with_its_global() {
         };
         assert_eq!(select_layout(var, global), expected, "{pairs:?} {global}");
     }
+}
+
+/// The place next to Plasma's desktop is held under KWin whatever the
+/// session variables say, and never under another compositor.
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_signals_plasma_endpoint_follows_the_compositor_profile() {
+    use wlr_platform::CompositorProfile;
+    let vars = |pairs: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        }
+    };
+    let session = vars(&[
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("XDG_CURRENT_DESKTOP", "KDE"),
+    ]);
+    assert_eq!(
+        plasma(session, Some(CompositorProfile::KWin)),
+        Some(wlr_platform::desktop::PlasmaEndpoint {
+            bus: "/run/user/1000/bus".into(),
+            runtime: "/run/user/1000/wallarium".into(),
+        })
+    );
+    assert_eq!(plasma(session, Some(CompositorProfile::Generic)), None);
+    assert_eq!(plasma(session, None), None);
+    assert_eq!(plasma(vars(&[]), Some(CompositorProfile::KWin)), None);
 }

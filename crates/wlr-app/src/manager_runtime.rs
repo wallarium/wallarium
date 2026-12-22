@@ -8256,6 +8256,7 @@ mod pointer_event_tests {
             (Some(DesktopManager::NemoDesktop), json!("nemo-desktop")),
             (Some(DesktopManager::Xfdesktop), json!("xfdesktop")),
             (Some(DesktopManager::Caja), json!("caja")),
+            (Some(DesktopManager::Plasma), json!("plasma")),
             (Some(DesktopManager::Unknown), json!("unknown")),
             (None, json!(null)),
         ] {

@@ -1328,7 +1328,7 @@ pub(crate) fn member_policy(value: &Value) -> Result<(bool, Option<u32>)> {
 }
 
 /// The status form of a platform desktop profile: the one place that maps
-/// the platform's X11 desktop vocabulary to the protocol codes
+/// the platform's desktop vocabulary to the protocol codes
 /// (`wlr_control::protocol::status`), so a new platform variant fails to
 /// compile here instead of being dropped on the way to status.
 pub(crate) fn desktop_stacking_status(
@@ -1340,6 +1340,7 @@ pub(crate) fn desktop_stacking_status(
         platform::DesktopManager::NemoDesktop => wire::DesktopManager::NemoDesktop,
         platform::DesktopManager::Xfdesktop => wire::DesktopManager::Xfdesktop,
         platform::DesktopManager::Caja => wire::DesktopManager::Caja,
+        platform::DesktopManager::Plasma => wire::DesktopManager::Plasma,
         platform::DesktopManager::Unknown => wire::DesktopManager::Unknown,
     });
     let rule = match stacking.rule {

@@ -92,6 +92,7 @@ class ReleaseArchive(unittest.TestCase):
                      "release-info.json", "share/systemd/wallarium-session.in", "share/systemd/wallarium.service",
                      "share/installer/package.py", "share/installer/package_engine.py",
                      "share/gui/wallarium-picker.desktop", "share/gui/icons/wallarium-256.png",
+                     "share/gui/plasma/metadata.json", "share/gui/plasma/main.qml",
                      "share/licenses/CEF-bindings-LICENSE.txt", "share/xdg/wallarium.desktop"):
             self.assertIn(name, files)
         for name, (member, _) in entries.items():

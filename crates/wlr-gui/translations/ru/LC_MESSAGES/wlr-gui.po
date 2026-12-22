@@ -1346,6 +1346,12 @@ msgstr "Рабочий стол X11: {}, обои над его окном"
 msgid "X11 desktop: {}, wallpaper at the bottom of the window stack"
 msgstr "Рабочий стол X11: {}, обои внизу стопки окон"
 
+msgid "KDE Plasma, wallpaper under the desktop icons"
+msgstr "KDE Plasma, обои под значками рабочего стола"
+
+msgid "KDE Plasma, wallpaper above the desktop icons"
+msgstr "KDE Plasma, обои поверх значков рабочего стола"
+
 msgid "Desktop icons are covered by the wallpaper"
 msgstr "Иконки рабочего стола перекрыты обоями"
 
@@ -1361,6 +1367,9 @@ msgstr "{} рисует непрозрачный рабочий стол, поэ
 msgid "The desktop program draws an opaque desktop, so the wallpaper stands above its window, or it would not be seen."
 msgstr "Программа рабочего стола рисует непрозрачный фон, поэтому обои встают над её окном, иначе их не было бы видно."
 
+msgid "Plasma draws its own picture on the desktop, so the wallpaper stands above it together with the icons, or it would not be seen."
+msgstr "Plasma рисует на рабочем столе свою картинку, поэтому обои встают над ней и над значками, иначе их не было бы видно."
+
 msgid "This monitor has a desktop window of a program the engine does not know (it usually draws icons). The wallpaper stands above it, or it would not be seen."
 msgstr "На этом мониторе есть окно рабочего стола незнакомой программы (обычно оно рисует иконки). Обои встают над ним, иначе их не было бы видно."
 
@@ -1369,6 +1378,9 @@ msgstr "Программа, управляющая окнами, или друг
 
 msgid "If you need the icons on this monitor, remove the wallpaper from it. The engine does not change or stop other programs."
 msgstr "Если иконки на этом мониторе нужны, снимите с него обои. Движок не меняет и не останавливает чужие программы."
+
+msgid "To see the icons, right-click the desktop, open “Desktop and Wallpaper” and choose the wallpaper type “Wallarium” for this monitor."
+msgstr "Чтобы видеть значки, щёлкните рабочий стол правой кнопкой, откройте «Настроить рабочий стол и обои» и выберите для этого монитора тип обоев Wallarium."
 
 msgid "If that window shows something you need, remove the wallpaper from this monitor or close that program."
 msgstr "Если в этом окне что-то нужное, снимите обои с этого монитора или закройте ту программу."

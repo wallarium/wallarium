@@ -1653,21 +1653,23 @@ impl Server {
                     power: output_power(stage, &decision),
                     applied_interval_ms: applied.map(|interval| interval.as_secs_f64() * 1000.0),
                     applied_hz: applied.map(|interval| 1.0 / interval.as_secs_f64()),
-                    // The X11 desktop profile of the process on screen; none
+                    // The desktop profile of the process on screen (on X11 it
+                    // reports its own, under KWin the manager holds it); none
                     // once the process failed or is absent.
-                    desktop: self
-                        .active
-                        .get(name)
-                        .or_else(|| self.candidates.get(name))
-                        .filter(|_| {
-                            !matches!(
-                                stage,
-                                protocol::Stage::Stopped
-                                    | protocol::Stage::Failed
-                                    | protocol::Stage::RecoveryRequired
-                            )
-                        })
-                        .and_then(|worker| worker.desktop_stacking.clone()),
+                    desktop: (!matches!(
+                        stage,
+                        protocol::Stage::Stopped
+                            | protocol::Stage::Failed
+                            | protocol::Stage::RecoveryRequired
+                    ))
+                    .then(|| {
+                        self.active
+                            .get(name)
+                            .or_else(|| self.candidates.get(name))
+                            .and_then(|worker| worker.desktop_stacking.clone())
+                            .or_else(|| self.signals.stacking(name))
+                    })
+                    .flatten(),
                     applied_playback_rate: self.output_playback_rate(name),
                     // Measured on this output, also in a Shared process.
                     frames: self

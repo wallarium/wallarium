@@ -96,7 +96,8 @@ cd wallarium-0.0.4-x86_64-linux
   `~/.local/opt/wallarium/releases/`;
 - ставит запускатель службы `~/.local/bin/wallarium-session` и пользовательский юнит systemd
   `~/.config/systemd/user/wallarium.service`;
-- добавляет в меню приложений **Wallarium** (окно выбора) и **Wallarium (значок в трее)**;
+- добавляет в меню приложений **Wallarium** (окно выбора) и **Wallarium (значок в трее)**, а в KDE
+  Plasma — тип обоев **Wallarium**;
 - записывает сведения об установке в `~/.local/share/wallarium/install.json`;
 - создаёт ссылки на `wallarium`, `wallarium-picker` и `wallarium-tray` в `~/.local/bin`;
 - в сеансе Wayland запускает службу и трей (`--no-start` это пропускает;
@@ -203,9 +204,26 @@ exec systemctl --user import-environment SWAYSOCK && wallarium-session start
 exec wallarium-tray --wait-for-host 30
 ```
 
-**KDE Plasma:** «Параметры системы» → «Автозапуск» → «Добавить» → «Добавить сценарий входа» и
-выберите небольшой скрипт, который выполняет `wallarium-session start`. Если нужен значок, добавьте
-в автозапуск приложение **Wallarium (значок в трее)**.
+**KDE Plasma:** создайте `~/.config/autostart/wallarium.desktop` с абсолютным путём к запускателю
+(замените `/home/you`; у пакета из AUR это `/usr/bin/wallarium-session`):
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Wallarium
+Exec=/home/you/.local/bin/wallarium-session start
+OnlyShowIn=KDE;
+```
+
+Если нужен значок в трее: «Параметры системы» → «Автозапуск» → «Добавить» → «Добавить приложение» и
+выберите **Wallarium (значок в трее)**.
+
+Plasma рисует на рабочем столе свою картинку, значки и виджеты. Чтобы значки были видны поверх
+обоев, щёлкните рабочий стол правой кнопкой, откройте «Настроить рабочий стол и обои» и выберите тип
+обоев **Wallarium** (его добавляет установщик; сделайте это один раз для каждого монитора и каждой
+комнаты). При любом другом типе обои закрывают значки, и окно выбора говорит об этом на странице
+мониторов. Пока Wallarium не запущен, рабочий стол с типом Wallarium чёрный. Перед удалением
+Wallarium выберите другой тип.
 
 **Cinnamon, MATE, XFCE (X11, экспериментально):** пакет из AUR ставит для этих рабочих столов
 элемент автозапуска. С архивом релиза создайте `~/.config/autostart/wallarium.desktop` сами,

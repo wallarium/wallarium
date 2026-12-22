@@ -81,7 +81,7 @@ resumes exactly where it stopped.
 - A video player that keeps the screen awake also holds off the idle pause.
 - "Reduce" only shows fewer frames: animation time and sound keep running normally.
 - Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC and through a
-  read-only KWin script on KDE Plasma. Other wlroots compositors only report fullscreen windows. If
+  KWin script on KDE Plasma. Other wlroots compositors only report fullscreen windows. If
   the window layout is unknown, the wallpaper runs at full speed.
 - The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen).
 - **Save power automatically** in Settings switches off all automatic rules at once; your manual
@@ -117,7 +117,8 @@ switch the setting off: each monitor then runs its own browser.
 Scenes with parallax or cursor effects and interactive web wallpapers react to the mouse while the
 pointer is over the visible part of the wallpaper. Windows always stay on top and get their clicks
 as usual; wallpapers never get keyboard focus or global input. Turn it off per monitor on the Monitors
-page, or for the whole machine in Settings (**Wallpapers react to the mouse**). Turning it off can
+page, or for the whole machine in Settings (**Wallpapers react to the mouse**). On KDE Plasma with the
+wallpaper type **Wallarium** the mouse belongs to Plasma's desktop, and wallpapers do not react to it. Turning it off can
 save resources: identical scenes can then share one process.
 
 ## Sound

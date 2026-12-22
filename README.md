@@ -131,7 +131,7 @@ Desktop support:
 |---|---|
 | niri | Supported, tested every day. |
 | Hyprland, Sway | Should work (standard layer-shell); fullscreen and covered-window detection through their IPC. Not yet tested live. |
-| KDE Plasma (Wayland) | Should work; fullscreen detection through a read-only KWin script. Tested in a nested session only. |
+| KDE Plasma (Wayland) | Works; tested on Plasma 6.8 in a virtual machine, not yet on real hardware. Desktop icons stay visible with the [Wallarium wallpaper type](docs/user/install.md#start-with-your-session). |
 | Other wlroots compositors | Should work; only fullscreen detection, no covered-window detection. |
 | Cinnamon, MATE, XFCE (X11) | Experimental. |
 | GNOME | Not supported: Mutter has no layer-shell. |
@@ -224,8 +224,9 @@ Pick the one that suits your desktop; the numbers above should help.
   is marked **Partially supported** and names what is not played. See
   [supported features](docs/user/features.md).
 - **Application wallpapers** (executables) are not supported and will not be.
-- **GNOME is not supported.** Hyprland, Sway and KDE should work but have not been tested on a
-  real desktop yet; niri is the only desktop tested every day.
+- **GNOME is not supported.** Hyprland and Sway should work but have not been tested on a
+  real desktop yet; KDE Plasma was tested in a virtual machine; niri is the only desktop tested
+  every day.
 - **Upgrades start clean.** A new version does not carry over the previous version's saved state if
   its format changed: the old file is kept aside as `*.old-v<N>` and you pick your wallpapers again.
 - **Rare service crashes on shutdown or resume** are known and under investigation; the service

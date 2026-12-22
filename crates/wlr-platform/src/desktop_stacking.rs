@@ -1,6 +1,7 @@
-//! Desktop profile of an X11 session (step X2): which desktop manager draws
-//! the desktop window (icons) and where the background window stands
-//! relative to it.
+//! Desktop profile: which desktop manager draws the desktop window (icons)
+//! and where the background window stands relative to it. The rules here are
+//! those of an X11 session; under KWin `desktop::PlasmaDesktop` decides and
+//! reports the same profile.
 //!
 //! Cinnamon's `nemo-desktop` draws a transparent desktop window, so the
 //! background goes right below it and the icons stay visible. `xfdesktop`
@@ -32,6 +33,10 @@ pub enum DesktopManager {
     Xfdesktop,
     /// MATE's `caja`: opaque desktop window.
     Caja,
+    /// Plasma's `plasmashell` under KWin (`desktop::PlasmaDesktop`): opaque
+    /// unless the user chose this engine's wallpaper type in Plasma, and then
+    /// the background goes below it.
+    Plasma,
     /// Another `_NET_WM_WINDOW_TYPE_DESKTOP` client.
     Unknown,
 }
