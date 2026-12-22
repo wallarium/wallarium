@@ -901,7 +901,8 @@ fn a_blocked_restart_leaves_the_requirement_of_another_owner() {
         request: 7,
         connection: 1,
     };
-    let owners: [(&str, fn(&mut Output), ProblemCode); 4] = [
+    type Record = fn(&mut Output);
+    let owners: [(&str, Record, ProblemCode); 4] = [
         ("own process", |_| {}, ProblemCode::RestartBlocked),
         (
             "Shared member",
