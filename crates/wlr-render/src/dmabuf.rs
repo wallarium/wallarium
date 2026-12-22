@@ -453,7 +453,7 @@ impl DmabufInput {
                 })
             },
         )?;
-        // Give the frame an owned handle while it prepares the conversion target.
+        // The shown frame keeps an owned handle past the eviction of this entry.
         Ok(bind.group.clone())
     }
 
@@ -656,6 +656,39 @@ fn query_support(
     .then_some([image.max_extent.width, image.max_extent.height]))
 }
 
+/// How the driver finds a plane that does not start its DMA-BUF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaneOffset {
+    /// From the explicit plane layout, as `VK_EXT_image_drm_format_modifier` says.
+    Layout,
+    /// From the offset the image is bound at: the proprietary NVIDIA driver
+    /// ignores the one in the layout and samples luma as chroma.
+    Binding,
+}
+
+impl PlaneOffset {
+    fn of(hal: &wgpu::hal::vulkan::Device) -> Self {
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: The guard keeps the device's instance and physical device live;
+        // DMA-BUF import requires Vulkan 1.1, and an older driver leaves the
+        // chained structure at its default.
+        unsafe {
+            hal.shared_instance()
+                .raw_instance()
+                .get_physical_device_properties2(hal.raw_physical_device(), &mut properties);
+        }
+        Self::of_driver(driver.driver_id)
+    }
+
+    fn of_driver(driver: vk::DriverId) -> Self {
+        match driver {
+            vk::DriverId::NVIDIA_PROPRIETARY => Self::Binding,
+            _ => Self::Layout,
+        }
+    }
+}
+
 /// A sampled image over imported DMA-BUF memory, also during a partially failed import.
 struct VulkanImage {
     device: ash::Device,
@@ -677,9 +710,8 @@ impl Drop for VulkanImage {
 
 impl VulkanImage {
     /// The image of the plane `key` in the DMA-BUF `fd` of `size` bytes. The
-    /// whole object is imported and the image bound at the offset of the plane:
-    /// the NVIDIA driver ignores an offset in the explicit plane layout and
-    /// would sample luma as chroma.
+    /// whole object is imported and the image bound at the offset of the plane
+    /// ([`PlaneOffset::Binding`]).
     fn import(
         hal: &wgpu::hal::vulkan::Device,
         fd: BorrowedFd<'_>,
@@ -831,17 +863,33 @@ unsafe fn import_texture(
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
         };
-        let owned = VulkanImage::import(&device, fd, bytes, key)?;
-        let image = owned.image;
-        // SAFETY: The descriptor matches the created image. The callback owns
-        // the image and its memory until all HAL uses complete.
-        unsafe {
-            device.texture_from_raw(
-                image,
-                &desc,
-                Some(Box::new(move || drop(owned))),
-                wgpu::hal::vulkan::TextureMemory::External,
-            )
+        match PlaneOffset::of(&device) {
+            // SAFETY: The capability query matched this descriptor. The caller vouches
+            // for the DMA-BUF layout, and HAL consumes the owned fd on all paths.
+            PlaneOffset::Layout => unsafe {
+                device.texture_from_dmabuf_fd(
+                    duplicate(fd)?,
+                    &desc,
+                    key.modifier,
+                    u64::from(key.pitch),
+                    u64::from(key.offset),
+                )
+            }
+            .map_err(|error| RenderError::Input(format!("Vulkan DMA-BUF import: {error}")))?,
+            PlaneOffset::Binding => {
+                let owned = VulkanImage::import(&device, fd, bytes, key)?;
+                let image = owned.image;
+                // SAFETY: The descriptor matches the created image. The callback owns
+                // the image and its memory until all HAL uses complete.
+                unsafe {
+                    device.texture_from_raw(
+                        image,
+                        &desc,
+                        Some(Box::new(move || drop(owned))),
+                        wgpu::hal::vulkan::TextureMemory::External,
+                    )
+                }
+            }
         }
     };
     let desc = wgpu::TextureDescriptor {
@@ -980,6 +1028,23 @@ mod tests {
         cache
             .import_frame(key(surface, Y), key(surface, UV), |_| Ok(()))
             .unwrap()
+    }
+
+    #[test]
+    fn only_the_proprietary_nvidia_driver_binds_at_the_plane_offset() {
+        assert_eq!(
+            PlaneOffset::of_driver(vk::DriverId::NVIDIA_PROPRIETARY),
+            PlaneOffset::Binding
+        );
+        for driver in [
+            vk::DriverId::MESA_RADV,
+            vk::DriverId::AMD_OPEN_SOURCE,
+            vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+            vk::DriverId::MESA_NVK,
+            vk::DriverId::default(),
+        ] {
+            assert_eq!(PlaneOffset::of_driver(driver), PlaneOffset::Layout);
+        }
     }
 
     #[test]

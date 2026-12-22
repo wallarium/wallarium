@@ -376,6 +376,41 @@ mod tests {
         clip
     }
 
+    /// FFmpeg offers MPEG-4 through VA-API whether or not the driver decodes it
+    /// and finds out only while setting the hardware up. That refusal must be the
+    /// codec's, so that the next interface is tried, not a decoding fault.
+    #[test]
+    #[ignore = "requires FFmpeg and VA-API"]
+    fn refused_hardware_setup_is_an_unsupported_codec() {
+        let node = wlr_host_env::drm::select_render_node()
+            .expect("selecting a DRM render node for the VA-API test")
+            .expect("the VA-API test requires a DRM render node");
+        let clip = File::from(memfd_create("wlr-video-mpeg4", MemfdFlags::CLOEXEC).unwrap());
+        let encoded = Command::new("/usr/bin/ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=640x360:r=30:d=0.1", "-c:v", "mpeg4"])
+            .args(["-f", "matroska", "-y", "/proc/self/fd/1"])
+            .stdout(Stdio::from(clip.try_clone().unwrap()))
+            .status()
+            .unwrap();
+        assert!(encoded.success());
+        let path = format!("/proc/self/fd/{}", clip.as_raw_fd());
+        let ffmpeg = Ffmpeg::load().expect("loading the system FFmpeg libraries");
+        let first = HwDecoder::open(
+            ffmpeg,
+            &path,
+            wlr_video::hw::FORMATS,
+            &node,
+            super::Interface::Vaapi,
+            1,
+        )
+        .and_then(|(mut decoder, _)| decoder.next().map(|frame| frame.is_some()));
+        assert!(
+            matches!(first, Ok(true) | Err(super::ShimError::Codec)),
+            "{first:?}"
+        );
+    }
+
     #[test]
     #[ignore = "requires FFmpeg with libx264 and VA-API H.264 decode"]
     fn vaapi_and_cpu_decode_first_video_track_even_when_second_is_default() {

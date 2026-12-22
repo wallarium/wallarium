@@ -2,13 +2,13 @@
 //! `vf_colorspace` derives its integer pipeline for the CPU graph
 //! `colorspace=ispace=…:itrc=…:iprimaries=…:irange=…:all=bt709:trc=…:range=pc:format=yuv444p`
 //! with the output transfer characteristics equal to the source's: encoded SDR
-//! values reach the screen unchanged, as players, browsers and Wallpaper Engine
-//! show them (decision `video/sdr-transfer-kept`).
+//! values reach the screen unchanged, as players and browsers show them
+//! (decision `video/sdr-transfer-kept`).
 //!
 //! That graph always converts 4:2:0 to 4:4:4, so `yuv2yuv_fastmode` (and with it
 //! `yuv2yuv_passthrough`) never applies (FFmpeg n9.1 libavfilter/vf_colorspace.c:587-593).
-//! The output side (BT.709 full-range 8-bit `rgb2yuv`)
-//! is the same for every source and stays in the shader.
+//! The output side (BT.709 full-range 8-bit `rgb2yuv`) is the same for every
+//! source and stays in the shader.
 //!
 //! HDR sources (BT.2100 PQ and HLG) have no CPU graph: the shader tone maps them
 //! in float by ITU-R BT.2390 to the BT.2408 reference white and encodes sRGB

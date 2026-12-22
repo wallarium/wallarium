@@ -1,6 +1,6 @@
 // Explicit 4:2:0 Y'CbCr -> encoded sRGB. No automatic sRGB texture transfer.
 // SDR repeats the integer pipeline of FFmpeg n9.1 vf_colorspace for the CPU graph
-// `colorspace=...:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=...,format=rgba`;
+// `colorspace=...:all=bt709:trc=<source>:range=pc:format=yuv444p,scale=...,format=rgba`;
 // HDR (BT.2100 PQ, HLG) is tone mapped in float by ITU-R BT.2390 (`hdr` below).
 // The source-dependent constants come from `yuv420.rs`. The planes are filtered
 // before the conversion: one conversion per output pixel, no intermediate.

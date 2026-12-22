@@ -160,7 +160,7 @@ fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
         let path = dir.path().join(clip.file);
         for extent in EXTENTS {
             encode(&path, &clip, extent)?;
-            compare(&gpu, &path, &clip, extent, p010)
+            compare(&gpu, &path, &clip, extent, p010, 3)
                 .with_context(|| format!("{} at {extent:?}", clip.file))?;
         }
     }
@@ -236,6 +236,56 @@ fn known_colours_survive_both_decoders() -> Result<()> {
     Ok(())
 }
 
+/// A new sequence header in the stream makes the decoder replace its surface
+/// pool: frames of both pools must reach the owner as themselves.
+#[test]
+#[ignore = "requires FFmpeg with libx264, VA-API H.264 decode, WLR_VIDEO_HWDEC_BIN and Vulkan DMA-BUF import"]
+fn frames_survive_a_new_sequence_header() -> Result<()> {
+    let Some(gpu) = gpu_of_the_helper()? else {
+        return Ok(());
+    };
+    let dir = clip_dir()?;
+    let mut stream = Vec::new();
+    for (index, (profile, refs)) in [("main", "1"), ("high", "6"), ("main", "2")]
+        .into_iter()
+        .enumerate()
+    {
+        let part = dir.path().join(format!("{index}.h264"));
+        ffmpeg(
+            &format!("testsrc2=size=640x360:rate=30,hue=h={}", index * 90),
+            &[
+                "-vf",
+                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                profile,
+                "-refs",
+                refs,
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            &part,
+        )?;
+        stream.extend(std::fs::read(&part)?);
+    }
+    let raw = dir.path().join("all.h264");
+    std::fs::write(&raw, stream)?;
+    let path = dir.path().join("all.mkv");
+    let muxed = Command::new(wlr_video::trusted_ffmpeg()?)
+        .args(["-nostdin", "-loglevel", "error", "-fflags", "+genpts"])
+        .args(["-r", "30", "-i"])
+        .arg(&raw)
+        .args(["-c", "copy", "-y"])
+        .arg(&path)
+        .status()?;
+    ensure!(muxed.success(), "muxing the joined stream: {muxed}");
+    let [clip, ..] = clips();
+    compare(&gpu, &path, &clip, [640, 360], false, 9)
+}
+
 fn clip_dir() -> Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .prefix("wlr-video-dmabuf-")
@@ -308,9 +358,16 @@ fn import(
         .with_context(|| format!("importing modifier {:#x}", frame.modifier))
 }
 
-/// Decodes the first three frames through the helper and the CPU decoder and
+/// Decodes the first `frames` frames through the helper and the CPU decoder and
 /// requires the converted pixels to agree within the parity bound (2 per channel).
-fn compare(gpu: &Gpu, path: &Path, clip: &Clip, extent: [u32; 2], p010: bool) -> Result<()> {
+fn compare(
+    gpu: &Gpu,
+    path: &Path,
+    clip: &Clip,
+    extent: [u32; 2],
+    p010: bool,
+    frames: usize,
+) -> Result<()> {
     let output = VideoOutput::Yuv420 { p010 };
     let mut hw = VideoDecoder::open_with_output(
         File::open(path)?,
@@ -331,7 +388,7 @@ fn compare(gpu: &Gpu, path: &Path, clip: &Clip, extent: [u32; 2], p010: bool) ->
     let mut uploaded = FrameRenderer::new(gpu, wgpu::TextureFormat::Rgba8Unorm)?;
     let format = content_format(clip.format);
     let (resolved, color) = clip.color;
-    for index in 0..3 {
+    for index in 0..frames {
         let DecodePoll::DmabufFrame(frame) = next_frame(&mut hw)? else {
             bail!("frame {index}: decoder used {:?}", hw.backend_status());
         };

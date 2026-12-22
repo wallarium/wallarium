@@ -491,8 +491,13 @@ impl FrameRenderer {
             ));
         }
         let size = [frame.width, frame.height];
-        self.ensure_yuv420(gpu, frame.color, frame.format)?;
-        let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
+        let input = Yuv420Input::prepared(
+            &mut self.yuv420,
+            gpu,
+            frame.color,
+            frame.format,
+            self.output_format,
+        )?;
         if self
             .cpu_yuv420
             .as_ref()
@@ -551,7 +556,7 @@ impl FrameRenderer {
             #[cfg(target_os = "linux")]
             surface: None,
         };
-        self.shown = Some(Shown::Planes(shown));
+        self.show_planes(gpu, shown, frame.color, frame.format);
         Ok(())
     }
 
@@ -584,8 +589,13 @@ impl FrameRenderer {
         // SAFETY: The caller supplied the producer's completed planes and
         // retains their surface through the lease passed to this method.
         let pair = unsafe { self.dmabuf.import_pair(gpu, frame)? };
-        self.ensure_yuv420(gpu, frame.color, frame.format)?;
-        let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
+        let input = Yuv420Input::prepared(
+            &mut self.yuv420,
+            gpu,
+            frame.color,
+            frame.format,
+            self.output_format,
+        )?;
         let bind = self.dmabuf.bind(pair, &input.layout, |y, uv| {
             crate::preparation::checked(gpu, "YUV 4:2:0 DMA-BUF bind", || {
                 Ok(input.bind(gpu, [y, uv], &self.uniform, &self.sampler))
@@ -598,7 +608,7 @@ impl FrameRenderer {
             bind,
             surface: Some(crate::dmabuf::SurfaceLease::new(keep)),
         };
-        self.shown = Some(Shown::Planes(shown));
+        self.show_planes(gpu, shown, frame.color, frame.format);
         self.published(Ok(()))
     }
 
@@ -608,23 +618,20 @@ impl FrameRenderer {
         self.dmabuf.poll();
     }
 
-    /// Prepares the conversion pipeline and points its parameters at `color`
-    /// and `format`; the uniform is rewritten only when they change.
-    fn ensure_yuv420(
+    /// Makes `planes` the shown frame together with the parameters of its colour:
+    /// nothing can fail between them, so a rejected frame leaves both as they were.
+    fn show_planes(
         &mut self,
         gpu: &Gpu,
+        planes: ShownPlanes,
         color: Yuv420Color,
         format: Yuv420Format,
-    ) -> Result<(), RenderError> {
-        match &mut self.yuv420 {
-            Some(input) => input.select(gpu, color, format),
-            None => {
-                self.yuv420 = Some(crate::preparation::checked(gpu, "YUV 4:2:0 frame", || {
-                    Yuv420Input::new(gpu, color, format, self.output_format)
-                })?);
-            }
-        }
-        Ok(())
+    ) {
+        self.yuv420
+            .as_mut()
+            .expect("the planes were bound to the prepared 4:2:0 pipeline")
+            .select(gpu, color, format);
+        self.shown = Some(Shown::Planes(planes));
     }
 
     /// Places later frames on outputs by `placement` (cover by default).
@@ -718,9 +725,14 @@ mod tests {
     fn cpu_uploads_clear_dmabuf_imports() {
         let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
         let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
-        renderer
-            .ensure_yuv420(&gpu, Yuv420Color::BT709_LIMITED, Yuv420Format::Nv12)
-            .unwrap();
+        Yuv420Input::prepared(
+            &mut renderer.yuv420,
+            &gpu,
+            Yuv420Color::BT709_LIMITED,
+            Yuv420Format::Nv12,
+            renderer.output_format,
+        )
+        .unwrap();
         let seed = |renderer: &mut FrameRenderer| {
             let input = renderer.yuv420.as_ref().unwrap();
             renderer
@@ -914,6 +926,24 @@ struct Yuv420Input {
     selected: (Yuv420Color, Yuv420Format),
 }
 impl Yuv420Input {
+    /// The pipeline in `slot`, built on the first 4:2:0 frame. An existing one
+    /// keeps the parameters of the shown frame until [`Self::select`].
+    fn prepared<'a>(
+        slot: &'a mut Option<Self>,
+        gpu: &Gpu,
+        color: Yuv420Color,
+        format: Yuv420Format,
+        output_format: wgpu::TextureFormat,
+    ) -> Result<&'a Self, RenderError> {
+        let input = match slot.take() {
+            Some(input) => input,
+            None => crate::preparation::checked(gpu, "YUV 4:2:0 frame", || {
+                Self::new(gpu, color, format, output_format)
+            })?,
+        };
+        Ok(slot.insert(input))
+    }
+
     fn new(
         gpu: &Gpu,
         color: Yuv420Color,

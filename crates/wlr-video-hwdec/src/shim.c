@@ -87,7 +87,7 @@ typedef struct {
     int32_t width, height;
     uint64_t modifier;
     int32_t nb_objects;
-    int32_t fds[WLR_HW_MAX_OBJECTS]; /* borrowed: valid until release */
+    int32_t fds[WLR_HW_MAX_OBJECTS]; /* borrowed: valid until the next call */
     uint32_t format;                /* WLR_HW_NV12 | WLR_HW_P010 */
     int32_t plane_object[2];
     uint32_t plane_offset[2];
@@ -188,10 +188,12 @@ typedef struct {
 
 #ifdef WLR_VULKAN
 /*
- * An image of the decoder's pool with its memory exported once: every export
- * makes a new DMA-BUF, which the owner would have to import again.
+ * An image of a decoder's pool with its memory exported once: every export
+ * makes a new DMA-BUF, which the owner would have to import again. The
+ * reference on the pool's context keeps the image, so its handle stays unique.
  */
 typedef struct {
+    AVBufferRef *frames;
     VkImage image;
     int fd;
     uint64_t modifier;
@@ -253,6 +255,8 @@ static uint32_t list_modifiers(const AVVulkanDeviceContext *device, const VkVide
     GetPhysicalDeviceFormatProperties2(device->phys_dev, info.format, &properties);
     uint32_t count = 0;
     for (uint32_t i = 0; i < list.drmFormatModifierCount; i++) {
+        /* More memory planes than Y and CbCr: auxiliary data the owner cannot import. */
+        if (known[i].drmFormatModifierPlaneCount != 2) continue;
         VkVideoProfileListInfoKHR profile = {
             .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR,
             .profileCount = profiles->profileCount,
@@ -293,15 +297,17 @@ static int load_export(WlrHwDecoder *self, const AVVulkanDeviceContext *device) 
 }
 
 static void forget_images(WlrHwDecoder *self) {
-    while (self->exported_count) close(self->exported[--self->exported_count].fd);
+    while (self->exported_count) {
+        ExportedImage *entry = &self->exported[--self->exported_count];
+        close(entry->fd);
+        ff.av_buffer_unref(&entry->frames);
+    }
 }
 
 /* Makes the codec decode straight into DMA-BUF images; 0 when it cannot. */
 static int prepare_vulkan_frames(WlrHwDecoder *self, AVCodecContext *codec) {
     AVBufferRef *ref = NULL;
     if (ff.avcodec_get_hw_frames_parameters(codec, codec->hw_device_ctx, AV_PIX_FMT_VULKAN, &ref) < 0) return 0;
-    /* A new pool may reuse the handles of the previous one. */
-    forget_images(self);
     AVHWFramesContext *frames = (AVHWFramesContext *)ref->data;
     AVVulkanFramesContext *images = frames->hwctx;
     const VkVideoProfileListInfoKHR *profiles = images->create_pnext;
@@ -336,6 +342,8 @@ static int prepare_vulkan_frames(WlrHwDecoder *self, AVCodecContext *codec) {
 
 static enum AVPixelFormat pick_hardware(AVCodecContext *codec, const enum AVPixelFormat *formats) {
     WlrHwDecoder *self = codec->opaque;
+    /* FFmpeg asks again, without the format, when its hardware setup failed. */
+    self->offered = 0;
     for (; *formats != AV_PIX_FMT_NONE; formats++) {
         if (*formats != self->backend.pixels) continue;
 #ifdef WLR_VULKAN
@@ -759,8 +767,13 @@ static int export_vaapi(Held *slot, enum AVPixelFormat samples, WlrHwFrame *out)
 }
 
 #ifdef WLR_VULKAN
-/* The export of `image`, made on its first frame; NULL when it is refused. */
-static const ExportedImage *exported_image(WlrHwDecoder *self, VkDevice device, const AVVkFrame *image) {
+/*
+ * The export of `image` of the pool `frames`, made on its first frame; NULL when
+ * it is refused. Only one pool is kept: the stream left the previous one.
+ */
+static const ExportedImage *exported_image(WlrHwDecoder *self, VkDevice device, const AVBufferRef *frames,
+                                           const AVVkFrame *image) {
+    if (self->exported_count && self->exported[0].frames->data != frames->data) forget_images(self);
     for (int i = 0; i < self->exported_count; i++)
         if (self->exported[i].image == image->img[0]) return &self->exported[i];
     if (self->exported_count == WLR_HW_MAX_IMAGES) return NULL;
@@ -787,7 +800,11 @@ static const ExportedImage *exported_image(WlrHwDecoder *self, VkDevice device, 
         .memory = image->mem[0],
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
     };
-    if (self->get_memory_fd(device, &memory, &entry->fd) != VK_SUCCESS) return NULL;
+    if (!(entry->frames = ff.av_buffer_ref(frames))) return NULL;
+    if (self->get_memory_fd(device, &memory, &entry->fd) != VK_SUCCESS) {
+        ff.av_buffer_unref(&entry->frames);
+        return NULL;
+    }
     self->exported_count++;
     return entry;
 }
@@ -816,7 +833,7 @@ static int export_vulkan(WlrHwDecoder *self, Held *slot, enum AVPixelFormat samp
         .pValues = &decoded,
     };
     if (self->wait_semaphores(device, &wait, WLR_HW_DECODE_NS) != VK_SUCCESS) return WLR_HW_ERR_DECODE;
-    const ExportedImage *exported = exported_image(self, device, image);
+    const ExportedImage *exported = exported_image(self, device, slot->hw->hw_frames_ctx, image);
     if (!exported) return WLR_HW_ERR_LAYOUT;
     out->format = samples == AV_PIX_FMT_NV12 ? WLR_HW_NV12 : WLR_HW_P010;
     out->nb_objects = 1;
