@@ -3,9 +3,9 @@
 //!
 //! The driver compiles a pipeline for tens of milliseconds on one core and
 //! compiles several at once, so [`scope`] costs about the slowest pipeline
-//! instead of their sum. The outcome is the one of building every pipeline where
-//! it was requested: a candidate with a failed pipeline is refused with the error
-//! of the first one in request order, whichever thread met an error first.
+//! instead of their sum. Which error refuses a candidate does not depend on the
+//! threads: the one of its preparation, which made what the pipelines are built
+//! from, otherwise the one of the first failed pipeline in request order.
 
 use std::{
     cell::Cell,
@@ -58,19 +58,20 @@ struct Queue<'a> {
 }
 
 impl Queue<'_> {
+    /// The next request; `None` when no more can come.
+    fn next(&self) -> Option<Job> {
+        // The guard is dropped before the build. A thread waiting here for a
+        // request keeps the others waiting for the lock, which is the same.
+        self.jobs
+            .lock()
+            .expect("no code panics while it holds the pipeline queue")
+            .recv()
+            .ok()
+    }
+
     /// Builds requested pipelines until no more can be requested.
     fn run(&self) {
-        loop {
-            // The guard is dropped before the build. A thread waiting here for a
-            // request keeps the others waiting for the lock, which is the same.
-            let job = self
-                .jobs
-                .lock()
-                .expect("no code panics while it holds the pipeline queue")
-                .recv();
-            let Ok(job) = job else {
-                return;
-            };
+        while let Some(job) = self.next() {
             if self.failed_before(job.order) {
                 continue;
             }
@@ -154,10 +155,13 @@ impl Builds<'_, '_> {
 /// built. The calling thread helps after `prepare`. A panic of a build is a panic
 /// here, after the other threads ended.
 ///
+/// `prepare` drains the error scopes of what it makes before it returns
+/// ([`preparation::checked`] inside, not around): a pipeline of a refused layout
+/// or module fails too, and only the error of `prepare` names the cause.
+///
 /// # Errors
-/// The error of the earliest failed pipeline, otherwise that of `prepare`: all
-/// pipelines were requested before `prepare` failed. Only a failed upload flush
-/// goes first, because it is fatal for the device and must not look retryable.
+/// The error of `prepare`, and then pipelines not begun yet are not built;
+/// otherwise the error of the earliest failed pipeline.
 pub(crate) fn scope<T>(
     gpu: &Gpu,
     prepare: impl FnOnce(&Builds<'_, '_>) -> Result<T, RenderError>,
@@ -187,17 +191,21 @@ fn scope_on<T>(
         let candidate = prepare(&builds);
         // Ends the queue: the threads leave it when the last job is taken.
         drop(builds);
-        queue.run();
+        if candidate.is_ok() {
+            queue.run();
+        } else {
+            while queue.next().is_some() {}
+        }
         candidate
     });
+    let candidate = candidate?;
     let failure = queue
         .failure
         .into_inner()
         .expect("no code panics while it holds the pipeline failure");
-    match (candidate, failure) {
-        (Err(error @ RenderError::UploadFlush(_)), _) => Err(error),
-        (_, Some((_, error))) => Err(error),
-        (candidate, None) => candidate,
+    match failure {
+        Some((_, error)) => Err(error),
+        None => Ok(candidate),
     }
 }
 

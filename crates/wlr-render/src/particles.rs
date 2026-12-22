@@ -2641,32 +2641,32 @@ impl ParticleRenderer {
         let request_pipeline = |blend, label, layout: &wgpu::PipelineLayout, fragment| {
             let (shader, layout) = (shader.clone(), layout.clone());
             builds.request(crate::authored::STAGE, move |gpu| {
-            gpu.create_pipeline(&Pipeline {
-                label,
-                layout: &layout,
-                vertex: EntryPoint {
-                    module: &shader,
-                    entry: "vertex",
-                },
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4],
-                })],
-                fragment: EntryPoint {
-                    module: &shader,
-                    entry: fragment,
-                },
-                target: wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend),
-                    write_mask: if has_prefix {
-                        crate::prefix_color_writes()
-                    } else {
-                        wgpu::ColorWrites::ALL
+                gpu.create_pipeline(&Pipeline {
+                    label,
+                    layout: &layout,
+                    vertex: EntryPoint {
+                        module: &shader,
+                        entry: "vertex",
                     },
-                },
-            })
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Instance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4],
+                    })],
+                    fragment: EntryPoint {
+                        module: &shader,
+                        entry: fragment,
+                    },
+                    target: wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: if has_prefix {
+                            crate::prefix_color_writes()
+                        } else {
+                            wgpu::ColorWrites::ALL
+                        },
+                    },
+                })
             })
         };
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {

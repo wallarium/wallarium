@@ -94,25 +94,73 @@ fn the_calling_thread_alone_builds_in_order_and_stops_at_the_first_failure() {
     assert_eq!(order.iter().collect::<Vec<_>>(), [(0, caller), (1, caller)]);
 }
 
+/// Requests a pipeline of a module and a layout the preparation made itself.
+fn request_from_parts(
+    gpu: &Gpu,
+    threads: usize,
+    shader: &'static str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> Result<BuiltPipeline, RenderError> {
+    let (built, wait) = mpsc::channel();
+    scope_on(gpu, &workers(threads), |builds| {
+        preparation::checked(gpu, "cause", || {
+            let module = gpu.create_shader_module("module", shader);
+            let bindings = gpu
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: None,
+                    entries,
+                });
+            let layout = gpu
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&bindings)],
+                    immediate_size: 0,
+                });
+            let pipeline = builds.request("consequence", move |gpu| {
+                let pipeline = crate::scene_pipeline(
+                    gpu,
+                    &module,
+                    &layout,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    None,
+                );
+                built.send(()).unwrap();
+                pipeline
+            });
+            if threads > 1 {
+                wait.recv().unwrap();
+            }
+            Ok(pipeline)
+        })
+    })
+}
+
 #[test]
-fn a_pipeline_fails_before_the_preparation_that_requested_it() {
+fn a_refused_module_or_layout_is_reported_not_the_pipeline_it_breaks() {
     let gpu = gpu();
+    let twice = [crate::texture_entry(1), crate::texture_entry(1)];
     for threads in [1, 3] {
-        let refused = |shader, error: fn() -> RenderError| {
-            scope_on(&gpu, &workers(threads), |builds| {
-                builds.request("pipeline", move |gpu| build(gpu, shader));
-                Err::<(), _>(error())
-            })
-        };
-        let input = || RenderError::Input("later".into());
-        let flush = || RenderError::UploadFlush("device".into());
-        assert_eq!(stage(refused("not WGSL", input)), "pipeline");
-        assert!(matches!(refused(SHADER, input), Err(RenderError::Input(_))));
-        assert!(matches!(
-            refused("not WGSL", flush),
-            Err(RenderError::UploadFlush(_))
-        ));
+        for (shader, entries) in [("not WGSL", &twice[..1]), (SHADER, &twice[..])] {
+            assert_eq!(
+                stage(request_from_parts(&gpu, threads, shader, entries)),
+                "cause"
+            );
+        }
+        request_from_parts(&gpu, threads, SHADER, &twice[..1])
+            .unwrap()
+            .get();
     }
+}
+
+#[test]
+fn a_refused_preparation_builds_nothing_more() {
+    let result = scope_on(&gpu(), &workers(1), |builds| {
+        builds.request("scene", |_| panic!("built for a refused candidate"));
+        Err::<(), _>(RenderError::Input("refused".into()))
+    });
+    assert!(matches!(result, Err(RenderError::Input(_))));
 }
 
 #[test]

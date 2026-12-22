@@ -1,4 +1,10 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use wlr_content::{BlendMode, DecodedImage, ImageSource, Scene, SceneImage};
 
@@ -7,11 +13,14 @@ use crate::{Gpu, SceneRenderer};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
-/// A store in memory; `written` lists the keys in the order of writes.
+/// A store in memory; `written` lists the keys in the order of writes, `loads`
+/// counts the reads.
 #[derive(Default)]
 struct Memory {
     entries: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     written: Mutex<Vec<Vec<u8>>>,
+    loads: AtomicUsize,
+    load_time: Duration,
 }
 
 #[allow(unsafe_code, reason = "states the store contract for the test store")]
@@ -19,6 +28,8 @@ struct Memory {
 // wgpu, which wgpu refuses before the driver sees them.
 unsafe impl PipelineStore for Memory {
     fn load(&self, shaders: &[u8]) -> Option<Vec<u8>> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(self.load_time);
         self.entries.lock().unwrap().get(shaders).cloned()
     }
 
@@ -181,4 +192,29 @@ fn an_entry_is_not_stored_while_a_pipeline_is_built_through_it() {
     gpu.store_pipelines();
     drop(gpu);
     assert_eq!(store.take_written(), [b"shaders".to_vec()]);
+}
+
+#[test]
+fn threads_that_need_one_entry_at_once_read_it_once() {
+    let store = Arc::new(Memory {
+        load_time: Duration::from_millis(100),
+        ..Memory::default()
+    });
+    let Some(gpu) = gpu(&store) else {
+        return;
+    };
+    let caches = gpu.pipelines.as_ref().unwrap();
+    let start = Barrier::new(4);
+    let opened = std::thread::scope(|scope| {
+        [(); 4]
+            .map(|()| {
+                scope.spawn(|| {
+                    start.wait();
+                    caches.begin(&gpu.device, b"shaders")
+                })
+            })
+            .map(|thread| thread.join().unwrap())
+    });
+    assert!(opened.iter().all(|cache| *cache == opened[0]), "one cache");
+    assert_eq!(store.loads.load(Ordering::Relaxed), 1);
 }

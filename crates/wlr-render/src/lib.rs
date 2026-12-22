@@ -2787,8 +2787,8 @@ impl SceneRenderer {
                     // Admission may call us again. Keep the original error for the caller.
                     return Err(RenderError::Input(error.to_string()));
                 }
-                match preparation::checked_scene(gpu, || {
-                    pipeline_builds::scope(gpu, |builds| {
+                match pipeline_builds::scope(gpu, |builds| {
+                    preparation::checked_scene(gpu, || {
                         Self::build_scene(
                             gpu,
                             builds,
@@ -3942,9 +3942,9 @@ impl SceneRenderer {
         let mut histories = Vec::new();
         let mut retired = self.retired_source_uploads;
         let mut vec3_slots = self.vec3_slots.clone();
-        let (mut candidate, cache_layer) = preparation::checked(gpu, "live text canvas", || {
-            let (mut draw, cache_layer) = pipeline_builds::scope(gpu, |builds| {
-                ImagePreparation {
+        let (mut candidate, cache_layer) = pipeline_builds::scope(gpu, |builds| {
+            preparation::checked(gpu, "live text canvas", || {
+                let (mut draw, cache_layer) = ImagePreparation {
                     gpu,
                     builds,
                     layout: &self.pass_layout,
@@ -3967,42 +3967,42 @@ impl SceneRenderer {
                     fixed_source: self.active_producers[image],
                     timing_enabled: self.timing.is_some(),
                 }
-                .prepare(input, image, blend_path, &plan, false, bytes)
-            })?;
-            if timed_images.len() != old.timed_range.len() {
-                return Err(RenderError::Input(
-                    "live text changed its timed bindings".into(),
-                ));
-            }
-            let placement =
-                draw.layer_placement(self.scene_size[0], self.camera.offset(), state)?;
-            let _ = draw.write_layer(gpu, self.scene_size, state, placement);
-            for ((owner, key), value) in &old.script_constants {
-                let _ = draw.write_script_constant(gpu, *owner, key, value)?;
-            }
-            if let Some(thumbnails) = &self.media_thumbnails {
-                for pass in &mut draw.passes {
-                    if let PreparedPass::Authored(pass) = pass {
-                        pass.bind_media_thumbnails(thumbnails);
-                    }
-                }
-            }
-            if !histories.is_empty() {
-                let mut encoder =
-                    gpu.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("clear-grown-text-history"),
-                        });
-                for &index in &histories {
-                    drop(begin_pass(
-                        &mut encoder,
-                        &targets[index].view,
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                .prepare(input, image, blend_path, &plan, false, bytes)?;
+                if timed_images.len() != old.timed_range.len() {
+                    return Err(RenderError::Input(
+                        "live text changed its timed bindings".into(),
                     ));
                 }
-                gpu.queue.submit([encoder.finish()]);
-            }
-            Ok((draw, cache_layer))
+                let placement =
+                    draw.layer_placement(self.scene_size[0], self.camera.offset(), state)?;
+                let _ = draw.write_layer(gpu, self.scene_size, state, placement);
+                for ((owner, key), value) in &old.script_constants {
+                    let _ = draw.write_script_constant(gpu, *owner, key, value)?;
+                }
+                if let Some(thumbnails) = &self.media_thumbnails {
+                    for pass in &mut draw.passes {
+                        if let PreparedPass::Authored(pass) = pass {
+                            pass.bind_media_thumbnails(thumbnails);
+                        }
+                    }
+                }
+                if !histories.is_empty() {
+                    let mut encoder =
+                        gpu.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("clear-grown-text-history"),
+                            });
+                    for &index in &histories {
+                        drop(begin_pass(
+                            &mut encoder,
+                            &targets[index].view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        ));
+                    }
+                    gpu.queue.submit([encoder.finish()]);
+                }
+                Ok((draw, cache_layer))
+            })
         })?;
 
         // From here the transaction is infallible. Only the candidate's target

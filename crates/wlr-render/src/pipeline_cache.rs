@@ -19,7 +19,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     fmt,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     thread::JoinHandle,
 };
 
@@ -117,11 +117,18 @@ impl Pipeline<'_> {
     }
 }
 
-/// The cache of a shader pair used since the last [`PipelineCaches::store_used`].
-struct Used {
+/// The cache of a shader pair.
+struct Opened {
     cache: wgpu::PipelineCache,
     /// What the store held for it.
     stored: Option<Vec<u8>>,
+}
+
+/// A shader pair used since the last [`PipelineCaches::store_used`].
+#[derive(Default)]
+struct Used {
+    /// Set by the first thread that needs it; the others wait for it.
+    opened: Arc<OnceLock<Opened>>,
     /// Pipelines the driver is building through it now.
     building: usize,
 }
@@ -173,27 +180,27 @@ impl PipelineCaches {
     /// The cache to build a pipeline of `shaders` through; it is not stored
     /// before the matching [`Self::end`].
     fn begin(&self, device: &wgpu::Device, shaders: &[u8]) -> wgpu::PipelineCache {
-        if let Some(used) = self.used().get_mut(shaders) {
+        let opened = {
+            let mut used = self.used();
+            let used = used.entry(shaders.to_vec()).or_default();
             used.building += 1;
-            return used.cache.clone();
-        }
-        // The store and the driver answer outside the lock. Another thread may
-        // open the same entry meanwhile: the first one in is used by both.
-        let stored = self.store.load(shaders);
-        load_trace::count(if stored.is_some() {
-            Phase::GpuPipelineCacheHit
-        } else {
-            Phase::GpuPipelineCacheMiss
+            Arc::clone(&used.opened)
+        };
+        // The store and the driver answer outside the lock: only threads that
+        // need this entry wait.
+        let opened = opened.get_or_init(|| {
+            let stored = self.store.load(shaders);
+            load_trace::count(if stored.is_some() {
+                Phase::GpuPipelineCacheHit
+            } else {
+                Phase::GpuPipelineCacheMiss
+            });
+            Opened {
+                cache: open(device, stored.as_deref()),
+                stored,
+            }
         });
-        let cache = open(device, stored.as_deref());
-        let mut used = self.used();
-        let used = used.entry(shaders.to_vec()).or_insert(Used {
-            cache,
-            stored,
-            building: 0,
-        });
-        used.building += 1;
-        used.cache.clone()
+        opened.cache.clone()
     }
 
     /// A pipeline begun with `shaders` is built.
@@ -223,7 +230,11 @@ impl PipelineCaches {
         let writer = std::thread::Builder::new()
             .name("pipeline-store".into())
             .spawn(move || {
-                for (shaders, Used { cache, stored, .. }) in used {
+                for (shaders, used) in used {
+                    let Opened { cache, stored } = used
+                        .opened
+                        .get()
+                        .expect("an entry was opened before its pipelines were built");
                     if let Some(compiled) = cache.get_data()
                         && stored.as_ref() != Some(&compiled)
                     {
