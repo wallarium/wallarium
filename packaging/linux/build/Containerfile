@@ -36,6 +36,16 @@ RUN set -e; mkdir /tmp/ffmpeg; cd /tmp/ffmpeg; \
 6.0 57be87c22d9b49c112b6d24bc67d42508660e6b718b3db89c44e47e289137082
 VERSIONS
 RUN rm -rf /tmp/ffmpeg
+
+# Vulkan headers for the Vulkan Video decoder of the same helper; libvulkan is loaded at run time.
+RUN set -e; cd /tmp; \
+    curl -sSfL --retry 3 -o vulkan-headers.tar.gz \
+      https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.372.tar.gz; \
+    echo '836b7b577972bbc7b263a0f42471dae3763f73b1c9936c07995abf53daaaa182  vulkan-headers.tar.gz' | sha256sum -c -; \
+    mkdir -p /opt/vulkan-headers; \
+    tar -xzf vulkan-headers.tar.gz -C /opt/vulkan-headers --strip-components=1; \
+    rm vulkan-headers.tar.gz
+ENV WLR_VIDEO_VULKAN_INCLUDE=/opt/vulkan-headers/include
 ENV WLR_VIDEO_FFMPEG_INCLUDE=/opt/ffmpeg/9.0/include:/opt/ffmpeg/8.0/include:/opt/ffmpeg/7.0/include:/opt/ffmpeg/6.0/include
 
 # RUST is the channel of rust-toolchain.toml. RUSTUP_TOOLCHAIN keeps rustup from adding the

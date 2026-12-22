@@ -89,9 +89,10 @@ the picker, the tray and the service must come from the same release.
 
 ## Video problems
 
-- **Video stutters or uses a lot of CPU.** Check the log for the decode path: Wallarium uses VA-API
-  when the GPU supports the codec and falls back to the CPU otherwise. Install your GPU's VA-API
-  driver (`intel-media-driver` for Intel, the Mesa VA-API driver for AMD). The reason
+- **Video stutters or uses a lot of CPU.** Check the log for the decode path: Wallarium uses VA-API,
+  or Vulkan Video on NVIDIA, when the GPU supports the codec and falls back to the CPU otherwise.
+  Install your GPU's VA-API driver (`intel-media-driver` for Intel, the Mesa VA-API driver for AMD);
+  NVIDIA needs FFmpeg 9, with an older one install `libva-nvidia-driver`. The reason
   `ffmpeg-libraries` means that the system has no FFmpeg libraries of a supported version (6 to 9):
   install the `ffmpeg` package of your distribution.
 - **Colours look wrong.** On the Monitors page, Advanced, turn on **Video color conversion on the CPU

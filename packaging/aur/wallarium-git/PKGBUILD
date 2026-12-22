@@ -33,7 +33,7 @@ depends=(
   'coreutils'             # /usr/bin/timeout inside the sandbox
   'bash'                  # /usr/bin/sh for the launcher
 )
-makedepends=('git' 'cargo')
+makedepends=('git' 'cargo' 'vulkan-headers')
 optdepends=(
   'wallarium-cef135-bin: web wallpapers (CEF 135 runtime in /usr/lib/wallarium/cef135)'
 )

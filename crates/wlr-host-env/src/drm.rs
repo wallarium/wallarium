@@ -276,6 +276,41 @@ pub fn pci_address_of_node(node: &Path) -> Result<Option<String>, SysError> {
         .map(|pci| pci.address))
 }
 
+/// The kernel driver that owns an explicit render node (`i915`, `amdgpu`,
+/// `nvidia`, …).
+///
+/// # Errors
+/// The node is not a canonical render node, or its device has no readable driver.
+pub fn driver_of_node(node: &Path) -> Result<String, SysError> {
+    if cfg!(not(target_os = "linux")) {
+        return Err(SysError::Unsupported(DRM));
+    }
+    driver_of(Path::new(SYS_DIR), node)
+}
+
+fn driver_of(sys: &Path, node: &Path) -> Result<String, SysError> {
+    let name = node
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| SysError::Untrusted {
+            path: node.to_owned(),
+            reason: "render node must be /dev/dri/renderD<minor>",
+        })?;
+    let link = node_sysfs(sys, name)?.parent.join("driver");
+    let target = std::fs::read_link(&link).map_err(|source| SysError::Io {
+        path: link.clone(),
+        source,
+    })?;
+    target
+        .file_name()
+        .and_then(|driver| driver.to_str())
+        .map(str::to_owned)
+        .ok_or(SysError::Untrusted {
+            path: link,
+            reason: "driver link has no name",
+        })
+}
+
 /// The sysfs device of render node `name` (`renderD<minor>`) and its PCI identity.
 /// Callers verify the node itself ([`verify_metadata`] or [`verify_node`]).
 ///
@@ -625,6 +660,20 @@ mod tests {
             sys.find(Some("0000:02:00.0"), 0x10de, 0x2684),
             Err(SysError::NotFound { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn driver_is_the_name_of_the_device_driver_link() {
+        let sys = FakeSys::new("driver");
+        let node = Path::new("/dev/dri/renderD129");
+        assert!(matches!(
+            driver_of(&sys.sys(), node),
+            Err(SysError::Io { .. })
+        ));
+        let device = node_sysfs(&sys.sys(), "renderD129").unwrap().parent;
+        std::os::unix::fs::symlink("../../bus/pci/drivers/nvidia", device.join("driver")).unwrap();
+        assert_eq!(driver_of(&sys.sys(), node).unwrap(), "nvidia");
     }
 
     #[cfg(unix)]

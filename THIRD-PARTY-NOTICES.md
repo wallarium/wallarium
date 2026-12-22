@@ -127,8 +127,8 @@ Flutter, gaussianiir, rustc-hash) are kept in `tools/crate_notices/` and are par
 FFmpeg, PulseAudio (`libpulse`), the Vulkan loader and drivers, Wayland, X11/XCB,
 Fontconfig, xkbcommon, EGL/OpenGL and other system libraries are not bundled with
 Wallarium. They are used from the host system under their own licences. On Linux,
-the VA-API decode helper `wlr-video-hwdec` is compiled against FFmpeg headers and loads
-the system's `libavformat`, `libavcodec` and `libavutil` at run time
+the hardware decode helper `wlr-video-hwdec` is compiled against FFmpeg and Vulkan headers and
+loads the system's `libavformat`, `libavcodec`, `libavutil` and `libvulkan` at run time
 (`WLR_VIDEO_BUILD_VAAPI=0` disables it); its use of them is also subject to the licence of
 that FFmpeg build. The other Wallarium binaries do not load FFmpeg; they run the `ffmpeg` and `ffprobe`
 programs as separate processes.

@@ -27,7 +27,15 @@ use wlr_video::{
     VideoDecodePolicy, VideoDecoder, VideoDmabufFrame, VideoOutput, Yuv420Format,
 };
 
-const EXTENT: [u32; 2] = [640, 360];
+/// Full frames and heights that no codec block (16, 64) or tiling divides.
+const EXTENTS: [[u32; 2]; 6] = [
+    [640, 360],
+    [1000, 562],
+    [1280, 692],
+    [1366, 768],
+    [1920, 1080],
+    [3840, 2160],
+];
 
 struct Clip {
     file: &'static str,
@@ -150,8 +158,11 @@ fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
             continue;
         }
         let path = dir.path().join(clip.file);
-        encode(&path, &clip)?;
-        compare(&gpu, &path, &clip, p010).with_context(|| clip.file)?;
+        for extent in EXTENTS {
+            encode(&path, &clip, extent)?;
+            compare(&gpu, &path, &clip, extent, p010)
+                .with_context(|| format!("{} at {extent:?}", clip.file))?;
+        }
     }
     Ok(())
 }
@@ -299,7 +310,7 @@ fn import(
 
 /// Decodes the first three frames through the helper and the CPU decoder and
 /// requires the converted pixels to agree within the parity bound (2 per channel).
-fn compare(gpu: &Gpu, path: &Path, clip: &Clip, p010: bool) -> Result<()> {
+fn compare(gpu: &Gpu, path: &Path, clip: &Clip, extent: [u32; 2], p010: bool) -> Result<()> {
     let output = VideoOutput::Yuv420 { p010 };
     let mut hw = VideoDecoder::open_with_output(
         File::open(path)?,
@@ -335,8 +346,8 @@ fn compare(gpu: &Gpu, path: &Path, clip: &Clip, p010: bool) -> Result<()> {
             frame.source_pts, reference.source_pts,
             "frame {index} source timestamp"
         );
-        assert_eq!([frame.width, frame.height], EXTENT);
-        assert_eq!([reference.width, reference.height], EXTENT);
+        assert_eq!([frame.width, frame.height], extent);
+        assert_eq!([reference.width, reference.height], extent);
         assert_eq!((frame.format, frame.color), (clip.format, resolved));
         assert_eq!((reference.format, reference.color), (clip.format, resolved));
 
@@ -360,8 +371,8 @@ fn compare(gpu: &Gpu, path: &Path, clip: &Clip, p010: bool) -> Result<()> {
                 color,
             },
         )?;
-        let actual = imported.capture(gpu, EXTENT)?;
-        let expected = uploaded.capture(gpu, EXTENT)?;
+        let actual = imported.capture(gpu, extent)?;
+        let expected = uploaded.capture(gpu, extent)?;
         imported.poll_dmabuf();
         assert_eq!(actual.len(), expected.len());
         let (max, differing) =
@@ -373,7 +384,7 @@ fn compare(gpu: &Gpu, path: &Path, clip: &Clip, p010: bool) -> Result<()> {
                     (max.max(delta), differing + usize::from(delta != 0))
                 });
         println!(
-            "{} frame {index} {:?} modifier {modifier:#x}: max {max}, differing channels {differing}/{}",
+            "{} {extent:?} frame {index} {:?} modifier {modifier:#x}: max {max}, differing channels {differing}/{}",
             clip.file,
             clip.format,
             actual.len()
@@ -396,8 +407,9 @@ fn compare(gpu: &Gpu, path: &Path, clip: &Clip, p010: bool) -> Result<()> {
     Ok(())
 }
 
-fn encode(path: &Path, clip: &Clip) -> Result<()> {
-    ffmpeg("testsrc2=size=640x360:rate=30", clip.encode, path)
+fn encode(path: &Path, clip: &Clip, [width, height]: [u32; 2]) -> Result<()> {
+    let source = format!("testsrc2=size={width}x{height}:rate=30");
+    ffmpeg(&source, clip.encode, path)
 }
 
 /// Encodes three frames of the lavfi `source` with `encode` arguments.

@@ -7,7 +7,7 @@
 use std::{
     collections::VecDeque,
     fmt,
-    os::fd::{BorrowedFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd},
     sync::{Arc, Mutex},
 };
 
@@ -656,6 +656,146 @@ fn query_support(
     .then_some([image.max_extent.width, image.max_extent.height]))
 }
 
+/// A sampled image over imported DMA-BUF memory, also during a partially failed import.
+struct VulkanImage {
+    device: ash::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+}
+
+impl Drop for VulkanImage {
+    fn drop(&mut self) {
+        // SAFETY: The image and (possibly null) memory belong to this live
+        // device. wgpu defers dropping the HAL texture until the submissions
+        // that sample it have finished.
+        unsafe {
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+impl VulkanImage {
+    /// The image of the plane `key` in the DMA-BUF `fd` of `size` bytes. The
+    /// whole object is imported and the image bound at the offset of the plane:
+    /// the NVIDIA driver ignores an offset in the explicit plane layout and
+    /// would sample luma as chroma.
+    fn import(
+        hal: &wgpu::hal::vulkan::Device,
+        fd: BorrowedFd<'_>,
+        size: u64,
+        key: &ImportKey,
+    ) -> Result<Self, RenderError> {
+        let device = hal.raw_device();
+        let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let layouts = [vk::SubresourceLayout {
+            offset: 0,
+            row_pitch: key.pitch.into(),
+            ..Default::default()
+        }];
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
+        let mut modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(key.modifier)
+            .plane_layouts(&layouts);
+        let desc = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(key.plane.formats().1)
+            .extent(vk::Extent3D {
+                width: key.extent[0],
+                height: key.extent[1],
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external)
+            .push_next(&mut modifier);
+        // SAFETY: `query_support` accepted this exact single-plane description.
+        let image = unsafe { device.create_image(&desc, None) }
+            .map_err(|error| vulkan_error("create image", error))?;
+        let mut owned = Self {
+            device: device.clone(),
+            image,
+            memory: vk::DeviceMemory::null(),
+        };
+        // SAFETY: The image was just created on this device.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let offset = u64::from(key.offset);
+        if !offset.is_multiple_of(requirements.alignment) {
+            return Err(RenderError::Input(format!(
+                "DMA-BUF plane offset {offset} is not aligned to {}",
+                requirements.alignment
+            )));
+        }
+        // The kernel may report less than the rounded size of the last plane.
+        owned.memory = import_memory(
+            hal,
+            fd,
+            size.max(offset + requirements.size),
+            |fd_types| match requirements.memory_type_bits & fd_types {
+                0 => Err(RenderError::Input(
+                    "video DMA-BUF has no compatible Vulkan memory type".into(),
+                )),
+                types => Ok(types.trailing_zeros()),
+            },
+            None,
+        )?;
+        // SAFETY: Both handles belong to this device; the offset is aligned and
+        // the memory covers the image past it.
+        unsafe { device.bind_image_memory(image, owned.memory, offset) }
+            .map_err(|error| vulkan_error("bind imported memory", error))?;
+        Ok(owned)
+    }
+}
+
+/// Imports `size` bytes of the DMA-BUF `fd` as Vulkan memory. `memory_type`
+/// chooses among the types (a bit set) the driver allows for the descriptor;
+/// `dedicated` names the only resource the memory will be bound to, if any.
+fn import_memory(
+    hal: &wgpu::hal::vulkan::Device,
+    fd: BorrowedFd<'_>,
+    size: u64,
+    memory_type: impl FnOnce(u32) -> Result<u32, RenderError>,
+    dedicated: Option<&mut vk::MemoryDedicatedAllocateInfo<'_>>,
+) -> Result<vk::DeviceMemory, RenderError> {
+    let device = hal.raw_device();
+    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let external_memory =
+        ash::khr::external_memory_fd::Device::new(hal.shared_instance().raw_instance(), device);
+    let mut properties = vk::MemoryFdPropertiesKHR::default();
+    // SAFETY: DMA-BUF import is enabled on this device and the descriptor is live.
+    unsafe { external_memory.get_memory_fd_properties(handle, fd.as_raw_fd(), &mut properties) }
+        .map_err(|error| vulkan_error("fd properties", error))?;
+    let memory_type = memory_type(properties.memory_type_bits)?;
+    let owned = duplicate(fd)?;
+    let mut import = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(handle)
+        .fd(owned.as_raw_fd());
+    let mut allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(size)
+        .memory_type_index(memory_type)
+        .push_next(&mut import);
+    if let Some(dedicated) = dedicated {
+        allocate = allocate.push_next(dedicated);
+    }
+    // SAFETY: The driver allows this memory type for the descriptor, the caller
+    // sized the allocation within the object, and a dedicated allocation names
+    // the caller's live resource.
+    let memory = unsafe { device.allocate_memory(&allocate, None) }
+        .map_err(|error| vulkan_error("allocate imported memory", error))?;
+    // Vulkan consumed the duplicate on success and leaves it to us on failure.
+    let _ = owned.into_raw_fd();
+    Ok(memory)
+}
+
+fn vulkan_error(stage: &str, error: vk::Result) -> RenderError {
+    RenderError::Input(format!("DMA-BUF Vulkan {stage}: {error}"))
+}
+
 /// # Safety
 /// The fd and key must describe the same initialized, synchronized DMA-BUF plane.
 /// The Vulkan adapter must support this exact single-plane image description.
@@ -666,7 +806,10 @@ unsafe fn import_texture(
 ) -> Result<ImportedPlane<wgpu::Texture>, RenderError> {
     let label = "video DMA-BUF plane";
     let pinned = duplicate(fd)?;
-    let fd = duplicate(fd)?;
+    let bytes = rustix::fs::fstat(fd)
+        .ok()
+        .and_then(|stat| u64::try_from(stat.st_size).ok())
+        .ok_or_else(|| RenderError::Input("DMA-BUF size".into()))?;
     let (format, _) = key.plane.formats();
     let size = wgpu::Extent3d {
         width: key.extent[0],
@@ -688,18 +831,18 @@ unsafe fn import_texture(
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
         };
-        // SAFETY: The capability query matched this descriptor. The caller vouches
-        // for the DMA-BUF layout, and HAL consumes the owned fd on all paths.
+        let owned = VulkanImage::import(&device, fd, bytes, key)?;
+        let image = owned.image;
+        // SAFETY: The descriptor matches the created image. The callback owns
+        // the image and its memory until all HAL uses complete.
         unsafe {
-            device.texture_from_dmabuf_fd(
-                fd,
+            device.texture_from_raw(
+                image,
                 &desc,
-                key.modifier,
-                u64::from(key.pitch),
-                u64::from(key.offset),
+                Some(Box::new(move || drop(owned))),
+                wgpu::hal::vulkan::TextureMemory::External,
             )
         }
-        .map_err(|error| RenderError::Input(format!("Vulkan DMA-BUF import: {error}")))?
     };
     let desc = wgpu::TextureDescriptor {
         label: Some(label),

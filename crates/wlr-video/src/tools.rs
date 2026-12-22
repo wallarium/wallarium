@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use wlr_host_env::{TrustedExecutable, Visibility};
 
-use crate::VideoError;
+use crate::{VideoError, hw::protocol::Interface};
 
 static FFMPEG: OnceLock<Result<TrustedExecutable, String>> = OnceLock::new();
 static FFPROBE: OnceLock<Result<TrustedExecutable, String>> = OnceLock::new();
@@ -108,6 +108,13 @@ pub(crate) fn vaapi_node() -> Result<&'static Path, VideoError> {
         })
         .as_deref()
         .map_err(|reason| unavailable(reason))
+}
+
+/// The driver interfaces the helper tries on that node, best first.
+pub(crate) fn decode_interfaces() -> Result<Vec<Interface>, VideoError> {
+    wlr_host_env::drm::driver_of_node(vaapi_node()?)
+        .map(|driver| Interface::of_driver(&driver))
+        .map_err(|error| unavailable(&format!("driver of the render node: {error}")))
 }
 
 /// Names the `wlr-video-hwdec` program of the installation that runs the

@@ -65,7 +65,7 @@ the exact limits are in [Details](#details).
 - [x] User properties
 - [x] Presets
 - [x] Video
-  - [x] Hardware decoding (VA-API)
+  - [x] Hardware decoding (VA-API, Vulkan Video on NVIDIA)
   - [x] Transparent video
   - [x] HDR *(tone mapped to SDR)*
 - [x] Web *(experimental)*
@@ -255,7 +255,7 @@ Children:
 - [x] Correct colour (BT.601, BT.709 and BT.2020 SDR, 8 and 10 bit on the GPU, 12 bit on the CPU) and
   aspect ratio, rotated video, interlaced video
 - [x] Transparent video (VP8 and VP9 with alpha)
-- [x] Hardware decoding through VA-API with a software fallback
+- [x] Hardware decoding through VA-API or Vulkan Video with a software fallback
 - [x] HDR (PQ, HLG) shown on an SDR display with tone mapping (10-bit, through the GPU colour
   conversion; with CPU colour conversion it is refused with the reason)
 - [ ] HDR output to an HDR display

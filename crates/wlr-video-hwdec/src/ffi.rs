@@ -13,7 +13,7 @@ use std::marker::PhantomData;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::path::Path;
 
-use wlr_video::Yuv420Format;
+use wlr_video::{Yuv420Format, hw::protocol::Interface};
 
 /// Shim result codes (`enum` at the top of `shim.c`).
 const OK: i32 = 0;
@@ -24,6 +24,14 @@ const ERR_LAYOUT: i32 = -6;
 /// Shim frame formats (`WLR_HW_NV12`, `WLR_HW_P010` in `shim.c`).
 const FORMAT_NV12: u32 = 0;
 const FORMAT_P010: u32 = 1;
+
+/// `WLR_HW_VAAPI` and `WLR_HW_VULKAN` in `shim.c`.
+fn interface_code(interface: Interface) -> i32 {
+    match interface {
+        Interface::Vaapi => 0,
+        Interface::VulkanVideo => 1,
+    }
+}
 
 #[repr(C)]
 struct WlrHwInfo {
@@ -63,6 +71,7 @@ struct Shim {
         path: *const c_char,
         formats: *const c_char,
         render_node: *const c_char,
+        interface: i32,
         extra_frames: i32,
         out: *mut *mut WlrHwDecoder,
         info: *mut WlrHwInfo,
@@ -212,6 +221,7 @@ impl HwDecoder {
         input: &str,
         formats: &str,
         render_node: &Path,
+        interface: Interface,
         extra_frames: i32,
     ) -> Result<(Self, StreamInfo), ShimError> {
         let c = |text: &str| CString::new(text).map_err(|_| ShimError::Other(-1));
@@ -234,6 +244,7 @@ impl HwDecoder {
                 input.as_ptr(),
                 formats.as_ptr(),
                 node.as_ptr(),
+                interface_code(interface),
                 extra_frames,
                 &raw mut raw,
                 &raw mut info,
@@ -374,13 +385,20 @@ mod tests {
         let clip = two_color_tracks();
         let path = format!("/proc/self/fd/{}", clip.as_raw_fd());
         let ffmpeg = Ffmpeg::load().expect("loading the system FFmpeg libraries");
-        let (mut hw, _) = HwDecoder::open(ffmpeg, &path, wlr_video::hw::FORMATS, &node, 1)
-            .unwrap_or_else(|error| {
-                panic!(
-                    "opening the VA-API decoder on {}: {error:?}",
-                    node.display()
-                )
-            });
+        let (mut hw, _) = HwDecoder::open(
+            ffmpeg,
+            &path,
+            wlr_video::hw::FORMATS,
+            &node,
+            super::Interface::Vaapi,
+            1,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "opening the VA-API decoder on {}: {error:?}",
+                node.display()
+            )
+        });
         let id = hw
             .next()
             .expect("decoding the first H.264 frame with VA-API")

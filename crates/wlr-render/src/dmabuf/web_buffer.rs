@@ -4,14 +4,14 @@ use std::{
     fs::File,
     io::Read,
     ops::Range,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd},
 };
 
 use ash::vk;
 use rustix::fs::{SeekFrom, seek};
 use wgpu::hal::{api::Vulkan, vulkan};
 
-use super::{DmabufBgra, duplicate};
+use super::{DmabufBgra, vulkan_error};
 use crate::RenderError;
 
 const HANDLE_TYPE: vk::ExternalMemoryHandleTypeFlags =
@@ -285,20 +285,6 @@ impl VulkanBuffer {
         support: &WebBufferSupport,
     ) -> Result<(Self, u64), RenderError> {
         let device = hal.raw_device();
-        let external_memory =
-            ash::khr::external_memory_fd::Device::new(hal.shared_instance().raw_instance(), device);
-        let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
-        // SAFETY: The feature enabled external_memory_fd and the kernel
-        // identified this live fd as DMA-BUF before we entered Vulkan.
-        unsafe {
-            external_memory.get_memory_fd_properties(
-                HANDLE_TYPE,
-                source.fd.as_raw_fd(),
-                &mut fd_properties,
-            )
-        }
-        .map_err(|error| vulkan_error("fd properties", error))?;
-
         let range = source.layout.copy_range();
         let mut bind_offset = range.start;
         let (mut owned, mut requirements, mut dedicated) =
@@ -329,45 +315,22 @@ impl VulkanBuffer {
                 source.size
             )));
         }
-        let memory_type = support.memory_type(
-            requirements.memory_type_bits & fd_properties.memory_type_bits,
-            allocation_size,
-        )?;
-        let imported_fd = duplicate(source.fd)?.into_raw_fd();
-        let mut import = vk::ImportMemoryFdInfoKHR::default()
-            .handle_type(HANDLE_TYPE)
-            .fd(imported_fd);
         let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(owned.buffer);
-        let mut allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(allocation_size)
-            .memory_type_index(memory_type)
-            .push_next(&mut import);
-        if support.dedicated_only || dedicated {
-            allocate = allocate.push_next(&mut dedicated_info);
-        }
-
-        // SAFETY: Vulkan reported this memory type for both the DMA-BUF and the
-        // buffer. The allocation meets the requirements, fits in the DMA-BUF,
-        // and names the matching buffer when dedicated allocation is required.
-        owned.memory = match unsafe { device.allocate_memory(&allocate, None) } {
-            Ok(memory) => memory,
-            Err(error) => {
-                // SAFETY: Vulkan consumes the duplicate only on success, so
-                // the raw fd is still live and uniquely owned on failure.
-                drop(unsafe { OwnedFd::from_raw_fd(imported_fd) });
-                return Err(vulkan_error("allocate imported memory", error));
-            }
-        };
+        owned.memory = super::import_memory(
+            hal,
+            source.fd,
+            allocation_size,
+            |fd_types| {
+                support.memory_type(requirements.memory_type_bits & fd_types, allocation_size)
+            },
+            (support.dedicated_only || dedicated).then_some(&mut dedicated_info),
+        )?;
         // SAFETY: Both handles were created on this device. The allocation
         // covers the required range at this aligned offset. Dedicated binds use zero.
         unsafe { device.bind_buffer_memory(owned.buffer, owned.memory, bind_offset) }
             .map_err(|error| vulkan_error("bind imported memory", error))?;
         Ok((owned, bind_offset))
     }
-}
-
-fn vulkan_error(stage: &str, error: vk::Result) -> RenderError {
-    RenderError::Input(format!("Web BGRA DMA-BUF Vulkan {stage}: {error}"))
 }
 
 #[derive(Debug)]
@@ -514,7 +477,10 @@ impl ImportedWebBuffer {
 
 #[cfg(test)]
 mod tests {
-    use std::os::{fd::AsFd, unix::net::UnixStream};
+    use std::os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    };
 
     use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 

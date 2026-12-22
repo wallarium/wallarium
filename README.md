@@ -163,7 +163,7 @@ Full instructions, including the optional web-wallpaper runtime and uninstalling
 | Wallpaper type | Status |
 |---|---|
 | **Scene** | Supported. Images, effects and authored shaders, particles, text, puppet animation, lighting, camera parallax, sound and audio-reactive effects, user properties and presets, SceneScript. Particles include trails, ropes and cursor-reactive effects (particles pulled towards or pushed away from the mouse). Not every scene works yet: unsupported features are refused with a clear reason instead of drawing garbage. Full list: [supported features](docs/user/features.md). |
-| **Video** | Supported. Hardware decoding through VA-API with a CPU fallback, looping, sound. HDR and high-bit-depth video are limited. |
+| **Video** | Supported. Hardware decoding through VA-API or Vulkan Video with a CPU fallback, looping, sound. HDR and high-bit-depth video are limited. |
 | **Web** | **Experimental.** HTML, CSS, JavaScript, Canvas and part of WebGL in a sandboxed browser, with properties, audio visualizers and mouse input. Slower than the other two types (see [Performance](#performance)). |
 | **Application** | **Not supported.** Wallarium never runs executables shipped inside wallpapers. Unity WebGL builds are treated as Web wallpapers. |
 
@@ -288,7 +288,9 @@ The [docs/](docs/README.md) folder also holds the design documents the project i
 
 You need `git`, a C compiler, Python 3.11+, [rustup](https://rustup.rs), and the development
 files of PulseAudio, fontconfig and FFmpeg (`libpulse-dev`, `libfontconfig-dev`, `libavformat-dev`,
-`libavcodec-dev`, `libavutil-dev` on Debian and Ubuntu; included in the regular packages on Arch). The Rust version is pinned in `rust-toolchain.toml`;
+`libavcodec-dev`, `libavutil-dev` on Debian and Ubuntu; included in the regular packages on Arch).
+Hardware decoding on NVIDIA also needs the Vulkan headers at build time (`vulkan-headers` on Arch,
+`libvulkan-dev` on Debian and Ubuntu) and FFmpeg 9. The Rust version is pinned in `rust-toolchain.toml`;
 `tools/bootstrap` installs it together with local copies of CMake and Ninja under `.local/` (it
 does not touch system packages), and `tools/dev` puts them on `PATH`.
 
@@ -314,7 +316,7 @@ target/release/wallarium preview "$W" --assets "$A" \
   --script-worker "$PWD/target/release/wlr-script-worker"
 ```
 
-A video wallpaper decodes on the GPU (VA-API) only with the decode helper of the build, otherwise
+A video wallpaper decodes on the GPU only with the decode helper of the build, otherwise
 on the CPU: add `--video-hwdec "$PWD/target/release/wlr-video-hwdec"`. An installed service takes
 the helper from its installation.
 
