@@ -368,24 +368,58 @@ class EngineInstall(InstallFixture):
         result, text = self.run_install(status=lambda *_: value)
         self.assertEqual(result["status"], "installed", text)
 
+    def report(self, value, journal=""):
+        self.assertIsNone(engine.status_problem(value))
+        return engine.wallpaper_report(value, "/run/store", lambda: journal)
+
     def test_a_wallpaper_that_failed_for_good_is_a_warning_without_waiting(self):
-        gone = {"code": "restore-failed", "message": "project directory: No such file or directory (os error 2)"}
-        receipts = [{"failure": "first try"}, {"failure": "browser probe failed: CEF helper closed IPC\nmore"}]
-        browser = {"code": "activation-failed", "message": json.dumps({"failures": 2, "receipts": receipts})}
-        for value, reason in (
-                (status_reply(output_status("DP-1", "stopped"), last_error=gone), gone["message"]),
-                (status_reply(output_status("DP-1", "stopped", last_failure=browser)),
-                 "browser probe failed: CEF helper closed IPC"),
-                (status_reply(output_status("DP-1", "recovery-required", recovery={"code": "restart-blocked"})),
-                 "restart-blocked")):
-            with self.subTest(reason=reason):
-                self.assertIsNone(engine.status_problem(value))
-                self.assertEqual(engine.wallpaper_problems(value), ([f"DP-1: /p/1: {reason}"], []))
+        value = status_reply(output_status("DP-1", "active"),
+                             output_status("DP-2", "stopped", last_failure={"code": "launch-failed", "message": "no\nx"}))
         result, text = self.run_install(watch=45, status=lambda *_: value)
         self.assertEqual(result["status"], "installed", text)
-        self.assertEqual(result["warnings"], ["DP-1: /p/1: restart-blocked"])
+        self.assertEqual(result["warnings"], ["DP-2: /p/1: no"])
+        self.assertEqual(len(result["advice"]), 1)
+        self.assertIn("Choose another wallpaper", result["advice"][0])
         self.assertEqual(self.sleeps, [])
         self.assertFalse(self.pending.exists())
+
+    def test_the_error_of_the_whole_start_names_no_monitor(self):
+        gone = {"code": "restore-failed", "message": "project directory: No such file or directory (os error 2)"}
+        own = {"code": "launch-failed", "message": "own reason"}
+        warnings, _, starting = self.report(status_reply(
+            output_status("DP-1", "active"), output_status("DP-2", "stopped"), output_status("DP-3", "stopped"),
+            output_status("DP-4", "failed", last_failure=own), last_error=gone))
+        self.assertEqual(warnings, ["DP-4: /p/1: own reason",
+                                    f"the saved wallpapers were not started: {gone['message']}"])
+        self.assertFalse(starting)
+
+    def test_when_no_wallpaper_starts_the_journal_is_named_and_not_another_wallpaper(self):
+        failure = {"code": "activation-failed", "message": "GPU initialization failed"}
+        warnings, advice, _ = self.report(status_reply(output_status("DP-1", "stopped", last_failure=failure),
+                                                       output_status("DP-2", "stopped", connected=False)))
+        self.assertEqual(warnings, ["the service works, but no wallpaper starts",
+                                    "DP-1: /p/1: GPU initialization failed"])
+        self.assertEqual(advice, [f"See: journalctl --user -u {engine.UNIT} -b"])
+
+    def test_a_reason_cut_in_the_receipt_is_completed_from_the_journal(self):
+        full = 'GPU initialization failed: GPU initialization failed: No suitable "adapter" found; vulkan not loaded'
+        cut = full[:engine.RECEIPT_TEXT]
+        message = json.dumps({"failures": 2, "receipts": [{"failure": "first"}, {"failure": cut}]})
+        value = status_reply(output_status("DP-1", "stopped", last_failure={"code": "x", "message": message}))
+        escaped = full.replace('"', '\\"')
+        for journal, expected in ((f'other\nfailed (blocked): "{escaped}"\n{{"failure":"{cut}"}}\n', full),
+                                  ("nothing about it\n", cut + "...")):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.report(value, journal)[0][1], f"DP-1: /p/1: {expected}")
+
+    def test_recovery_names_the_button_and_the_command(self):
+        blocked = {"recovery": {"code": "restart-blocked"}}
+        warnings, advice, _ = self.report(status_reply(
+            output_status("DP-1", "recovery-required", **blocked), output_status("DP-2", "active"),
+            output_status("DP-3", "recovery-required", **blocked)))
+        self.assertEqual(warnings, ["DP-1: /p/1: restart-blocked", "DP-3: /p/1: restart-blocked"])
+        self.assertIn('press "Recover" on the Monitors page', advice[0])
+        self.assertIn("wallarium manager recover --state-dir /run/store --output DP-1 --output DP-3", advice[0])
 
     def test_a_starting_wallpaper_is_waited_for(self):
         restarting = output_status("DP-1", "stopped", transition="reconfiguring", last_failure={"code": "process-exited"})
@@ -412,11 +446,11 @@ class EngineInstall(InstallFixture):
         self.assertIn("unit is failed", result["reason"])
 
     def test_warnings_go_to_stderr_and_the_command_succeeds(self):
-        result = {"status": "installed", "warnings": ["DP-1: /p/1: gone"]}
+        result = {"status": "installed", "warnings": ["DP-1: /p/1: gone"], "advice": ["Do this."]}
         out, err = io.StringIO(), io.StringIO()
         with patch.object(engine, "install", return_value=result), redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(engine.main(["engine-install", "--release-dir", str(self.new)]), 0)
-        self.assertEqual(err.getvalue(), "warning: this wallpaper is not shown: DP-1: /p/1: gone\n")
+        self.assertEqual(err.getvalue(), "warning: DP-1: /p/1: gone\nDo this.\n")
         self.assertEqual(json.loads(out.getvalue()), result)
 
     def test_unattested_unit_is_not_ready_even_without_assignments(self):
@@ -656,19 +690,49 @@ class EngineInstall(InstallFixture):
         self.assertEqual(record["cef_runtime"], "/opt/cef135")
 
 
-    def test_same_release_is_refused(self):
+    def test_the_installed_release_has_nothing_to_install(self):
         launcher, unit, record = self.new_release_files()
         self.launcher.write_bytes(launcher)
         self.unit.write_bytes(unit)
         self.install_json.write_bytes(record)
-        with self.assertRaisesRegex(engine.PackageError, "already the installed release"):
-            self.run_install()
-        self.assertEqual(self.calls(), [])
+        (self.fake / "active").write_text("inactive")
+        result, text = self.run_install()
+        self.assertEqual(result, {"status": "already-installed", "release": str(self.new)})
+        self.assertIn("already the installed release", text)
+        self.assertEqual([call["verb"] for call in self.calls()], ["is-active"])
+        self.assertFalse(self.pending.exists())
+
+    def test_the_running_service_of_the_installed_release_is_checked_and_not_restarted(self):
+        self.assertEqual(self.run_install()[0]["status"], "installed")
+        before = len(self.calls())
+        value = status_reply(output_status("DP-1", "stopped", last_failure={"code": "x", "message": "gone"}))
+        result, text = self.run_install(start=True, status=lambda *_: value)
+        self.assertEqual(result["status"], "already-installed", text)
+        self.assertIn("DP-1: /p/1: gone", result["warnings"])
+        self.assertFalse({"stop", "start"} & {call["verb"] for call in self.calls()[before:]})
+        out = io.StringIO()
+        with patch.object(engine, "install", return_value=result), redirect_stdout(out), redirect_stderr(out):
+            self.assertEqual(engine.main(["engine-install", "--release-dir", str(self.new)]), 0)
+
+    def test_a_running_service_that_does_not_answer_is_started_anew(self):
+        self.assertEqual(self.run_install()[0]["status"], "installed")
+        before = len(self.calls())
+        shutil.rmtree(self.proc / "20001")
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn("starting it anew", text)
+        self.assertEqual([call["verb"] for call in self.calls()[before:] if call["verb"] in ("stop", "start")],
+                         ["stop", "start"])
+
+    def test_a_service_in_a_restart_loop_is_stopped_first(self):
+        (self.fake / "active").write_text("activating")
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        verbs = [call["verb"] for call in self.calls()]
+        self.assertLess(verbs.index("stop"), verbs.index("start"))
 
     def test_a_stopped_service_of_the_same_release_is_started_and_checked(self):
         self.assertEqual(self.run_install()[0]["status"], "installed")
-        with self.assertRaisesRegex(engine.PackageError, "already the installed release"):
-            self.run_install(start=True)
         for path in self.proc.iterdir():
             shutil.rmtree(path)
         (self.fake / "active").write_text("failed")

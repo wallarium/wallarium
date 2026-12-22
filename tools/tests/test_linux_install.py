@@ -158,6 +158,25 @@ class LinuxInstall(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             self.assertEqual({path.name for path in releases.iterdir()}, {self.release_id, old.name})
 
+    def test_a_release_that_did_not_work_does_not_displace_the_one_that_did(self):
+        releases = self.home / ".local/opt/wallarium/releases"
+        launcher = self.home / ".local/bin/wallarium-session"
+        for state, status, kept in (("failed", "1", "0.0.0-worked"), ("activating", "1", "0.0.0-worked"),
+                                    ("failed", "0", "0.0.0-previous"), ("inactive", "0", "0.0.0-previous")):
+            with self.subTest(state=state, status=status):
+                self.systemctl.write_text(FAKE_SYSTEMCTL.replace("esac", f"""  *"show -p ActiveState"*) echo {state} ;;
+  *"show -p ExecMainStatus"*) echo {status} ;;
+esac"""))
+                self.assertEqual(self.install().returncode, 0)
+                for age, name in enumerate(("0.0.0-previous", "0.0.0-worked", "0.0.0-ancient")):
+                    shutil.rmtree(releases / name, ignore_errors=True)
+                    shutil.copytree(releases / self.release_id, releases / name)
+                    os.utime(releases / name, (1_700_000_000 - age, 1_700_000_000 - age))
+                launcher.write_text(launcher.read_text().replace(self.release_id, "0.0.0-previous"))
+                done = self.install()
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual({path.name for path in releases.iterdir()}, {self.release_id, kept})
+
     def test_the_installation_is_writable_only_by_its_owner_under_umask_002(self):
         def writable():
             top = self.home / ".local"

@@ -341,6 +341,15 @@ launcher_release() {
 install_release
 own_dir "$bin_dir"
 previous=$(launcher_release)
+# A release whose service ended with an error or is restarted over and over did not work: the one
+# before it is worth keeping instead. An unclean stop alone (exit status 0) does not count.
+previous_works=1
+if [ -n "$previous" ]; then
+	case $("$sysctl" --user show -p ActiveState --value "$UNIT" 2>/dev/null || true) in
+	activating) previous_works=0 ;;
+	failed) [ "$("$sysctl" --user show -p ExecMainStatus --value "$UNIT" 2>/dev/null || true)" = 0 ] || previous_works=0 ;;
+	esac
+fi
 installer=$release/share/installer/package.py
 
 engine_start=$start
@@ -373,12 +382,8 @@ set -- engine-install --release-dir "$release"
 [ "$with_cef" = 0 ] || set -- "$@" --cef-runtime "$cef_dir"
 [ "$engine_start" = 0 ] || set -- "$@" --start
 if ! "$python" -I -B "$installer" "$@" 2>"$work/engine.err"; then
-	if [ "$previous" = "$release" ] && grep -q 'is already the installed release' "$work/engine.err"; then
-		say "engine: release $release_id is already installed"
-	else
-		cat "$work/engine.err" >&2
-		die "engine-install failed"
-	fi
+	cat "$work/engine.err" >&2
+	die "engine-install failed"
 fi
 
 set -- gui-install --release-dir "$release"
@@ -412,12 +417,24 @@ if command -v gnome-shell >/dev/null 2>&1; then
 	fi
 fi
 
-# Keep this release and the one it replaced. Installing the same release again replaces nothing, and
+# Keep this release and the last one that worked: the replaced one, or the newest of the others when
+# that one did not work. Installing the same release again replaces nothing, and
 # which of the others came before it is not known then: they stay until the next update.
+keep=$previous
+if [ "$previous_works" = 0 ]; then
+	# shellcheck disable=SC2012 # release names have no special characters
+	for dir in $(cd "$releases" && ls -1td -- * 2>/dev/null); do
+		dir=$releases/$dir
+		if [ "$dir" != "$release" ] && [ "$dir" != "$previous" ] && [ -f "$dir/release-info.json" ]; then
+			keep=$dir
+			break
+		fi
+	done
+fi
 for dir in "$releases"/*; do
 	[ "$previous" != "$release" ] || break
 	{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
-	{ [ "$dir" = "$release" ] || [ "$dir" = "$previous" ]; } && continue
+	{ [ "$dir" = "$release" ] || [ "$dir" = "$keep" ]; } && continue
 	rm -rf "$dir"
 	say "removed old release $dir"
 done
@@ -447,9 +464,9 @@ if [ -n "$gnome" ]; then
 fi
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
-# Wallpapers that did not start with the new release; the installation itself is complete.
-if grep '^warning: ' "$work/engine.err" >&2; then
-	[ -z "$notes" ] || printf 'The system check found this before the installation:%s\n' "$notes" >&2
-	say "Choose another wallpaper in Wallarium, or start this one again there once the cause is gone."
+# Wallpapers that are not shown, with what to do; the installation itself is complete.
+if [ -s "$work/engine.err" ]; then
+	cat "$work/engine.err" >&2
+	[ -z "$notes" ] || printf 'The system check before the installation found:%s\n' "$notes" >&2
 fi
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac
