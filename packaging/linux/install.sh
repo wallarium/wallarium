@@ -72,6 +72,8 @@ launcher=$bin_dir/wallarium-session
 	die "run install.sh from the unpacked wallarium archive ($here has no release-info.json, bin/ or share/installer/)"
 release_id=$(sed -n 's/^  "release": "\([A-Za-z0-9][A-Za-z0-9._+-]*\)",\{0,1\}$/\1/p' "$here/release-info.json")
 [ -n "$release_id" ] || die "$here/release-info.json has no release id"
+glibc_floor=$(sed -n 's/^  "glibc": "\([0-9.]*\)",\{0,1\}$/\1/p' "$here/release-info.json")
+[ -n "$glibc_floor" ] || die "$here/release-info.json names no glibc version"
 release=$releases/$release_id
 
 # ---------------------------------------------------------------- dependencies
@@ -97,6 +99,10 @@ find_lib() {
 
 check_dependencies() {
 	[ "$(uname -m)" = x86_64 ] || need "an x86_64 machine (this is $(uname -m))"
+	glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
+	if [ "$(printf '%s\n' "$glibc_floor" "${glibc:-0}" | sort -V | head -n1)" != "$glibc_floor" ]; then
+		need "glibc $glibc_floor or newer (this system has ${glibc:-another C library}): Ubuntu 24.04, Debian 13, a current Fedora or Arch; on older systems build from source"
+	fi
 	python=$(command -v python3 2>/dev/null || true)
 	if [ -z "$python" ] || ! "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
 		need "python3 >= 3.9: runs the installer (package python / python3)"

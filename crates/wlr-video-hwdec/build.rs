@@ -1,16 +1,27 @@
-//! Builds the VA-API decode shim (`src/shim.c`) against the installed FFmpeg
-//! headers on Linux (decisions `video/vaapi-decode`,
-//! `video/vaapi-helper-install-binary`).
+//! Builds the VA-API decode shim (`src/shim.c`) on Linux, once per FFmpeg major
+//! the helper supports (decisions `video/vaapi-decode`,
+//! `video/vaapi-ffmpeg-runtime-load`). Only headers are needed: the shim loads
+//! the libraries of its major at run time, nothing links them.
 //!
-//! Without FFmpeg development files the helper still builds: the shim is
-//! compiled out (`wlr_video_hwdec_shim` unset) and the helper refuses every run
-//! with the usage status, which its owner records as `start-failure` and
-//! decodes on the CPU. Other OSes never build the shim.
+//! `WLR_VIDEO_FFMPEG_INCLUDE` lists include directories, one FFmpeg major each,
+//! preferred first and separated by `:` (the release build). Without it the shim
+//! is built for the installed FFmpeg, found by pkg-config.
+//!
+//! Without FFmpeg headers the helper still builds: the shim is compiled out
+//! (`wlr_video_hwdec_shim` unset) and the helper refuses every run with the
+//! usage status, which its owner records as `start-failure` and decodes on the
+//! CPU. Other OSes never build the shim.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+const INCLUDE_ENV: &str = "WLR_VIDEO_FFMPEG_INCLUDE";
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(wlr_video_hwdec_shim)");
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-env-changed=WLR_VIDEO_BUILD_VAAPI");
+    println!("cargo:rerun-if-env-changed={INCLUDE_ENV}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }
@@ -18,31 +29,64 @@ fn main() {
         println!("cargo:warning=wlr-video-hwdec: VA-API shim disabled by WLR_VIDEO_BUILD_VAAPI=0");
         return;
     }
-    let libraries = ["libavformat", "libavcodec", "libavutil"];
-    // Probe all first without emitting link flags, so a partial set links nothing.
-    for library in libraries {
-        if let Err(error) = pkg_config::Config::new()
+    let majors: Vec<Vec<PathBuf>> = match std::env::var_os(INCLUDE_ENV) {
+        Some(list) => std::env::split_paths(&list)
+            .map(|directory| vec![directory])
+            .collect(),
+        None => match installed_headers() {
+            Ok(includes) => vec![includes],
+            Err(error) => {
+                println!("cargo:warning=wlr-video-hwdec: VA-API shim compiled out ({error})");
+                return;
+            }
+        },
+    };
+    for (index, includes) in majors.iter().enumerate() {
+        cc::Build::new()
+            .file("src/shim.c")
+            .includes(includes)
+            .define("WLR_HW_SHIM", symbol(index).as_str())
+            .warnings(true)
+            .extra_warnings(true)
+            .compile(&symbol(index));
+    }
+    let output = std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR for build scripts");
+    std::fs::write(Path::new(&output).join("shims.rs"), table(majors.len()))
+        .expect("OUT_DIR is writable");
+    println!("cargo:rustc-cfg=wlr_video_hwdec_shim");
+}
+
+/// Include directories of the installed FFmpeg; nothing is linked.
+fn installed_headers() -> Result<Vec<PathBuf>, String> {
+    let mut includes = Vec::new();
+    for library in ["libavformat", "libavcodec", "libavutil"] {
+        let found = pkg_config::Config::new()
             .cargo_metadata(false)
             .probe(library)
-        {
-            println!(
-                "cargo:warning=wlr-video-hwdec: VA-API shim compiled out ({library}: {error})"
-            );
-            return;
-        }
-    }
-    let mut includes = Vec::new();
-    for library in libraries {
-        let found = pkg_config::Config::new()
-            .probe(library)
-            .expect("probed successfully just above");
+            .map_err(|error| format!("{library}: {error}"))?;
         includes.extend(found.include_paths);
     }
-    let mut build = cc::Build::new();
-    build.file("src/shim.c").warnings(true).extra_warnings(true);
-    for include in includes {
-        build.include(include);
+    Ok(includes)
+}
+
+/// The exported table of the shim built for the major at `index` of the list.
+fn symbol(index: usize) -> String {
+    format!("wlr_video_hw_shim_{index}")
+}
+
+/// The Rust side of the list, included by `src/ffi.rs`.
+fn table(count: usize) -> String {
+    let mut statics = String::new();
+    let mut entries = String::new();
+    for index in 0..count {
+        let name = symbol(index);
+        writeln!(statics, "    static {name}: Shim;").expect("writing to a String");
+        write!(entries, "&{name}, ").expect("writing to a String");
     }
-    build.compile("wlr_video_hw_shim");
-    println!("cargo:rustc-cfg=wlr_video_hwdec_shim");
+    format!(
+        "unsafe extern \"C\" {{\n{statics}}}\n\
+         fn shims() -> [&'static Shim; {count}] {{\n    \
+         // SAFETY: each static is a constant table defined by the shim compiled in build.rs.\n    \
+         unsafe {{ [{entries}] }}\n}}\n"
+    )
 }

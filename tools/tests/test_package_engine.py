@@ -24,9 +24,9 @@ DIST = TOOLS.parent / "dist/systemd"
 
 
 def built(binary):
-    """A binary as cargo leaves it in target/release: only the VA-API helper links FFmpeg."""
-    needed = ["libavcodec.so.63", "libc.so.6"] if binary == "wlr-video-hwdec" else ["libc.so.6"]
-    return elf_with_needed(needed, payload=b"built " + binary.encode())
+    """A binary as cargo leaves it in target/release: only the VA-API helper loads FFmpeg."""
+    loaded = b"\0libavcodec.so.63\0" if binary == "wlr-video-hwdec" else b""
+    return elf_with_needed(["libc.so.6"], payload=b"built " + binary.encode() + loaded)
 
 
 def output_status(name, stage, *, connected=True, enabled=True, assigned=True):

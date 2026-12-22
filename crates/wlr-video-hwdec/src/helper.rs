@@ -13,7 +13,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
-use crate::ffi::{HwDecoder, ShimError};
+use crate::ffi::{Ffmpeg, HwDecoder, ShimError};
 use wlr_video::hw::protocol::{Arguments, Exit, MAX_OBJECTS, PlaneRecord, RECORD_BYTES, Record};
 
 /// Seek preroll before the target, as the CLI decoder's `-ss` (two seconds).
@@ -44,7 +44,16 @@ pub(crate) fn main(args: impl Iterator<Item = OsString>) -> i32 {
 
 fn run(arguments: &Arguments) -> Result<(), Exit> {
     let input = wlr_video::hw::stdin_path().map_err(|_| Exit::Usage)?;
+    let ffmpeg = Ffmpeg::load().map_err(|refusals| {
+        // `#` lines are comments of the framecrc dialect the owner reads from stderr.
+        eprintln!("# wlr-video-hwdec: no supported FFmpeg libraries on this system");
+        for refusal in refusals {
+            eprintln!("# {refusal}");
+        }
+        Exit::FfmpegLibraries
+    })?;
     let (mut decoder, info) = HwDecoder::open(
+        ffmpeg,
         input,
         wlr_video::hw::FORMATS,
         &arguments.node,

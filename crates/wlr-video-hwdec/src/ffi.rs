@@ -1,11 +1,13 @@
 //! Safe owner of the VA-API shim (`shim.c`): the only `unsafe` of the decode helper.
 //!
-//! The shim owns every libav object; Rust holds one opaque pointer and copies
+//! `shim.c` is compiled once per supported FFmpeg major; [`Ffmpeg::load`] picks the
+//! copy whose libraries the system has, and only a loaded one opens decoders. The shim owns every libav object; Rust holds one opaque pointer and copies
 //! fixed `#[repr(C)]` results. Nothing calls back into Rust, so no panic can
 //! cross the boundary.
 #![allow(unsafe_code)]
 
-use std::ffi::{CString, c_char};
+use std::ffi::{CStr, CString, c_char};
+use std::fmt;
 use std::marker::PhantomData;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::path::Path;
@@ -52,20 +54,61 @@ struct WlrHwDecoder {
     _opaque: [u8; 0],
 }
 
-unsafe extern "C" {
-    fn wlr_hw_open(
+/// The entry points of the shim built for one FFmpeg major (`WlrHwShim` in `shim.c`).
+#[repr(C)]
+struct Shim {
+    load: unsafe extern "C" fn() -> *const c_char,
+    open: unsafe extern "C" fn(
         path: *const c_char,
         formats: *const c_char,
         render_node: *const c_char,
         extra_frames: i32,
         out: *mut *mut WlrHwDecoder,
         info: *mut WlrHwInfo,
-    ) -> i32;
-    fn wlr_hw_seek(decoder: *mut WlrHwDecoder, pts: i64) -> i32;
-    fn wlr_hw_next(decoder: *mut WlrHwDecoder, out: *mut WlrHwFrame) -> i32;
-    fn wlr_hw_release(decoder: *mut WlrHwDecoder, id: u64) -> i32;
-    fn wlr_hw_held(decoder: *const WlrHwDecoder) -> i32;
-    fn wlr_hw_close(decoder: *mut WlrHwDecoder);
+    ) -> i32,
+    seek: unsafe extern "C" fn(decoder: *mut WlrHwDecoder, pts: i64) -> i32,
+    next: unsafe extern "C" fn(decoder: *mut WlrHwDecoder, out: *mut WlrHwFrame) -> i32,
+    release: unsafe extern "C" fn(decoder: *mut WlrHwDecoder, id: u64) -> i32,
+    held: unsafe extern "C" fn(decoder: *const WlrHwDecoder) -> i32,
+    close: unsafe extern "C" fn(decoder: *mut WlrHwDecoder),
+    test_read_nv12_sample:
+        unsafe extern "C" fn(decoder: *const WlrHwDecoder, id: u64, out: *mut u8) -> i32,
+}
+
+// `fn shims() -> [&'static Shim; N]`: the compiled shims, preferred first (build.rs).
+include!(concat!(env!("OUT_DIR"), "/shims.rs"));
+
+/// The system FFmpeg, loaded through the shim of its major.
+#[derive(Clone, Copy)]
+pub(crate) struct Ffmpeg {
+    shim: &'static Shim,
+}
+
+impl fmt::Debug for Ffmpeg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ffmpeg")
+    }
+}
+
+impl Ffmpeg {
+    /// Loads the first supported FFmpeg major the system has, or says for each
+    /// one why it cannot be used.
+    pub(crate) fn load() -> Result<Self, Vec<String>> {
+        let mut refusals = Vec::new();
+        for shim in shims() {
+            // SAFETY: `load` takes no arguments; the helper is single-threaded, so
+            // nothing races the function table it fills.
+            let refusal = unsafe { (shim.load)() };
+            if refusal.is_null() {
+                return Ok(Self { shim });
+            }
+            // SAFETY: a non-null result is dlerror's NUL-terminated message, valid
+            // until the next dl* call; it is copied before that.
+            let refusal = unsafe { CStr::from_ptr(refusal) };
+            refusals.push(refusal.to_string_lossy().into_owned());
+        }
+        Err(refusals)
+    }
 }
 
 /// Why the shim failed; the helper turns it into its exit status.
@@ -156,6 +199,7 @@ impl HeldFrame<'_> {
 /// An open VA-API decoder of one input.
 #[derive(Debug)]
 pub(crate) struct HwDecoder {
+    ffmpeg: Ffmpeg,
     raw: *mut WlrHwDecoder,
 }
 
@@ -163,6 +207,7 @@ impl HwDecoder {
     /// Opens `input` (a path the process may open, e.g. its stdin path) on
     /// `render_node`, keeping `extra_frames` VA surfaces for frames in flight.
     pub(crate) fn open(
+        ffmpeg: Ffmpeg,
         input: &str,
         formats: &str,
         render_node: &Path,
@@ -180,11 +225,11 @@ impl HwDecoder {
             timebase_num: 0,
             timebase_den: 0,
         };
-        // SAFETY: all strings are NUL-terminated and outlive the call; `raw` and
+        // SAFETY: `ffmpeg` is loaded; all strings are NUL-terminated and outlive the call; `raw` and
         // `info` are valid out-pointers. On failure the shim frees everything and
         // leaves `raw` null.
         let code = unsafe {
-            wlr_hw_open(
+            (ffmpeg.shim.open)(
                 input.as_ptr(),
                 formats.as_ptr(),
                 node.as_ptr(),
@@ -196,7 +241,7 @@ impl HwDecoder {
         if code != OK || raw.is_null() {
             return Err(error(code));
         }
-        let decoder = Self { raw };
+        let decoder = Self { ffmpeg, raw };
         let positive = |value: i32| u32::try_from(value).ok().filter(|value| *value > 0);
         let info = StreamInfo {
             width: positive(info.width).ok_or(ShimError::Other(-1))?,
@@ -212,7 +257,7 @@ impl HwDecoder {
     /// Restarts at `pts` (stream timebase), backward to a keyframe.
     pub(crate) fn seek(&mut self, pts: i64) -> Result<(), ShimError> {
         // SAFETY: `self.raw` is the live decoder owned by `self`.
-        match unsafe { wlr_hw_seek(self.raw, pts) } {
+        match unsafe { (self.ffmpeg.shim.seek)(self.raw, pts) } {
             OK => Ok(()),
             code => Err(error(code)),
         }
@@ -222,7 +267,7 @@ impl HwDecoder {
     pub(crate) fn next(&mut self) -> Result<Option<HeldFrame<'_>>, ShimError> {
         let mut raw = WlrHwFrame::default();
         // SAFETY: `self.raw` is live; `raw` is a valid out-pointer.
-        match unsafe { wlr_hw_next(self.raw, &raw mut raw) } {
+        match unsafe { (self.ffmpeg.shim.next)(self.raw, &raw mut raw) } {
             OK => Ok(Some(HeldFrame {
                 raw,
                 _decoder: PhantomData,
@@ -235,20 +280,20 @@ impl HwDecoder {
     /// Returns a frame's surface to the decoder; unknown ids are ignored.
     pub(crate) fn release(&mut self, id: u64) -> bool {
         // SAFETY: `self.raw` is live; the shim checks the id.
-        unsafe { wlr_hw_release(self.raw, id) == 1 }
+        unsafe { (self.ffmpeg.shim.release)(self.raw, id) == 1 }
     }
 
     /// Frames currently held.
     pub(crate) fn held(&self) -> usize {
         // SAFETY: `self.raw` is live; the call only reads.
-        usize::try_from(unsafe { wlr_hw_held(self.raw) }).unwrap_or(0)
+        usize::try_from(unsafe { (self.ffmpeg.shim.held)(self.raw) }).unwrap_or(0)
     }
 }
 
 impl Drop for HwDecoder {
     fn drop(&mut self) {
-        // SAFETY: `self.raw` came from a successful `wlr_hw_open` and is closed once.
-        unsafe { wlr_hw_close(self.raw) }
+        // SAFETY: `self.raw` came from a successful `open` of this shim and is closed once.
+        unsafe { (self.ffmpeg.shim.close)(self.raw) }
     }
 }
 
@@ -264,13 +309,8 @@ mod tests {
 
     use rustix::fs::{MemfdFlags, memfd_create};
 
-    use super::{HwDecoder, OK, WlrHwDecoder};
+    use super::{Ffmpeg, HwDecoder, OK};
     use wlr_video::{DecodePoll, VideoDecodePolicy, VideoDecoder, VideoOutput};
-
-    unsafe extern "C" {
-        fn wlr_hw_test_read_nv12_sample(decoder: *const WlrHwDecoder, id: u64, out: *mut u8)
-        -> i32;
-    }
 
     fn two_color_tracks() -> File {
         // FFmpeg 9 output options leave lavfi primaries and transfer unspecified.
@@ -332,8 +372,9 @@ mod tests {
             .expect("the VA-API test requires a DRM render node");
         let clip = two_color_tracks();
         let path = format!("/proc/self/fd/{}", clip.as_raw_fd());
-        let (mut hw, _) =
-            HwDecoder::open(&path, wlr_video::hw::FORMATS, &node, 1).unwrap_or_else(|error| {
+        let ffmpeg = Ffmpeg::load().expect("loading the system FFmpeg libraries");
+        let (mut hw, _) = HwDecoder::open(ffmpeg, &path, wlr_video::hw::FORMATS, &node, 1)
+            .unwrap_or_else(|error| {
                 panic!(
                     "opening the VA-API decoder on {}: {error:?}",
                     node.display()
@@ -347,7 +388,8 @@ mod tests {
         let mut actual = [0; 3];
         // SAFETY: `hw` owns the live decoder, `id` identifies its held frame,
         // and `actual` has space for the three bytes written by the shim.
-        let result = unsafe { wlr_hw_test_read_nv12_sample(hw.raw, id, actual.as_mut_ptr()) };
+        let result =
+            unsafe { (ffmpeg.shim.test_read_nv12_sample)(hw.raw, id, actual.as_mut_ptr()) };
         assert_eq!(result, OK, "reading back VA-API frame");
 
         let mut cpu = VideoDecoder::open_with_output(

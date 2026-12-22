@@ -106,6 +106,8 @@ pub enum Exit {
     Device = 4,
     Layout = 5,
     Failure = 6,
+    /// The system has no FFmpeg libraries of a major the helper was built for.
+    FfmpegLibraries = 7,
 }
 
 impl Exit {
@@ -116,6 +118,7 @@ impl Exit {
             Self::Device,
             Self::Layout,
             Self::Failure,
+            Self::FfmpegLibraries,
         ]
         .into_iter()
         .find(|exit| code == Some(*exit as i32))
@@ -372,6 +375,7 @@ mod tests {
     fn exit_codes_map_back_and_success_is_not_a_failure() {
         assert_eq!(Exit::from_code(Some(3)), Some(Exit::CodecUnsupported));
         assert_eq!(Exit::from_code(Some(6)), Some(Exit::Failure));
+        assert_eq!(Exit::from_code(Some(7)), Some(Exit::FfmpegLibraries));
         assert_eq!(Exit::from_code(Some(0)), None);
         assert_eq!(Exit::from_code(None), None);
     }

@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -185,23 +186,30 @@ def check_elf(path, label):
         require(info.st_mode & 0o111, f"{label} is not executable: {path}")
 
 
-# ELF64 dynamic linking (System V gABI): program header types and dynamic tags `elf_needed` reads.
+# ELF64 dynamic linking (System V gABI, GNU symbol versioning): what `elf_dynamic` reads.
 PT_LOAD, PT_DYNAMIC = 1, 2
-DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ = 0, 1, 5, 10
+DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ, DT_VERNEED, DT_VERNEEDNUM = 0, 1, 5, 10, 0x6FFFFFFE, 0x6FFFFFFF
 ELF_PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
 ELF_DYNAMIC_ENTRY = struct.Struct("<qQ")
+ELF_VERNEED = struct.Struct("<HHIII")
+ELF_VERNAUX = struct.Struct("<IHHII")
+MAX_SYMBOL_VERSIONS = 4096
 MAX_PROGRAM_HEADERS = 256
 MAX_DYNAMIC_BYTES = 1 << 20
-# FFmpeg's libraries; only the VA-API helper links them (decision `video/vaapi-helper-install-binary`).
+# FFmpeg's libraries: no binary links them, only the VA-API helper loads them, at run time and by the
+# SONAMEs of the majors it was built for (decision `video/vaapi-ffmpeg-runtime-load`).
 FFMPEG_LIBRARY = re.compile(r"lib(?:av[a-z]*|sw[a-z]*|postproc)\.so(?:\..*)?")
-FFMPEG_LINKER = "wlr-video-hwdec"
+FFMPEG_LOADER = "wlr-video-hwdec"
+AVCODEC_SONAME = re.compile(rb"libavcodec\.so\.([0-9]+)\0")
 
 
-def elf_needed(path, label):
-    """DT_NEEDED of a little-endian ELF64 file, as `readelf -d` lists them; [] without PT_DYNAMIC.
+def elf_dynamic(path, label):
+    """(needed, versions) of a little-endian ELF64 file: its DT_NEEDED names as `readelf -d` lists them,
+    and the symbol versions it requires of each library as `readelf -V` does, {library: [version]}.
+    Both are empty without PT_DYNAMIC.
 
-    Reads only the header, the program headers, the dynamic section and its string table (bounded),
-    never the whole binary (release binaries carry debug info)."""
+    Reads only the headers, the dynamic section and the tables it names (bounded), never the whole
+    binary (release binaries carry debug info)."""
     try:
         opened = os.open(path, FILE_FLAGS)
     except FileNotFoundError as error:
@@ -228,48 +236,71 @@ def elf_needed(path, label):
         segments = [ELF_PROGRAM_HEADER.unpack_from(table, index * phentsize) for index in range(phnum)]
         dynamic = [segment for segment in segments if segment[0] == PT_DYNAMIC]
         if not dynamic:
-            return []
+            return [], {}
         require(len(dynamic) == 1, f"{label} has {len(dynamic)} dynamic sections: {path}")
         _, _, offset, _, _, filesz, _, _ = dynamic[0]
         require(filesz <= MAX_DYNAMIC_BYTES, f"{label} dynamic section exceeds {MAX_DYNAMIC_BYTES} bytes: {path}")
         entries = read(offset, filesz - filesz % ELF_DYNAMIC_ENTRY.size, "dynamic section")
-        needed, strtab, strsz = [], None, None
+        needed, tags = [], {}
         for tag, value in ELF_DYNAMIC_ENTRY.iter_unpack(entries):
             if tag == DT_NULL:
                 break
             if tag == DT_NEEDED:
                 needed.append(value)
-            elif tag == DT_STRTAB:
-                strtab = value
-            elif tag == DT_STRSZ:
-                strsz = value
+            else:
+                tags[tag] = value
         if not needed:
-            return []
+            return [], {}
+        strtab, strsz = tags.get(DT_STRTAB), tags.get(DT_STRSZ)
         require(strtab is not None and strsz is not None and strsz <= MAX_DYNAMIC_BYTES,
                 f"{label} dynamic section has no usable string table: {path}")
-        # DT_STRTAB is a virtual address: the PT_LOAD segment that maps it gives the file offset.
-        mapped = [file_offset + strtab - vaddr
-                  for kind, _, file_offset, vaddr, _, filesz, _, _ in segments
-                  if kind == PT_LOAD and vaddr <= strtab and strtab + strsz <= vaddr + filesz]
-        require(mapped, f"{label} dynamic string table is not in a loaded segment: {path}")
-        strings = read(mapped[0], strsz, "dynamic string table")
-        names = []
-        for start in needed:
+
+        def load(address, length, what):
+            """`length` bytes at a virtual address: the PT_LOAD segment that maps it gives the offset."""
+            mapped = [file_offset + address - vaddr
+                      for kind, _, file_offset, vaddr, _, filesz, _, _ in segments
+                      if kind == PT_LOAD and vaddr <= address and address + length <= vaddr + filesz]
+            require(mapped, f"{label} {what} is not in a loaded segment: {path}")
+            return read(mapped[0], length, what)
+
+        strings = load(strtab, strsz, "dynamic string table")
+
+        def text(start, what):
             end = strings.find(b"\0", start)
-            require(start < strsz and end >= 0, f"{label} DT_NEEDED outside its string table: {path}")
-            names.append(strings[start:end].decode("utf-8", errors="replace"))
-        return names
+            require(start < strsz and end >= 0, f"{label} {what} outside its string table: {path}")
+            return strings[start:end].decode("utf-8", errors="replace")
+
+        names = [text(start, "DT_NEEDED") for start in needed]
+        versions, seen = {}, 0
+        record = tags.get(DT_VERNEED, 0)
+        for _ in range(tags.get(DT_VERNEEDNUM, 0)):
+            _, count, library, first, following = ELF_VERNEED.unpack(
+                load(record, ELF_VERNEED.size, "version requirements"))
+            seen += count + 1
+            require(seen <= MAX_SYMBOL_VERSIONS, f"{label} requires too many symbol versions: {path}")
+            required, entry = versions.setdefault(text(library, "version requirement"), []), record + first
+            for _ in range(count):
+                _, _, _, version, step = ELF_VERNAUX.unpack(load(entry, ELF_VERNAUX.size, "version requirements"))
+                required.append(text(version, "version requirement"))
+                entry += step
+            record += following
+        return names, versions
 
 
 def check_ffmpeg_linkage(path, name, label):
-    """Only `wlr-video-hwdec` links FFmpeg, and it must (a helper built without the shim refuses every
-    video): FFmpeg in any other process costs ~32 ms and ~2000 page faults per start."""
-    ffmpeg = [library for library in elf_needed(path, label) if FFMPEG_LIBRARY.fullmatch(library)]
-    if name == FFMPEG_LINKER:
-        require(any(library.startswith("libavcodec.so") for library in ffmpeg),
-                f"{label} {name} does not link libavcodec (built without the VA-API shim?): {path}")
-    else:
-        require(not ffmpeg, f"{label} {name} links FFmpeg ({', '.join(ffmpeg)}); only {FFMPEG_LINKER} may: {path}")
+    """No binary links FFmpeg: that ties it to one FFmpeg major, and costs ~32 ms and ~2000 page faults
+    per start. `wlr-video-hwdec` must load at least one major (without the shim it refuses every video).
+    Returns the libavcodec majors a binary loads at run time; () for every other binary."""
+    ffmpeg = [library for library in elf_dynamic(path, label)[0] if FFMPEG_LIBRARY.fullmatch(library)]
+    require(not ffmpeg, f"{label} {name} links FFmpeg ({', '.join(ffmpeg)}); "
+            f"only {FFMPEG_LOADER} may use it, loaded at run time: {path}")
+    if name != FFMPEG_LOADER:
+        return ()
+    with os.fdopen(os.open(path, FILE_FLAGS), "rb") as stream, \
+            mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        majors = tuple(sorted({int(major) for major in AVCODEC_SONAME.findall(image)}))
+    require(majors, f"{label} {name} loads no libavcodec (built without the VA-API shim?): {path}")
+    return majors
 
 
 def file_digest(path, label, absent=False):

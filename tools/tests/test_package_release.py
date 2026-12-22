@@ -29,10 +29,11 @@ CHECKOUT_FILES = ("Cargo.toml", "dist", "crates/wlr-gui/data", "crates/wlr-web/t
 ENVIRON = {"SOURCE_DATE_EPOCH": "1700000000", "HOME": "/nonexistent-home"}
 
 
-def fake_elf(name, machine=62, payload=b""):
-    """A 64-bit little-endian ELF executable with e_machine; only the VA-API helper needs FFmpeg."""
-    needed = ["libavcodec.so.63", "libc.so.6"] if name == "wlr-video-hwdec" else ["libc.so.6"]
-    return elf_with_needed(needed, machine, payload)
+def fake_elf(name, machine=62, payload=b"", majors=(60, 61, 62, 63), glibc=("GLIBC_2.39", "GLIBC_ABI_DT_RELR")):
+    """A 64-bit little-endian ELF executable with e_machine; only the VA-API helper loads FFmpeg."""
+    if name == "wlr-video-hwdec":
+        payload += b"".join(b"\0libavcodec.so.%d\0" % major for major in majors)
+    return elf_with_needed(["libc.so.6"], machine, payload, {"libc.so.6": ["GCC_3.0", *glibc]})
 
 
 def make_checkout(root, notices=True):
@@ -108,6 +109,7 @@ class ReleaseArchive(unittest.TestCase):
         info = json.loads(info_bytes)
         self.assertEqual(info["version"], "0.0.1")
         self.assertEqual(info["target"], "x86_64-linux")
+        self.assertEqual(info["glibc"], "2.39")
         self.assertEqual(info["release"], result["release"])
         self.assertRegex(info["release"], r"^0\.0\.1-[0-9a-f]{12}$")
         self.assertIsInstance(info["control_protocol"], int)
@@ -137,8 +139,22 @@ class ReleaseArchive(unittest.TestCase):
         with self.assertRaisesRegex(PackageError, "build machine path"):
             self.build()
 
+    def test_refuses_a_binary_that_needs_a_newer_glibc(self):
+        for version in ("GLIBC_2.40", "GLIBC_2.39.1", "GLIBC_3.0", "GLIBC_PRIVATE", "GLIBC_ABI_GNU2_TLS"):
+            with self.subTest(version=version):
+                (self.target / "wallarium-tray").write_bytes(
+                    fake_elf("wallarium-tray", glibc=("GLIBC_2.9", version)))
+                with self.assertRaisesRegex(PackageError, f"wallarium-tray requires {version} of libc.so.6, "
+                                            "the archive promises glibc 2.39"):
+                    self.build()
+
+    def test_refuses_a_decode_helper_without_every_promised_ffmpeg(self):
+        (self.target / "wlr-video-hwdec").write_bytes(fake_elf("wlr-video-hwdec", majors=(63,)))
+        with self.assertRaisesRegex(PackageError, "loads libavcodec \\(63,\\)"):
+            self.build()
+
     def test_refuses_an_engine_that_links_ffmpeg(self):
-        # Decision `video/vaapi-helper-install-binary`: FFmpeg only in wlr-video-hwdec.
+        # Decision `video/vaapi-ffmpeg-runtime-load`: FFmpeg only in wlr-video-hwdec, at run time.
         (self.target / "wallarium").write_bytes(elf_with_needed(["libpulse.so.0", "libavcodec.so.63"]))
         with self.assertRaisesRegex(PackageError, "wallarium links FFmpeg \\(libavcodec.so.63\\)"):
             self.build()

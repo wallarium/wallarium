@@ -87,8 +87,8 @@ The accepted set (permissive licences plus explicit per-crate exceptions) is enf
 FFmpeg, PulseAudio (`libpulse`), the Vulkan loader and drivers, Wayland, X11/XCB,
 Fontconfig, xkbcommon, EGL/OpenGL and other system libraries are not bundled with
 Wallarium. They are used from the host system under their own licences. On Linux,
-the VA-API decode helper `wlr-video-hwdec` links `libavformat`, `libavcodec` and
-`libavutil` directly when their headers are available (`WLR_VIDEO_BUILD_VAAPI=0`
-disables it); that binary is also subject to the licence of the FFmpeg build it links
-against. No other Wallarium binary links FFmpeg; they run the `ffmpeg` and `ffprobe`
+the VA-API decode helper `wlr-video-hwdec` is compiled against FFmpeg headers and loads
+the system's `libavformat`, `libavcodec` and `libavutil` at run time
+(`WLR_VIDEO_BUILD_VAAPI=0` disables it); its use of them is also subject to the licence of
+that FFmpeg build. The other Wallarium binaries do not load FFmpeg; they run the `ffmpeg` and `ffprobe`
 programs as separate processes.

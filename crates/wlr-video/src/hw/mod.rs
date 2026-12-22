@@ -6,7 +6,7 @@
 //! - `release`: the owner's side of frame releases (Linux).
 //!
 //! The decoder itself runs in the `wlr-video-hwdec` binary of the
-//! installation, the only one that links FFmpeg; it uses [`protocol`] and the
+//! installation, the only one that loads FFmpeg; it uses [`protocol`] and the
 //! items re-exported below, so both sides of the transport share one
 //! definition.
 

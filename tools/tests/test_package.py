@@ -1,6 +1,7 @@
 """CLI and OS packaging checks for the installers."""
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -96,25 +97,45 @@ class AurPackages(unittest.TestCase):
 
 
 class FfmpegLinkage(unittest.TestCase):
-    """Only the VA-API helper links FFmpeg (decision `video/vaapi-helper-install-binary`): loading it
-    costs every other process ~32 ms at start."""
+    """No binary links FFmpeg; the VA-API helper loads it at run time (decision
+    `video/vaapi-ffmpeg-runtime-load`)."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
 
-    def binary(self, name, needed):
+    def binary(self, name, needed, **contents):
         path = Path(self.dir.name) / name
-        path.write_bytes(elf_with_needed(needed))
+        path.write_bytes(elf_with_needed(needed, **contents))
         return str(path)
 
     def test_needed_libraries_are_read_from_the_dynamic_section(self):
         path = self.binary("wallarium", ["libpulse.so.0", "libgcc_s.so.1", "libc.so.6"])
-        self.assertEqual(package.elf_needed(path, "built binary"),
-                         ["libpulse.so.0", "libgcc_s.so.1", "libc.so.6"])
-        self.assertEqual(package.elf_needed(self.binary("static", []), "built binary"), [])
+        self.assertEqual(package.elf_dynamic(path, "built binary"),
+                         (["libpulse.so.0", "libgcc_s.so.1", "libc.so.6"], {}))
+        self.assertEqual(package.elf_dynamic(self.binary("static", []), "built binary"), ([], {}))
 
-    def test_engine_binary_linking_ffmpeg_is_refused(self):
+    def test_required_symbol_versions_are_read_per_library(self):
+        versions = {"libm.so.6": ["GLIBC_2.29"], "libc.so.6": ["GLIBC_2.34", "GLIBC_2.39"]}
+        path = self.binary("wallarium", ["libm.so.6", "libc.so.6"], versions=versions)
+        self.assertEqual(package.elf_dynamic(path, "built binary"), (["libm.so.6", "libc.so.6"], versions))
+
+    def test_symbol_versions_of_a_real_binary_match_readelf(self):
+        listed = subprocess.run(["readelf", "-V", "-W", sys.executable], capture_output=True, text=True,
+                                check=True, env={"LC_ALL": "C"}).stdout
+        expected = {}
+        for line in listed.partition(".gnu.version_r")[2].splitlines():
+            if found := re.search(r"File: (\S+)", line):
+                names = expected.setdefault(found.group(1), [])
+            elif found := re.search(r"Name: (\S+)", line):
+                names.append(found.group(1))
+        self.assertIn("libc.so.6", expected)
+        self.assertEqual(package.elf_dynamic(os.path.realpath(sys.executable), "binary")[1], expected)
+
+    def test_a_binary_linking_ffmpeg_is_refused(self):
+        with self.assertRaisesRegex(package.PackageError, "wlr-video-hwdec links FFmpeg"):
+            package.check_ffmpeg_linkage(self.binary("wlr-video-hwdec", ["libavcodec.so.63", "libc.so.6"]),
+                                         "wlr-video-hwdec", "built binary")
         for library in ("libavcodec.so.63", "libavformat.so.63", "libavutil.so.61", "libswscale.so.9"):
             with self.subTest(library=library):
                 path = self.binary("wallarium", ["libpulse.so.0", library, "libc.so.6"])
@@ -123,9 +144,10 @@ class FfmpegLinkage(unittest.TestCase):
         package.check_ffmpeg_linkage(self.binary("wallarium", ["libpulse.so.0", "libc.so.6"]),
                                      "wallarium", "built binary")
 
-    def test_the_decode_helper_must_link_libavcodec(self):
-        helper = self.binary("wlr-video-hwdec", ["libavformat.so.63", "libavcodec.so.63", "libc.so.6"])
-        package.check_ffmpeg_linkage(helper, "wlr-video-hwdec", "built binary")
+    def test_the_decode_helper_must_load_libavcodec(self):
+        helper = self.binary("wlr-video-hwdec", ["libc.so.6"],
+                             payload=b"\0libavcodec.so.63\0libavformat.so.63\0libavcodec.so.62\0")
+        self.assertEqual(package.check_ffmpeg_linkage(helper, "wlr-video-hwdec", "built binary"), (62, 63))
         stub = self.binary("wlr-video-hwdec", ["libc.so.6"])
         with self.assertRaisesRegex(package.PackageError, "built without the VA-API shim"):
             package.check_ffmpeg_linkage(stub, "wlr-video-hwdec", "built binary")
@@ -136,10 +158,10 @@ class FfmpegLinkage(unittest.TestCase):
         path = Path(self.dir.name) / "broken"
         path.write_bytes(bytes(data))
         with self.assertRaisesRegex(package.PackageError, "program headers"):
-            package.elf_needed(str(path), "built binary")
+            package.elf_dynamic(str(path), "built binary")
         (Path(self.dir.name) / "short").write_bytes(b"\x7fELF")
         with self.assertRaisesRegex(package.PackageError, "ELF header"):
-            package.elf_needed(str(Path(self.dir.name) / "short"), "built binary")
+            package.elf_dynamic(str(Path(self.dir.name) / "short"), "built binary")
 
 
 class PackageCli(unittest.TestCase):

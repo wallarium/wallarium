@@ -55,7 +55,7 @@ class LinuxInstall(unittest.TestCase):
         self.systemctl.chmod(0o755)
 
     def run_script(self, name, *arguments):
-        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TMPDIR": str(self.dir),
+        env = {"HOME": str(self.home), "PATH": f"{self.stub}:/usr/bin:/bin", "TMPDIR": str(self.dir),
                "XDG_RUNTIME_DIR": str(self.runtime)}
         return subprocess.run(["/bin/sh", str(self.archive / name), *arguments, "--systemctl", str(self.systemctl)],
                               env=env, capture_output=True, text=True, timeout=120, check=False)
@@ -111,6 +111,18 @@ class LinuxInstall(unittest.TestCase):
         purged = self.run_script("uninstall.sh", "--purge")
         self.assertEqual(purged.returncode, 0, purged.stdout + purged.stderr)
         self.assertFalse((self.home / ".config/wallarium").exists())
+
+    def test_an_older_glibc_is_refused_before_anything_is_installed(self):
+        getconf = self.stub / "getconf"
+        for answer, refused in (("glibc 2.36", True), ("", True), ("glibc 2.39", False), ("glibc 2.100", False)):
+            with self.subTest(answer=answer):
+                getconf.write_text(f"#!/bin/sh\necho '{answer}'\n")
+                getconf.chmod(0o755)
+                done = self.run_script("install.sh", "--no-cef", "--no-start")
+                self.assertEqual("glibc 2.39 or newer" in done.stderr, refused, done.stderr)
+                if refused:
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertFalse((self.home / ".local").exists())
 
     def test_a_cef_archive_with_a_wrong_sha256_installs_nothing(self):
         fake = self.dir / "fake-cef.tar.bz2"

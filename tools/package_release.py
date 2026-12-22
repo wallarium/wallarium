@@ -28,6 +28,13 @@ BINARIES = (*engine.ENGINE_BINARIES, *engine.GUI_BINARIES)
 NOTICES = ("LICENSE", "THIRD-PARTY-NOTICES.md")
 EM_X86_64 = 62
 STRIP = "/usr/bin/strip"
+# The oldest glibc the archive runs on (Ubuntu 24.04; packaging/linux/build compiles against it), and the
+# libavcodec majors of the FFmpeg releases it decodes with in hardware: 6, 7, 8 and 9.
+GLIBC_FLOOR = (2, 39)
+AVCODEC_MAJORS = (60, 61, 62, 63)
+GLIBC_VERSION = re.compile(r"GLIBC_([0-9]+(?:\.[0-9]+)+)")
+# A marker without a number: the loader understands DT_RELR, as glibc does since 2.36.
+GLIBC_MARKERS = ("GLIBC_ABI_DT_RELR",)
 ZSTD = ("zstd", "-19", "-T0", "-q", "-c")
 REPOSITORY = "https://github.com/wallarium/wallarium"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.]+)?")
@@ -72,6 +79,22 @@ def check_x86_64(path):
             f"release binary is not a 64-bit little-endian ELF: {path}")
     machine = int.from_bytes(header[18:20], "little")
     require(machine == EM_X86_64, f"release binary is not x86_64 (e_machine {machine}): {path}")
+
+
+def dotted(version):
+    return ".".join(str(part) for part in version)
+
+
+def check_glibc(path, name):
+    """The binary loads with glibc GLIBC_FLOOR: it requires no newer symbol version."""
+    for library, versions in pkg.elf_dynamic(path, "release binary")[1].items():
+        for version in versions:
+            if not version.startswith("GLIBC_") or version in GLIBC_MARKERS:
+                continue
+            number = GLIBC_VERSION.fullmatch(version)
+            require(number is not None and tuple(map(int, number.group(1).split("."))) <= GLIBC_FLOOR,
+                    f"{name} requires {version} of {library}, the archive promises glibc {dotted(GLIBC_FLOOR)}; "
+                    "build it with packaging/linux/build-archive.sh")
 
 
 def builder_paths(target_dir, checkout, environ):
@@ -131,10 +154,14 @@ def payload(target_dir, checkout, staging, strip, allow_missing_notices, err, en
             done = subprocess.run([strip, "--strip-debug", copy], capture_output=True, text=True, check=False)
             require(done.returncode == 0, f"{strip} --strip-debug {name}: {done.stderr.strip()[-400:]}")
         check_x86_64(copy)
-        pkg.check_ffmpeg_linkage(copy, name, "release binary")
+        check_glibc(copy, name)
+        majors = pkg.check_ffmpeg_linkage(copy, name, "release binary")
+        require(name != pkg.FFMPEG_LOADER or majors == AVCODEC_MAJORS,
+                f"{name} loads libavcodec {majors}, the archive promises {AVCODEC_MAJORS}; "
+                "build it with packaging/linux/build-archive.sh")
         leak = leaked_path(copy, builder_paths(target_dir, checkout, environ))
-        require(leak is None, f"{name} contains the build machine path {leak}; build it with the path "
-                "remapping of packaging/linux/README.md (section on building the archive)")
+        require(leak is None, f"{name} contains the build machine path {leak}; build it with "
+                "packaging/linux/build-archive.sh")
         rows["bin/" + name] = (copy, 0o755)
     for name in (engine.LAUNCHER_TEMPLATE, engine.UNIT):
         rows[engine.RELEASE_TEMPLATES + "/" + name] = (os.path.join(checkout, "dist/systemd", name), 0o644)
@@ -181,7 +208,8 @@ def build(target_dir, out_dir, version=None, checkout=CHECKOUT, environ=None, st
         identity = hashlib.sha256("".join(f"{name} {digests[name]}\n" for name in release_files).encode())
         release = f"{version}-{identity.hexdigest()[:12]}"
         require(engine.RELEASE_ID.fullmatch(release) is not None, f"invalid release id {release!r}")
-        info = {"release": release, "version": version, "target": TARGET, "control_protocol": protocol,
+        info = {"release": release, "version": version, "target": TARGET, "glibc": dotted(GLIBC_FLOOR),
+                "control_protocol": protocol,
                 "commit": git(checkout, "rev-parse", "HEAD"), "sha256": {name: digests[name] for name in release_files}}
         generated["release-info.json"] = (json.dumps(info, indent=2, sort_keys=True) + "\n").encode()
 
@@ -236,7 +264,7 @@ def member(name, kind, mode, size, mtime):
 def add_parser(commands):
     description = "build wallarium-<version>-x86_64-linux.tar.zst and its .sha256 from release binaries"
     child = commands.add_parser("release-archive", help=description, description=description)
-    child.add_argument("--target-dir", required=True, help="cargo target/release with the six release binaries")
+    child.add_argument("--target-dir", required=True, help="cargo target/release with the seven release binaries")
     child.add_argument("--out-dir", required=True, help="directory for the archive and its .sha256")
     child.add_argument("--version", help="default: [workspace.package] version of Cargo.toml")
     child.add_argument("--allow-missing-notices", action="store_true",

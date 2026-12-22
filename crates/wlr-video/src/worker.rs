@@ -255,6 +255,8 @@ pub enum VideoFallbackReason {
     DecodeFailure,
     /// The VA-API helper could not decode this codec or profile in hardware.
     CodecUnsupported,
+    /// The system has no FFmpeg libraries of a major the VA-API helper was built for.
+    FfmpegLibraries,
     /// The VA-API helper failed after publishing a frame.
     Midstream,
     /// The renderer could not import a published DMA-BUF frame.
@@ -263,12 +265,14 @@ pub enum VideoFallbackReason {
 
 impl VideoFallbackReason {
     fn for_helper_error(self, error: &VideoError) -> Self {
-        if let VideoError::Backend("vaapi-helper", code) = error
-            && hw::protocol::Exit::from_code(*code) == Some(hw::protocol::Exit::CodecUnsupported)
-        {
-            return Self::CodecUnsupported;
+        let VideoError::Backend("vaapi-helper", code) = error else {
+            return self;
+        };
+        match hw::protocol::Exit::from_code(*code) {
+            Some(hw::protocol::Exit::CodecUnsupported) => Self::CodecUnsupported,
+            Some(hw::protocol::Exit::FfmpegLibraries) => Self::FfmpegLibraries,
+            _ => self,
         }
-        self
     }
 
     fn token(self) -> &'static str {
@@ -279,6 +283,7 @@ impl VideoFallbackReason {
             Self::StartupBudgetExpired => "startup-budget-expired",
             Self::DecodeFailure => "decode-failure",
             Self::CodecUnsupported => CpuReason::CodecUnsupported.token(),
+            Self::FfmpegLibraries => "ffmpeg-libraries",
             Self::Midstream => CpuReason::Midstream.token(),
             Self::ImportFailure => "import-failure",
         }
@@ -1797,6 +1802,17 @@ mod tests {
     use std::{fs, path::PathBuf, process::Command};
 
     use super::*;
+
+    #[test]
+    fn a_helper_without_ffmpeg_libraries_has_its_own_reason_and_no_retry() {
+        let error = VideoError::Backend("vaapi-helper", Some(7));
+        let reason = VideoFallbackReason::DecodeFailure.for_helper_error(&error);
+        assert_eq!(reason, VideoFallbackReason::FfmpegLibraries);
+        assert_eq!(reason.token(), "ffmpeg-libraries");
+        let mut retry = VaapiRetry::default();
+        retry.note(reason);
+        assert!(matches!(retry, VaapiRetry::Never));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

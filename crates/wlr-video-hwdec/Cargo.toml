@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 # The VA-API decode helper of the installation (decision
-# `video/vaapi-helper-install-binary`): the only binary that links FFmpeg.
+# `video/vaapi-helper-install-binary`): the only binary that loads FFmpeg libraries.
 [[bin]]
 name = "wlr-video-hwdec"
 path = "src/main.rs"

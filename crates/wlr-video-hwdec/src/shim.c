@@ -1,8 +1,8 @@
 /*
  * The only code that touches libavformat/libavcodec structures (decision
- * `video/vaapi-decode`). It is compiled against the installed FFmpeg headers,
- * so field layouts always match the libraries it links; Rust sees only the
- * fixed structs below. It runs in the hardware decode helper process, never in
+ * `video/vaapi-decode`). It is compiled against the headers of the FFmpeg major
+ * whose libraries it loads, so field layouts always match them; Rust sees only
+ * the fixed structs below and the WlrHwShim table at the end. It runs in the hardware decode helper process, never in
  * the process that renders.
  *
  * Ownership: one WlrHwDecoder owns its format/codec contexts, the VAAPI device
@@ -10,6 +10,7 @@
  * mapped to DRM PRIME after av_hwframe_map, which waits for the VA surface
  * (vaSyncSurface): a published frame is fully decoded.
  */
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -22,6 +23,7 @@
 #include <libavutil/pixfmt.h>
 #include <libavutil/log.h>
 #include <libavutil/mem.h>
+#include <libavutil/version.h>
 
 #define WLR_HW_MAX_FRAMES 16
 #define WLR_HW_MAX_OBJECTS 4
@@ -29,13 +31,13 @@
 #define WLR_FOURCC(a, b, c, d) \
     ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 
-/* Frame formats shared with hw/ffi.rs (`FORMAT_NV12`, `FORMAT_P010`, read by `HeldFrame::format`). */
+/* Frame formats shared with ffi.rs (`FORMAT_NV12`, `FORMAT_P010`, read by `HeldFrame::format`). */
 enum {
     WLR_HW_NV12 = 0,
     WLR_HW_P010 = 1,
 };
 
-/* Result codes shared with hw/ffi.rs. */
+/* Result codes shared with ffi.rs. */
 enum {
     WLR_HW_OK = 0,
     WLR_HW_EOF = 1,
@@ -68,6 +70,87 @@ typedef struct {
     uint32_t plane_offset[2];
     uint32_t plane_pitch[2];
 } WlrHwFrame;
+
+/*
+ * FFmpeg comes from the system and is loaded at run time (decision
+ * `video/vaapi-ffmpeg-runtime-load`), so one helper serves distributions with
+ * different FFmpeg majors. Struct layouts and SONAMEs are fixed within a major:
+ * build.rs compiles this file once per supported major against its headers,
+ * and each copy loads only the libraries of that major.
+ */
+#define WLR_AVUTIL_FUNCTIONS(X) \
+    X(avutil, av_buffer_ref) \
+    X(avutil, av_buffer_unref) \
+    X(avutil, av_dict_free) \
+    X(avutil, av_dict_set) \
+    X(avutil, av_frame_alloc) \
+    X(avutil, av_frame_free) \
+    X(avutil, av_frame_move_ref) \
+    X(avutil, av_frame_unref) \
+    X(avutil, av_free) \
+    X(avutil, av_hwdevice_ctx_create) \
+    X(avutil, av_hwframe_map) \
+    X(avutil, av_hwframe_transfer_data) \
+    X(avutil, av_log_set_level) \
+    X(avutil, av_mallocz) \
+    X(avutil, av_max_alloc)
+#define WLR_AVCODEC_FUNCTIONS(X) \
+    X(avcodec, av_codec_is_decoder) \
+    X(avcodec, av_codec_iterate) \
+    X(avcodec, av_packet_alloc) \
+    X(avcodec, av_packet_free) \
+    X(avcodec, av_packet_unref) \
+    X(avcodec, avcodec_alloc_context3) \
+    X(avcodec, avcodec_flush_buffers) \
+    X(avcodec, avcodec_free_context) \
+    X(avcodec, avcodec_get_hw_config) \
+    X(avcodec, avcodec_open2) \
+    X(avcodec, avcodec_parameters_to_context) \
+    X(avcodec, avcodec_receive_frame) \
+    X(avcodec, avcodec_send_packet)
+#define WLR_AVFORMAT_FUNCTIONS(X) \
+    X(avformat, av_read_frame) \
+    X(avformat, avformat_close_input) \
+    X(avformat, avformat_find_stream_info) \
+    X(avformat, avformat_open_input) \
+    X(avformat, avformat_seek_file)
+
+#define WLR_STRING_(value) #value
+#define WLR_STRING(value) WLR_STRING_(value)
+#define WLR_AVUTIL "libavutil.so." WLR_STRING(LIBAVUTIL_VERSION_MAJOR)
+/* tools/package.py finds the supported majors of a built helper by this string. */
+#define WLR_AVCODEC "libavcodec.so." WLR_STRING(LIBAVCODEC_VERSION_MAJOR)
+#define WLR_AVFORMAT "libavformat.so." WLR_STRING(LIBAVFORMAT_VERSION_MAJOR)
+
+/* Every FFmpeg call goes through this table, filled once by load_ffmpeg. */
+static struct {
+#define WLR_FIELD(library, name) __typeof__(&name) name;
+    WLR_AVUTIL_FUNCTIONS(WLR_FIELD)
+    WLR_AVCODEC_FUNCTIONS(WLR_FIELD)
+    WLR_AVFORMAT_FUNCTIONS(WLR_FIELD)
+#undef WLR_FIELD
+} ff;
+
+/*
+ * Loads this major's libraries by SONAME from the system search path. Returns
+ * NULL, or why they are unusable (valid until the next dl* call). Loaded
+ * libraries stay until the process ends.
+ */
+static const char *load_ffmpeg(void) {
+    void *avutil = NULL, *avcodec = NULL, *avformat = NULL;
+    if (!(avutil = dlopen(WLR_AVUTIL, RTLD_NOW | RTLD_LOCAL)) ||
+        !(avcodec = dlopen(WLR_AVCODEC, RTLD_NOW | RTLD_LOCAL)) ||
+        !(avformat = dlopen(WLR_AVFORMAT, RTLD_NOW | RTLD_LOCAL)))
+        return dlerror();
+/* POSIX defines the object-to-function pointer conversion of dlsym results. */
+#define WLR_RESOLVE(library, name) \
+    if (!(*(void **)&ff.name = dlsym(library, #name))) return dlerror();
+    WLR_AVUTIL_FUNCTIONS(WLR_RESOLVE)
+    WLR_AVCODEC_FUNCTIONS(WLR_RESOLVE)
+    WLR_AVFORMAT_FUNCTIONS(WLR_RESOLVE)
+#undef WLR_RESOLVE
+    return NULL;
+}
 
 typedef struct {
     uint64_t id;
@@ -109,10 +192,10 @@ static enum AVPixelFormat pick_vaapi(AVCodecContext *codec, const enum AVPixelFo
 static const AVCodec *vaapi_decoder(enum AVCodecID id) {
     void *iterator = NULL;
     const AVCodec *codec;
-    while ((codec = av_codec_iterate(&iterator))) {
-        if (codec->id != id || !av_codec_is_decoder(codec)) continue;
+    while ((codec = ff.av_codec_iterate(&iterator))) {
+        if (codec->id != id || !ff.av_codec_is_decoder(codec)) continue;
         for (int i = 0;; i++) {
-            const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
+            const AVCodecHWConfig *config = ff.avcodec_get_hw_config(codec, i);
             if (!config) break;
             if (config->device_type == AV_HWDEVICE_TYPE_VAAPI &&
                 (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
@@ -124,21 +207,21 @@ static const AVCodec *vaapi_decoder(enum AVCodecID id) {
 
 static void release_all(WlrHwDecoder *self) {
     for (int i = 0; i < WLR_HW_MAX_FRAMES; i++) {
-        av_frame_free(&self->held[i].drm);
-        av_frame_free(&self->held[i].hw);
+        ff.av_frame_free(&self->held[i].drm);
+        ff.av_frame_free(&self->held[i].hw);
         self->held[i].id = 0;
     }
 }
 
-void wlr_hw_close(WlrHwDecoder *self) {
+static void wlr_hw_close(WlrHwDecoder *self) {
     if (!self) return;
     release_all(self);
-    av_frame_free(&self->frame);
-    av_packet_free(&self->packet);
-    avcodec_free_context(&self->codec);
-    avformat_close_input(&self->format);
-    av_buffer_unref(&self->device);
-    av_free(self);
+    ff.av_frame_free(&self->frame);
+    ff.av_packet_free(&self->packet);
+    ff.avcodec_free_context(&self->codec);
+    ff.avformat_close_input(&self->format);
+    ff.av_buffer_unref(&self->device);
+    ff.av_free(self);
 }
 
 /*
@@ -147,25 +230,25 @@ void wlr_hw_close(WlrHwDecoder *self) {
  * `extra_frames` VA surfaces beyond the codec's own references back the frames
  * the renderer may still hold.
  */
-int wlr_hw_open(const char *path, const char *formats, const char *render_node,
-               int32_t extra_frames, WlrHwDecoder **out, WlrHwInfo *info) {
+static int wlr_hw_open(const char *path, const char *formats, const char *render_node,
+                       int32_t extra_frames, WlrHwDecoder **out, WlrHwInfo *info) {
     *out = NULL;
     if (extra_frames < 0 || extra_frames > WLR_HW_MAX_FRAMES) return WLR_HW_ERR_LIMIT;
     /* stderr carries framecrc lines only: library logging would corrupt it. */
-    av_log_set_level(AV_LOG_QUIET);
-    av_max_alloc(64 << 20);
-    WlrHwDecoder *self = av_mallocz(sizeof *self);
+    ff.av_log_set_level(AV_LOG_QUIET);
+    ff.av_max_alloc(64 << 20);
+    WlrHwDecoder *self = ff.av_mallocz(sizeof *self);
     if (!self) return WLR_HW_ERR_ALLOC;
     self->next_id = 1;
     AVDictionary *options = NULL;
-    av_dict_set(&options, "protocol_whitelist", "file", 0);
-    av_dict_set(&options, "format_whitelist", formats, 0);
-    av_dict_set(&options, "probesize", "8388608", 0);
-    av_dict_set(&options, "analyzeduration", "2000000", 0);
-    int rc = avformat_open_input(&self->format, path, NULL, &options);
-    av_dict_free(&options);
+    ff.av_dict_set(&options, "protocol_whitelist", "file", 0);
+    ff.av_dict_set(&options, "format_whitelist", formats, 0);
+    ff.av_dict_set(&options, "probesize", "8388608", 0);
+    ff.av_dict_set(&options, "analyzeduration", "2000000", 0);
+    int rc = ff.avformat_open_input(&self->format, path, NULL, &options);
+    ff.av_dict_free(&options);
     if (rc < 0) goto input;
-    if (avformat_find_stream_info(self->format, NULL) < 0) goto input;
+    if (ff.avformat_find_stream_info(self->format, NULL) < 0) goto input;
     /* Match ffmpeg/ffprobe v:0, which also counts attached pictures as video. */
     AVStream *stream = NULL;
     for (unsigned i = 0; i < self->format->nb_streams; i++) {
@@ -181,26 +264,26 @@ int wlr_hw_open(const char *path, const char *formats, const char *render_node,
     if (!decoder) goto codec;
     for (unsigned i = 0; i < self->format->nb_streams; i++)
         if (self->format->streams[i] != stream) self->format->streams[i]->discard = AVDISCARD_ALL;
-    if (av_hwdevice_ctx_create(&self->device, AV_HWDEVICE_TYPE_VAAPI, render_node, NULL, 0) < 0) {
+    if (ff.av_hwdevice_ctx_create(&self->device, AV_HWDEVICE_TYPE_VAAPI, render_node, NULL, 0) < 0) {
         wlr_hw_close(self);
         return WLR_HW_ERR_DEVICE;
     }
-    self->codec = avcodec_alloc_context3(decoder);
+    self->codec = ff.avcodec_alloc_context3(decoder);
     if (!self->codec) goto alloc;
-    if (avcodec_parameters_to_context(self->codec, stream->codecpar) < 0) goto codec;
+    if (ff.avcodec_parameters_to_context(self->codec, stream->codecpar) < 0) goto codec;
     self->codec->opaque = self;
     self->codec->get_format = pick_vaapi;
-    self->codec->hw_device_ctx = av_buffer_ref(self->device);
+    self->codec->hw_device_ctx = ff.av_buffer_ref(self->device);
     self->codec->extra_hw_frames = extra_frames;
     self->codec->pkt_timebase = stream->time_base;
     self->codec->thread_count = 1;
     AVDictionary *codec_options = NULL;
-    av_dict_set(&codec_options, "max_pixels", "8388608", 0);
-    rc = avcodec_open2(self->codec, decoder, &codec_options);
-    av_dict_free(&codec_options);
+    ff.av_dict_set(&codec_options, "max_pixels", "8388608", 0);
+    rc = ff.avcodec_open2(self->codec, decoder, &codec_options);
+    ff.av_dict_free(&codec_options);
     if (rc < 0 || !self->codec->hw_device_ctx) goto codec;
-    self->packet = av_packet_alloc();
-    self->frame = av_frame_alloc();
+    self->packet = ff.av_packet_alloc();
+    self->frame = ff.av_frame_alloc();
     if (!self->packet || !self->frame) goto alloc;
     info->width = stream->codecpar->width;
     info->height = stream->codecpar->height;
@@ -220,10 +303,10 @@ alloc:
 }
 
 /* Restart demuxing at `pts` (stream timebase, backward to a keyframe). */
-int wlr_hw_seek(WlrHwDecoder *self, int64_t pts) {
-    if (avformat_seek_file(self->format, self->stream, INT64_MIN, pts, pts, 0) < 0)
+static int wlr_hw_seek(WlrHwDecoder *self, int64_t pts) {
+    if (ff.avformat_seek_file(self->format, self->stream, INT64_MIN, pts, pts, 0) < 0)
         return WLR_HW_ERR_INPUT;
-    avcodec_flush_buffers(self->codec);
+    ff.avcodec_flush_buffers(self->codec);
     self->draining = 0;
     return WLR_HW_OK;
 }
@@ -275,28 +358,28 @@ static int layout_format(const AVDRMFrameDescriptor *desc, enum AVPixelFormat sw
 static int publish(WlrHwDecoder *self, WlrHwFrame *out) {
     AVFrame *frame = self->frame;
     if (frame->format != AV_PIX_FMT_VAAPI) {
-        av_frame_unref(frame);
+        ff.av_frame_unref(frame);
         /* The codec chose a software format: VAAPI does not support this profile. */
         return self->offered_vaapi ? WLR_HW_ERR_DECODE : WLR_HW_ERR_CODEC;
     }
     Held *slot = free_slot(self);
     if (!slot) {
-        av_frame_unref(frame);
+        ff.av_frame_unref(frame);
         return WLR_HW_ERR_LIMIT;
     }
-    AVFrame *drm = av_frame_alloc();
-    AVFrame *hw = av_frame_alloc();
+    AVFrame *drm = ff.av_frame_alloc();
+    AVFrame *hw = ff.av_frame_alloc();
     if (!drm || !hw) {
-        av_frame_free(&drm);
-        av_frame_free(&hw);
-        av_frame_unref(frame);
+        ff.av_frame_free(&drm);
+        ff.av_frame_free(&hw);
+        ff.av_frame_unref(frame);
         return WLR_HW_ERR_ALLOC;
     }
-    av_frame_move_ref(hw, frame);
+    ff.av_frame_move_ref(hw, frame);
     drm->format = AV_PIX_FMT_DRM_PRIME;
-    if (av_hwframe_map(drm, hw, AV_HWFRAME_MAP_READ) < 0) {
-        av_frame_free(&drm);
-        av_frame_free(&hw);
+    if (ff.av_hwframe_map(drm, hw, AV_HWFRAME_MAP_READ) < 0) {
+        ff.av_frame_free(&drm);
+        ff.av_frame_free(&hw);
         return WLR_HW_ERR_MAP;
     }
     const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)drm->data[0];
@@ -321,8 +404,8 @@ static int publish(WlrHwDecoder *self, WlrHwFrame *out) {
     const AVHWFramesContext *frames = (const AVHWFramesContext *)hw->hw_frames_ctx->data;
     int format = planes == 2 ? layout_format(desc, frames->sw_format) : -1;
     if (format < 0 || desc->nb_objects < 1 || desc->nb_objects > WLR_HW_MAX_OBJECTS || !same_modifier) {
-        av_frame_free(&drm);
-        av_frame_free(&hw);
+        ff.av_frame_free(&drm);
+        ff.av_frame_free(&hw);
         return WLR_HW_ERR_LAYOUT;
     }
     out->format = (uint32_t)format;
@@ -341,65 +424,90 @@ static int publish(WlrHwDecoder *self, WlrHwFrame *out) {
 }
 
 /* Next decoded frame, WLR_HW_EOF at the end of the input, or an error. */
-int wlr_hw_next(WlrHwDecoder *self, WlrHwFrame *out) {
+static int wlr_hw_next(WlrHwDecoder *self, WlrHwFrame *out) {
     for (;;) {
-        int rc = avcodec_receive_frame(self->codec, self->frame);
+        int rc = ff.avcodec_receive_frame(self->codec, self->frame);
         if (rc == 0) return publish(self, out);
         if (rc == AVERROR_EOF) return WLR_HW_EOF;
         if (rc != AVERROR(EAGAIN)) return self->offered_vaapi ? WLR_HW_ERR_DECODE : WLR_HW_ERR_CODEC;
         if (self->draining) return WLR_HW_EOF;
-        rc = av_read_frame(self->format, self->packet);
+        rc = ff.av_read_frame(self->format, self->packet);
         if (rc == AVERROR_EOF) {
             self->draining = 1;
-            if (avcodec_send_packet(self->codec, NULL) < 0) return WLR_HW_ERR_DECODE;
+            if (ff.avcodec_send_packet(self->codec, NULL) < 0) return WLR_HW_ERR_DECODE;
             continue;
         }
         if (rc < 0) return WLR_HW_ERR_INPUT;
         if (self->packet->stream_index == self->stream) {
-            rc = avcodec_send_packet(self->codec, self->packet);
-            av_packet_unref(self->packet);
+            rc = ff.avcodec_send_packet(self->codec, self->packet);
+            ff.av_packet_unref(self->packet);
             /* EAGAIN cannot happen: output was drained (receive returned EAGAIN). */
             if (rc < 0) return self->offered_vaapi ? WLR_HW_ERR_DECODE : WLR_HW_ERR_CODEC;
         } else {
-            av_packet_unref(self->packet);
+            ff.av_packet_unref(self->packet);
         }
     }
 }
 
 /* Returns 1 when `id` was held, 0 for an unknown id. */
-int wlr_hw_release(WlrHwDecoder *self, uint64_t id) {
+static int wlr_hw_release(WlrHwDecoder *self, uint64_t id) {
     for (int i = 0; i < WLR_HW_MAX_FRAMES; i++)
         if (id && self->held[i].id == id) {
-            av_frame_free(&self->held[i].drm);
-            av_frame_free(&self->held[i].hw);
+            ff.av_frame_free(&self->held[i].drm);
+            ff.av_frame_free(&self->held[i].hw);
             self->held[i].id = 0;
             return 1;
         }
     return 0;
 }
 
-int32_t wlr_hw_held(const WlrHwDecoder *self) {
+static int32_t wlr_hw_held(const WlrHwDecoder *self) {
     int32_t held = 0;
     for (int i = 0; i < WLR_HW_MAX_FRAMES; i++) held += self->held[i].id != 0;
     return held;
 }
 
 /* Used by the VA-API regression test to read a pixel regardless of tiling. */
-int wlr_hw_test_read_nv12_sample(const WlrHwDecoder *self, uint64_t id, uint8_t out[3]) {
+static int wlr_hw_test_read_nv12_sample(const WlrHwDecoder *self, uint64_t id, uint8_t out[3]) {
     for (int i = 0; i < WLR_HW_MAX_FRAMES; i++) {
         const Held *slot = &self->held[i];
         if (!slot->hw || slot->id != id) continue;
-        AVFrame *pixels = av_frame_alloc();
+        AVFrame *pixels = ff.av_frame_alloc();
         if (!pixels) return WLR_HW_ERR_ALLOC;
         pixels->format = AV_PIX_FMT_NV12;
-        int rc = av_hwframe_transfer_data(pixels, slot->hw, 0);
+        int rc = ff.av_hwframe_transfer_data(pixels, slot->hw, 0);
         if (rc >= 0) {
             out[0] = pixels->data[0][0];
             out[1] = pixels->data[1][0];
             out[2] = pixels->data[1][1];
         }
-        av_frame_free(&pixels);
+        ff.av_frame_free(&pixels);
         return rc < 0 ? WLR_HW_ERR_MAP : WLR_HW_OK;
     }
     return WLR_HW_ERR_INPUT;
 }
+
+/* The entry points of one FFmpeg major; `struct Shim` in ffi.rs mirrors it. */
+typedef struct {
+    const char *(*load)(void);
+    int (*open)(const char *path, const char *formats, const char *render_node, int32_t extra_frames,
+                WlrHwDecoder **out, WlrHwInfo *info);
+    int (*seek)(WlrHwDecoder *self, int64_t pts);
+    int (*next)(WlrHwDecoder *self, WlrHwFrame *out);
+    int (*release)(WlrHwDecoder *self, uint64_t id);
+    int32_t (*held)(const WlrHwDecoder *self);
+    void (*close)(WlrHwDecoder *self);
+    int (*test_read_nv12_sample)(const WlrHwDecoder *self, uint64_t id, uint8_t out[3]);
+} WlrHwShim;
+
+/* build.rs names the only exported symbol of each compiled copy. */
+const WlrHwShim WLR_HW_SHIM = {
+    .load = load_ffmpeg,
+    .open = wlr_hw_open,
+    .seek = wlr_hw_seek,
+    .next = wlr_hw_next,
+    .release = wlr_hw_release,
+    .held = wlr_hw_held,
+    .close = wlr_hw_close,
+    .test_read_nv12_sample = wlr_hw_test_read_nv12_sample,
+};

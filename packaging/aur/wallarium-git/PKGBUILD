@@ -25,7 +25,7 @@ depends=(
   'vulkan-icd-loader'     # libvulkan.so.1 for wgpu, loaded at run time
   'vulkan-driver'         # any system Vulkan ICD
   'libglvnd'              # EGL/GL for the picker (FemtoVG), loaded at run time
-  'ffmpeg'                # /usr/bin/ffmpeg, ffprobe: video, scene sound (subprocess); libav* linked by wlr-video-hwdec
+  'ffmpeg'                # /usr/bin/ffmpeg, ffprobe: video, scene sound (subprocess); libav* loaded by wlr-video-hwdec
   'bubblewrap'            # /usr/bin/bwrap: web sandbox, shader/script workers
   'systemd'               # systemd-run, systemctl, the user manager
   'coreutils'             # /usr/bin/timeout inside the sandbox
