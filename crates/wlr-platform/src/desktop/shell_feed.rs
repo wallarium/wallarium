@@ -25,7 +25,7 @@ use serde_json::Value;
 use super::DesktopError;
 use super::snapshot::Sink;
 use super::window_snapshot::parse_snapshot;
-use crate::dbus::{Connection, METHOD_CALL, METHOD_RETURN, Message, Next, SIGNAL};
+use crate::dbus::{Connection, METHOD_CALL, METHOD_RETURN, Message, Next, SIGNAL, Writer, strings};
 
 /// The method the feed calls on this connection: one JSON string.
 pub(crate) const SNAPSHOT: &str = "Snapshot";
@@ -131,6 +131,20 @@ impl<'c, 's> Link<'c, 's> {
         }
     }
 
+    /// Asks for the well-known `name`; while another connection has it, this
+    /// one waits in the bus's queue. `None` on stop.
+    pub(crate) fn own_name(&mut self, name: &str) -> Result<Option<()>, DesktopError> {
+        let mut body = Writer::default();
+        body.string(name);
+        // No flags: do not replace an owner, stay queued.
+        body.u32(0);
+        match self.request(BUS, BUS_PATH, BUS, "RequestName", ("su", &body.bytes))? {
+            Next::Stop => Ok(None),
+            Next::Message(reply) if reply.kind == METHOD_RETURN => Ok(Some(())),
+            _ => Err(DesktopError::Message(format!("no bus name {name}").into())),
+        }
+    }
+
     /// A method call whose reply is awaited; `None` on stop.
     pub(crate) fn call(
         &mut self,
@@ -140,9 +154,29 @@ impl<'c, 's> Link<'c, 's> {
         member: &str,
         arguments: &[&str],
     ) -> Result<Option<Message>, DesktopError> {
+        let (signature, body) = strings(arguments);
+        match self.request(destination, path, interface, member, (&signature, &body))? {
+            Next::Stop => Ok(None),
+            Next::Message(reply) => Ok(Some(reply)),
+            Next::Timeout => Err(DesktopError::Message(
+                format!("D-Bus: no reply to {member}").into(),
+            )),
+        }
+    }
+
+    /// [`Self::call`] with a marshalled `(signature, body)`; a peer that does
+    /// not answer in time is `Timeout`, not a lost connection.
+    pub(crate) fn request(
+        &mut self,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        arguments: (&str, &[u8]),
+    ) -> Result<Next, DesktopError> {
         let mut overflow = false;
         let queued = &mut self.queued;
-        let reply = self.connection.call(
+        let reply = self.connection.request(
             destination,
             path,
             interface,

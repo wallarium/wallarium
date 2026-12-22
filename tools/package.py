@@ -106,7 +106,8 @@ GUI_PNG_SIZES = (22, 32, 48, 64, 128, 256)
 # The Plasma wallpaper type that shows the wallpaper under the desktop icons (decision
 # `platform/plasma-wallpaper-type`): file of the data directory -> its place in the installed package.
 PLASMA_WALLPAPER = "plasma/wallpapers/io.github.wallarium"
-PLASMA_FILES = {"plasma/metadata.json": "metadata.json", "plasma/main.qml": "contents/ui/main.qml"}
+PLASMA_FILES = {"plasma/metadata.json": "metadata.json", "plasma/main.qml": "contents/ui/main.qml",
+                "plasma/Announce.qml": "contents/ui/Announce.qml"}
 GUI_LICENSES = ("Slint-Royalty-free-2.0.md", "ksni-UNLICENSE.txt")
 GUI_STATE = "wallarium/gui-install.json"
 ROLE_PATHS = {"engine": "bin/wallarium"}

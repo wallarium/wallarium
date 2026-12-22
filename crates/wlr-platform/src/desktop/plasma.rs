@@ -13,8 +13,10 @@
 //!    click that raises Plasma's window can be undone before the next frame,
 //!    and reports the outputs and their desktop windows;
 //! 2. plasmashell answers which wallpaper type each output has
-//!    (`evaluateScript`), asked again after `wallpaperChanged`, a new
-//!    plasmashell, or a report that names other outputs, desktop windows or
+//!    (`evaluateScript`), asked again after `wallpaperChanged` (Plasma's
+//!    settings), an announcement of this engine's type (any change to or from
+//!    it, also by a script, which Plasma does not signal), a new plasmashell,
+//!    or a report that names other outputs, desktop windows or
 //!    another activity (each activity has its own desktop);
 //! 3. a changed answer reloads the script with the new set of outputs: one
 //!    loaded script has one set of rules.
@@ -40,11 +42,11 @@ use super::reconnect::{self, Backoff};
 use super::shell_feed::{Link, is_member, owner_change};
 use super::snapshot::MAX_OUTPUTS;
 use super::{DesktopError, PlasmaEndpoint};
-use crate::dbus::{Connection, METHOD_CALL, METHOD_RETURN, Message, Next, SIGNAL};
+use crate::dbus::{Connection, ERROR, METHOD_CALL, METHOD_RETURN, Message, Next, SIGNAL, strings};
 use crate::desktop_stacking::{DesktopManager, DesktopStacking, StackingRule};
 
 /// Id of the Plasma wallpaper type that lets the wallpaper through
-/// (`dist/plasma/`).
+/// (`crates/wlr-gui/data/plasma`).
 const WALLPAPER_PLUGIN: &str = "io.github.wallarium";
 const SHELL_NAME: &str = "org.kde.plasmashell";
 const SHELL_PATH: &str = "/PlasmaShell";
@@ -53,6 +55,10 @@ const SHELL: &str = "org.kde.PlasmaShell";
 const REPORT_PATH: &str = "/io/github/wallarium/KWinDesktop";
 const REPORT_INTERFACE: &str = "io.github.wallarium.KWinDesktop1";
 const REPORT: &str = "Desktop";
+/// The name and the call (on the same object) by which that wallpaper type
+/// announces that it came to a desktop or left it (`Announce.qml`).
+const ANNOUNCE_NAME: &str = "io.github.wallarium.Desktop";
+const TYPE_CHANGED: &str = "TypeChanged";
 /// Largest message accepted: a report or an answer has a few short fields
 /// per output.
 const MAX_MESSAGE: usize = 64 << 10;
@@ -280,7 +286,7 @@ fn session(
     let changed = format!(
         "type='signal',sender='{SHELL_NAME}',path='{SHELL_PATH}',interface='{SHELL}',member='wallpaperChanged'"
     );
-    if link.add_match(&changed)?.is_none() {
+    if link.add_match(&changed)?.is_none() || link.own_name(ANNOUNCE_NAME)?.is_none() {
         return Ok(false);
     }
     let mut desktop = Desktop {
@@ -306,6 +312,9 @@ fn session(
 enum Question {
     /// The last answer stands (or nothing is reported yet).
     Asked,
+    /// plasmashell did not answer in time. Its late answer, or its end,
+    /// opens the question again.
+    Late,
     /// Ask at `at`; `asks` incomplete answers came before.
     Open { at: Instant, asks: u32 },
 }
@@ -395,7 +404,7 @@ impl Desktop<'_> {
     fn ask(&mut self, link: &mut Link<'_, '_>) -> Result<Option<()>, DesktopError> {
         let asks = match self.question {
             Question::Open { asks, .. } => asks + 1,
-            Question::Asked => 1,
+            Question::Asked | Question::Late => 1,
         };
         self.question = Question::Asked;
         let names = self
@@ -407,24 +416,31 @@ impl Desktop<'_> {
         if let Some(shell) = self.shell.as_deref()
             && !names.is_empty()
         {
-            let question = question(&names);
-            let Some(reply) =
-                link.call(shell, SHELL_PATH, SHELL, "evaluateScript", &[&question])?
-            else {
-                return Ok(None);
-            };
-            // An error is no answer: plasmashell is still starting, or the
-            // administrator forbids scripts.
-            if reply.kind == METHOD_RETURN
-                && let [text] = reply.strings()?.as_slice()
-            {
-                answer = Answer::parse(text)?;
-            }
-            if !answer.covers(&names) && asks < MAX_ASKS {
-                self.question = Question::Open {
-                    at: Instant::now() + ASK_AGAIN,
-                    asks,
-                };
+            let (signature, body) = strings(&[&question(&names)]);
+            match link.request(
+                shell,
+                SHELL_PATH,
+                SHELL,
+                "evaluateScript",
+                (&signature, &body),
+            )? {
+                Next::Stop => return Ok(None),
+                Next::Timeout => self.question = Question::Late,
+                Next::Message(reply) => {
+                    // An error is no answer: plasmashell is still starting,
+                    // or the administrator forbids scripts.
+                    if reply.kind == METHOD_RETURN
+                        && let [text] = reply.strings()?.as_slice()
+                    {
+                        answer = Answer::parse(text)?;
+                    }
+                    if !answer.covers(&names) && asks < MAX_ASKS {
+                        self.question = Question::Open {
+                            at: Instant::now() + ASK_AGAIN,
+                            asks,
+                        };
+                    }
+                }
             }
         }
         let rules = answer.applied_to(self.transparent.as_ref());
@@ -461,6 +477,24 @@ impl Desktop<'_> {
             && is_member(message, SHELL_PATH, SHELL, "wallpaperChanged")
         {
             self.question = Question::now();
+            return Ok(false);
+        }
+        // The only reply that is not awaited is one that came late.
+        if self.question == Question::Late
+            && from(&self.shell)
+            && matches!(message.kind, METHOD_RETURN | ERROR)
+        {
+            self.question = Question::now();
+            return Ok(false);
+        }
+        if message.kind == METHOD_CALL
+            && from(&self.shell)
+            && is_member(message, REPORT_PATH, REPORT_INTERFACE, TYPE_CHANGED)
+        {
+            self.question = Question::now();
+            if let Some(sender) = &message.sender {
+                link.connection.reply(message.serial, sender)?;
+            }
             return Ok(false);
         }
         if message.kind != METHOD_CALL

@@ -10,10 +10,10 @@ use std::{
 
 use super::{Address, BUS, BUS_PATH, SNAPSHOT};
 use crate::dbus::{
-    Header, METHOD_CALL, METHOD_RETURN, Message, SIGNAL, frame_len, message_from, parse, strings,
+    ERROR, Header, METHOD_CALL, METHOD_RETURN, Message, SIGNAL, Writer, frame_len, message_from,
+    parse, strings,
 };
 
-const ERROR: u8 = 3;
 /// Unique names on the fake bus: this client and the feed's owner.
 pub(crate) const CLIENT: &str = ":1.7";
 pub(crate) const OWNER: &str = ":1.2";
@@ -180,6 +180,12 @@ impl FakeSessionBus {
                                 None => refusal(serial, call.serial, BUS),
                             })
                         }
+                        "RequestName" => {
+                            // DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER
+                            let mut body = Writer::default();
+                            body.u32(1);
+                            Some(reply(serial, call.serial, BUS, "u", &body.bytes))
+                        }
                         _ => answer(&call).map(|answer| match answer {
                             Answer::Return(signature, body) => {
                                 reply(serial, call.serial, OWNER, signature, &body)
@@ -242,6 +248,11 @@ impl FakeSessionBus {
             &body,
         ));
         serial
+    }
+    /// The answer of `sender` to the client's call `to`, after the fact.
+    pub(crate) fn late_reply(&self, sender: &str, to: u32, text: &str) {
+        let (signature, body) = strings(&[text]);
+        self.write(&reply(self.next_serial(), to, sender, &signature, &body));
     }
     /// A signal without arguments the client reads.
     pub(crate) fn signal(&self, sender: &str, path: &str, interface: &str, member: &str) {

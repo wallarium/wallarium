@@ -8,7 +8,7 @@
 // desktop lets the wallpaper through (its wallpaper type is Wallarium's):
 // there Plasma's window belongs above, with its icons and widgets; on the
 // others it is opaque and belongs below. `null` is "not known yet": then the
-// script only reports.
+// script leaves the order alone, but still renews and reports.
 //
 // It touches nothing but the order of these windows and its own wallpaper.
 const PATH = "/io/github/wallarium/KWinDesktop";

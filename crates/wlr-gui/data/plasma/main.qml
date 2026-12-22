@@ -14,15 +14,29 @@ WallpaperItem {
         return view && "screenToFollow" in view ? view : null;
     }
 
-    onDesktopViewChanged: {
-        if (desktopView) {
-            desktopView.color = "transparent";
+    // The view this item made transparent. An item on its way out has no
+    // window any more, so the view is kept to give its colour back.
+    property var clearedView: null
+
+    function clear(view) {
+        if (clearedView) {
+            // The colour DesktopView starts with.
+            clearedView.color = "black";
+        }
+        clearedView = view;
+        if (view) {
+            view.color = "transparent";
         }
     }
-    // The colour DesktopView starts with.
-    Component.onDestruction: {
+
+    onDesktopViewChanged: {
         if (desktopView) {
-            desktopView.color = "black";
+            clear(desktopView);
         }
+    }
+    Component.onDestruction: clear(null)
+
+    Loader {
+        source: "Announce.qml"
     }
 }

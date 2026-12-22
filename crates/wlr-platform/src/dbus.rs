@@ -45,6 +45,8 @@ pub fn session_bus(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<P
 pub const METHOD_CALL: u8 = 1;
 /// Message kind for a successful method reply.
 pub const METHOD_RETURN: u8 = 2;
+/// Message kind for an error reply.
+pub const ERROR: u8 = 3;
 /// Message kind for a signal.
 pub const SIGNAL: u8 = 4;
 
@@ -642,8 +644,9 @@ impl<'a> Connection<'a> {
             }
         }
     }
-    /// Sends a method call and waits for its reply (`None` on stop). Other
-    /// messages that arrive in the meantime go to `other`.
+    /// Sends a method call with string `arguments` and waits for its reply
+    /// (`None` on stop); no reply in time is an error. Other messages that
+    /// arrive in the meantime go to `other`.
     pub fn call(
         &mut self,
         destination: &str,
@@ -653,9 +656,37 @@ impl<'a> Connection<'a> {
         arguments: &[&str],
         other: &mut dyn FnMut(Message),
     ) -> std::io::Result<Option<Message>> {
+        let (signature, body) = strings(arguments);
+        match self.request(
+            destination,
+            path,
+            interface,
+            member,
+            (&signature, &body),
+            other,
+        )? {
+            Next::Stop => Ok(None),
+            Next::Message(reply) => Ok(Some(reply)),
+            Next::Timeout => Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("D-Bus: no reply to {member}"),
+            )),
+        }
+    }
+    /// Sends a method call with a marshalled `(signature, body)` and waits
+    /// for its reply. A peer that does not answer in time is `Timeout`: the
+    /// connection stays usable, and a late reply arrives like any message.
+    pub fn request(
+        &mut self,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        (signature, body): (&str, &[u8]),
+        other: &mut dyn FnMut(Message),
+    ) -> std::io::Result<Next> {
         self.serial = self.serial.wrapping_add(1).max(1);
         let serial = self.serial;
-        let (signature, body) = strings(arguments);
         self.send(&message(
             &Header {
                 kind: METHOD_CALL,
@@ -666,23 +697,14 @@ impl<'a> Connection<'a> {
                 destination: Some(destination),
                 reply_serial: None,
             },
-            &signature,
-            &body,
+            signature,
+            body,
         ))?;
         let deadline = Instant::now() + REPLY_TIMEOUT;
         loop {
             match self.next(Some(deadline))? {
-                Next::Stop => return Ok(None),
-                Next::Timeout => {
-                    return Err(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        format!("D-Bus: no reply to {member}"),
-                    ));
-                }
-                Next::Message(reply) if reply.reply_serial == Some(serial) => {
-                    return Ok(Some(reply));
-                }
-                Next::Message(message) => other(message),
+                Next::Message(message) if message.reply_serial != Some(serial) => other(message),
+                answer => return Ok(answer),
             }
         }
     }

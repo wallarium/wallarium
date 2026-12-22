@@ -121,7 +121,7 @@ package() {
   # The Plasma wallpaper type (decision `platform/plasma-wallpaper-type`).
   local plasma="${pkgdir}/usr/share/plasma/wallpapers/io.github.wallarium"
   install -Dm0644 share/gui/plasma/metadata.json "${plasma}/metadata.json"
-  install -Dm0644 share/gui/plasma/main.qml "${plasma}/contents/ui/main.qml"
+  install -Dm0644 -t "${plasma}/contents/ui" share/gui/plasma/main.qml share/gui/plasma/Announce.qml
 
   install -Dm0644 -t "${pkgdir}/usr/share/licenses/${pkgname}" share/licenses/* LICENSE THIRD-PARTY-NOTICES.md
 }
