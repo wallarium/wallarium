@@ -119,7 +119,8 @@ The accepted set (permissive licences plus explicit per-crate exceptions) is enf
 `deny.toml` (`cargo deny check licenses`). The release archive and the packages made from it carry the
 licence texts of the crates and of the Rust standard library: `Rust-crates.txt` and
 `Rust-standard-library.html` (`share/licenses/` in the archive), written by
-`tools/crate_licenses.py`.
+`tools/crate_licenses.py`. Notices that crates omit for code they took from elsewhere (Chromium,
+Flutter, gaussianiir, rustc-hash) are kept in `tools/crate_notices/` and are part of the same file.
 
 ## System libraries
 
