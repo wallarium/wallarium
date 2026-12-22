@@ -319,3 +319,23 @@ fn desktop_policy_web_requires_matching_live_session_active_ack_and_replays_reco
         "recovered browser inherits current pause before source polling"
     );
 }
+
+/// The surface can come back before the browser hears of the pause. A page
+/// that does not change paints no more, so its staged paint must survive.
+#[test]
+fn a_pause_taken_back_before_an_update_keeps_the_staged_paint() {
+    let (mut playback, page) = empty_playback();
+    let view = playback.pages.get_mut(page.number()).unwrap();
+    view.bound_view_mut().unwrap().staged = Some(OwnedPaint {
+        width: 2,
+        height: 2,
+        stride: 8,
+        pixels: vec![255; 16].into(),
+        timestamp: Duration::ZERO,
+        sequence: 1,
+        generation: 1,
+    });
+    playback.set_desktop_paused(true);
+    playback.set_desktop_paused(false);
+    assert!(playback.has_frame(&page).unwrap());
+}

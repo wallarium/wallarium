@@ -8,7 +8,8 @@
 //! viewport ([`ViewTable`]); one output alone resizes its view in place. A
 //! lost surface pauses the browser like a desktop pause
 //! (`SourceCore::sync_pause`); a returning surface starts a new configure
-//! sequence and shows a fresh paint of its own size. Paints are uploaded once
+//! sequence and shows the page's last paint of its size until a newer one
+//! comes. Paints are uploaded once
 //! into their view's [`FrameRenderer`] at composition, as a Video frame is
 //! (decision `web/independent-web-through-shared-host`).
 //!
@@ -354,13 +355,11 @@ impl<S: PartialEq, I: Copy + PartialEq, R: Copy + PartialEq> Publisher<S, I, R> 
         }
     }
 
-    /// No stale upload can be the first present after a desktop pause edge;
-    /// a resume starts a new generation (a new configure sequence).
-    fn desktop_toggled(&mut self, paused: bool) {
-        self.uploaded = None;
-        if !paused {
-            self.next_generation();
-        }
+    /// The source goes on after a pause: a new generation (a new configure
+    /// sequence). The canvas stays: its paint is the page's last one, and a
+    /// page that does not change paints no other.
+    fn resumed(&mut self) {
+        self.next_generation();
     }
 }
 
@@ -430,11 +429,10 @@ impl<S: PartialEq, I: Copy + PartialEq, R: Copy + PartialEq> Admission<S, I, R> 
         }
     }
 
-    /// No paint from before a desktop pause edge is shown after it.
-    fn desktop_toggled(&mut self, paused: bool) {
-        match self {
-            Self::Ordinary { canvas } => *canvas = None,
-            Self::Managed(publisher) => publisher.desktop_toggled(paused),
+    /// See [`Publisher::resumed`]; a CLI run has no generations.
+    fn resumed(&mut self) {
+        if let Self::Managed(publisher) = self {
+            publisher.resumed();
         }
     }
 }
@@ -1081,18 +1079,20 @@ impl WebProducer {
         self.follow_table(actions, None)
     }
 
-    /// Pauses or resumes the browser; no view shows a paint from before the
-    /// edge after it.
-    pub(super) fn set_desktop_paused(&mut self, paused: bool) -> Result<(), RenderError> {
+    /// Pauses or resumes the browser. Every view keeps its last paint: a
+    /// surface that comes back before the browser saw the pause gets no new
+    /// one from a page that does not change.
+    pub(super) fn set_desktop_paused(&mut self, paused: bool) {
         if self.desktop_paused == paused {
-            return Ok(());
+            return;
         }
-        self.playback.set_desktop_paused(paused).map_err(input)?;
-        for view in &mut self.views {
-            view.admission.desktop_toggled(paused);
+        self.playback.set_desktop_paused(paused);
+        if !paused {
+            for view in &mut self.views {
+                view.admission.resumed();
+            }
         }
         self.desktop_paused = paused;
-        Ok(())
     }
 
     /// The browser's own service cadence, bounded for frame delivery.
