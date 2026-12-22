@@ -326,16 +326,32 @@ def run(session, options):
     def seen():
         return watcher_log.read_text().split()
 
-    window = session.spawn("window", [sys.executable, "-c", WINDOW_PY])
+    def fullscreen():
+        state = session.state()
+        return any(window["title"] == "test-window" and window["rect"] in state["monitors"].values()
+                   for window in state["windows"])
+
+    def open_window():
+        window = session.spawn("window", [sys.executable, "-c", WINDOW_PY])
+        wait("a fullscreen window", fullscreen)
+        return window
+
+    window = open_window()
     wait("a fullscreen snapshot", lambda: seen()[-1:] == ["1"])
     steps.wallpapers("under a fullscreen window")
+    window.terminate()
+    window.wait(20)
+    wait("a snapshot without it", lambda: seen()[-1:] == ["0"])
+    # The snapshot with the window is on its way when the window goes: only a later one can tell.
     watcher.send_signal(signal.SIGSTOP)
+    window = open_window()
+    time.sleep(1)
     window.terminate()
     window.wait(20)
     time.sleep(14)
     watcher.send_signal(signal.SIGCONT)
     time.sleep(5)
-    steps.report("subscriber stopped for 14 s learns that the fullscreen window is gone",
+    steps.report("a subscriber stopped for 14 s learns that the fullscreen window is gone",
                  "" if seen()[-1] == "0" else "it still believes in the fullscreen window",
                  f"fullscreen in the snapshots: {' '.join(seen())}")
     errors = [line for line in (session.root / "shell.log").read_text(errors="replace").splitlines()
