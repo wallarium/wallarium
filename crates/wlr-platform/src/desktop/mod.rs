@@ -1,4 +1,4 @@
-//! Desktop layout and X11 idle adapters.
+//! Desktop layout and idle adapters.
 
 use std::{
     borrow::Cow, collections::BTreeMap, io, num::TryFromIntError, path::PathBuf, task::Waker,
@@ -13,6 +13,11 @@ mod coverage;
 #[cfg(target_os = "linux")]
 mod hyprland;
 #[cfg(target_os = "linux")]
+mod idle_watch;
+#[cfg(not(target_os = "linux"))]
+#[path = "idle_watch_unsupported.rs"]
+mod idle_watch;
+#[cfg(target_os = "linux")]
 mod ipc;
 #[cfg(target_os = "linux")]
 mod kwin;
@@ -21,20 +26,21 @@ mod niri;
 #[cfg(target_os = "linux")]
 mod reconnect;
 #[cfg(target_os = "linux")]
+mod shell_feed;
+#[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod sway;
+#[cfg(target_os = "linux")]
+mod window_snapshot;
 #[cfg(target_os = "linux")]
 mod wlr;
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
 mod x11_idle;
-#[cfg(not(target_os = "linux"))]
-#[path = "x11_idle_unsupported.rs"]
-mod x11_idle;
 
-pub use x11_idle::Monitor as X11IdleMonitor;
+pub use idle_watch::IdleWatch;
 
 /// Wallpaper visibility of one output as a layout source classifies it.
 /// `Unknown` never sets a reason: the wallpaper counts as open and runs at
@@ -156,6 +162,13 @@ pub enum Adapter {
     /// `zwlr_foreign_toplevel_manager_v1` on the Wayland display of the
     /// process (decision `platform/wlr-foreign-toplevel-layout`).
     ForeignToplevel,
+}
+
+/// Where a desktop reports idle time when not through `ext-idle-notify`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleSource {
+    /// The XSync `IDLETIME` counter of this X display.
+    X11(String),
 }
 
 /// Largest `DISPLAY` value accepted from the environment.

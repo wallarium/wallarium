@@ -11,26 +11,25 @@
 //! `wallarium` as a normal window in the desktop layer) on both;
 //! a bottom panel; two tiles that cover 96.9 % of DP-1; a small window on
 //! eDP-1; a fullscreen mpv on desktop `d2`; a minimized window and a tooltip.
+use super::super::shell_feed::{
+    SNAPSHOT,
+    fake::{Answer, CLIENT, FakeSessionBus, OWNER},
+};
+use super::super::snapshot::{MAX_OUTPUTS, MAX_WINDOWS};
 use super::super::sway::tests::{Wakes, temp_dir, wait_until};
+use super::super::window_snapshot::{MAX_IDS, parse_snapshot};
 use super::super::{Adapter, LayoutSource, Size, Visibility, snapshot::Monitor};
 use super::*;
-use crate::dbus::{
-    Header, METHOD_CALL, METHOD_RETURN, Message, SIGNAL, Writer, frame_len, message_from, parse,
-    strings,
-};
-use serde_json::json;
+use crate::dbus::{Message, Writer};
+use serde_json::{Value, json};
 use std::{
-    io::Read,
-    os::unix::net::UnixListener,
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 const SNAPSHOT_JSON: &str = include_str!("fixtures/kwin/snapshot.json");
-const ERROR: u8 = 3;
-/// Unique names on the fake bus: this client and KWin.
-const CLIENT: &str = ":1.7";
-const KWIN_NAME: &str = ":1.2";
 
 fn fixture() -> Value {
     serde_json::from_str(SNAPSHOT_JSON).unwrap()
@@ -254,8 +253,8 @@ fn desktop_kwin_script_names_this_connection_and_the_layout_interface() {
     assert!(text.contains(r#"const PLUGIN = "wallarium-layout-1-42";"#));
     assert!(!text.contains("__PEER__") && !text.contains("__PLUGIN__"));
     // The script calls what the session answers.
-    assert!(text.contains(&format!("const PATH = \"{LAYOUT_PATH}\";")));
-    assert!(text.contains(&format!("const INTERFACE = \"{LAYOUT_INTERFACE}\";")));
+    assert!(text.contains(&format!("const PATH = \"{}\";", KWIN.path)));
+    assert!(text.contains(&format!("const INTERFACE = \"{}\";", KWIN.interface)));
     assert!(text.contains(&format!("\"{SNAPSHOT}\"")));
     // The seam only reads: no call that changes KWin state besides
     // unloading itself.
@@ -293,207 +292,41 @@ fn desktop_kwin_script_file_is_private_and_never_follows_links() {
     let _ = fs::remove_dir_all(directory);
 }
 
-fn header<'a>(
-    kind: u8,
-    serial: u32,
-    path: &'a str,
-    interface: &'a str,
-    member: &'a str,
-) -> Header<'a> {
-    Header {
-        kind,
-        serial,
-        path,
-        interface,
-        member,
-        destination: Some(CLIENT),
-        reply_serial: None,
-    }
-}
-
-fn reply(serial: u32, to: u32, sender: &str, signature: &str, body: &[u8]) -> Vec<u8> {
-    let mut header = header(METHOD_RETURN, serial, "/", "x.Reply", "Reply");
-    header.reply_serial = Some(to);
-    message_from(&header, sender, signature, body)
-}
-
-fn read_line(stream: &mut UnixStream) -> String {
-    let mut line = Vec::new();
-    let mut byte = [0u8];
-    while !line.ends_with(b"\r\n") {
-        stream.read_exact(&mut byte).unwrap();
-        line.push(byte[0]);
-    }
-    String::from_utf8(line).unwrap()
-}
-
-fn read_frame(stream: &mut UnixStream, buffer: &mut Vec<u8>) -> Option<Message> {
-    loop {
-        if buffer.len() >= 16 {
-            let length = frame_len(&buffer[..16]).unwrap();
-            if buffer.len() >= length {
-                let message = parse(&buffer[..length]).unwrap();
-                buffer.drain(..length);
-                return Some(message);
-            }
-        }
-        let mut chunk = [0u8; 4096];
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
-        }
-    }
-}
-
-/// What the fake bus saw from the client.
+/// What the fake KWin was asked to load and unload.
 #[derive(Default)]
-struct Seen {
-    calls: Vec<String>,
+struct Scripts {
     /// `(path, plugin, script text)` of `loadScript`.
     loaded: Option<(String, String, String)>,
     unloaded: Vec<String>,
-    /// Reply serials of the client's answers to `Snapshot`.
-    answered: Vec<u32>,
 }
 
-/// A session bus with KWin on it (unless `kwin` is false): answers the
-/// client's calls and lets the test deliver signals and script calls.
-struct FakeSessionBus {
-    writer: Arc<Mutex<Option<UnixStream>>>,
-    seen: Arc<Mutex<Seen>>,
-    serial: Mutex<u32>,
-    peer: Option<thread::JoinHandle<()>>,
-}
-
-impl FakeSessionBus {
-    fn start(path: &Path, kwin: bool) -> Self {
-        let listener = UnixListener::bind(path).unwrap();
-        let writer = Arc::new(Mutex::new(None::<UnixStream>));
-        let seen = Arc::new(Mutex::new(Seen::default()));
-        let peer = {
-            let (writer, seen) = (Arc::clone(&writer), Arc::clone(&seen));
-            thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                assert!(read_line(&mut stream).starts_with("\0AUTH EXTERNAL "));
-                stream
-                    .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
-                    .unwrap();
-                assert_eq!(read_line(&mut stream), "BEGIN\r\n");
-                *writer.lock().unwrap() = Some(stream.try_clone().unwrap());
-                let mut buffer = Vec::new();
-                let mut serial = 1000;
-                while let Some(call) = read_frame(&mut stream, &mut buffer) {
-                    serial += 1;
-                    if call.kind == METHOD_RETURN {
-                        seen.lock()
-                            .unwrap()
-                            .answered
-                            .push(call.reply_serial.unwrap());
-                        continue;
-                    }
-                    let member = call.member.clone().unwrap_or_default();
-                    seen.lock().unwrap().calls.push(member.clone());
-                    let arguments: Vec<String> = call
-                        .strings()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect();
-                    let answer = match member.as_str() {
-                        "Hello" => {
-                            let (signature, body) = strings(&[CLIENT]);
-                            Some(reply(serial, call.serial, BUS, &signature, &body))
-                        }
-                        "AddMatch" => {
-                            assert!(arguments[0].contains("arg0='org.kde.KWin'"));
-                            Some(reply(serial, call.serial, BUS, "", &[]))
-                        }
-                        "GetNameOwner" if kwin => {
-                            let (signature, body) = strings(&[KWIN_NAME]);
-                            Some(reply(serial, call.serial, BUS, &signature, &body))
-                        }
-                        "loadScript" => {
-                            let text = fs::read_to_string(&arguments[0]).unwrap();
-                            seen.lock().unwrap().loaded =
-                                Some((arguments[0].clone(), arguments[1].clone(), text));
-                            let mut body = Writer::default();
-                            body.u32(0);
-                            Some(reply(serial, call.serial, KWIN_NAME, "i", &body.bytes))
-                        }
-                        "start" => Some(reply(serial, call.serial, KWIN_NAME, "", &[])),
-                        "unloadScript" => {
-                            seen.lock().unwrap().unloaded.push(arguments[0].clone());
-                            None
-                        }
-                        _ => {
-                            let mut error = reply(serial, call.serial, BUS, "", &[]);
-                            error[1] = ERROR;
-                            Some(error)
-                        }
-                    };
-                    if let Some(answer) = answer {
-                        writer
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .unwrap()
-                            .write_all(&answer)
-                            .unwrap();
-                    }
-                }
-            })
-        };
-        Self {
-            writer,
-            seen,
-            serial: Mutex::new(1),
-            peer: Some(peer),
+/// A session bus with KWin's scripting on it (unless `kwin` is false).
+fn kwin_bus(path: &Path, kwin: bool) -> (FakeSessionBus, Arc<Mutex<Scripts>>) {
+    let scripts = Arc::new(Mutex::new(Scripts::default()));
+    let kept = Arc::clone(&scripts);
+    let methods = move |call: &Message| {
+        let arguments = call.strings().unwrap();
+        let mut scripts = kept.lock().unwrap();
+        match call.member.as_deref() {
+            Some("loadScript") => {
+                let text = fs::read_to_string(arguments[0]).unwrap();
+                scripts.loaded = Some((arguments[0].into(), arguments[1].into(), text));
+                let mut body = Writer::default();
+                body.u32(0);
+                Some(Answer::Return("i", body.bytes))
+            }
+            Some("start") => Some(Answer::Return("", Vec::new())),
+            Some("unloadScript") => {
+                scripts.unloaded.push(arguments[0].into());
+                None
+            }
+            _ => Some(Answer::Refuse),
         }
-    }
-    fn write(&self, bytes: &[u8]) {
-        self.writer
-            .lock()
-            .unwrap()
-            .as_mut()
-            .expect("client connected")
-            .write_all(bytes)
-            .unwrap();
-    }
-    fn next_serial(&self) -> u32 {
-        let mut serial = self.serial.lock().unwrap();
-        *serial += 1;
-        *serial
-    }
-    /// The script's `Snapshot(text)` call as `sender` sends it; its serial.
-    fn snapshot(&self, sender: &str, text: &str) -> u32 {
-        let serial = self.next_serial();
-        let (signature, body) = strings(&[text]);
-        self.write(&message_from(
-            &header(METHOD_CALL, serial, LAYOUT_PATH, LAYOUT_INTERFACE, SNAPSHOT),
-            sender,
-            &signature,
-            &body,
-        ));
-        serial
-    }
-    fn owner_changed(&self, old: &str, new: &str) {
-        let serial = self.next_serial();
-        let (signature, body) = strings(&[KWIN, old, new]);
-        let mut header = header(SIGNAL, serial, BUS_PATH, BUS, "NameOwnerChanged");
-        header.destination = None;
-        self.write(&message_from(&header, BUS, &signature, &body));
-    }
-    fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
-        read(&self.seen.lock().unwrap())
-    }
-}
-
-impl Drop for FakeSessionBus {
-    fn drop(&mut self) {
-        if let Some(peer) = self.peer.take() {
-            let _ = peer.join();
-        }
-    }
+    };
+    (
+        FakeSessionBus::start(path, KWIN, kwin, Box::new(methods)),
+        scripts,
+    )
 }
 
 fn visibility(monitor: &Monitor) -> Option<BTreeMap<String, Visibility>> {
@@ -516,7 +349,7 @@ fn desktop_kwin_session_loads_the_script_and_trusts_only_kwin() {
     let directory = temp_dir("desktop-kwin");
     let bus_path = directory.join("bus");
     let runtime = directory.join("wallarium");
-    let bus = FakeSessionBus::start(&bus_path, true);
+    let (bus, scripts) = kwin_bus(&bus_path, true);
     let wakes = Arc::new(Wakes::default());
     let monitor = Monitor::spawn(
         Adapter::KWin {
@@ -535,7 +368,7 @@ fn desktop_kwin_session_loads_the_script_and_trusts_only_kwin() {
     wait_until("script started", || {
         bus.seen(|seen| seen.calls.iter().any(|c| c == "start"))
     });
-    let (path, plugin, text) = bus.seen(|seen| seen.loaded.clone()).unwrap();
+    let (path, plugin, text) = scripts.lock().unwrap().loaded.clone().unwrap();
     assert_eq!(plugin, "wallarium-layout-1-7");
     assert_eq!(Path::new(&path), runtime.join(format!("{plugin}.js")));
     assert_eq!(text, script(CLIENT, &plugin));
@@ -556,7 +389,7 @@ fn desktop_kwin_session_loads_the_script_and_trusts_only_kwin() {
     assert_eq!(monitor.status()["snapshots"], 0);
 
     // KWin's snapshot is answered and classified; the file is gone once run.
-    let serial = bus.snapshot(KWIN_NAME, SNAPSHOT_JSON);
+    let serial = bus.snapshot(OWNER, SNAPSHOT_JSON);
     let expected = Some(outputs(&[("DP-1", Occluded), ("eDP-1", Open)]));
     wait_until("classified", || visibility(&monitor) == expected);
     wait_until("answered", || bus.seen(|seen| seen.answered == [serial]));
@@ -565,20 +398,20 @@ fn desktop_kwin_session_loads_the_script_and_trusts_only_kwin() {
     assert!(settled >= 1);
 
     // An identical snapshot wakes nobody; a changed one does.
-    bus.snapshot(KWIN_NAME, SNAPSHOT_JSON);
+    bus.snapshot(OWNER, SNAPSHOT_JSON);
     wait_until("repeat consumed", || monitor.status()["snapshots"] == 2);
     assert_eq!(wakes.count(), settled);
     let mut root = fixture();
     root["outputs"][1]["desktop"] = json!("d2");
-    bus.snapshot(KWIN_NAME, &root.to_string());
+    bus.snapshot(OWNER, &root.to_string());
     let fullscreen = Some(outputs(&[("DP-1", Occluded), ("eDP-1", Fullscreen)]));
     wait_until("fullscreen", || visibility(&monitor) == fullscreen);
     assert!(wakes.count() > settled);
 
     // A malformed snapshot makes every output unknown until the next one.
-    bus.snapshot(KWIN_NAME, "{\"version\":1");
+    bus.snapshot(OWNER, "{\"version\":1");
     wait_until("fault", || {
-        monitor.status()["fault"] == "kwin snapshot is not JSON"
+        monitor.status()["fault"] == "layout snapshot is not JSON"
     });
     assert_eq!(
         visibility(&monitor),
@@ -586,13 +419,12 @@ fn desktop_kwin_session_loads_the_script_and_trusts_only_kwin() {
     );
 
     // KWin leaving the bus loses the layout at once.
-    bus.owner_changed(KWIN_NAME, "");
+    bus.owner_changed(OWNER, "");
     wait_until("disconnected", || monitor.status()["stream"] != "connected");
     assert_eq!(visibility(&monitor), None);
     drop(monitor);
-    let unloaded = Arc::clone(&bus.seen);
     drop(bus);
-    assert_eq!(unloaded.lock().unwrap().unloaded, [plugin]);
+    assert_eq!(scripts.lock().unwrap().unloaded, [plugin]);
     let _ = fs::remove_dir_all(directory);
 }
 
@@ -601,7 +433,7 @@ fn desktop_kwin_session_waits_for_kwin_and_unloads_on_stop() {
     let directory = temp_dir("desktop-kwin-late");
     let bus_path = directory.join("bus");
     let runtime = directory.join("wallarium");
-    let bus = FakeSessionBus::start(&bus_path, false);
+    let (bus, scripts) = kwin_bus(&bus_path, false);
     let monitor = Monitor::spawn(
         Adapter::KWin {
             bus: bus_path.clone(),
@@ -617,23 +449,22 @@ fn desktop_kwin_session_waits_for_kwin_and_unloads_on_stop() {
     });
     // No KWin: nothing is loaded, the layout stays unknown, no retry.
     thread::sleep(Duration::from_millis(50));
-    assert!(bus.seen(|seen| seen.loaded.is_none()));
+    assert!(scripts.lock().unwrap().loaded.is_none());
     assert_eq!(monitor.status()["stream"], "connecting");
 
     // KWin appears: the script is loaded then.
-    bus.owner_changed("", KWIN_NAME);
+    bus.owner_changed("", OWNER);
     wait_until("script started", || {
         bus.seen(|seen| seen.calls.iter().any(|c| c == "start"))
     });
-    let serial = bus.snapshot(KWIN_NAME, SNAPSHOT_JSON);
+    let serial = bus.snapshot(OWNER, SNAPSHOT_JSON);
     wait_until("answered", || bus.seen(|seen| seen.answered == [serial]));
     assert_eq!(monitor.status()["stream"], "connected");
 
     // Stop unloads the script without waiting for KWin.
     drop(monitor);
-    let unloaded = Arc::clone(&bus.seen);
     drop(bus);
-    assert_eq!(unloaded.lock().unwrap().unloaded, ["wallarium-layout-1-7"]);
+    assert_eq!(scripts.lock().unwrap().unloaded, ["wallarium-layout-1-7"]);
     assert!(
         runtime.read_dir().unwrap().next().is_none(),
         "no script file left"

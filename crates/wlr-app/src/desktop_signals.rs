@@ -25,9 +25,9 @@
 //! (`desktop/environment.rs`) chooses the adapter. A running layout source
 //! is a [`LayoutSource`] (niri, snapshot adapters; `TestSource` in tests).
 //! The manager runtime sees a set of sources and the policy sees updates.
+use wlr_platform::desktop::{IdleWatch, LayoutEndpoint, LayoutSource, Size};
 #[cfg(test)]
 use wlr_platform::desktop::{Layout, Visibility};
-use wlr_platform::desktop::{LayoutEndpoint, LayoutSource, Size, X11IdleMonitor};
 
 use super::desktop_policy::{Global, Mode, Signal, SignalUpdate};
 use super::*;
@@ -146,7 +146,7 @@ impl<M> Tracked<M> {
 /// A running idle source.
 enum Idle {
     Wayland(wlr_platform::IdleMonitor),
-    X11(X11IdleMonitor),
+    Desktop(IdleWatch),
 }
 
 impl Idle {
@@ -160,9 +160,9 @@ impl Idle {
                 wlr_platform::IdleMonitor::start(timeout, Some(waker.task()))
                     .context("starting idle watcher")?,
             ),
-            IdleEndpoint::X11(display) => Self::X11(
-                X11IdleMonitor::start(display, timeout, Some(waker.task()))
-                    .context("starting X11 idle watcher")?,
+            IdleEndpoint::Desktop(source) => Self::Desktop(
+                IdleWatch::start(source, timeout, Some(waker.task()))
+                    .context("starting desktop idle watcher")?,
             ),
         })
     }
@@ -170,7 +170,7 @@ impl Idle {
     fn snapshot(&self) -> wlr_platform::IdleSnapshot {
         match self {
             Self::Wayland(monitor) => monitor.snapshot(),
-            Self::X11(monitor) => monitor.snapshot(),
+            Self::Desktop(monitor) => monitor.snapshot(),
         }
     }
 }

@@ -30,6 +30,17 @@ pub fn bus_path(address: &str) -> Option<PathBuf> {
     })
 }
 
+/// The session bus socket of the environment `var` reads: the `unix:path=`
+/// entry of `DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`; `None`
+/// unless absolute.
+pub fn session_bus(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    set("DBUS_SESSION_BUS_ADDRESS")
+        .and_then(|address| bus_path(address.to_str()?))
+        .or_else(|| Some(PathBuf::from(set("XDG_RUNTIME_DIR")?).join("bus")))
+        .filter(|bus| bus.is_absolute())
+}
+
 /// Message kind for a method call.
 pub const METHOD_CALL: u8 = 1;
 /// Message kind for a successful method reply.

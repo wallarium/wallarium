@@ -12,7 +12,10 @@
 use std::{path::PathBuf, time::Duration};
 
 use serde_json::{Value, json};
-use wlr_platform::desktop::{Adapter, LayoutEndpoint, valid_display};
+use wlr_platform::{
+    dbus,
+    desktop::{Adapter, IdleSource, LayoutEndpoint, valid_display},
+};
 
 /// An X11 session first (no `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`, a
 /// `DISPLAY`: the background is an X11 window, decision `platform/x11-wayland-one-binary-runtime-choice`, so a stale
@@ -87,7 +90,7 @@ fn kwin(set: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<LayoutEndpoi
     if !runtime.is_absolute() {
         return None;
     }
-    let bus = session_bus(set)?;
+    let bus = dbus::session_bus(set)?;
     Some(LayoutEndpoint::Snapshot(Adapter::KWin {
         bus,
         runtime: runtime.join(wlr_control::discovery::RUNTIME_DIR_NAME),
@@ -112,16 +115,6 @@ pub(crate) fn select_layout(
     })
 }
 
-/// The session bus socket: the `unix:path=` entry of
-/// `DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`; `None` unless
-/// absolute.
-fn session_bus(set: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    set("DBUS_SESSION_BUS_ADDRESS")
-        .and_then(|address| wlr_platform::dbus::bus_path(address.to_str()?))
-        .or_else(|| Some(PathBuf::from(set("XDG_RUNTIME_DIR")?).join("bus")))
-        .filter(|bus| bus.is_absolute())
-}
-
 /// An X11 session (no Wayland display, a valid `DISPLAY`, the rule of
 /// decision `platform/x11-wayland-one-binary-runtime-choice`): its display and session bus socket.
 pub(crate) fn x11_session(
@@ -135,7 +128,7 @@ pub(crate) fn x11_session(
         .into_string()
         .ok()
         .filter(|display| valid_display(display))?;
-    Some((display, session_bus(&set)))
+    Some((display, dbus::session_bus(set)))
 }
 
 /// Where idle comes from.
@@ -143,8 +136,8 @@ pub(crate) fn x11_session(
 pub(crate) enum IdleEndpoint {
     /// `ext-idle-notify` on the Wayland display.
     Wayland,
-    /// The XSync `IDLETIME` counter of this X display.
-    X11(String),
+    /// A source of the desktop itself.
+    Desktop(IdleSource),
 }
 
 /// What this process can reach on the desktop it runs in, read once at
@@ -296,7 +289,9 @@ impl Environment {
         if self.wayland {
             Some(IdleEndpoint::Wayland)
         } else {
-            self.x11.clone().map(IdleEndpoint::X11)
+            self.x11
+                .clone()
+                .map(|display| IdleEndpoint::Desktop(IdleSource::X11(display)))
         }
     }
 }
