@@ -649,6 +649,6 @@ count = 3
 [[exception]]
 check = "sleep"
 path = "crates/wlr-platform/src/display_hold.rs"
-reason = "At most one reconnect a second to a compositor that crashes right after every start; the thread has nothing else to do."
+reason = "Limits reconnects to a compositor that crashes right after every start; the thread has nothing else to do."
 debt = "none"
 count = 1

@@ -11,8 +11,6 @@ use x11rb::protocol::xproto::{Screen, Setup};
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::x11_utils::Serialize;
 
-use wayland_client::{ConnectError, Connection};
-
 use super::{
     DisplayHoldError,
     linux::{hold_wayland, hold_x11},
@@ -104,11 +102,7 @@ fn hold(test: &str) -> Held {
     let listener = UnixListener::bind(&socket).expect("listening socket");
     let (sender, ended) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(hold_wayland(|| {
-            // As `Connection::connect_to_env` reports any failed connect.
-            let stream = UnixStream::connect(&socket).map_err(|_| ConnectError::NoCompositor)?;
-            Connection::from_socket(stream).map_err(|_| ConnectError::NoCompositor)
-        }));
+        let _ = sender.send(hold_wayland(&socket));
     });
     let (first, _) = listener.accept().expect("the hold connects");
     Held {
@@ -195,6 +189,18 @@ fn display_hold_wayland_ends_when_the_listener_closes_a_waiting_connection() {
     held.assert_ended();
 }
 
+/// A quick login takes the name of the display before the hold looks again.
+#[test]
+fn display_hold_wayland_ends_when_a_new_session_takes_the_name() {
+    let mut held = hold("renamed");
+    let socket = held.directory.join("wayland-0");
+    std::fs::remove_file(&socket).expect("the old session removes its socket");
+    let next = UnixListener::bind(&socket).expect("the socket of the next session");
+    held.crash();
+    held.assert_ended();
+    drop(next);
+}
+
 #[test]
 fn display_hold_wayland_a_protocol_error_is_not_the_end_of_the_session() {
     let mut held = hold("refused");
@@ -211,7 +217,7 @@ fn display_hold_wayland_a_protocol_error_is_not_the_end_of_the_session() {
 
 #[test]
 fn display_hold_wayland_an_unreachable_display_is_an_error() {
-    let ended = hold_wayland(|| Err(ConnectError::NoCompositor));
+    let ended = hold_wayland(&std::env::temp_dir().join("wlr-display-hold-absent/wayland-0"));
     assert!(
         matches!(ended, Err(DisplayHoldError::WaylandConnect(_))),
         "{ended:?}"
