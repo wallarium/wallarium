@@ -18,6 +18,11 @@ struct DiskPipelines {
     journal: Journal,
 }
 
+/// How a display process gets its store. The entry point chooses it: the product
+/// passes [`open_user`], a benchmark or a test gives none or one of its own, so
+/// neither its results nor the user's cache depend on the other.
+pub(crate) type OpenStore = fn() -> Option<Arc<dyn PipelineStore>>;
+
 /// The user's pipeline store; `None` when the cache is off or cannot be opened.
 pub(crate) fn open_user() -> Option<Arc<dyn PipelineStore>> {
     let journal = shader_cache::stderr_journal();

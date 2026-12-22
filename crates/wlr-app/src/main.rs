@@ -859,7 +859,7 @@ fn run_wallpaper_group(
             control.shared_profile_prepared()?;
             let result = shared_host::run_managed(
                 start,
-                shared_host::single::EarlyGpu::inline(),
+                shared_host::single::EarlyGpu::inline(pipeline_store::open_user),
                 shared.views(),
                 presentation_mode,
                 shared_host::Managed {
@@ -876,7 +876,7 @@ fn run_wallpaper_group(
         if is_mirror {
             shared_host::run_background(
                 start,
-                shared_host::single::EarlyGpu::inline(),
+                shared_host::single::EarlyGpu::inline(pipeline_store::open_user),
                 mirror_screens,
                 Duration::from_secs_f64(duration),
                 presentation_mode,
@@ -893,7 +893,7 @@ fn run_wallpaper_group(
         let report = shared_host::single::run_single(
             start,
             options.mode,
-            shared_host::single::EarlyGpu::inline(),
+            shared_host::single::EarlyGpu::inline(pipeline_store::open_user),
             shared_host::single::Options {
                 duration: options.duration,
                 member: shared_host::single::MemberOptions {
@@ -947,9 +947,9 @@ fn run_wallpaper_group(
         command.as_str(),
         "preview" | "background" | "mirror-preview" | "mirror-background"
     ) {
-        shared_host::single::EarlyGpu::start()
+        shared_host::single::EarlyGpu::start(pipeline_store::open_user)
     } else {
-        shared_host::single::EarlyGpu::inline()
+        shared_host::single::EarlyGpu::inline(pipeline_store::open_user)
     };
     // The disk cache of shader worker answers: this process owns it and its
     // writer thread for its whole life. It needs the manager's identity of the

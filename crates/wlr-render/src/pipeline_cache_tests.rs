@@ -164,3 +164,21 @@ fn pipelines_are_stored_while_the_process_lives_and_only_once() {
         "nothing new was built, no thread starts"
     );
 }
+
+#[test]
+fn an_entry_is_not_stored_while_a_pipeline_is_built_through_it() {
+    let store = Arc::new(Memory::default());
+    let Some(gpu) = gpu(&store) else {
+        return;
+    };
+    let caches = gpu.pipelines.as_ref().unwrap();
+    let first = caches.begin(&gpu.device, b"shaders");
+    assert_eq!(caches.begin(&gpu.device, b"shaders"), first, "one cache");
+    caches.end(b"shaders");
+    gpu.store_pipelines();
+    assert!(caches.writers.lock().unwrap().is_empty(), "one is building");
+    caches.end(b"shaders");
+    gpu.store_pipelines();
+    drop(gpu);
+    assert_eq!(store.take_written(), [b"shaders".to_vec()]);
+}

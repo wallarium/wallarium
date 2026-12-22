@@ -17,9 +17,9 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
+    collections::BTreeMap,
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     thread::JoinHandle,
 };
 
@@ -122,6 +122,8 @@ struct Used {
     cache: wgpu::PipelineCache,
     /// What the store held for it.
     stored: Option<Vec<u8>>,
+    /// Pipelines the driver is building through it now.
+    building: usize,
 }
 
 /// The pipeline caches of one device over its store.
@@ -161,31 +163,59 @@ impl PipelineCaches {
         device: &wgpu::Device,
         pipeline: &Pipeline<'_>,
     ) -> wgpu::RenderPipeline {
-        let cache = match self
-            .used
-            .lock()
-            .expect("pipeline caches poisoned")
-            .entry(pipeline.shaders(&self.device))
-        {
-            Entry::Occupied(used) => used.get().cache.clone(),
-            Entry::Vacant(vacant) => {
-                let stored = self.store.load(vacant.key());
-                load_trace::count(if stored.is_some() {
-                    Phase::GpuPipelineCacheHit
-                } else {
-                    Phase::GpuPipelineCacheMiss
-                });
-                let cache = open(device, stored.as_deref());
-                vacant.insert(Used { cache, stored }).cache.clone()
-            }
-        };
-        pipeline.create(device, Some(&cache))
+        let shaders = pipeline.shaders(&self.device);
+        let cache = self.begin(device, &shaders);
+        let built = pipeline.create(device, Some(&cache));
+        self.end(&shaders);
+        built
+    }
+
+    /// The cache to build a pipeline of `shaders` through; it is not stored
+    /// before the matching [`Self::end`].
+    fn begin(&self, device: &wgpu::Device, shaders: &[u8]) -> wgpu::PipelineCache {
+        if let Some(used) = self.used().get_mut(shaders) {
+            used.building += 1;
+            return used.cache.clone();
+        }
+        // The store and the driver answer outside the lock. Another thread may
+        // open the same entry meanwhile: the first one in is used by both.
+        let stored = self.store.load(shaders);
+        load_trace::count(if stored.is_some() {
+            Phase::GpuPipelineCacheHit
+        } else {
+            Phase::GpuPipelineCacheMiss
+        });
+        let cache = open(device, stored.as_deref());
+        let mut used = self.used();
+        let used = used.entry(shaders.to_vec()).or_insert(Used {
+            cache,
+            stored,
+            building: 0,
+        });
+        used.building += 1;
+        used.cache.clone()
+    }
+
+    /// A pipeline begun with `shaders` is built.
+    fn end(&self, shaders: &[u8]) {
+        self.used()
+            .get_mut(shaders)
+            .expect("an entry stays while a pipeline is built through it")
+            .building -= 1;
+    }
+
+    fn used(&self) -> MutexGuard<'_, BTreeMap<Vec<u8>, Used>> {
+        self.used.lock().expect("pipeline caches poisoned")
     }
 
     /// Hands the caches used since the last call to a thread that stores those
-    /// the driver added to, then ends. Nothing built: does nothing.
+    /// the driver added to, then ends. An entry with a pipeline still being built
+    /// waits for a later call. Nothing built: does nothing.
     pub(crate) fn store_used(&self) {
-        let used = std::mem::take(&mut *self.used.lock().expect("pipeline caches poisoned"));
+        let used: BTreeMap<_, _> = self
+            .used()
+            .extract_if(.., |_, used| used.building == 0)
+            .collect();
         if used.is_empty() {
             return;
         }
@@ -193,7 +223,7 @@ impl PipelineCaches {
         let writer = std::thread::Builder::new()
             .name("pipeline-store".into())
             .spawn(move || {
-                for (shaders, Used { cache, stored }) in used {
+                for (shaders, Used { cache, stored, .. }) in used {
                     if let Some(compiled) = cache.get_data()
                         && stored.as_ref() != Some(&compiled)
                     {
@@ -201,10 +231,12 @@ impl PipelineCaches {
                     }
                 }
             });
-        let mut writers = self.writers.lock().expect("pipeline writers poisoned");
-        writers.retain(|writer| !writer.is_finished());
         match writer {
-            Ok(writer) => writers.push(writer),
+            Ok(writer) => {
+                let mut writers = self.writers.lock().expect("pipeline writers poisoned");
+                writers.retain(|writer| !writer.is_finished());
+                writers.push(writer);
+            }
             Err(error) => eprintln!("GPU: compiled pipelines not stored: writer thread: {error}"),
         }
     }
@@ -232,8 +264,8 @@ impl Drop for PipelineCaches {
     }
 }
 
-/// A cache holding `stored`, or an empty one when there is none or wgpu finds
-/// it made by another device or driver.
+/// A cache holding `stored`, or an empty one when there is none or wgpu refuses
+/// its header.
 #[allow(
     unsafe_code,
     reason = "wgpu passes stored pipeline data to the driver unchecked"
@@ -241,8 +273,11 @@ impl Drop for PipelineCaches {
 fn open(device: &wgpu::Device, stored: Option<&[u8]>) -> wgpu::PipelineCache {
     // SAFETY: `stored` is what `PipelineCache::get_data` returned earlier: the
     // contract of `PipelineStore::load`, to which only `store_used` gives data.
-    // wgpu compares its header with this adapter and driver, and `fallback`
-    // replaces data of another one with an empty cache.
+    // Data of another device or driver is not found: the key names the adapter's
+    // vendor and device and the driver version. Beyond that wgpu checks only its
+    // own header: `fallback` turns a damaged or outdated one into an empty
+    // cache, while one of another adapter would be a device error. The
+    // `pipelineCacheUUID` inside is checked by the driver, not by wgpu.
     unsafe {
         device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
             label: Some("stored-pipelines"),

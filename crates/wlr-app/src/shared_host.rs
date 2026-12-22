@@ -212,7 +212,8 @@ pub(crate) fn run_sim<'start>(
     validate_common_outputs(&outputs)?;
     run_outputs_inner(
         start.into(),
-        single::EarlyGpu::inline(),
+        // A simulated run measures the engine, not what earlier runs compiled.
+        single::EarlyGpu::inline(|| None),
         outputs,
         Some(duration),
         mode,

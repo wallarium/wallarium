@@ -118,7 +118,7 @@ fn run_output(input: File, sink: &str, policy: &GroupPolicy) -> Result<u32> {
                 width: 320,
                 height: 180,
             },
-            super::EarlyGpu::inline(),
+            super::EarlyGpu::inline(|| None),
             Options {
                 duration: Some(PREVIEW_TIMEOUT),
                 member: MemberOptions {

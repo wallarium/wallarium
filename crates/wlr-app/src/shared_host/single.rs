@@ -13,6 +13,7 @@ pub(crate) use super::output::StaticGroupMember;
 use super::{
     OutputSpec, group, invalid, logic::Budget, output::GroupControl, producer::GroupStart,
 };
+use crate::pipeline_store::OpenStore;
 use crate::{
     manager::{
         CommitPolicy, WorkerControl,
@@ -540,31 +541,34 @@ pub(crate) struct Adapter(Arc<wlr_render::Gpu>);
 /// ([`EarlyGpu::start`]): the GPU depends on neither the scene nor a surface,
 /// so startup waits for the longer of the two, not their sum.
 #[must_use = "the display takes its GPU from this value"]
-pub(crate) struct EarlyGpu(Opening);
-
-enum Opening {
-    /// Opening on its own thread; the display joins it.
-    Thread(std::thread::JoinHandle<Result<Adapter, RenderError>>),
-    /// Opened when the display asks for it.
-    Inline,
+pub(crate) struct EarlyGpu {
+    /// Opening on its own thread; `None`: opened when the display asks for it.
+    opening: Option<std::thread::JoinHandle<Result<Adapter, RenderError>>>,
+    pipelines: OpenStore,
 }
 
 impl EarlyGpu {
-    /// Starts opening the process GPU on its own thread. Without a thread
-    /// the GPU opens when the display asks for it.
-    pub(crate) fn start() -> Self {
+    /// Starts opening the process GPU on its own thread, its compiled pipelines
+    /// kept in the store `pipelines` opens. Without a thread the GPU opens when
+    /// the display asks for it.
+    pub(crate) fn start(pipelines: OpenStore) -> Self {
         wlr_content::load_trace::mark("gpu-open-begin");
-        Self(
-            std::thread::Builder::new()
+        Self {
+            opening: std::thread::Builder::new()
                 .name("process-gpu".into())
-                .spawn(|| Adapter::process(crate::pipeline_store::open_user))
-                .map_or(Opening::Inline, Opening::Thread),
-        )
+                .spawn(move || Adapter::process(pipelines))
+                .ok(),
+            pipelines,
+        }
     }
 
-    /// The GPU opens when the display asks for it.
-    pub(crate) fn inline() -> Self {
-        Self(Opening::Inline)
+    /// The GPU opens when the display asks for it; `pipelines` as for
+    /// [`Self::start`].
+    pub(crate) fn inline(pipelines: OpenStore) -> Self {
+        Self {
+            opening: None,
+            pipelines,
+        }
     }
 
     /// The process GPU: the opening thread's outcome, or the GPU opened now.
@@ -573,11 +577,11 @@ impl EarlyGpu {
     /// # Errors
     /// As [`Adapter::process`].
     pub(crate) fn adapter(mut self) -> Result<Adapter, RenderError> {
-        match std::mem::replace(&mut self.0, Opening::Inline) {
-            Opening::Thread(opening) => opening
+        match self.opening.take() {
+            Some(opening) => opening
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Opening::Inline => Adapter::process(crate::pipeline_store::open_user),
+            None => Adapter::process(self.pipelines),
         }
     }
 }
@@ -588,7 +592,7 @@ impl Drop for EarlyGpu {
     /// Its outcome is not the command's: that already ends with its own
     /// result, and a panic was reported by the hook on the opening thread.
     fn drop(&mut self) {
-        if let Opening::Thread(opening) = std::mem::replace(&mut self.0, Opening::Inline) {
+        if let Some(opening) = self.opening.take() {
             drop(opening.join());
         }
     }
@@ -795,12 +799,19 @@ mod tests {
         }
     }
 
+    fn opening(thread: std::thread::JoinHandle<Result<Adapter, RenderError>>) -> EarlyGpu {
+        EarlyGpu {
+            opening: Some(thread),
+            pipelines: || None,
+        }
+    }
+
     /// The display takes the opening thread's own outcome.
     #[test]
     fn display_takes_the_opening_outcome() {
-        let gpu = EarlyGpu(Opening::Thread(std::thread::spawn(|| {
+        let gpu = opening(std::thread::spawn(|| {
             Err(RenderError::Initialization("no adapter".into()))
-        })));
+        }));
         assert!(matches!(
             gpu.adapter(),
             Err(RenderError::Initialization(reason)) if reason == "no adapter"
@@ -812,10 +823,10 @@ mod tests {
     fn untaken_opening_is_joined_on_drop() {
         let held = Arc::new(());
         let thread_held = Arc::clone(&held);
-        let gpu = EarlyGpu(Opening::Thread(std::thread::spawn(move || {
+        let gpu = opening(std::thread::spawn(move || {
             drop(thread_held);
             Err(RenderError::Initialization("not taken".into()))
-        })));
+        }));
         drop(gpu);
         assert_eq!(Arc::strong_count(&held), 1, "the opening thread finished");
     }
@@ -825,7 +836,9 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
     fn early_gpu_opens_the_process_adapter() {
-        EarlyGpu::start().adapter().expect("early process GPU");
+        EarlyGpu::start(|| None)
+            .adapter()
+            .expect("early process GPU");
     }
 
     /// Every surface of the process — a second output, a reconnected

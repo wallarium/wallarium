@@ -17,7 +17,10 @@
 //!   field matches; any mismatch removes the entry (a directory under the name
 //!   is left in place) and answers
 //!   [`Lookup::Rejected`] with the reason, which the consumer journals before it
-//!   loads the usual way. A hit is still untrusted input to the consumer.
+//!   loads the usual way. A hit is still untrusted input to the consumer, except
+//!   [`CacheKind::GpuPipelines`]: the driver parses that body unchecked, so its
+//!   consumer relies on the body hash, and on a key that names the device and
+//!   the driver version.
 //! - **Write.** A unique temporary file, then a rename over the entry: a reader
 //!   sees the old or the new complete file, concurrent writers of one key each
 //!   rename a complete file and the last one wins. No fsync: a lost entry is a
