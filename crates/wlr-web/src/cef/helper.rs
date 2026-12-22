@@ -225,7 +225,12 @@ impl Pool {
     fn recycle(&mut self, pixels: Pixels) {
         match pixels {
             Pixels::Cpu(buffer) => self.free.push(buffer),
-            Pixels::Gpu(gpu) => self.gpu_free.push(gpu.slot),
+            Pixels::Gpu(gpu) => {
+                self.gpu_free.push(gpu.slot);
+                // Only captures use CPU buffers from here on. The buffers stay as
+                // credits; their memory, a whole frame each, goes.
+                self.free.fill_with(Vec::new);
+            }
         }
     }
     fn take_gpu_slot(&mut self, extent: [u32; 2]) -> Option<u32> {

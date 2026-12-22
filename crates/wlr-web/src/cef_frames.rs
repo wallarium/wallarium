@@ -1471,6 +1471,8 @@ impl FrameReceiver {
                 }
                 let Some(file) = file else {
                     self.base = None;
+                    // Only captures use the CPU canvas from here on.
+                    self.canvas = None;
                     let gpu = notice
                         .gpu
                         .ok_or(WebError::Limit("missing GPU publication slot"))?;
