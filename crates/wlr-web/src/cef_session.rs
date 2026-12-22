@@ -605,6 +605,8 @@ struct Instance {
     gpu_worker: Option<CopyWorker>,
     gpu_fallback_selected: bool,
     gpu_fault: Option<String>,
+    /// Ends of the browser's GPU process so far.
+    gpu_exits: u32,
     /// The view whose renderer ended, as the helper reported it.
     renderer_terminated: Option<(crate::CefViewId, cef_ipc::RendererTermination)>,
     epoch: u64,
@@ -841,6 +843,22 @@ fn error_context(
     compact: impl FnOnce() -> String,
 ) -> String {
     if trace { compact() } else { full() }
+}
+
+/// How many ends of its GPU process one browser may report in the journal.
+const REPORTED_GPU_EXITS: u32 = 8;
+
+/// Appends `bytes` to the retained stderr and counts the GPU process ends in them:
+/// Chromium starts the process again by itself and says so nowhere else. A message
+/// split between two reads is counted with the second.
+fn append_counting_gpu_exits(diagnostics: &mut Vec<u8>, bytes: &[u8]) -> usize {
+    const MESSAGE: &[u8] = b"GPU process exited unexpectedly";
+    let from = diagnostics.len().saturating_sub(MESSAGE.len() - 1);
+    diagnostics.extend_from_slice(bytes);
+    diagnostics[from..]
+        .windows(MESSAGE.len())
+        .filter(|window| *window == MESSAGE)
+        .count()
 }
 
 fn first_paint_stderr_tail(raw: &[u8]) -> String {
@@ -1126,6 +1144,7 @@ impl CefInstance {
                 gpu_worker,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
+                gpu_exits: 0,
                 renderer_terminated: None,
                 epoch,
                 terminal: None,
@@ -2594,10 +2613,25 @@ impl Instance {
             self.pcm_generation = epoch;
         }
     }
+    /// Whether the browser ended because of the DMA-BUF path. A crash before the
+    /// first paint counts: Chromium ends itself when no GPU process starts, as with a
+    /// driver whose GL is broken, and shared memory with Vulkan may still work.
+    fn frame_path_failed(&self) -> bool {
+        self.gpu_worker.is_some()
+            && (self.supervisor.frame_path_failed() || self.crashed_before_paint())
+    }
+    fn crashed_before_paint(&self) -> bool {
+        self.first_paint.is_none() && self.supervisor.crashed()
+    }
     fn gpu_exit_error(&self) -> WebError {
-        self.gpu_fault
-            .as_deref()
-            .map_or_else(cef_gpu_frames::exit_failure, cef_gpu_frames::failure)
+        match &self.gpu_fault {
+            Some(fault) => cef_gpu_frames::failure(fault),
+            None if self.crashed_before_paint() => cef_gpu_frames::failure(format_args!(
+                "the browser crashed before its first paint; stderr_tail=\"{}\"",
+                first_paint_stderr_tail(&self.diagnostics)
+            )),
+            None => cef_gpu_frames::exit_failure(),
+        }
     }
     fn drain_errors(&mut self) -> Result<(), WebError> {
         self.drain_errors_observing(|_| {})
@@ -2631,7 +2665,16 @@ impl Instance {
                         self.helper_snapshots.feed(&bytes[..count]);
                     }
                     observe(&bytes[..count]);
-                    self.diagnostics.extend_from_slice(&bytes[..count]);
+                    let exits = append_counting_gpu_exits(&mut self.diagnostics, &bytes[..count]);
+                    for _ in 0..exits {
+                        self.gpu_exits += 1;
+                        if self.gpu_exits <= REPORTED_GPU_EXITS {
+                            eprintln!(
+                                "web: the GPU process of the browser ended unexpectedly (time {} of this browser)",
+                                self.gpu_exits
+                            );
+                        }
+                    }
                     if self.diagnostics.len() > 65536 {
                         let discarded = self.diagnostics.len() - 65536;
                         self.diagnostic_tail_discarded = self
@@ -2838,7 +2881,9 @@ impl Instance {
     fn note_frame_path_failure(&mut self, views: &mut Views, error: &WebError) {
         let fallback_authorized = match self.recovery_reason {
             Some(CefRecoveryReason::AcceleratedStartupTimeout) => true,
-            Some(CefRecoveryReason::TransportDisconnected) => self.supervisor.frame_path_failed(),
+            Some(CefRecoveryReason::TransportDisconnected | CefRecoveryReason::ProcessExited) => {
+                self.frame_path_failed()
+            }
             _ => false,
         };
         if !fallback_authorized || self.gpu_worker.is_none() || self.terminal.is_some() {
@@ -3156,7 +3201,7 @@ impl Instance {
             if self.deadline.is_some_and(|deadline| observed >= deadline) {
                 return Err(WebError::Limit("CEF session deadline exceeded"));
             }
-            let gpu_exit = self.gpu_worker.is_some() && self.supervisor.frame_path_failed();
+            let gpu_exit = self.frame_path_failed();
             let reason = if self.renderer_terminated.is_some() && self.supervisor.exited_cleanly() {
                 Some(CefRecoveryReason::RendererTerminated)
             } else {
@@ -3855,6 +3900,18 @@ mod tests {
             assert!(context.starts_with("CEF trace-error-context"), "{context}");
         } else {
             assert!(context.contains(&warning.repeat(128)), "{context}");
+        }
+    }
+
+    #[test]
+    fn gpu_process_ends_are_counted_once_across_reads() {
+        let line = b"[2:2:ERROR] GPU process exited unexpectedly: exit_code=133\n";
+        for split in 0..=line.len() {
+            let mut kept = Vec::new();
+            let first = append_counting_gpu_exits(&mut kept, &line[..split]);
+            let second = append_counting_gpu_exits(&mut kept, &line[split..]);
+            assert_eq!(first + second, 1, "split at {split}");
+            assert_eq!(append_counting_gpu_exits(&mut kept, b"other\n"), 0);
         }
     }
 
@@ -5206,6 +5263,7 @@ impl CefInstance {
                 gpu_worker: None,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
+                gpu_exits: 0,
                 renderer_terminated: None,
                 epoch: 0,
                 terminal: Some("retained owner".to_owned()),

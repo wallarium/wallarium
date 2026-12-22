@@ -1614,6 +1614,13 @@ unsafe extern "C" fn capture_result(
         if view.process.stopping.load(Ordering::Acquire) {
             return;
         }
+        // The browser cannot read its own surface, as when its GPU process keeps
+        // ending: shared memory with Vulkan may still work.
+        if success == 0
+            && let Some(capture) = &view.process.gpu_capture
+        {
+            capture.fail(CopyFault::Startup);
+        }
         if success == 0 || result.is_null() || size > super::readiness::MAX_RESULT_BYTES {
             view.readiness
                 .lock()

@@ -123,6 +123,19 @@ fn terminal_authority_requires_narrow_first_cause() {
         finished(StopCause::ChildSignal, true, 9, CLEAN).recovery(),
         Some(crate::CefRecoveryReason::ProcessExited)
     );
+    assert!(!finished(StopCause::ChildSignal, true, 9, CLEAN).crashed());
+    for signal in [5, 6, 11] {
+        for record in [
+            finished(StopCause::ChildSignal, true, signal, CLEAN),
+            finished(StopCause::ChildExit, false, 128 + signal, CLEAN),
+        ] {
+            assert!(record.crashed(), "{record:?}");
+            assert_eq!(
+                record.recovery(),
+                Some(crate::CefRecoveryReason::ProcessExited)
+            );
+        }
+    }
 }
 
 #[test]

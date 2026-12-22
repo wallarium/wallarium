@@ -2060,6 +2060,49 @@ fn status_hangup_with_queued_final_starts_a_window_after_the_startup_budget() {
     owner.stop().unwrap();
 }
 
+/// Chromium traps when no GPU process starts. Before the first paint that ends the
+/// DMA-BUF path; later the same browser is started again.
+#[test]
+fn a_browser_crash_before_the_first_paint_falls_back_to_shared_memory() {
+    for painted in [false, true] {
+        let runtime = Runtime::new();
+        let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
+        resource_counters(&mut owner, false);
+        let pid = 123;
+        owner.instance.supervisor.bind(pid);
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        owner.instance.output = File::from(OwnedFd::from(reader));
+        let mut status = File::from(OwnedFd::from(writer));
+        status
+            .write_all(&child_exit_final(pid, 133, 1).encode())
+            .unwrap();
+        rustix::net::shutdown(&status, rustix::net::Shutdown::Write).unwrap();
+        owner.instance.diagnostics = b"GPU process isn't usable. Goodbye.\n".to_vec();
+        owner.instance.first_paint = painted.then(Instant::now);
+
+        let error = loop {
+            if let Err(error) = owner.instance.health(&mut owner.views) {
+                break error;
+            }
+        };
+        assert_eq!(
+            owner.recovery_reason(),
+            Some(CefRecoveryReason::ProcessExited)
+        );
+        assert_eq!(
+            cef_gpu_frames::failure_reason(&error).is_some_and(|reason| reason.contains("Goodbye")),
+            !painted,
+            "{error}"
+        );
+        owner
+            .instance
+            .note_frame_path_failure(&mut owner.views, &error);
+        assert_eq!(config.gpu_frames.sink(true).is_none(), !painted);
+        owner.stop().unwrap();
+    }
+}
+
 fn gpu_copy_request() -> cef_gpu_frames::Request {
     cef_gpu_frames::Request {
         view: crate::CefViewId::FIRST,
