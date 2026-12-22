@@ -1538,6 +1538,10 @@ fn arguments(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    /// Started; the process has not reported yet.
+    Launched,
+    /// The process reported that it waits for its output: nothing is shown,
+    /// prepared or in exchange.
     Waiting,
     Content,
     Preparing,
@@ -1553,6 +1557,11 @@ enum Stage {
 }
 
 impl Stage {
+    /// Neither content nor source is started.
+    fn before_preparation(self) -> bool {
+        matches!(self, Self::Launched | Self::Waiting)
+    }
+
     fn irreversible_handoff(self) -> bool {
         matches!(
             self,
@@ -2229,6 +2238,13 @@ impl Worker {
             || self.clean.is_some()
             || self.error.is_some()
             || self.stop_error.is_some()
+    }
+
+    /// Its output is not there: the process holds no surface and owes no step
+    /// of a change, whatever it shows and whether it ever did (decision
+    /// `manager/quiesce-waits-for-output`).
+    fn waits_for_output(&self) -> bool {
+        self.stage == Stage::Waiting && self.deadline.is_none() && !self.failed_or_finished()
     }
 
     fn keeps_running(&self) -> bool {
@@ -4124,7 +4140,7 @@ impl Server {
             let stage = if self.unclean_owner || state.is_some_and(|state| state.recovery_required.is_some()) { "recovery-required" }
                 else if let Some(group_stage)=self.group_output_stage(&name) {group_stage}
                 else { match worker.map(|worker| worker.stage) {
-                    None => "stopped", Some(Stage::Waiting) => "waiting-for-output", Some(Stage::Content) => "preparing-content", Some(Stage::Preparing) => "preparing",
+                    None => "stopped", Some(Stage::Launched | Stage::Waiting) => "waiting-for-output", Some(Stage::Content) => "preparing-content", Some(Stage::Preparing) => "preparing",
                     Some(Stage::Prepared) => "prepared", Some(Stage::Submitted | Stage::RetiringOld | Stage::Confirming | Stage::AudioHandoff) => "activating",
                     Some(Stage::Active) => "active-submitted-not-scanout", Some(Stage::Retiring) => "retiring", Some(Stage::Failed) => "failed", Some(Stage::CleanupUnconfirmed) => "recovery-required",
                 }};
@@ -4141,8 +4157,8 @@ impl Server {
                 "worker":worker.map(|worker| json!({"pid":worker.owned.id(),"request":worker.ticket.request,
                     "sequence":worker.sequence,"clean_retirement":worker.clean,"error":worker.error,"preflight":worker.preflight,"degraded":worker.degraded,
                     "exit":worker.exit.map(WorkerExit::observed).map(WorkerExit::value),
-                    "source":match worker.stage {Stage::Waiting=>"not-started",Stage::Content=>"cpu-preflight",_=>"see lifecycle stage"},
-                    "renderer":if matches!(worker.stage,Stage::Waiting|Stage::Content) {"not-started"}else{"see lifecycle stage"}})),
+                    "source":match worker.stage {Stage::Launched|Stage::Waiting=>"not-started",Stage::Content=>"cpu-preflight",_=>"see lifecycle stage"},
+                    "renderer":if matches!(worker.stage,Stage::Launched|Stage::Waiting|Stage::Content) {"not-started"}else{"see lifecycle stage"}})),
                 "recovery":state.and_then(|state| state.recovery_required.as_ref().and_then(|problem| problem.message.as_deref())),
                 // Diagnostics outside the wire Status: requested surface-local input
                 // the display cannot deliver, e.g. X11 click-through
@@ -4891,7 +4907,8 @@ impl Server {
                             || (renewed
                                 && (matches!(
                                     worker.stage,
-                                    Stage::Waiting
+                                    Stage::Launched
+                                        | Stage::Waiting
                                         | Stage::Content
                                         | Stage::Preparing
                                         | Stage::Prepared
@@ -5030,7 +5047,9 @@ impl Server {
                             || matches!(
                                 event["event"].as_str(),
                                 Some(
-                                    "frame-stats"
+                                    // Its output went away as the service stops.
+                                    "waiting-for-output"
+                                        | "frame-stats"
                                         | "frame-interval"
                                         | "audio-analysis"
                                         | "playback-rate"
@@ -5070,63 +5089,44 @@ impl Server {
                 apply_worker_events(worker, record_retirement)?;
             }
             ensure!(
-                pending.is_none() && !worker.closed && worker.exit.is_none(),
+                pending.is_none()
+                    && worker.input.is_empty()
+                    && !worker.closed
+                    && worker.exit.is_none(),
                 "candidate worker changed before quiesce acceptance"
             );
         }
         Ok(())
     }
 
-    /// Packaging may cancel only an initial, never-activated absent Scene here.
-    /// The existing authenticated Scene waiting message supplies backend kind;
-    /// Worker has no retained typed kind. Unknown/other messages fail closed.
-    /// None of these observations is a cleanup receipt: shutdown still owns the
-    /// child and must obtain actual terminal proof even if preparation races it.
-    fn quiesce_waiting_candidate(&self, name: &str, worker: &Worker, shared: bool) -> bool {
-        let Some(output) = self.state.outputs.get(name) else {
-            return false;
-        };
-        let Some(pending) = &output.pending else {
-            return false;
-        };
-        let Some(desired) = self.desired.get(name) else {
-            return false;
-        };
-        if worker.output != name
-            || worker.stage != Stage::Waiting
-            || worker.sequence != 0
-            || worker.ticket.connection != 0
-            || worker.closed
-            || worker.exit.is_some()
-            || worker.clean.is_some()
-            || worker.error.is_some()
-            || worker.stop_error.is_some()
-            || worker.deadline.is_some()
-            || !worker.input.is_empty()
-            || worker.degraded.is_some()
-            || worker.script_generation != 0
-            || worker.script_restarting
-            || worker.visual.bound.is_some()
-            || worker.visual.logical.is_some()
-            || worker.preflight != "scene CPU content validated; renderer not started"
-            || output.connection != crate::manager::Connection::Absent
-            || output.generation != 0
-            || output.running
-            || output.confirmed.is_some()
-            || (shared && (output.last_failure.is_some() || output.recovery_required.is_some()))
-            || pending.phase != crate::manager::Phase::WaitingForOutput
-            || pending.ticket != worker.ticket
-            || pending.assignment.output != name
-            || self.active.contains_key(name)
-            || !self.enabled.contains(name)
-            // Explicit first-slice product limit: no hosted audio to cancel.
-            || self.wallpaper_audio_for(&pending.assignment).audible()
-            || worker.audio_hosted
-            || self.audio.contains_key(name)
-        {
-            return false;
+    /// The candidate waits for its output with the assignment the saved intent
+    /// holds: the next start launches it again. This is no cleanup receipt:
+    /// shutdown still owns the process and awaits its terminal proof, even if
+    /// the output returns meanwhile.
+    fn candidate_waits_with_intent(&self, name: &str, worker: &Worker) -> bool {
+        worker.waits_for_output()
+            && self.enabled.contains(name)
+            && self
+                .state
+                .outputs
+                .get(name)
+                .and_then(|output| output.slot(worker.ticket))
+                .is_some_and(|slot| {
+                    slot.awaits_output() && self.desired.get(name) == Some(&slot.assignment)
+                })
+    }
+
+    /// The owed launch waits for a monitor: it stays owed as long as that
+    /// takes, and the next start launches the same saved intent.
+    fn launch_waits_for_output(&self, launch: &group_runtime::Launch) -> bool {
+        match launch {
+            // Its process is there already, next to the one it replaces.
+            group_runtime::Launch::Output(name) => self
+                .candidates
+                .get(name)
+                .is_some_and(|worker| self.candidate_waits_with_intent(name, worker)),
+            group_runtime::Launch::Group(id) => self.group_switch_waits_for_outputs(id),
         }
-        pending.assignment == *desired
     }
 
     fn shared_quiesce_state(&self) -> Result<Option<Value>> {
@@ -5142,19 +5142,21 @@ impl Server {
         let aborting = self.quiesce_abortable_candidates();
         let aborting_requests: Vec<u64> = aborting.iter().map(|(_, request)| *request).collect();
         let launches_settled = self.launches.iter().all(|launch| {
-            matches!(launch, group_runtime::Launch::Group(id) if aborting.iter().any(|(candidate, _)| candidate == id))
+            self.launch_waits_for_output(launch)
+                || matches!(launch, group_runtime::Launch::Group(id)
+                    if aborting.iter().any(|(candidate, _)| candidate == id))
         });
-        // Independent outputs next to groups: stably active, or a candidate
-        // that only waits for its output, as in the packaging quiesce.
+        // Independent outputs next to groups: stably active, or waiting for
+        // their output, as in the independent quiesce.
         let independent_settled = self.active.values().all(|worker| {
-            worker.stage == Stage::Active
+            (worker.stage == Stage::Active || worker.waits_for_output())
                 && worker.exit.is_none()
                 && worker.clean.is_none()
                 && worker.stop_error.is_none()
         }) && self
             .candidates
             .iter()
-            .all(|(name, worker)| self.quiesce_waiting_candidate(name, worker, true));
+            .all(|(name, worker)| self.candidate_waits_with_intent(name, worker));
         ensure!(
             !self.unclean_owner
                 && !self.uncertain
@@ -5196,8 +5198,7 @@ impl Server {
                     .iter()
                     .map(|value| value.as_str().map(str::to_owned).context("invalid enabled"))
                     .collect::<Result<BTreeSet<_>>>()?
-                    == self.enabled
-                && (!self.groups.is_empty() || idle || saved["runtime_active"] == false),
+                    == self.enabled,
             "Shared saved intent/revision changed"
         );
         self.revision.checked_add(1).context("revision exhausted")?;
@@ -5268,7 +5269,7 @@ impl Server {
         );
         for (name, worker) in &self.candidates {
             ensure!(
-                worker.failed_or_finished() || self.quiesce_waiting_candidate(name, worker, false),
+                worker.failed_or_finished() || self.candidate_waits_with_intent(name, worker),
                 "manager has unfinished owned work"
             );
         }
@@ -5297,11 +5298,13 @@ impl Server {
                     || self.candidates.contains_key(name)
                     || failed_output(name)
             }) && self.launches.iter().all(|launch| {
-                matches!(launch, group_runtime::Launch::Output(name) if failed_output(name))
+                self.launch_waits_for_output(launch)
+                    || matches!(launch, group_runtime::Launch::Output(name) if failed_output(name))
             }) && self.active.values().all(|worker| matches!(
                 worker.stage,
                 Stage::Active | Stage::Retiring
-            ) || worker.failed_or_finished()),
+            ) || worker.waits_for_output()
+                || worker.failed_or_finished()),
             "manager has unfinished owned work"
         );
         let saved = self
@@ -5851,7 +5854,7 @@ impl Server {
             media_sent: None,
             activated: None,
             input: Vec::new(),
-            stage: Stage::Waiting,
+            stage: Stage::Launched,
             deadline: None,
             prepare_limit: crate::manager::worker_prepare_limit(kind),
             clean: None,
@@ -7168,13 +7171,13 @@ impl Server {
                 return Ok(()); // Still consume every terminal receipt in this drained batch.
             }
             match event["event"].as_str().context("worker event missing")? {
-                "preparing-content" if worker.stage == Stage::Waiting => {
+                "preparing-content" if worker.stage.before_preparation() => {
                     worker.stage = Stage::Content;
                     worker.preflight = preflight(event)?;
                     let preparation = crate::manager::ContentPreparation::from_event(event)?;
                     worker.deadline = Some(now + preparation.limit());
                 }
-                "preparing-source" if worker.stage == Stage::Waiting => {
+                "preparing-source" if worker.stage.before_preparation() => {
                     worker.stage = Stage::Preparing;
                     worker.deadline = Some(now + worker.prepare_limit);
                 }

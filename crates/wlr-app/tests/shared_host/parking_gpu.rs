@@ -300,6 +300,10 @@ fn park_and_show(
                     endpoint.into_iter().map(Into::into).collect(),
                 )
                 .expect("show");
+            let waiting = events
+                .recv_timeout(Duration::from_secs(20))
+                .expect("a shown process reports first");
+            assert_eq!(waiting["event"], "waiting-for-output", "{waiting}");
             let prepared = next("prepared");
             assert_eq!(prepared["request"], 9);
             activate(&prepared);

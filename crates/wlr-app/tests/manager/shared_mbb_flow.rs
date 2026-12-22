@@ -869,6 +869,9 @@ fn every_member_output_lost_ends_the_candidate_without_a_refusal() {
         "no new candidate without an output"
     );
     assert!(server.launches.contains(&Launch::Group("desk".into())));
+    // The owed switch waits for a monitor as long as it takes: the service
+    // stops meanwhile (decision `manager/quiesce-waits-for-output`).
+    assert!(server.group_switch_waits_for_outputs("desk"));
 }
 
 /// The group's sound moves to the candidate at `RetiringOld` through the

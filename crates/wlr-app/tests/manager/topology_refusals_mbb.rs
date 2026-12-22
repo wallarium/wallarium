@@ -2007,7 +2007,7 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
     let group = server.groups.get_mut(&id).expect("Shared Y launched");
     let root = group.worker.ticket.request;
     assert!(server.recovery.has_generation(root));
-    assert_eq!(group.worker.stage, Stage::Waiting);
+    assert_eq!(group.worker.stage, Stage::Launched);
     assert!(!group.stopping);
 
     seam::assume_group_launches(true);

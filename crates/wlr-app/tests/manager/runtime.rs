@@ -4762,7 +4762,7 @@ fn assert_sigterm_delivers_pending_failure_before_eof(expired_grace: bool) {
         panic!("expected accepted apply, got {reply:?}");
     };
     let candidate = &server.candidates["A"];
-    assert_eq!(candidate.stage, Stage::Waiting);
+    assert_eq!(candidate.stage, Stage::Launched);
     let request = candidate.ticket.request;
     assert_eq!(server.rejections.owed("A"), Some(revision));
     let last_rejected = server.rejections.wire("A");
@@ -7332,8 +7332,6 @@ fn settled_quiesce_fixture() -> (Fixture, UnixStream, UnixStream) {
     absent.ticket = absent_ticket;
     absent.sequence = 0;
     absent.stage = Stage::Waiting;
-    // Synthetic authenticated lifecycle data, not loader/native backend proof.
-    absent.preflight = "scene CPU content validated; renderer not started".into();
     fixture.server.active.insert("A".into(), active);
     fixture.server.candidates.insert("B".into(), absent);
     fixture.server.persist(None, true).unwrap();
@@ -7423,6 +7421,7 @@ fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
             assert_eq!(fixture.server.store.read().unwrap().unwrap(), original);
         };
         for stage in [
+            Stage::Launched,
             Stage::Content,
             Stage::Preparing,
             Stage::Prepared,
@@ -7433,18 +7432,6 @@ fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
             refused(&fixture);
         }
         fixture.server.candidates.get_mut("B").unwrap().stage = Stage::Waiting;
-        for marker in [
-            "unknown backend",
-            "video entry access validated; decoder not started",
-        ] {
-            fixture.server.candidates.get_mut("B").unwrap().preflight = marker.into();
-            refused(&fixture);
-        }
-        fixture.server.candidates.get_mut("B").unwrap().preflight =
-            "scene CPU content validated; renderer not started".into();
-        fixture.server.candidates.get_mut("B").unwrap().sequence = 1;
-        refused(&fixture);
-        fixture.server.candidates.get_mut("B").unwrap().sequence = 0;
         fixture
             .server
             .state
@@ -7472,14 +7459,6 @@ fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
         fixture.server.desired.get_mut("B").unwrap().fps = if original_fps == 24 { 30 } else { 24 };
         refused(&fixture);
         fixture.server.desired.get_mut("B").unwrap().fps = original_fps;
-        // An audible wallpaper is hosted sound to cancel.
-        let b = fixture.server.desired["B"].clone();
-        fixture.server.set_test_volume(&b, 1, false);
-        refused(&fixture);
-        fixture.server.set_test_volume(&b, 0, false);
-        fixture.server.candidates.get_mut("B").unwrap().audio_hosted = true;
-        refused(&fixture);
-        fixture.server.candidates.get_mut("B").unwrap().audio_hosted = false;
         fixture.server.enabled.remove("B");
         refused(&fixture);
         fixture.server.enabled.insert("B".into());
@@ -7570,6 +7549,85 @@ fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
                 "exit without ACK cannot certify quiescence"
             );
         }
+    }
+}
+
+/// A monitor unplugged under a running wallpaper leaves its process waiting
+/// for the monitor (decision `manager/quiesce-waits-for-output`). It holds
+/// nothing the stop has to finish: neither the kind of wallpaper, nor its
+/// sound, nor an earlier picture on that monitor refuses the stop, whether
+/// the manager has read the report already or it is still on the socket.
+#[test]
+fn quiesce_certifies_workers_whose_monitor_is_unplugged() {
+    for (read, preflight) in [
+        (true, "retained assignment; native source retired"),
+        (false, "video entry access validated; decoder not started"),
+        (true, "metadata and web config validated"),
+    ] {
+        let (mut fixture, mut active_peer, mut absent_peer) = settled_quiesce_fixture();
+        let server = &mut fixture.server;
+        let (active, absent) = (
+            server.active["A"].ticket.request,
+            server.candidates["B"].ticket.request,
+        );
+
+        // B showed this wallpaper before, with sound, and waits again.
+        let b = server.desired["B"].clone();
+        server.set_test_volume(&b, 40, false);
+        let ticket = server
+            .state
+            .observed_connection("B", absent, 3, None)
+            .unwrap();
+        server.state.outputs.get_mut("B").unwrap().confirmed = Some(b.clone());
+        let sound = server.wallpaper_audio_for(&b);
+        let worker = server.candidates.get_mut("B").unwrap();
+        worker.launched.sound = sound;
+        worker.ticket = ticket;
+        worker.sequence = 3;
+        worker.preflight = preflight.into();
+        worker.audio_hosted = true;
+        let (mut output, _events, _commands) = crate::managed_audio::Output::cpu_channel();
+        output.cpu_retirement(None);
+        server.audio.insert(
+            "B".into(),
+            controller_audio::Slot::test_initial(output, &b.project, absent),
+        );
+        server.persist(None, true).unwrap();
+        let before = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
+
+        // As when B replaces a Shared member there: owed until it shows.
+        server
+            .launches
+            .insert(group_runtime::Launch::Output("B".into()));
+
+        // A's monitor goes away under its running wallpaper.
+        send(
+            &mut active_peer,
+            &json!({"event":"waiting-for-output","request":active,"preflight":preflight}),
+        )
+        .unwrap();
+        if read {
+            server.poll().unwrap();
+            assert_eq!(server.active["A"].stage, Stage::Waiting);
+        }
+        accept_independent_quiesce(server);
+
+        for (peer, request) in [(&mut active_peer, active), (&mut absent_peer, absent)] {
+            send(
+                peer,
+                &json!({"event":"retired","request":request,"clean":true,"ok":true}),
+            )
+            .unwrap();
+        }
+        server
+            .terminate(None, &wlr_platform::StopToken::default())
+            .unwrap();
+        let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
+        assert_eq!(saved["runtime_active"], false);
+        for key in ["desired", "enabled", "confirmed"] {
+            assert_eq!(saved[key], before[key], "{key} survives the stop");
+        }
+        assert_eq!(saved["enabled"], json!(["A", "B"]));
     }
 }
 

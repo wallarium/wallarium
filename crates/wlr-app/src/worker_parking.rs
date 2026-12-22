@@ -313,6 +313,9 @@ impl WorkerControl {
             self.attach_hosted_sound(socket, identity)?;
         }
         *phase = ProcessPhase::Showing;
+        // As a started process: it waits until the platform has the output.
+        // Said before the surface can come back and report its geometry.
+        self.report_waiting("retained assignment; native source retired")?;
         drop(phase);
         // The platform makes a new surface; its configure starts the new
         // request's first sequence.

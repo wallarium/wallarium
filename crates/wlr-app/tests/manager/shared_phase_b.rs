@@ -411,11 +411,29 @@ fn an_old_members_first_frame_does_not_settle_the_replacement() {
     )));
 }
 
+/// The first Shared process prepares next to the processes its outputs show:
+/// no group runs yet, and the service stops as next to any other candidate
+/// (decision `manager/quiesce-waits-for-output`).
 #[test]
-fn replacing_a_merge_candidate_owes_the_unchanged_member() {
+fn a_merge_candidate_next_to_independent_outputs_does_not_refuse_quiesce() {
+    let (mut fixture, _peers) = merge_candidate();
+    let server = &mut fixture.server;
+    assert!(server.shared_quiesce());
+    assert!(server.shared_quiesce_state().unwrap().is_some());
+
+    // A generation nobody accounts for still refuses.
+    let ticket = server.state.reserve_group_root().unwrap();
+    server
+        .recovery
+        .test_hold_generation("@shared:other", ticket, &fixture.root);
+    assert!(server.shared_quiesce_state().is_err());
+}
+
+/// A and B show one wallpaper from their own processes; the candidate of
+/// the Shared process "desk" prepares next to them.
+fn merge_candidate() -> (crate::manager_runtime::tests::Fixture, Vec<UnixStream>) {
     use crate::manager::Connection;
     use crate::manager_runtime::tests::Fixture;
-    use wlr_control::protocol::RejectedCode;
 
     super::transaction_per_output::desk_planner();
     let mut fixture = Fixture::new();
@@ -429,7 +447,7 @@ fn replacing_a_merge_candidate_owes_the_unchanged_member() {
         ..a.clone()
     };
     fixture.install(vec![a, b]);
-    let _peers: Vec<_> = ["A", "B"]
+    let mut peers: Vec<_> = ["A", "B"]
         .into_iter()
         .map(|name| {
             let (worker, peer) = fixture.cpu_worker(name);
@@ -442,7 +460,8 @@ fn replacing_a_merge_candidate_owes_the_unchanged_member() {
             peer
         })
         .collect();
-    let (root, _candidate_peer) = fixture.cpu_worker(RESTART_KEY);
+    let (root, candidate_peer) = fixture.cpu_worker(RESTART_KEY);
+    peers.push(candidate_peer);
     let scopes = fixture.root.join("scopes");
     fs::create_dir(&scopes).unwrap();
     seam::hand_in_group_root(root, scopes);
@@ -459,6 +478,15 @@ fn replacing_a_merge_candidate_owes_the_unchanged_member() {
     assert!(server.groups.is_empty());
     let candidate = &server.group_candidates["desk"];
     assert_eq!(candidate.replaces, None);
+    (fixture, peers)
+}
+
+#[test]
+fn replacing_a_merge_candidate_owes_the_unchanged_member() {
+    use wlr_control::protocol::RejectedCode;
+
+    let (mut fixture, _peers) = merge_candidate();
+    let server = &mut fixture.server;
     let prior = server.rejections.owed("B").expect("the merge owes B");
     assert!(transactions(server).is_empty());
     let accepted = set_fps(server, "A", 60);

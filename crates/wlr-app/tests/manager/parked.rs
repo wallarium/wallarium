@@ -281,7 +281,7 @@ fn showing_a_parked_wallpaper_adopts_its_process() {
     let ticket = server.state.begin(first.clone(), Instant::now()).unwrap();
     let worker = server.spawn(&first, ticket).unwrap();
     assert_eq!(worker.owned.id(), pid, "the parked process shows it");
-    assert_eq!(worker.stage, Stage::Waiting);
+    assert_eq!(worker.stage, Stage::Launched);
     assert_eq!(worker.sequence, 0);
     assert!(server.recovery.parked.parked.is_empty());
     assert_eq!(server.recovery.hold(ticket), Hold::Root);

@@ -3024,6 +3024,65 @@ fn shared_execstop_quiesce_member_readiness_accepts_unbound_waiting_member_only(
     );
 }
 
+/// Every monitor of a Shared process was unplugged before the service
+/// started: the root prepared its source and waits, no member ever showed
+/// and its sound was never permitted (decision
+/// `manager/quiesce-waits-for-output`).
+#[test]
+fn shared_execstop_quiesce_accepts_a_root_that_never_showed() {
+    let mut fixture = RuntimeFixture::new();
+    fixture.base.server.enabled = ["A", "B"].map(String::from).into();
+    let generation = fixture.group.as_ref().unwrap().worker.ticket;
+    let owner = fixture.group.as_ref().unwrap().owner.output.clone();
+    let root = fixture.base.root.clone();
+    fixture
+        .base
+        .server
+        .recovery
+        .test_hold_generation(&owner, generation, &root);
+    let ready = |fixture: &mut RuntimeFixture| {
+        let group = fixture.group.take().unwrap();
+        let server = &mut fixture.base.server;
+        server.groups.insert("desk".into(), group);
+        let ready = server.shared_groups_quiesce_ready() && server.shared_outputs_quiesce_settled();
+        fixture.group = server.groups.remove("desk");
+        ready
+    };
+    assert!(ready(&mut fixture), "no monitor at all");
+
+    fixture.group.as_mut().unwrap().profile = false;
+    assert!(!ready(&mut fixture), "the root still prepares its source");
+    fixture.group.as_mut().unwrap().profile = true;
+    fixture.bind_and_prepare(0);
+    assert!(
+        !ready(&mut fixture),
+        "a monitor returned: its member prepares"
+    );
+}
+
+/// The monitor is unplugged as the service stops: the member's report is
+/// still on the socket when ExecStop asks.
+#[test]
+fn shared_execstop_quiesce_reads_a_member_unplugged_during_the_stop() {
+    let mut fixture = RuntimeFixture::new();
+    fixture.base.server.enabled = ["A", "B"].map(String::from).into();
+    fixture.activate_first();
+    let group = fixture.group.as_ref().unwrap();
+    let root = group.worker.ticket.request;
+    let address = group.members[0].expected.address.clone();
+    send(
+        &mut fixture.peer,
+        &json!({"event":"shared-member-unbound","request":root,"output":address.output,
+            "member_request":address.ticket.request,
+            "member_connection":address.ticket.connection}),
+    )
+    .unwrap();
+    fixture.refresh_shared_quiesce().unwrap();
+    let (server, group) = fixture.parts();
+    assert_eq!(group.members[0].stage, MemberStage::Waiting);
+    assert!(server.member_quiesce_ready("desk", &group.members[0]));
+}
+
 // не запускался
 #[test]
 fn shared_execstop_quiesce_member_readiness_accepts_cancelled_unbound_stop() {

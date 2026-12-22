@@ -281,6 +281,7 @@ fn failed_admission_child_is_preflight_failed() {
 fn worker_stages_map_to_wire_stages() {
     for (stage, expected) in [
         (None, protocol::Stage::Stopped),
+        (Some(Stage::Launched), protocol::Stage::WaitingForOutput),
         (Some(Stage::Waiting), protocol::Stage::WaitingForOutput),
         (Some(Stage::Content), protocol::Stage::PreparingContent),
         (Some(Stage::Preparing), protocol::Stage::Preparing),

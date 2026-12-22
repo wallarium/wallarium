@@ -242,7 +242,7 @@ pub(crate) struct Output {
 
 impl Output {
     /// The pending ticket (running or candidate) that is exactly `ticket`.
-    fn slot(&self, ticket: Ticket) -> Option<&Pending> {
+    pub(crate) fn slot(&self, ticket: Ticket) -> Option<&Pending> {
         [self.pending.as_ref(), self.candidate.as_ref()]
             .into_iter()
             .flatten()
@@ -2302,7 +2302,7 @@ impl WorkerControl {
             && self.0.exhausted.get().is_none()
             && !self.0.stop.is_stopped()
         {
-            self.emit(json!({"event":"waiting-for-output","source":"not-started","renderer":"not-started","preflight":"retained assignment; native source retired"}))?;
+            self.report_waiting("retained assignment; native source retired")?;
         }
         Ok(())
     }
@@ -2414,6 +2414,12 @@ impl WorkerControl {
             .expect("worker transition lock poisoned");
         self.0.transaction().unprepare();
         self.set_presentation_allowed(false);
+        self.report_waiting(preflight)
+    }
+
+    /// The process holds no surface and waits for its output. The caller
+    /// holds the transition lock.
+    fn report_waiting(&self, preflight: &'static str) -> Result<()> {
         self.emit(
             json!({"event":"waiting-for-output","source":"not-started","renderer":"not-started","preflight":preflight}),
         )

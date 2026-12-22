@@ -2626,8 +2626,10 @@ fn live_independent_worker(worker: &Worker) -> bool {
         )
 }
 
-/// Identifies root status reports that leave Shared quiesce readiness unchanged.
-fn status_only_root_event(group: &GroupWorker, event: &Value) -> bool {
+/// Root reports a Shared quiesce applies itself: status that leaves its
+/// readiness unchanged, and a member whose output went away as the service
+/// stops, which leaves nothing in exchange.
+fn quiesce_applies_root_event(group: &GroupWorker, event: &Value) -> bool {
     if event["request"] != group.worker.ticket.request {
         return false;
     }
@@ -2635,7 +2637,7 @@ fn status_only_root_event(group: &GroupWorker, event: &Value) -> bool {
         return true;
     }
     match event["event"].as_str() {
-        Some("audio-analysis" | "playback-rate" | "property") => true,
+        Some("audio-analysis" | "playback-rate" | "property" | "shared-member-unbound") => true,
         Some("audio-permitted") => {
             group.audio_permitted && event["sequence"] == group.worker.sequence
         }
@@ -2846,7 +2848,7 @@ impl Server {
         refresh_quiesce_events(
             group,
             |group| &mut group.worker,
-            status_only_root_event,
+            quiesce_applies_root_event,
             |group, event| {
                 let Err(error) = self.group_event(group, event, WorkerEventBatchPhase::Normal)
                 else {
@@ -2864,18 +2866,32 @@ impl Server {
     }
     pub(super) fn shared_groups_quiesce_ready(&self) -> bool {
         if self.groups.is_empty() {
-            return self.audio.is_empty()
-                && !self.recovery.has_owners()
-                && self.state.outputs.values().all(|output| !output.running);
+            // No group runs: what is left belongs to independent outputs and
+            // to candidates that never took over, both checked by the caller.
+            let known = self
+                .active
+                .values()
+                .chain(self.candidates.values())
+                .chain(self.group_candidates.values().map(|group| &group.worker))
+                .map(|worker| worker.ticket.request)
+                .collect();
+            return self.recovery.holds_only(&known)
+                && self.audio.keys().all(|key| {
+                    controller_audio::group_id(key)
+                        .is_none_or(|id| self.group_candidates.contains_key(id))
+                })
+                && self
+                    .state
+                    .outputs
+                    .iter()
+                    .all(|(name, output)| !output.running || self.active.contains_key(name));
         }
         // Every group (up to 16) must be settled on its own (decision `groups/multiple-groups-alongside-independent`).
         self.groups.values().all(|group| {
             !group.stopping
                 && group.error.is_none()
                 && group.profile
-                && group.audio_permitted
                 && group.source_clean.is_none()
-                && group.worker.stage == Stage::Active
                 && !group.worker.closed
                 && group.worker.exit.is_none()
                 && group.worker.clean.is_none()
@@ -2887,7 +2903,14 @@ impl Server {
                 // a Scene/Video group, the browser scope of a Web group whose
                 // root lies outside it (decision `shared/web-groups`).
                 && self.recovery.proves_extinction(group.worker.ticket)
-                && (!group.audio_started || self.group_audio_live(&group.owner.output))
+                && if group.audio_permitted {
+                    group.worker.stage == Stage::Active
+                        && (!group.audio_started || self.group_audio_live(&group.owner.output))
+                } else {
+                    // No member ever showed: the prepared root waits for its
+                    // outputs, and its sound for the first picture.
+                    group.worker.stage == Stage::Prepared
+                }
                 && group
                     .members
                     .iter()
@@ -3776,7 +3799,7 @@ impl Server {
                 }
                 worker.ticket = ticket;
                 worker.sequence = 0;
-                worker.stage = Stage::Waiting;
+                worker.stage = Stage::Launched;
                 return Ok((worker, None, token.into(), None));
             }
             let mut entropy = [0; 16];

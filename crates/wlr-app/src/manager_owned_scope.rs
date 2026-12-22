@@ -1087,6 +1087,12 @@ impl Recovery {
                 .values()
                 .any(|episode| matches!(episode.phase, RetryPhase::Retiring))
     }
+    /// Every held generation is one of `requests`.
+    pub(super) fn holds_only(&self, requests: &BTreeSet<u64>) -> bool {
+        self.generations
+            .keys()
+            .all(|request| requests.contains(request))
+    }
     pub(super) fn has_owners(&self) -> bool {
         !self.generations.is_empty() || self.spares.retiring() || self.parked.retiring()
     }

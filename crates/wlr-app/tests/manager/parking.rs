@@ -397,6 +397,7 @@ fn a_parked_process_sleeps_and_shows_the_new_request_through_the_ordinary_path()
     .unwrap();
     drop(endpoint);
     let configuring = until("configuring");
+    assert!(waited.get(), "a shown process waits for its output");
     assert_eq!(
         (&configuring["request"], &configuring["connection"]),
         (&json!(9), &json!(4))

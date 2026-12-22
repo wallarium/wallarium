@@ -1885,6 +1885,25 @@ impl Server {
         outcome
     }
 
+    /// Every output of `specification` was there and went away.
+    fn outputs_went_away(&self, specification: &GroupSpecification) -> bool {
+        specification.members.iter().all(|member| {
+            self.state
+                .outputs
+                .get(&member.output)
+                .is_some_and(|output| output.connection == crate::manager::Connection::Absent)
+        })
+    }
+
+    /// The owed launch of group `id` changes its running process once one of
+    /// the group's outputs comes back (decision
+    /// `shared/group-candidate-output-lost`).
+    pub(crate) fn group_switch_waits_for_outputs(&self, id: &str) -> bool {
+        self.groups.contains_key(id)
+            && matches!(self.enabled_specification(id),
+                Ok(Some(specification)) if self.outputs_went_away(&specification))
+    }
+
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.
     /// A make-before-break candidate keeps the launch owed until it becomes
     /// the group's generation (or is refused, and the rollback makes the
@@ -2009,12 +2028,7 @@ impl Server {
                 .any(|member| self.group_output_present(id, &member.output));
             let switch = if connected {
                 self.group_switch(id)
-            } else if specification.members.iter().all(|member| {
-                self.state
-                    .outputs
-                    .get(&member.output)
-                    .is_some_and(|output| output.connection == crate::manager::Connection::Absent)
-            }) {
+            } else if self.outputs_went_away(&specification) {
                 return Ok(false);
             } else {
                 GroupSwitch::BreakBeforeMake
@@ -2294,7 +2308,7 @@ impl Server {
                 worker.transaction_revision = self.rejections.owed(name);
                 worker.launched.sound = self.wallpaper_audio_for(assignment);
                 worker.sequence = 0;
-                worker.stage = Stage::Waiting;
+                worker.stage = Stage::Launched;
                 worker.launched.takes_pointer = self.assignment_pointer_use(assignment).takes();
                 worker.launched.pointer_enabled =
                     worker.launched.takes_pointer && self.pointer_wanted(assignment);

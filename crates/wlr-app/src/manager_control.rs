@@ -1372,7 +1372,7 @@ fn power_state(decision: &super::desktop_policy::Decision) -> protocol::PowerSta
 pub(super) fn worker_stage(stage: Option<Stage>) -> protocol::Stage {
     match stage {
         None => protocol::Stage::Stopped,
-        Some(Stage::Waiting) => protocol::Stage::WaitingForOutput,
+        Some(Stage::Launched | Stage::Waiting) => protocol::Stage::WaitingForOutput,
         Some(Stage::Content) => protocol::Stage::PreparingContent,
         Some(Stage::Preparing) => protocol::Stage::Preparing,
         Some(Stage::Prepared) => protocol::Stage::Prepared,
@@ -1489,7 +1489,7 @@ impl Server {
             .active
             .get(name)
             .or_else(|| self.candidates.get(name))
-            .is_some_and(|worker| worker.stage == Stage::Waiting)
+            .is_some_and(|worker| worker.stage.before_preparation())
             && !self
                 .state
                 .outputs

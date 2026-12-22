@@ -442,7 +442,7 @@ fn an_absent_output_is_not_merged() {
     let candidate = &server.candidates["B"];
     let pending = server.state.outputs["B"].pending.as_ref().unwrap();
     assert_eq!(candidate.ticket, pending.ticket);
-    assert_eq!(candidate.stage, Stage::Waiting);
+    assert_eq!(candidate.stage, Stage::Launched);
     assert_eq!(pending.phase, Phase::WaitingForOutput);
     assert!(shows(server, "A"));
 }
@@ -742,7 +742,7 @@ fn an_apply_turning_shared_processes_off_arms_the_previous_setting() {
     );
     let accepted = server.revision;
     for name in ["A", "B"] {
-        assert_eq!(server.candidates[name].stage, Stage::Waiting);
+        assert_eq!(server.candidates[name].stage, Stage::Launched);
         assert_eq!(server.rejections.owed(name), Some(accepted));
     }
     assert!(transactions(server).is_empty());
