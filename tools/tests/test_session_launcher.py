@@ -18,18 +18,18 @@ import package_engine as engine  # noqa: E402
 
 DIST = TOOLS.parent / "dist"
 
-# InvocationID comes from a file the fake engine may rewrite (another start meanwhile).
+# MainPID comes from a file the fake engine may rewrite (another start meanwhile).
 FAKE_SYSTEMCTL = """#!/bin/sh
 echo "systemctl $*" >> "$LOG"
 case "$*" in
-  "--user show -P InvocationID wallarium.service") cat "$INVOCATION" ;;
+  "--user show -P MainPID wallarium.service") cat "$MAIN_PID" ;;
   "--user import-environment"*) for name in $(echo "$*" | cut -d' ' -f3-); do
       eval "echo \\"env $name=\\${$name-<unset>}\\"" >> "$LOG"; done ;;
 esac
 """
 FAKE_ENGINE = """#!/bin/sh
 echo "engine $* DISPLAY=$DISPLAY" >> "$LOG"
-if [ -n "${NEXT_INVOCATION:-}" ]; then echo "$NEXT_INVOCATION" > "$INVOCATION"; fi
+if [ -n "${NEXT_PID:-}" ]; then echo "$NEXT_PID" > "$MAIN_PID"; fi
 exit "${HOLD_EXIT:-0}"
 """
 
@@ -48,10 +48,17 @@ class SessionLauncher(unittest.TestCase):
         self.launcher.write_bytes(engine.render_launcher(template, str(bin_dir / "engine")))
         self.launcher.chmod(0o700)
         self.log = self.dir / "log"
-        self.invocation = self.dir / "invocation"
-        self.invocation.write_text("a" * 32 + "\n")
+        self.main_pid = self.dir / "main-pid"
+        self.main_pid.write_text("0\n")
         self.env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(self.dir), "LOG": str(self.log),
-                    "INVOCATION": str(self.invocation)}
+                    "MAIN_PID": str(self.main_pid)}
+
+    def manager(self, **env):
+        """A process with the environment of a running manager; returns its pid."""
+        process = subprocess.Popen(["/usr/bin/sleep", "60"], env=env)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return str(process.pid)
 
     def run_launcher(self, action, **env):
         result = subprocess.run([str(self.launcher), action], env={**self.env, **env},
@@ -89,7 +96,7 @@ class SessionLauncher(unittest.TestCase):
                     self.assertIn("XDG_RUNTIME_DIR must be an absolute path", result.stderr)
                     self.assertEqual(lines, [])
 
-    def test_x11_session_imports_display_restarts_holds_and_stops_its_invocation(self):
+    def test_x11_session_imports_display_restarts_holds_and_stops_the_service(self):
         result, lines = self.run_launcher("session", DISPLAY=":0", XAUTHORITY="/run/x/auth",
                                           XDG_CURRENT_DESKTOP="XFCE", XDG_SESSION_TYPE="x11")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -100,16 +107,25 @@ class SessionLauncher(unittest.TestCase):
             "env DISPLAY=:0", "env XAUTHORITY=/run/x/auth", "env XDG_CURRENT_DESKTOP=XFCE",
             "env XDG_SESSION_TYPE=x11",
             "systemctl --user restart wallarium.service",
-            "systemctl --user show -P InvocationID wallarium.service",
             "engine manager hold-display DISPLAY=:0",
-            "systemctl --user show -P InvocationID wallarium.service",
+            "systemctl --user show -P MainPID wallarium.service",
             "systemctl --user stop wallarium.service",
         ])
 
-    def test_a_newer_invocation_is_not_stopped(self):
-        result, lines = self.run_launcher("session", DISPLAY=":0", NEXT_INVOCATION="b" * 32)
+    def test_a_manager_restarted_on_this_display_is_stopped(self):
+        for session in ({"WAYLAND_DISPLAY": "wayland-1"}, {"DISPLAY": ":0"}):
+            with self.subTest(session=session):
+                self.log.unlink(missing_ok=True)
+                pid = self.manager(OTHER="x", **session)
+                result, lines = self.run_launcher("session", NEXT_PID=pid, **session)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(lines[-1], "systemctl --user stop wallarium.service")
+
+    def test_a_manager_of_another_display_is_not_stopped(self):
+        pid = self.manager(WAYLAND_DISPLAY="wayland-10")
+        result, lines = self.run_launcher("session", WAYLAND_DISPLAY="wayland-1", NEXT_PID=pid)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("engine manager hold-display DISPLAY=:0", lines)
+        self.assertIn("engine manager hold-display DISPLAY=", lines)
         self.assertNotIn("systemctl --user stop wallarium.service", lines)
 
     def test_a_failed_hold_leaves_the_service_running(self):
@@ -122,7 +138,7 @@ class SessionLauncher(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(lines, [])
 
-    def test_wayland_session_imports_restarts_holds_and_stops_its_invocation(self):
+    def test_wayland_session_imports_restarts_holds_and_stops_the_service(self):
         result, lines = self.run_launcher("session", WAYLAND_DISPLAY="wayland-1", DISPLAY=":0",
                                           SWAYSOCK="/run/sway.sock", XDG_CURRENT_DESKTOP="sway",
                                           XDG_SESSION_TYPE="wayland")
@@ -133,9 +149,8 @@ class SessionLauncher(unittest.TestCase):
             "env WAYLAND_DISPLAY=wayland-1", "env XDG_CURRENT_DESKTOP=sway",
             "env XDG_SESSION_TYPE=wayland", "env SWAYSOCK=/run/sway.sock",
             "systemctl --user restart wallarium.service",
-            "systemctl --user show -P InvocationID wallarium.service",
             "engine manager hold-display DISPLAY=:0",
-            "systemctl --user show -P InvocationID wallarium.service",
+            "systemctl --user show -P MainPID wallarium.service",
             "systemctl --user stop wallarium.service",
         ])
 

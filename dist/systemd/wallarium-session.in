@@ -56,20 +56,25 @@ case "${1:-start}" in
   session)
     # Desktops without graphical-session.target: sway and other wlroots compositors, X11 desktops
     # through XDG autostart. Fresh session environment, restart (a unit left from an earlier
-    # session keeps the old one), then hold the display and stop this invocation when it closes
-    # (decisions `platform/session-ends-with-display`, `platform/x11-service-env-from-launcher`,
+    # session keeps the old one), then hold the display and, when it is gone, stop the service if it
+    # still runs there: a later session may have restarted it on its own display (decisions
+    # `platform/session-ends-with-display`, `platform/x11-service-env-from-launcher`,
     # `platform/x11-xdg-autostart`).
     if [ -n "${WAYLAND_DISPLAY:-}" ]; then
       import_session
+      display=WAYLAND_DISPLAY=$WAYLAND_DISPLAY
     else
       : "${DISPLAY:?session needs WAYLAND_DISPLAY or DISPLAY}"
       systemctl --user unset-environment WAYLAND_DISPLAY NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
       systemctl --user import-environment DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
+      display=DISPLAY=$DISPLAY
     fi
     systemctl --user restart wallarium.service
-    invocation=$(systemctl --user show -P InvocationID wallarium.service)
     "$engine" manager hold-display
-    [ "$(systemctl --user show -P InvocationID wallarium.service)" = "$invocation" ] || exit 0
+    # The process, not the invocation: systemd restarts a crashed manager as a new one. Without a
+    # process the service is stopped or waits for such a restart, and both end here.
+    pid=$(systemctl --user show -P MainPID wallarium.service)
+    [ "$pid" = 0 ] || tr '\0' '\n' < "/proc/$pid/environ" | grep -qxF "$display" || exit 0
     exec systemctl --user stop wallarium.service ;;
   *) echo 'usage: wallarium-session [start|serve|stop|session]' >&2; exit 2 ;;
 esac
