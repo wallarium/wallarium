@@ -40,6 +40,14 @@ enum Callbacks {
         extra: Duration,
         work: Duration,
     },
+    /// The same compositor behind a backend without presentation feedback: the
+    /// loop blocks for the work, and the schedule is charged from the attempt's
+    /// start.
+    Timer {
+        delay: Duration,
+        extra: Duration,
+        work: Duration,
+    },
 }
 
 /// Deterministic uniform `0..1`.
@@ -50,6 +58,9 @@ impl Lcg {
         f64::from(self.0 >> 8) / f64::from(1_u32 << 24)
     }
 }
+
+/// The least time between two iterations of a loop that was blocked.
+const TICK: Duration = Duration::from_nanos(1);
 
 /// What a simulated run shows.
 #[derive(Debug)]
@@ -121,6 +132,10 @@ fn simulate(
     };
     let end = vblank(u64::from(seconds) * refresh.round() as u64);
     let mut schedule = Schedule::new(base, max_fps);
+    let blocks = matches!(callbacks, Callbacks::Timer { .. });
+    if blocks {
+        schedule = schedule.without_presentation_feedback();
+    }
     apply_rate(
         &mut schedule,
         &options(max_fps, mode),
@@ -151,18 +166,21 @@ fn simulate(
         if schedule.ready(now) {
             let (commit, index) = match callbacks {
                 Callbacks::Phased { .. } => (now, on_vblank.unwrap_or_else(|| vblank_after(now))),
-                Callbacks::Idle { work, .. } => {
+                Callbacks::Idle { work, .. } | Callbacks::Timer { work, .. } => {
                     let commit = now + work.mul_f64(random.next());
                     let free = shown.last().map_or(0, |last| last + 1);
                     (commit, vblank_after(commit).max(free))
                 }
             };
             let anchor = match callbacks {
-                Callbacks::Phased { .. } => now,
+                Callbacks::Phased { .. } | Callbacks::Timer { .. } => now,
                 Callbacks::Idle { .. } => commit,
             };
             assert!(schedule.completed(anchor, commit, PresentOutcome::Presented));
             shown.push(index);
+            if blocks {
+                now = commit;
+            }
         }
         if schedule.take_callback_request(now) {
             callback = Some(match callbacks {
@@ -183,7 +201,7 @@ fn simulate(
                         index += 1;
                     }
                 }
-                Callbacks::Idle { delay, extra, .. } => {
+                Callbacks::Idle { delay, extra, .. } | Callbacks::Timer { delay, extra, .. } => {
                     let queued = shown.last().filter(|last| vblank(**last) > now);
                     let at = queued.map_or(now + delay, |last| vblank(*last));
                     (at + extra.mul_f64(random.next()), None)
@@ -197,6 +215,8 @@ fn simulate(
         ]
         .into_iter()
         .flatten()
+        // What came due while the loop was blocked is next at once.
+        .map(|at| if blocks { at.max(now + TICK) } else { at })
         .filter(|at| *at > now)
         .min();
         now = next.unwrap_or(end);
@@ -327,6 +347,55 @@ fn exact_cap_is_an_upper_bound_on_an_idle_compositor() {
             per_second <= 2.25 * f64::from(fps) + 10.0,
             "{label}: {per_second} wakeups/s"
         );
+    }
+}
+
+/// Without presentation feedback the cap still limits the average and is reached,
+/// with callback jitter and variable work. On a timer-only divisor, a change in
+/// commit phase can shift the scanout by one refresh in either direction. An exact
+/// cap allows for the least recent work, so only a frame faster than all of those
+/// can be a refresh early.
+#[test]
+fn a_cap_without_feedback_is_an_upper_bound_that_is_reached() {
+    let divisor = |n| FpsMode::RefreshDivisor(RefreshDivisor::new(n).unwrap());
+    for (refresh_mhz, fps, mode) in [
+        (120_000, 60, divisor(2)),
+        (120_000, 60, divisor(3)),
+        (120_000, 40, FpsMode::Cap),
+        (120_000, 60, FpsMode::Cap),
+        (120_000, 50, FpsMode::Cap),
+        (120_000, 100, FpsMode::Cap),
+        (120_000, 90, FpsMode::Cap),
+        (144_000, 60, divisor(2)),
+        (144_000, 60, divisor(3)),
+        (144_000, 72, FpsMode::Cap),
+        (144_000, 100, FpsMode::Cap),
+        (144_000, 60, FpsMode::Cap),
+    ] {
+        let refresh = f64::from(refresh_mhz) / 1000.0;
+        let timer = Callbacks::Timer {
+            delay: Duration::from_micros(1600),
+            extra: Duration::from_secs_f64(0.4 / refresh),
+            work: Duration::from_millis(3),
+        };
+        let run = simulate(refresh_mhz, fps, mode, None, timer, 300);
+        let pacing = pacing(fps, mode, Some(refresh_mhz), None);
+        let nominal = pacing.nominal().as_secs_f64().recip();
+        let ratio = refresh / nominal;
+        let exact = matches!(pacing, Pacing::Grid { .. });
+        let low = if exact { ratio.floor() } else { ratio.round() } as u64;
+        let rate = run.fps();
+        let label = format!("{refresh_mhz} mHz {mode:?} {fps}: {:?}", run.histogram());
+        eprintln!("{label}: {rate:.2} of {nominal:.2} fps");
+        assert!(rate <= nominal * 1.002, "{label}: {rate}");
+        assert!(rate >= nominal * 0.98, "{label}: {rate}");
+        let holds = run.holds();
+        assert!(holds.iter().all(|hold| hold + 1 >= low), "{label}");
+        let early = holds.iter().filter(|hold| **hold < low).count();
+        assert!(early * 1000 <= holds.len(), "{label}: {early} early frames");
+        if !exact {
+            assert!(holds.iter().all(|hold| *hold == low), "{label}");
+        }
     }
 }
 
