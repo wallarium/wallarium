@@ -33,6 +33,11 @@ pub(crate) struct SourceClock {
     paused_total: Duration,
     hosted_pause_anchor: Option<Duration>,
     hosted_excluded: Duration,
+    /// The managed request whose sound the hosted fields describe.
+    request: Option<u64>,
+    /// Picture position the current request's hosted sound starts from: zero,
+    /// or where the picture stood when a parked source was shown again.
+    hosted_base: Duration,
     /// Last visual time derived from the hosted clock, including any look-ahead.
     last_hosted: Option<Duration>,
     /// The hosted sound was detached (decision `groups/sound-failure-keeps-picture`):
@@ -63,6 +68,8 @@ impl SourceClock {
             paused_total: Duration::ZERO,
             hosted_pause_anchor: None,
             hosted_excluded: Duration::ZERO,
+            request: None,
+            hosted_base: Duration::ZERO,
             last_hosted: None,
             detached: false,
             media,
@@ -115,6 +122,9 @@ impl SourceClock {
         management: Option<&WorkerControl>,
         sample_at: Instant,
     ) -> Duration {
+        if let Some(control) = management {
+            self.follow_request(control.request());
+        }
         // Always validate the real hosted clock, including paused health
         // updates. This visual offset neither owns nor rewrites audio time.
         let allowed = management.is_none_or(WorkerControl::audio_allowed);
@@ -132,9 +142,28 @@ impl SourceClock {
         }
     }
 
+    /// A show of a parked source starts a new request, whose hosted sound
+    /// counts from zero: the picture goes on from where it stood, whichever
+    /// clock drove it, and the manager is told the rate again.
+    fn follow_request(&mut self, request: u64) {
+        let previous = self.request.replace(request);
+        if previous.is_none_or(|previous| previous == request) {
+            return;
+        }
+        self.hosted_base = match self.last_hosted {
+            Some(hosted) if !self.detached => hosted,
+            _ => self.media.media(),
+        };
+        self.hosted_pause_anchor = None;
+        self.hosted_excluded = Duration::ZERO;
+        self.rate_reported = false;
+    }
+
     pub(crate) fn hosted_visual(&mut self, observed: MediaTime) -> Duration {
         let paused = self.paused();
-        let mut elapsed = self.hosted_elapsed(observed.position, paused);
+        let mut elapsed = self
+            .hosted_base
+            .saturating_add(self.hosted_elapsed(observed.position, paused));
         if !paused {
             let advance = observed
                 .projected_position
@@ -145,6 +174,7 @@ impl SourceClock {
         // visual position until the observed clock catches up.
         elapsed = elapsed.max(self.last_hosted.unwrap_or_default());
         self.last_hosted = Some(elapsed);
+        self.detached = false;
         elapsed
     }
 

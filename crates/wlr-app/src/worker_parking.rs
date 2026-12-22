@@ -84,6 +84,11 @@ impl ShowTerms {
 }
 
 impl WorkerControl {
+    /// The request this process shows now: a show replaces it.
+    pub(crate) fn request(&self) -> u64 {
+        self.0.transaction().ticket.request
+    }
+
     /// The hold the independent surface's platform loop obeys.
     pub(crate) fn surface_hold(&self) -> wlr_platform::SurfaceHold {
         self.0.hold.clone()
@@ -270,7 +275,15 @@ impl WorkerControl {
         let endpoint = audio_endpoint(DescriptorFrame::Show, sound, &terms.token, descriptors)?;
 
         // Nothing of the parked request carries over: its transaction, its
-        // desktop policy, its visual state and its sound permission.
+        // desktop policy, its visual state and its sound permission. The clock
+        // goes before the request: a source that sees the new request never
+        // reads the previous sound's position.
+        *self
+            .0
+            .audio_clock
+            .lock()
+            .expect("hosted media clock poisoned") =
+            crate::managed_audio::clock::MediaClock::default();
         *self
             .0
             .transaction
@@ -293,12 +306,6 @@ impl WorkerControl {
         self.0.desktop_mute.store(muted, Ordering::Release);
         self.init_wallpaper_sound(audio.volume, audio.mute);
         self.0.audio_detached.store(false, Ordering::Release);
-        *self
-            .0
-            .audio_clock
-            .lock()
-            .expect("hosted media clock poisoned") =
-            crate::managed_audio::clock::MediaClock::default();
         self.set_controller_audio(endpoint.is_some());
         if let Some(socket) = endpoint {
             let identity = crate::managed_audio::ipc::Identity::new(ticket.request, &terms.token)?;

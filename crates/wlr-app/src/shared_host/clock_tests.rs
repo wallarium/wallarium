@@ -411,3 +411,28 @@ fn a_detached_picture_runs_at_the_rate_and_follows_a_change() {
         hosted + ms(1_500)
     );
 }
+
+/// A parked picture shown again goes on at once from where it stood, though
+/// the new request's hosted sound counts from zero.
+#[test]
+fn a_shown_picture_continues_while_its_new_sound_starts_from_zero() {
+    let start = Instant::now();
+    let stood = ms(600_000);
+    let sample = |position| media_sample(position, position);
+    let mut clock = SourceClock::new(start, HELD);
+    clock.follow_request(7);
+    assert_eq!(clock.hosted_visual(sample(stood)), stood);
+    clock.set_paused(start + stood, true);
+    clock.follow_request(9);
+    assert_eq!(clock.hosted_visual(sample(ms(0))), stood);
+    clock.set_paused(start + stood + ms(5_000), false);
+    assert_eq!(clock.hosted_visual(sample(ms(40))), stood + ms(40));
+    assert_eq!(clock.hosted_visual(sample(ms(1_000))), stood + ms(1_000));
+    // Its sound is lost: local time goes on from there.
+    let lost = start + stood + ms(9_000);
+    assert_eq!(clock.local_elapsed(lost, true), stood + ms(1_000));
+    assert_eq!(clock.local_elapsed(lost + ms(50), true), stood + ms(1_050));
+    // Shown once more with sound, after local time drove the picture.
+    clock.follow_request(11);
+    assert_eq!(clock.hosted_visual(sample(ms(16))), stood + ms(1_066));
+}

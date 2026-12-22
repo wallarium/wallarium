@@ -7,7 +7,7 @@
 //! cumulative, so a dropped or repeated datagram is repaired by the next one
 //! and nothing waits: `isPlaying()` stays the worker's own state (decision `audio/isoundlayer-api`).
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     os::unix::net::UnixDatagram,
     sync::{Arc, Mutex},
@@ -160,7 +160,10 @@ pub(crate) struct ManagedSoundControl {
     control: crate::manager::WorkerControl,
     /// The link the states last went to, only to tell a new hosted sound.
     link: std::sync::Weak<WorkerLink>,
-    unsent: BTreeMap<u64, SoundState>,
+    /// The latest state of every layer: a new hosted sound starts from the
+    /// authored ones, so it needs them all.
+    states: BTreeMap<u64, SoundState>,
+    unsent: BTreeSet<u64>,
     delivered: BTreeMap<u64, u32>,
     failed: bool,
 }
@@ -180,18 +183,22 @@ impl ManagedSoundControl {
         Self {
             control,
             link: std::sync::Weak::new(),
-            unsent: BTreeMap::new(),
+            states: BTreeMap::new(),
+            unsent: BTreeSet::new(),
             delivered: BTreeMap::new(),
             failed: false,
         }
     }
 
-    /// The current hosted sound's link; a new one clears an old endpoint failure.
+    /// The current hosted sound's link; a new one knows no states, has
+    /// reported no ends and has not failed.
     fn current_link(&mut self) -> Option<Arc<WorkerLink>> {
         let link = self.control.sound_link()?;
         if !std::ptr::eq(self.link.as_ptr(), Arc::as_ptr(&link)) {
             self.link = Arc::downgrade(&link);
             self.failed = false;
+            self.unsent = self.states.keys().copied().collect();
+            self.delivered.clear();
         }
         Some(link)
     }
@@ -203,7 +210,8 @@ impl ManagedSoundControl {
         if self.failed {
             return;
         }
-        while let Some((&layer, &state)) = self.unsent.first_key_value() {
+        while let Some(&layer) = self.unsent.first() {
+            let state = self.states[&layer];
             let sent = encode_update(link.identity, &LayerUpdate { layer, state })
                 .and_then(|bytes| send(&link.socket, &bytes));
             match sent {
@@ -225,7 +233,8 @@ impl ManagedSoundControl {
 impl SceneSoundControl for ManagedSoundControl {
     fn apply(&mut self, layer: u64, state: &SoundState, _commands: &[SoundCommand]) {
         // The actor derives the same commands from the cumulative states it saw.
-        self.unsent.insert(layer, *state);
+        self.states.insert(layer, *state);
+        self.unsent.insert(layer);
         self.flush();
     }
 

@@ -136,3 +136,37 @@ fn script_control_follows_the_hosted_sound_across_release_and_attach() {
     assert_eq!(layers, [1, 2], "the waiting state and the new one");
     assert!(process.release_hosted_sound().unwrap());
 }
+
+/// A shown process gets a new actor, which starts from the authored states:
+/// it receives every script state again, also those the old one had, and its
+/// own ends count anew.
+#[test]
+fn a_new_hosted_sound_receives_the_delivered_states_again() {
+    let (worker, actor) = UnixDatagram::pair().unwrap();
+    actor.set_nonblocking(true).unwrap();
+    let process = hosted(worker);
+    let mut control = ManagedSoundControl::new(process.clone());
+    let playing = state(SoundPlayState::Playing, 1);
+    control.apply(1, &playing, &[SoundCommand::Play]);
+    assert!(received(&actor).is_some());
+    process.sound_link().unwrap().store_ended(vec![(1, 1)]);
+    assert_eq!(control.take_ended(), [(1, 1)]);
+    assert!(process.release_hosted_sound().unwrap());
+
+    let (worker, next) = UnixDatagram::pair().unwrap();
+    next.set_nonblocking(true).unwrap();
+    process
+        .attach_hosted_sound(worker, Identity::new(3, TOKEN).unwrap())
+        .unwrap();
+    assert!(control.take_ended().is_empty());
+    assert_eq!(
+        received(&next),
+        Some(LayerUpdate {
+            layer: 1,
+            state: playing
+        })
+    );
+    process.sound_link().unwrap().store_ended(vec![(1, 1)]);
+    assert_eq!(control.take_ended(), [(1, 1)]);
+    assert!(process.release_hosted_sound().unwrap());
+}
