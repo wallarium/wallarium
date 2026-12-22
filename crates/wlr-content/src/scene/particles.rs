@@ -347,8 +347,8 @@ fn native_request(
     let format = match textures.get(&0) {
         Some(name) => {
             let path = crate::texture::asset_path(name);
-            let bytes = assets.read(&path)?;
-            crate::texture::read_texture_storage(&bytes, &path, assets.limits)?.format
+            let head = assets.read_head(&path)?;
+            crate::texture::read_texture_storage(&head, &path, assets.limits)?.format
         }
         None => 0,
     };
@@ -664,7 +664,7 @@ fn parse_renderer(renderer: &Value, props: &Value, name: &str) -> Result<Rendere
 /// Whether a material TEX is a spritesheet (flag 4).
 fn tex_is_spritesheet(assets: &Assets, texture_name: &str) -> Result<bool, ContentError> {
     let path = format!("materials/{texture_name}.tex");
-    is_spritesheet(&assets.read(&path)?, &path)
+    is_spritesheet(&assets.read_head(&path)?, &path)
 }
 
 fn refraction_normal(

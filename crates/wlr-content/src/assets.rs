@@ -3,7 +3,7 @@ use std::fs::{File, Metadata};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Component, Path};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use crate::fs_beneath::{self, ChangeStamp, OpenError};
@@ -37,9 +37,13 @@ const SMALL_ASSET_BYTES: usize = 1 << 20;
 const SMALL_HELD_BYTES: usize = 16 << 20;
 const LARGE_HELD_BYTES: usize = 32 << 20;
 
+/// Enough of an asset's start for the fixed header of a TEX.
+const HEAD_BYTES: usize = 64;
+
 /// What every name read so far turned out to be. Failures are not recorded:
 /// they repeat or end the load. Names come from content already in memory, so
-/// only the payloads need a bound.
+/// only the payloads need a bound. Each name is settled on its own: files of an
+/// unpacked project that is being updated may come from before and after it.
 #[derive(Default)]
 struct Snapshot {
     names: BTreeMap<String, Option<Seen>>,
@@ -65,6 +69,9 @@ impl Snapshot {
 
 struct Seen {
     source: Source,
+    len: u64,
+    /// The first [`HEAD_BYTES`] of the asset, kept even when the payload is not.
+    head: Vec<u8>,
     /// `None` once the payload is not retained: a repeated read goes to
     /// `source`, which refuses a file that is no longer the one first read.
     bytes: Option<AssetBytes>,
@@ -141,6 +148,16 @@ impl Sources {
     }
 }
 
+fn lock(snapshot: &Mutex<Snapshot>) -> MutexGuard<'_, Snapshot> {
+    snapshot
+        .lock()
+        .expect("asset snapshot is only updated after a completed read")
+}
+
+fn head(bytes: &[u8]) -> Vec<u8> {
+    bytes[..bytes.len().min(HEAD_BYTES)].to_vec()
+}
+
 const CHANGED: &str = "asset changed during preparation";
 
 #[derive(Default)]
@@ -210,6 +227,19 @@ impl Assets {
         self.read_with_origin(name).map(|(bytes, _)| bytes)
     }
 
+    /// The first [`HEAD_BYTES`] of an asset (all of a shorter one). Once the
+    /// load has read the asset this never reads it again.
+    pub(crate) fn read_head(&self, name: &str) -> Result<Vec<u8>, ContentError> {
+        if let Some(snapshot) = &self.snapshot
+            && let Some(Some(seen)) = lock(snapshot).names.get(name)
+        {
+            seen.source
+                .check_limit(name, seen.len, self.limits.asset_bytes)?;
+            return Ok(seen.head.clone());
+        }
+        self.read(name).map(|bytes| head(&bytes))
+    }
+
     pub(crate) fn read_with_origin(
         &self,
         name: &str,
@@ -246,9 +276,7 @@ impl Assets {
             return Ok(found.map(|(data, source)| (Arc::new(data), source.origin())));
         };
         // Held across the I/O, so that two threads cannot settle one name twice.
-        let mut snapshot = snapshot
-            .lock()
-            .expect("asset snapshot is only updated after a completed read");
+        let mut snapshot = lock(snapshot);
         match snapshot.names.get(name) {
             None => {
                 let Some((data, source)) = self.sources.read(name, limit)? else {
@@ -257,17 +285,22 @@ impl Assets {
                 };
                 let data = Arc::new(data);
                 let bytes = snapshot.retain(data.capacity()).then(|| Arc::clone(&data));
-                let seen = Seen { source, bytes };
+                let seen = Seen {
+                    source,
+                    len: data.len() as u64,
+                    head: head(&data),
+                    bytes,
+                };
                 snapshot.names.insert(name.to_owned(), Some(seen));
                 Ok(Some((data, source.origin())))
             }
             Some(None) => Ok(None),
-            Some(Some(Seen { source, bytes })) => {
+            Some(Some(Seen {
+                source, len, bytes, ..
+            })) => {
+                source.check_limit(name, *len, limit)?;
                 let data = match bytes {
-                    Some(bytes) => {
-                        source.check_limit(name, bytes.len() as u64, limit)?;
-                        Arc::clone(bytes)
-                    }
+                    Some(bytes) => Arc::clone(bytes),
                     None => Arc::new(self.sources.read_again(name, limit, *source)?),
                 };
                 Ok(Some((data, source.origin())))
@@ -675,23 +708,38 @@ fn read_stamped_file(
     name: &str,
     limit: usize,
 ) -> Result<Option<(Vec<u8>, ChangeStamp)>, ContentError> {
-    let Some((file, metadata)) = open_bounded(root, name, limit)? else {
-        return Ok(None);
+    open_bounded(root, name, limit)?
+        .map(|(file, metadata)| read_opened(&file, &metadata, name, limit))
+        .transpose()
+}
+
+/// Reads an opened file whole and refuses one that changed since `opened`.
+fn read_opened(
+    file: &File,
+    opened: &Metadata,
+    name: &str,
+    limit: usize,
+) -> Result<(Vec<u8>, ChangeStamp), ContentError> {
+    let io = |source| ContentError::Io {
+        asset: name.into(),
+        source,
     };
     let mut data = Vec::new();
     // Bounded by `limit`, which the length passed.
-    data.try_reserve_exact(metadata.len() as usize)
+    data.try_reserve_exact(opened.len() as usize)
         .map_err(|_| invalid(name, "asset allocation failed"))?;
     file.take(limit as u64 + 1)
         .read_to_end(&mut data)
-        .map_err(|source| ContentError::Io {
-            asset: name.into(),
-            source,
-        })?;
+        .map_err(io)?;
     if data.len() > limit {
         return Err(invalid(name, "file grew beyond byte limit"));
     }
-    Ok(Some((data, ChangeStamp::of(&metadata))))
+    // A file rewritten in place under the read would leave a mix of both contents.
+    let stamp = ChangeStamp::of(opened);
+    if ChangeStamp::of(&file.metadata().map_err(io)?) != stamp {
+        return Err(invalid(name, CHANGED));
+    }
+    Ok((data, stamp))
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<(), ContentError> {

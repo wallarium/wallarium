@@ -627,6 +627,57 @@ mod tests {
         assert!(imports.cache.is_empty());
     }
     #[test]
+    fn prepared_textures_answer_their_slot_kind_without_reading_the_file_again() {
+        let f = Fixture::new();
+        let base = f.resolved.base_root();
+        std::fs::create_dir_all(base.join("materials")).unwrap();
+        // Two frames of a 2x1 RGBA sheet, each showing one pixel.
+        let mut sheet = b"TEXV0005\0TEXI0001\0".to_vec();
+        for value in [0u32, 6, 1, 1, 1, 1, 0] {
+            sheet.extend_from_slice(&value.to_le_bytes());
+        }
+        sheet.extend_from_slice(b"TEXB0002\0");
+        for value in [1u32, 1, 2, 1, 0, 0, 8] {
+            sheet.extend_from_slice(&value.to_le_bytes());
+        }
+        sheet.extend_from_slice(&[41, 53, 67, 255, 71, 83, 97, 255]);
+        sheet.extend_from_slice(b"TEXS0002\0");
+        sheet.extend_from_slice(&2u32.to_le_bytes());
+        for (x, seconds) in [(0.0f32, 0.25f32), (1.0, 0.5)] {
+            sheet.extend_from_slice(&0u32.to_le_bytes());
+            for value in [seconds, x, 0.0, 1.0, 0.0, 0.0, 1.0] {
+                sheet.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let path = base.join("materials/sheet.tex");
+        std::fs::write(&path, &sheet).unwrap();
+        // Without a snapshot every read reaches the file.
+        let assets = Assets::open(base, None, crate::Limits::default())
+            .unwrap()
+            .into_live();
+        let options = SceneLoadOptions {
+            shader_host: &crate::shader::worker::NoCompileHost,
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: &(|| false),
+        };
+        let mut imports = TextureImports::new(Some(&f.resolved));
+        let mut budget = 0;
+        let mut load = |slot| {
+            imports
+                .materials()
+                .load(&assets, "sheet", slot, &mut budget, &options)
+        };
+        assert!(matches!(load(1).unwrap(), PassTexture::SharedAsset(_)));
+        assert!(
+            matches!(load(0).unwrap(), PassTexture::Raw(_)),
+            "a page bound by another slot does not stop slot zero from animating"
+        );
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(load(0).unwrap(), PassTexture::Raw(_)));
+        assert!(matches!(load(1).unwrap(), PassTexture::SharedAsset(_)));
+    }
+
+    #[test]
     fn authored_full_mips_share_charge_and_hits_precede_remaining_cap_without_failed_publish() {
         let f = Fixture::new();
         let base = f.resolved.base_root();

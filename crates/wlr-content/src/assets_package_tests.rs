@@ -697,3 +697,34 @@ fn payload_beyond_the_snapshot_budget_is_read_again_only_from_the_same_file() {
         }
     }
 }
+
+#[test]
+fn file_rewritten_in_place_while_it_is_read_is_refused() {
+    let project = Temp::new();
+    project.write("x", b"before");
+    let root = open_root(&project.0, "test").unwrap();
+    let (file, opened) = open_bounded(&root, "x", 64).unwrap().unwrap();
+    // The writer gets in between the open and the last byte.
+    project.write("x", b"during!");
+    assert!(
+        matches!(read_opened(&file, &opened, "x", 64), Err(ContentError::Invalid { reason, .. }) if reason == CHANGED)
+    );
+    assert_eq!(read_file(&root, "x", 64).unwrap().unwrap(), b"during!");
+}
+
+#[test]
+fn head_of_a_payload_beyond_the_budget_needs_no_second_read() {
+    let project = Temp::new();
+    let mut large = vec![7; SMALL_ASSET_BYTES + 1];
+    large[..4].copy_from_slice(b"head");
+    project.write("filler", &vec![1; LARGE_HELD_BYTES]);
+    project.write("x", &large);
+    project.write("short", b"abc");
+    let assets = Assets::open(&project.0, None, Limits::default()).unwrap();
+    assets.read("filler").unwrap();
+    assert_eq!(assets.read_head("x").unwrap(), large[..HEAD_BYTES]);
+    std::fs::remove_file(project.0.join("x")).unwrap();
+    assert!(assets.read("x").is_err(), "the payload is not retained");
+    assert_eq!(assets.read_head("x").unwrap(), large[..HEAD_BYTES]);
+    assert_eq!(assets.read_head("short").unwrap(), b"abc");
+}

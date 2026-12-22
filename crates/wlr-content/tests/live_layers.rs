@@ -1206,3 +1206,86 @@ fn only_the_exact_zero_size_makes_a_solid_layer_a_script_holder() {
             .is_err()
     );
 }
+
+#[test]
+fn a_file_changed_by_init_time_keeps_the_content_the_guess_read() {
+    use wlr_content::shader::with_scene_shader_prefetch_threads;
+
+    let fixture = Fixture::new(json!([
+        {"id":1,"image":"models/sq.json","origin":{"value":"10 20 0","script":UPDATE}}
+    ]));
+    let resolved =
+        wlr_content::resolve_project(fixture.path(), &std::collections::BTreeMap::new()).unwrap();
+    let plan = SceneScriptPlan::read(&resolved, None).unwrap().unwrap();
+    let options = SceneLoadOptions {
+        shader_host: &shader_host::InProcess,
+        deadline: Instant::now() + Duration::from_secs(30),
+        cancel: &|| false,
+    };
+    let mut black = white_tex();
+    let pixels = black.len() - 16;
+    black[pixels..].fill(0);
+    let load = |init: &dyn Fn()| {
+        let loaded = with_scene_shader_prefetch_threads(2, || {
+            plan.load_live_speculative(
+                &resolved,
+                None,
+                SceneCpuBudget::default(),
+                Some(&options),
+                || {
+                    init();
+                    Some(plan.authored_outcome())
+                },
+                |outcome| outcome,
+            )
+        });
+        let (live, _) = loaded.unwrap().unwrap();
+        live.scene.images[0]
+            .source
+            .as_texture()
+            .unwrap()
+            .rgba
+            .clone()
+    };
+    let shown = load(&|| fixture.write("materials/white.tex", &black));
+    assert_eq!(shown, [255; 16], "one load, one content");
+    assert_eq!(load(&|| ()), [0; 16], "the next load sees the new file");
+}
+
+#[test]
+fn text_rebuilt_after_the_load_reads_the_font_of_that_moment() {
+    let fixture = Fixture::new(json!([{
+        "text":{"value":"12:00","script":UPDATE},"font":"font.ttf","pointsize":12
+    }]));
+    let mut live = fixture.load(SceneScriptPlan::authored_outcome);
+    let changes = LayerChanges {
+        text: Some("12:01".into()),
+        ..LayerChanges::default()
+    };
+    let mut update = render(live.layers.update(0, &changes, &mut Vec::new()).unwrap());
+    let applied = update.texture.take().unwrap();
+    live.layers.acknowledge(update);
+    assert!(live.layers.prepare_scene(&mut live.scene).is_empty());
+    assert_eq!(live.scene.images[0].source.as_texture(), Some(&applied));
+
+    // The same outlines with twice the units per em draw glyphs of half the size.
+    let mut font = std::fs::read(fixture.path().join("font.ttf")).unwrap();
+    let head = font[12..].as_chunks::<16>().0;
+    let head = head
+        .iter()
+        .find(|table| table.starts_with(b"head"))
+        .unwrap();
+    let units = u32::from_be_bytes(head[8..12].try_into().unwrap()) as usize + 18;
+    let em = u16::from_be_bytes([font[units], font[units + 1]]);
+    font[units..units + 2].copy_from_slice(&(em * 2).to_be_bytes());
+    fixture.write("font.ttf", &font);
+    let errors = live.layers.prepare_scene(&mut live.scene);
+    assert!(errors.is_empty(), "{errors:?}");
+    let rebuilt = live.scene.images[0].source.as_texture().unwrap();
+    assert!(
+        rebuilt.width < applied.width,
+        "{} is not narrower than {}",
+        rebuilt.width,
+        applied.width
+    );
+}

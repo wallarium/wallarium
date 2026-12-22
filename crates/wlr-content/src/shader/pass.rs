@@ -84,6 +84,9 @@ pub(crate) fn decode_animated_source(
 #[derive(Clone, Default)]
 pub(crate) struct MaterialRegistry {
     resources: BTreeMap<String, crate::PreparedMaterialTexture>,
+    /// First pages of spritesheets bound outside slot zero, apart from
+    /// `resources` because slot zero binds the same TEX as `animated`.
+    pages: BTreeMap<String, crate::PreparedMaterialTexture>,
     animated: BTreeMap<String, RawImageSource>,
     /// Distinct scene videos; an entry's id is its registration ordinal.
     videos: BTreeMap<String, crate::VideoTextureBinding>,
@@ -105,6 +108,9 @@ impl MaterialRegistry {
         super::input::validate_path(name).map_err(|error| invalid(name, error.to_string()))?;
         let path = crate::texture::asset_path(name);
         check_preparation(options, &path)?;
+        if let Some(loaded) = self.loaded(&path, slot) {
+            return Ok(loaded);
+        }
         let bytes = assets.read(&path)?;
         check_preparation(options, &path)?;
         // Other slots reach the pixel decoder, which refuses a video TEX.
@@ -113,14 +119,11 @@ impl MaterialRegistry {
         {
             return self.video(assets, &path).map(PassTexture::Video);
         }
-        if slot == 0 && crate::texture::is_animated(&bytes) {
+        let spritesheet = crate::texture::is_animated(&bytes);
+        if slot == 0 && spritesheet {
             return self.load_animated(assets, &bytes, &path, budget, options);
         }
-        if let Some(texture) = self.resources.get(&path) {
-            check_preparation(options, &path)?;
-            return Ok(PassTexture::SharedAsset(texture.clone()));
-        }
-        if self.resources.len() >= 4096 {
+        if self.resources.len() + self.pages.len() >= 4096 {
             return Err(invalid(
                 &path,
                 "scene authored material texture count exceeds4096",
@@ -136,9 +139,27 @@ impl MaterialRegistry {
         )?;
         check_preparation(options, &path)?;
         let texture = crate::PreparedMaterialTexture::new(texture);
-        self.resources.insert(path, texture.clone());
+        let textures = if spritesheet {
+            &mut self.pages
+        } else {
+            &mut self.resources
+        };
+        textures.insert(path, texture.clone());
         *budget = charged;
         Ok(PassTexture::SharedAsset(texture))
+    }
+
+    /// What `slot` binds of a TEX this load already prepared for such a slot.
+    fn loaded(&self, path: &str, slot: u32) -> Option<PassTexture> {
+        let shared =
+            |texture: &crate::PreparedMaterialTexture| PassTexture::SharedAsset(texture.clone());
+        let special = if slot == 0 {
+            let video = self.videos.get(path).cloned().map(PassTexture::Video);
+            video.or_else(|| self.animated.get(path).cloned().map(PassTexture::Raw))
+        } else {
+            self.pages.get(path).map(shared)
+        };
+        special.or_else(|| self.resources.get(path).map(shared))
     }
 
     /// Registers the MP4 stream of a video TEX once per scene and binds it.
@@ -204,10 +225,6 @@ impl MaterialRegistry {
         budget: &mut usize,
         options: &SceneLoadOptions<'_>,
     ) -> Result<PassTexture, ContentError> {
-        if let Some(source) = self.animated.get(path) {
-            check_preparation(options, path)?;
-            return Ok(PassTexture::Raw(source.clone()));
-        }
         if self.animated.len() >= 4096 {
             return Err(invalid(path, "scene animated texture count exceeds 4096"));
         }
