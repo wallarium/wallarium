@@ -1,6 +1,6 @@
 //! User idle state in an X11 session from the X Synchronization extension
 //! (decision `platform/x11-idle-xsync-idletime`), the X11 counterpart of `ext-idle-notify` in
-//! [`crate::IdleMonitor`], with the same snapshot.
+//! [`crate::IdleMonitor`], run by [`super::IdleWatch`].
 //!
 //! The server keeps the system counter `IDLETIME`: milliseconds since the
 //! last input. Two alarms on it, created once, never changed:
@@ -23,13 +23,7 @@
 //! video player that inhibits through D-Bus does not hold it back
 //! [whether `XResetScreenSaver` resets it is not checked]. The fullscreen
 //! policy covers fullscreen video.
-use std::{
-    os::unix::net::UnixStream,
-    sync::{Arc, Mutex},
-    task::Waker,
-    thread::JoinHandle,
-    time::Duration,
-};
+use std::{os::unix::net::UnixStream, time::Duration};
 
 use x11rb::{
     connection::{Connection as _, RequestConnection as _},
@@ -40,9 +34,9 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+use super::idle_watch::Ended;
 use super::x11::wait;
 use super::{DesktopError, valid_display};
-use crate::IdleSnapshot;
 
 /// SYNC 3.1 (the version every X server since X11R7 offers).
 const SYNC_VERSION: (u8, u8) = (3, 1);
@@ -125,16 +119,16 @@ impl Tracker {
     }
 }
 
-/// Why a session ended before stop: the status state.
-type Ended = &'static str;
-
-/// One connection lifetime; `Ok(())` on stop.
-fn session(
+/// One connection lifetime on the X display `display`; `Ok(())` on stop. A
+/// display without SYNC or `IDLETIME`, or one that cannot be reached, is
+/// `unavailable`.
+pub(crate) fn session(
     display: &str,
-    timeout: i64,
+    timeout: Duration,
     stop: &UnixStream,
     publish: &dyn Fn(Option<bool>, &'static str),
 ) -> Result<(), Ended> {
+    let timeout = timeout_ms(timeout);
     if !valid_display(display) {
         return Err("unavailable");
     }
@@ -197,79 +191,6 @@ fn session(
         connection.flush().map_err(|_| "disconnected")?;
         if !wait(stop, connection.stream()).map_err(|_| "disconnected")? {
             return Ok(());
-        }
-    }
-}
-
-/// Owns the X11 idle thread; dropping it stops the thread.
-pub struct Monitor {
-    stop: UnixStream,
-    join: Option<JoinHandle<()>>,
-    latest: Arc<Mutex<IdleSnapshot>>,
-}
-
-impl Monitor {
-    /// Watches idle on the X display `display` with `timeout`; `wake` is
-    /// woken after every change of the snapshot. A display without SYNC or
-    /// `IDLETIME`, or one that cannot be reached, is `unavailable`; a lost
-    /// connection `disconnected`. Neither is retried (like the Wayland
-    /// monitor): the idle reason stays unknown.
-    ///
-    /// # Errors
-    /// Returns an error if the stop socket or reader thread could not be created.
-    pub fn start(
-        display: String,
-        timeout: Duration,
-        wake: Option<Waker>,
-    ) -> Result<Self, DesktopError> {
-        let (stop, read_stop) = UnixStream::pair()?;
-        stop.set_nonblocking(true)?;
-        let latest = Arc::new(Mutex::new(IdleSnapshot {
-            revision: 0,
-            idle: None,
-            state: "starting",
-        }));
-        let published = Arc::clone(&latest);
-        let timeout = timeout_ms(timeout);
-        let join = std::thread::Builder::new()
-            .name("x11-idle".into())
-            .spawn(move || {
-                let publish = |idle: Option<bool>, state: &'static str| {
-                    let mut latest = published.lock().expect("x11 idle snapshot poisoned");
-                    if latest.idle != idle || latest.state != state {
-                        latest.revision = latest.revision.saturating_add(1);
-                        latest.idle = idle;
-                        latest.state = state;
-                        drop(latest);
-                        if let Some(wake) = &wake {
-                            wake.wake_by_ref();
-                        }
-                    }
-                };
-                let state = session(&display, timeout, &read_stop, &publish)
-                    .err()
-                    .unwrap_or("stopped");
-                publish(None, state);
-            })?;
-        Ok(Self {
-            stop,
-            join: Some(join),
-            latest,
-        })
-    }
-
-    /// The latest observation.
-    pub fn snapshot(&self) -> IdleSnapshot {
-        *self.latest.lock().expect("x11 idle snapshot poisoned")
-    }
-}
-
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        let _ = self.stop.shutdown(std::net::Shutdown::Both);
-        if let Some(join) = self.join.take() {
-            // A panicked thread has already lost its state; nothing to recover.
-            let _ = join.join();
         }
     }
 }

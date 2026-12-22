@@ -10,7 +10,7 @@ use crate::manager_runtime::desktop_policy::{self, Effect, Policy};
 use crate::manager_runtime::session_lock::tests::FakeBus;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use wlr_platform::desktop::{Adapter, LayoutEndpoint, Visibility};
+use wlr_platform::desktop::{Adapter, IdleSource, LayoutEndpoint, Visibility};
 
 #[cfg(target_os = "linux")]
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -852,7 +852,7 @@ fn desktop_signals_idle_comes_from_wayland_or_the_x11_display() {
     environment.x11 = Some(":0".into());
     assert_eq!(
         environment.idle_endpoint(),
-        Some(IdleEndpoint::X11(":0".into()))
+        Some(IdleEndpoint::Desktop(IdleSource::X11(":0".into())))
     );
     environment.wayland = true;
     assert_eq!(environment.idle_endpoint(), Some(IdleEndpoint::Wayland));

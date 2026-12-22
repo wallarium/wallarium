@@ -279,12 +279,11 @@ fn probe_registry(timeout: Duration) -> Result<Registry, ProbeError> {
         })?;
     }
     Ok(Registry {
-        profile: if state.kwin {
-            CompositorProfile::KWin
-        } else {
-            CompositorProfile::Generic
-        },
-        foreign_toplevel: state.foreign_toplevel,
+        profile: CompositorProfile::from_globals(state.globals.iter().map(|(name, _)| &**name)),
+        foreign_toplevel: state
+            .globals
+            .iter()
+            .any(|(name, version)| name == FOREIGN_TOPLEVEL && *version >= 2),
     })
 }
 
@@ -300,8 +299,8 @@ fn probe_x11(timeout: Duration) -> Result<CompositorProfile, ProbeError> {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Probe {
-    kwin: bool,
-    foreign_toplevel: bool,
+    /// Interface and version of every advertised global.
+    globals: Vec<(String, u32)>,
     complete: bool,
 }
 
@@ -319,9 +318,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
             interface, version, ..
         } = event
         {
-            state.kwin |=
-                CompositorProfile::from_globals([interface.as_str()]) == CompositorProfile::KWin;
-            state.foreign_toplevel |= interface == FOREIGN_TOPLEVEL && version >= 2;
+            state.globals.push((interface, version));
         }
     }
 }
