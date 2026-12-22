@@ -32,7 +32,7 @@ your session and removing it. For what you need first, see
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, a Vulkan driver (`vulkan-intel`, `vulkan-radeon` or `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (the AUR package pulls these in) |
    | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free`, or `ffmpeg` from RPM Fusion for H.264 and HEVC, `bubblewrap`, `pulseaudio-libs` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free` with `openh264` for H.264, or `ffmpeg` from RPM Fusion for HEVC too, `bubblewrap`, `pulseaudio-libs` |
 
    Wallarium looks for `ffmpeg`, `ffprobe` and `bwrap` only in system directories (`/usr/bin` and
    similar), owned by root. A copy in your home directory is not used.

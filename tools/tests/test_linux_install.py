@@ -55,7 +55,7 @@ class LinuxInstall(unittest.TestCase):
         self.systemctl.chmod(0o755)
 
     def run_script(self, name, *arguments):
-        env = {"HOME": str(self.home), "PATH": f"{self.stub}:/usr/bin:/bin", "TMPDIR": str(self.dir),
+        env = {"HOME": str(self.home), "PATH": f"{self.stub}:/usr/bin:/bin",
                "XDG_RUNTIME_DIR": str(self.runtime)}
         return subprocess.run(["/bin/sh", str(self.archive / name), *arguments, "--systemctl", str(self.systemctl)],
                               env=env, capture_output=True, text=True, timeout=120, check=False)
@@ -73,6 +73,8 @@ class LinuxInstall(unittest.TestCase):
         self.assertTrue((self.home / ".config/systemd/user/wallarium.service").is_file())
         record = json.loads((self.home / ".local/share/wallarium/install.json").read_text())
         self.assertEqual(record["engine"], f"{release_dir}/bin/wallarium")
+        # The work directory was in the data directory, never in a small /tmp, and is gone.
+        self.assertEqual(list((self.home / ".local/share/wallarium").glob(".install.*")), [])
         self.assertEqual(set(record["workers"]), {"shader", "script", "cef_helper", "video_hwdec"})
         self.assertTrue(all(path.startswith(str(release_dir) + "/") for path in record["workers"].values()))
         self.assertNotIn("cef_runtime", record)

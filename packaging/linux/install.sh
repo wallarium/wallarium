@@ -127,6 +127,12 @@ check_dependencies() {
 	[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null || true)" = cgroup2fs ] ||
 		need "cgroup v2 on /sys/fs/cgroup (unified hierarchy): the manager confines wallpaper processes with it"
 
+	# The loader is often installed without a driver: a minimal Fedora has no mesa-vulkan-drivers.
+	set -- /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json /usr/local/share/vulkan/icd.d/*.json
+	found=0
+	for icd in "$@"; do [ ! -f "$icd" ] || found=1; done
+	[ "$found" = 1 ] ||
+		note "no Vulkan driver found in /usr/share/vulkan/icd.d: wallpapers do not start without one (Arch: vulkan-intel, vulkan-radeon or nvidia-utils, Debian/Ubuntu/Fedora: mesa-vulkan-drivers, or the NVIDIA driver)"
 	find_lib libwayland-client.so.0 || note "libwayland-client.so.0 not found: needed on Wayland (package wayland / libwayland-client0)"
 	find_lib libxkbcommon.so.0 || note "libxkbcommon.so.0 not found: the picker needs it (package libxkbcommon / libxkbcommon0)"
 	find_lib libEGL.so.1 || note "libEGL.so.1 not found: the picker needs EGL (package libglvnd / libegl1)"
@@ -164,7 +170,11 @@ work=''
 cleanup() { [ -z "$work" ] || rm -rf "$work"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-work=$(mktemp -d "${TMPDIR:-/tmp}/wallarium-install.XXXXXX")
+# Next to the installed files, not in /tmp: the unpacked browser runtime takes 1.5 GB, and /tmp is
+# often a tmpfs of half the memory with a quota per user.
+mkdir -p "$data_home/wallarium"
+chmod 0700 "$data_home/wallarium"
+work=$(mktemp -d "${TMPDIR:-$data_home/wallarium}/.install.XXXXXX")
 
 # ---------------------------------------------------------------- CEF
 
@@ -178,7 +188,7 @@ install_cef() {
 		archive=$work/cef.tar.bz2
 		say "downloading CEF $CEF_VERSION (about 370 MB): $CEF_URL"
 		if command -v curl >/dev/null 2>&1; then
-			curl -fL --retry 3 -o "$archive" "$CEF_URL" || die "CEF download failed"
+			curl -fL --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 30 -o "$archive" "$CEF_URL" || die "CEF download failed"
 		else
 			wget -O "$archive" "$CEF_URL" || die "CEF download failed"
 		fi
@@ -193,7 +203,6 @@ install_cef() {
 		"$CEF_DIST/LICENSE.txt" "$CEF_DIST/CREDITS.html" || die "cannot unpack $archive"
 	from=$work/cef/$CEF_DIST
 	mkdir -p "$(dirname "$cef_dir")"
-	chmod 0700 "$data_home/wallarium"
 	stage=$cef_dir.partial
 	rm -rf "$stage"
 	mkdir -m 0700 "$stage" "$stage/locales"
