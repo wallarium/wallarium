@@ -3,6 +3,7 @@
 Готовый архив релиза ставится в домашний каталог без root. Для Arch Linux есть
 пакеты AUR: `wallarium-bin` (тот же архив), `wallarium-git` (сборка из исходников) и
 `wallarium-cef135-bin` (браузер для Web-обоев), рецепты — в [packaging/aur](../aur).
+Файлы deb и rpm собираются [из того же архива](#пакеты-deb-и-rpm).
 
 ## Установка
 
@@ -102,3 +103,27 @@ tools/package.py aur-bin-update --archive dist-out/wallarium-0.0.4-x86_64-linux.
 `uninstall.sh`. Бинарь с путём checkout, target или `$HOME` отклоняется. Архив
 детерминирован при заданном `SOURCE_DATE_EPOCH` (иначе — время коммита HEAD).
 `aur-bin-update` записывает версию и SHA-256 архива в `packaging/aur/wallarium-bin`.
+
+## Пакеты deb и rpm
+
+Собираются из готового архива (рядом лежит его `.sha256`), код второй раз не компилируется; нужен только
+`podman`:
+
+```sh
+tools/heavy.sh packaging/linux/build-packages.sh --archive dist-out/wallarium-0.0.4-x86_64-linux.tar.zst
+```
+
+Рядом с архивом появляются `wallarium` и `wallarium-cef135` в `.deb` и `.rpm`, у каждого — `.sha256`; их
+можно приложить к релизу. `--release N` — новая упаковка той же версии, `--no-cef` — без браузерной
+среды, `--cef-archive FILE` — уже скачанный архив CEF, `--out-dir DIR` — другой каталог. Один и тот же
+архив даёт одинаковые файлы.
+
+Раскладка в `/usr` и подстановки в launcher и unit описаны один раз — в рецептах `packaging/aur`:
+`packages/stage.sh` выполняет их `prepare()` и `package()`. Остальное в `packages/` — то, чем форматы
+различаются:
+
+- зависимости от библиотек находят `dpkg-shlibdeps` и `rpm`; загружаемое при работе и запускаемые
+  программы перечислены в `*.control` и `*.spec`;
+- `wallarium.apparmor` ставит только deb: Ubuntu запрещает пространства имён пользователей, и профиль
+  даёт их тому `bwrap`, который запускает движок, а профиль самой системы не трогает;
+- служба не включается и не перезапускается: обновлять пакет нужно при остановленной службе.

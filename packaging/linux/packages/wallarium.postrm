@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+# The compiled profile that the boot leaves in the cache.
+if [ "$1" = purge ]; then
+	rm -f /var/cache/apparmor/*/wallarium
+fi

@@ -1,0 +1,54 @@
+# Packs the tree that stage.sh laid out; build.sh defines stage, pkg_version and pkg_release.
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%global _build_id_links none
+%global _buildhost localhost
+%global use_source_date_epoch_as_buildtime 1
+%global clamp_mtime_to_source_date_epoch 1
+%global _binary_payload w19.zstdio
+
+Name: wallarium
+Version: %{pkg_version}
+Release: %{pkg_release}
+Summary: Live wallpaper engine for Wayland desktops
+License: GPL-3.0-or-later
+URL: https://github.com/wallarium/wallarium
+ExclusiveArch: x86_64
+# Run as programs; by path, because ffmpeg-free of Fedora and ffmpeg of RPM Fusion both have them.
+Requires: /usr/bin/ffmpeg
+Requires: /usr/bin/ffprobe
+Requires: systemd
+# Loaded at run time, so rpm does not see them.
+Requires: libglvnd-egl
+Requires: libwayland-client
+Requires: libwayland-egl
+Requires: libxkbcommon
+Requires: vulkan-loader
+Recommends: mesa-vulkan-drivers
+Recommends: pulseaudio-daemon
+Suggests: wallarium-cef135
+
+%description
+Wallarium plays the scene, video and web wallpapers of a Wallpaper Engine
+library from Steam as the desktop background. It has a wallpaper picker, a tray
+icon and a systemd user service, which the package does not enable.
+
+Web wallpapers need the browser runtime from the wallarium-cef135 package.
+
+%install
+mkdir -p %{buildroot}
+cp -a %{stage}/. %{buildroot}
+
+%files
+%license /usr/share/licenses/wallarium
+%config(noreplace) /etc/xdg/autostart/wallarium.desktop
+/usr/bin/wallarium
+/usr/bin/wallarium-picker
+/usr/bin/wallarium-session
+/usr/bin/wallarium-tray
+/usr/lib/systemd/user/wallarium.service
+/usr/lib/wallarium
+/usr/share/applications/wallarium-picker.desktop
+/usr/share/applications/wallarium-tray.desktop
+/usr/share/icons/hicolor/*/apps/wallarium.*
+/usr/share/wallarium
