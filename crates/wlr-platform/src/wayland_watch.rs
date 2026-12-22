@@ -2,11 +2,22 @@
 //! one queue until the watcher is stopped, ends by itself or loses the
 //! connection; and what the end of a connection means ([`closed`]).
 
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+};
 use smithay_client_toolkit::reexports::{
     calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
     calloop_wayland_source::WaylandSource,
 };
-use std::{cell::Cell, io, ops::ControlFlow, os::unix::net::UnixStream, rc::Rc};
+use std::{
+    cell::Cell,
+    io,
+    ops::ControlFlow,
+    os::unix::net::UnixStream,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use wayland_client::{Connection, EventQueue, backend::WaylandError};
 
 /// Whether `error` says that the compositor closed the connection. Its
@@ -23,6 +34,21 @@ pub(crate) fn closed(error: &WaylandError) -> bool {
             | ErrorKind::NotConnected
             | ErrorKind::UnexpectedEof
     ))
+}
+
+/// Sleeps for `duration`; false if `stop` became readable meanwhile.
+pub(crate) fn pause(stop: &UnixStream, duration: Duration) -> io::Result<bool> {
+    let until = Instant::now() + duration;
+    loop {
+        let left = Timespec::try_from(until.saturating_duration_since(Instant::now()))
+            .map_err(io::Error::other)?;
+        match poll(&mut [PollFd::new(stop, PollFlags::IN)], Some(&left)) {
+            Ok(0) => return Ok(true),
+            Ok(_) => return Ok(false),
+            Err(Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Dispatches `queue` into `state`, calling `after` once per wake-up, until

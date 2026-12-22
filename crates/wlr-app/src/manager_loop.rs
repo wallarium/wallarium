@@ -86,6 +86,14 @@ pub(super) fn run(
             break;
         }
         let mut failed = false;
+        // First: a compositor that came back lets the poll below launch.
+        if let Err(error) = server.poll_outputs() {
+            server.last_error = Some(crate::manager::problem(
+                wlr_control::protocol::ProblemCode::InternalError,
+                &bounded(&error),
+            ));
+            failed = true;
+        }
         if let Err(error) = server.poll() {
             // A local persistence/worker fault must not tear down unrelated outputs.
             server.last_error = Some(crate::manager::problem(
@@ -102,13 +110,6 @@ pub(super) fn run(
             failed = true;
         }
         server.poll_media();
-        if let Err(error) = server.poll_outputs() {
-            server.last_error = Some(crate::manager::problem(
-                wlr_control::protocol::ProblemCode::InternalError,
-                &bounded(&error),
-            ));
-            failed = true;
-        }
         if let Some(endpoint) = inputs.endpoint.as_deref_mut() {
             endpoint.check();
         }

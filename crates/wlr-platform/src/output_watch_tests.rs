@@ -1,0 +1,119 @@
+//! The output watch across a compositor played by the test, on a listening
+//! socket that outlives it like the one of KWin's wrapper.
+
+use std::time::Duration;
+
+use super::{OutputWatch, OutputsSnapshot, WatchedOutputs};
+use crate::fake_compositor::{Compositor, Display, WAIT, eventually, last_word, string};
+
+/// Announces one output called `name`.
+fn announce(compositor: &mut Compositor, name: &str) {
+    compositor.advertise(&[("wl_output", 4)]);
+    // The client binds the output and closes the round, in either order.
+    let mut output = None;
+    let mut round = None;
+    while output.is_none() || round.is_none() {
+        let (object, opcode, arguments) = compositor.request();
+        let id = last_word(&arguments);
+        match (object, opcode) {
+            (1, 0) => round = Some(id),
+            _ => output = Some(id),
+        }
+    }
+    let output = output.unwrap();
+    // mode (current), name, done.
+    let mode = [1_u32, 1920, 1080, 60_000].map(u32::to_ne_bytes).concat();
+    compositor.event(output, 1, &mode);
+    compositor.event(output, 4, &string(name));
+    compositor.event(output, 2, &[]);
+    compositor.done(round.unwrap());
+}
+
+fn names(snapshot: &OutputsSnapshot) -> Option<Vec<String>> {
+    match &snapshot.outputs {
+        WatchedOutputs::Connected(outputs) => {
+            Some(outputs.iter().map(|output| output.name.clone()).collect())
+        }
+        WatchedOutputs::Unknown | WatchedOutputs::CompositorLost | WatchedOutputs::SessionOver => {
+            None
+        }
+    }
+}
+
+fn wait_for(watch: &OutputWatch, name: &str) {
+    eventually(name, || {
+        (names(&watch.snapshot())? == [name.to_owned()]).then_some(())
+    });
+}
+
+fn wait_lost(watch: &OutputWatch) {
+    eventually("the loss is published", || {
+        (watch.snapshot().outputs == WatchedOutputs::CompositorLost).then_some(())
+    });
+}
+
+#[test]
+fn output_watch_connects_again_to_a_compositor_started_again() {
+    let display = Display::new("output-watch-restart");
+    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let mut compositor = display.accept();
+    announce(&mut compositor, "DP-1");
+    wait_for(&watch, "DP-1");
+    for name in ["DP-2", "DP-3"] {
+        drop(compositor);
+        // Connected again, but the new compositor has not answered yet.
+        compositor = display.accept();
+        wait_lost(&watch);
+        announce(&mut compositor, name);
+        wait_for(&watch, name);
+    }
+    drop(watch);
+}
+
+#[test]
+fn output_watch_ends_with_the_session() {
+    let mut display = Display::new("output-watch-end");
+    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let mut compositor = display.accept();
+    announce(&mut compositor, "DP-1");
+    wait_for(&watch, "DP-1");
+    display.end_session();
+    drop(compositor);
+    eventually("the end is published", || {
+        (watch.snapshot().outputs == WatchedOutputs::SessionOver).then_some(())
+    });
+    let thread = watch.join.as_ref().unwrap();
+    eventually("the watch ends", || thread.is_finished().then_some(()));
+}
+
+/// A refusal is this client's fault: connecting again would repeat it.
+#[test]
+fn output_watch_does_not_repeat_a_refused_connection() {
+    let display = Display::new("output-watch-refused");
+    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let mut compositor = display.accept();
+    announce(&mut compositor, "DP-1");
+    wait_for(&watch, "DP-1");
+    compositor.refuse();
+    drop(compositor);
+    eventually("the watch fails", || {
+        (watch.snapshot().outputs == WatchedOutputs::Unknown).then_some(())
+    });
+    display.assert_quiet(Duration::from_millis(100));
+}
+
+/// Neither a compositor that never answers nor the pause between two
+/// connections holds up the end of the watch.
+#[test]
+fn output_watch_stops_while_the_compositor_starts() {
+    let display = Display::new("output-watch-stop");
+    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    drop(display.accept());
+    let _silent = display.accept();
+    let (stopped, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(watch);
+        let _ = stopped.send(());
+    });
+    seen.recv_timeout(WAIT).expect("the watch stops");
+}

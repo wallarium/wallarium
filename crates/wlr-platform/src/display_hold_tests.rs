@@ -15,6 +15,11 @@ use super::{
     DisplayHoldError,
     linux::{hold_wayland, hold_x11},
 };
+use crate::wayland_session::WaylandSession;
+
+fn hold_socket(socket: PathBuf) -> Result<(), DisplayHoldError> {
+    hold_wayland(WaylandSession::connect(socket)?)
+}
 
 /// A fake X server on one end of a socket pair: reads the setup request,
 /// answers with a minimal one-screen setup and returns the server end.
@@ -108,7 +113,7 @@ fn hold_at(test: &str, display: impl FnOnce(PathBuf) -> PathBuf) -> Held {
     let (sender, ended) = mpsc::channel();
     let display = display(socket);
     std::thread::spawn(move || {
-        let _ = sender.send(hold_wayland(&display));
+        let _ = sender.send(hold_socket(display));
     });
     let (first, _) = listener.accept().expect("the hold connects");
     Held {
@@ -239,7 +244,7 @@ fn display_hold_wayland_a_protocol_error_is_not_the_end_of_the_session() {
 
 #[test]
 fn display_hold_wayland_an_unreachable_display_is_an_error() {
-    let ended = hold_wayland(&std::env::temp_dir().join("wlr-display-hold-absent/wayland-0"));
+    let ended = hold_socket(std::env::temp_dir().join("wlr-display-hold-absent/wayland-0"));
     assert!(
         matches!(ended, Err(DisplayHoldError::WaylandConnect(_))),
         "{ended:?}"

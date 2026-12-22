@@ -26,6 +26,9 @@ pub mod desktop;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_stacking;
 mod display_hold;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "fake_compositor_tests.rs"]
+mod fake_compositor;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_requests;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -65,6 +68,8 @@ mod vblank;
 mod visual;
 mod wake;
 #[cfg(target_os = "linux")]
+mod wayland_session;
+#[cfg(target_os = "linux")]
 mod wayland_watch;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -82,7 +87,7 @@ pub use frame_stats::{FrameSource, FrameStats};
 pub use gnome::GnomeRefusal;
 pub use idle::{IdleMonitor, IdleSnapshot};
 pub use native::NativeTarget;
-pub use output_watch::{OutputWatch, OutputsSnapshot};
+pub use output_watch::{OutputWatch, OutputsSnapshot, WatchedOutputs};
 pub use outputs::{
     LogicalGeometry, OutputDescription, OutputTransform, OutputsError, ScaleSource,
     enumerate_outputs,

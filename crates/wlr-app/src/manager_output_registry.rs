@@ -17,6 +17,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use wlr_control::protocol::{MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS, OutputInfo, PhysicalSize};
 
+use wlr_platform::WatchedOutputs;
+
 use crate::config::{OUTPUTS_FILE, Store, VersionedState};
 
 /// Current schema for the saved monitor registry.
@@ -187,6 +189,20 @@ impl OutputRegistry {
     }
 }
 
+/// Whether a display process launched now can show anything, as the watch last
+/// reported (decision `manager/compositor-loss-is-a-restart`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Display {
+    /// Nothing says it cannot; also without a watch.
+    #[default]
+    Usable,
+    /// The compositor is starting again: every launch waits for it.
+    CompositorAway,
+    /// The session ended. Nothing restarts by itself any more; a command of
+    /// the user is still tried, a later session may own the display's name.
+    SessionOver,
+}
+
 /// Where the manager learns outputs: the live watch when the window system
 /// has one, else one-shot enumerations handed over by other threads
 /// (`list-outputs` answers, the start-up enumeration).
@@ -198,6 +214,7 @@ pub(crate) struct OutputSource {
     pub(crate) watch_snapshot: Option<wlr_platform::OutputsSnapshot>,
     /// Revision of the last watch snapshot taken.
     pub(crate) watch_revision: u64,
+    pub(crate) display: Display,
     pub(crate) offered: OutputOffer,
     /// Observations can be saved once the persistent registry has been loaded.
     registry_loaded: bool,
@@ -339,13 +356,20 @@ impl super::Server {
             && snapshot.revision != self.output_source.watch_revision
         {
             self.output_source.watch_revision = snapshot.revision;
+            self.output_source.display = match &snapshot.outputs {
+                WatchedOutputs::CompositorLost => Display::CompositorAway,
+                WatchedOutputs::SessionOver => Display::SessionOver,
+                WatchedOutputs::Unknown | WatchedOutputs::Connected(_) => Display::Usable,
+            };
             match snapshot.outputs {
-                Some(outputs) => {
+                WatchedOutputs::Connected(outputs) => {
                     let outputs: Vec<OutputInfo> =
                         outputs.into_iter().map(crate::outputs::info).collect();
                     changed |= self.seen_outputs.observe(&outputs, true);
                 }
-                None => self.seen_outputs.lost(),
+                WatchedOutputs::Unknown
+                | WatchedOutputs::CompositorLost
+                | WatchedOutputs::SessionOver => self.seen_outputs.lost(),
             }
         }
         if let Some(outputs) = self.output_source.offered.take() {

@@ -1232,7 +1232,7 @@ Outputs с одинаковыми обоями manager может показыв
   | `observation-failed` | Manager потерял канал управления работающего процесса показа | `recovery`, `last_failure` |
   | `cleanup-unconfirmed` | Освобождение ресурсов процесса показа (выход, область, поверхности) не подтверждено. Новый запуск ждёт снятия требования восстановления | `recovery`, `last_failure` |
   | `previous-manager-unconfirmed` | Очистка прежнего manager не подтверждена (и `previous_owner_unconfirmed`) | `recovery` |
-  | `restart-exhausted` | Автоматический перезапуск упавшего процесса остановлен пределом (`restart.state: exhausted`) | `recovery` |
+  | `restart-exhausted` | Автоматический перезапуск остановлен пределом: процесс падал или терял compositor (`restart.state: exhausted` у общего процесса) | `recovery` |
   | `restart-blocked` | Процесс падает до первого кадра, перезапуск повторил бы сбой (`restart.state: blocked`, или заблокированный автоперезапуск отдельного output, в том числе после единственной попытки при сбое после снятия прежних обоев): устранить причину и `recover` | `recovery` |
   | `audio-disabled-after-failures` | Звук обоев отказал слишком часто; картинка идёт без звука до apply, start, recover, других обоев или `set-wallpaper-audio`. Предупреждение: стадия не меняется, `wallpapers[].sound.state` — `disabled`. Код виден у каждого output с этими обоями | `last_failure`, `restart.reason` |
   | `audio-failed` | Звук отказал, и процесс показа без него продолжить не смог | `recovery`, `last_failure`, `restart.reason` |

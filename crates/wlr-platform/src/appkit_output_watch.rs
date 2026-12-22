@@ -24,7 +24,7 @@ use objc2_core_graphics::{
 };
 
 use crate::{
-    OutputsError, OutputsSnapshot, appkit, appkit_screen,
+    OutputsError, OutputsSnapshot, WatchedOutputs, appkit, appkit_screen,
     output_watch_rules::{self, RefreshGate},
 };
 
@@ -101,7 +101,7 @@ impl Drop for OutputWatch {
         self.shared.stopped.store(true, Ordering::Release);
         output_watch_rules::publish(
             &mut self.shared.latest.lock().expect("output snapshot poisoned"),
-            None,
+            WatchedOutputs::Unknown,
         );
 
         if let Some(mtm) = MainThreadMarker::new() {
@@ -174,7 +174,7 @@ impl Shared {
             let mut latest = self.latest.lock().expect("output snapshot poisoned");
             // Drop can clear the snapshot while AppKit is reading screens.
             !self.stopped.load(Ordering::Acquire)
-                && output_watch_rules::publish(&mut latest, Some(outputs))
+                && output_watch_rules::publish(&mut latest, WatchedOutputs::Connected(outputs))
         };
         if changed && let Some(wake) = &self.wake {
             wake.wake_by_ref();

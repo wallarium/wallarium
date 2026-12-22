@@ -40,7 +40,7 @@ pub fn what(key: ErrorKey) -> &'static str {
             "The wallpaper failed before showing its first frame; a restart would fail the same way."
         ),
         ErrorKey::RestartExhausted => {
-            tr!("The wallpaper kept crashing, so automatic restart stopped.")
+            tr!("The wallpaper or the desktop kept crashing, so automatic restart stopped.")
         }
         ErrorKey::CleanupUnconfirmed => {
             tr!(

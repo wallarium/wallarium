@@ -1436,6 +1436,9 @@ impl Server {
                 episode.phase = RetryPhase::Blocked("explicit Start/recover required".into());
             }
         }
+        let compositor_lost = proofs
+            .iter()
+            .any(|proof| self.recovery.generations[&proof.request].compositor_lost);
         let mut history = self
             .recovery
             .history_value(&name)
@@ -1497,6 +1500,9 @@ impl Server {
                 |failure| failure.code.clone(),
             );
             self.state.failed(&name, code, &diagnostic)?;
+            if compositor_lost && self.recovery.exhausted(&name) {
+                self.give_up_after_compositor_loss(&name)?;
+            }
         }
         // Independent quiesce commits these receipts in the certificate save.
         // Until then the original Store still marks this epoch as active.
@@ -1532,6 +1538,29 @@ impl Server {
             self.recovery.generations.remove(&proof.request);
             self.release_quarantined_worker(proof.request);
         }
+        Ok(())
+    }
+    /// The restart of independent `name` stopped at its limit with a lost
+    /// compositor. A crashed process has recorded its recovery requirement
+    /// at its exit; a lost compositor is one only now.
+    fn give_up_after_compositor_loss(&mut self, name: &str) -> Result<()> {
+        let (failures, window) = self.recovery.episodes.get(name).map_or((0, 0), |episode| {
+            (episode.budget.failures, episode.budget.recent.len())
+        });
+        let reason = format!(
+            "automatic restart stopped: the wallpaper process lost its compositor again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
+        );
+        journal(&format!("manager output {name}: {reason}"));
+        self.state.cleanup_refused(
+            name,
+            wlr_control::protocol::ProblemCode::RestartExhausted,
+            &reason,
+        )?;
+        self.fail_transaction(
+            &rejection::Subject::Output(name.to_owned()),
+            wlr_control::protocol::RejectedCode::RecoveryRequired,
+            &reason,
+        );
         Ok(())
     }
     /// Retires a proven-extinct candidate or superseded generation
@@ -1842,8 +1871,20 @@ impl Server {
         if let Some((request, error)) = settle_failure {
             return Err(self.fail_removal_scope(request, error));
         }
+        // A generation that lost its compositor is a failure only of an owner
+        // that restarts; one already stopped or superseded just retires.
+        let restarting: BTreeSet<String> = self
+            .recovery
+            .episodes
+            .iter()
+            .filter(|(_, episode)| episode.retry_pending())
+            .map(|(name, _)| name.clone())
+            .collect();
         let has_restart_episode = |generation: &Generation| {
-            generation.role == Role::Ordinary && (shutdown.is_some() || !generation.compositor_lost)
+            generation.role == Role::Ordinary
+                && (shutdown.is_some()
+                    || !generation.compositor_lost
+                    || restarting.contains(&generation.output))
         };
         let names: BTreeSet<_> = self
             .recovery
@@ -1884,8 +1925,7 @@ impl Server {
             }
             self.consume_scope_extinction(name, proofs, now)?;
         }
-        // Compositor loss uses the same ownership proof as a detached
-        // generation without creating a wallpaper restart episode.
+        // The others need the same ownership proof, but leave no failure.
         let mut detached = Vec::new();
         for generation in self.recovery.generations.values().filter(|generation| {
             generation.closed && generation.scope.is_some() && !has_restart_episode(generation)
@@ -1970,7 +2010,13 @@ impl Server {
     /// backoff): that one is a debt to the user, so an unrecovered
     /// `last_error` does not hold it back, and a launch that fails ends its
     /// change `failed`.
+    ///
+    /// Without a compositor none runs: the output watch wakes the loop once
+    /// one answers (decision `manager/compositor-loss-is-a-restart`).
     pub(super) fn restart_automatically(&mut self, now: Instant) -> Result<()> {
+        if self.output_source.display != super::output_registry::Display::Usable {
+            return Ok(());
+        }
         let ready = self.recovery_assignments(now);
         for assignment in ready {
             let name = assignment.output.clone();
@@ -2017,26 +2063,21 @@ impl Server {
         }
         // Existing spawn registration/admission is reused. Content or
         // admission failures are deterministic for this input: do not loop.
-        match self.spawn(assignment, ticket) {
-            Ok(worker) => {
-                self.candidates.insert(name, worker);
-            }
-            Err(error) => {
-                let reason = bounded(&error);
-                self.fail_transaction(
-                    &rejection::Subject::Output(name.clone()),
-                    wlr_control::protocol::RejectedCode::ActivationFailed,
-                    &reason,
-                );
-                self.state.cancel(&name);
-                self.recovery.block(&name, &reason);
-                self.state.cleanup_refused(
-                    &name,
-                    wlr_control::protocol::ProblemCode::RestartBlocked,
-                    &reason,
-                )?;
-                self.persist(None, self.runtime_active())?;
-            }
+        if let Err(error) = self.spawn_output_candidate(assignment, ticket) {
+            let reason = bounded(&error);
+            self.fail_transaction(
+                &rejection::Subject::Output(name.clone()),
+                wlr_control::protocol::RejectedCode::ActivationFailed,
+                &reason,
+            );
+            self.state.cancel(&name);
+            self.recovery.block(&name, &reason);
+            self.state.cleanup_refused(
+                &name,
+                wlr_control::protocol::ProblemCode::RestartBlocked,
+                &reason,
+            )?;
+            self.persist(None, self.runtime_active())?;
         }
         Ok(())
     }
