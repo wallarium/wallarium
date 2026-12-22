@@ -63,9 +63,11 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # prebuilt release
 `packaging/aur/wallarium-git` builds the latest `main` from source instead. Web wallpapers additionally need
 `wallarium-cef135-bin` (the CEF browser runtime).
 
-**Any other distribution.** Download `wallarium-0.0.4-x86_64-linux.tar.zst` from the
+**Ubuntu 24.04+, Debian 13+, Fedora and others with glibc 2.39 or newer.** Download `wallarium-0.0.4-x86_64-linux.tar.zst` from the
 [latest release](https://github.com/wallarium/wallarium/releases/latest), unpack it and run the
-installer. It installs into your home directory and needs no root:
+installer. It installs into your home directory and needs no root. The 0.0.4 archive itself is an
+exception: it needs glibc 2.44 and starts only on Arch; until the next release,
+[build from source](#building-from-source) on the others.
 
 ```sh
 tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
@@ -89,12 +91,15 @@ Full instructions, including the optional web-wallpaper runtime and uninstalling
 
 ## Requirements
 
-- **Linux on x86-64** with a Vulkan driver (Mesa for Intel and AMD, or the NVIDIA driver).
+- **Linux on x86-64** with a Vulkan driver (Mesa for Intel and AMD, or the NVIDIA driver). The
+  release archive needs **glibc 2.39 or newer**: Ubuntu 24.04+, Debian 13+, current Fedora or Arch
+  (the 0.0.4 archive needs glibc 2.44).
 - **A Wayland compositor with layer-shell:** niri (tested daily), Hyprland, Sway, KDE Plasma and
   other wlroots compositors (see [desktop support](#what-works)). GNOME (Mutter) has no layer-shell,
   so Wallarium cannot draw the background there.
 - **systemd** user session (the engine runs as a user service).
-- **FFmpeg** (`ffmpeg`, `ffprobe`) for video wallpapers and scene sound;
+- **FFmpeg** (`ffmpeg`, `ffprobe`) for video wallpapers and scene sound; hardware
+  video decoding works with FFmpeg 6 to 9;
   **PulseAudio** or **PipeWire** (with its PulseAudio server) for sound.
 - **bubblewrap** for the sandboxes.
 - **Wallpaper Engine on Steam.** Wallarium reads your Workshop subscriptions and the shared

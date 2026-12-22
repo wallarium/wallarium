@@ -17,7 +17,7 @@ cd wallarium-0.0.4-x86_64-linux
 ```
 
 `install.sh` сначала проверяет зависимости и перечисляет все недостающие сразу:
-python3 (сам установщик), загрузчик Vulkan `libvulkan.so.1` и драйвер, `libpulse.so.0`,
+glibc 2.39 или новее, python3 (сам установщик), загрузчик Vulkan `libvulkan.so.1` и драйвер, `libpulse.so.0`,
 `/usr/bin/ffmpeg` и `/usr/bin/ffprobe`, `/usr/bin/bwrap` (bubblewrap), `/usr/bin/timeout`,
 работающий `systemctl --user`, cgroup v2. Без Web-обоев не нужны `curl`/`wget` и `bzip2`.
 Затем он:
@@ -73,19 +73,25 @@ python3 (сам установщик), загрузчик Vulkan `libvulkan.so.1
 
 ## Сборка архива
 
-Пути сборочной машины не должны попасть в бинари, поэтому release собирается с
-переназначением путей: checkout, `~/.cargo` и исходники стандартной библиотеки из rustup
-(их пути попадают в места паник обобщённого кода std). `RUSTFLAGS` заменяет
-`.cargo/config.toml`, поэтому frame pointers указываются явно:
+Одна команда из репозитория; на машине нужны `podman`, `python3`, `zstd` и `strip`:
 
 ```sh
-sysroot=$(rustc --print sysroot); commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
-export RUSTFLAGS="-C force-frame-pointers=yes --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/wallarium --remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit"
-export CFLAGS="-ffile-prefix-map=$HOME/.cargo=/cargo -ffile-prefix-map=$PWD=/wallarium" CXXFLAGS="$CFLAGS"
-cargo build --release --locked --workspace --bins
-tools/package.py release-archive --target-dir target/release --out-dir dist-out
+tools/heavy.sh --exclusive packaging/linux/build-archive.sh
 tools/package.py aur-bin-update --archive dist-out/wallarium-0.0.4-x86_64-linux.tar.zst
 ```
+
+`build-archive.sh` собирает бинари в контейнере Ubuntu 24.04 (`build/Containerfile`): образ, пакеты,
+Rust и заголовки FFmpeg закреплены, поэтому один и тот же коммит даёт одинаковые бинари. Checkout
+смонтирован в `/src`, и пути сборочной машины в бинари не попадают. Сборка лежит в
+`target/portable`, архив — в `dist-out/`; остальные аргументы передаются `release-archive`.
+
+Два обещания архива заданы константами `tools/package_release.py` и проверяются в каждом бинаре:
+
+- `GLIBC_FLOOR` — самая старая glibc, с которой архив запускается (2.39, как в образе). Бинарь,
+  который требует более новую версию символа, отклоняется; `install.sh` сверяет с ней систему.
+- `AVCODEC_MAJORS` — старшие версии libavcodec, с которыми работает `wlr-video-hwdec`. Он загружает
+  системный FFmpeg при запуске и содержит по копии шима на каждую версию. Новая старшая версия
+  FFmpeg добавляется строкой в `Containerfile` и в эту константу.
 
 `release-archive` берёт семь бинарей (`strip --strip-debug`), шаблоны systemd, данные GUI,
 уведомления о лицензиях, `LICENSE`, `THIRD-PARTY-NOTICES.md`, `install.sh` и

@@ -1,4 +1,5 @@
 target/
+/dist-out/
 /.local/
 /artifacts/
 __pycache__/

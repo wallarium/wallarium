@@ -8,7 +8,7 @@ your session and removing it. For what you need first, see
 
 - [Before you start](#before-you-start)
 - [Arch Linux (AUR)](#arch-linux-aur)
-- [Release archive (any distribution)](#release-archive-any-distribution)
+- [Release archive (Ubuntu, Debian, Fedora, Arch)](#release-archive-ubuntu-debian-fedora-arch)
 - [Web wallpapers: the CEF runtime](#web-wallpapers-the-cef-runtime)
 - [First run](#first-run)
 - [Start with your session](#start-with-your-session)
@@ -32,7 +32,7 @@ your session and removing it. For what you need first, see
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, a Vulkan driver (`vulkan-intel`, `vulkan-radeon` or `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (the AUR package pulls these in) |
    | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg` (RPM Fusion), `bubblewrap`, `pulseaudio-libs` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free`, or `ffmpeg` from RPM Fusion for H.264 and HEVC, `bubblewrap`, `pulseaudio-libs` |
 
    Wallarium looks for `ffmpeg`, `ffprobe` and `bwrap` only in system directories (`/usr/bin` and
    similar), owned by root. A copy in your home directory is not used.
@@ -59,7 +59,21 @@ dependency; install it if you want web wallpapers.
 
 Continue with [First run](#first-run).
 
-## Release archive (any distribution)
+## Release archive (Ubuntu, Debian, Fedora, Arch)
+
+The archive runs on x86-64 distributions with **glibc 2.39 or newer**: Ubuntu 24.04 and later,
+Debian 13 and later, current Fedora and Arch, and what is based on them. `getconf GNU_LIBC_VERSION`
+prints your version; the installer checks it too. It does not run on Debian 12, Ubuntu 22.04 or
+musl distributions such as Alpine; on older glibc systems
+[build from source](../../README.md#building-from-source).
+
+> **Version 0.0.4 is an exception.** Its archive was built on Arch and needs glibc 2.44, so it does
+> not start on Ubuntu, Debian or Fedora. The requirement above holds for later releases. Until
+> then, build from source there.
+
+Hardware video decoding uses the FFmpeg libraries of your distribution: FFmpeg 6, 7, 8 and 9 are
+supported, and the `ffmpeg` package brings them. With another FFmpeg version videos still play,
+decoded on the CPU.
 
 Download `wallarium-0.0.4-x86_64-linux.tar.zst` and the `.sha256` file next to it from the
 [releases page](https://github.com/wallarium/wallarium/releases/latest). Then:

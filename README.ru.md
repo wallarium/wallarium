@@ -65,9 +65,11 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # готовая сб�
 Рецепт `packaging/aur/wallarium-git` вместо этого собирает свежий `main` из исходников. Для веб-обоев
 дополнительно нужен `wallarium-cef135-bin` (браузерная среда CEF).
 
-**Любой другой дистрибутив.** Скачайте `wallarium-0.0.4-x86_64-linux.tar.zst` со страницы
+**Ubuntu 24.04+, Debian 13+, Fedora и другие дистрибутивы с glibc 2.39 или новее.** Скачайте `wallarium-0.0.4-x86_64-linux.tar.zst` со страницы
 [последнего выпуска](https://github.com/wallarium/wallarium/releases/latest), распакуйте и
-запустите установщик. Он ставит всё в домашний каталог, права root не нужны:
+запустите установщик. Он ставит всё в домашний каталог, права root не нужны. Сам архив 0.0.4 —
+исключение: ему нужна glibc 2.44, и запускается он только на Arch; до следующего выпуска на
+остальных дистрибутивах [соберите программу из исходников](#сборка-из-исходников).
 
 ```sh
 tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
@@ -91,12 +93,15 @@ cd wallarium-0.0.4-x86_64-linux
 
 ## Требования
 
-- **Linux на x86-64** с драйвером Vulkan (Mesa для Intel и AMD или драйвер NVIDIA).
+- **Linux на x86-64** с драйвером Vulkan (Mesa для Intel и AMD или драйвер NVIDIA). Архиву выпуска
+  нужна **glibc 2.39 или новее**: Ubuntu 24.04+, Debian 13+, актуальные Fedora или Arch (архиву
+  0.0.4 — glibc 2.44).
 - **Wayland-композитор с layer-shell:** niri (проверяется ежедневно), Hyprland, Sway, KDE Plasma и
   другие композиторы на wlroots (см. [поддержку рабочих столов](#что-работает)). В GNOME (Mutter)
   layer-shell нет, поэтому Wallarium не может рисовать там фон рабочего стола.
 - Пользовательский сеанс **systemd** (движок работает как пользовательская служба).
-- **FFmpeg** (`ffmpeg`, `ffprobe`) для видеообоев и звука сцен;
+- **FFmpeg** (`ffmpeg`, `ffprobe`) для видеообоев и звука сцен; аппаратное декодирование
+  видео работает с FFmpeg версий 6–9;
   **PulseAudio** или **PipeWire** (с его сервером PulseAudio) для звука.
 - **bubblewrap** для песочниц.
 - **Wallpaper Engine в Steam.** Wallarium читает ваши подписки Мастерской и общий каталог

@@ -8,7 +8,7 @@
 
 - [Перед началом](#перед-началом)
 - [Arch Linux (AUR)](#arch-linux-aur)
-- [Архив релиза (любой дистрибутив)](#архив-релиза-любой-дистрибутив)
+- [Архив релиза (Ubuntu, Debian, Fedora, Arch)](#архив-релиза-ubuntu-debian-fedora-arch)
 - [Веб-обои: среда CEF](#веб-обои-среда-cef)
 - [Первый запуск](#первый-запуск)
 - [Запуск вместе с сеансом](#запуск-вместе-с-сеансом)
@@ -33,7 +33,7 @@
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, драйвер Vulkan (`vulkan-intel`, `vulkan-radeon` или `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (пакет из AUR подтягивает их сам) |
    | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg` (RPM Fusion), `bubblewrap`, `pulseaudio-libs` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` или `ffmpeg` из RPM Fusion для H.264 и HEVC, `bubblewrap`, `pulseaudio-libs` |
 
    Wallarium ищет `ffmpeg`, `ffprobe` и `bwrap` только в системных каталогах (`/usr/bin` и
    подобных), и владельцем файлов должен быть root. Копия в домашнем каталоге не используется.
@@ -60,7 +60,21 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 
 Дальше — [Первый запуск](#первый-запуск).
 
-## Архив релиза (любой дистрибутив)
+## Архив релиза (Ubuntu, Debian, Fedora, Arch)
+
+Архив работает на дистрибутивах x86-64 с **glibc 2.39 или новее**: Ubuntu 24.04 и новее, Debian 13
+и новее, актуальные Fedora и Arch и основанные на них. Свою версию покажет
+`getconf GNU_LIBC_VERSION`; установщик её тоже проверяет. На Debian 12, Ubuntu 22.04 и
+дистрибутивах с musl, например Alpine, архив не работает; на системах со старой glibc
+[соберите программу из исходников](../../../README.ru.md#сборка-из-исходников).
+
+> **Версия 0.0.4 — исключение.** Её архив собран на Arch и требует glibc 2.44, поэтому на Ubuntu,
+> Debian и Fedora он не запускается. Требование выше относится к следующим выпускам. До них
+> на этих дистрибутивах собирайте программу из исходников.
+
+Аппаратное декодирование видео использует библиотеки FFmpeg вашего дистрибутива: поддерживаются
+FFmpeg 6, 7, 8 и 9, они ставятся вместе с пакетом `ffmpeg`. С другой версией FFmpeg видео тоже
+показывается, но декодируется на процессоре.
 
 Скачайте `wallarium-0.0.4-x86_64-linux.tar.zst` и лежащий рядом файл `.sha256` со
 [страницы выпусков](https://github.com/wallarium/wallarium/releases/latest). Затем:
