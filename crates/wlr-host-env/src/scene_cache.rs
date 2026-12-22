@@ -69,6 +69,8 @@ pub enum CacheKind {
     ShaderResults,
     /// Compiled GPU pipelines, an entry per shader pair.
     GpuPipelines,
+    /// Decoded RGBA pixels of one embedded PNG or JPEG.
+    DecodedTextures,
 }
 
 impl CacheKind {
@@ -78,6 +80,7 @@ impl CacheKind {
         match self {
             Self::ShaderResults => "shader-results",
             Self::GpuPipelines => "gpu-pipelines",
+            Self::DecodedTextures => "decoded-textures",
         }
     }
 
@@ -85,6 +88,7 @@ impl CacheKind {
         match self {
             Self::ShaderResults => 1,
             Self::GpuPipelines => 2,
+            Self::DecodedTextures => 3,
         }
     }
 
@@ -101,6 +105,13 @@ impl CacheKind {
                 entry_bytes: 8 << 20,
                 total_bytes: 64 << 20,
                 entries: 4096,
+            },
+            // An entry is one image, which the content limits bound at 128 MiB;
+            // the total holds fifteen 3840x2160 images.
+            Self::DecodedTextures => Caps {
+                entry_bytes: 128 << 20,
+                total_bytes: 512 << 20,
+                entries: 1024,
             },
         }
     }
@@ -296,12 +307,14 @@ impl DiskCache {
     /// [`CacheError::Io`] when the file system refuses a read or removal.
     pub fn get(&self, key: &CacheKey) -> Result<Lookup, CacheError> {
         let name = key.file_name();
-        let lookup = imp::read(&self.dir, &name, self.kind.caps().entry_bytes)
+        let lookup = imp::open(&self.dir, &name, self.kind.caps().entry_bytes)
             .map_err(|source| self.io("reading", &name, source))?;
         let rejection = match lookup {
-            Read::Missing => return Ok(Lookup::Miss),
-            Read::Refused(rejection) => rejection,
-            Read::Bytes { file, bytes } => match check(self.kind, key, bytes) {
+            Opened::Missing => return Ok(Lookup::Miss),
+            Opened::Refused(rejection) => rejection,
+            Opened::Entry { file, bytes } => match read_body(&file, bytes, self.kind, key)
+                .map_err(|source| self.io("reading", &name, source))?
+            {
                 Ok(body) => {
                     // Least recently used is judged by modification time. On
                     // media that refuse the update (read-only, EPERM) the
@@ -408,10 +421,14 @@ fn to_remove(listed: Vec<Listed>, caps: Caps, now: SystemTime) -> Vec<String> {
     not(unix),
     expect(dead_code, reason = "only Unix opens a cache directory")
 )]
-enum Read {
+enum Opened {
     Missing,
     Refused(Rejection),
-    Bytes { file: std::fs::File, bytes: Vec<u8> },
+    /// A regular file of `bytes` within the entry cap.
+    Entry {
+        file: std::fs::File,
+        bytes: u64,
+    },
 }
 
 fn header(kind: CacheKind, key: &CacheKey, body: &[u8]) -> [u8; HEADER_BYTES] {
@@ -432,11 +449,62 @@ fn header(kind: CacheKind, key: &CacheKey, body: &[u8]) -> [u8; HEADER_BYTES] {
     header
 }
 
-/// The body of `bytes` when the header matches `kind` and `key` exactly.
-fn check(kind: CacheKind, key: &CacheKey, mut bytes: Vec<u8>) -> Result<Vec<u8>, Rejection> {
-    let Some((header, body)) = bytes.split_first_chunk::<HEADER_BYTES>() else {
-        return Err(Rejection::Truncated);
+/// Read size of a body: each piece is hashed while it is still in the CPU cache.
+const READ_CHUNK: u64 = 128 << 10;
+
+/// The body of an entry of `bytes`, when the header matches `kind` and `key`
+/// and the body its length and hash. The header is checked before the body is
+/// allocated.
+fn read_body(
+    mut file: &std::fs::File,
+    bytes: u64,
+    kind: CacheKind,
+    key: &CacheKey,
+) -> std::io::Result<Result<Vec<u8>, Rejection>> {
+    use std::io::Read as _;
+
+    let Some(length) = bytes.checked_sub(HEADER_BYTES as u64) else {
+        return Ok(Err(Rejection::Truncated));
     };
+    let mut header = [0; HEADER_BYTES];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Ok(Err(Rejection::Truncated));
+        }
+        Err(error) => return Err(error),
+    }
+    let hash = match check(&header, length, kind, key) {
+        Ok(hash) => hash,
+        Err(rejection) => return Ok(Err(rejection)),
+    };
+    let length = usize::try_from(length).expect("a size within the entry cap fits in usize");
+    let mut body = Vec::with_capacity(length);
+    let mut actual = Sha256::new();
+    while body.len() < length {
+        let start = body.len();
+        file.take(READ_CHUNK.min((length - start) as u64))
+            .read_to_end(&mut body)?;
+        if body.len() == start {
+            // A renamed entry is never written again, but the file shrank.
+            return Ok(Err(Rejection::Truncated));
+        }
+        actual.update(&body[start..]);
+    }
+    if actual.finalize().as_slice() != hash {
+        return Ok(Err(Rejection::BodyHash));
+    }
+    Ok(Ok(body))
+}
+
+/// The body hash in `header`, when the rest of it matches `kind`, `key` and a
+/// body of `actual` bytes.
+fn check(
+    header: &[u8; HEADER_BYTES],
+    actual: u64,
+    kind: CacheKind,
+    key: &CacheKey,
+) -> Result<[u8; 32], Rejection> {
     let (magic, rest) = header.split_first_chunk::<4>().expect("header holds magic");
     let (version, rest) = rest.split_first_chunk::<4>().expect("header holds version");
     let (tag, rest) = rest.split_first_chunk::<1>().expect("header holds kind");
@@ -456,25 +524,20 @@ fn check(kind: CacheKind, key: &CacheKey, mut bytes: Vec<u8>) -> Result<Vec<u8>,
         return Err(Rejection::Key);
     }
     let declared = u64::from_le_bytes(*length);
-    let actual = body.len() as u64;
     if actual < declared {
         return Err(Rejection::Truncated);
     }
     if actual > declared {
         return Err(Rejection::Length);
     }
-    if Sha256::digest(body).as_slice() != hash {
-        return Err(Rejection::BodyHash);
-    }
-    bytes.drain(..HEADER_BYTES);
-    Ok(bytes)
+    Ok(*hash.first_chunk().expect("header ends with the body hash"))
 }
 
 #[cfg(unix)]
 mod imp {
     use std::{
         fs::File,
-        io::{Read as _, Write as _},
+        io::Write as _,
         path::Path,
         sync::atomic::{AtomicU64, Ordering},
         time::{Duration, SystemTime},
@@ -485,7 +548,7 @@ mod imp {
         io::Errno,
     };
 
-    use super::{CacheError, ENTRY_SUFFIX, FileKind, HEADER_BYTES, Listed, Read, Rejection};
+    use super::{CacheError, ENTRY_SUFFIX, FileKind, HEADER_BYTES, Listed, Opened, Rejection};
     use crate::user_dirs;
 
     /// Prefix of temporary files; it never ends in the entry suffix.
@@ -506,31 +569,24 @@ mod imp {
         }
     }
 
-    pub(super) fn read(dir: &File, name: &str, entry_bytes: u64) -> std::io::Result<Read> {
+    pub(super) fn open(dir: &File, name: &str, entry_bytes: u64) -> std::io::Result<Opened> {
         let file = match open_entry(dir, name) {
             Ok(Some(file)) => file,
-            Ok(None) => return Ok(Read::Missing),
+            Ok(None) => return Ok(Opened::Missing),
             // A symlink under the name (ELOOP; EMLINK on some BSDs).
-            Err(Errno::LOOP | Errno::MLINK) => return Ok(Read::Refused(Rejection::NotRegular)),
+            Err(Errno::LOOP | Errno::MLINK) => return Ok(Opened::Refused(Rejection::NotRegular)),
             Err(error) => return Err(error.into()),
         };
         let metadata = file.metadata()?;
         if !metadata.is_file() {
-            return Ok(Read::Refused(Rejection::NotRegular));
+            return Ok(Opened::Refused(Rejection::NotRegular));
         }
         // The size is checked before anything is allocated.
         let size = metadata.len();
         if size > HEADER_BYTES as u64 + entry_bytes {
-            return Ok(Read::Refused(Rejection::TooLarge { bytes: size }));
+            return Ok(Opened::Refused(Rejection::TooLarge { bytes: size }));
         }
-        let mut bytes = Vec::with_capacity(
-            usize::try_from(size).expect("a size within the entry cap fits in usize"),
-        );
-        // A renamed entry is never written again; should the file change
-        // anyway, the header check sees the length it really has (one byte
-        // past the size at most).
-        (&file).take(size + 1).read_to_end(&mut bytes)?;
-        Ok(Read::Bytes { file, bytes })
+        Ok(Opened::Entry { file, bytes: size })
     }
 
     pub(super) fn remove(dir: &File, name: &str) -> std::io::Result<()> {
@@ -631,7 +687,7 @@ mod imp {
 mod imp {
     use std::{fs::File, path::Path};
 
-    use super::{CacheError, HEADER_BYTES, Listed, Read};
+    use super::{CacheError, HEADER_BYTES, Listed, Opened};
     use crate::SysError;
 
     const UNSUPPORTED: &str = "the scene disk cache";
@@ -644,7 +700,7 @@ mod imp {
         std::io::Error::new(std::io::ErrorKind::Unsupported, UNSUPPORTED)
     }
 
-    pub(super) fn read(_: &File, _: &str, _: u64) -> std::io::Result<Read> {
+    pub(super) fn open(_: &File, _: &str, _: u64) -> std::io::Result<Opened> {
         Err(unsupported())
     }
 
@@ -1074,5 +1130,62 @@ mod tests {
             base.join("wallarium/scene-cache/shader-results")
         );
         assert!(cache.path.is_dir());
+    }
+
+    #[test]
+    fn a_body_of_several_reads_is_whole_and_checked_to_its_last_byte() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let cache =
+            DiskCache::open_at(root.path(), CacheKind::DecodedTextures).expect("cache directory");
+        let body: Vec<u8> = (0..3 * READ_CHUNK + 5).map(|at| (at % 251) as u8).collect();
+        let key = cache.key(ENGINE, b"pixels");
+        cache.put(&key, &body).expect("put");
+        let Lookup::Hit(read) = cache.get(&key).expect("get") else {
+            panic!("the stored body is a hit")
+        };
+        assert!(read == body);
+
+        let path = entry_path(&cache, &key);
+        let mut bytes = std::fs::read(&path).expect("entry");
+        *bytes.last_mut().expect("body") ^= 1;
+        std::fs::write(&path, bytes).expect("damaged entry");
+        assert_eq!(
+            cache.get(&key).expect("get"),
+            Lookup::Rejected(Rejection::BodyHash)
+        );
+    }
+
+    #[test]
+    fn large_entries_of_one_kind_do_not_evict_another() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let answers = cache(&root);
+        let answer = answers.key(ENGINE, b"request");
+        answers.put(&answer, b"shader answer").expect("put");
+        set_modified(&entry_path(&answers, &answer), 1);
+
+        let textures =
+            DiskCache::open_at(root.path(), CacheKind::DecodedTextures).expect("cache directory");
+        let total = CacheKind::DecodedTextures.caps().total_bytes;
+        // Sparse files stand for a full kind without writing it.
+        for index in 0..5u8 {
+            let key = textures.key(ENGINE, &[index]);
+            textures.put(&key, b"pixels").expect("put");
+            let path = entry_path(&textures, &key);
+            File::options()
+                .write(true)
+                .open(&path)
+                .expect("entry")
+                .set_len(total / 4)
+                .expect("sparse entry");
+            set_modified(&path, 10 + u64::from(index));
+        }
+        textures
+            .put(&textures.key(ENGINE, b"last"), b"pixels")
+            .expect("put");
+        assert!(names(&textures).len() < 6, "the full kind evicted its own");
+        assert_eq!(
+            answers.get(&answer).expect("get"),
+            Lookup::Hit(b"shader answer".to_vec())
+        );
     }
 }

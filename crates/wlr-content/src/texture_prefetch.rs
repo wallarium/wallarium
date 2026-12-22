@@ -15,6 +15,7 @@ use super::{
     read_mip_count,
 };
 use crate::assets::{Assets, Reader};
+use crate::decoded_images::{self, DecodedImages};
 use crate::load_trace::{self, Phase};
 use crate::{ContentError, DecodedImage, Limits};
 
@@ -322,11 +323,13 @@ impl<'src> JpegHeader<'src> {
 }
 
 struct MipZero {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     kind: u32,
     extent: [u32; 2],
     decode_peak: usize,
     limits: Limits,
+    /// The store of the loading thread, for the helper that decodes.
+    images: Option<Arc<dyn DecodedImages>>,
     #[cfg(test)]
     before_decode: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -428,11 +431,12 @@ impl MipZero {
             peak
         };
         Ok(Some(Self {
-            bytes,
+            bytes: Arc::new(bytes),
             kind,
             extent: mip.extent,
             decode_peak,
             limits,
+            images: decoded_images::active(),
             #[cfg(test)]
             before_decode: None,
         }))
@@ -452,6 +456,7 @@ impl MipZero {
                 self.extent,
                 "TEX mip zero",
                 self.limits,
+                self.images.as_deref(),
             )
             .ok()
         }))
@@ -996,11 +1001,19 @@ mod tests {
             false
         });
         let prefetched = memo.take(&payload, 2, limits, None).unwrap().unwrap();
-        let ordered = decode_embedded(&payload, 2, extent, "restart.tex", limits).unwrap();
+        let ordered = decode_embedded(
+            &Arc::new(payload.clone()),
+            2,
+            extent,
+            "restart.tex",
+            limits,
+            None,
+        )
+        .unwrap();
         assert_eq!(prefetched, ordered);
         assert_eq!(
             ordered,
-            decode_embedded(&baseline, 2, extent, "baseline.tex", limits).unwrap(),
+            decode_embedded(&Arc::new(baseline), 2, extent, "baseline.tex", limits, None).unwrap(),
             "the restart fixture decodes both blocks of the original image"
         );
     }
@@ -1171,11 +1184,12 @@ mod tests {
         static BUDGET: DecodeBudget = DecodeBudget::new(PREFETCH_BYTES);
         let limits = Limits::default();
         let mip = |bytes: &[u8]| MipZero {
-            bytes: bytes.to_vec(),
+            bytes: Arc::new(bytes.to_vec()),
             kind: 13,
             extent: [4, 4],
             decode_peak: 64,
             limits,
+            images: None,
             before_decode: None,
         };
         let plan = |payloads: &[&[u8]]| {
@@ -1235,11 +1249,12 @@ mod tests {
         let mut plan = TexturePlan::new(estimate + first_bytes.len() + second_bytes.len());
         plan.decode_budget = &BUDGET;
         let mip = |bytes: Vec<u8>| MipZero {
-            bytes,
+            bytes: Arc::new(bytes),
             kind: 13,
             extent: [16, 16],
             decode_peak: estimate,
             limits,
+            images: None,
             before_decode: None,
         };
         let first = plan.push(mip(first_bytes.clone())).unwrap();

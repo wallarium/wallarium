@@ -25,6 +25,12 @@ pub enum Phase {
     TexturePrefetchHit,
     TexturePrefetchWait,
     TexturePrefetchMiss,
+    /// Reading and verifying one decoded image from the disk cache.
+    TextureCacheRead,
+    TextureCacheHit,
+    TextureCacheMiss,
+    /// An entry the store or the length check refused.
+    TextureCacheReject,
     ShaderPrepare,
     ShaderCompile,
     ShaderCompileDedup,
@@ -52,7 +58,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 33] = [
         Self::Json,
         Self::PackageRead,
         Self::TextureDecode,
@@ -63,6 +69,10 @@ impl Phase {
         Self::TexturePrefetchHit,
         Self::TexturePrefetchWait,
         Self::TexturePrefetchMiss,
+        Self::TextureCacheRead,
+        Self::TextureCacheHit,
+        Self::TextureCacheMiss,
+        Self::TextureCacheReject,
         Self::ShaderPrepare,
         Self::ShaderCompile,
         Self::ShaderCompileDedup,
@@ -96,6 +106,10 @@ impl Phase {
             Self::TexturePrefetchHit => "texture-prefetch-hit",
             Self::TexturePrefetchWait => "texture-prefetch-wait",
             Self::TexturePrefetchMiss => "texture-prefetch-miss",
+            Self::TextureCacheRead => "texture-cache-read",
+            Self::TextureCacheHit => "texture-cache-hit",
+            Self::TextureCacheMiss => "texture-cache-miss",
+            Self::TextureCacheReject => "texture-cache-reject",
             Self::ShaderPrepare => "shader-prepare",
             Self::ShaderCompile => "shader-compile",
             Self::ShaderCompileDedup => "shader-compile-dedup",

@@ -14,6 +14,8 @@ pub use property_animation::{
 mod assets;
 mod audio_reactivity;
 pub use audio_reactivity::{AudioReactivity, AudioReader, audio_reactivity};
+mod decoded_images;
+pub use decoded_images::{DecodedImages, DecodedImagesGuard, EncodedImage, keep_decoded_images};
 mod frame;
 mod fs_beneath;
 mod lighting;

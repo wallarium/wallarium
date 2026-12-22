@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::sync::Arc;
 
 #[path = "texture_bc.rs"]
 pub(super) mod bc;
@@ -12,6 +13,7 @@ pub(crate) mod video;
 pub(crate) use gif::{decode_animated_texture, spritesheet_frame_seconds};
 
 use crate::assets::Reader;
+use crate::decoded_images::{self, DecodedImages, EncodedImage};
 use crate::load_trace::{self, Phase};
 use crate::{ContentError, DecodedImage, Limits, MaterialLevel, TexelLayout, invalid, unsupported};
 
@@ -1048,7 +1050,15 @@ fn decode_level(
     if embedded != u32::MAX {
         let extent = [mip_width, mip_height];
         let _trace = load_trace::span(Phase::TextureDecodeImage);
-        return decode_embedded(&bytes, embedded, extent, asset, limits);
+        let images = decoded_images::active();
+        return decode_embedded(
+            &Arc::new(bytes),
+            embedded,
+            extent,
+            asset,
+            limits,
+            images.as_deref(),
+        );
     }
     if let Some(format) = bc::Format::from_tex_id(format) {
         return bc::decode(&bytes, mip_width, mip_height, format, asset, limits);
@@ -1139,24 +1149,44 @@ thread_local! {
     static EMBEDDED_DECODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Decodes one embedded image, or takes its pixels from the host's `images`.
 fn decode_embedded(
+    bytes: &Arc<Vec<u8>>,
+    embedded: u32,
+    extent: [u32; 2],
+    asset: &str,
+    limits: Limits,
+    images: Option<&dyn DecodedImages>,
+) -> Result<DecodedImage, ContentError> {
+    let [width, height] = extent;
+    let image = EncodedImage {
+        bytes: Arc::clone(bytes),
+        kind: embedded,
+        extent,
+        limits,
+        pixel_bytes: rgba_len(width, height, asset, limits)?,
+    };
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba: decoded_images::pixels(images, &image, asset)?,
+    })
+}
+
+pub(crate) fn decode_pixels(
     bytes: &[u8],
     embedded: u32,
     extent: [u32; 2],
     asset: &str,
     limits: Limits,
-) -> Result<DecodedImage, ContentError> {
+) -> Result<Vec<u8>, ContentError> {
     #[cfg(test)]
     EMBEDDED_DECODE_CALLS.set(EMBEDDED_DECODE_CALLS.get() + 1);
     let decoded = embedded_reader(bytes, embedded, limits)
         .decode()
         .map_err(|e| invalid(asset, format!("image decode: {e}")))?;
     check_embedded_extent([decoded.width(), decoded.height()], extent, asset, limits)?;
-    Ok(DecodedImage {
-        width: extent[0],
-        height: extent[1],
-        rgba: decoded.into_rgba8().into_raw(),
-    })
+    Ok(decoded.into_rgba8().into_raw())
 }
 
 fn check_embedded_extent(

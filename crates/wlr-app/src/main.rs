@@ -17,6 +17,7 @@ mod control_transport;
     )
 )]
 mod gpu_policy;
+mod image_cache;
 mod inspect_json;
 mod live_properties;
 mod managed_audio;
@@ -952,12 +953,16 @@ fn run_wallpaper_group(
     } else {
         shared_host::single::EarlyGpu::inline(pipeline_store::open_user)
     };
-    // The disk cache of shader worker answers: this process owns it and its
-    // writer thread for its whole life. It needs the manager's identity of the
-    // installed worker; inspection writes none.
-    let shader_cache = shader_worker_identity
-        .filter(|_| command != "inspect")
-        .and_then(shader_cache::Disk::open_user);
+    // The disk caches of shader worker answers and decoded images: this process
+    // owns them and their writer threads for its whole life. Only a wallpaper the
+    // service shows uses them: the manager then states the identity of the
+    // installed worker, which the answers need. Inspection writes none.
+    let cache_identity = shader_worker_identity.filter(|_| command != "inspect");
+    let image_cache = cache_identity
+        .as_ref()
+        .and_then(|_| image_cache::ImageCache::open_user())
+        .map(std::sync::Arc::new);
+    let shader_cache = cache_identity.and_then(shader_cache::Disk::open_user);
     let scene_shader_worker = shader_worker
         .as_deref()
         .map(|path| shader_host::ShaderWorker {
@@ -969,6 +974,11 @@ fn run_wallpaper_group(
     let mut object_images = Vec::new();
     let mut scene = if metadata.kind() == wlr_content::ProjectKind::Scene {
         wlr_content::load_trace::mark("scene-load-begin");
+        let keep_images = wlr_content::keep_decoded_images(
+            image_cache
+                .clone()
+                .map(|images| images as std::sync::Arc<dyn wlr_content::DecodedImages>),
+        );
         let scene = if capture_text_snapshot {
             capture_text::load(
                 &resolved,
@@ -1076,6 +1086,7 @@ fn run_wallpaper_group(
             }
             .context("loading wallpaper scene")?
         };
+        drop(keep_images);
         wlr_content::load_trace::mark("scene-load-end");
         // Only the live script host writes a script-driven constant; any other
         // path would freeze it silently at its authored value (decision `scenescript/constant-script-scene-program`).
