@@ -380,7 +380,7 @@ mod tests {
     /// and finds out only while setting the hardware up. That refusal must be the
     /// codec's, so that the next interface is tried, not a decoding fault.
     #[test]
-    #[ignore = "requires FFmpeg and VA-API H.264 decode"]
+    #[ignore = "requires FFmpeg with libx264 and VA-API H.264 decode"]
     fn refused_hardware_setup_is_an_unsupported_codec() {
         let node = wlr_host_env::drm::select_render_node()
             .expect("selecting a DRM render node for the VA-API test")
