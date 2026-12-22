@@ -221,8 +221,8 @@ fn inline_presenter_cap_below_refresh_adds_timer_iterations() {
 fn inline_presenter_cap60_counts_callback_and_present_phases() {
     for refresh in [120.0, 144.0] {
         let display = SimDisplay::new(SimConfig {
-            // The idle callback can arrive before the divisor timer target or
-            // the exact cap's present floor, leaving one more wake for present.
+            // The idle callback can arrive before the divisor timer target,
+            // leaving one more wake for present.
             acquire_delay: Duration::from_millis(4),
             idle_callback: Some(Duration::from_millis(1)),
             ..display(refresh).config()
@@ -230,8 +230,6 @@ fn inline_presenter_cap60_counts_callback_and_present_phases() {
         let (stats, _) = measure_on(display, 60, crate::FpsMode::Cap, Inline);
         let frame_iterations = stats.loop_iterations - stats.non_frame_iterations;
         // Either edge can split a present from its iteration accounting.
-        // A trailing frame can also request and receive its callback before
-        // the window closes, so the three-phase upper bound has extra slack.
         let edge_slack = 2;
         let label = format!("{refresh} Hz cap60: {stats:?}");
         assert!(stats.presents >= 30, "too few sampled frames: {label}");
@@ -243,21 +241,12 @@ fn inline_presenter_cap60_counts_callback_and_present_phases() {
             stats.callbacks.abs_diff(stats.presents) <= edge_slack,
             "one callback receipt per present: {label}"
         );
-        if refresh == 120.0 {
-            assert!(
-                frame_iterations <= 2 * stats.presents + edge_slack,
-                "the divisor requests with present, at most two iterations per frame: {label}"
-            );
-        } else {
-            assert!(
-                frame_iterations > 2 * stats.presents + edge_slack,
-                "the exact cap can request, receive and present separately: {label}"
-            );
-            assert!(
-                frame_iterations <= 3 * stats.presents + edge_slack + 1,
-                "at most three frame iterations per present: {label}"
-            );
-        }
+        // The present floor allows for the acquire delay, so it adds no wake
+        // between the callback and the exact cap's present.
+        assert!(
+            frame_iterations <= 2 * stats.presents + edge_slack,
+            "at most two frame iterations per present: {label}"
+        );
     }
 }
 

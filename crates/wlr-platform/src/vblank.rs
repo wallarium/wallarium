@@ -205,9 +205,14 @@ pub(crate) struct VblankLock {
 }
 
 impl VblankLock {
-    /// Forgets everything: a new divisor, period or surface.
+    /// Forgets the vblank clock: a new divisor, period or surface. The time
+    /// from an attempt to its commit does not depend on that clock and stays.
     pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            work: self.work,
+            works: self.works,
+            ..Self::default()
+        };
     }
 
     pub(crate) fn has_plan(&self) -> bool {
@@ -260,6 +265,12 @@ impl VblankLock {
         let recent = &mut recent[..len];
         recent.sort_unstable();
         recent.get(len / 2).copied().unwrap_or_default()
+    }
+
+    /// Work every one of the last [`WORK`] frames needed; zero until there are
+    /// that many, so a slow first frame counts for nothing.
+    pub(crate) fn least_work(&self) -> Duration {
+        self.work.into_iter().min().unwrap_or_default()
     }
 
     /// The vblank the newest committed frame is, or will be, shown at: the

@@ -631,7 +631,8 @@ pub trait Presenter {
     ///
     /// Returning `true` allows [`Self::present`] to render before `commit_at`.
     /// If the frame is ready early, `present` waits until that instant before the
-    /// native commit. During the wait it may hold one acquired swapchain image
+    /// native present call. The platform has already subtracted the time that call
+    /// usually blocks before its commit. During the wait it may hold one acquired swapchain image
     /// and must hold no shared locks. A late frame commits as soon as it is ready.
     /// If the presentation gate closes or the cap tightens during the wait,
     /// return [`PresentOutcome::Skipped`].
@@ -1198,21 +1199,21 @@ pub(crate) fn complete_attempt<R: Presenter>(
     if outcome == PresentOutcome::SurfaceLost {
         return AttemptCompletion::SurfaceLost;
     }
-    let native_commit = if outcome == PresentOutcome::Presented {
-        renderer.last_submission_time()
-    } else {
-        None
-    };
-    let completed = Instant::now();
-    let cap_anchor = native_commit.unwrap_or_else(|| {
-        if outcome == PresentOutcome::Presented && schedule.holds_commit() {
-            // Fall back to the return time if a held presenter omitted its stamp.
-            completed
-        } else {
-            present_started
+    let returned = Instant::now();
+    let presented = outcome == PresentOutcome::Presented;
+    let native_commit = presented.then(|| renderer.last_submission_time()).flatten();
+    let (started, completed) = match schedule.commit_deadline() {
+        Some(deadline) if presented && schedule.holds_commit() => {
+            // The hold ended at the deadline, or at once for a frame ready later.
+            // The native present took the rest. A presenter that omitted its
+            // stamps counts as released and committed on return.
+            let commit = native_commit.unwrap_or(returned);
+            let ready = renderer.last_ready_time().unwrap_or(commit);
+            (ready.max(deadline).min(commit), commit)
         }
-    });
-    if schedule.completed(cap_anchor, completed, outcome) {
+        _ => (native_commit.unwrap_or(present_started), returned),
+    };
+    if schedule.completed(started, completed, outcome) {
         AttemptCompletion::Presented
     } else {
         AttemptCompletion::Retry
@@ -1614,6 +1615,59 @@ mod tests {
             next - Duration::from_nanos(1)
         ));
         assert!(attempt_due(&renderer, &schedule, true, next));
+    }
+
+    /// A held frame whose native present blocked before the commit.
+    struct BlockingPresenter {
+        ready: Instant,
+        committed: Instant,
+    }
+    impl Presenter for BlockingPresenter {
+        type Error = std::io::Error;
+        fn resize(&mut self, _: SurfaceSize) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn present(&mut self, _: Duration) -> Result<PresentOutcome, Self::Error> {
+            Ok(PresentOutcome::Presented)
+        }
+        fn last_ready_time(&self) -> Option<Instant> {
+            Some(self.ready)
+        }
+        fn last_submission_time(&self) -> Option<Instant> {
+            Some(self.committed)
+        }
+    }
+
+    #[test]
+    fn held_present_that_blocks_keeps_the_commit_interval() {
+        let refresh_mhz = Some(180_000);
+        let period = crate::schedule::refresh_period(refresh_mhz).unwrap();
+        let blocked = Duration::from_millis(5);
+        // Far enough back that every commit precedes the return stamp.
+        let start = Instant::now() - Duration::from_secs(1);
+        let mut schedule = Schedule::new(start, 60);
+        schedule.set_period(Some(period));
+        schedule.set_pacing(
+            crate::schedule::pacing(60, FpsMode::Cap, refresh_mhz, None),
+            true,
+        );
+        schedule.held_commit = true;
+        let mut commits = Vec::new();
+        for _ in 0..20 {
+            let release = schedule.commit_deadline().unwrap();
+            let renderer = BlockingPresenter {
+                ready: release - Duration::from_millis(1),
+                committed: release + blocked,
+            };
+            assert_eq!(
+                complete_attempt(&renderer, &mut schedule, PresentOutcome::Presented, release),
+                AttemptCompletion::Presented,
+            );
+            commits.push(renderer.committed);
+        }
+        for pair in commits[10..].windows(2) {
+            assert_eq!(pair[1] - pair[0], period * 3);
+        }
     }
 
     #[test]

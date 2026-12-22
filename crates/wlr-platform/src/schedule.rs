@@ -314,13 +314,11 @@ pub(crate) struct Schedule {
     feedback_period: Option<Duration>,
     /// Whether feedback supplies a vblank counter, even if the anchor is stale.
     has_vblank_counter: bool,
-    /// Start of the last successful present, or its native commit when held.
+    /// Start of the last successful present, or the release of its native present when held.
     last_start: Option<Instant>,
-    /// Return of the last successful present, bounding the next render start.
-    last_present_completed: Option<Instant>,
     /// Native commit for a held present, otherwise the successful present's
-    /// return, which cannot precede its commit.
-    /// Anchors commit spacing and pacing after a mode change or skipped attempt.
+    /// return, which cannot precede its commit. Bounds the next render start and
+    /// anchors commit spacing and pacing after a mode change or skipped attempt.
     last_commit: Option<Instant>,
     /// Refreshes per frame enforced from the last native submission.
     floor: Option<u32>,
@@ -364,7 +362,6 @@ impl Schedule {
             feedback_period: None,
             has_vblank_counter: false,
             last_start: None,
-            last_present_completed: None,
             last_commit: None,
             floor: None,
             divisor_rate: DivisorRate::Fixed { cap_interval: None },
@@ -401,8 +398,9 @@ impl Schedule {
             .filter(|&n| n >= 2 && self.grid.is_none() && !self.timer_divisor)
     }
 
-    /// Only feedback-driven divisors can split render start from commit time.
-    /// The lock, floor and guard still compute the deadline in `next_frame`.
+    /// When a held frame is released to its native present. Only feedback-driven
+    /// divisors can split render start from commit time. The lock, floor and guard
+    /// compute the deadline in `next_frame`, less the time the native present takes.
     pub(crate) fn commit_deadline(&self) -> Option<Instant> {
         self.feedback_divisor().map(|_| self.next_frame)
     }
@@ -445,7 +443,7 @@ impl Schedule {
     }
 
     /// Wake for rendering instead of the commit deadline when the presenter can
-    /// wait inside `present`. The commit itself still obeys `next_frame`.
+    /// wait inside `present`. The native present itself still obeys `next_frame`.
     pub(crate) fn render_start(&self) -> Option<Instant> {
         if !self.held_commit {
             return None;
@@ -456,10 +454,7 @@ impl Schedule {
             .map_or(Duration::ZERO, |limit| self.render_estimate.min(limit));
         let start = deadline.checked_sub(advance).unwrap_or(deadline);
         let start = self.retry_deadline.map_or(start, |retry| start.max(retry));
-        Some(
-            self.last_present_completed
-                .map_or(start, |done| start.max(done)),
-        )
+        Some(self.last_commit.map_or(start, |commit| start.max(commit)))
     }
 
     /// Limit the lead to `(n - 1) * P` on the effective clock so rendering
@@ -510,13 +505,8 @@ impl Schedule {
             return false;
         };
         // Delayed feedback can leave the lock predicting from a target the last commit missed.
-        let previous = if self.holds_commit() {
-            self.last_commit
-        } else {
-            self.last_start
-        };
         self.deadline_from_lock = true;
-        self.next_frame_before_guard = previous.map_or(start, |previous| {
+        self.next_frame_before_guard = self.last_start.map_or(start, |previous| {
             start.max(previous + divisor_commit_spacing(n, period))
         });
         self.enforce_commit_guard();
@@ -618,7 +608,7 @@ impl Schedule {
             let interval = self
                 .nominal_interval
                 .max(self.divisor_rate.minimum_cap_interval().unwrap_or_default());
-            self.set_next_frame(commit + interval);
+            self.set_next_frame(self.start_for_commit(commit + interval));
         }
     }
 
@@ -792,6 +782,20 @@ impl Schedule {
         self.enforce_commit_guard();
     }
 
+    /// When to start an attempt (or release a held native present) so that it
+    /// commits at `commit`. A native present can block until the GPU has finished
+    /// the frame. Spacing measured from the last commit must not add that time
+    /// to every frame. The least recent work keeps the commit at or after
+    /// `commit` unless a frame is faster than all of those. A divisor without a
+    /// hold keeps the strict bound: its attempt never starts before `commit`.
+    fn start_for_commit(&self, commit: Instant) -> Instant {
+        if self.holds_commit() || self.grid.is_some() {
+            commit.checked_sub(self.lock.least_work()).unwrap_or(commit)
+        } else {
+            commit
+        }
+    }
+
     fn commit_guard_spacing(&self) -> Option<Duration> {
         // A retry clears the plan, but the counter can still identify the clock.
         let (n, period) = if self.has_vblank_counter
@@ -841,7 +845,7 @@ impl Schedule {
         {
             // A legacy attempt commits after it starts. A held attempt can
             // start earlier, but the presenter must wait for this deadline.
-            self.next_frame = self.next_frame.max(commit + spacing);
+            self.next_frame = self.next_frame.max(self.start_for_commit(commit + spacing));
         }
     }
 
@@ -882,6 +886,9 @@ impl Schedule {
         self.next_preparation = now;
     }
 
+    /// Charges an attempt. For a presented frame, `started` is the attempt's
+    /// start, or the release of a held frame to its native present, and
+    /// `completed` is the native commit or the return that bounds it.
     pub(crate) fn completed(
         &mut self,
         started: Instant,
@@ -890,15 +897,6 @@ impl Schedule {
     ) -> bool {
         match outcome {
             PresentOutcome::Presented => {
-                self.last_present_completed = Some(completed);
-                // Held presents pass the native commit as `started`. Use it at
-                // both ends for pacing: spacing and the floor are commit-to-commit,
-                // and the lock's zero work offset makes its plan a commit deadline.
-                let completed = if self.holds_commit() {
-                    started
-                } else {
-                    completed
-                };
                 self.retry_deadline = None;
                 self.retry_backoff = None;
                 self.submitted(started);
@@ -929,7 +927,8 @@ impl Schedule {
                         self.callback_due = Some(completed);
                         return true;
                     }
-                    self.set_next_frame(deadline.max(completed + period * divisor));
+                    let floor = self.start_for_commit(completed + period * divisor);
+                    self.set_next_frame(deadline.max(floor));
                 } else {
                     self.enforce_commit_guard();
                 }
@@ -1269,22 +1268,24 @@ mod tests {
         assert!(schedule.completed(first_commit, first_commit, PresentOutcome::Presented));
         let now = first_commit + period * 8;
         schedule.prepared(now - Duration::from_millis(30), now);
-        let returned = now + period * 2;
-        assert!(schedule.completed(now, returned, PresentOutcome::Presented));
-        // The floor counts from the commit, but a new render waits for the return.
-        assert_eq!(schedule.commit_deadline(), Some(now + period * 4));
-        assert_eq!(schedule.render_start(), Some(returned));
+        // The native present blocks for two periods after its release.
+        let committed = now + period * 2;
+        assert!(schedule.completed(now, committed, PresentOutcome::Presented));
+        // The floor counts from the commit. The lead is limited to three periods.
+        assert_eq!(schedule.commit_deadline(), Some(committed + period * 4));
+        let render_at = committed + period;
+        assert_eq!(schedule.render_start(), Some(render_at));
 
         let remaining = Duration::from_secs(10);
-        assert!(!schedule.ready(returned));
+        assert!(!schedule.ready(render_at));
         assert_eq!(schedule.wait(now, remaining), remaining);
         schedule.permission = true;
-        assert!(!schedule.ready(returned - Duration::from_nanos(1)));
-        assert!(schedule.ready(returned));
-        assert_eq!(schedule.wait(now, remaining), returned - now);
+        assert!(!schedule.ready(render_at - Duration::from_nanos(1)));
+        assert!(schedule.ready(render_at));
+        assert_eq!(schedule.wait(now, remaining), render_at - now);
 
-        let skipped = returned + Duration::from_millis(1);
-        assert!(!schedule.completed(returned, skipped, PresentOutcome::Skipped));
+        let skipped = render_at + Duration::from_millis(1);
+        assert!(!schedule.completed(render_at, skipped, PresentOutcome::Skipped));
         let retry = schedule.retry_deadline.unwrap();
         assert_eq!(schedule.render_start(), Some(retry));
         assert!(!schedule.ready(retry - Duration::from_nanos(1)));

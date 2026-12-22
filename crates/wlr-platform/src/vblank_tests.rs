@@ -48,6 +48,23 @@ fn plan_targets_whole_periods_from_the_anchor_and_skips_only_when_late() {
 }
 
 #[test]
+fn least_work_needs_a_full_window_and_outlives_the_clock() {
+    let start = Instant::now();
+    let mut lock = VblankLock::default();
+    // A slow first frame, then 5 ms each.
+    for (frame, work) in (0..).zip([500, 5, 5, 5, 5, 5, 5, 5]) {
+        assert_eq!(lock.least_work(), Duration::ZERO, "frame {frame}");
+        lock.committed(frame, start, start + Duration::from_millis(work));
+    }
+    assert_eq!(lock.least_work(), Duration::from_millis(5));
+    lock.reset();
+    assert_eq!(lock.least_work(), Duration::from_millis(5));
+    // One faster frame bounds the next eight.
+    lock.committed(8, start, start + Duration::from_millis(1));
+    assert_eq!(lock.least_work(), Duration::from_millis(1));
+}
+
+#[test]
 fn clock_instant_converts_by_one_reading() {
     let now = Instant::now() + Duration::from_secs(10);
     assert_eq!(

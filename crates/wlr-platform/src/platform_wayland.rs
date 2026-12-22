@@ -2332,6 +2332,8 @@ mod presentation_feedback_tests {
 
     #[path = "presentation_feedback_backlog_tests.rs"]
     mod backlog_tests;
+    #[path = "presentation_feedback_native_tests.rs"]
+    mod native_tests;
 
     #[test]
     fn invalidated_feedback_leaves_the_retried_frame_eligible() {
@@ -2462,6 +2464,8 @@ mod presentation_feedback_tests {
         fps_mode: FpsMode,
         work: Work,
         hidden: Work,
+        /// How long the native present blocks before it commits.
+        native: Work,
         held: bool,
         counter: fn(u64) -> bool,
         callbacks: CallbackTiming,
@@ -2481,6 +2485,7 @@ mod presentation_feedback_tests {
                 fps_mode: FpsMode::Cap,
                 work: |_, _| Duration::from_millis(10),
                 hidden: |_, _| Duration::ZERO,
+                native: |_, _| Duration::ZERO,
                 held: false,
                 counter: |_| true,
                 callbacks: CallbackTiming::AtVblank,
@@ -2682,6 +2687,7 @@ mod presentation_feedback_tests {
         // Separate streams give paired scenarios the same work even if they wake at different times.
         let mut work_seed = 0x2545_f491;
         let mut hidden_seed = 0x4528_21e6;
+        let mut native_seed = 0x3c6e_f372;
         let mut wake_seed = 0x4471_9a53;
         loop {
             let pacing_wake = now
@@ -2770,7 +2776,13 @@ mod presentation_feedback_tests {
                 let ready = started + (scenario.work)(frame, lcg(&mut work_seed));
                 let interruption = hold_interruption.take_if(|(at, _)| *at == frame);
                 let present = presenter.present(ready, interruption.is_some());
-                let completed = present.returned_at;
+                let released = present.returned_at;
+                let native = (scenario.native)(frame, lcg(&mut native_seed));
+                let completed = if present.policy_changed_at.is_none() {
+                    released + native
+                } else {
+                    released
+                };
                 if present.policy_changed_at.is_none()
                     && let Some(deadline) = deadline
                 {
@@ -2808,9 +2820,9 @@ mod presentation_feedback_tests {
                     }
                     continue;
                 }
-                let cap_anchor = if let Some(render_start) = schedule.render_start() {
+                let anchor = if let Some(render_start) = schedule.render_start() {
                     schedule.prepared(render_start.max(now), ready);
-                    completed
+                    released
                 } else {
                     started
                 };
@@ -2818,7 +2830,7 @@ mod presentation_feedback_tests {
                 feedback.committed(frame, requested);
                 requested_feedback = None;
                 assert!(
-                    schedule.completed(cap_anchor, completed, PresentOutcome::Presented),
+                    schedule.completed(anchor, completed, PresentOutcome::Presented),
                     "{label}: frame {frame} must request a callback"
                 );
                 now = completed;
