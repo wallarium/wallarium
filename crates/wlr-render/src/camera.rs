@@ -240,10 +240,6 @@ impl CameraState {
         }
     }
 
-    pub(crate) fn config(&self) -> CameraConfig {
-        self.config
-    }
-
     /// Smoothed pointer for `g_ParallaxPosition`: scene UV with X right and
     /// Y up, `(0.5, 0.5)` when neutral. Follows the camera's delay law.
     pub fn parallax_position(&self) -> [f32; 2] {
@@ -323,15 +319,8 @@ impl CameraState {
     ///
     /// The caller supplies active time, never a wall-clock catch-up interval.
     /// Resize need not call this: simply retain this instance and invalidate its
-    /// input sample in the host. Use reset, not reanchor, for an intentional seek.
+    /// input sample in the host.
     pub fn reanchor(&mut self, active_time: Duration) {
-        self.previous = Some(active_time);
-    }
-
-    /// Resets a seek/new epoch to neutral and anchors its active time.
-    pub fn reset(&mut self, active_time: Duration) {
-        self.displacement = [0.0; 2];
-        self.pointer = [0.0; 2];
         self.previous = Some(active_time);
     }
 }

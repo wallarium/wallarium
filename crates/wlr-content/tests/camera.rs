@@ -225,6 +225,20 @@ fn attached_layers_take_depth_and_position_from_their_topmost_parent() {
 }
 
 #[test]
+fn the_depth_of_an_object_that_is_not_drawn_is_not_read() {
+    let fixture = Fixture::new();
+    scene(
+        &fixture,
+        json!({"cameraparallax":true}),
+        json!([
+            {"image":"models/base.json","size":"4 4"},
+            {"light":"point","origin":"0 0 0","color":"1 1 1","radius":10,"intensity":1,"parallaxDepth":"999 0"}
+        ]),
+    );
+    assert_eq!(load_scene(&fixture.0, None).unwrap().images.len(), 1);
+}
+
+#[test]
 fn active_camera_and_depth_scripts_types_and_budgets_refuse_precisely() {
     let fixture = Fixture::new();
     for (field, value) in [

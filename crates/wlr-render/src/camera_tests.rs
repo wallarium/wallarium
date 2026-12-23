@@ -138,8 +138,6 @@ fn neutral_pause_reanchor_seek_and_retained_resize_state_have_explicit_lifetimes
     near(state.offset().components(), [0.04, 0.02], 1e-15);
     let backwards = state.advanced(Duration::from_secs(5), None).unwrap();
     assert_eq!(backwards.offset().components(), [0.0; 2]);
-    state.reset(Duration::from_secs(9));
-    assert_eq!(state.offset().components(), [0.0; 2]);
     assert_eq!(
         CameraState::new(state.config).offset().components(),
         [0.0; 2]
@@ -311,9 +309,6 @@ fn parallax_position_follows_the_unscaled_pointer_with_the_camera_delay() {
     near(back.parallax_position().map(f64::from), [0.75, 0.75], 1e-6);
     let seek = back.advanced(Duration::from_secs(1), point).unwrap();
     assert_eq!(seek.parallax_position(), [0.5, 0.5]);
-    let mut reset = settled;
-    reset.reset(Duration::from_secs(70));
-    assert_eq!(reset.parallax_position(), [0.5, 0.5]);
     // Delay zero reaches the pointer on the first positive interval.
     let immediate = CameraState::new(CameraConfig::new(0.0, 0.0, 0.0).unwrap())
         .advanced(Duration::ZERO, sample([0.25, 1.0]))

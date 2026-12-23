@@ -3737,39 +3737,6 @@ impl SceneRenderer {
         self.camera.reanchor(active_time);
     }
 
-    /// Resets displacement after backward seek/new scene generation, preserving base origins.
-    ///
-    /// # Errors
-    /// A layer whose resting displacement leaves the camera's range; nothing is
-    /// reset then.
-    pub fn reset_camera(&mut self, active_time: Duration) -> Result<(), RenderError> {
-        let mut camera = CameraState::new(self.camera.config());
-        camera.reset(active_time);
-        let origins = self
-            .images
-            .iter()
-            .map(|image| {
-                camera_origin(
-                    camera.offset(),
-                    self.scene_size[0],
-                    image.base_origin,
-                    image.parallax,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.camera = camera;
-        self.camera_sample = None;
-        let mut moved = false;
-        for (image, origin) in self.images.iter_mut().zip(origins) {
-            let centre = &mut image.composite.params_mut().v[7][..2];
-            moved |= *centre != origin[..];
-            centre.copy_from_slice(&origin);
-        }
-        if moved {
-            self.hit_revision = self.hit_revision.wrapping_add(1);
-        }
-        Ok(())
-    }
     /// Writes a SceneScript constant value (`constant_script`) into every
     /// uniform of `image` driven by `(owner, key)`. Takes effect on the next
     /// production; the value persists until written again.
@@ -5733,14 +5700,11 @@ mod tests {
         renderer.advance_camera(time).unwrap();
         let parallax = renderer.hit_geometry_revision();
         assert_ne!(parallax, placed);
-        renderer.reset_camera(time).unwrap();
-        let neutral = renderer.hit_geometry_revision();
-        assert_ne!(neutral, parallax);
 
         let placement = Placement::new(Fit::Contain, Placement::CENTER).unwrap();
         renderer.set_placement(placement);
         let output = renderer.hit_geometry_revision();
-        assert_ne!(output, neutral);
+        assert_ne!(output, parallax);
         renderer.set_placement(placement);
         assert_eq!(renderer.hit_geometry_revision(), output);
 

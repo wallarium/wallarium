@@ -7,9 +7,9 @@
 use serde_json::Value;
 
 use super::{
-    Assets, ScriptLoad, array, boolean, composition_group, diagnose_scene_animations,
-    graph::LayerGraph, groups::CompositionGroups, hierarchy::WorldObjects, integer, invalid,
-    is_timeline_image, read_scene, shape,
+    Assets, ScriptLoad, array, boolean, diagnose_scene_animations, graph::LayerGraph,
+    groups::CompositionGroups, hierarchy::WorldObjects, integer, invalid, is_timeline_image,
+    planned_prefix_read, read_scene, shape,
 };
 use crate::{ContentError, ResolvedProject, SceneScriptPlan};
 
@@ -80,7 +80,7 @@ impl<'a> PlannedObjects<'a> {
         };
         let plan_groups = || {
             CompositionGroups::plan(world.group_objects(objects), name, |object| {
-                composition_group(assets, object, props, name)
+                planned_prefix_read(assets, object, props, name)
             })
         };
         let groups = if scripted {

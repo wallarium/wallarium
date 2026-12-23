@@ -890,12 +890,11 @@ fn load_scene_objects(
             Cow::Borrowed(object)
         };
         let object = placed.as_ref();
-        let parallax = layer_parallax(&context, &scene, objects, world, object_index)?;
         if model_name.is_some() || is_shape {
             let image = ImageObject {
                 object_index,
                 object,
-                parallax,
+                parallax: layer_parallax(&context, &scene, &planned, object_index)?,
                 authored,
                 linked: world.linked(object_index),
                 group_member: groups.group_of(object_index).is_some(),
@@ -923,6 +922,7 @@ fn load_scene_objects(
                 image.load_shape(&context, &mut state)?;
             }
         } else if object.get("text").is_some() {
+            let parallax = layer_parallax(&context, &scene, &planned, object_index)?;
             let has_effects = text_object::has_effects(object);
             let keep_binding = image_objects.is_some();
             let load_text = |object: &Value| -> Result<_, ContentError> {
@@ -1070,7 +1070,7 @@ fn load_scene_objects(
                 particles::Context {
                     props,
                     general,
-                    parallax,
+                    parallax: layer_parallax(&context, &scene, &planned, object_index)?,
                     budget: &mut budget,
                     atlases: &mut particle_atlases,
                     options,
@@ -1176,7 +1176,7 @@ fn load_scene_objects(
             image_bindings: image_objects.as_deref_mut().map(Vec::as_mut_slice),
         };
         let (result, warnings) = crate::warning::DeferredWarnings::collect(|| {
-            state.load_hidden(object_index, &context, objects, world, groups, graph)
+            state.load_hidden(object_index, &context, &planned)
         });
         // The caller needs the cleanup owner even if the load was interrupted.
         let result = match result {
@@ -1319,11 +1319,15 @@ impl ImageLoad<'_, '_> {
         &mut self,
         root: usize,
         context: &ImageLoadContext<'_>,
-        objects: &[Value],
-        world: &hierarchy::WorldObjects,
-        groups: &groups::CompositionGroups,
-        graph: &graph::LayerGraph,
+        planned: &PlannedObjects<'_>,
     ) -> Result<(), ContentError> {
+        let PlannedObjects {
+            objects,
+            graph,
+            world,
+            groups,
+            ..
+        } = planned;
         let existing_output = |index: usize| {
             objects[index]["id"]
                 .as_u64()
@@ -1369,7 +1373,7 @@ impl ImageLoad<'_, '_> {
                 let image = ImageObject {
                     object_index,
                     object: placed.as_ref(),
-                    parallax: layer_parallax(context, self.scene, objects, world, object_index)?,
+                    parallax: layer_parallax(context, self.scene, planned, object_index)?,
                     authored,
                     linked: world.linked(object_index),
                     group_member: groups.group_of(object_index).is_some(),
@@ -1530,22 +1534,13 @@ impl ImageObject<'_> {
                     unsupported(material_name, error.to_string())
                 }
             })?;
-        let fullscreen = boolean(model.get("fullscreen"), false, props, model_name)?;
-        let reads_prefix = reads_scene_prefix(&model, &pass, props, model_name)?;
-        let copy_background =
-            reads_prefix && boolean(object.get("copybackground"), false, props, name)?;
+        let prefix = prefix_read(object, &model, &pass, props, model_name, name)?;
         let bindings = pass
             .texture_bindings(props)
             .map_err(|error| imports::binding_error(material_name, error))?;
         let mut texture_extent =
             || slot_zero_extent(assets, bindings.textures.get(&0), imports, budget, options);
-        // A fullscreen passthrough layer is the frame itself and reads the
-        // prefix whether or not `copybackground` is written (decision `scene/fullscreen-passthrough-prefix`,
-        // as upstream, which has no such key). Without copybackground a
-        // non-fullscreen composition layer reads its own group target: its
-        // descendants composed over transparency (decision `text/composition-group-buffer`).
-        let group = reads_prefix && !copy_background && !fullscreen;
-        let snapshot = if reads_prefix {
+        let snapshot = if let Some(prefix) = prefix {
             if offscreen {
                 return Err(unsupported(
                     name,
@@ -1553,11 +1548,11 @@ impl ImageObject<'_> {
                 ));
             }
             let mut read = crate::SceneSnapshotRead::new(draws.len(), [width, height]);
-            read.layer_quad = !fullscreen;
-            read.group = group;
+            read.layer_quad = prefix != PrefixRead::Frame;
+            read.group = prefix == PrefixRead::Group;
             // A composition layer reads the prefix under its own transformed
             // quad; a fullscreen layer keeps the canonical whole-frame read.
-            let screen = if fullscreen {
+            let screen = if prefix == PrefixRead::Frame {
                 None
             } else {
                 let size = base_extent(object, &model, props, name, &mut texture_extent)?;
@@ -1585,7 +1580,12 @@ impl ImageObject<'_> {
         } else {
             None
         };
-        let fullscreen_snapshot = snapshot.is_some_and(|s| s.screen.is_none());
+        let fullscreen_snapshot = prefix == Some(PrefixRead::Frame);
+        let parallax = if fullscreen_snapshot {
+            LayerParallax::frame([width, height])
+        } else {
+            parallax
+        };
         let mut authored_base =
             authored_base_material(&pass, bindings.has_media_thumbnail_binding(), material_name)?;
         if authored_base.is_none() {
@@ -1958,7 +1958,7 @@ impl ImageObject<'_> {
         if draw {
             draws.push((object_index, crate::SceneDraw::Image(image_index)));
         }
-        if group {
+        if prefix == Some(PrefixRead::Group) {
             group_images.insert(object_index, image_index);
         }
         if let Some(bindings) = image_binding {
@@ -3783,47 +3783,44 @@ struct LayerParallax {
     pivot: [f32; 2],
 }
 
+impl LayerParallax {
+    /// The frame itself never moves with the camera.
+    fn frame([width, height]: [u32; 2]) -> Self {
+        Self {
+            depth: [0.; 2],
+            pivot: [width as f32 * 0.5, height as f32 * 0.5],
+        }
+    }
+}
+
+/// For a layer that is drawn; other objects may carry unreadable fields.
 fn layer_parallax(
     context: &ImageLoadContext<'_>,
     scene: &Scene,
-    objects: &[Value],
-    world: &hierarchy::WorldObjects,
+    planned: &PlannedObjects<'_>,
     index: usize,
 ) -> Result<LayerParallax, ContentError> {
     let (props, name) = (context.props, context.name);
     let size = [scene.width, scene.height];
-    let centre = size.map(|side| side as f32 * 0.5);
-    let root_index = world.root(index);
-    let root = world.place_live(objects, root_index, size, props, name)?;
-    let depth = if scene.parallax.is_some() {
-        parallax_depth(&root, props, name)?
-    } else {
-        [0.; 2]
-    };
-    // A fullscreen layer is the frame itself; neither it nor what is attached
-    // to it moves with the camera. An unreadable model is reported by its own load.
-    let fullscreen = |object: &Value| {
-        let model = object.get("image").and_then(Value::as_str)?;
-        let model = context.assets.json(model).ok()?;
-        boolean(model.get("fullscreen"), false, props, name).ok()
-    };
-    if [index, root_index]
-        .into_iter()
-        .any(|index| fullscreen(&objects[index]) == Some(true))
-    {
-        return Ok(LayerParallax {
-            depth: [0.; 2],
-            pivot: centre,
-        });
+    let index = planned.world.root(index);
+    if planned.groups.is_frame(index) {
+        return Ok(LayerParallax::frame(size));
     }
+    let root = planned
+        .world
+        .place_live(planned.objects, index, size, props, name)?;
     let default = if root.get("particle").is_some() {
         [0.; 3]
     } else {
-        [centre[0], centre[1], 0.]
+        [size[0] as f32 * 0.5, size[1] as f32 * 0.5, 0.]
     };
     let origin = vector(root.get("origin"), default, props, name)?;
     Ok(LayerParallax {
-        depth,
+        depth: if scene.parallax.is_some() {
+            parallax_depth(&root, props, name)?
+        } else {
+            [0.; 2]
+        },
         pivot: [origin[0], origin[1]],
     })
 }
@@ -4258,33 +4255,60 @@ pub(crate) fn condition_met(user: &Value, props: &Value) -> Option<bool> {
     })
 }
 
-/// Whether an object is a composition layer without `copybackground` (a
-/// group, decision `text/composition-group-buffer`). Mirrors the loader's own test; an unreadable model is
-/// not a group here, the object's own load reports it.
-fn composition_group(assets: &Assets, object: &Value, props: &Value, name: &str) -> bool {
-    let Some(model_name) = object.get("image").and_then(Value::as_str) else {
-        return false;
-    };
-    let Ok(model) = assets.json(model_name) else {
-        return false;
-    };
-    if zero_area_solid(object, &model, props, name).unwrap_or(true) {
-        return false;
+/// How a layer that reads the composed scene below it takes part in the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixRead {
+    /// A fullscreen passthrough layer is the frame itself, whether or not
+    /// `copybackground` is written (decision `scene/fullscreen-passthrough-prefix`,
+    /// as upstream, which has no such key).
+    Frame,
+    /// A composition layer over the scene under its own quad.
+    Quad,
+    /// Without `copybackground` a composition layer reads its own target: its
+    /// descendants composed over transparency (decision `text/composition-group-buffer`).
+    Group,
+}
+
+/// `None` for a layer that does not read the scene below it.
+fn prefix_read(
+    object: &Value,
+    model: &Value,
+    pass: &ImagePass<'_>,
+    props: &Value,
+    model_name: &str,
+    name: &str,
+) -> Result<Option<PrefixRead>, ContentError> {
+    let fullscreen = boolean(model.get("fullscreen"), false, props, model_name)?;
+    if !reads_scene_prefix(model, pass, props, model_name)? {
+        return Ok(None);
     }
-    let Ok(material_name) = text(&model, "material", model_name) else {
-        return false;
-    };
-    let Ok(material) = assets.json_deferring_pass_constants(material_name) else {
-        return false;
-    };
+    let copies = boolean(object.get("copybackground"), false, props, name)?;
+    Ok(Some(match (fullscreen, copies) {
+        (true, _) => PrefixRead::Frame,
+        (false, true) => PrefixRead::Quad,
+        (false, false) => PrefixRead::Group,
+    }))
+}
+
+/// The same for an object that is only planned. An unreadable model reads
+/// nothing here, the object's own load reports it.
+fn planned_prefix_read(
+    assets: &Assets,
+    object: &Value,
+    props: &Value,
+    name: &str,
+) -> Option<PrefixRead> {
+    let model_name = object.get("image").and_then(Value::as_str)?;
+    let model = assets.json(model_name).ok()?;
+    if zero_area_solid(object, &model, props, name).unwrap_or(true) {
+        return None;
+    }
+    let material_name = text(&model, "material", model_name).ok()?;
+    let material = assets.json_deferring_pass_constants(material_name).ok()?;
     // Hidden groups still determine which members to skip. Peek at the prefix
     // texture here and leave instance validation to preparation of drawn layers.
-    let Ok(pass) = ImagePass::new(&material, material_name, object.get("instance")) else {
-        return false;
-    };
-    reads_scene_prefix(&model, &pass, props, model_name).unwrap_or(false)
-        && !boolean(model.get("fullscreen"), false, props, model_name).unwrap_or(true)
-        && !boolean(object.get("copybackground"), false, props, name).unwrap_or(true)
+    let pass = ImagePass::new(&material, material_name, object.get("instance")).ok()?;
+    prefix_read(object, &model, &pass, props, model_name, name).ok()?
 }
 
 pub(crate) fn number(

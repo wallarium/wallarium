@@ -650,18 +650,6 @@ mod offscreen {
                         repeat: Some(&two),
                     },
                 )?;
-                renderer.reset_camera(Duration::from_secs(51)).unwrap();
-                capture(
-                    &gpu,
-                    &mut renderer,
-                    p,
-                    Step {
-                        label: "reset51",
-                        capture_time: Duration::from_secs(51),
-                        expected: &frames[0],
-                        repeat: None,
-                    },
-                )?;
             }
         }
         Ok(())

@@ -437,6 +437,38 @@ fn unsupported_api_refuses_the_scene_by_name_while_it_is_prepared() {
     }
 }
 
+#[test]
+fn a_failing_timer_disables_the_module_that_set_it() {
+    let outcome = run(
+        &setup(
+            vec![layer("a", LayerKind::Image)],
+            vec![
+                program(
+                    0,
+                    Binding::Alpha,
+                    ScriptValue::Number(0.0),
+                    "export function update(v){ return v + 1; }",
+                ),
+                program(
+                    0,
+                    Binding::Detached,
+                    ScriptValue::Number(0.0),
+                    "setTimeout(() => { throw new Error('late'); }, 40);
+                     export function update(v){ return v + 1; }",
+                ),
+            ],
+        ),
+        5,
+    )
+    .unwrap();
+    assert!(outcome.programs[0].live);
+    // The layer starts opaque: five updates over 1.
+    assert_eq!(outcome.layers[0].changes.alpha, Some(6.0));
+    assert!(!outcome.programs[1].live);
+    // Ticks at 0 and 33 ms updated it before the timer came due at 40 ms.
+    assert_eq!(outcome.programs[1].value, Some(ScriptValue::Number(2.0)));
+}
+
 /// One event handler with an unknown API must not stop the clock of the scene.
 #[test]
 fn unsupported_api_of_a_shown_scene_disables_only_its_module() {
