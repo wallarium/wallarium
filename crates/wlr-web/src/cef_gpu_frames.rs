@@ -294,6 +294,8 @@ pub(crate) enum CopyFault {
     Refused,
     ProtocolViolation,
     Startup,
+    /// The browser gave a frame it drew without a GPU.
+    SoftwareFrame,
     PersistentReject(RejectReason),
 }
 impl CopyFault {
@@ -304,6 +306,7 @@ impl CopyFault {
             Self::Refused => 3,
             Self::Startup => 4,
             Self::PersistentReject(reason) => reason as u64,
+            Self::SoftwareFrame => 13,
             // Status 9 reports only faults eligible for CPU fallback.
             Self::ProtocolViolation => return None,
         })
@@ -323,6 +326,7 @@ impl CopyFault {
             10 => Some(Self::PersistentReject(RejectReason::Layout)),
             11 => Some(Self::PersistentReject(RejectReason::Extent)),
             12 => Some(Self::PersistentReject(RejectReason::SinkStarting)),
+            13 => Some(Self::SoftwareFrame),
             _ => None,
         }
     }
@@ -335,6 +339,7 @@ impl fmt::Display for CopyFault {
             Self::Refused => "host refused the GPU copy",
             Self::ProtocolViolation => "invalid DMA-BUF copy IPC",
             Self::Startup => "accelerated CEF startup failed",
+            Self::SoftwareFrame => "the browser draws without a GPU",
             Self::PersistentReject(reason) => return write!(f, "persistent reject: {reason}"),
         })
     }

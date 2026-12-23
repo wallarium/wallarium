@@ -369,6 +369,17 @@ impl Hardware {
     pub(crate) fn description(&self) -> &str {
         &self.description
     }
+    /// This GPU with a driver that cannot start under `angle`.
+    #[cfg(test)]
+    pub(crate) fn with_broken_driver(mut self, angle: Angle) -> Self {
+        let config = br#"{"file_format_version":"1.0.0","ICD":{"library_path":"/usr/lib/none.so","api_version":"1.3.0"}}"#;
+        let config = sealed(c"wlr-broken-driver", config).unwrap();
+        match angle {
+            Angle::Gl => self.egl_vendor = Some(config),
+            Angle::Vulkan => (self.egl_vendor, self.icd) = (None, config),
+        }
+        self
+    }
     /// The interface ANGLE uses on the DMA-BUF frame path of this GPU.
     pub(crate) fn angle(&self) -> Angle {
         if self.egl_vendor.is_some() {
@@ -456,7 +467,7 @@ fn list_on_pci_bus(command: &mut Command, device: &Path, address: &str) {
 }
 
 /// Makes glibc return the heap the GPU driver frees: it compiles shaders at startup and
-/// leaves tens of megabytes behind. Called in the zygote that only the GPU process is
+/// leaves tens of megabytes behind. Called in the zygote that no page process is
 /// forked from; the environment would reach the page processes too, whose memory grows
 /// with these settings. Only for ANGLE on GL, where it was measured.
 #[cfg(target_env = "gnu")]
@@ -481,8 +492,8 @@ pub(crate) fn return_driver_heap(arguments: &[String]) {
     }
 }
 
-/// Chromium forks the GPU process from its zygote without a sandbox of its own, and the
-/// page processes from the other one.
+/// Chromium forks the GPU process, and rarely a service process, from its zygote without
+/// a sandbox of its own; the page processes come from the other one.
 fn forks_gpu_process(arguments: &[String]) -> bool {
     let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
     has("--type=zygote") && has("--no-zygote-sandbox")

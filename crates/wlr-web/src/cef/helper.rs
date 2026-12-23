@@ -199,8 +199,8 @@ impl Paint {
 struct Pool {
     free: Vec<Vec<u8>>,
     gpu_free: Vec<u32>,
-    /// The browser draws into CPU buffers (`OnPaint`), not only captures.
-    paints_cpu: bool,
+    /// The browser is on the DMA-BUF path.
+    gpu_frames: bool,
     gpu_extent: Option<[u32; 2]>,
     pending: Option<Paint>,
     held: Option<Paint>,
@@ -226,16 +226,12 @@ impl Pool {
 
     fn recycle(&mut self, pixels: Pixels) {
         match pixels {
-            // A capture is the only CPU frame of a browser that draws GPU frames;
-            // its buffer stays as a credit, without the memory of a whole frame.
-            Pixels::Cpu(buffer) => {
-                self.free
-                    .push(if self.paints_cpu { buffer } else { Vec::new() })
-            }
+            // On the DMA-BUF path only a capture is a CPU frame: its buffer stays as a
+            // credit, without the memory of a whole frame.
+            Pixels::Cpu(_) if self.gpu_frames => self.free.push(Vec::new()),
+            Pixels::Cpu(buffer) => self.free.push(buffer),
             Pixels::Gpu(gpu) => {
                 self.gpu_free.push(gpu.slot);
-                self.paints_cpu = false;
-                self.free.fill_with(Vec::new);
             }
         }
     }
@@ -1837,13 +1833,21 @@ unsafe extern "C" fn on_paint(
         };
         // SAFETY: CEF holds this callback handler reference throughout this call.
         let view = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.view;
+        // Chromium draws without a GPU after its GPU process failed three times, and
+        // may still end itself later. The display process starts the browser again on
+        // shared memory, where WebGL and composition have the GPU.
+        if let Some(capture) = &view.process.gpu_capture {
+            if !view.process.stopping.load(Ordering::Acquire) {
+                capture.fail(CopyFault::SoftwareFrame);
+            }
+            return;
+        }
         accept_paint(view, [width as u32, height as u32], |pool, held, header| {
             let target = if held {
                 &mut pool.held
             } else {
                 &mut pool.pending
             };
-            pool.paints_cpu = true;
             let mut bytes = match pool.free.pop() {
                 Some(bytes) => bytes,
                 None if target
@@ -3085,7 +3089,7 @@ fn build_view(
             } else {
                 Vec::new()
             },
-            paints_cpu: false,
+            gpu_frames: template.accelerated,
             gpu_extent: None,
             pending: None,
             held: None,
@@ -6486,7 +6490,7 @@ mod tests {
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 gpu_free: (0..cef_gpu_frames::SLOTS).rev().collect(),
-                paints_cpu: false,
+                gpu_frames: false,
                 gpu_extent: None,
                 pending: None,
                 held: None,

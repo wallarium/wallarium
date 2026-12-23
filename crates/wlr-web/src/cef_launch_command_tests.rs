@@ -639,6 +639,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
     for (ready, fault) in [
         (false, cef_gpu_frames::CopyFault::Startup),
         (true, cef_gpu_frames::CopyFault::Timeout),
+        (true, cef_gpu_frames::CopyFault::SoftwareFrame),
     ] {
         // A clean ChildExit/86 Final authorizes recovery. No Final, a denied
         // first cause, or exhausted resources must leave the owner terminal.
@@ -2058,6 +2059,85 @@ fn status_hangup_with_queued_final_starts_a_window_after_the_startup_budget() {
         .note_frame_path_failure(&mut owner.views, &error);
     assert!(config.gpu_frames.sink(true).is_none());
     owner.stop().unwrap();
+}
+
+/// A driver that cannot start leaves Chromium without a GPU: it ends itself or draws in
+/// software. Neither may reach the desktop as a frame of the DMA-BUF path.
+#[test]
+#[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and a GPU; browser with a broken driver"]
+fn a_browser_with_a_broken_driver_never_stays_on_the_dmabuf_path() {
+    use crate::{CefRecovery, CefRecoveryPoll, Viewport};
+    let helper = std::env::var_os("WLR_CEF_HELPER").expect("WLR_CEF_HELPER");
+    let runtime = std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
+    for (run, angle) in [Angle::Gl, Angle::Gl, Angle::Gl, Angle::Vulkan]
+        .into_iter()
+        .enumerate()
+    {
+        let mut config = gpu_frames(
+            CefConfig::new(Path::new(&helper), Path::new(&runtime)).unwrap(),
+            Arc::new(Sink),
+        );
+        let hardware = Hardware::open_system(&GpuSelection::default()).unwrap();
+        config.hardware = Some(Arc::new(hardware.with_broken_driver(angle)));
+        let mut owner = Some(
+            CefInstance::launch_project(
+                &config,
+                crate::WebAssets::open(&root, "index.html").unwrap(),
+                Viewport::new(128, 96).unwrap(),
+            )
+            .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(15);
+        let session = owner.as_mut().unwrap();
+        let error = loop {
+            assert!(
+                Instant::now() < until,
+                "run {run}: {}",
+                session.diagnostics()
+            );
+            match session
+                .view_mut(crate::CefViewId::FIRST)
+                .unwrap()
+                .poll_frame()
+            {
+                Ok(CefPoll::Frame(_)) => panic!("run {run} {angle:?}: a frame without a GPU"),
+                Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            cef_gpu_frames::failure_reason(&error).is_some(),
+            "run {run} {angle:?}: {error}"
+        );
+        assert!(config.gpu_frames.sink(true).is_none());
+        if angle == Angle::Vulkan {
+            continue; // Shared memory needs the same driver.
+        }
+        let mut recovery = CefRecovery::recreate(&mut owner).unwrap();
+        let mut session = loop {
+            assert!(Instant::now() < until, "run {run}: bounded recreation");
+            match recovery.poll().unwrap() {
+                CefRecoveryPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
+                CefRecoveryPoll::Ready(session) => break *session,
+                other => panic!("run {run}: {other:?}; {:?}", recovery.failure()),
+            }
+        };
+        loop {
+            assert!(
+                Instant::now() < until,
+                "run {run}: {}",
+                session.diagnostics()
+            );
+            let mut view = session.view_mut(crate::CefViewId::FIRST).unwrap();
+            if let CefPoll::Frame(paint) = view.poll_frame().unwrap() {
+                view.recycle_paint(paint).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        session.stop().unwrap();
+    }
 }
 
 /// Chromium traps when no GPU process starts. Before the first paint that ends the
