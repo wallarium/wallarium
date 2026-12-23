@@ -331,6 +331,8 @@ export global Backend {
     // analysis-tone colours it: 0 neutral, 1 active, 2 warning.
     in property <bool> edit-analysis: true;
     in property <bool> analysis-switch-enabled: false;
+    // The engine found that the wallpaper follows sound.
+    in property <bool> analysis-reactive: false;
     in property <string> analysis-line;
     in property <int> analysis-tone: 0;
 

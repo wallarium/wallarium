@@ -1320,6 +1320,9 @@ msgstr "Слушает звук компьютера, не микрофон. Н�
 msgid "More"
 msgstr "Подробнее"
 
+msgid "In silence such a wallpaper can be empty or black."
+msgstr "В тишине такие обои могут быть пустыми или чёрными."
+
 msgid "Reacts to sound"
 msgstr "Реагирует на звук"
 
