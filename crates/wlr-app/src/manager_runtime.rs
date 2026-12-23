@@ -399,7 +399,7 @@ const QUIESCE_MANAGER_BOUNDED: Duration = Duration::from_millis(
         + control::QUIESCE_REPLY_WAIT.as_millis()) as u64,
 );
 /// How long a Shared quiesce waits for a group candidate past `RetiringOld`
-/// to commit and checks readiness before sending the offer.
+/// to commit, or for a root that ends on its own to retire.
 const QUIESCE_COMMIT_WAIT: Duration = Duration::from_secs(2);
 const _: () = assert!(
     QUIESCE_CLIENT_BUDGET.as_millis() > QUIESCE_MANAGER_BOUNDED.as_millis(),
@@ -2473,6 +2473,13 @@ impl Worker {
                     self.closed = true;
                     break;
                 }
+                // The end of the stream too: the peer left something of ours
+                // unread, as a process stopped before its bootstrap does. All
+                // it said was read before; its receipts still have to be there.
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                    self.closed = true;
+                    break;
+                }
                 Ok(count) => {
                     self.input.extend_from_slice(&chunk[..count]);
                     self.decode_events(events)?;
@@ -2577,86 +2584,6 @@ fn apply_worker_event_batch(
         }
     }
     result
-}
-
-/// Applies the status prefix before quiesce. Poll owns everything beyond it,
-/// including incomplete lines, EOF and process exit.
-fn refresh_quiesce_events<T>(
-    owner: &mut T,
-    worker_of: fn(&mut T) -> &mut Worker,
-    status_only: impl Fn(&T, &Value) -> bool,
-    mut apply: impl FnMut(&mut T, Value) -> Result<()>,
-    changed: &'static str,
-) -> Result<()> {
-    let worker = worker_of(owner);
-    ensure!(
-        worker.input.len() <= Worker::MAX_EVENT_BACKLOG
-            && !worker.input.contains(&b'\n')
-            && !worker.closed
-            && worker.exit.is_none(),
-        "{changed}"
-    );
-    let mut peeked = [0; Worker::MAX_EVENT_BACKLOG];
-    let mut budget = peeked.len();
-    let mut pending = Vec::new();
-    loop {
-        let worker = worker_of(owner);
-        let mut buffered = worker.input.len();
-        let room = Worker::MAX_EVENT_BACKLOG - buffered;
-        let count = match rustix::net::recv(
-            &worker.stream,
-            &mut peeked[..budget.min(room).max(1)],
-            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
-        ) {
-            Ok((count, _)) if count != 0 && budget != 0 && room != 0 => count,
-            Ok(_) => bail!("{changed}"),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(rustix::io::Errno::AGAIN) => {
-                // Check the pidfd so ordinary poll can still reap the exit.
-                let fd = worker.owned.exit_fd();
-                let mut ready = [rustix::event::PollFd::new(
-                    &fd,
-                    rustix::event::PollFlags::IN,
-                )];
-                let timeout = rustix::event::Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                };
-                let exited = rustix::event::poll(&mut ready, Some(&timeout))? != 0;
-                ensure!(buffered == 0 && !exited, "{changed}");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        budget -= count;
-        pending.clear();
-        pending.extend_from_slice(&worker.input);
-        pending.extend_from_slice(&peeked[..count]);
-        for line in pending.split_inclusive(|&byte| byte == b'\n') {
-            let json = line.strip_suffix(b"\n").context(changed)?;
-            let event: Value = serde_json::from_slice(json).context(changed)?;
-            ensure!(status_only(owner, &event), "{changed}");
-            let consume = line
-                .len()
-                .checked_sub(buffered)
-                .filter(|&bytes| bytes != 0)
-                .context(changed)?;
-            // The manager is the only reader. Keep actual bytes in input until
-            // the handler succeeds so poll can handle a failed read or report.
-            let worker = worker_of(owner);
-            (&worker.stream)
-                .take(consume as u64)
-                .read_to_end(&mut worker.input)?;
-            ensure!(
-                worker.input.as_slice() == line,
-                "worker event bytes changed after peek"
-            );
-            apply(owner, event)?;
-            worker_of(owner).input.clear();
-            buffered = 0;
-        }
-        // Check the stream again for EOF or bytes beyond the peek.
-    }
 }
 
 type AcceptedWork = Box<dyn FnOnce(&mut Server) + Send>;
@@ -5119,13 +5046,8 @@ impl Server {
         // Make-before-break candidates before `RetiringOld` are aborted once
         // the quiesce is accepted (decision `shared/group-candidate-generation-scope`).
         ensure!(
-            !self.group_candidate_committing()
-                && (self.owns_nothing() || self.shared_outputs_quiesce_settled()),
-            "Shared state is not settled for service quiesce"
-        );
-        ensure!(
-            self.shared_groups_quiesce_ready(),
-            "Shared source/member/audio state is not active or stably empty"
+            !self.group_candidate_committing() && self.shared_groups_quiesce_ready(),
+            "a Shared process is ending or handing its outputs over"
         );
         let saved =
             crate::config::recovery_state(&self.store.read()?.context("Shared Store missing")?)?;
@@ -5206,18 +5128,14 @@ impl Server {
         );
         Ok(())
     }
-    /// Refreshes the Shared roots and reads the state a quiesce would save.
-    fn quiesce_ready(&mut self, shared: bool) -> Result<Option<Value>> {
-        let ready = (|| {
-            if shared {
-                self.refresh_shared_quiesce()?;
-            }
-            if shared {
-                self.shared_quiesce_state()
-            } else {
-                self.quiesce_state()
-            }
-        })();
+    /// The state a quiesce would save, if the shutdown behind it can prove
+    /// the end of everything owned.
+    fn quiesce_ready(&self, shared: bool) -> Result<Option<Value>> {
+        let ready = if shared {
+            self.shared_quiesce_state()
+        } else {
+            self.quiesce_state()
+        };
         ready.map_err(|error| self.quiesce_not_ready(error))
     }
     fn quiesce_state(&self) -> Result<Option<Value>> {
@@ -5264,7 +5182,7 @@ impl Server {
             let deadline = Instant::now() + QUIESCE_COMMIT_WAIT;
             let _io = ManagerIoDeadline::within(deadline);
             if shared {
-                self.await_group_commit(deadline)?;
+                self.await_shared_settled(deadline);
             }
             // A readiness check that succeeded is not refused afterwards for
             // the time it took: the waiting it bounds is already over, and the
@@ -5333,42 +5251,28 @@ impl Server {
         self.quiesce = Some(quiesce);
     }
 
-    /// A make-before-break candidate past `RetiringOld` (the running
-    /// generation is already leaving) is waited for before a Shared quiesce
-    /// is offered: its commit and settling take a short window (decision
-    /// `shared/group-candidate-generation-scope`). The loop goes on as the
-    /// event loop would, until `deadline` (one [`QUIESCE_COMMIT_WAIT`]
-    /// window with the readiness check). A group still committing or not
-    /// settled at the deadline refuses the quiesce here; one that settled on
-    /// the pass crossing the deadline is accepted.
-    fn await_group_commit(&mut self, deadline: Instant) -> Result<()> {
-        if !self.group_candidate_committing() {
-            return Ok(());
-        }
-        // Committed, and the group settled as its first frames are
-        // confirmed and its sound cut in.
-        while self.group_candidate_committing() || !self.shared_groups_quiesce_ready() {
-            if Instant::now() >= deadline {
-                break;
-            }
+    /// Reads what the Shared roots reported before a quiesce and waits for
+    /// what no stop can prove: a candidate past `RetiringOld` commits (the
+    /// running generation is already leaving, decision
+    /// `shared/group-candidate-generation-scope`), and a root that ends on its
+    /// own is retired. The loop goes on as the event loop would, until
+    /// `deadline`; the readiness check after it decides.
+    fn await_shared_settled(&mut self, deadline: Instant) {
+        loop {
             if let Err(error) = self.poll() {
                 self.last_error = Some(crate::manager::problem(
                     wlr_control::protocol::ProblemCode::InternalError,
                     &bounded(&error),
                 ));
-                break;
+                return;
             }
+            let settled = !self.group_candidate_committing() && self.shared_groups_quiesce_ready();
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if settled || remaining.is_zero() {
+                return;
+            }
             thread::sleep(remaining.min(Duration::from_millis(10)));
         }
-        ensure!(
-            !self.group_candidate_committing() && self.shared_groups_quiesce_ready(),
-            control::Refusal::new(
-                ErrorCode::PendingTransaction,
-                "Shared commit wait elapsed before quiesce offer",
-            )
-        );
-        Ok(())
     }
 
     fn save_quiescent(&mut self) -> Result<()> {

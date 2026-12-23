@@ -1518,6 +1518,18 @@ impl GroupWorker {
         self.worker.trace_handoff(&event);
         sent
     }
+    /// The source of this root is gone. Every kind sends
+    /// `shared-profile-prepared` before it runs the source: only a root with no
+    /// evidence of startup and a clean worker receipt had none to retire.
+    fn source_confirmed(&self) -> bool {
+        self.source_clean == Some(true)
+            || (self.source_clean.is_none()
+                && !self.terminal.source_receipt_required
+                && !self.profile
+                && !self.audio_started
+                && !self.audio_permitted
+                && self.worker.clean == Some(true))
+    }
     pub(super) fn candidate_took_over(&self) -> bool {
         matches!(
             self.candidate_phase,
@@ -1836,7 +1848,7 @@ impl Server {
         if candidate.stopping {
             if candidate.worker.closed || candidate.worker.exit.is_some() {
                 ensure!(
-                    candidate.worker.clean == Some(true) && candidate.source_clean == Some(true),
+                    candidate.worker.clean == Some(true) && candidate.source_confirmed(),
                     "candidate process closed without actual source/cleanup receipts"
                 );
             }
@@ -2653,34 +2665,6 @@ fn live_independent_worker(worker: &Worker) -> bool {
         )
 }
 
-/// Root reports a Shared quiesce applies itself: status that leaves its
-/// readiness unchanged, and a member whose output went away as the service
-/// stops, which leaves nothing in exchange.
-fn quiesce_applies_root_event(group: &GroupWorker, event: &Value) -> bool {
-    if event["request"] != group.worker.ticket.request {
-        return false;
-    }
-    if video_without_audio(event) {
-        return true;
-    }
-    match event["event"].as_str() {
-        Some("audio-analysis" | "playback-rate" | "property" | "shared-member-unbound") => true,
-        Some("audio-permitted") => {
-            group.audio_permitted && event["sequence"] == group.worker.sequence
-        }
-        Some("shared-member") => serde_json::to_vec(&event["message"]).is_ok_and(|bytes| {
-            matches!(
-                Message::parse(&bytes),
-                Ok(Message::Member {
-                    address,
-                    event: MemberEvent::FrameInterval { .. } | MemberEvent::FrameStats(_),
-                }) if group.members.iter().any(|member| member.expected.address == address)
-            )
-        }),
-        _ => false,
-    }
-}
-
 impl Server {
     /// The separating member stopped supplying this output. An obsolete
     /// process may still hold it while retiring, so let the normal launch
@@ -2855,42 +2839,12 @@ impl Server {
             .map(|group| group.worker.ticket.request)
             .collect()
     }
-    /// Dispatch precedes poll, so status reports can already be queued at
-    /// either quiesce check. They grant no readiness or cleanup proof.
-    /// Leave every state-changing event unread for ordinary poll.
-    pub(super) fn refresh_shared_quiesce(&mut self) -> Result<()> {
-        let ids: Vec<_> = self.groups.keys().cloned().collect();
-        for id in ids {
-            let Some(mut group) = self.groups.remove(&id) else {
-                continue;
-            };
-            let refreshed = self.refresh_shared_group_quiesce(&mut group);
-            self.groups.insert(id, group);
-            refreshed?;
-        }
-        Ok(())
-    }
-
-    fn refresh_shared_group_quiesce(&mut self, group: &mut GroupWorker) -> Result<()> {
-        refresh_quiesce_events(
-            group,
-            |group| &mut group.worker,
-            quiesce_applies_root_event,
-            |group, event| {
-                let Err(error) = self.group_event(group, event, WorkerEventBatchPhase::Normal)
-                else {
-                    return Ok(());
-                };
-                // This report is handled as a group failure. Poll still owns
-                // the following reports, which remain on the socket.
-                group.dirty = true;
-                group.worker.input.clear();
-                let reason = bounded(&error);
-                crate::web::finish(Err(error), self.fail_group(group, reason, None))
-            },
-            "Shared worker changed before ExecStop quiesce acceptance",
-        )
-    }
+    /// The shutdown behind a quiesce can stop every Shared process and prove
+    /// its end. A live root can be stopped at any stage of its start or of a
+    /// change: it answers with its own receipts, as an independent process
+    /// does (decision `manager/quiesce-stops-a-shared-start`). One that ends
+    /// already, or failed, has receipts of an end nobody asked for, so the
+    /// quiesce waits until it is gone.
     pub(super) fn shared_groups_quiesce_ready(&self) -> bool {
         let roots = self
             .groups
@@ -2898,124 +2852,27 @@ impl Server {
             .chain(self.group_candidates.values())
             .map(|group| group.worker.ticket.request)
             .collect();
-        if !self
-            .recovery
+        self.recovery
             .groups_settled(&roots, &self.quiesce_abortable_candidates())
-            || self.audio.keys().any(|key| {
+            && !self.audio.keys().any(|key| {
                 controller_audio::group_id(key).is_some_and(|id| {
                     !self.groups.contains_key(id) && !self.group_candidates.contains_key(id)
                 })
             })
-        {
-            return false;
-        }
-        // Every group (up to 16) must be settled on its own (decision `groups/multiple-groups-alongside-independent`).
-        self.groups.values().all(|group| {
-            !group.stopping
-                && group.error.is_none()
-                && group.profile
-                && group.source_clean.is_none()
-                && !group.worker.closed
-                && group.worker.exit.is_none()
-                && group.worker.clean.is_none()
-                && group.worker.error.is_none()
-                && group.worker.stop_error.is_none()
-                && group.worker.degraded.is_none()
-                && !group.worker.script_restarting
-                // The generation's scope proves its end: the root's scope of
-                // a Scene/Video group, the browser scope of a Web group whose
-                // root lies outside it (decision `shared/web-groups`).
-                && self.recovery.proves_extinction(group.worker.ticket)
-                && if group.audio_permitted {
-                    group.worker.stage == Stage::Active
-                        && (!group.audio_started || self.group_audio_live(&group.owner.output))
-                } else {
-                    // No member ever showed: the prepared root waits for its
-                    // outputs, and its sound for the first picture.
-                    group.worker.stage == Stage::Prepared
-                }
-                && group
-                    .members
-                    .iter()
-                    .all(|member| self.member_quiesce_ready(&group.specification.id, member))
-        })
-    }
-    /// One group member at ExecStop acceptance: stably Active, stopped by the
-    /// user, or waiting for an output that is gone (unplugged monitor). In the
-    /// last case nothing is bound, intent stays enabled and the root still
-    /// retires with its own receipts (decision `manager/shared-execstop-certificate`).
-    fn member_quiesce_ready(&self, group: &str, member: &GroupMember) -> bool {
-        let output = &member.expected.address.output;
-        let enabled = self.enabled.contains(output);
-        if member.stop_requested {
-            // A member taken out of the group (set-group-members) may run
-            // as an independent output now; it is not this group's intent.
-            // One that joins again is the intent of the owed generation.
-            let removed = self.desired_group_of(output).as_deref() != Some(group);
-            return (!enabled || removed || self.launch_owed_for(output))
-                && member.expected.current.is_none()
-                && member.deadline.is_none()
-                && match member.stage {
-                    MemberStage::Detached => member.visual_receipt.is_some(),
-                    MemberStage::CancelledUnbound => true,
-                    _ => false,
-                };
-        }
-        enabled
-            && member.expected.withdrawal.is_none()
-            && member.deadline.is_none()
-            && match member.stage {
-                MemberStage::Active => {
-                    member.committed
-                        && member.actual_confirmed
-                        && member.historical_presents > 0
-                        && member.expected.current.is_some()
-                }
-                MemberStage::Waiting => member.expected.current.is_none(),
-                _ => false,
-            }
-    }
-    /// Output transactions at Shared ExecStop acceptance (decision `manager/pending-missing-monitor-desired`):
-    /// every pending one is the desired intent of a group
-    /// member that waits for an absent output. Such a pending was never bound,
-    /// prepared or activated; the durable Store `desired` already holds its
-    /// assignment, so the next start applies it when the monitor returns.
-    /// Owned processes/scopes, receipts and member readiness are checked
-    /// separately; this only replaces the former "no pending at all" rule.
-    pub(super) fn shared_outputs_quiesce_settled(&self) -> bool {
-        self.state.outputs.iter().all(|(name, output)| {
-            output.pending.as_ref().is_none_or(|pending| {
-                self.pending_awaits_absent_member(name, output, pending)
-                        // An independent candidate next to groups.
-                        || self.candidates.contains_key(name)
-            })
-        })
-    }
-    fn pending_awaits_absent_member(
-        &self,
-        name: &str,
-        output: &crate::manager::Output,
-        pending: &crate::manager::Pending,
-    ) -> bool {
-        let Some(desired) = self.desired.get(name) else {
-            return false;
-        };
-        pending.awaits_output()
-            && pending.assignment.output == name
-            && output.connection != crate::manager::Connection::Present
-            && !output.running
-            && self.enabled.contains(name)
-            && pending.assignment == *desired
-            && self.groups.values().any(|group| {
-                group.members.iter().any(|member| {
-                    member.expected.address.output == name
-                        && member.expected.address.ticket == pending.ticket
-                        && group.effective_assignment(member) == desired
-                        && member.stage == MemberStage::Waiting
-                        && !member.stop_requested
-                        && !member.committed
-                        && self.member_quiesce_ready(&group.specification.id, member)
-                })
+            && self.groups.values().all(|group| {
+                !group.stopping
+                    && !group.crashed
+                    && group.error.is_none()
+                    && group.source_clean.is_none()
+                    && !group.worker.closed
+                    && group.worker.exit.is_none()
+                    && group.worker.clean.is_none()
+                    && group.worker.error.is_none()
+                    && group.worker.stop_error.is_none()
+                    // The generation's scope proves its end: the root's scope of
+                    // a Scene/Video group, the browser scope of a Web group whose
+                    // root lies outside it (decision `shared/web-groups`).
+                    && self.recovery.proves_extinction(group.worker.ticket)
             })
     }
     pub(super) fn validate_shared_quiescent_terminal(&self) -> Result<()> {
@@ -3035,7 +2892,7 @@ impl Server {
             let value = &terminal.value;
             ensure!(
                 value["completion"] == "clean-retirement"
-                    && value["source_retired_clean"] == true
+                    && value["source_confirmed"] == true
                     && value["clean_ack"] == true
                     && value["process_exit"] == json!({"kind":"exit-code","code":0})
                     && value["scope_terminal"]["kind"] == "clean-scope-retired"
@@ -3078,6 +2935,7 @@ impl Server {
         value["historical"] = json!(true);
         value["completion"] = json!(completion.name());
         value["audio_started"] = json!(group.audio_started);
+        value["source_confirmed"] = json!(group.source_confirmed());
         value["scope_terminal"] = json!(group.terminal.scope);
         value["audio_terminal"] = json!(group.terminal.audio);
         value["audio_detached"] = json!(group.terminal.audio_detached);
@@ -4130,17 +3988,7 @@ impl Server {
     }
 
     fn record_group_shutdown(&mut self, group: &mut GroupWorker) -> Result<()> {
-        // Both Scene and Video send shared-profile-prepared before running
-        // the source. Only a root with no evidence of startup and a clean
-        // worker receipt can retire without a source receipt.
-        let source_confirmed = group.source_clean == Some(true)
-            || (group.source_clean.is_none()
-                && !group.terminal.source_receipt_required
-                && !group.profile
-                && !group.audio_started
-                && !group.audio_permitted
-                && group.worker.clean == Some(true));
-        let cleanup_confirmed = group.terminal.scope.is_some() && source_confirmed;
+        let cleanup_confirmed = group.terminal.scope.is_some() && group.source_confirmed();
         if cleanup_confirmed {
             return Ok(());
         }
@@ -4225,7 +4073,7 @@ impl Server {
             let key = &group.owner.output;
             let audio_held = self.generation_audio_held(key, request);
             let held = self.recovery.has_generation(request);
-            let complete = group.source_clean == Some(true)
+            let complete = group.source_confirmed()
                 && group.worker.clean == Some(true)
                 && group.worker.exit.is_some()
                 && !audio_held
@@ -5203,9 +5051,7 @@ impl Server {
         self.advance_group_retirement(group)?;
         if group.worker.closed || group.worker.exit.is_some() {
             ensure!(
-                group.stopping
-                    && group.worker.clean == Some(true)
-                    && group.source_clean == Some(true),
+                group.stopping && group.worker.clean == Some(true) && group.source_confirmed(),
                 "{}",
                 root_end(
                     &group.worker,
