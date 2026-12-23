@@ -44,6 +44,9 @@ struct World {
     launches: usize,
     /// Every Shared process fails to prepare, whatever its wallpaper.
     sick_groups: bool,
+    /// A Shared process that refuses its wallpaper ends before its members
+    /// exist: only its receipt says why.
+    early_refusals: bool,
 }
 
 fn on(assignment: &Assignment, output: &str) -> Assignment {
@@ -75,6 +78,7 @@ impl World {
             unplugged: Default::default(),
             launches: 0,
             sick_groups: false,
+            early_refusals: false,
         }
     }
 
@@ -443,10 +447,12 @@ impl World {
             };
             let message: Value = serde_json::from_slice(&failed.encode().unwrap()).unwrap();
             if !self.processes[&pid].receipt {
-                self.say(
-                    pid,
-                    &json!({"event":"shared-member","request":root,"message":message}),
-                );
+                if !self.early_refusals {
+                    self.say(
+                        pid,
+                        &json!({"event":"shared-member","request":root,"message":message}),
+                    );
+                }
                 self.leave(pid, root, true, Some("the wallpaper cannot be read"));
             }
             return;
@@ -846,6 +852,39 @@ fn a_launch_owed_again_and_again_ends_with_a_reason() {
     world.assign(other, &["A"]).unwrap();
     world.settle("the user's change");
     assert_eq!(world.shows("A"), Some(other.project.as_path()));
+}
+
+/// A scene that cannot be loaded or a deleted file ends the root before it
+/// opens any output: with an old process on the outputs or with none, the
+/// user reads what its receipt said.
+#[test]
+fn a_root_that_ends_before_its_members_tells_why() {
+    for shown in [true, false] {
+        let mut world = World::new();
+        world.early_refusals = true;
+        let [first, _] = world.good.clone();
+        world.assign(&first, &["A", "B"]).unwrap();
+        world.settle("both show");
+        if !shown {
+            world.stop(&["A", "B"]).unwrap();
+            world.settle("both stopped");
+            // Both monitors are known: the plan shares one process again.
+            for name in ["A", "B"] {
+                world.server().state.shown_connection(name, true);
+            }
+        }
+        let broken = world.broken.clone();
+        let before = world.launches;
+        world.assign(&broken, &["A", "B"]).unwrap();
+        world.settle("the refused wallpaper");
+        assert_eq!(world.launches - before, 1);
+        assert_eq!(world.shows("A").is_some(), shown);
+        let status = world.server().wire_status(&mut Default::default());
+        for output in &status.outputs {
+            let rejected = output.last_rejected.as_ref().expect("the refusal is told");
+            assert_eq!(rejected.message, "the wallpaper cannot be read");
+        }
+    }
 }
 
 /// The same with two outputs that show the same wallpaper on their own.

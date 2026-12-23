@@ -1844,7 +1844,11 @@ impl Server {
         }
         ensure!(
             !candidate.worker.closed && candidate.worker.exit.is_none(),
-            "candidate root exited before its generation was committed"
+            "{}",
+            root_end(
+                &candidate.worker,
+                "candidate root exited before its generation was committed"
+            )
         );
         if self.quiesce.is_some() || candidate.members.iter().all(|member| member.stop_requested) {
             return Ok(());
@@ -2632,6 +2636,12 @@ fn member_detached(member: &GroupMember) -> bool {
         member.stage,
         MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::ReleasedAfterFailure
     )
+}
+
+/// Why a root ended on its own: what its receipt said, else `unreported`. A
+/// root that cannot open its wallpaper ends before any member could say so.
+fn root_end<'worker>(worker: &'worker Worker, unreported: &'worker str) -> &'worker str {
+    worker.error.as_deref().unwrap_or(unreported)
 }
 
 fn live_independent_worker(worker: &Worker) -> bool {
@@ -5196,7 +5206,11 @@ impl Server {
                 group.stopping
                     && group.worker.clean == Some(true)
                     && group.source_clean == Some(true),
-                "group process closed without actual source/cleanup receipts"
+                "{}",
+                root_end(
+                    &group.worker,
+                    "group process closed without actual source/cleanup receipts"
+                )
             );
         }
         Ok(())
