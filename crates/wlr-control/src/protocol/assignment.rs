@@ -19,10 +19,6 @@ use super::{Fit, PLAYBACK_RATE_VERSION, PlaybackRate, Position, ShapeError};
 /// Highest frame rate a desired state accepts: an assignment's `fps` and the
 /// `fps` of a `reduce` power policy.
 pub const MAX_FPS: u32 = 240;
-/// Maximum display rate for Web wallpapers. CEF 135 documented it as the limit of
-/// `windowless_frame_rate`, and above it the browser's memory grew linearly; CEF 158
-/// names no limit and was not measured above it (decision `web/cef-frame-rate-max-60`).
-pub const WEB_MAX_FPS: u32 = 60;
 /// Accepted `fps` values of an assignment and of a `reduce` policy.
 pub const FPS_RANGE: RangeInclusive<u32> = 1..=MAX_FPS;
 /// Most assignments (outputs) one desired state holds.

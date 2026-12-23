@@ -17,6 +17,7 @@ mod general_ipc;
     reason = "bindgen output from exact CEF13500 headers, checked by native layout assertions"
 )]
 mod generated;
+mod graphics_v8;
 mod helper;
 mod import_image;
 mod media_ipc;

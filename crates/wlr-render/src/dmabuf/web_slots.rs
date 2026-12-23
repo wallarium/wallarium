@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{Gpu, MAX_TEXTURE_SIDE, RenderError, preparation};
 
-const GPU_WAIT: Duration = Duration::from_millis(250);
+/// A GPU busy with other work finishes a copy late; one that stays silent this long
+/// is taken for lost, and the caller gives the frame path up (decision
+/// `web/late-gpu-copy-keeps-dmabuf-path`).
+const GPU_WAIT: Duration = Duration::from_secs(2);
 
 /// Two outstanding publications plus the producer's pending and held paints.
 pub const WEB_GPU_SLOTS: usize = 4;

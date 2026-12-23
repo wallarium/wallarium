@@ -5,6 +5,7 @@
 use crate::{
     WebError,
     cef_scope_limits::{ScopeLimits, Usage, ViewCount},
+    cef_wear::Level,
     sandbox::ScopeProfile,
 };
 use std::{
@@ -89,6 +90,10 @@ impl Scope {
     pub(crate) fn verify(&self, pid: u32) -> Result<(), WebError> {
         self.group.confirm_member(pid).map_err(unavailable)
     }
+    /// What the group holds of `memory_max` and of its processes' open file limits.
+    pub(crate) fn level(&self, memory_max: u64) -> Result<Level, WebError> {
+        level(&self.group, memory_max)
+    }
     pub(crate) fn events(&self) -> (&File, &File) {
         (&self.events.0, &self.events.1)
     }
@@ -119,6 +124,15 @@ pub(crate) fn systemd_scope_usage(pid: u32, unit: &str) -> Result<Usage, WebErro
     usage(&systemd_group(pid, unit)?)
 }
 
+/// [`Scope::level`] of the transient systemd scope `unit`.
+pub(crate) fn systemd_scope_level(
+    pid: u32,
+    unit: &str,
+    memory_max: u64,
+) -> Result<Level, WebError> {
+    level(&systemd_group(pid, unit)?, memory_max)
+}
+
 /// The transient systemd scope `unit` whose direct member is the supervisor `pid`.
 fn systemd_group(pid: u32, unit: &str) -> Result<Group, WebError> {
     Group::of_member(pid, unit).map_err(|error| match error {
@@ -132,6 +146,61 @@ fn usage(group: &Group) -> Result<Usage, WebError> {
         memory_current: counter(group, "memory.current")?,
         pids_current: counter(group, "pids.current")?,
     })
+}
+
+fn level(group: &Group, memory_max: u64) -> Result<Level, WebError> {
+    let read = |name: &str| -> Result<String, WebError> {
+        let mut text = String::new();
+        group
+            .open_read(name)
+            .map_err(unavailable)?
+            .take(64 * 1024)
+            .read_to_string(&mut text)?;
+        Ok(text)
+    };
+    let held = held_memory(&read("memory.stat")?).ok_or_else(|| {
+        WebError::IsolationUnavailable("malformed browser scope memory.stat".into())
+    })?;
+    let files = read("cgroup.procs")?
+        .lines()
+        .filter_map(|pid| open_files(pid.parse().ok()?))
+        .max();
+    Ok(Level {
+        memory: thousandths(held, memory_max),
+        files: files.unwrap_or(0),
+    })
+}
+
+/// Bytes the kernel cannot drop: anonymous and shared memory, without the file cache
+/// `memory.current` also counts.
+fn held_memory(stat: &str) -> Option<u64> {
+    let field = |name: &str| {
+        stat.lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value.parse::<u64>().ok())
+    };
+    Some(field("anon")?.saturating_add(field("shmem")?))
+}
+
+/// Open files of process `pid` in thousandths of its soft limit; `None` when it ended
+/// meanwhile or has no limit.
+fn open_files(pid: u32) -> Option<u32> {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).ok()?;
+    let limit = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let open = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.count();
+    Some(thousandths(open as u64, limit))
+}
+
+fn thousandths(part: u64, whole: u64) -> u32 {
+    let share = u128::from(part) * 1000 / u128::from(whole.max(1));
+    u32::try_from(share).unwrap_or(u32::MAX).min(1000)
 }
 
 /// One decimal counter interface file of `group`.

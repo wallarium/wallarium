@@ -451,12 +451,12 @@ impl CefConfig {
         self
     }
 
-    /// Sets the CEF158 windowless paint cap, default30; actual delivery may be lower.
+    /// Sets the configured frame rate, default 30: the page is told it, and the browser
+    /// paints at most this often until [`CefInstance::set_paint_rate`]. Actual delivery
+    /// may be lower.
     ///
     /// # Errors
-    /// Rejects configured caps outside1..=240. Pinned CEF implementation accepts
-    /// these positive values despite its header's1..60 comment. This sets a requested
-    /// producer cap, not measured delivery FPS; default30 is unchanged.
+    /// Rejects rates outside 1..=240.
     pub fn with_frame_rate(mut self, frame_rate: u32) -> Result<Self, WebError> {
         self.frame_rate = validate_frame_rate(frame_rate)?;
         Ok(self)
@@ -607,6 +607,10 @@ struct Instance {
     gpu_fault: Option<String>,
     /// Ends of the browser's GPU process so far.
     gpu_exits: u32,
+    gpu_ended: Option<Instant>,
+    /// The host asked for the next end of the GPU process.
+    gpu_restart_asked: bool,
+    wear: crate::cef_wear::Wear,
     /// The view whose renderer ended, as the helper reported it.
     renderer_terminated: Option<(crate::CefViewId, cef_ipc::RendererTermination)>,
     epoch: u64,
@@ -670,6 +674,7 @@ struct View {
     /// startup budget, whichever comes first.
     activity_clock_from: Option<Instant>,
     pointer: crate::cef_pointer::Queue,
+    graphics: crate::cef_graphics_loss::PageGraphics,
 }
 
 /// The views of one instance: the registry of their numbers, kept the way the
@@ -1153,6 +1158,9 @@ impl CefInstance {
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 gpu_exits: 0,
+                gpu_ended: None,
+                gpu_restart_asked: false,
+                wear: crate::cef_wear::Wear::default(),
                 renderer_terminated: None,
                 epoch,
                 terminal: None,
@@ -1675,6 +1683,25 @@ impl CefInstance {
         Ok(crate::PropertyRevision::accepted(revision))
     }
 
+    /// Bounds how often every view paints from now on, in frames per second. The
+    /// page keeps the configured rate it was told at launch.
+    ///
+    /// # Errors
+    /// Rejects rates outside 1..=240, a stopped session or failed control writes.
+    /// Kernel backpressure retains the latest rate.
+    pub fn set_paint_rate(&mut self, rate: u32) -> Result<(), WebError> {
+        let rate = validate_frame_rate(rate)?;
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || self.instance.input.is_none()
+        {
+            return Err(WebError::Stopped);
+        }
+        self.instance.priority.frame_rate(cef_ipc::frame_rate(rate));
+        self.instance.flush_priority(&mut self.views)?; // false means retained, not lost.
+        Ok(())
+    }
+
     /// Replaces the latest unsent media snapshot of every view. Delivery is
     /// best effort.
     ///
@@ -1737,6 +1764,59 @@ impl CefInstance {
     /// frame path also updates the recipe so recreation starts with CPU frames.
     pub fn recovery_reason(&self) -> Option<CefRecoveryReason> {
         self.instance.recovery_reason()
+    }
+    /// Watches what the browser gathers over hours: Chromium keeps a little memory and
+    /// a few descriptors with the frames it paints, and at the limit the kernel would
+    /// kill it. A browser that grew into most of its room is told to start another GPU
+    /// process, sooner while `hidden`. True when that did not help and only a new
+    /// browser gives the growth back.
+    ///
+    /// # Errors
+    /// A failed control write.
+    pub fn relieve(&mut self, hidden: bool, now: Instant) -> Result<bool, WebError> {
+        use crate::cef_wear::Relief;
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || !self.instance.wear.due(self.views.open.len(), now)
+        {
+            return Ok(false);
+        }
+        // A browser that is just ending takes its scope along: its own end is reported
+        // elsewhere, here there is only nothing to measure this minute.
+        let level = match self.instance.scope_level() {
+            Ok(level) => level,
+            Err(error) => {
+                self.instance
+                    .retain_diagnostic(&format!("host: browser growth not measured: {error}\n"));
+                return Ok(false);
+            }
+        };
+        let gpu_ended = self.instance.gpu_ended;
+        match self.instance.wear.observe(level, hidden, gpu_ended, now) {
+            None => Ok(false),
+            Some(Relief::NewBrowser) => Ok(true),
+            Some(Relief::RestartGpu) => {
+                eprintln!(
+                    "web: the browser grew over a long run (memory {} ‰, open files {} ‰ of the limits); restarting its GPU process",
+                    level.memory, level.files
+                );
+                self.instance.gpu_restart_asked = true;
+                self.instance.priority.restart_gpu();
+                self.instance.flush_priority(&mut self.views)?; // false means retained, not lost.
+                Ok(false)
+            }
+        }
+    }
+    /// The end of the GPU process took the page's WebGL context, and the page does not
+    /// restore it: the browser lives, the wallpaper does not. Only a new browser draws
+    /// it again.
+    pub fn page_graphics_lost(&self) -> bool {
+        self.instance.gpu_ended.is_some_and(|ended| {
+            self.views
+                .open
+                .iter()
+                .any(|view| view.graphics.broken_by(ended))
+        })
     }
     /// Native helper epoch, advanced only after confirmed retirement and recreation.
     pub fn epoch(&self) -> u64 {
@@ -2440,6 +2520,21 @@ impl Instance {
             )),
         }
     }
+    /// What the owned scope holds of its limits.
+    fn scope_level(&self) -> Result<crate::cef_wear::Level, WebError> {
+        let memory_max = self.scope_budget.memory_max();
+        if let Some(scope) = self.contained_scope() {
+            return scope.level(memory_max);
+        }
+        match (&self.child, self.scope()) {
+            (Some(child), Some(unit)) => {
+                crate::cef_contained::systemd_scope_level(child.id(), unit, memory_max)
+            }
+            _ => Err(WebError::IsolationUnavailable(
+                "no owned browser scope to read".into(),
+            )),
+        }
+    }
     /// Writes a pending lower of the scope's limits, at most once a second,
     /// each limit once its usage is under the open views' target. The scope
     /// is the instance's isolation: failing to read or write it is terminal.
@@ -2679,6 +2774,10 @@ impl Instance {
                     let exits = append_counting_gpu_exits(&mut self.diagnostics, &bytes[..count]);
                     for _ in 0..exits {
                         self.gpu_exits += 1;
+                        self.gpu_ended = Some(Instant::now());
+                        if std::mem::take(&mut self.gpu_restart_asked) {
+                            continue;
+                        }
                         if self.gpu_exits <= REPORTED_GPU_EXITS {
                             eprintln!(
                                 "web: the GPU process of the browser ended unexpectedly (time {} of this browser)",
@@ -3007,6 +3106,7 @@ impl Instance {
                 | Kind::Activity(_)
                 | Kind::ViewClosed(_)
                 | Kind::SoundMoved(_)
+                | Kind::GraphicsLost(_)
                 | Kind::GpuFault
                     if !self.caps_verified && reaped => {}
                 Kind::Heartbeat if self.caps_verified => self.heartbeat = Some(now),
@@ -3026,8 +3126,10 @@ impl Instance {
                 }
                 Kind::Activity(id) if self.caps_verified => {
                     let heard = views.sound.confirmed == id;
+                    let view = &mut views.open[addressed?];
+                    view.graphics.activity(header.height == 1, now);
                     self.accept_activity(
-                        &mut views.open[addressed?],
+                        view,
                         heard,
                         crate::cef_activity::Reply {
                             serial: header.sequence,
@@ -3075,6 +3177,9 @@ impl Instance {
                     // Status and PCM use independent pipes: never rewind an epoch
                     // already consumed.
                     self.observe_pcm_epoch(header.generation);
+                }
+                Kind::GraphicsLost(_) if self.caps_verified => {
+                    views.open[addressed?].graphics.lost(now);
                 }
                 Kind::RendererTerminated(view, termination) if self.caps_verified => {
                     if self.renderer_terminated.is_some()
@@ -3721,6 +3826,7 @@ impl View {
             activity: crate::cef_activity::Host::default(),
             activity_clock_from: None,
             pointer: crate::cef_pointer::Queue::default(),
+            graphics: crate::cef_graphics_loss::PageGraphics::default(),
         })
     }
     /// Polls the frame stream; a closed transport is returned to the instance.
@@ -5296,6 +5402,9 @@ impl CefInstance {
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 gpu_exits: 0,
+                gpu_ended: None,
+                gpu_restart_asked: false,
+                wear: crate::cef_wear::Wear::default(),
                 renderer_terminated: None,
                 epoch: 0,
                 terminal: Some("retained owner".to_owned()),
@@ -5344,6 +5453,7 @@ impl CefInstance {
                 activity: crate::cef_activity::Host::default(),
                 activity_clock_from: None,
                 pointer: crate::cef_pointer::Queue::default(),
+                graphics: crate::cef_graphics_loss::PageGraphics::default(),
             }),
         }
     }

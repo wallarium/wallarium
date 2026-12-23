@@ -10,7 +10,7 @@ use std::{
 use crate::{CefViewId, WebError};
 
 pub(crate) const HEADER_BYTES: usize = 64;
-/// `WLHB` and `WLST`: signature, version 1, zeros. They address the instance.
+/// `WLHB`, `WLGR` and `WLST`: signature, version 1, zeros. They address the instance.
 pub(crate) const INSTANCE_CONTROL_BYTES: usize = 24;
 /// `WLVP`: signature, view, CSS extent, generation, version, scale, zero.
 pub(crate) const VIEWPORT_BYTES: usize = 36;
@@ -23,6 +23,8 @@ pub(crate) const CREATE_VIEW_BYTES: usize = 48;
 pub(crate) const CLOSE_VIEW_BYTES: usize = 16;
 /// `WLSV`: signature, view.
 pub(crate) const SOUND_VIEW_BYTES: usize = 8;
+/// `WLFR`: signature, frames per second.
+pub(crate) const FRAME_RATE_BYTES: usize = 8;
 /// Views one instance holds at once (decision `web/browser-scope-limits-follow-views`).
 pub const MAX_VIEWS: usize = 5;
 pub(crate) const MAX_WIDTH: u32 = 8192;
@@ -288,6 +290,8 @@ pub(crate) enum Kind {
     /// 12: the view selected by `WLSV` sounds now; its PCM starts the epoch in
     /// `generation`.
     SoundMoved(CefViewId),
+    /// 13: the page of a view lost its WebGL context and does not restore it.
+    GraphicsLost(CefViewId),
 }
 impl Kind {
     /// The wire number of this kind.
@@ -305,6 +309,7 @@ impl Kind {
             Self::ViewClosed(_) => 10,
             Self::RendererTerminated(..) => 11,
             Self::SoundMoved(_) => 12,
+            Self::GraphicsLost(_) => 13,
         }
     }
     /// The view a view status answers for.
@@ -314,7 +319,8 @@ impl Kind {
             | Self::Activity(view)
             | Self::ViewClosed(view)
             | Self::RendererTerminated(view, _)
-            | Self::SoundMoved(view) => Some(view),
+            | Self::SoundMoved(view)
+            | Self::GraphicsLost(view) => Some(view),
             _ => None,
         }
     }
@@ -336,6 +342,7 @@ impl Kind {
             10 => Self::ViewClosed(addressed()?),
             11 => Self::RendererTerminated(addressed()?, RendererTermination::from_code(nanos)?),
             12 => Self::SoundMoved(addressed()?),
+            13 => Self::GraphicsLost(addressed()?),
             _ => return None,
         })
     }
@@ -455,7 +462,7 @@ impl Header {
                     && matches!(header.nanos, 1 | 2)
                     && u32_at(48) == 0
                     && u32_at(60) == 0 => {}
-            Kind::ViewClosed(_)
+            Kind::ViewClosed(_) | Kind::GraphicsLost(_)
                 if header.payload == 0
                     && header.width == 0
                     && header.height == 0
@@ -568,6 +575,10 @@ pub(crate) enum InstanceControl {
     CloseView,
     /// `WLSV`: the view numbered in the body sounds from now on.
     SoundView,
+    /// `WLFR`: every view paints at most this often from now on.
+    FrameRate,
+    /// `WLGR`: Chromium starts another GPU process.
+    RestartGpu,
 }
 
 #[cfg(target_os = "linux")]
@@ -608,6 +619,8 @@ pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
         b"WLVC" => return Ok(Some(Route::Instance(InstanceControl::CreateView))),
         b"WLVX" => return Ok(Some(Route::Instance(InstanceControl::CloseView))),
         b"WLSV" => return Ok(Some(Route::Instance(InstanceControl::SoundView))),
+        b"WLFR" => return Ok(Some(Route::Instance(InstanceControl::FrameRate))),
+        b"WLGR" => return Ok(Some(Route::Instance(InstanceControl::RestartGpu))),
         b"WLVP" => ViewControl::Viewport,
         b"WLBA" => ViewControl::Activity,
         b"WLPT" => ViewControl::Pointer,
@@ -749,6 +762,40 @@ pub(crate) fn sounding_view(control: &[u8]) -> Result<Option<CefViewId>, WebErro
         return Err(WebError::Limit("invalid CEF sound view control"));
     }
     view_at(data).map(Some)
+}
+
+/// `WLFR`: the browser paints at most `rate` frames per second.
+pub(crate) fn frame_rate(rate: u32) -> [u8; FRAME_RATE_BYTES] {
+    let mut data = [0; FRAME_RATE_BYTES];
+    data[..4].copy_from_slice(b"WLFR");
+    data[4..].copy_from_slice(&rate.to_le_bytes());
+    data
+}
+
+/// Reads the rate of a `WLFR` at the head of `control`; `None` until all of it has
+/// arrived.
+#[cfg(target_os = "linux")]
+pub(crate) fn requested_frame_rate(control: &[u8]) -> Result<Option<u32>, WebError> {
+    let Some(data) = control.first_chunk::<FRAME_RATE_BYTES>() else {
+        return Ok(None);
+    };
+    let [b'W', b'L', b'F', b'R', rate @ ..] = *data else {
+        return Err(WebError::Limit("invalid CEF frame rate control"));
+    };
+    crate::cef_session::validate_frame_rate(u32::from_le_bytes(rate)).map(Some)
+}
+
+/// The status that the page of `view` lost its WebGL context for good.
+pub(crate) fn graphics_lost_status(view: CefViewId) -> Header {
+    Header {
+        kind: Kind::GraphicsLost(view),
+        generation: 0,
+        sequence: 0,
+        nanos: 0,
+        width: 0,
+        height: 0,
+        payload: 0,
+    }
 }
 
 /// The status that `view` sounds now and its PCM starts `epoch`.
@@ -977,6 +1024,11 @@ fn instance_control(magic: &[u8; 4]) -> [u8; INSTANCE_CONTROL_BYTES] {
 /// `WLHB`: the host is alive.
 pub(crate) fn heartbeat() -> [u8; INSTANCE_CONTROL_BYTES] {
     instance_control(b"WLHB")
+}
+
+/// `WLGR`: give back what the GPU process gathered by starting another.
+pub(crate) fn restart_gpu() -> [u8; INSTANCE_CONTROL_BYTES] {
+    instance_control(b"WLGR")
 }
 
 /// `WLST`: stop the instance and every view in it.
@@ -1404,6 +1456,37 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn graphics_lost_status_names_its_view_and_nothing_else() {
+        let view = CefViewId::FIRST.next().unwrap();
+        let status = graphics_lost_status(view);
+        assert_eq!(Header::decode(&status.encode()).unwrap(), status);
+        let mut unaddressed = status.encode();
+        unaddressed[56..60].fill(0);
+        assert!(Header::decode(&unaddressed).is_err());
+        let mut loaded = status.encode();
+        loaded[32] = 1;
+        assert!(Header::decode(&loaded).is_err());
+    }
+    #[test]
+    fn frame_rate_control_roundtrips_and_rejects_malformed() {
+        for rate in [1, 60, 180, 240] {
+            let control = frame_rate(rate);
+            assert_eq!(
+                route(&control).unwrap(),
+                Some(Route::Instance(InstanceControl::FrameRate))
+            );
+            assert_eq!(requested_frame_rate(&control).unwrap(), Some(rate));
+            assert_eq!(
+                requested_frame_rate(&control[..FRAME_RATE_BYTES - 1]).unwrap(),
+                None
+            );
+        }
+        for refused in [0, 241, u32::MAX] {
+            assert!(requested_frame_rate(&frame_rate(refused)).is_err());
+        }
+        assert!(requested_frame_rate(&sound_view(CefViewId::FIRST)).is_err());
+    }
     #[test]
     fn sound_view_control_and_status_roundtrip_and_reject_malformed() {
         let second = CefViewId::FIRST.next().unwrap();

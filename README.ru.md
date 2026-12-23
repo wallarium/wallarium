@@ -212,8 +212,6 @@ linux-wallpaperengine быстрее открывает black_clock, но поч
 
 **Позади**
 
-- **Веб-страницы в Wallarium никогда не идут быстрее 60 к/с**, так задумано. Без предела Waywallen на black_clock шлёт 162 кадра в
-  секунду, Wallarium — 40.
 - **black_clock появляется позже**, чем в linux-wallpaperengine: 1,0 с против 0,7 с.
 - **niri загружен чуть больше**, чем с Waywallen, на Abstract Landscape: 4,2 % ядра против 3,5–3,9 %.
 
@@ -238,7 +236,7 @@ linux-wallpaperengine быстрее открывает black_clock, но поч
 - **[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine)** — первопроходец, по нему Wallarium учился форматам: одна
   программа для командной строки, работает и на X11. Быстрее всех открывает black_clock; своего окна, трея и службы у него нет.
 - **[Waywallen](https://github.com/waywallen/waywallen)** — менеджер обоев со своим окном и источниками помимо Steam; поддержка
-  Wallpaper Engine сделана плагином. Он подойдёт, если нужны веб-страницы быстрее 60 к/с.
+  Wallpaper Engine сделана плагином.
 - **Wallarium** запускается быстрее Waywallen и занимает меньше памяти, чем обе программы; в нём есть окно выбора, трей, служба,
   которая возвращает обои, и правила экономии энергии.
 

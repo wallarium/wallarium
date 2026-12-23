@@ -21,7 +21,6 @@ pub mod catalog;
 pub mod desktop_warning;
 pub mod errors;
 pub mod fit;
-pub mod frame_ceiling;
 pub mod frames;
 pub mod grid;
 pub mod i18n;
