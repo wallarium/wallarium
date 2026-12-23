@@ -509,13 +509,14 @@ fn cpu_owned_child() {
     let Ok(mode) = std::env::var("WLR_MANAGER_CPU_OWNED_CHILD") else {
         return;
     };
+    // Hang guard only: the test parent reaps or kills this child much earlier.
+    const HANG: Duration = Duration::from_secs(60);
     let mut stop = wlr_platform::StopToken::default();
     let _guard = crate::termination::install(&mut stop).unwrap();
     let stop_signals = matches!(mode.as_str(), "fail-on-second-stop" | "gated-exit").then(|| {
         let (read, wake) = UnixStream::pair().unwrap();
         wake.set_nonblocking(true).unwrap();
-        read.set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
+        read.set_read_timeout(Some(HANG)).unwrap();
         let registration = crate::termination::wake_on_termination(&wake).unwrap();
         (read, registration)
     });
@@ -535,8 +536,7 @@ fn cpu_owned_child() {
         signals.read_exact(&mut signal).unwrap();
         if mode == "gated-exit" {
             let mut gate = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
-            gate.set_read_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
+            gate.set_read_timeout(Some(HANG)).unwrap();
             gate.read_exact(&mut [0]).expect("read worker exit release");
             return;
         }
@@ -545,8 +545,7 @@ fn cpu_owned_child() {
         signals.read_exact(&mut signal).unwrap();
         std::process::exit(3);
     }
-    // Hang guard only: the test parent reaps or kills this child much earlier.
-    let limit = Instant::now() + Duration::from_secs(60);
+    let limit = Instant::now() + HANG;
     while (mode == "hung" || !stop.is_stopped()) && Instant::now() < limit {
         thread::sleep(Duration::from_millis(5));
     }
@@ -719,14 +718,12 @@ fn stop_phase_at(phases: &[Value], phase: &str) -> Duration {
     Duration::from_millis(line["elapsed_ms"].as_u64().unwrap())
 }
 
-/// An escalated stop took no more than the manager's own limits for its waits,
-/// and its reap ended because the processes had, not at its limit. The durable
-/// save is not counted: it lasts as long as the disk needs.
-pub(super) fn assert_escalated_stop_within_its_limits(phases: &[Value]) {
-    let limits = SHUTDOWN_GRACE
-        + ESCALATION_REAP
-        + AudioOutput::DROP_JOIN_BOUND
-        + crate::thread_stop::OBSERVER_CLOSE_BOUND;
+/// An escalated stop took no more than the grace, the reap and `releases`, the
+/// limits of the releases the test makes run out, and its reap ended because the
+/// processes had, not at its limit. The durable save is not counted: it lasts as
+/// long as the disk needs.
+pub(super) fn assert_escalated_stop_within_its_limits(phases: &[Value], releases: Duration) {
+    let limits = SHUTDOWN_GRACE + ESCALATION_REAP + releases;
     let waited = stop_phase_at(phases, "observers-closed");
     assert!(waited < limits, "{waited:?}: {phases:?}");
     let reap = stop_phase_at(phases, "reap-end") - stop_phase_at(phases, "escalated");
@@ -848,7 +845,7 @@ fn hung_worker_is_killed_and_manager_terminates_within_bound() {
     assert_eq!(saved["runtime_active"], true);
 
     let phases = take_stop_phases();
-    assert_escalated_stop_within_its_limits(&phases);
+    assert_escalated_stop_within_its_limits(&phases, Duration::ZERO);
     let names: Vec<_> = phases
         .iter()
         .map(|line| line["phase"].as_str().unwrap())
@@ -912,7 +909,7 @@ fn escalation_detaches_two_stuck_controller_audio_slots_within_the_stop_bound() 
     );
     assert!(fixture.server.audio.is_empty());
     let phases = take_stop_phases();
-    assert_escalated_stop_within_its_limits(&phases);
+    assert_escalated_stop_within_its_limits(&phases, AudioOutput::DROP_JOIN_BOUND);
     let release = phases
         .iter()
         .find(|line| line["phase"] == "audio-released")

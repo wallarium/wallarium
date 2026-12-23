@@ -25,7 +25,7 @@ use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, FrameModifiers, Reject
 use crate::cef_http::AssetServer;
 use crate::cef_ipc::{self, Header, InstanceControl, MAX_FRAME_BYTES, Route, ViewControl};
 use crate::cef_metrics::{UiPhase, UiPhases};
-use crate::cef_pcm::PcmFault;
+use crate::cef_pcm::{PcmFault, Pushed};
 use crate::cef_wayland::WaylandStub;
 
 #[derive(Debug)]
@@ -483,6 +483,8 @@ struct Audio {
     fault: AtomicU32,
     /// Finite samples clamped into [-1, 1]; reported, never a fault.
     clamped: AtomicU64,
+    /// Frames dropped because the loop fell behind the sound; reported, never a fault.
+    lost: AtomicU64,
 }
 
 /// One browser with its document, geometry, frame pool and CEF handler roots.
@@ -643,6 +645,7 @@ impl Audio {
             sounding: AtomicU32::new(crate::CefViewId::FIRST.get()),
             fault: AtomicU32::new(0),
             clamped: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
         }
     }
 
@@ -691,6 +694,26 @@ impl Audio {
         self.frames.store(0, Ordering::Release);
         Ok(epoch)
     }
+
+    /// The loop fell behind the sound by the whole queue. The backlog is dropped by
+    /// starting the next epoch, whose first packet tells the host about the break; the
+    /// sound goes on live once the loop has returned the old blocks. Until then the
+    /// callbacks are dropped too, in the same, still empty epoch.
+    fn fall_behind(
+        &self,
+        edge: &MutexGuard<'_, ()>,
+        backlog: usize,
+        dropped: usize,
+    ) -> Result<(), WebError> {
+        let mut lost = dropped;
+        if self.frames.load(Ordering::Acquire) != 0 {
+            lost += backlog;
+            self.next_epoch(edge)?;
+        }
+        self.lost.fetch_add(lost as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn fail(&self, fault: PcmFault) {
         // Preserve the first failure without allocating, formatting or I/O in callbacks.
         let _ = self
@@ -2332,7 +2355,7 @@ unsafe extern "C" fn audio_packet(
         unsafe {
             let _browser = Ref::owned(browser);
             let view = &(*this.cast::<Object<cef_audio_handler_t>>()).view;
-            let Ok(_edge) = view.process.audio.edge.lock() else {
+            let Ok(edge) = view.process.audio.edge.lock() else {
                 view.process.audio.fail(PcmFault::Transfer);
                 return;
             };
@@ -2365,11 +2388,18 @@ unsafe extern "C" fn audio_packet(
                 timestamp,
                 generation,
             ) {
-                Ok(clamped) => {
+                Ok(Pushed::Queued { clamped }) => {
                     view.process
                         .audio
                         .clamped
                         .fetch_add(clamped as u64, Ordering::Relaxed);
+                }
+                Ok(Pushed::Overflow { backlog }) => {
+                    let audio = &view.process.audio;
+                    if audio.fall_behind(&edge, backlog, frames as usize).is_err() {
+                        audio.fail(PcmFault::StreamStart);
+                    }
+                    return;
                 }
                 Err(fault) => {
                     view.process.audio.fail(fault);
@@ -5461,19 +5491,49 @@ impl ViewLoop {
     }
 }
 
-/// Reports clamped PCM at most every 10 s and turns the first PCM fault into a stop.
-fn check_pcm(audio: &Audio, report: &mut (u64, Option<Instant>), fault: &mut LoopFault<'_>) {
-    let clamped = audio.clamped.load(Ordering::Relaxed);
-    if clamped > report.0
-        && report
-            .1
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
-    {
+/// A growing count reported at most every 10 s.
+#[derive(Default)]
+struct CountReport {
+    reported: u64,
+    at: Option<Instant>,
+}
+impl CountReport {
+    /// The new total, when it is time to report one.
+    fn due(&mut self, total: &AtomicU64, now: Instant) -> Option<u64> {
+        let total = total.load(Ordering::Relaxed);
+        let rested = self
+            .at
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(10));
+        if total == self.reported || !rested {
+            return None;
+        }
+        self.reported = total;
+        self.at = Some(now);
+        Some(total)
+    }
+}
+
+/// What the sound path changed or dropped without a fault.
+#[derive(Default)]
+struct PcmReports {
+    clamped: CountReport,
+    lost: CountReport,
+}
+
+/// Reports clamped and lost PCM and turns the first PCM fault into a stop.
+fn check_pcm(audio: &Audio, reports: &mut PcmReports, fault: &mut LoopFault<'_>) {
+    let now = Instant::now();
+    if let Some(lost) = reports.lost.due(&audio.lost, now) {
+        diagnostic(format_args!(
+            "CEF PCM fell behind and went on live: frames lost total={lost} stream_generation={}",
+            audio.generation.load(Ordering::Acquire)
+        ));
+    }
+    if let Some(clamped) = reports.clamped.due(&audio.clamped, now) {
         diagnostic(format_args!(
             "CEF PCM clamped finite samples into [-1,1] total={clamped} stream_generation={}",
             audio.generation.load(Ordering::Acquire)
         ));
-        *report = (clamped, Some(Instant::now()));
     }
     let audio_fault = audio.fault.load(Ordering::Acquire);
     if audio_fault != 0 {
@@ -5892,8 +5952,7 @@ fn run_process(
     let mut last_heartbeat = started;
     let mut last_transfer_report = started;
     let mut phases = UiPhases::new(process.transfer_trace, process.started);
-    // Clamped PCM is reported at most every 10 s, never as a fault.
-    let mut clamp_report: (u64, Option<Instant>) = (0, None);
+    let mut pcm_reports = PcmReports::default();
     loop {
         let mut phase = phases.start();
         let turn_started = phase;
@@ -5940,7 +5999,7 @@ fn run_process(
             page.request_full_repaint();
             page.report_geometry();
         }
-        check_pcm(&process.audio, &mut clamp_report, &mut fault);
+        check_pcm(&process.audio, &mut pcm_reports, &mut fault);
         for page in views.pages() {
             page.check_property_deadline(&mut fault);
         }
@@ -7023,7 +7082,8 @@ mod tests {
                     crate::audio::pcm_timestamp(position),
                     epoch,
                 )
-                .unwrap();
+                .unwrap()
+                .queued();
             entered_tx.send(()).unwrap();
             finish_rx.recv_timeout(Duration::from_secs(1)).unwrap();
             producer.process.audio.frames.fetch_add(2, Ordering::AcqRel);
@@ -7706,6 +7766,66 @@ mod tests {
         );
     }
 
+    /// The loop that moves the sound to the host got no CPU for longer than the queue
+    /// holds. The page keeps its browser: the old sound is dropped, and the next epoch
+    /// goes on live from its beginning.
+    #[test]
+    fn sound_the_loop_fell_behind_is_dropped_and_goes_on_live() {
+        let process = process_state(None);
+        let view = build_view(
+            &process,
+            &template(true),
+            params(crate::CefViewId::FIRST),
+            None,
+        )
+        .unwrap();
+        let audio = &process.audio;
+        let old = audio.reset_epoch().unwrap();
+        view.audio_stream.store(true, Ordering::Release);
+        let mut pcm = crate::cef_pcm_wire::PcmSender::new();
+        feed_packet(&view, &[0.5; 1024], &[0.5; 1024]);
+        // The sender holds the first block when the loop stalls for ten seconds.
+        pcm.tick(&audio.mailbox, &mut FullPipe).unwrap();
+        for _ in 0..480 {
+            feed_packet(&view, &[0.5; 1024], &[0.5; 1024]);
+        }
+        assert_eq!(audio.fault.load(Ordering::Acquire), 0, "no fault");
+        assert_eq!(
+            audio.generation.load(Ordering::Acquire),
+            old + 1,
+            "one stall is one break"
+        );
+        assert_eq!(audio.lost.load(Ordering::Relaxed), 481 * 1024);
+
+        let mut written = Vec::new();
+        pcm.tick(&audio.mailbox, &mut written).unwrap();
+        assert!(written.is_empty(), "old sound is not sent after the stall");
+        feed_packet(&view, &[0.25; 480], &[0.25; 480]);
+        pcm.tick(&audio.mailbox, &mut written).unwrap();
+        let first = crate::cef_ipc::Header::decode(written[..64].try_into().unwrap()).unwrap();
+        assert_eq!(
+            (first.generation, first.sequence, first.nanos, first.height),
+            (old + 1, 0, 0, 480)
+        );
+        assert_eq!(written[64..68], 0.25f32.to_le_bytes(), "the live block");
+        assert_eq!(audio.lost.load(Ordering::Relaxed), 481 * 1024);
+    }
+
+    #[test]
+    fn a_count_is_reported_when_it_grew_and_not_more_often_than_every_ten_seconds() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let total = AtomicU64::new(0);
+        let mut report = CountReport::default();
+        assert_eq!(report.due(&total, start), None, "nothing to report");
+        total.store(5, Ordering::Relaxed);
+        assert_eq!(report.due(&total, start), Some(5));
+        total.store(9, Ordering::Relaxed);
+        assert_eq!(report.due(&total, after(9)), None, "too soon");
+        assert_eq!(report.due(&total, after(10)), Some(9));
+        assert_eq!(report.due(&total, after(60)), None, "nothing new");
+    }
+
     /// A pipe that never takes a byte.
     struct FullPipe;
     impl Write for FullPipe {
@@ -7726,7 +7846,8 @@ mod tests {
         audio
             .mailbox
             .push_planar(&[0.5; 2], &[0.5; 2], Duration::ZERO, old)
-            .unwrap();
+            .unwrap()
+            .queued();
         audio.frames.store(2, Ordering::Release);
         let mut pcm = crate::cef_pcm_wire::PcmSender::new();
         pcm.tick(&audio.mailbox, &mut FullPipe).unwrap();
@@ -7761,7 +7882,8 @@ mod tests {
                     crate::audio::pcm_timestamp(packet * 2),
                     epoch,
                 )
-                .unwrap_or_else(|fault| panic!("packet {packet}: {fault:?}"));
+                .unwrap_or_else(|fault| panic!("packet {packet}: {fault:?}"))
+                .queued();
         }
         let mut written = Vec::new();
         pcm.tick(&audio.mailbox, &mut written).unwrap();

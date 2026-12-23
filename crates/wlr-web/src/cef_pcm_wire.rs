@@ -143,7 +143,8 @@ mod tests {
         queue.start(1).expect("start");
         queue
             .push_planar(&[0.125; 1024], &[-0.25; 1024], Duration::ZERO, 1)
-            .expect("raw callback");
+            .expect("raw callback")
+            .queued();
         let mut sender = PcmSender::new();
         let mut bytes = Vec::new();
         sender.tick(&queue, &mut bytes).expect("framing");
@@ -192,7 +193,8 @@ mod tests {
         queue.start(1).unwrap();
         queue
             .push_planar(&[0.1; 1024], &[0.2; 1024], Duration::ZERO, 1)
-            .unwrap();
+            .unwrap()
+            .queued();
         let mut sender = PcmSender::new();
         let mut output = OneThenBlocked {
             bytes: Vec::new(),
@@ -202,7 +204,8 @@ mod tests {
         queue.start(2).unwrap();
         queue
             .push_planar(&[0.3; 1024], &[0.4; 1024], Duration::ZERO, 2)
-            .unwrap();
+            .unwrap()
+            .queued();
         let mut rest = Vec::new();
         sender.tick(&queue, &mut rest).unwrap();
         output.bytes.extend(rest);
@@ -223,7 +226,8 @@ mod tests {
         queue.start(1).unwrap();
         queue
             .push_planar(&[0.1; 128], &[0.2; 128], Duration::ZERO, 1)
-            .unwrap();
+            .unwrap()
+            .queued();
         let mut sender = PcmSender::new();
         let mut short = &mut [0u8; 16][..];
         assert!(sender.tick(&queue, &mut short).is_err());
@@ -254,7 +258,8 @@ mod tests {
         queue.start(1).unwrap();
         queue
             .push_planar(&[0.1; 128], &[0.2; 128], Duration::ZERO, 1)
-            .unwrap();
+            .unwrap()
+            .queued();
         let mut sender = PcmSender::new();
         let mut output = SignalThenWrite {
             bytes: Vec::new(),

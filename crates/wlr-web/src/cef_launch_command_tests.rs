@@ -2961,6 +2961,9 @@ fn closed_view_status_releases_its_sink_ring() {
     status
         .write_all(&cef_ipc::view_closed_status(second).encode())
         .unwrap();
+    // The stand-in helper sends no heartbeats: the time since the launch is not the
+    // subject here.
+    owner.instance.heartbeat = Some(Instant::now());
     let mut poll_first = || {
         owner
             .view_mut(crate::CefViewId::FIRST)
