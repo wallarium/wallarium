@@ -290,6 +290,8 @@ pub(crate) enum Kind {
     /// 12: the view selected by `WLSV` sounds now; its PCM starts the epoch in
     /// `generation`.
     SoundMoved(CefViewId),
+    /// 13: the page of a view lost its WebGL context and does not restore it.
+    GraphicsLost(CefViewId),
 }
 impl Kind {
     /// The wire number of this kind.
@@ -307,6 +309,7 @@ impl Kind {
             Self::ViewClosed(_) => 10,
             Self::RendererTerminated(..) => 11,
             Self::SoundMoved(_) => 12,
+            Self::GraphicsLost(_) => 13,
         }
     }
     /// The view a view status answers for.
@@ -316,7 +319,8 @@ impl Kind {
             | Self::Activity(view)
             | Self::ViewClosed(view)
             | Self::RendererTerminated(view, _)
-            | Self::SoundMoved(view) => Some(view),
+            | Self::SoundMoved(view)
+            | Self::GraphicsLost(view) => Some(view),
             _ => None,
         }
     }
@@ -338,6 +342,7 @@ impl Kind {
             10 => Self::ViewClosed(addressed()?),
             11 => Self::RendererTerminated(addressed()?, RendererTermination::from_code(nanos)?),
             12 => Self::SoundMoved(addressed()?),
+            13 => Self::GraphicsLost(addressed()?),
             _ => return None,
         })
     }
@@ -457,7 +462,7 @@ impl Header {
                     && matches!(header.nanos, 1 | 2)
                     && u32_at(48) == 0
                     && u32_at(60) == 0 => {}
-            Kind::ViewClosed(_)
+            Kind::ViewClosed(_) | Kind::GraphicsLost(_)
                 if header.payload == 0
                     && header.width == 0
                     && header.height == 0
@@ -775,6 +780,19 @@ pub(crate) fn requested_frame_rate(control: &[u8]) -> Result<Option<u32>, WebErr
         return Err(WebError::Limit("invalid CEF frame rate control"));
     };
     crate::cef_session::validate_frame_rate(u32::from_le_bytes(rate)).map(Some)
+}
+
+/// The status that the page of `view` lost its WebGL context for good.
+pub(crate) fn graphics_lost_status(view: CefViewId) -> Header {
+    Header {
+        kind: Kind::GraphicsLost(view),
+        generation: 0,
+        sequence: 0,
+        nanos: 0,
+        width: 0,
+        height: 0,
+        payload: 0,
+    }
 }
 
 /// The status that `view` sounds now and its PCM starts `epoch`.
@@ -1430,6 +1448,18 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn graphics_lost_status_names_its_view_and_nothing_else() {
+        let view = CefViewId::FIRST.next().unwrap();
+        let status = graphics_lost_status(view);
+        assert_eq!(Header::decode(&status.encode()).unwrap(), status);
+        let mut unaddressed = status.encode();
+        unaddressed[56..60].fill(0);
+        assert!(Header::decode(&unaddressed).is_err());
+        let mut loaded = status.encode();
+        loaded[32] = 1;
+        assert!(Header::decode(&loaded).is_err());
+    }
     #[test]
     fn frame_rate_control_roundtrips_and_rejects_malformed() {
         for rate in [1, 60, 180, 240] {

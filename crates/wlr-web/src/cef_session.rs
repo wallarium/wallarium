@@ -607,6 +607,7 @@ struct Instance {
     gpu_fault: Option<String>,
     /// Ends of the browser's GPU process so far.
     gpu_exits: u32,
+    graphics_loss: GraphicsLoss,
     /// The view whose renderer ended, as the helper reported it.
     renderer_terminated: Option<(crate::CefViewId, cef_ipc::RendererTermination)>,
     epoch: u64,
@@ -843,6 +844,24 @@ fn error_context(
     compact: impl FnOnce() -> String,
 ) -> String {
     if trace { compact() } else { full() }
+}
+
+/// How far apart the end of the GPU process and the page's report of its lost WebGL
+/// context may arrive: they come on different pipes, and a paused page reports late.
+/// A context lost without such an end was dropped by the page itself.
+#[derive(Debug, Default)]
+struct GraphicsLoss {
+    gpu_ended: Option<Instant>,
+    reported: Option<Instant>,
+}
+impl GraphicsLoss {
+    const APART: Duration = Duration::from_secs(30);
+
+    fn broke_the_page(&self) -> bool {
+        self.gpu_ended
+            .zip(self.reported)
+            .is_some_and(|(end, lost)| end.max(lost).duration_since(end.min(lost)) <= Self::APART)
+    }
 }
 
 /// How many ends of its GPU process one browser may report in the journal.
@@ -1153,6 +1172,7 @@ impl CefInstance {
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 gpu_exits: 0,
+                graphics_loss: GraphicsLoss::default(),
                 renderer_terminated: None,
                 epoch,
                 terminal: None,
@@ -1755,6 +1775,12 @@ impl CefInstance {
     /// frame path also updates the recipe so recreation starts with CPU frames.
     pub fn recovery_reason(&self) -> Option<CefRecoveryReason> {
         self.instance.recovery_reason()
+    }
+    /// The end of the GPU process took the page's WebGL context, and the page does not
+    /// restore it: the browser lives, the wallpaper does not. Only a new browser draws
+    /// it again.
+    pub fn page_graphics_lost(&self) -> bool {
+        self.instance.graphics_loss.broke_the_page()
     }
     /// Native helper epoch, advanced only after confirmed retirement and recreation.
     pub fn epoch(&self) -> u64 {
@@ -2697,6 +2723,7 @@ impl Instance {
                     let exits = append_counting_gpu_exits(&mut self.diagnostics, &bytes[..count]);
                     for _ in 0..exits {
                         self.gpu_exits += 1;
+                        self.graphics_loss.gpu_ended = Some(Instant::now());
                         if self.gpu_exits <= REPORTED_GPU_EXITS {
                             eprintln!(
                                 "web: the GPU process of the browser ended unexpectedly (time {} of this browser)",
@@ -3025,6 +3052,7 @@ impl Instance {
                 | Kind::Activity(_)
                 | Kind::ViewClosed(_)
                 | Kind::SoundMoved(_)
+                | Kind::GraphicsLost(_)
                 | Kind::GpuFault
                     if !self.caps_verified && reaped => {}
                 Kind::Heartbeat if self.caps_verified => self.heartbeat = Some(now),
@@ -3093,6 +3121,9 @@ impl Instance {
                     // Status and PCM use independent pipes: never rewind an epoch
                     // already consumed.
                     self.observe_pcm_epoch(header.generation);
+                }
+                Kind::GraphicsLost(_) if self.caps_verified => {
+                    self.graphics_loss.reported = Some(now);
                 }
                 Kind::RendererTerminated(view, termination) if self.caps_verified => {
                     if self.renderer_terminated.is_some()
@@ -5295,6 +5326,7 @@ impl CefInstance {
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 gpu_exits: 0,
+                graphics_loss: GraphicsLoss::default(),
                 renderer_terminated: None,
                 epoch: 0,
                 terminal: Some("retained owner".to_owned()),

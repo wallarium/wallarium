@@ -530,6 +530,8 @@ struct View {
     /// The first `cef_termination_status_t` CEF reported for this view's renderer
     /// outside a stop; the turn reports it and stops the instance.
     renderer_terminated: OnceLock<cef_termination_status_t>,
+    /// The page lost its WebGL context and does not restore it; not reported yet.
+    graphics_lost: AtomicBool,
     pool: Mutex<Pool>,
     spectrum: Mutex<SpectrumBridge>,
     audio_handler: AtomicPtr<cef_audio_handler_t>,
@@ -3082,6 +3084,7 @@ fn build_view(
         document_response: Mutex::new(None),
         closed: AtomicBool::new(false),
         renderer_terminated: OnceLock::new(),
+        graphics_lost: AtomicBool::new(false),
         pool: Mutex::new(Pool {
             free: (0..3)
                 .map(|_| Vec::with_capacity(MAX_FRAME_BYTES))
@@ -3454,6 +3457,18 @@ unsafe extern "C" fn renderer_message(
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .acknowledge(ticket);
+                }
+                return 1;
+            }
+            if super::renderer::named_message_list(
+                view.process.free_string,
+                message,
+                super::graphics_v8::MESSAGE,
+            )
+            .is_some()
+            {
+                if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
+                    view.graphics_lost.store(true, Ordering::Release);
                 }
                 return 1;
             }
@@ -5984,6 +5999,9 @@ fn run_process(
             page.send_property_status(output, &mut fault);
         }
         send_heartbeat(output, &mut last_heartbeat, &fault);
+        for page in views.pages() {
+            send_graphics_lost(output, &page.view, &mut fault);
+        }
         send_renderer_terminated(output, &mut terminated, &mut fault);
         if process.stopping.load(Ordering::Acquire) {
             views.close_all(&mut fault);
@@ -6027,6 +6045,18 @@ fn run_process(
     match fault.error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// Writes that the page of `view` lost its WebGL context; a full pipe retries next turn.
+fn send_graphics_lost(status: &mut File, view: &View, fault: &mut LoopFault<'_>) {
+    if !view.graphics_lost.load(Ordering::Acquire) {
+        return;
+    }
+    match status.write(&cef_ipc::graphics_lost_status(view.id).encode()) {
+        Ok(64) => view.graphics_lost.store(false, Ordering::Release),
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+        _ => fault.replace(WebError::Limit("graphics lost status channel failed")),
     }
 }
 
@@ -6507,6 +6537,7 @@ mod tests {
             navigation: Mutex::new(Navigation::new("", false)),
             closed: AtomicBool::new(false),
             renderer_terminated: OnceLock::new(),
+            graphics_lost: AtomicBool::new(false),
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 gpu_free: (0..cef_gpu_frames::SLOTS).rev().collect(),

@@ -1523,6 +1523,16 @@ impl WebPlayback {
         if let Some(failure) = &self.cleanup_failure {
             bail!("CEF cleanup: {failure}");
         }
+        if !self.recovery_requested
+            && self
+                .session
+                .as_ref()
+                .is_some_and(CefInstance::page_graphics_lost)
+        {
+            let reason = "the page lost WebGL with the browser's GPU process";
+            eprintln!("web: {reason}; starting the browser again");
+            self.recreate_browser(reason)?;
+        }
         if self.recovery_requested && self.service_recovery(RelaunchPolicy::RetryWithBackoff)? {
             return Ok(());
         }
@@ -1716,26 +1726,30 @@ impl WebPlayback {
     fn request_recovery(&mut self, error: wlr_web::WebError) -> Result<()> {
         self.record_resource_exhaustion(&error);
         self.sync_gpu_frame_path();
-        for view in self.pages.iter_mut().filter_map(|page| page.view.as_mut()) {
-            view.pointer.invalidate();
-            view.pointer_target = None;
-        }
         // Recovery requires a typed cause from the provider.
         // Error text never classifies malformed IPC or resource-limit failures.
         if !can_recover_session(self.session.as_ref()) {
             return Err(error.into());
         }
+        self.recreate_browser(&format!("web browser unavailable: {error}"))
+    }
+    /// Retires the browser, whether it runs or not, and starts another within the
+    /// restart policy; the last picture stays on screen meanwhile.
+    fn recreate_browser(&mut self, reason: &str) -> Result<()> {
+        for view in self.pages.iter_mut().filter_map(|page| page.view.as_mut()) {
+            view.pointer.invalidate();
+            view.pointer_target = None;
+        }
         if !self.recovery_requested {
             self.restarts
                 .failed(Instant::now())
-                .with_context(|| format!("web browser unavailable: {error}"))?;
+                .with_context(|| reason.to_owned())?;
             if let Some(trace) = &mut self.trace {
                 trace.recoveries = trace.recoveries.saturating_add(1);
             }
         }
-        self.diagnostics.warning(format!(
-            "web browser unavailable: {error}; retiring before recreation"
-        ));
+        self.diagnostics
+            .warning(format!("{reason}; retiring before recreation"));
         self.recovery_requested = true;
         // The instance is gone for the pages: their paints go back to it and
         // they wait without views for the recreated one.
