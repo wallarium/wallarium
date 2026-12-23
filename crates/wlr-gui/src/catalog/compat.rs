@@ -98,15 +98,10 @@ pub fn static_verdict(entry: &CatalogEntry, all: &[CatalogEntry]) -> Compat {
 /// Whether Web wallpapers lack the browser package: it is not installed or is another build. Any
 /// other code is a fault of the installation itself.
 pub fn needs_browser_package(web: &KindStatus) -> bool {
-    !web.available
-        && matches!(
-            web.code,
-            Some(
-                UnavailableCode::PathMissing
-                    | UnavailableCode::NotFound
-                    | UnavailableCode::WrongVersion
-            )
-        )
+    matches!(
+        web.code,
+        Some(UnavailableCode::RuntimeMissing | UnavailableCode::WrongVersion)
+    )
 }
 
 /// Why the installation cannot run `entry` whatever the project holds, from the manager's `web`
@@ -119,15 +114,17 @@ pub fn installation_verdict(
     if engine_kind(entry, all) != ProjectType::Web {
         return None;
     }
-    let reason = if needs_browser_package(web) {
-        UnsupportedReason::BrowserPackage
-    } else if web.code == Some(UnavailableCode::Untrusted) {
-        UnsupportedReason::Engine {
-            code: "untrusted".into(),
+    let reason = match web.code {
+        _ if needs_browser_package(web) => UnsupportedReason::BrowserPackage,
+        // A part of the engine is missing or refused: the manager's reason names its path.
+        Some(
+            UnavailableCode::PathMissing | UnavailableCode::NotFound | UnavailableCode::Untrusted,
+        ) => UnsupportedReason::Engine {
+            code: "installation".into(),
             reason: web.reason.clone().unwrap_or_default(),
-        }
-    } else {
-        return None;
+        },
+        // Without a valid installation file no kind works; the window reports the file itself.
+        _ => return None,
     };
     Some(Compat::Unsupported { reason })
 }
@@ -197,7 +194,7 @@ mod tests {
         let status = |available, code| KindStatus {
             available,
             code,
-            reason: Some("install.json: no cef_runtime".into()),
+            reason: Some("install.json: no workers.cef_helper".into()),
         };
         let verdicts = |status: &KindStatus| {
             all.iter()
@@ -208,10 +205,10 @@ mod tests {
             reason: UnsupportedReason::BrowserPackage,
         });
         for code in [
-            UnavailableCode::PathMissing,
-            UnavailableCode::NotFound,
+            UnavailableCode::RuntimeMissing,
             UnavailableCode::WrongVersion,
         ] {
+            assert!(needs_browser_package(&status(false, Some(code))));
             assert_eq!(
                 verdicts(&status(false, Some(code))),
                 [missing.clone(), None, None, missing.clone()],
@@ -219,18 +216,26 @@ mod tests {
             );
         }
         assert_eq!(verdicts(&status(true, None)), [None, None, None, None]);
-        // Installing the package does not help here: the manager's reason names the path.
-        let untrusted = verdicts(&status(false, Some(UnavailableCode::Untrusted)));
-        assert_eq!(
-            untrusted[0],
-            Some(Compat::Unsupported {
-                reason: UnsupportedReason::Engine {
-                    code: "untrusted".into(),
-                    reason: "install.json: no cef_runtime".into(),
-                }
-            })
-        );
-        assert_eq!(untrusted[1], None);
+        // Installing the package does not help here.
+        let broken = Some(Compat::Unsupported {
+            reason: UnsupportedReason::Engine {
+                code: "installation".into(),
+                reason: "install.json: no workers.cef_helper".into(),
+            },
+        });
+        for code in [
+            UnavailableCode::PathMissing,
+            UnavailableCode::NotFound,
+            UnavailableCode::Untrusted,
+        ] {
+            let status = status(false, Some(code));
+            assert!(!needs_browser_package(&status));
+            assert_eq!(
+                verdicts(&status),
+                [broken.clone(), None, None, broken.clone()],
+                "{code:?}"
+            );
+        }
     }
 
     #[test]

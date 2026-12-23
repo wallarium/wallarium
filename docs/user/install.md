@@ -161,7 +161,8 @@ as **Unavailable** and says which package to install; restart the wallpaper serv
 
 - **AUR:** install the optional CEF runtime package that pacman suggests for `wallarium-bin` or
   `wallarium-git`.
-- **deb and rpm:** install the `wallarium-cef158` package.
+- **deb and rpm:** install the `wallarium-cef158` package from the same
+  [release page](https://github.com/wallarium/wallarium/releases) as `wallarium`.
 - **Release archive:** `install.sh` installs it unless you passed `--no-cef`; run it again
   without that flag to add it later (`--cef-archive FILE` uses an archive you already
   downloaded). Only if you need a custom location, set it up by hand:
