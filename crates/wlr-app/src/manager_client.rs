@@ -21,9 +21,12 @@ use wlr_control::{
     },
 };
 
+use wlr_host_env::ServiceStart;
+
 use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET};
 
 const CLIENT_NAME: &str = concat!("wallarium-cli/", env!("CARGO_PKG_VERSION"));
+const INSTALL_GUIDE: &str = "https://github.com/wallarium/wallarium/blob/main/docs/user/install.md";
 const PROTOCOL_MISMATCH: &str = "manager is running a different control protocol version. Restart the service with the matching version";
 
 /// Sends the CLI request `cli` (`command`, `outputs`, `config`, validated by
@@ -93,9 +96,17 @@ fn not_running(endpoint: &Endpoint) -> String {
     let socket = endpoint.path().display();
     match endpoint.source() {
         Source::RuntimeLink => format!(
-            "the wallpaper service is not running. Start it with: {}\n\
+            "the wallpaper service is not running{}\n\
              If a service still runs with a state directory of its own, name it with --state-dir",
-            wlr_host_env::service_start_command()
+            match ServiceStart::of_this_host() {
+                ServiceStart::Command(command) => format!(". Start it with: {command}"),
+                ServiceStart::NotInstalled => format!(
+                    ": Wallarium is not installed as a service here. How to install it: {INSTALL_GUIDE}"
+                ),
+                ServiceStart::Unknown(error) => format!(
+                    ". How to start it is unknown, the installation file cannot be used: {error}"
+                ),
+            }
         ),
         Source::StateDir => format!(
             "no wallpaper service runs with --state-dir {}",

@@ -1,6 +1,52 @@
-//! How the installed wallpaper service is started: the shell command the CLI
-//! and the picker advise, and the launchd job behind it, which the picker also
-//! drives itself. Nothing is run here.
+//! How the wallpaper service of this host is started: what the CLI and the
+//! picker advise, and the launchd job behind it, which the picker also drives
+//! itself. Nothing is run here.
+
+use crate::{InstallCandidates, InstallError, InstallRecord, LoadedInstall, ServiceNaming};
+
+/// How the wallpaper service is started, from the installation file.
+#[derive(Debug)]
+pub enum ServiceStart {
+    /// This shell command starts it.
+    Command(String),
+    /// Wallarium is not installed as a service: there is nothing to start.
+    NotInstalled,
+    /// The installation file does not tell; the error names it and the reason.
+    Unknown(InstallError),
+}
+
+impl ServiceStart {
+    /// The service of this process's user.
+    pub fn of_this_host() -> Self {
+        Self::of(
+            InstallCandidates::from_env().load(),
+            ServiceNaming::HOST,
+            user_id(),
+        )
+    }
+
+    fn of(install: Result<LoadedInstall, InstallError>, naming: ServiceNaming, uid: u32) -> Self {
+        match install {
+            Ok(install) => match install.record.service_unit() {
+                Some(unit) => Self::Command(command(&install.record, unit, naming, uid)),
+                None => Self::NotInstalled,
+            },
+            Err(InstallError::NotFound { .. }) => Self::NotInstalled,
+            Err(error) => Self::Unknown(error),
+        }
+    }
+}
+
+/// The user in a launchd domain; no other platform asks for it.
+#[cfg(unix)]
+fn user_id() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+#[cfg(not(unix))]
+fn user_id() -> u32 {
+    0
+}
 
 /// The job of a LaunchAgent in the user's `gui` domain, as `launchctl` names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,42 +87,7 @@ impl LaunchAgent {
     }
 }
 
-/// Starts a manager by hand where no service is installed: it needs a private
-/// directory of its own, and clients find it through its link.
-const BY_HAND: &str = r#"wallarium manager serve --state-dir "$(mktemp -d)""#;
-
-/// The shell command that starts the service of this installation, or a
-/// manager by hand when no service is installed.
-#[cfg(unix)]
-pub fn service_start_command() -> String {
-    // Without a readable installation file no service is known.
-    let install = crate::InstallCandidates::from_env().load().ok();
-    start_command(
-        install.as_ref().map(|install| &install.record),
-        crate::ServiceNaming::HOST,
-        rustix::process::getuid().as_raw(),
-    )
-}
-
-/// The shell command that starts a manager by hand: no service exists here.
-#[cfg(not(unix))]
-pub fn service_start_command() -> String {
-    BY_HAND.to_owned()
-}
-
-#[cfg(unix)]
-fn start_command(
-    install: Option<&crate::InstallRecord>,
-    naming: crate::ServiceNaming,
-    uid: u32,
-) -> String {
-    use crate::ServiceNaming;
-
-    let Some((install, unit)) =
-        install.and_then(|install| Some((install, install.service_unit()?)))
-    else {
-        return BY_HAND.to_owned();
-    };
+fn command(install: &InstallRecord, unit: &str, naming: ServiceNaming, uid: u32) -> String {
     match (naming, install.launcher()) {
         // The launcher also passes the session's display to the service.
         (ServiceNaming::SystemdUnit, Some(launcher)) => {
@@ -96,7 +107,6 @@ fn start_command(
 }
 
 /// `text` as one word of a POSIX shell, quoted only when it has to be.
-#[cfg(unix)]
 fn shell_word(text: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
     if !text.is_empty() && text.chars().all(plain) {
@@ -106,41 +116,80 @@ fn shell_word(text: &str) -> String {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{InstallRecord, ServiceNaming};
+    use std::path::PathBuf;
 
-    fn record(launcher: Option<&str>) -> InstallRecord {
-        // A name both systemd and launchd admit.
+    use super::*;
+    use crate::{InstallSource, RecordError, SelectedInstall};
+
+    fn installed(
+        unit: Option<&str>,
+        launcher: Option<&str>,
+    ) -> Result<LoadedInstall, InstallError> {
         let json = serde_json::json!({"version":crate::INSTALL_SCHEMA,
-            "service_unit":"wallpaper.service","launcher":launcher});
-        InstallRecord::from_json(json.to_string().as_bytes()).unwrap()
+            "service_unit":unit,"launcher":launcher});
+        Ok(LoadedInstall {
+            selected: SelectedInstall {
+                source: InstallSource::User,
+                path: PathBuf::from("/i/install.json"),
+            },
+            record: InstallRecord::from_json(json.to_string().as_bytes()).unwrap(),
+        })
+    }
+
+    /// The command of an installation whose service has a name both systemd
+    /// and launchd admit.
+    fn command(launcher: Option<&str>, naming: ServiceNaming) -> String {
+        match ServiceStart::of(installed(Some("wallpaper.service"), launcher), naming, 501) {
+            ServiceStart::Command(command) => command,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
     fn the_start_command_follows_the_installation() {
-        let launcher = record(Some("/opt/w/wallarium-session"));
-        let unit = record(None);
-        let command = |record, naming| start_command(record, naming, 501);
+        let launcher = Some("/opt/w/wallarium-session");
         assert_eq!(
-            command(Some(&launcher), ServiceNaming::SystemdUnit),
+            command(launcher, ServiceNaming::SystemdUnit),
             "/opt/w/wallarium-session start"
         );
         assert_eq!(
-            command(Some(&unit), ServiceNaming::SystemdUnit),
+            command(None, ServiceNaming::SystemdUnit),
             "systemctl --user start wallpaper.service"
         );
-        for record in [&launcher, &unit] {
+        for launcher in [launcher, None] {
             assert_eq!(
-                command(Some(record), ServiceNaming::LaunchdLabel),
+                command(launcher, ServiceNaming::LaunchdLabel),
                 "launchctl bootstrap gui/501 ~/Library/LaunchAgents/wallpaper.service.plist; \
                  launchctl kickstart gui/501/wallpaper.service"
             );
         }
-        for naming in [ServiceNaming::SystemdUnit, ServiceNaming::LaunchdLabel] {
-            assert_eq!(command(None, naming), BY_HAND);
-        }
+    }
+
+    /// Nothing to start and not knowing it are different answers: a broken
+    /// installation file is named with its reason.
+    #[test]
+    fn a_missing_service_and_an_unreadable_file_are_told_apart() {
+        let of = |install| ServiceStart::of(install, ServiceNaming::HOST, 501);
+        assert!(matches!(
+            of(installed(None, Some("/opt/w/s"))),
+            ServiceStart::NotInstalled
+        ));
+        assert!(matches!(
+            of(Err(InstallError::NotFound {
+                searched: Vec::new()
+            })),
+            ServiceStart::NotInstalled
+        ));
+        let broken = of(Err(InstallError::Record {
+            path: PathBuf::from("/i/install.json"),
+            source: RecordError::Malformed("not JSON".into()),
+        }));
+        let ServiceStart::Unknown(error) = broken else {
+            panic!("{broken:?}");
+        };
+        assert_eq!(error.to_string(), "/i/install.json: not JSON");
     }
 
     /// One word whatever the path holds; a shell runs such a command in the
@@ -154,7 +203,7 @@ mod tests {
             ("/it's/s", r"'/it'\''s/s'"),
         ] {
             assert_eq!(
-                start_command(Some(&record(Some(path))), ServiceNaming::SystemdUnit, 1),
+                command(Some(path), ServiceNaming::SystemdUnit),
                 format!("{word} start")
             );
         }

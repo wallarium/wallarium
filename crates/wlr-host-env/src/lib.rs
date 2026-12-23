@@ -58,7 +58,7 @@ pub use install::{
     SYSTEM_INSTALL_FILE, SelectedInstall, ServiceNaming, USER_INSTALL_FILE, read_install_record,
     user_install_file,
 };
-pub use service_start::{LaunchAgent, service_start_command};
+pub use service_start::{LaunchAgent, ServiceStart};
 
 /// Why a host resource was not admitted.
 #[derive(Debug, thiserror::Error)]

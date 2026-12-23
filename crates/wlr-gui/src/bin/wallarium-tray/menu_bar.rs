@@ -137,6 +137,7 @@ mod tests {
     fn the_offline_tooltip_shows_the_connection_failure() {
         for (offline, text) in [
             (Offline::NotRunning, Text::Offline),
+            (Offline::Lost, Text::Lost),
             (Offline::OtherVersion, Text::OtherVersion),
             (Offline::NoAddress, Text::NoAddress),
         ] {

@@ -2,8 +2,8 @@
 //! in the offline banner and the «Сервис обоев» card in settings, with the line
 //! saying whether this session can show the tray icon (decision `gui/tray-exit-without-sni-watcher`).
 //!
-//! Kept apart from the controller in `app.rs`: it only needs the window, the
-//! toasts and the link's reconnect, which it reaches through `Backend`.
+//! Kept apart from the controller in `app.rs`: it only needs the window and
+//! the toasts. The link notices a started service by its socket.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,9 +15,9 @@ use wlr_gui::{
     tr,
     tray_host::{self, HostStatus},
 };
-use wlr_host_env::InstallSource;
+use wlr_host_env::{InstallSource, ServiceStart};
 
-use crate::{AppWindow, Backend, ServiceBackend, app};
+use crate::{AppWindow, ServiceBackend, app};
 
 /// Probes the capability once and wires the service callbacks.
 pub fn install(window: &AppWindow) {
@@ -29,7 +29,13 @@ pub fn install(window: &AppWindow) {
         ServiceCapability::Unavailable { key, reason, field } => {
             eprintln!("wallarium-picker: service control unavailable: {reason}");
             ui.set_available(false);
-            ui.set_start_command(wlr_host_env::service_start_command().into());
+            let (kind, detail) = match ServiceStart::of_this_host() {
+                ServiceStart::Command(command) => (0, command),
+                ServiceStart::NotInstalled => (1, String::new()),
+                ServiceStart::Unknown(error) => (2, error.to_string()),
+            };
+            ui.set_start_kind(kind);
+            ui.set_start_detail(detail.into());
             ui.set_reason_key(key.index());
             ui.set_reason_field(field.unwrap_or_default().into());
             ui.set_reason(reason.into());
@@ -149,8 +155,6 @@ fn finished(window: &AppWindow, action: Action, result: Result<Outcome, ServiceE
         (Action::Start, None) => {
             let label = ui.get_started_label().to_string();
             app::with_app(move |app| app.toast(1, 0, &label, ""));
-            // The socket is up now: reconnect without waiting for the back-off.
-            window.global::<Backend>().invoke_reconnect();
         }
         (Action::Stop, None) => {
             let label = ui.get_stopped_label().to_string();

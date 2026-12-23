@@ -34,8 +34,12 @@ the picker, the tray and the service must come from the same release.
 ## The picker says "Cannot determine the address of the wallpaper service"
 
 The line below the message says what to correct. Either the app was not opened from your desktop
-session and `XDG_RUNTIME_DIR` is not set, or the folder `$XDG_RUNTIME_DIR/wallarium` is open to
-other users: run `chmod 700 "$XDG_RUNTIME_DIR/wallarium"`.
+session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
+`$XDG_RUNTIME_DIR/wallarium`; `ls -ld "$XDG_RUNTIME_DIR/wallarium"` shows its owner and mode:
+
+- It is yours but open to others: run `chmod 700 "$XDG_RUNTIME_DIR/wallarium"`.
+- It belongs to another user, for example to root after Wallarium was run with `sudo`: remove it with
+  `sudo rm -r "$XDG_RUNTIME_DIR/wallarium"` and start the service again.
 
 ## No wallpaper on the screen
 

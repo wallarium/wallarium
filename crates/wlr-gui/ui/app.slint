@@ -301,7 +301,7 @@ component OfflineNotice inherits Notice {
                     }
                     Text {
                         text: !ServiceBackend.available && Backend.offline-kind == 0
-                            ? @tr("Start it with “{}” or install the engine with its service. ({})", ServiceBackend.start-command, Backend.offline-detail)
+                            ? ServiceBackend.start-help
                             : Backend.offline-detail;
                         color: Theme.muted;
                         font-size: Theme.font-xs;

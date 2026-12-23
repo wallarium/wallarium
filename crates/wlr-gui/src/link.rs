@@ -3,7 +3,8 @@
 //! The UI thread never touches a socket. [`ManagerLink`] owns three threads:
 //!
 //! * **watcher** — handshake, outputs and a verified event subscription; on loss it
-//!   reports [`LinkEvent::Offline`] and reconnects with a growing pause
+//!   reports [`LinkEvent::Offline`] and reconnects: to a manager that is not
+//!   running as soon as its socket appears, otherwise also with a growing pause
 //!   (0.5 s … 5 s).
 //! * **commands** — mutating requests, strictly one after another in the order
 //!   the user made them; offers are accepted once (the user already confirmed
@@ -32,11 +33,12 @@ use wlr_control::{
         Capability, Dependency, ErrorCode, Event, Inspect, OutputInfo, RejectionCode, Reply,
         Request, ServerHello, Status, WallpaperAudio,
     },
+    socket_watch::{SocketWatch, Waited, Waker},
 };
 
 use crate::tr;
 
-/// First pause before reconnecting; doubles up to [`MAX_RECONNECT_PAUSE`].
+/// First pause before trying a failing manager again; doubles up to [`MAX_RECONNECT_PAUSE`].
 const FIRST_RECONNECT_PAUSE: Duration = Duration::from_millis(500);
 /// Longest pause between reconnection attempts.
 const MAX_RECONNECT_PAUSE: Duration = Duration::from_secs(5);
@@ -498,7 +500,8 @@ struct Shared {
     commands_ready: Condvar,
     reads_ready: Condvar,
     /// Wakes the watcher early (stop or reconnect request).
-    nudge: (Mutex<bool>, Condvar),
+    /// Ends the watcher's wait.
+    waker: Waker,
     closer: Mutex<Option<SubscriptionCloser>>,
     next_ticket: AtomicU64,
 }
@@ -524,7 +527,7 @@ impl ManagerLink {
     ///
     /// # Errors
     ///
-    /// If a thread cannot be spawned.
+    /// If a thread cannot be spawned or no descriptors are left.
     pub fn start(
         socket: Option<PathBuf>,
         client_name: &str,
@@ -541,7 +544,7 @@ impl ManagerLink {
             queues: Mutex::new(Queues::default()),
             commands_ready: Condvar::new(),
             reads_ready: Condvar::new(),
-            nudge: (Mutex::new(false), Condvar::new()),
+            waker: Waker::new()?,
             closer: Mutex::new(None),
             next_ticket: AtomicU64::new(1),
         });
@@ -717,7 +720,7 @@ impl ManagerLink {
 
     /// Asks the watcher to reconnect now instead of waiting out its pause.
     pub fn reconnect_now(&self) {
-        self.shared.nudge();
+        self.shared.waker.wake();
     }
 }
 
@@ -735,7 +738,7 @@ impl Drop for ManagerLink {
         }
         self.shared.commands_ready.notify_all();
         self.shared.reads_ready.notify_all();
-        self.shared.nudge();
+        self.shared.waker.wake();
     }
 }
 
@@ -765,32 +768,17 @@ impl Shared {
         Client::new(socket, ClientOptions::new(self.client_name.as_str()))
     }
 
-    /// The watcher's client: [`watcher`] itself waits for an absent manager, so
-    /// the window hears of the absence at once.
-    fn watching_client_at(&self, socket: PathBuf) -> Client {
+    /// The watcher's client. [`watcher`] itself waits for an absent manager, so
+    /// the window hears of the absence at once, unless its socket has just
+    /// `appeared`: a listener follows then.
+    fn watching_client_at(&self, socket: PathBuf, appeared: bool) -> Client {
         let mut options = ClientOptions::new(self.client_name.as_str());
-        options.retry_absent = false;
+        options.retry_absent = appeared;
         Client::new(socket, options)
     }
 
     fn client(&self) -> Result<Client, ClientError> {
         Ok(self.client_at(self.discover_socket()?))
-    }
-
-    fn nudge(&self) {
-        let (flag, wake) = &self.nudge;
-        *flag.lock().expect("nudge lock poisoned") = true;
-        wake.notify_all();
-    }
-
-    /// Sleeps up to `pause`; returns early on [`Shared::nudge`].
-    fn pause(&self, pause: Duration) {
-        let (flag, wake) = &self.nudge;
-        let guard = flag.lock().expect("nudge lock poisoned");
-        let (mut guard, _) = wake
-            .wait_timeout_while(guard, pause, |nudged| !*nudged && !self.stopped())
-            .expect("nudge lock poisoned");
-        *guard = false;
     }
 }
 
@@ -823,9 +811,15 @@ fn connection_closed() -> Failure {
 
 fn watcher(shared: &Shared) {
     let mut pause = FIRST_RECONNECT_PAUSE;
+    let mut appeared = false;
     while !shared.stopped() {
         shared.emit(LinkEvent::Connecting);
-        let failure = watch_once(shared, &mut pause)
+        let socket = shared.discover_socket();
+        // Before the attempt: a socket that appears during it is not missed.
+        let watch = socket.as_deref().ok().map(SocketWatch::new);
+        let failure = socket
+            .map_err(Failure::from)
+            .and_then(|socket| watch_once(shared, &socket, appeared, &mut pause))
             .err()
             .unwrap_or_else(connection_closed);
         shared.generation.fetch_add(1, Ordering::AcqRel);
@@ -845,20 +839,37 @@ fn watcher(shared: &Shared) {
         if shared.stopped() {
             break;
         }
+        let absent = failure.kind == FailureKind::NotRunning;
         shared.emit(LinkEvent::Offline(failure));
-        shared.pause(pause);
-        pause = (pause * 2).min(MAX_RECONNECT_PAUSE);
+        let waited = match watch {
+            // Only a new socket ends the absence.
+            Some(watch) if absent => watch.wait(None, &shared.waker),
+            Some(watch) => watch.wait(Some(pause), &shared.waker),
+            None => shared.waker.wait(pause),
+        };
+        appeared = waited == Waited::Appeared;
+        pause = if absent {
+            FIRST_RECONNECT_PAUSE
+        } else {
+            (pause * 2).min(MAX_RECONNECT_PAUSE)
+        };
     }
 }
 
 /// One connected period: returns when the subscription ends.
-fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), Failure> {
-    let socket = shared.discover_socket()?;
-    let endpoint = Endpoint::open(&socket);
+fn watch_once(
+    shared: &Shared,
+    socket: &Path,
+    appeared: bool,
+    pause: &mut Duration,
+) -> Result<(), Failure> {
+    let endpoint = Endpoint::open(socket);
     let client = shared.watching_client_at(
-        endpoint
-            .as_ref()
-            .map_or_else(|_| socket.clone(), |endpoint| endpoint.connect_to.clone()),
+        endpoint.as_ref().map_or_else(
+            |_| socket.to_owned(),
+            |endpoint| endpoint.connect_to.clone(),
+        ),
+        appeared,
     );
     let hello = client.hello()?;
     if !REQUIRED_CAPABILITIES
@@ -867,13 +878,13 @@ fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), Failure> {
     {
         return Err(ClientError::UnsupportedProtocol { supported: None }.into());
     }
-    let endpoint = endpoint.map_err(|reason| pin_failure(&socket, &reason))?;
-    if !endpoint.is_at(&socket) {
+    let endpoint = endpoint.map_err(|reason| pin_failure(socket, &reason))?;
+    if !endpoint.is_at(socket) {
         return Err(connection_closed());
     }
     let outputs = client.request(Request::ListOutputs {});
     let subscription = client.subscribe()?;
-    if !endpoint.is_at(&socket) {
+    if !endpoint.is_at(socket) {
         return Err(connection_closed());
     }
     {
@@ -962,7 +973,7 @@ fn command_worker(shared: &Shared) {
                     | FailureKind::TimedOut
             )
         {
-            shared.nudge();
+            shared.waker.wake();
         }
         shared.emit(LinkEvent::Done {
             ticket,
@@ -1812,6 +1823,34 @@ mod tests {
         // The client's own retries take 1.27 s.
         let waited = reported - began;
         assert!(waited < Duration::from_secs(1), "{waited:?}");
+    }
+
+    /// While no service runs nothing is tried again and again; once it starts,
+    /// however late, the link connects at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_service_started_late_is_reached_without_a_pause() {
+        let dir = TempDir::new();
+        let directory = dir.path().join("wallarium");
+        let socket = directory.join("manager.sock");
+        let (tx, events) = mpsc::channel();
+        let _link = ManagerLink::start(Some(socket.clone()), "test/1", move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        let next = || events.recv_timeout(WAIT).unwrap();
+        assert!(matches!(next(), LinkEvent::Connecting));
+        assert!(matches!(next(), LinkEvent::Offline(_)));
+        let quiet = events.recv_timeout(Duration::from_millis(1500));
+        assert!(quiet.is_err(), "tried again without a reason: {quiet:?}");
+
+        std::fs::create_dir(&directory).unwrap();
+        let began = Instant::now();
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _peer = handshake(&listener);
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
     }
 
     #[test]

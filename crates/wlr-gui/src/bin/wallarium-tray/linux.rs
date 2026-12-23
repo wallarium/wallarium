@@ -490,9 +490,6 @@ pub fn run() -> anyhow::Result<ExitCode> {
                 let Some(state) = &mut view else { continue };
                 if let Some(error) = state.finish(action, result) {
                     eprintln!("wallarium-tray: {error}");
-                } else if action == Action::Start {
-                    // The socket is up now: do not wait for the next back-off step.
-                    link.reconnect_now();
                 }
             }
         }

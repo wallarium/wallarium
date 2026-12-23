@@ -101,7 +101,7 @@ export component ManagerHelp inherits Callout {
     text: no-address ? Backend.offline-detail
         : ServiceBackend.available
         ? @tr("Start the wallpaper service to show wallpapers. The window connects automatically.")
-        : @tr("The wallpaper service shows your wallpapers. Start it in a terminal with “{}” or install the engine with its service. The window connects automatically.", ServiceBackend.start-command);
+        : @tr("The wallpaper service shows your wallpapers. {} The window connects automatically.", ServiceBackend.start-help);
     HorizontalLayout {
         alignment: start;
         spacing: 8px;

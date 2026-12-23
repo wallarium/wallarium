@@ -36,8 +36,12 @@ wallarium manager status                           # состояние мони
 ## Окно выбора пишет «Не удаётся определить адрес службы обоев»
 
 Строка под сообщением говорит, что исправить. Либо приложение открыто не из сеанса рабочего стола и
-`XDG_RUNTIME_DIR` не задана, либо папка `$XDG_RUNTIME_DIR/wallarium` открыта другим пользователям:
-выполните `chmod 700 "$XDG_RUNTIME_DIR/wallarium"`.
+`XDG_RUNTIME_DIR` не задана, либо что-то не так с папкой `$XDG_RUNTIME_DIR/wallarium`; её владельца и
+права покажет `ls -ld "$XDG_RUNTIME_DIR/wallarium"`:
+
+- Папка ваша, но открыта другим: выполните `chmod 700 "$XDG_RUNTIME_DIR/wallarium"`.
+- Папка принадлежит другому пользователю, например root после запуска Wallarium через `sudo`: удалите
+  её командой `sudo rm -r "$XDG_RUNTIME_DIR/wallarium"` и снова запустите службу.
 
 ## На экране нет обоев
 

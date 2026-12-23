@@ -298,6 +298,7 @@ impl Summary {
 #[allow(missing_docs, reason = "each variant is named after its text")]
 pub enum Text {
     /// Offline: the manager speaks another protocol version.
+    Lost,
     OtherVersion,
     NoAddress,
     Title,
@@ -322,7 +323,8 @@ impl Text {
     /// Why there is nothing to control, like the window's banner.
     pub fn of_offline(offline: Offline) -> Self {
         match offline {
-            Offline::NotRunning | Offline::Lost => Self::Offline,
+            Offline::NotRunning => Self::Offline,
+            Offline::Lost => Self::Lost,
             Offline::OtherVersion => Self::OtherVersion,
             Offline::NoAddress => Self::NoAddress,
         }
@@ -341,6 +343,7 @@ impl Text {
             Self::Stop => tr!("Stop wallpapers"),
             Self::Quit => tr!("Remove the tray icon"),
             Self::Offline => tr!("Wallpaper service not running"),
+            Self::Lost => tr!("No connection to the wallpaper service"),
             Self::OtherVersion => {
                 tr!(
                     "The app and wallpaper service versions do not match. Restart the app after updating."
@@ -373,6 +376,9 @@ mod tests {
         assert!(!tip.contains("not running"), "{tip}");
         let plain = Summary::offline_of(Offline::NotRunning);
         assert!(plain.description().contains("not running"));
+        // A busy service runs.
+        let lost = Summary::offline_of(Offline::Lost).description();
+        assert_eq!(lost, "No connection to the wallpaper service");
         let unknown = Summary::offline_of(Offline::NoAddress).description();
         assert!(
             unknown.contains("Cannot determine the address"),

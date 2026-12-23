@@ -358,7 +358,8 @@ impl Service {
 /// What the tray and the window know about the service, without polling (decision `gui/service-items-only-when-available`).
 ///
 /// The state comes from facts only: a live connection to the manager socket
-/// means the service runs; a finished start or stop says what it did; an
+/// means the service runs; a finished stop says that it does not, a finished
+/// start only that the service manager launched it; an
 /// `is-active` answer is asked for only on a user action (menu or page opened).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceView {
@@ -415,8 +416,10 @@ impl ServiceView {
                 self.state = Some(state);
                 None
             }
+            // The start was accepted; that the manager came up is told by the
+            // connection. Until then it can be started again.
             (Action::Start, Ok(Outcome::Done)) => {
-                self.state = Some(UnitState::Active);
+                self.state = None;
                 None
             }
             (Action::Stop, Ok(Outcome::Done)) => {
@@ -491,6 +494,12 @@ mod tests {
         view.finish(Action::Query, Ok(Outcome::State(UnitState::Activating)));
         assert!(!view.can_start(false));
         assert!(view.can_stop(false));
+        // Launched is not running yet: a service that ends at once must not
+        // look like one that runs.
+        view.begin(Action::Start);
+        assert_eq!(view.finish(Action::Start, Ok(Outcome::Done)), None);
+        assert_eq!(view.state, None);
+        assert!(view.can_start(false));
         // A failed start reports and forgets the state.
         view.begin(Action::Start);
         let error = view.finish(

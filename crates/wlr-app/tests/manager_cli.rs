@@ -1332,64 +1332,31 @@ fn every_client_command_finds_the_running_service() {
     fixture.stop_controller();
 }
 
-/// The start command in the error of a command that found no service.
-fn advised_start(stderr: &str) -> &str {
-    let (_, rest) = stderr
-        .split_once("the wallpaper service is not running. Start it with: ")
-        .unwrap_or_else(|| panic!("{stderr}"));
-    rest.lines().next().unwrap()
-}
-
-/// Runs an advised command as pasted into a shell, `wallarium` being on `PATH`.
-fn in_a_shell(fixture: &Fixture, line: &str) -> Command {
-    let engine = Path::new(env!("CARGO_BIN_EXE_wallarium"));
-    let mut path = engine.parent().unwrap().as_os_str().to_owned();
-    path.push(":/usr/bin:/bin");
-    let mut command = Command::new("sh");
-    fixture
-        .isolate(&mut command)
-        .args(["-c", line])
-        .env("PATH", path)
-        // `mktemp` stays inside the fixture.
-        .env("TMPDIR", fixture.runtime())
-        .env_remove("MANAGERPID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    command
-}
-
-/// Before the first start nothing exists yet. The advised command, run as it
-/// is, starts a manager that the next command finds.
+/// Nothing is installed as a service: the error says so with the guide, and
+/// never advises a manager by hand, which would have no scenes, no web pages
+/// and no memory. A broken installation file is named with its reason.
 #[test]
-fn without_an_installed_service_the_advised_command_starts_a_manager() {
-    let mut fixture = Fixture::new();
-    let stderr = reaches_no_service(&mut typed(&fixture, &["status"]));
+fn without_a_known_service_the_error_says_why() {
+    let fixture = Fixture::new();
+    let install = fixture.data_home().join("wallarium/install.json");
+    let not_installed = reaches_no_service(&mut typed(&fixture, &["status"]));
     assert!(
         !fixture.runtime().join("wallarium").exists(),
         "the command created nothing"
     );
-    let start = format!("exec {}", advised_start(&stderr));
-    fixture.child = Some(in_a_shell(&fixture, &start).spawn().unwrap());
-    let deadline = Instant::now() + CHILD_DEADLINE;
-    while !typed(&fixture, &["status"])
-        .output()
-        .unwrap()
-        .status
-        .success()
-    {
+    fs::write(&install, b"{\"version\":").unwrap();
+    let broken = reaches_no_service(&mut typed(&fixture, &["status"]));
+    for (stderr, said) in [
+        (&not_installed, "docs/user/install.md"),
+        (&broken, &*install.to_string_lossy()),
+        (&broken, "not JSON"),
+    ] {
         assert!(
-            fixture
-                .child
-                .as_mut()
-                .unwrap()
-                .try_wait()
-                .unwrap()
-                .is_none(),
-            "the advised command failed: {start}"
+            stderr.contains("the wallpaper service is not running") && stderr.contains(said),
+            "{said}: {stderr}"
         );
-        assert!(Instant::now() < deadline, "no manager after: {start}");
+        assert!(!stderr.contains("manager serve"), "{stderr}");
     }
-    fixture.stop_controller();
 }
 
 /// After a crash that left the link, the advice is the installed service.
@@ -1418,13 +1385,17 @@ fn an_installed_service_is_started_by_its_own_command() {
     )
     .unwrap();
     let stderr = reaches_no_service(&mut typed(&fixture, &["pause"]));
-    let start = advised_start(&stderr);
+    let (_, start) = stderr
+        .split_once("the wallpaper service is not running. Start it with: ")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let start = start.lines().next().unwrap();
     if cfg!(target_os = "macos") {
         // Never run here: it would address the user's own launchd.
         assert!(start.starts_with("launchctl bootstrap gui/"), "{start}");
         return;
     }
-    assert!(in_a_shell(&fixture, start).status().unwrap().success());
+    let shell = Command::new("sh").args(["-c", start]).status().unwrap();
+    assert!(shell.success(), "{start}");
     let ran = fs::read_to_string(fixture.root.join("it's a launcher.ran")).unwrap();
     assert_eq!(ran, "start", "{start}");
 }

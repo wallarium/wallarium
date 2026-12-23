@@ -259,9 +259,6 @@ fn control(
                 let Some(state) = &mut view else { continue };
                 if let Some(error) = state.finish(action, result) {
                     eprintln!("wallarium-tray: {error}");
-                } else if action == ServiceAction::Start {
-                    // The socket is up now: do not wait for the next back-off step.
-                    link.reconnect_now();
                 }
             }
         }
