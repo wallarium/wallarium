@@ -280,14 +280,15 @@ impl Expected<'_> {
         if crate::cef_metrics::enabled() {
             argv.push("--wlr-transfer-trace".into());
         }
-        if self.local_audio {
-            argv.extend(strings(&[
-                "--wlr-local-audio",
-                "--autoplay-policy=no-user-gesture-required",
-            ]));
-        } else {
-            argv.push("--mute-audio".into());
-        }
+        argv.push("--autoplay-policy=no-user-gesture-required".into());
+        argv.push(
+            if self.local_audio {
+                "--wlr-local-audio"
+            } else {
+                "--mute-audio"
+            }
+            .into(),
+        );
         {
             argv.push("--wlr-entry=index.html".into());
             argv.push("--wlr-frame-fd=<fd>".into());

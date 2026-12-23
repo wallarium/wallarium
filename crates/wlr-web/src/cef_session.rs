@@ -1355,14 +1355,13 @@ impl CefInstance {
         if crate::cef_metrics::enabled() {
             command.arg("--wlr-transfer-trace");
         }
-        if config.local_audio {
-            command.args([
-                "--wlr-local-audio",
-                "--autoplay-policy=no-user-gesture-required",
-            ]);
+        // Nobody clicks on a page that starts its media by itself, muted or not.
+        command.arg("--autoplay-policy=no-user-gesture-required");
+        command.arg(if config.local_audio {
+            "--wlr-local-audio"
         } else {
-            command.arg("--mute-audio");
-        }
+            "--mute-audio"
+        });
         let (root, entry) = mount;
         command.arg(format!("--wlr-entry={entry}"));
         let confined = sandbox::confine(
