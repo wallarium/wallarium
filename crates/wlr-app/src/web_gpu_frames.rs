@@ -486,7 +486,8 @@ mod tests {
         }
     }
 
-    /// A browser of the fixture `project` on the DMA-BUF frame path.
+    /// A browser of the fixture `project` with its declared user properties on the
+    /// DMA-BUF frame path.
     fn dmabuf_session(
         project: &str,
         viewport: wlr_web::CefViewport,
@@ -513,6 +514,13 @@ mod tests {
         let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/web")
             .join(project);
+        let properties = wlr_content::load_project(&project)
+            .expect("fixture project")
+            .property_snapshot()
+            .expect("fixture properties");
+        let config = config
+            .with_user_properties(&properties)
+            .expect("fixture properties fit");
         let session = wlr_web::CefInstance::launch_project_scaled(
             &config,
             wlr_web::WebAssets::open(&project, "index.html").expect("fixture project"),
@@ -567,6 +575,49 @@ mod tests {
                 session.diagnostics()
             );
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The page is black until its property listener paints it red, and then it is
+    /// static. Its first frame, of every start, already shows the property.
+    #[test]
+    #[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a GPU with DMA-BUF modifiers"]
+    fn the_first_frame_of_a_static_page_shows_its_properties() {
+        for start in 0..10 {
+            let viewport = wlr_web::CefViewport::new([320, 200], 120).unwrap();
+            let (mut session, gpu, sink) = dmabuf_session("user-properties", viewport);
+            let until = Instant::now() + Duration::from_secs(20);
+            let first = paint(&mut session, CefViewId::FIRST, until);
+            assert_eq!(first.sequence, 1, "start {start}");
+            assert!(
+                matches!(
+                    session.view(CefViewId::FIRST).unwrap().document_state(),
+                    wlr_web::CefDocumentState::Ready { .. }
+                ),
+                "start {start}: the first frame confirms the page"
+            );
+            let slot = first.gpu_slot().expect("a GPU paint");
+            let (texture, extent) = sink.slot_texture(slot).expect("published slot texture");
+            let mut renderer =
+                wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+            renderer
+                .present_web_texture(&gpu, &texture, extent)
+                .unwrap();
+            let rgba = renderer.capture(&gpu, extent).unwrap();
+            assert!(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == [255, 0, 0, 255]),
+                "start {start}: every pixel has the property's colour"
+            );
+            session
+                .view_mut(CefViewId::FIRST)
+                .unwrap()
+                .recycle_paint(first)
+                .unwrap();
+            session.stop().unwrap();
+            sink.retire();
         }
     }
 

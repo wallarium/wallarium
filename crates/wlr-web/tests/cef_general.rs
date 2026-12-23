@@ -45,13 +45,13 @@ fn literal(frame: &OwnedPaint, color: [u8; 4]) -> bool {
         .iter()
         .all(|pixel| *pixel == color)
 }
-fn initial_black_ready(session: &mut CefInstance, property: u64) -> OwnedPaint {
+/// The first frame of the page, which confirms it and already shows its settings.
+fn first_ready(session: &mut CefInstance, property: u64, color: [u8; 4]) -> OwnedPaint {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut first = None;
     loop {
         assert!(
             Instant::now() < deadline,
-            "initial General black P/Q: {}",
+            "first frame: {}",
             session.diagnostics()
         );
         match session
@@ -61,36 +61,25 @@ fn initial_black_ready(session: &mut CefInstance, property: u64) -> OwnedPaint {
             .unwrap()
         {
             CefPoll::Frame(frame) => {
+                assert_eq!(frame.sequence, 1, "no frame may be silently skipped");
                 assert!(
-                    literal(&frame, [0, 0, 0, 255]),
-                    "every initial P/Q must stay black until the first Ready publication; General may not paint early"
+                    literal(&frame, color),
+                    "the first frame shows the general settings"
                 );
-                if first.is_none() {
-                    first = Some(frame.sequence);
-                    assert_eq!(first, Some(1), "initial P must not be silently skipped");
-                }
                 let identity = frame.source_identity().unwrap();
                 assert_eq!(identity.property_revision().get(), property);
-                if let CefDocumentState::Ready {
-                    identity: current,
-                    through_sequence,
-                } = session
-                    .view(wlr_web::CefViewId::FIRST)
-                    .unwrap()
-                    .document_state()
-                    && current == identity
-                    && frame.sequence >= through_sequence
-                {
-                    return frame;
-                }
-                session
-                    .view_mut(wlr_web::CefViewId::FIRST)
-                    .unwrap()
-                    .recycle_paint(frame)
-                    .unwrap();
+                assert!(matches!(
+                    session
+                        .view(wlr_web::CefViewId::FIRST)
+                        .unwrap()
+                        .document_state(),
+                    CefDocumentState::Ready { identity: current, through_sequence }
+                        if current == identity && frame.sequence >= through_sequence
+                ));
+                return frame;
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
-            CefPoll::Stopped => panic!("stopped before initial black Ready"),
+            CefPoll::Stopped => panic!("stopped before the first frame"),
         }
     }
 }
@@ -257,35 +246,14 @@ fn direct_configured_fps_bounds_and_actual_new_context_replay() {
         let configured_user = fps == 60;
         let property = u64::from(configured_user);
         let mut session = launch("index.html", fps, configured_user);
-        let black = initial_black_ready(&mut session, property);
-        let black_identity = black.source_identity();
-        let black_sequence = black.sequence;
-        let initial_ready = session
-            .view(wlr_web::CefViewId::FIRST)
-            .unwrap()
-            .document_state();
-        gpu_equal(&gpu, &mut renderer, &black);
-        session
-            .view_mut(wlr_web::CefViewId::FIRST)
-            .unwrap()
-            .recycle_paint(black)
-            .unwrap();
-        let a = await_color(
+        let a = first_ready(
             &mut session,
+            property,
             if fps == 1 {
                 [0, 0, 255, 255]
             } else {
                 [255, 0, 0, 255]
             },
-            black_sequence,
-            0,
-            property,
-            Some(initial_ready),
-        );
-        assert_eq!(
-            a.source_identity(),
-            black_identity,
-            "General draw retains the initial Ready identity"
         );
         gpu_equal(&gpu, &mut renderer, &a);
         let identity = a.source_identity().unwrap();
