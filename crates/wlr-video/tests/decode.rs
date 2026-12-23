@@ -270,6 +270,26 @@ fn a_video_damaged_in_the_middle_says_why_it_cannot_be_decoded() {
     );
 }
 
+/// A valid GIF is no video container of ours: the refusal names the format.
+#[test]
+fn a_gif_is_refused_by_the_name_of_its_format() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("picture.mp4");
+    let status = Command::new("/usr/bin/ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc=size=64x32:rate=10:duration=0.4", "-f", "gif"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let error = VideoDecoder::open(File::open(&path).unwrap()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the media file cannot be read: \
+         format gif is not supported here, only mov,matroska,webm,avi"
+    );
+}
+
 #[test]
 fn malformed_empty_and_non_regular_inputs_are_errors() {
     let fixture = Fixture::new();

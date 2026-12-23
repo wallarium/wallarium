@@ -464,10 +464,24 @@ pub(crate) fn capture_owned_controlled(
     let process = Process::spawn_owned(command, input)?;
     capture_owned_process(process, control)
 }
-/// The refusal of a probe that exited with `code`: its error lines.
+/// The refusal of a probe that exited with `code`: the format it recognised outside the
+/// whitelist, or its error lines.
 fn refusal(diagnostics: &[u8], code: Option<i32>) -> VideoError {
     let text = String::from_utf8_lossy(diagnostics);
+    if let Some((format, allowed)) = text.lines().find_map(refused_format) {
+        return VideoError::Unreadable(
+            format!("format {format} is not supported here, only {allowed}").into(),
+        );
+    }
     said(text.lines()).map_or(VideoError::Backend("ffprobe", code), VideoError::Unreadable)
+}
+
+/// `[gif @ 0x…] Format not on whitelist 'mov,avi'`: the format of the file, which only the
+/// tag names, and the whitelist.
+fn refused_format(line: &str) -> Option<(&str, &str)> {
+    let (tag, allowed) = line.split_once("] Format not on whitelist '")?;
+    let (format, _) = tag.strip_prefix('[')?.split_once(" @ ")?;
+    Some((format, allowed.strip_suffix('\'')?))
 }
 
 /// Why a decode failed, from the end of FFmpeg's log. A damaged stream makes the codec
@@ -613,6 +627,16 @@ mod tests {
         assert!(
             matches!(&error, Err(VideoError::Unreadable(said)) if &**said == "moov atom not found"),
             "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_format_is_named() {
+        let said =
+            b"[gif @ 0x5] Format not on whitelist 'mov,avi'\n/proc/self/fd/0: Invalid argument\n";
+        assert_eq!(
+            refusal(said, Some(1)).to_string(),
+            "the media file cannot be read: format gif is not supported here, only mov,avi"
         );
     }
 
