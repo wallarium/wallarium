@@ -813,7 +813,7 @@ pub(crate) fn sound_moved_status(view: CefViewId, epoch: u64) -> Header {
 
 /// Why the renderer of a view is of no more use: how CEF 158 reports that its
 /// process ended (`cef_termination_status_t`), or what the helper found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub(crate) enum RendererTermination {
     /// A non-zero exit status.
@@ -830,11 +830,13 @@ pub(crate) enum RendererTermination {
     IntegrityFailure = 5,
     /// The page did not finish a pause or a resume. CEF has no such number.
     ActivityFailed = 6,
+    /// The page owed an answer or a picture for too long. CEF has no such number.
+    Unresponsive = 7,
 }
 impl RendererTermination {
     /// The termination CEF numbers `status`; `None` for a number CEF 158 does not have.
     pub(crate) fn from_cef(status: u32) -> Option<Self> {
-        Self::from_code(status.into()).filter(|termination| *termination != Self::ActivityFailed)
+        Self::from_code(status.into()).filter(|termination| *termination <= Self::IntegrityFailure)
     }
     fn from_code(code: u64) -> Option<Self> {
         Some(match code {
@@ -845,6 +847,7 @@ impl RendererTermination {
             4 => Self::LaunchFailed,
             5 => Self::IntegrityFailure,
             6 => Self::ActivityFailed,
+            7 => Self::Unresponsive,
             _ => return None,
         })
     }
@@ -862,6 +865,7 @@ impl std::fmt::Display for RendererTermination {
             Self::LaunchFailed => "failed to launch",
             Self::IntegrityFailure => "failed its integrity check",
             Self::ActivityFailed => "did not finish a pause or a resume",
+            Self::Unresponsive => "stopped answering",
         })
     }
 }
@@ -1434,7 +1438,7 @@ mod tests {
     #[test]
     fn renderer_terminated_status_requires_view_and_known_code() {
         let second = CefViewId::FIRST.next().unwrap();
-        for code in 0..=6 {
+        for code in 0..=7 {
             let termination = RendererTermination::from_code(code).unwrap();
             let status = renderer_terminated_status(second, termination);
             assert_eq!(status.kind.code(), 11);
@@ -1453,7 +1457,7 @@ mod tests {
             Some(RendererTermination::IntegrityFailure)
         );
         assert_eq!(RendererTermination::from_cef(6), None);
-        for code in [7u64, 8, u64::from(u32::MAX), u64::MAX] {
+        for code in [8u64, 9, u64::from(u32::MAX), u64::MAX] {
             let mut unknown = status.encode();
             unknown[32..40].copy_from_slice(&code.to_le_bytes());
             assert!(

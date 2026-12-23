@@ -243,7 +243,7 @@ return false. Unavailable capture must invalidate state or stop submitting, neve
 a fresh zero sample. The250ms data lifetime uses a conservative cross-process monotonic
 deadline, checked again immediately before calling JS. Updates are admitted at most once
 per34ms; one current-context envelope is in flight and one pending snapshot is replaceable.
-The separate2s ACK watchdog limits renderer liveness. Reload releases every old V8 reference;
+The separate30s ACK watchdog limits renderer liveness. Reload releases every old V8 reference;
 old context data/ACKs cannot invoke the replacement listener or clear its ticket.
 
 `CefConfig::with_local_audio()` explicitly enables local-media/WebAudio capture:

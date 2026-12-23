@@ -1,10 +1,7 @@
 //! Which Draw shows the page after it got its general settings: the first one after a
 //! capture asked for once their result is known (see `readiness`), never a commit
 //! certificate.
-use crate::{
-    WebError,
-    cef_general::{Outcome, Ticket as GeneralTicket},
-};
+use crate::cef_general::{Outcome, Ticket as GeneralTicket};
 use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct View {
@@ -91,15 +88,12 @@ impl ActivationCapture {
             self.since = now;
         }
     }
-    pub fn check(&self, now: Duration) -> Result<(), WebError> {
-        if matches!(
+    /// The page has owed this Draw for longer than any page gets.
+    pub fn expired(&self, now: Duration) -> bool {
+        matches!(
             self.phase,
             Phase::Need | Phase::Waiting(_) | Phase::WaitingDraw(_) | Phase::Queued(..)
-        ) && now.saturating_sub(self.since) > Duration::from_secs(10)
-        {
-            return Err(WebError::Limit("CEF activation capture deadline exceeded"));
-        }
-        Ok(())
+        ) && now.saturating_sub(self.since) > crate::cef_activity::PAGE_BUDGET
     }
     /// The page's answer to its settings is known, or no script context waits for them.
     pub fn settings_delivered(&self) -> bool {
@@ -219,7 +213,7 @@ mod tests {
         assert!(!c.holding());
         c.outcome(ticket(), Outcome::NoListener, Duration::from_secs(99));
         assert!(!c.needs_capture(view()));
-        assert!(c.check(Duration::from_secs(99)).is_ok());
+        assert!(!c.expired(Duration::from_secs(99)));
         c.outcome(ticket(), Outcome::Applied, Duration::from_secs(100));
         assert_eq!(c.begin(11, view(), 6).unwrap().kind, 1);
     }
@@ -236,13 +230,15 @@ mod tests {
         let r = c.begin(2, view(), 1).unwrap();
         c.captured(r.id);
         assert!(c.queued(r, 2));
-        assert!(c.check(Duration::from_millis(10001)).is_err());
+        let budget = crate::cef_activity::PAGE_BUDGET;
+        assert!(!c.expired(budget));
+        assert!(c.expired(budget + Duration::from_millis(1)));
         c.covered_by_readiness(Duration::from_secs(20));
         assert!(
-            c.check(Duration::from_secs(30)).is_ok(),
+            !c.expired(Duration::from_secs(20) + budget),
             "a page not shown yet has its readiness deadline"
         );
-        assert!(c.check(Duration::from_secs(31)).is_err());
+        assert!(c.expired(Duration::from_secs(21) + budget));
         c.context(Some((3, 2, 2)));
         c.released(1, 2);
         assert!(!c.published(2));
@@ -306,6 +302,6 @@ mod tests {
         );
         capture.outcome(ticket(), Outcome::NoListener, due);
         assert!(!capture.needs_capture(view()));
-        assert!(capture.check(Duration::from_secs(11)).is_ok());
+        assert!(!capture.expired(Duration::from_secs(1) + crate::cef_activity::PAGE_BUDGET));
     }
 }

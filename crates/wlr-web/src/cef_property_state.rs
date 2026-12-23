@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 type Event = BTreeMap<String, Value>;
-const ACK_BUDGET: Duration = Duration::from_secs(2);
+const ACK_BUDGET: Duration = crate::cef_activity::PAGE_BUDGET;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ticket {
     pub context: i32,
@@ -128,7 +128,6 @@ impl Properties {
         loaded: bool,
         capture_cycle_ready: bool,
     ) -> Result<Option<Delivery>, WebError> {
-        self.check_deadline(now)?;
         if self.stopped
             || !self.enabled()
             || !loaded
@@ -161,7 +160,7 @@ impl Properties {
         });
         Ok(Some(Delivery { ticket, bytes }))
     }
-    /// Reports discovery milestones for a matching ACK received within its deadline.
+    /// Reports discovery milestones for a matching ACK. One that comes late is as good.
     pub fn acknowledge_with_discovery(
         &mut self,
         ticket: Ticket,
@@ -176,7 +175,6 @@ impl Properties {
         {
             return Ok(None);
         }
-        self.check_deadline(now)?;
         if outcome == Outcome::Exception {
             return Err(WebError::Browser("user property listener exception".into()));
         }
@@ -216,15 +214,11 @@ impl Properties {
     pub fn observed(&self) -> Option<(Ticket, Outcome)> {
         self.observed
     }
-    pub fn check_deadline(&self, now: Duration) -> Result<(), WebError> {
-        if self
-            .inflight
+    /// The page has owed an answer for longer than any page gets.
+    pub fn ack_expired(&self, now: Duration) -> bool {
+        self.inflight
             .as_ref()
             .is_some_and(|pending| now.saturating_sub(pending.sent) > ACK_BUDGET)
-        {
-            return Err(WebError::Limit("renderer property ACK timeout"));
-        }
-        Ok(())
     }
     pub fn stop(&mut self) {
         self.stopped = true;
@@ -341,17 +335,19 @@ mod tests {
         );
     }
     #[test]
-    fn timeout_late_ack_exception_and_stopped_context_do_not_open_gate() {
+    fn a_late_ack_counts_but_an_exception_or_a_stopped_context_does_not() {
         let mut state = Properties::new(1);
         state.context(Some(PAGE));
         state.accept(1, b"{}").unwrap();
         let a = request(&mut state, 0);
-        assert!(
-            state
-                .acknowledge(a.ticket, Outcome::Applied, Duration::from_millis(2001))
-                .is_err()
-        );
-        assert!(!state.ready());
+        assert!(!state.ack_expired(Duration::from_secs(4)));
+        assert!(!state.ack_expired(ACK_BUDGET));
+        let late = ACK_BUDGET + Duration::from_millis(1);
+        assert!(state.ack_expired(late));
+        assert!(state.acknowledge(a.ticket, Outcome::Applied, late).unwrap());
+        assert!(state.ready() && !state.ack_expired(late));
+        state.accept(2, b"{}").unwrap();
+        let a = request(&mut state, 40_000);
         assert!(
             state
                 .acknowledge(a.ticket, Outcome::Exception, Duration::ZERO)
