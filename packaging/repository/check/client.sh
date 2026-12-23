@@ -33,7 +33,7 @@ elif command -v dnf >/dev/null; then
 			/etc/yum.repos.d/fedora{,-updates}.repo
 	}
 	cp /check/ca.pem /etc/pki/ca-trust/source/anchors/ && update-ca-trust
-	dnf -y install util-linux sudo gnupg2 >/dev/null 2>&1
+	dnf -y install util-linux util-linux-script sudo gnupg2 >/dev/null 2>&1
 	version() { rpm -q --qf '%{VERSION}-%{RELEASE}' "$1" 2>/dev/null | grep -v 'not installed'; }
 	update() { dnf -y --refresh upgrade 'wallarium*'; }
 	forget() { rm -rf /var/cache/libdnf5/wallarium-*; }
@@ -142,6 +142,7 @@ check "--remove" script --remove
 none && pass "  no packages left" || fail "  no packages left"
 [ "$(snapshot)" = "$clean" ] && pass "  no repository left" || { diff <(echo "$clean") <(snapshot) >/tmp/log; fail "  no repository left"; }
 ls -d /usr/lib/wallarium /usr/share/wallarium >/tmp/log 2>&1 && fail "  no files left" || pass "  no files left"
+/usr/bin/ffmpeg -version >/tmp/log 2>&1 && pass "  the packages that came along stay" || fail "  the packages that came along stay"
 trusted && fail "  the key is not trusted any more" || pass "  the key is not trusted any more"
 check "--remove again" script --remove
 
@@ -192,8 +193,6 @@ fi
 
 # A full disk. The script may stop at any step; the package manager has to work after it, and a second
 # attempt with enough space has to finish the job.
-# The many installations that follow keep the packages of the system.
-[ ! -e /etc/dnf/dnf.conf ] || echo 'clean_requirements_on_remove=False' >>/etc/dnf/dnf.conf
 case $config in
 *pacman*)
 	parts="/etc/pacman.conf /etc/pacman.d/gnupg"
@@ -423,6 +422,53 @@ gone && pass "  nothing left" || fail "  nothing left"
 [ -z "${tool:-}" ] || [ -z "$(dpkg --audit)" ] && pass "  no package is left half-way" || fail "  no package is left half-way"
 publication 2
 forget >/dev/null 2>&1
+
+# The source without its package.
+echo '# nobody knows where from' >$source
+check "--remove of a source without its package" script --remove
+[ ! -e $source ] && pass "  it is gone" || fail "  it is gone"
+
+if [ -n "${tool:-}" ]; then
+	check "installation before an update is interrupted" script --no-web
+	dpkg --unpack /tmp/r.deb >/dev/null 2>&1
+	dpkg --purge wallarium-repository >/tmp/log 2>&1
+	[ -z "$(ls $source* 2>/dev/null)" ] && pass "purge of the interrupted update takes the source along" || fail "purge of the interrupted update takes the source along"
+	check "  --remove" script --remove
+
+	# Another package waits for an answer about a file that the user changed. Nobody but the user gives it.
+	for number in 1 2; do
+		mkdir -p /tmp/other/DEBIAN /tmp/other/etc
+		printf 'Package: other\nVersion: %s\nArchitecture: all\nMaintainer: x <x@localhost>\nDescription: x\n' $number >/tmp/other/DEBIAN/control
+		echo /etc/other.conf >/tmp/other/DEBIAN/conffiles
+		echo "version $number" >/tmp/other/etc/other.conf
+		dpkg-deb --build /tmp/other /tmp/other-$number.deb >/dev/null
+	done
+	other_waits() { [ "$(dpkg-query -W -f '${db:Status-Status}' other)" = unpacked ] && [ "$(cat /etc/other.conf)" = mine ] && [ ! -e /etc/other.conf.dpkg-dist ]; }
+	says() { grep -q "sudo dpkg --configure -a" /tmp/log; }
+	dpkg -i /tmp/other-1.deb >/dev/null
+	echo mine >/etc/other.conf
+	dpkg --unpack /tmp/other-2.deb >/dev/null
+	refused "installation while another package is interrupted" script --no-web
+	says && other_waits && gone && pass "  nothing was changed" || fail "  nothing was changed"
+	dpkg --force-confold --configure -a >/dev/null 2>&1
+	check "installation after that" script --no-web
+	dpkg -i /tmp/other-1.deb >/dev/null 2>&1 </dev/null
+	dpkg --force-confold --configure -a >/dev/null 2>&1
+	echo mine >/etc/other.conf
+	rm -f /etc/other.conf.dpkg-*
+	dpkg --unpack /tmp/other-2.deb /tmp/r.deb >/dev/null 2>&1
+	refused "--remove while another package is interrupted" script --remove
+	says && other_waits && [ -n "$(version wallarium)" ] && [ -s $source ] && pass "  nothing was changed but the own package finished" || fail "  nothing was changed but the own package finished"
+	dpkg --purge --force-all other >/dev/null 2>&1
+	check "--remove after that" script --remove
+	gone && pass "  nothing left" || fail "  nothing left"
+fi
+
+# With somebody at the terminal, who agrees to everything.
+get "$SCRIPT" >/tmp/install-now.sh
+check "installation on a terminal" sh -c 'while sleep 3; do echo y; done | script -qec "sh /tmp/install-now.sh --no-web" /dev/null'
+is wallarium-repository 1-1 && [ -n "$(version wallarium)" ] && complete && pass "  installed" || fail "  installed"
+check "  --remove" script --remove
 
 # As the guide says.
 by_hand() {

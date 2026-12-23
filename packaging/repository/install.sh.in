@@ -181,13 +181,36 @@ repository_version() {
 	esac
 }
 
-# apt does nothing while a package is unpacked and not configured.
+# The packages dpkg has not finished with; $1 = own: those of Wallarium, other: all the rest.
+unfinished() {
+	dpkg-query -W -f '${db:Status-Status} ${db:Status-Eflag} ${Package}\n' 2>/dev/null |
+		sed -n 's/^\(unpacked\|half-configured\|half-installed\) [^ ]* //p; s/^[^ ]* reinstreq //p' | sort -u |
+		while read -r name; do
+			case $name in
+			wallarium | wallarium-web | wallarium-repository | wallarium-cef[0-9]*) whose=own ;;
+			*) whose=other ;;
+			esac
+			[ "$whose" != "$1" ] || echo "$name"
+		done
+}
+
+# apt does nothing while a package is unpacked and not configured. Those of Wallarium are finished here, and a file
+# of theirs that the user changed stays. What to do with the files of other packages only the user can say.
 finish_interrupted() {
 	[ "$family" = apt ] || return 0
-	[ -n "$(dpkg --audit 2>/dev/null)" ] || [ -n "$(ls /var/lib/dpkg/updates 2>/dev/null)" ] || return 0
-	say "Finishing an installation of packages that was interrupted."
-	as_root env DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a ||
-		warn "not all packages could be configured, see above"
+	own=$(unfinished own)
+	if [ -n "$own" ]; then
+		say "Finishing the interrupted installation of: $(echo "$own" | tr '\n' ' ')"
+		# What is still wrong after it, the installation or the removal that follows puts right.
+		# shellcheck disable=SC2086
+		as_root env DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure $own || true
+	fi
+	other=$(unfinished other)
+	if [ -n "$other" ] || [ -n "$(ls /var/lib/dpkg/updates 2>/dev/null)" ]; then
+		say "The installation of other packages was interrupted${other:+: $(echo "$other" | tr '\n' ' ')}" >&2
+		say "Run 'sudo dpkg --configure -a', and then this command again." >&2
+		return 1
+	fi
 }
 
 # A copy of this script that is older than the system knows neither its keys nor its address.
@@ -298,17 +321,26 @@ remove_repository() {
 		# In whatever state it is.
 		! dpkg-query -W "$REPOSITORY" >/dev/null 2>&1 ||
 			as_root dpkg --force-remove-reinstreq --purge "$REPOSITORY" || return 1
+		# Without the package its source has no key.
+		as_root rm -f "$APT_SOURCE" "$APT_SOURCE.dpkg-dist" "$APT_SOURCE.save" || return 1
 		as_root rm -f /var/lib/apt/lists/*wallarium* || return 1
 		;;
 	dnf)
 		[ -z "$now" ] || remove_packages "$REPOSITORY" || return 1
-		as_root rm -f "$RPM_SOURCE.rpmsave" "$RPM_SOURCE.rpmnew" || return 1
+		as_root rm -f "$RPM_SOURCE" "$RPM_SOURCE.rpmsave" "$RPM_SOURCE.rpmnew" || return 1
+		as_root rm -f "$RPM_KEY" "$RPM_KEY-2" || return 1
 		as_root rm -rf /var/cache/libdnf5/wallarium-* || return 1
 		;;
 	pacman)
-		# Its hook takes the line out of pacman.conf first. pacman does not run at all when the source is missing.
-		[ -z "$now" ] || source_exists || as_root "$PACMAN_INCLUDE" remove || return 1
+		# The line in pacman.conf goes first: pacman does not run at all when the source is missing.
+		[ ! -x "$PACMAN_INCLUDE" ] || as_root "$PACMAN_INCLUDE" remove || return 1
 		[ -z "$now" ] || remove_packages "$REPOSITORY" || return 1
+		as_root sh -c '
+			if grep -q "^[[:space:]]*Include[[:space:]]*=[[:space:]]*$1" /etc/pacman.conf; then
+				echo "remove the line with $1 from /etc/pacman.conf first" >&2
+				exit 1
+			fi
+			rm -f "$1"' sh "$PACMAN_SOURCE" || return 1
 		as_root rm -f "$PACMAN_SOURCE.pacnew" "$PACMAN_SOURCE.pacsave" /var/lib/pacman/sync/wallarium.* || return 1
 		;;
 	esac
@@ -331,6 +363,17 @@ repository_left() {
 	repository_installed || key_trusted
 }
 
+# On a terminal the user answers about changed files of the other packages that come along.
+apt_install() {
+	if can_ask; then $root apt-get install -y "$@" </dev/tty
+	else as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; fi
+}
+
+dnf_run() {
+	if can_ask; then $root dnf "$@" </dev/tty
+	else as_root dnf -y "$@"; fi
+}
+
 install_packages() {
 	case $family in
 	apt)
@@ -339,14 +382,16 @@ install_packages() {
 			as_root apt-get update -o Dir::Etc::sourcelist="$APT_SOURCE" -o Dir::Etc::sourceparts=- \
 				-o APT::Get::List-Cleanup=0 || return 1
 		# shellcheck disable=SC2086 # package names
-		as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef \
-			-o Dpkg::Options::=--force-confold $packages
+		apt_install $packages && return 0
+		# Without a terminal nobody answered for a changed file, of Wallarium or of another package.
+		[ -n "$(unfinished own)" ] && finish_interrupted && apt_install $packages
 		;;
 	dnf)
 		# "install" leaves an installed package at its version.
+		# On a terminal dnf asks itself: it may have to accept the key of another repository too.
 		# shellcheck disable=SC2086
-		as_root dnf -y --refresh --setopt=wallarium.skip_if_unavailable=False install $packages &&
-			as_root dnf -y --setopt=wallarium.skip_if_unavailable=False upgrade $packages
+		dnf_run --refresh --setopt=wallarium.skip_if_unavailable=False install $packages &&
+			dnf_run --setopt=wallarium.skip_if_unavailable=False upgrade $packages
 		;;
 	pacman)
 		# Arch supports only complete updates. On a terminal pacman asks about them itself: it may offer
@@ -367,7 +412,8 @@ remove_packages() {
 	# shellcheck disable=SC2086
 	case $family in
 	apt) as_root env DEBIAN_FRONTEND=noninteractive apt-get purge -y $1 ;;
-	dnf) as_root dnf -y remove $1 ;;
+	# Only these: dnf would also remove what it thinks nobody needs any more.
+	dnf) as_root dnf -y --setopt=clean_requirements_on_remove=False remove $1 ;;
 	pacman) as_root pacman -Rn --noconfirm $1 ;;
 	esac
 }
@@ -561,8 +607,8 @@ main() {
 	check_temporary
 	work=$(mktemp -d)
 	[ "$copy" = 0 ] || fetch_uninstaller
+	finish_interrupted || die "nothing was changed"
 	repository_installed || undo=1
-	finish_interrupted
 	add_repository || die "the repository could not be added, see above"
 	install_packages || die "the packages were not installed or updated, see above"
 	undo=0
@@ -631,7 +677,7 @@ remove_all() {
 	fi
 	if [ -n "$names" ] || [ "$repository" = 1 ]; then
 		find_root || die "removing the packages needs root"
-		finish_interrupted
+		finish_interrupted || die "nothing was removed"
 		[ -z "$names" ] || remove_packages "$names"
 		if [ "$repository" = 1 ]; then
 			remove_repository || die "the repository or its key could not be removed, see above"

@@ -84,12 +84,12 @@ prepare taken-over "${files[2]}" next next-key taken-over
 publish
 prepare moved "${files[2]}" next next moved
 
-# FILE...: changes one byte in the middle.
+# FILE...: changes a few bytes in the middle; one byte could be the right one by chance.
 damage() {
 	for file in "$@"; do
 		cp "$file" "$file.new"
 		mv "$file.new" "$file"
-		printf 'X' | dd of="$file" bs=1 seek=$(($(stat -c %s "$file") / 2)) conv=notrunc status=none
+		printf 'changed' | dd of="$file" bs=1 seek=$(($(stat -c %s "$file") / 2)) conv=notrunc status=none
 	done
 }
 # The right script meets lists signed with another key.

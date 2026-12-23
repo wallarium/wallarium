@@ -1,6 +1,17 @@
 #!/bin/sh
 set -e
-if [ "$1" = purge ]; then
-	rm -f /etc/apt/sources.list.d/wallarium.sources.save
+# dpkg does not run prerm for a package whose update was interrupted, and the key is gone by now.
+source=/etc/apt/sources.list.d/wallarium.sources
+last=/var/lib/wallarium-repository/wallarium.sources
+case $1 in
+remove)
+	if [ -e "$source" ]; then
+		if cmp -s "$source" "$last"; then rm -f "$source"; else mv -f "$source" "$source.save"; fi
+	fi
+	rm -f "$source.dpkg-dist" "$source.dpkg-tmp"
+	;;
+purge)
+	rm -f "$source" "$source.save" "$source.dpkg-dist" "$source.dpkg-tmp"
 	rm -rf /var/lib/wallarium-repository
-fi
+	;;
+esac

@@ -34,10 +34,10 @@ without `sudo`: it asks for root itself when it needs it. To read it first, down
 | Ubuntu 24.04 and later, Debian 13 and later, Fedora 44, Arch, and systems based on them | adds the signed Wallarium repository and installs the packages | with the updates of the system |
 | other distributions with glibc 2.39 or newer; systems with a read-only `/usr`, such as Fedora Silverblue and SteamOS; users without root | downloads the [release archive](#release-archive-ubuntu-debian-fedora-arch), checks its SHA-256 and installs it into the home directory | run the same command again |
 
-The script shows its steps and asks before it changes anything. Running it again is safe: it updates
-Wallarium and keeps your choices. Without a terminal (in a script of your own) it does not ask and takes the
-defaults. On Arch it installs through `pacman -Syu`, which also updates the rest of the system, because Arch
-does not support partial updates.
+The script shows its steps and asks before it changes anything; pacman and dnf then ask once more
+themselves. Running it again is safe: it updates Wallarium and keeps your choices. Without a terminal (in
+a script of your own) it does not ask and takes the defaults. On Arch it installs through `pacman -Syu`,
+which also updates the rest of the system, because Arch does not support partial updates.
 
 **Web wallpapers** need a browser runtime: 120 MB more to download as a package, 340 MB with the archive. The
 script asks; the default is yes.
