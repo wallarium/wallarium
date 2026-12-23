@@ -45,24 +45,13 @@ fn oversized_player_body_is_bounded_before_buffering() {
 
     const OBSERVER: &str = "WALLARIUM_TEST_MPRIS_OBSERVER";
     if std::env::var_os(OBSERVER).is_some() {
-        let result = zbus::block_on(future::or(
-            async {
-                let mut core = Core::default();
-                let mut backoff = CALL_LIMIT;
-                observe(
-                    &mut core,
-                    &Slot::default(),
-                    Waker::noop(),
-                    &mut None,
-                    &mut None,
-                    &mut backoff,
-                )
-                .await
-            },
-            async {
-                Timer::after(Duration::from_secs(6)).await;
-                bail!("observer stayed connected")
-            },
+        let result = zbus::block_on(observe(
+            &mut Core::default(),
+            &Slot::default(),
+            Waker::noop(),
+            &mut None,
+            &mut None,
+            &mut CALL_LIMIT.clone(),
         ));
         let error = result.unwrap_err();
         assert!(
@@ -90,14 +79,15 @@ fn oversized_player_body_is_bounded_before_buffering() {
         )
         .spawn()
         .unwrap();
+    let ended = Async::new(crate::process_supervisor::exit_handle(&observer).unwrap()).unwrap();
     let result = zbus::block_on(future::or(
         async {
             let (socket, _) = listener.accept().await?;
             serve_body_limit_test(socket).await
         },
         async {
-            Timer::after(Duration::from_secs(4)).await;
-            bail!("observer did not close the socket after the oversized header")
+            ended.readable().await?;
+            bail!("the observer ended before it read the oversized header")
         },
     ));
     let status = observer.wait().unwrap();
@@ -204,6 +194,7 @@ async fn serve_body_limit_test(mut socket: Async<UnixStream>) -> Result<()> {
         line = auth_line(&mut socket).await?;
     }
     assert_eq!(line, b"BEGIN\r\n");
+    let sending = socket.get_ref().try_clone()?;
     let (mut read, mut write) = socket.split().take();
     let hello = call(&mut read, "Hello").await?;
     write
@@ -251,6 +242,9 @@ async fn serve_body_limit_test(mut socket: Async<UnixStream>) -> Result<()> {
     }
     // The byte count bounds what the observer can consume before closing.
     assert_eq!(sent, HEADER);
+    // An observer that waits for the body gets the end of the stream instead,
+    // which is another error than the size limit.
+    sending.shutdown(std::net::Shutdown::Write)?;
     // zbus reports end of stream as BrokenPipe.
     let eof = read.recvmsg(&mut [0]).await;
     assert!(

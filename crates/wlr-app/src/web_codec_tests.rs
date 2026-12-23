@@ -130,18 +130,18 @@ impl Oracle {
     }
     fn valid(&self, snapshot: &SpectrumSnapshot, after: Instant) -> bool {
         let correlation = self.correlations(snapshot);
-        // Fixed independent log-band indices: 440Hz→28,1760Hz→41.
+        // Bands of the pink-noise table, by hand: 440Hz→16,1760Hz→36.
         snapshot.state == SpectrumState::Fresh
             && snapshot.captured_at.is_some_and(|at| at >= after)
             && snapshot.rms.iter().all(|rms| (0.070..=0.105).contains(rms))
-            && peak(&snapshot.left).abs_diff(28) <= 1
-            && peak(&snapshot.right).abs_diff(41) <= 1
+            && peak(&snapshot.left).abs_diff(16) <= 1
+            && peak(&snapshot.right).abs_diff(36) <= 1
             && correlation[0] >= 0.95
             && correlation[1] >= 0.95
             && correlation[2] <= 0.10
             && correlation[3] <= 0.10
-            && snapshot.left[28] > snapshot.left[41] * 10.
-            && snapshot.right[41] > snapshot.right[28] * 10.
+            && snapshot.left[16] > snapshot.left[36] * 10.
+            && snapshot.right[36] > snapshot.right[16] * 10.
     }
 }
 #[derive(Default)]

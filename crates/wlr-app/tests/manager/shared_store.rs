@@ -12,7 +12,7 @@ static NEXT_SHARED_STORE: AtomicU64 = AtomicU64::new(0);
 struct SharedStoreFixture(PathBuf);
 impl SharedStoreFixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::memory_dir::root().join(format!(
             "wlr-shared-store-{}-{}",
             std::process::id(),
             NEXT_SHARED_STORE.fetch_add(1, Ordering::Relaxed)

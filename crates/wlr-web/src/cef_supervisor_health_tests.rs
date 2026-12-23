@@ -1720,6 +1720,7 @@ fn create_view_writes_systemd_scope_limits_only_after_the_scope_started() {
     });
     // The bootstrap has not run yet: the write end of the notice is open here.
     let (notice, notifier) = std::io::pipe().unwrap();
+    let mut closed = notice.try_clone().unwrap();
     peer.owner.instance.owned_scope = Some(sandbox::OwnedScope::Systemd(
         sandbox::SystemdStart::new(File::from(OwnedFd::from(notice)), Duration::ZERO),
     ));
@@ -1739,6 +1740,9 @@ fn create_view_writes_systemd_scope_limits_only_after_the_scope_started() {
 
     manager.register();
     drop(notifier);
+    // A child that another test spawned holds a copy of the write end until it
+    // executes its program: wait for the end of file, not for some time.
+    assert_eq!(closed.read(&mut [0]).unwrap(), 0);
     let created = peer.owner.create_view(small_viewport()).unwrap();
     assert_eq!(created, second_view());
     assert_eq!(

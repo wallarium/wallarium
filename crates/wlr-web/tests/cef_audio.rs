@@ -162,7 +162,9 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
         Viewport::new(1280, 720).expect("viewport"),
     )
     .expect("capped audio project");
-    let until = Instant::now() + Duration::from_secs(10);
+    // The engine gives the first paint this long, and a bounded session ends
+    // soon after it.
+    let until = Instant::now() + wlr_web::CEF_FIRST_PAINT_BUDGET + Duration::from_secs(5);
     let mut samples = Vec::new();
     let mut sequence = 0;
     let mut generation = None;

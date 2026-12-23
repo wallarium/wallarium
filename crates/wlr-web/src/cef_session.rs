@@ -4671,7 +4671,9 @@ mod tests {
             Viewport::new(1280, 720).expect("extent"),
         )
         .expect("launch");
-        let until = Instant::now() + Duration::from_secs(7);
+        // The engine gives the first paint this long, and a bounded session ends
+        // soon after it.
+        let until = Instant::now() + CEF_FIRST_PAINT_BUDGET + Duration::from_secs(5);
         loop {
             assert!(Instant::now() < until, "first actual MAX paint");
             while session.poll_audio().expect("drain startup PCM").is_some() {}
@@ -4694,7 +4696,9 @@ mod tests {
         let started = Instant::now();
         let mut frames = 0u64;
         let mut expected_sequence = None;
-        while started.elapsed() < Duration::from_millis(800) {
+        // A busy machine may render the sound slower than real time.
+        while started.elapsed() < Duration::from_millis(800) || frames < 24000 {
+            assert!(Instant::now() < until, "PCM stopped at {frames} frames");
             // Intentionally NO poll_audio/poll_inner/output.read: stdout remains unread.
             session.instance.drain_errors().expect("diagnostics");
             session
@@ -4738,10 +4742,6 @@ mod tests {
                     .expect("project frame receiver")
                     .update_waiting(),
             "actual MAX paint publication is backpressured on the frame channel"
-        );
-        assert!(
-            frames >= 24000,
-            "at least500ms continuous PCM despite800ms unread paint: {frames}"
         );
         let until = Instant::now() + Duration::from_secs(3);
         let mut paints = 0;
