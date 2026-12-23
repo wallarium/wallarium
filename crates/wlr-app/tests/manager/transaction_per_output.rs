@@ -324,6 +324,7 @@ fn a_superseded_candidate_ends_each_older_debt() {
             enabled,
             &Intent {
                 touched: outputs,
+                again: BTreeSet::new(),
                 start: true,
             },
         )
@@ -558,6 +559,7 @@ fn a_failed_reconcile_leaves_no_output_without_its_terminal_event() {
         enabled,
         &Intent {
             touched: ["C", "D"].map(String::from).into(),
+            again: BTreeSet::new(),
             start: true,
         },
     );
@@ -1109,6 +1111,7 @@ fn a_failed_reconcile_fails_each_output_without_a_launch() {
             enabled,
             &Intent {
                 touched: ["A", "B"].map(String::from).into(),
+                again: BTreeSet::new(),
                 start: true,
             },
         )

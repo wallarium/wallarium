@@ -338,7 +338,7 @@ fn a_monitor_gone_and_back_changes_nothing() {
         transactions(server)
     );
     for output in ["A", "B"] {
-        assert!(server.state.outputs[output].recovery_required.is_none());
+        assert!(server.recovery_requirement(output).is_none());
     }
 }
 
@@ -430,6 +430,7 @@ fn merging(b: crate::manager::Connection, b_shows: bool) -> crate::manager_runti
                 deadline: None,
                 applied_interval: None,
                 frame_stats: None,
+                doubt: None,
             }
         })
         .collect();
@@ -496,7 +497,7 @@ fn a_keeps_showing(server: &Server) {
         transactions(server)
     );
     for output in ["A", "B"] {
-        assert!(server.state.outputs[output].recovery_required.is_none());
+        assert!(server.recovery_requirement(output).is_none());
     }
 }
 

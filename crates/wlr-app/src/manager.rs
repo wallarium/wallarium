@@ -253,13 +253,6 @@ impl Pending {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum PresentationCleanupBlocker {
-    Independent { output: String, request: u64 },
-    Member { output: String, root: u64 },
-    GroupRoot(u64),
-}
-
 #[derive(Debug)]
 pub(crate) struct Output {
     pub confirmed: Option<Assignment>,
@@ -272,15 +265,10 @@ pub(crate) struct Output {
     pub connection: Connection,
     pub generation: u64,
     pub running: bool,
-    /// Blocks a new candidate until explicit recovery.
+    /// Its launches are stopped until `recover` or another wallpaper. A doubt
+    /// about the end of a process is not recorded here: the process keeps it
+    /// (decision `shared/display-lifecycle-unit`).
     pub recovery_required: Option<Problem>,
-    /// A Shared member's retirement can clear only the cleanup refusal it owns.
-    pub(crate) group_cleanup_ticket: Option<Ticket>,
-    /// Identifies a recovery refusal owned solely by an independent non-owner.
-    /// Recording a member's refusal replaces this ticket along with the refusal.
-    pub(crate) stale_cleanup_ticket: Option<Ticket>,
-    /// Cleanup of these exact displaced generations can clear this refusal.
-    pub(crate) presentation_cleanup: Vec<PresentationCleanupBlocker>,
     pub last_failure: Option<Problem>,
 }
 
@@ -316,55 +304,6 @@ impl Output {
             .as_ref()
             .is_some_and(|candidate| candidate.phase != Phase::WaitingForOutput)
     }
-
-    pub(crate) fn can_record_group_member_failure(&self, ticket: Ticket) -> bool {
-        self.recovery_required.is_none()
-            || self.group_cleanup_ticket == Some(ticket)
-            || self.stale_cleanup_ticket.is_some()
-    }
-
-    pub(crate) fn clear_group_member_cleanup(&mut self, ticket: Ticket) {
-        if self.group_cleanup_ticket == Some(ticket) {
-            self.group_cleanup_ticket = None;
-            self.recovery_required = None;
-        }
-    }
-
-    pub(crate) fn record_presentation_cleanup(
-        &mut self,
-        blockers: Vec<PresentationCleanupBlocker>,
-        reason: &str,
-    ) -> bool {
-        if self.recovery_required.is_some() {
-            return false;
-        }
-        let problem = problem(ProblemCode::CleanupUnconfirmed, reason);
-        self.recovery_required = Some(problem.clone());
-        self.last_failure = Some(problem);
-        self.presentation_cleanup = blockers;
-        true
-    }
-
-    /// The recovery requirement only doubts that one of the output's own
-    /// processes ended; any other waits for the user's decision. A Shared
-    /// member's and a superseded process's doubt have their own owner.
-    pub(crate) fn recovery_doubts_own_cleanup(&self) -> bool {
-        self.group_cleanup_ticket.is_none()
-            && self.stale_cleanup_ticket.is_none()
-            && self.presentation_cleanup.is_empty()
-            && self.recovery_required.as_ref().is_some_and(|problem| {
-                matches!(
-                    problem.code,
-                    ProblemCode::CleanupUnconfirmed | ProblemCode::ObservationFailed
-                )
-            })
-    }
-    pub(crate) fn clear_recovery(&mut self) {
-        self.recovery_required = None;
-        self.group_cleanup_ticket = None;
-        self.stale_cleanup_ticket = None;
-        self.presentation_cleanup.clear();
-    }
 }
 
 impl Default for Output {
@@ -377,9 +316,6 @@ impl Default for Output {
             generation: 0,
             running: false,
             recovery_required: None,
-            group_cleanup_ticket: None,
-            stale_cleanup_ticket: None,
-            presentation_cleanup: Vec::new(),
             last_failure: None,
         }
     }
@@ -502,7 +438,7 @@ impl Manager {
             output.pending.is_none(),
             "candidate still requires retirement"
         );
-        output.clear_recovery();
+        output.recovery_required = None;
         output.running = false;
         Ok(())
     }
@@ -803,37 +739,34 @@ impl Manager {
         }
     }
 
-    /// The root's retirement proves cleanup of its member, including a failed
-    /// member whose slot was already taken. Other recovery requirements survive.
+    /// The root's retirement ends its member, including a failed member whose
+    /// slot was already taken.
     pub(crate) fn finish_group_member_retirement(
         &mut self,
         name: &str,
         ticket: Ticket,
     ) -> Result<()> {
         self.cancel_ticket(name, ticket);
-        let output = self.outputs.get_mut(name).context("unknown group member")?;
-        output.clear_group_member_cleanup(ticket);
+        let output = self.outputs.get(name).context("unknown group member")?;
         if output.pending.is_some() || output.candidate.is_some() {
             return Ok(());
         }
         self.group_member_unbound(name)
     }
 
-    /// The output needs `recover`: `code` names the cause (decision
-    /// `protocol/status-error-codes`), `reason` is its diagnostic.
+    /// The launches of the output are stopped until `recover`: `code` names the
+    /// cause (decision `protocol/status-error-codes`), `reason` is its
+    /// diagnostic.
     pub fn cleanup_refused(
         &mut self,
         name: &str,
         code: ProblemCode,
         reason: &str,
     ) -> Result<Option<Pending>> {
-        Ok(self
-            .record_cleanup_refusal(name, code, reason, None)?
-            .pending
-            .take())
+        Ok(self.record_refusal(name, code, reason)?.pending.take())
     }
 
-    /// Records uncertain cleanup while releasing only the affected ticket.
+    /// [`Self::cleanup_refused`] that releases only the affected ticket.
     pub(crate) fn candidate_cleanup_refused(
         &mut self,
         name: &str,
@@ -841,41 +774,21 @@ impl Manager {
         code: ProblemCode,
         reason: &str,
     ) -> Result<()> {
-        self.record_cleanup_refusal(name, code, reason, None)?;
+        self.record_refusal(name, code, reason)?;
         self.cancel_ticket(name, ticket);
         Ok(())
     }
 
-    /// A failed member's ticket remains the cleanup authority after its slot is gone.
-    pub(crate) fn group_member_cleanup_refused(
-        &mut self,
-        name: &str,
-        ticket: Ticket,
-        code: ProblemCode,
-        reason: &str,
-    ) -> Result<()> {
-        let output = self.outputs.get(name).context("unknown group member")?;
-        if output.can_record_group_member_failure(ticket) {
-            self.record_cleanup_refusal(name, code, reason, Some(ticket))?;
-        }
-        self.cancel_ticket(name, ticket);
-        Ok(())
-    }
-
-    fn record_cleanup_refusal(
+    fn record_refusal(
         &mut self,
         name: &str,
         code: ProblemCode,
         reason: &str,
-        group_cleanup_ticket: Option<Ticket>,
     ) -> Result<&mut Output> {
         ensure!(!reason.is_empty(), "invalid cleanup diagnostic");
         let output = self.outputs.get_mut(name).context("unknown output")?;
         let problem = problem(code, reason);
         output.recovery_required = Some(problem.clone());
-        output.group_cleanup_ticket = group_cleanup_ticket;
-        output.stale_cleanup_ticket = None;
-        output.presentation_cleanup.clear();
         output.last_failure = Some(problem);
         Ok(output)
     }

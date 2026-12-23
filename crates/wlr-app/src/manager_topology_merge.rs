@@ -559,6 +559,7 @@ impl Server {
             self.enabled.clone(),
             &super::super::group_runtime::Intent {
                 touched: BTreeSet::new(),
+                again: BTreeSet::new(),
                 start: true,
             },
             Some(next),

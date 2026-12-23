@@ -1,4 +1,5 @@
 //! One Shared process's source owner and addressed native members.
+use super::doubt::Doubt;
 use super::*;
 #[cfg(test)]
 use crate::config::shared::SharedConfig;
@@ -1204,6 +1205,10 @@ struct GroupMember {
     /// Frame rate the root measured last on this member's output
     /// (`frame-stats`); none while its surface is gone.
     frame_stats: Option<wlr_platform::FrameStats>,
+    /// The end of this member is in doubt: it kept its output past the detach
+    /// deadline, or its root failed. Goes with the member's detach or with the
+    /// proof that the root ended.
+    doubt: Option<Doubt>,
 }
 impl GroupMember {
     fn fits_assignment(&self, desired: &Assignment) -> bool {
@@ -2479,14 +2484,7 @@ impl Server {
                 if candidate.crashed && candidate.candidate_took_over() {
                     for member in &candidate.members {
                         let address = &member.expected.address;
-                        if self
-                            .state
-                            .outputs
-                            .get(&address.output)
-                            .is_some_and(|output| {
-                                output.group_cleanup_ticket == Some(address.ticket)
-                            })
-                        {
+                        if member.doubt.is_some() {
                             result = crate::web::finish(
                                 result,
                                 self.state.finish_group_member_retirement(
@@ -3400,6 +3398,7 @@ impl Server {
         }
         let mut result = Ok(());
         let mut rolled_back = false;
+        let mut blocked = false;
         let mut separated = self.separating.contains(&group.specification.id);
         if compositor_lost {
             group.crashed = true;
@@ -3493,6 +3492,7 @@ impl Server {
                     Ok(false) => {
                         // Failed before its first frame (as an independent
                         // candidate): a restart would repeat it.
+                        blocked = true;
                         self.recovery.block_group(&group.owner.output, &reason);
                         self.fail_outputs(
                             &outputs,
@@ -3505,6 +3505,7 @@ impl Server {
                         // retires (its scope closes, its root is stopped
                         // above) and waits for `recover`; the error is the
                         // caller's once the rest of the cleanup is done.
+                        blocked = true;
                         self.recovery.failed_active(&group.worker);
                         self.recovery.block_group(&group.owner.output, &reason);
                         result = Err(error);
@@ -3559,37 +3560,46 @@ impl Server {
                 // its own failure (decision `manager/rollback-before-first-frame`).
                 self.state
                     .cancel_ticket(name, member.expected.address.ticket);
-                if self
-                    .state
-                    .outputs
-                    .get(name)
-                    .is_some_and(|output| output.recovery_required.is_some())
-                {
-                    Ok(())
-                } else {
-                    self.state.failed(name, code.clone(), &reason)
-                }
-            } else if successor_wait_expired
-                && self.state.outputs.get(name).is_some_and(|output| {
-                    output.group_cleanup_ticket == Some(member.expected.address.ticket)
-                        && output
-                            .recovery_required
-                            .as_ref()
-                            .is_some_and(|problem| problem.code == ProblemCode::CleanupUnconfirmed)
-                })
-            {
-                self.state.failed(name, code.clone(), &reason)
-            } else {
-                self.state.group_member_cleanup_refused(
+                self.record_member_failure(name, code.clone(), &reason)
+            } else if blocked {
+                // Another plan of the same wallpaper would repeat it: the
+                // stop belongs to the output and outlives the process.
+                member.doubt = Some(Doubt::new(code.clone(), &reason, self.revision));
+                self.state.candidate_cleanup_refused(
                     name,
                     member.expected.address.ticket,
                     code.clone(),
                     &reason,
                 )
+            } else if successor_wait_expired
+                && member
+                    .doubt
+                    .as_ref()
+                    .is_some_and(|doubt| doubt.problem.code == ProblemCode::CleanupUnconfirmed)
+            {
+                self.state.failed(name, code.clone(), &reason)
+            } else {
+                member.doubt = Some(Doubt::new(code.clone(), &reason, self.revision));
+                self.state
+                    .cancel_ticket(name, member.expected.address.ticket);
+                self.record_member_failure(name, code.clone(), &reason)
             };
             result = crate::web::finish(result, marked);
         }
         result
+    }
+    /// The last failure of `name` is that of its Shared process, unless a stop
+    /// of the output's own launches names another.
+    fn record_member_failure(&mut self, name: &str, code: ProblemCode, reason: &str) -> Result<()> {
+        if self
+            .state
+            .outputs
+            .get(name)
+            .is_some_and(|output| output.recovery_required.is_some())
+        {
+            return Ok(());
+        }
+        self.state.failed(name, code, reason)
     }
     pub(super) fn spawn_group(&mut self, specification: GroupSpecification) -> Result<()> {
         let group = self.launch_generation(specification, None, false)?;
@@ -3654,6 +3664,7 @@ impl Server {
                 deadline: None,
                 applied_interval: None,
                 frame_stats: None,
+                doubt: None,
             });
         }
         let member_names: Vec<_> = specification
@@ -3863,18 +3874,14 @@ impl Server {
             });
             let code = first.code.clone();
             let first = first.message.clone().unwrap_or_default();
-            for member in &group.members {
-                let name = &member.expected.address.output;
-                if member_detached(member) {
-                    continue;
-                }
-                if self.state.outputs.get(name).is_some_and(|output| {
-                    !output.can_record_group_member_failure(member.expected.address.ticket)
-                }) {
-                    continue;
-                }
-                self.state
-                    .failed(name, code.clone(), reason.unwrap_or(&first))?;
+            let names: Vec<_> = group
+                .members
+                .iter()
+                .filter(|member| !member_detached(member))
+                .map(|member| member.expected.address.output.clone())
+                .collect();
+            for name in names {
+                self.record_member_failure(&name, code.clone(), reason.unwrap_or(&first))?;
             }
         } else if let Some(shared) = &self.shared_desired {
             for specification in shared.specifications() {
@@ -4069,15 +4076,8 @@ impl Server {
         group.error = Some(crate::manager::problem(code.clone(), diagnostic));
         for member in &group.members {
             let address = &member.expected.address;
-            if !member_detached(member)
-                && self
-                    .state
-                    .outputs
-                    .get(&address.output)
-                    .is_some_and(|output| output.can_record_group_member_failure(address.ticket))
-            {
-                self.state
-                    .failed(&address.output, code.clone(), diagnostic)?;
+            if !member_detached(member) && self.state.outputs.contains_key(&address.output) {
+                self.record_member_failure(&address.output, code.clone(), diagnostic)?;
             }
         }
         Ok(())
@@ -4617,11 +4617,6 @@ impl Server {
         for member in &group.members {
             let address = &member.expected.address;
             self.complete_removal_worker(address.ticket.request, None);
-            if group.successor_deadline.is_some()
-                && let Some(output) = self.state.outputs.get_mut(&address.output)
-            {
-                output.clear_group_member_cleanup(address.ticket);
-            }
         }
     }
 
@@ -4654,6 +4649,40 @@ impl Server {
             group.worker.exit = exit;
         }
         result
+    }
+
+    /// Doubts about the members that hold `name`.
+    pub(super) fn member_doubts<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Doubt> {
+        self.groups_holding_output(name)
+            .flat_map(|group| &group.members)
+            .filter(move |member| member.expected.address.output == name)
+            .filter_map(|member| member.doubt.as_ref())
+    }
+
+    /// The doubt about the member on `output` of root `root`.
+    pub(super) fn member_doubt(&self, output: &str, root: u64) -> Option<&Doubt> {
+        self.groups
+            .values()
+            .chain(self.group_candidates.values())
+            .filter(|group| group.worker.ticket.request == root)
+            .flat_map(|group| &group.members)
+            .find(|member| member.expected.address.output == output)?
+            .doubt
+            .as_ref()
+    }
+
+    /// The end of the member on `output` of root `root` is in doubt.
+    pub(super) fn doubt_member(&mut self, output: &str, root: u64, doubt: &Doubt) {
+        for member in self
+            .groups
+            .values_mut()
+            .chain(self.group_candidates.values_mut())
+            .filter(|group| group.worker.ticket.request == root)
+            .flat_map(|group| &mut group.members)
+            .filter(|member| member.expected.address.output == output && !member_detached(member))
+        {
+            member.doubt = Some(doubt.clone());
+        }
     }
 
     /// Called while the retiring generation is out of the group maps.
@@ -4690,9 +4719,6 @@ impl Server {
         self.complete_removal_worker(address.ticket.request, None);
         if preparing_candidate || self.other_process_shows(&address.output) {
             self.state.cancel_ticket(&address.output, address.ticket);
-            if let Some(output) = self.state.outputs.get_mut(&address.output) {
-                output.clear_group_member_cleanup(address.ticket);
-            }
             return Ok(());
         }
         self.state
@@ -5171,6 +5197,7 @@ impl Server {
                 );
                 let reason = MEMBER_DETACH_TIMEOUT;
                 let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
+                let doubt = Doubt::new(code.clone(), reason, self.revision);
                 let owners = self.owners(&name);
                 let still_showing = owners.showing.is_some();
                 let showing_replacement = matches!(
@@ -5185,6 +5212,7 @@ impl Server {
                 if !retiring_root
                     && (showing_replacement || !still_showing || self.launch_owed_for(&name))
                 {
+                    member.doubt = Some(doubt);
                     self.fail_shared_member_handoff(&member.expected.address)?;
                     continue;
                 }
@@ -5193,25 +5221,14 @@ impl Server {
                         .cancel_ticket(&name, member.expected.address.ticket);
                     continue;
                 }
-                if group.candidate_phase.is_some() {
-                    self.state.candidate_cleanup_refused(
-                        &name,
-                        member.expected.address.ticket,
-                        code,
-                        reason,
-                    )?;
-                } else if self.separating.contains(&group.specification.id) {
-                    // Remaining group ownership gates launches until withdrawal
-                    // or scope extinction; independent cleanup needs its own proof.
-                    self.state.failed(&name, code, reason)?;
-                } else {
-                    self.state.group_member_cleanup_refused(
-                        &name,
-                        member.expected.address.ticket,
-                        code,
-                        reason,
-                    )?;
+                // Remaining group ownership gates the launches of a separating
+                // group until withdrawal or scope extinction.
+                if !self.separating.contains(&group.specification.id) {
+                    member.doubt = Some(doubt);
                 }
+                self.state
+                    .cancel_ticket(&name, member.expected.address.ticket);
+                self.record_member_failure(&name, code, reason)?;
             } else if group.candidate_phase.is_none() {
                 self.state.failed(
                     &name,
@@ -5463,6 +5480,7 @@ impl Server {
                     member.contexts.pop_front();
                 }
                 member.expected.withdrawal = None;
+                member.doubt = None;
                 member.deadline = None;
                 member.expected.current = None;
                 member.expected.current_lane = None;
@@ -5486,6 +5504,7 @@ impl Server {
                     member.stage = MemberStage::ReleasedAfterFailure;
                     member.stop_requested = true;
                     member.expected.withdrawal = None;
+                    member.doubt = None;
                     self.release_member_binding(preparing_candidate, address)?;
                     if !preparing_candidate && self.separating.contains(&group.specification.id) {
                         self.owe_separated_output(&address.output);

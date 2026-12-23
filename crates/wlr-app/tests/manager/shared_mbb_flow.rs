@@ -573,7 +573,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
         }
     ));
     for name in ["A", "B"] {
-        assert!(server.state.outputs[name].recovery_required.is_none());
+        assert!(server.recovery_requirement(name).is_none());
     }
     assert!(server.group_running(RESTART_KEY));
     assert_eq!(server.groups["desk"].worker.launched.sound, wanted);
@@ -1294,7 +1294,7 @@ fn an_old_member_cleanup_timeout_keeps_the_candidate_showing_both_outputs() {
     assert_eq!(old.members[0].stage, MemberStage::DetachUnconfirmed);
     assert_eq!(old.members[1].stage, MemberStage::CancelledUnbound);
     assert!(old.stopping);
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert!(sound_transactions(server, revision).is_empty());
 
     // The root and its scope still have to retire before either output commits.

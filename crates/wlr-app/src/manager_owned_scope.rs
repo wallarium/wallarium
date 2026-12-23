@@ -1,4 +1,5 @@
 //! Current-manager generation domains. A saved name is never scope authority.
+use super::doubt::Doubt;
 use super::*;
 use std::process::Child;
 
@@ -281,6 +282,9 @@ struct Generation {
     retirement_observation: Option<String>,
     compositor_lost: bool,
     force_at: Option<Instant>,
+    /// The end of this process is in doubt; it goes with the generation,
+    /// which is held until the end is proven.
+    doubt: Option<Doubt>,
 }
 impl Generation {
     fn clean_exit(&self) -> bool {
@@ -289,6 +293,16 @@ impl Generation {
 
     fn unconfirmed_web(&self) -> bool {
         self.web && self.scope.is_none() && self.authorized && self.clean != Some(true)
+    }
+
+    /// The process confirmed no cleanup, and no scope can prove it.
+    fn unprovable(&self) -> bool {
+        self.scope.is_none()
+            && self.root_reaped
+            && self.partial.is_none()
+            && self.authorized
+            && self.clean != Some(true)
+            && self.audio.terminal()
     }
 
     /// The extinction proof of this closed held generation once every
@@ -439,8 +453,8 @@ pub(super) struct Recovery {
     shutdown: Option<Shutdown>,
     shutdown_unclean: bool,
     shutdown_escalated: bool,
-    /// A Web generation of this manager epoch was released without proof
-    /// that its browser ended: no later shutdown can certify clean cleanup.
+    /// A generation of this manager epoch was released without proof that all
+    /// its processes ended: no later shutdown can certify clean cleanup.
     unconfirmed_release: bool,
     intents: BTreeMap<String, u64>,
     next_intent: u64,
@@ -848,6 +862,7 @@ impl Recovery {
                 retirement_observation: None,
                 compositor_lost: false,
                 force_at: None,
+                doubt: None,
             },
         );
     }
@@ -1204,6 +1219,39 @@ impl Recovery {
         self.episodes.remove(&key);
         self.give_intent(&key, ticket.request);
     }
+    pub(super) fn doubt(&self, request: u64) -> Option<&Doubt> {
+        self.generations.get(&request)?.doubt.as_ref()
+    }
+    /// A later doubt replaces an earlier one: a newer command met it again.
+    pub(super) fn doubt_end(&mut self, request: u64, doubt: Doubt) {
+        if let Some(generation) = self.generations.get_mut(&request) {
+            generation.doubt = Some(doubt);
+        }
+    }
+    /// A held doubt gets a better reason; its age stays.
+    pub(super) fn explain_doubt(&mut self, request: u64, problem: &wlr_control::protocol::Problem) {
+        if let Some(doubt) = self
+            .generations
+            .get_mut(&request)
+            .and_then(|generation| generation.doubt.as_mut())
+        {
+            doubt.problem = problem.clone();
+        }
+    }
+    /// The doubt about the process that `name` itself was left with.
+    pub(super) fn own_doubt(&self, name: &str) -> Option<&Doubt> {
+        self.generations
+            .values()
+            .filter(|generation| generation.output == name && generation.role == Role::Ordinary)
+            .find_map(|generation| generation.doubt.as_ref())
+    }
+    /// The root of generation `request` is reaped and nothing can prove more:
+    /// an accepted command releases it.
+    pub(super) fn unprovable(&self, request: u64) -> bool {
+        self.generations
+            .get(&request)
+            .is_some_and(|generation| generation.closed && generation.unprovable())
+    }
     /// The generation `request` is still held: its scope, root or audio
     /// may still change.
     pub(super) fn has_generation(&self, request: u64) -> bool {
@@ -1378,8 +1426,7 @@ impl Server {
             // A root that was never authorized has no cleanup receipt to owe.
             let cleanup_unconfirmed = self.recovery.generations[&request].authorized
                 && !shutting_down
-                && !worker.compositor_lost
-                && worker.clean != Some(true);
+                && self.leaves_doubt(&worker);
             let exited = self.candidate_exited(&name, &worker, cleanup_unconfirmed);
             self.quarantine_candidate(worker);
             exited?;
@@ -1502,6 +1549,7 @@ impl Server {
             .expect("retained episode");
         episode.durable = !quiescing_output;
         episode.pending_proof = false;
+        let mut doubted = false;
         for proof in proofs {
             self.record_scope_shutdown(&proof);
             self.recovery
@@ -1519,11 +1567,18 @@ impl Server {
                 .expect("held scope proof consumed once");
             let removed = generation.scope.as_mut().map_or(Ok(()), Scope::remove);
             self.complete_removal_scope(proof.request, removed)?;
-            self.recovery.generations.remove(&proof.request);
+            doubted |= self
+                .recovery
+                .generations
+                .remove(&proof.request)
+                .is_some_and(|generation| generation.doubt.is_some());
             self.release_quarantined_worker(proof.request);
         }
-        // Only now is every doubt about the retired processes settled.
-        self.refuse_blocked_restart(&name)
+        if doubted {
+            self.store_owed = true;
+            self.refuse_blocked_restart(&name)?;
+        }
+        Ok(())
     }
     /// The restart of independent `name` stopped at its limit. From here the
     /// output waits for the user: the requirement names the limit, not the end
@@ -1548,11 +1603,10 @@ impl Server {
             &reason,
         )
     }
-    /// The last process of independent `name` is gone and its restart is
-    /// blocked: starting the same wallpaper would repeat the failure. A
-    /// requirement that only doubted the end of that process is answered by
-    /// its extinction; the output now waits for the user, also across a
-    /// service restart. A requirement of any other owner stays as it is.
+    /// The process whose end was in doubt is gone, and the restart of
+    /// independent `name` is blocked: starting the same wallpaper would repeat
+    /// the failure. The output now waits for the user, also across a service
+    /// restart. An earlier stop of its launches stays as it is.
     fn refuse_blocked_restart(&mut self, name: &str) -> Result<()> {
         if self.recovery.shutdown_started()
             || !self.recovery.blocked(name)
@@ -1564,7 +1618,7 @@ impl Server {
         let Some(output) = self.state.outputs.get(name) else {
             return Ok(());
         };
-        if !output.recovery_doubts_own_cleanup() {
+        if output.recovery_required.is_some() {
             return Ok(());
         }
         self.store_owed = true;
@@ -1715,7 +1769,8 @@ impl Server {
                     worker.trace_handoff("owned-exit");
                 }
                 if quarantined && previous_exhaustion.is_none() && worker.exhausted.is_some() {
-                    self.store_owed |= worker.record_quarantined_exhaustion(&mut self.state);
+                    self.store_owed |=
+                        worker.record_quarantined_exhaustion(&mut self.state, &mut self.recovery);
                 }
             }
             // This pass runs even when a group or audio poll returns early.
@@ -1809,8 +1864,26 @@ impl Server {
                     Err(error) => return Err(self.fail_removal_scope(request, error)),
                 }
             } else if generation.root_reaped && generation.audio.terminal() {
-                let unconfirmed_web = generation.unconfirmed_web();
-                if unconfirmed_web {
+                // Its receipt was the only proof. A shutdown accounts for the
+                // missing one itself.
+                let unprovable = shutdown.is_none() && generation.unprovable();
+                if unprovable || generation.unconfirmed_web() {
+                    if unprovable {
+                        let doubt = generation.doubt.get_or_insert_with(|| {
+                            self.store_owed = true;
+                            Doubt::new(
+                                ProblemCode::CleanupUnconfirmed,
+                                &format!(
+                                    "the wallpaper process ended without confirming its cleanup: {}",
+                                    generation.failure.as_deref().unwrap_or(UNREPORTED_END)
+                                ),
+                                self.revision,
+                            )
+                        });
+                        if !doubt.answered_by(self.rejections.owed(&generation.output)) {
+                            continue;
+                        }
+                    }
                     if generation.force_at.is_none_or(|at| now < at) {
                         continue;
                     }
@@ -1836,7 +1909,7 @@ impl Server {
                 ready_to_release.push((request, false));
             }
         }
-        for (request, unconfirmed_web) in ready_to_release {
+        for (request, unproven) in ready_to_release {
             let scope_receipt = if let Some(generation) =
                 self.recovery.generations.get_mut(&request)
                 && let Some(scope) = &mut generation.scope
@@ -1876,14 +1949,19 @@ impl Server {
             }
             let exited = self.release_independent_worker(request);
             let released = self.recovery.generations.remove(&request);
-            if unconfirmed_web && let Some(generation) = released {
-                journal(&format!(
-                    "manager output {} (request={request}): browser processes could not be proven gone",
-                    generation.output
-                ));
-            }
             self.release_quarantined_worker(request);
             exited?;
+            if let Some(generation) = released {
+                if unproven {
+                    journal(&format!(
+                        "manager output {} (request={request}): released without proof that all its processes ended",
+                        generation.output
+                    ));
+                } else if generation.doubt.is_some() && generation.role == Role::Ordinary {
+                    self.store_owed = true;
+                    self.refuse_blocked_restart(&generation.output)?;
+                }
+            }
         }
         // A browser scope is proven empty only by its removal (decision
         // `web/browser-scope-in-generation`); try it once every other
@@ -2507,6 +2585,7 @@ impl Recovery {
                 retirement_observation: None,
                 compositor_lost: false,
                 force_at: None,
+                doubt: None,
             },
         );
     }
@@ -2532,7 +2611,13 @@ impl Recovery {
         episode.budget.running_since = Some(since);
     }
     pub(super) fn shutdown_unclean(&self) -> bool {
-        self.shutdown_unclean || self.shutdown_escalated || self.unconfirmed_release
+        self.shutdown_unclean
+            || self.shutdown_escalated
+            || self.unconfirmed_release
+            || self
+                .generations
+                .values()
+                .any(|generation| generation.doubt.is_some() && generation.unprovable())
     }
     pub(super) fn shutdown_started(&self) -> bool {
         self.shutdown.is_some()

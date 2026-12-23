@@ -910,7 +910,7 @@ impl Server {
             }
             let state = self.state.outputs.get(name)?;
             let assignment = state.confirmed.as_ref()?;
-            if state.recovery_required.is_some()
+            if self.output_requires_recovery(name)
                 || state.pending.is_some()
                 || state.candidate.is_some()
                 || self.desired.get(name) != Some(assignment)

@@ -395,7 +395,7 @@ fn a_merge_failing_before_its_first_frame_leaves_a_showing() {
     assert_eq!(server.desired["A"], a);
     assert!(shows(server, "A") && shows(server, "B"));
     for name in ["A", "B"] {
-        assert!(server.state.outputs[name].recovery_required.is_none());
+        assert!(server.recovery_requirement(name).is_none());
     }
     assert_eq!(
         transactions(server),
@@ -557,7 +557,7 @@ fn restore_starts_the_outputs_next_to_a_missing_wallpaper() {
         assert_eq!(message.matches("No such file").count(), 1, "{message}");
         let path = removed.display().to_string();
         assert!(message.contains(&path), "{message}");
-        assert!(server.state.outputs["C"].recovery_required.is_none());
+        assert!(server.recovery_requirement("C").is_none());
         assert!(!server.candidates.contains_key("C"));
         assert!(server.last_error.is_none());
         if shared {
@@ -829,7 +829,7 @@ fn an_apply_turning_shared_processes_on_rolls_back_to_the_previous_setting() {
     assert_eq!(server.desired["B"], old_b);
     assert!(shows(server, "A") && shows(server, "B"));
     for name in ["A", "B"] {
-        assert!(server.state.outputs[name].recovery_required.is_none());
+        assert!(server.recovery_requirement(name).is_none());
     }
     let failed: Vec<_> = transactions(server)
         .into_iter()

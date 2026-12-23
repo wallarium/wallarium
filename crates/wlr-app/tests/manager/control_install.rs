@@ -212,6 +212,7 @@ fn shared_process_change_needs_and_gets_the_installation_workers() {
             &next,
             &touched,
             &Default::default(),
+            &Default::default(),
         )
         .unwrap_err();
     let error = super::super::control::error_body(&error, false);
@@ -231,6 +232,7 @@ fn shared_process_change_needs_and_gets_the_installation_workers() {
             crate::manager_runtime::Activation::Apply,
             &next,
             &touched,
+            &Default::default(),
             &Default::default(),
         )
         .unwrap_err();

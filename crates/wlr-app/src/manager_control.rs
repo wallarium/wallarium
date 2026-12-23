@@ -865,7 +865,7 @@ impl Server {
                 ManagerCommand::Apply {
                     config,
                     outputs: None,
-                    origin: ApplyOrigin::Requested,
+                    origin: ApplyOrigin::Chosen,
                 }
             }
             Request::SetWallpaperAudio {
@@ -1052,11 +1052,7 @@ impl Server {
                 )
                 .into());
             }
-            if self
-                .state
-                .outputs
-                .get(name)
-                .is_some_and(|state| state.recovery_required.is_some())
+            if self.output_requires_recovery(name)
                 || self.quarantine.iter().any(|worker| worker.output == *name)
             {
                 return Err(Refusal::new(
@@ -1196,11 +1192,7 @@ impl Server {
         let mut removed = false;
         for name in done {
             self.forgetting.remove(&name);
-            let unconfirmed = self
-                .state
-                .outputs
-                .get(&name)
-                .is_some_and(|state| state.recovery_required.is_some())
+            let unconfirmed = self.output_requires_recovery(&name)
                 || self.quarantine.iter().any(|worker| worker.output == name);
             if !unconfirmed {
                 removed |= self.state.outputs.remove(&name).is_some();
@@ -1233,8 +1225,7 @@ impl Server {
                 )
                 .into());
             }
-            let state = self.state.outputs.get(name);
-            if state.is_some_and(|state| state.recovery_required.is_some())
+            if self.output_requires_recovery(name)
                 || self.quarantine.iter().any(|worker| worker.output == *name)
             {
                 return Err(Refusal::new(
@@ -1329,6 +1320,7 @@ impl Server {
             &previous_edit,
             &super::group_runtime::Intent {
                 touched: names.clone(),
+                again: BTreeSet::new(),
                 start: false,
             },
         ));
@@ -1601,7 +1593,7 @@ impl Server {
                 let worker = self.candidates.get(name).or_else(|| self.active.get(name));
                 let stage = if self.unclean_owner {
                     protocol::Stage::RecoveryRequired
-                } else if state.is_some_and(|state| state.recovery_required.is_some()) {
+                } else if self.output_requires_recovery(name) {
                     // While the group's own restart is under way the member
                     // has failed, it does not need `recover` (decision `groups/auto-restart-outputs-failed`).
                     // So does a separate output whose process the manager
@@ -1639,10 +1631,14 @@ impl Server {
                 let seen = self.seen_outputs.get(name);
                 let process = (connected && self.desired.contains_key(name))
                     .then(|| self.process_status(name, group.as_deref(), &memberships, &reasons));
-                let recovery = state.and_then(|state| state.recovery_required.as_ref());
-                let pending_cleanup = state.is_some_and(|state| {
-                    state.group_cleanup_ticket.is_some() || !state.presentation_cleanup.is_empty()
-                });
+                // A process that may still be there is the current barrier;
+                // once it is gone, the restart status describes recovery.
+                let recovery = self
+                    .standing_doubt(name)
+                    .map(|doubt| doubt.problem.clone())
+                    .filter(|problem| problem.code == ProblemCode::CleanupUnconfirmed)
+                    .or_else(|| self.group_member_fault(name))
+                    .or_else(|| self.recovery_requirement(name).cloned());
                 protocol::OutputStatus {
                     last_rejected: self.rejections.wire(name),
                     name: name.clone(),
@@ -1675,15 +1671,7 @@ impl Server {
                         None => self.output_audio_warning(name),
                     }
                     .or_else(|| state.and_then(|state| state.last_failure.clone())),
-                    // Pending cleanup names the current barrier. Once it
-                    // clears, the process's restart status describes recovery.
-                    recovery: recovery
-                        .filter(|problem| {
-                            pending_cleanup && problem.code == ProblemCode::CleanupUnconfirmed
-                        })
-                        .cloned()
-                        .or_else(|| self.group_member_fault(name))
-                        .or_else(|| recovery.cloned()),
+                    recovery,
                     generation: worker
                         .map(|worker| worker.ticket.request)
                         .or_else(|| group.as_deref().and_then(|id| self.group_generation(id))),

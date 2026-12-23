@@ -32,7 +32,7 @@ fn restore_plans_shared_without_the_blocked_output() {
         .state
         .cleanup_refused("A", ProblemCode::ProcessExited, "explicit recovery needed")
         .unwrap();
-    let required = server.state.outputs["A"].recovery_required.clone().unwrap();
+    let required = server.recovery_requirement("A").cloned().unwrap();
     server
         .terminate(None, &wlr_platform::StopToken::default())
         .unwrap();
@@ -67,10 +67,7 @@ fn restore_plans_shared_without_the_blocked_output() {
     assert!(!server.launch_owed_for("A"));
     assert!(server.enabled.contains("A"));
     assert_eq!(server.desired["A"], a);
-    assert_eq!(
-        server.state.outputs["A"].recovery_required.as_ref(),
-        Some(&required)
-    );
+    assert_eq!(server.recovery_requirement("A"), Some(&required));
     let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(saved["enabled"], json!(["A", "B", "C"]));
     assert_eq!(saved["failures"]["A"]["recovery_required"], json!(required));
@@ -202,6 +199,7 @@ impl RuntimeFixture {
                     deadline: None,
                     applied_interval: None,
                     frame_stats: None,
+                    doubt: None,
                 }
             })
             .collect();
@@ -1133,10 +1131,7 @@ fn shared_signal_shutdown_observes_member_detach_after_a_bad_line() {
             server.state.outputs[output].last_failure.is_none(),
             "{output}"
         );
-        assert!(
-            server.state.outputs[output].recovery_required.is_none(),
-            "{output}"
-        );
+        assert!(server.recovery_requirement(output).is_none(), "{output}");
     }
 }
 
@@ -1373,8 +1368,8 @@ fn shared_runtime_owned_root_exit_and_clean_ack_do_not_replace_missing_source_re
             .server
             .state
             .outputs
-            .values()
-            .all(|output| output.recovery_required.is_some())
+            .keys()
+            .all(|name| fixture.base.server.output_requires_recovery(name))
     );
 }
 
@@ -1474,6 +1469,7 @@ fn shared_runtime_owned_explicit_group_refuses_unfenced_legacy_before_offer_or_i
             crate::manager_runtime::Activation::Apply,
             &next,
             &["A", "B"].map(String::from).into(),
+            &Default::default(),
             &Default::default(),
         )
         .unwrap_err();
@@ -1715,6 +1711,7 @@ fn shared_history_is_bounded_to_latest_eight_unique_completed_generations() {
             deadline: None,
             applied_interval: None,
             frame_stats: None,
+            doubt: None,
         });
     }
     for (index, member) in group.members.iter_mut().enumerate() {
@@ -3271,13 +3268,13 @@ fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
     let next = Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
     assert!(!next.unclean_owner);
     assert_eq!(next.desired["C"], c);
-    let required = next.state.outputs["C"].recovery_required.as_ref().unwrap();
+    let required = next.recovery_requirement("C").unwrap();
     assert_eq!(required.code, ProblemCode::RestartExhausted);
     assert_eq!(
         required.message.as_deref(),
         Some("five failures in a row; run recover")
     );
-    assert!(next.state.outputs["A"].recovery_required.is_none());
+    assert!(next.recovery_requirement("A").is_none());
     fixture.base.server = next;
 }
 
@@ -3413,6 +3410,7 @@ fn restarting_group(
                 deadline: None,
                 applied_interval: None,
                 frame_stats: None,
+                doubt: None,
             }
         })
         .collect();
@@ -4279,9 +4277,8 @@ fn mixed_recover_validates_independent_subset() {
         (worker.ticket, worker.owned.id(), worker.stage)
     };
     let b_before = independent(server);
-    let barriers = |server: &Server| {
-        ["A", "C"].map(|name| server.state.outputs[name].recovery_required.clone())
-    };
+    let barriers =
+        |server: &Server| ["A", "C"].map(|name| server.recovery_requirement(name).cloned());
     let before = barriers(server);
     let revision = server.revision;
     let saved = server.store.read().unwrap();
@@ -5210,7 +5207,7 @@ fn shared_cut_failure_with_unhealthy_candidate_root_fails_group() {
     assert!(old.stopping && !old.crashed && old.error.is_none());
     assert!(server.group_candidates.is_empty());
     for (name, revision) in ["A", "B"].into_iter().zip(revisions) {
-        assert!(server.state.outputs[name].recovery_required.is_none());
+        assert!(server.recovery_requirement(name).is_none());
         assert_eq!(server.rejections.owed(name), Some(revision));
     }
     let restart = desk_restart(server).unwrap();
@@ -6350,6 +6347,7 @@ fn shared_apply_on_a_fresh_manager_launches_like_the_import() {
             &next,
             &touched,
             &Default::default(),
+            &Default::default(),
         )
         .expect("the plan's group passes the pre-offer checks");
     let result = server.commit_desired(
@@ -6357,6 +6355,7 @@ fn shared_apply_on_a_fresh_manager_launches_like_the_import() {
         touched.clone(),
         &crate::manager_runtime::group_runtime::Intent {
             touched,
+            again: BTreeSet::new(),
             start: true,
         },
     );

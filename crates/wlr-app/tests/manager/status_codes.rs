@@ -614,6 +614,10 @@ fn status_code_failed_candidate_keeps_memory_exhaustion_when_cleanup_is_unconfir
             "error":"browser scope ran out of memory","exhausted":"memory"}),
     )
     .unwrap();
+    fixture
+        .server
+        .recovery
+        .test_hold_unfenced_generation("A", ticket);
     fixture.server.candidates.insert("A".into(), worker);
     fixture.server.persist(None, true).unwrap();
 
@@ -688,11 +692,6 @@ fn status_code_quarantined_worker_reports_late_memory_exhaustion() {
         fixture.install(vec![assignment]);
         let (mut worker, mut peer) = fixture.failing_worker("A");
         worker.stage = Stage::CleanupUnconfirmed;
-        fixture
-            .server
-            .state
-            .cleanup_refused("A", ProblemCode::ObservationFailed, "control failed")
-            .unwrap();
         send(
             &mut peer,
             &json!({"event":"retired","request":worker.ticket.request,"clean":true,"ok":false,
@@ -700,6 +699,11 @@ fn status_code_quarantined_worker_reports_late_memory_exhaustion() {
         )
         .unwrap();
         let worker = hold_ending_worker(&mut fixture, worker, false);
+        fixture.server.doubt_end(
+            worker.ticket.request,
+            ProblemCode::ObservationFailed,
+            "control failed",
+        );
         fixture.server.quarantine.push(worker);
         fixture.server.persist(None, true).unwrap();
 
@@ -711,9 +715,10 @@ fn status_code_quarantined_worker_reports_late_memory_exhaustion() {
         assert!(fixture.server.quarantine.is_empty());
         let status = wire_status(&fixture.server);
         let a = output(&status, "A");
-        let recovery = a.recovery.as_ref().expect("recover is needed");
-        assert_eq!(recovery.code, ProblemCode::ResourceExhausted);
-        assert_eq!(a.last_failure.as_ref(), Some(recovery));
+        // The receipt proved the end after all.
+        assert_eq!(a.recovery, None);
+        let failure = a.last_failure.as_ref().expect("the reported limit");
+        assert_eq!(failure.code, ProblemCode::ResourceExhausted);
     }
 }
 
@@ -724,6 +729,10 @@ fn status_code_retired_process_without_cleanup_receipt_is_cleanup_unconfirmed() 
     fixture.install(vec![assignment]);
     fixture.server.enabled.insert("A".into());
     let (worker, peer) = fixture.cpu_worker("A");
+    fixture
+        .server
+        .recovery
+        .test_hold_unfenced_generation("A", worker.ticket);
     // The control channel closes: the manager retires the process, which
     // exits without a cleanup receipt (as in
     // `worker_exit_fault_eof_then_exit_preserves_first_error_and_unconfirmed_owner`).

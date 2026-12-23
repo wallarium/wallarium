@@ -1545,7 +1545,7 @@ fn group_failed_without_a_fallback(fixture: &mut RuntimeFixture, retire: bool) -
     );
     for name in ["A", "B"] {
         assert!(
-            server.state.outputs[name].recovery_required.is_some(),
+            server.output_requires_recovery(name),
             "{name} requires recovery"
         );
     }
@@ -1583,7 +1583,7 @@ fn a_new_assignment_of_the_members_replaces_a_wallpaper_that_requires_recovery()
     assert!(server.desired.values().all(|a| a.project == other));
     for name in ["A", "B"] {
         assert!(
-            server.state.outputs[name].recovery_required.is_none(),
+            server.recovery_requirement(name).is_none(),
             "{name}: {:?}",
             server.state.outputs[name].recovery_required
         );
@@ -1640,9 +1640,8 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
     let desired = server.desired.clone();
     let members = ["A", "B"];
     let recovery = members.map(|name| {
-        server.state.outputs[name]
-            .recovery_required
-            .as_ref()
+        server
+            .recovery_requirement(name)
             .expect("the failed Shared member needs recovery")
             .clone()
     });
@@ -1706,7 +1705,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
     for (name, problem) in members.into_iter().zip(&recovery) {
         assert!(!server.launches.contains(&Launch::Output(name.into())));
         assert_eq!(
-            server.state.outputs[name].recovery_required.as_ref(),
+            server.recovery_requirement(name),
             Some(problem),
             "{name} keeps the original recovery problem"
         );
@@ -1720,10 +1719,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
     assert!(seam::separate_starts().is_empty());
     assert_eq!(transactions(server), events);
     for (name, problem) in members.into_iter().zip(&recovery) {
-        assert_eq!(
-            server.state.outputs[name].recovery_required.as_ref(),
-            Some(problem)
-        );
+        assert_eq!(server.recovery_requirement(name), Some(problem));
         assert!(!server.launches.contains(&Launch::Output(name.into())));
     }
     let previous = server.revision;
@@ -1764,7 +1760,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
     );
     // The seam records the separate start tickets without launching workers.
     for name in members {
-        assert!(server.state.outputs[name].recovery_required.is_none());
+        assert!(server.recovery_requirement(name).is_none());
         assert_eq!(server.rejections.owed(name), Some(recovered));
     }
 }
@@ -1812,6 +1808,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
                 members.map(String::from).into(),
                 &Intent {
                     touched: members.map(String::from).into(),
+                    again: BTreeSet::new(),
                     start: false,
                 },
             )
@@ -1828,7 +1825,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
             assert!(server.state.outputs[name].confirmed.is_none());
         }
         assert!(server.shared_desired.is_none());
-        let recovery = members.map(|name| server.state.outputs[name].recovery_required.clone());
+        let recovery = members.map(|name| server.recovery_requirement(name).cloned());
         let launched = seam::launches().len();
         let previous = server.revision;
         server.events = Default::default();
@@ -1915,7 +1912,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
         // The seam records the fresh Shared launch. Its first frames do
         // not run here, so both accepted recover transactions are owed.
         for name in members {
-            assert!(server.state.outputs[name].recovery_required.is_none());
+            assert!(server.recovery_requirement(name).is_none());
             assert_eq!(server.rejections.owed(name), Some(recovered));
         }
     }
@@ -1936,6 +1933,37 @@ fn an_unchanged_assignment_of_the_members_still_requires_recover() {
         "{error:#}"
     );
     assert_eq!(server.revision, revision, "nothing was saved");
+}
+
+/// The user picks the same wallpaper again for one member of a process that
+/// failed: the process starts once more for every output it shows, as after
+/// `recover`.
+#[test]
+fn choosing_the_same_wallpaper_of_one_member_restarts_its_process() {
+    let mut fixture = running();
+    let (failed, _) = group_failed_without_a_fallback(&mut fixture, false);
+    let server = &mut fixture.base.server;
+    let chosen = server.desired["A"].to_wire();
+    run_accepted(
+        server,
+        Request::SetAssignment {
+            assignments: wlr_control::protocol::OutputAssignments::new(vec![chosen]).unwrap(),
+            wallpapers: Default::default(),
+            expected_assignment: None,
+        },
+    )
+    .expect("the user's choice is accepted");
+    let accepted = server.revision;
+    for name in ["A", "B"] {
+        assert!(!server.output_requires_recovery(name), "{name}");
+        assert_eq!(server.rejections.owed(name), Some(accepted), "{name}");
+    }
+    let id = planned_group(server, &["A", "B"]);
+    assert!(server.launches.contains(&Launch::Group(id)));
+    assert!(
+        server.recovery.has_generation(failed),
+        "it waits for the end"
+    );
 }
 
 /// Decision `protocol/transaction-terminal-event`: a group change whose
@@ -2021,6 +2049,9 @@ fn a_failed_owed_group_launch_ends_its_change_failed() {
     let mut fixture = running();
     group_failed_without_a_fallback(&mut fixture, true);
     let server = &mut fixture.base.server;
+    for name in ["A", "B"] {
+        server.answer_recovery(name).unwrap();
+    }
     server.launches.insert(Launch::Group("desk".into()));
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let accepted = server.revision;
