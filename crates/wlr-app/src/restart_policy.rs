@@ -102,3 +102,33 @@ impl RestartBudget {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minute of picture without a new process settles an output. A
+    /// shorter one does not, nor does a minute without a picture.
+    #[test]
+    fn a_minute_of_picture_starts_the_launch_count_anew() {
+        let start = Instant::now();
+        let spent = || {
+            let mut budget = LaunchBudget::default();
+            for _ in 0..MAX_OWED_LAUNCHES {
+                assert!(budget.admit(start, true));
+            }
+            assert!(!budget.admit(start, true), "the limit");
+            budget
+        };
+        let almost = STABLE_RUN - Duration::from_millis(1);
+        assert!(!spent().admit(start + almost, true));
+        assert!(!spent().admit(start + 10 * STABLE_RUN, false));
+
+        let mut settled = spent();
+        let later = start + STABLE_RUN;
+        for launch in 0..MAX_OWED_LAUNCHES {
+            assert!(settled.admit(later, true), "launch {launch}");
+        }
+        assert!(!settled.admit(later, true), "a whole new count, not more");
+    }
+}

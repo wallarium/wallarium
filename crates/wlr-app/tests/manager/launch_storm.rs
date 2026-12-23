@@ -810,6 +810,57 @@ fn a_merge_that_fails_on_its_own_is_not_launched_again() {
     assert_eq!(world.shows("B"), Some(second.project.as_path()));
 }
 
+/// Leafing through wallpapers faster than they settle is no fault: each
+/// change of the user starts the count of launches anew.
+#[test]
+fn leafing_through_wallpapers_never_meets_the_launch_limit() {
+    leaf_through(&["A"]);
+}
+
+/// The same for two outputs that share a process.
+#[test]
+fn leafing_through_shared_wallpapers_never_meets_the_launch_limit() {
+    leaf_through(&["A", "B"]);
+}
+
+fn leaf_through(outputs: &[&str]) {
+    let changes = 2 * usize::from(crate::restart_policy::MAX_OWED_LAUNCHES) + 1;
+    // Changed while the previous one prepares, and once it shows.
+    for passes in [1, 2, 25] {
+        let mut world = World::new();
+        let [first, second] = world.good.clone();
+        // Neither of the two is what shows at first: every change needs a
+        // process of its own.
+        let third = world.fixture.scene_assignment("third");
+        world.assign(&first, outputs).unwrap();
+        world.settle("the first wallpaper");
+        let mut last = &first;
+        for change in 0..changes {
+            last = if change % 2 == 0 { &second } else { &third };
+            world.assign(last, outputs).unwrap();
+            for _ in 0..passes {
+                world.step();
+            }
+            // Seen at once: the next change would wipe it.
+            for name in outputs {
+                let failure = &world.server().state.outputs[*name].last_failure;
+                assert!(
+                    failure.is_none(),
+                    "{name}, {passes} passes, change {change}: {failure:?}"
+                );
+            }
+        }
+        world.settle("the last wallpaper");
+        for name in outputs {
+            assert_eq!(
+                world.shows(name),
+                Some(last.project.as_path()),
+                "{name}, {passes} passes"
+            );
+        }
+    }
+}
+
 /// The last defence: a rule that keeps owing the same launch ends after a
 /// fixed number of processes, with a reason, and what shows stays. The next
 /// user command starts anew.
@@ -918,8 +969,8 @@ fn no_order_of_events_starts_processes_without_end() {
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(0_u64);
-    // The order that found an output left empty after its group was replaced.
-    let known = [22_u64];
+    // An order that leaves an output empty if a replaced group forgets it.
+    let known = [750_u64];
     for seed in known.into_iter().chain(first..first + seeds) {
         run_order(seed);
     }
@@ -955,7 +1006,7 @@ fn run_order(seed: u64) {
                     .collect();
             }
         };
-        let step = match roll(11) {
+        let step = match roll(13) {
             0..=2 => {
                 let broken = world.broken.clone();
                 let _ = world.assign(&broken, &subset);
@@ -987,11 +1038,32 @@ fn run_order(seed: u64) {
                 world.unplug(subset[0]);
                 format!("unplug {}", subset[0])
             }
-            _ => {
+            10 => {
                 for name in outputs {
                     world.plug(name);
                 }
                 "plug".into()
+            }
+            11 => {
+                // The release blocker's order: one is stopped, all get it.
+                let _ = world.stop(&subset[..1]);
+                for _ in 0..roll(40) {
+                    world.step();
+                }
+                let broken = world.broken.clone();
+                let _ = world.assign(&broken, outputs);
+                format!("stop {}, broken on all", subset[0])
+            }
+            _ => {
+                let which = roll(2);
+                let _ = world.assign(&good[which], outputs);
+                for _ in 0..roll(4) {
+                    world.step();
+                }
+                for name in outputs {
+                    world.unplug(name);
+                }
+                format!("good{which} on all, all unplugged")
             }
         };
         eprintln!("storm seed {seed}: {step}");
