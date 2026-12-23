@@ -175,6 +175,13 @@ pub struct SimStats {
     /// Vblank-to-vblank intervals between latches of new images: what the
     /// display actually shows, unlike the present-call [`Self::present_interval`].
     pub scanout_interval: Histogram,
+    /// Frames counted in [`Self::planned_refreshes`].
+    pub planned_frames: u64,
+    /// Refreshes from the vblank latching one frame to the first one after the
+    /// time the loop asked to be woken for the next. A machine that wakes the
+    /// loop late does not change it; pacing that asks too late does. A frame
+    /// already latched when its present returned starts no such interval.
+    pub planned_refreshes: u64,
 }
 
 impl SimStats {
@@ -198,6 +205,8 @@ impl SimStats {
             production_age: self.production_age.since(&earlier.production_age),
             acquire_wait: self.acquire_wait.since(&earlier.acquire_wait),
             scanout_interval: self.scanout_interval.since(&earlier.scanout_interval),
+            planned_frames: self.planned_frames - earlier.planned_frames,
+            planned_refreshes: self.planned_refreshes - earlier.planned_refreshes,
         }
     }
 }
@@ -287,6 +296,27 @@ impl SimDisplay {
         } else {
             base + offset
         }
+    }
+
+    /// Index of the first vblank after `at`.
+    fn vblank_after(&self, at: Instant) -> u64 {
+        let elapsed = at.saturating_duration_since(self.origin).as_secs_f64();
+        // Jitter moves a vblank by less than half a period.
+        let mut index = (elapsed / self.period.as_secs_f64()) as u64;
+        index = index.saturating_sub(1);
+        while self.vblank(index) <= at {
+            index += 1;
+        }
+        index
+    }
+
+    /// The vblank that will latch the image presented last; `None` once it has.
+    fn pending_latch(&self, now: Instant) -> Option<u64> {
+        let mut state = self.lock();
+        self.advance(&mut state, now);
+        let last = state.last_presented?;
+        let position = state.queue.iter().position(|queued| *queued == last)?;
+        Some(state.processed + 1 + position as u64)
     }
 
     fn advance(&self, state: &mut DisplayState, now: Instant) {
@@ -481,6 +511,9 @@ where
         let mut callback_at: Option<Instant> = None;
         let mut woken = Woken::Start;
         let mut timer: Option<Timer> = None;
+        // When the loop asked to be woken for this iteration.
+        let mut asked = started;
+        let mut latch: Option<u64> = None;
         // The synthetic display gives no presentation feedback.
         let mut meter = crate::frame_stats::FrameMeter::new(crate::FrameSource::Commit);
         let reason = loop {
@@ -504,6 +537,7 @@ where
                     schedule = Schedule::new(now, options.max_fps).without_presentation_feedback();
                     apply_rate(&mut schedule, &options, refresh_mhz, None);
                     callback_at = None;
+                    latch = None;
                     meter = crate::frame_stats::FrameMeter::new(crate::FrameSource::Commit);
                 }
                 options.hold.confirm();
@@ -569,6 +603,14 @@ where
                         AttemptCompletion::Presented => {
                             frames += 1;
                             meter.frame();
+                            if let Some(previous) = latch {
+                                let next = display.vblank_after(asked).max(previous + 1);
+                                display.record(|stats| {
+                                    stats.planned_frames += 1;
+                                    stats.planned_refreshes += next - previous;
+                                });
+                            }
+                            latch = display.pending_latch(Instant::now());
                         }
                         AttemptCompletion::Retry => {}
                     }
@@ -644,6 +686,10 @@ where
                 Woken::Timeout
             };
             timer = ends_at.filter(|_| woken == Woken::Timeout);
+            asked = match (woken, wait) {
+                (Woken::Callback | Woken::Timeout, Some(wait)) => now.min(at + wait),
+                _ => now,
+            };
             display.record(|stats| match woken {
                 Woken::Wake => stats.wake_dispatches += 1,
                 Woken::Callback => stats.callback_dispatches += 1,
