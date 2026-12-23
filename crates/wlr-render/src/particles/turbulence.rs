@@ -100,8 +100,8 @@ impl Field {
 
     pub(super) fn direction(&self, curl: [f64; 3], perspective: bool) -> [f64; 3] {
         // Forward/right are flipped into the Y-mirrored simulation space like
-        // authored velocities; the orthographic vertex stage mirrors it back
-        // (decision `particles/ortho-center-mirror-once`), so smoke1 forward +Y rises from the chimney in 2275426628.
+        // authored velocities; the vertex stage mirrors it back
+        // (decision `particles/center-mirror-both-cameras`), so smoke1 forward +Y rises from the chimney in 2275426628.
         let flip = |v: [f32; 3]| [f64::from(v[0]), -f64::from(v[1]), f64::from(v[2])];
         let forward = normalized(flip(self.settings.forward), [0., -1., 0.]);
         let right = normalized(flip(self.settings.right), [0., 0., 1.]);

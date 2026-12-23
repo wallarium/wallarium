@@ -351,7 +351,7 @@ fn ordered_sizechange_composites_independent_rectangular_masks_and_untouched_con
             for x in 0..200 {
                 let mut expected = [0u8, 0, 0, 255];
                 let mut boundary = false;
-                // Scene origins are Y-up (decision `particles/ortho-center-mirror-once`): origin y 50 is raster row 150.
+                // Scene origins are Y-up (decision `particles/center-mirror-both-cameras`): origin y 50 is raster row 150.
                 for (index, (cx, cy)) in [(50., 150.), (150., 150.), (50., 50.)]
                     .into_iter()
                     .enumerate()

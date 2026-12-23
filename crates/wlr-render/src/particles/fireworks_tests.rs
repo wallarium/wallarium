@@ -298,7 +298,7 @@ fn draw(gpu: &Gpu, scene: &Scene, background: &[u8], time: Duration) -> Vec<u8> 
 fn trail_upward_sprite_velocity_stretch_clamp_and_zero_use_actual_renderer() {
     let gpu = Gpu::new(Gpu::instance(), None).expect("explicit fireworks trail GPU gate");
     let mut system = sprite();
-    // Simulation space is the Y mirror of the raster (decision `particles/ortho-center-mirror-once`): +0.5 is row 1.
+    // Simulation space is the Y mirror of the raster (decision `particles/center-mirror-both-cameras`): +0.5 is row 1.
     system.emitter_origin = [0., 0.5, 0.];
     system.velocity_min = [100., 0., 0.];
     system.velocity_max = system.velocity_min;
@@ -445,7 +445,7 @@ fn refraction_channel_axis_alpha_and_event_system_boundary_use_actual_renderer()
     let mut transformed = refractive([128, 128, 7, 255]);
     transformed.size = [1.; 2];
     // Local X maps to simulation Y -0.5, which the orthographic mirror puts on
-    // row1 (decision `particles/ortho-center-mirror-once`).
+    // row1 (decision `particles/center-mirror-both-cameras`).
     transformed.emitter_origin = [-0.25, 0., 0.];
     transformed.placement.model = [
         [0., 2., 0., 0.],

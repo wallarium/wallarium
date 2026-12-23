@@ -92,10 +92,10 @@ impl Simulation {
             alpha_oscillation: None,
             size_oscillation: None,
         };
-        let mut tint = None;
+        let tint = rng.unit();
         for axis in 0..3 {
             sample.velocity[axis] = rng.range([self.velocity_min[axis], self.velocity_max[axis]]);
-            sample.color[axis] = self.birth_color(axis, *tint.get_or_insert(rng.unit()));
+            sample.color[axis] = self.birth_color(axis, tint);
             sample.frequency[axis] = rng.range(self.frequency);
             sample.amplitude[axis] = rng.range(self.amplitude);
             sample.phase[axis] = rng.range([self.phase[0], self.phase[1] + TAU]);

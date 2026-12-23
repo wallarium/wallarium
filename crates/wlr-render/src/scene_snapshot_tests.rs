@@ -102,7 +102,7 @@ fn canonical_prefix_bgra_particle_order_edges_and_identity_are_exact() {
     // Authored2 -> w1 -> centered one-logical-pixel coverage, not a2px sprite.
     particle.size = [2.0; 2];
     // Emitter origins are Y-up scene units (decision
-    // `particles/ortho-center-mirror-once`): +0.5 above the centre of the
+    // `particles/center-mirror-both-cameras`): +0.5 above the centre of the
     // 4x2 scene is raster row 0, column 1. Simulation keeps CParticle's
     // Y-flipped space; the orthographic vertex stage mirrors the centre back.
     particle.emitter_origin = [-0.5, 0.5, 0.0];

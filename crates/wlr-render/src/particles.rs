@@ -1703,7 +1703,7 @@ impl Simulation {
         let mut initial_velocity = [0.; 3];
         let mut current_velocity = [0.; 3];
         let mut oscillation = [[0f32; 3]; 3];
-        let mut tint = None;
+        let tint = rng.unit();
         for axis in 0..3 {
             let direction = if axis == 1 { -1.0 } else { 1.0 };
             let velocity = rng.range([self.velocity_min[axis], self.velocity_max[axis]]);
@@ -1735,7 +1735,7 @@ impl Simulation {
                 current_velocity[axis] = f64::from(self.speed)
                     * (initial_velocity[axis] * (-drag * t).exp() + gravity * first);
             }
-            color[axis] = self.birth_color(axis, *tint.get_or_insert(rng.unit()));
+            color[axis] = self.birth_color(axis, tint);
             let frequency = rng.range(self.frequency);
             let amplitude = rng.range(self.amplitude);
             let phase = rng.range([self.phase[0], self.phase[1] + TAU]);

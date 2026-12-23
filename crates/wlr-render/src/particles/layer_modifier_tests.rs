@@ -223,7 +223,7 @@ fn static_layer_policy_composites_all_nodes_with_distinct_rectangles_and_exact_r
             for x in 0..200 {
                 let mut expected = [0u8, 0, 0, 255];
                 let mut boundary = false;
-                // Scene origins are Y-up (decision `particles/ortho-center-mirror-once`): origin y 40 is raster row 160.
+                // Scene origins are Y-up (decision `particles/center-mirror-both-cameras`): origin y 40 is raster row 160.
                 for (cx, cy, halfwidth, halfheight, channel, value) in [
                     (40., 160., 40., 10., 0, intensity),
                     (160., 160., 40., 10., 1, intensity),

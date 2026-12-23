@@ -120,9 +120,9 @@ fn size_lifetime_phase_and_both_alpha_assignment_orders_have_independent_literal
 }
 #[test]
 fn appended_size_samples_preserve_old_motion_rgb_alpha_turbulence_and_replay() {
-    // Independent words26/27 high24=13017936/7263555 after oldalpha+turb.
-    // f32 ranges give f=1.60787653923,phase=.29882478714; independent
-    // lifetime cosine envelope gives stored size9.0498628616333.
+    // Independent words24/25 high24=1467950/7338483 after alpha+turb.
+    // f32 ranges give f=0.403119117,phase=0.3122230172; independent
+    // lifetime cosine envelope gives stored size10.585385356.
     let mut seeded = system();
     seeded.turbulent_velocity = Some(wlr_content::ParticleTurbulentVelocity {
         speed: [0.; 2],
@@ -141,7 +141,7 @@ fn appended_size_samples_preserve_old_motion_rgb_alpha_turbulence_and_replay() {
             .particle(1, 1.)
             .unwrap()
             .position_size[3],
-        9.049_863,
+        10.58539,
         1e-5,
     );
 
