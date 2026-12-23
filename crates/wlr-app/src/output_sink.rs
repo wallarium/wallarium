@@ -13,7 +13,7 @@ use std::{sync::Mutex, time::Instant};
 
 use wgpu::wgc::present::ConfigureSurfaceError;
 use wlr_platform::PresentOutcome;
-use wlr_render::{Gpu, GpuQueue, GpuSurface, RenderError};
+use wlr_render::{Gpu, GpuInstance, GpuQueue, GpuSurface, RenderError, UnboundSurface};
 
 /// The native or synthetic target handed to a presenter factory.
 pub(crate) enum OutputTarget {
@@ -59,6 +59,59 @@ fn fence_capable(target_confirms: bool, backend: wgpu::Backend) -> bool {
 impl From<Arc<wlr_platform::NativeTarget>> for OutputTarget {
     fn from(target: Arc<wlr_platform::NativeTarget>) -> Self {
         Self::Native(target)
+    }
+}
+
+/// A sink no device presents yet: whether an adapter admits it is known before that
+/// adapter's device is open.
+pub(crate) enum UnboundSink {
+    Surface(UnboundSurface),
+    #[cfg(feature = "bench")]
+    Offscreen(OffscreenRing),
+}
+
+impl UnboundSink {
+    /// Creates the sink for `target` on `instance`.
+    pub(crate) fn create(
+        instance: &GpuInstance,
+        target: OutputTarget,
+    ) -> Result<Self, RenderError> {
+        match target {
+            OutputTarget::Native(target) => instance.create_surface(target).map(Self::Surface),
+            #[cfg(feature = "bench")]
+            OutputTarget::Sim(target) => Ok(Self::Offscreen(OffscreenRing::new(target.0))),
+        }
+    }
+
+    /// Surface capabilities; the offscreen ring offers the encoded UNORM formats
+    /// with FIFO/opaque render-attachment support.
+    pub(crate) fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
+        match self {
+            Self::Surface(surface) => surface.capabilities(adapter),
+            #[cfg(feature = "bench")]
+            Self::Offscreen(_) => wgpu::SurfaceCapabilities {
+                formats: vec![
+                    wgpu::TextureFormat::Bgra8Unorm,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                ],
+                format_capabilities: Vec::new(),
+                present_modes: vec![wgpu::PresentMode::Fifo],
+                alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+                usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            },
+        }
+    }
+
+    /// The sink presented by `gpu`.
+    ///
+    /// # Errors
+    /// `gpu` belongs to another instance.
+    pub(crate) fn bind(self, gpu: &Gpu) -> Result<OutputSink, RenderError> {
+        match self {
+            Self::Surface(surface) => gpu.bind_surface(surface).map(OutputSink::Surface),
+            #[cfg(feature = "bench")]
+            Self::Offscreen(ring) => Ok(OutputSink::Offscreen(ring)),
+        }
     }
 }
 
@@ -120,34 +173,6 @@ impl SurfaceState {
 }
 
 impl OutputSink {
-    /// Creates the sink for `target`, presented by `gpu`.
-    pub(crate) fn create(gpu: &Gpu, target: OutputTarget) -> Result<Self, RenderError> {
-        match target {
-            OutputTarget::Native(target) => gpu.create_surface(target).map(Self::Surface),
-            #[cfg(feature = "bench")]
-            OutputTarget::Sim(target) => Ok(Self::Offscreen(OffscreenRing::new(target.0))),
-        }
-    }
-
-    /// Surface capabilities; the offscreen ring offers the encoded UNORM formats
-    /// with FIFO/opaque render-attachment support.
-    pub(crate) fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
-        match self {
-            Self::Surface(surface) => surface.capabilities(adapter),
-            #[cfg(feature = "bench")]
-            Self::Offscreen(_) => wgpu::SurfaceCapabilities {
-                formats: vec![
-                    wgpu::TextureFormat::Bgra8Unorm,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                ],
-                format_capabilities: Vec::new(),
-                present_modes: vec![wgpu::PresentMode::Fifo],
-                alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-                usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            },
-        }
-    }
-
     /// The frame this sink presented last; only the offscreen ring keeps it.
     #[cfg(all(test, feature = "bench"))]
     pub(crate) fn presented(&self) -> Option<wgpu::Texture> {

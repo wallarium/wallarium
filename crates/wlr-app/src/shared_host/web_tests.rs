@@ -618,6 +618,46 @@ fn a_leaving_output_cancels_its_press_on_the_old_view() {
     assert!(pointers.left(MAX_MEMBERS).is_err());
 }
 
+/// Processes this one started and has not reaped.
+#[cfg(target_os = "linux")]
+fn children() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .expect("own threads")
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("children")).ok())
+        .map(|children| children.split_whitespace().count())
+        .sum()
+}
+
+/// The browser starts before the device is open. When the surface is refused after
+/// that, nothing of the browser stays, and the next surface starts another.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME"]
+fn a_browser_no_surface_took_leaves_no_process() {
+    use views::*;
+    let project = readiness_project();
+    let audio = crate::audio::AudioOptions {
+        volume: 0,
+        ..Default::default()
+    };
+    let stop = StopToken::default();
+    let GroupStart::Web(mut start) = web_start(&project, &audio, &stop) else {
+        unreachable!("a Web start");
+    };
+    let before = children();
+    for start_index in 0..2 {
+        assert!(
+            start.launch(surface([128, 96], 120), 60).is_ok(),
+            "surface {start_index} starts it"
+        );
+        assert!(children() > before, "the browser runs");
+        assert!(start.withdraw(), "its retirement is confirmed");
+        assert!(start.launched.is_none());
+        assert_eq!(children(), before, "surface {start_index} left a process");
+    }
+    assert!(start.withdraw(), "nothing to stop");
+}
+
 /// Fixture of [`web_views_follow_output_viewports_in_one_browser`].
 #[cfg(target_os = "linux")]
 mod views {
@@ -671,6 +711,7 @@ mod views {
             completion: None,
             management: None,
             stop,
+            launched: None,
         }))
     }
 
@@ -1156,6 +1197,7 @@ mod single_host {
             completion: None,
             management: Some(&control),
             stop: &stop,
+            launched: None,
         }));
         let [width, height] = SIZE;
         let display = SimDisplay::new(SimConfig {
@@ -1183,7 +1225,7 @@ mod single_host {
                 properties: None,
                 rate: wlr_control::protocol::PlaybackRate::NORMAL,
             },
-            single::Adapter::process(|| None).expect("process GPU"),
+            single::EarlyGpu::inline(|| None).adapter(),
             Backend::Sim(Arc::clone(&display)),
         );
         let last = LastPresented::default();

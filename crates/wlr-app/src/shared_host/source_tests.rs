@@ -1643,7 +1643,7 @@ mod gpu {
         Arc<wlr_platform::sim::SimDisplay>,
     ) {
         use crate::{
-            output_sink::{OutputSink, OutputTarget, SurfaceState},
+            output_sink::{OutputTarget, SurfaceState, UnboundSink},
             shared_host::output::{Join, Member, SharedOutputPresenter},
         };
         use wlr_platform::{
@@ -1661,8 +1661,12 @@ mod gpu {
             callback_jitter: Duration::ZERO,
             size: PhysicalSize { width, height },
         });
-        let sink = OutputSink::create(gpu, OutputTarget::Sim(SimTarget(Arc::clone(&display))))
-            .expect("offscreen sink");
+        let sink = UnboundSink::create(
+            &gpu.instance,
+            OutputTarget::Sim(SimTarget(Arc::clone(&display))),
+        )
+        .and_then(|sink| sink.bind(gpu))
+        .expect("offscreen sink");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: FORMAT,
@@ -2282,7 +2286,7 @@ mod gpu {
                 properties: None,
                 rate: wlr_control::protocol::PlaybackRate::NORMAL,
             },
-            single::Adapter::process(|| None).expect("process GPU"),
+            single::EarlyGpu::inline(|| None).adapter(),
             Backend::Sim(Arc::clone(&display)),
         );
         let last = LastPresented::default();
@@ -2462,7 +2466,7 @@ mod gpu {
     fn independent_through_shared_one_presents_the_independent_frames() {
         use crate::{
             manager::{Ticket, WorkerControl},
-            output_sink::{OutputSink, OutputTarget, SurfaceState},
+            output_sink::{OutputTarget, SurfaceState, UnboundSink},
             scene_producer::Activity,
             shared_host::{
                 logic::Budget,
@@ -2535,8 +2539,12 @@ mod gpu {
                 callback_jitter: Duration::ZERO,
                 size: PhysicalSize { width, height },
             });
-            let sink = OutputSink::create(&gpu, OutputTarget::Sim(SimTarget(Arc::clone(&display))))
-                .expect("simulated output sink");
+            let sink = UnboundSink::create(
+                &gpu.instance,
+                OutputTarget::Sim(SimTarget(Arc::clone(&display))),
+            )
+            .and_then(|sink| sink.bind(&gpu))
+            .expect("simulated output sink");
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: FORMAT,
@@ -3666,7 +3674,7 @@ mod video_gpu {
                     properties: None,
                     rate: wlr_control::protocol::PlaybackRate::NORMAL,
                 },
-                single::Adapter::process(|| None).expect("process GPU"),
+                single::EarlyGpu::inline(|| None).adapter(),
                 Backend::Sim(Arc::clone(&display)),
             );
             let result = single::run_on(start, output, setup, None).map(drop);

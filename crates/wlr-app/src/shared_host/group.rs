@@ -367,10 +367,18 @@ impl<'start> Group<'start> {
         let target_confirms = single_control.is_some() && target.confirms_visual_withdrawal();
         let pointer_unavailable = target.pointer_input_unavailable();
         wlr_content::load_trace::mark("surface-attach");
-        let (sink, caps, gpu) = self.adapter.sink(target)?;
+        let (surface, caps) = self.adapter.surface(target)?;
         let physical = [size.physical.width, size.physical.height];
         validate_size(physical)?;
-        let format = self.admit(&gpu, index, &caps.formats, size)?;
+        self.launch_browser(size)?;
+        let (gpu, format) = self
+            .adapter
+            .gpu()
+            .and_then(|gpu| {
+                let format = self.admit(&gpu, index, &caps.formats, size)?;
+                Ok((gpu, format))
+            })
+            .map_err(|error| self.withdraw_browser(error))?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -382,6 +390,7 @@ impl<'start> Group<'start> {
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
             view_formats: Vec::new(),
         };
+        let sink = surface.bind(&gpu)?;
         sink.configure(&gpu, &config)?.require_configured()?;
         let control = match &self.control {
             Control::ManagedGroup(control) => Some(OutputControl::Group {
@@ -418,6 +427,36 @@ impl<'start> Group<'start> {
             images: self.images.clone(),
             #[cfg(all(test, feature = "bench"))]
             last_presented: self.last_presented.clone(),
+        })
+    }
+
+    /// Starts the browser of a Web source for its first surface. It needs the size of
+    /// that surface but no GPU device, so it starts while the device still opens.
+    fn launch_browser(&self, surface: wlr_platform::SurfaceSize) -> Result<(), RenderError> {
+        let mut core = self.source.lock();
+        core.check()?;
+        let mut start = self.start.lock().expect("scene start poisoned");
+        let Some(GroupStart::Web(web)) = start.as_mut() else {
+            return Ok(());
+        };
+        web.launch(surface, core.frame_rate_cap())
+            .map_err(|refusal| core.refuse(refusal))
+    }
+
+    /// The surface was refused with `error` after its browser started: stops a browser
+    /// the source did not take.
+    fn withdraw_browser(&self, error: RenderError) -> RenderError {
+        let mut core = self.source.lock();
+        let mut start = self.start.lock().expect("scene start poisoned");
+        let Some(GroupStart::Web(web)) = start.as_mut() else {
+            return error;
+        };
+        if web.withdraw() {
+            return error;
+        }
+        core.refuse(crate::cleanup::Cleanup {
+            error,
+            confirmed: false,
         })
     }
 

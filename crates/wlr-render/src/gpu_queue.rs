@@ -9,14 +9,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::{Gpu, RenderError};
 
-/// The graphics instance of a process. It creates no surfaces itself:
-/// [`Gpu::create_surface`] does, on the device that will present them.
-///
-/// ```compile_fail
-/// fn bypass(gpu: &wlr_render::Gpu, target: wgpu::SurfaceTarget<'static>) {
-///     let _ = gpu.instance.create_surface(target);
-/// }
-/// ```
+/// The graphics instance of a process. Its surfaces show nothing until
+/// [`Gpu::bind_surface`] gives them the device that presents them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuInstance(wgpu::Instance);
 
@@ -34,6 +28,50 @@ impl GpuInstance {
 
     pub(crate) fn adapters(&self, backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
         pollster::block_on(self.0.enumerate_adapters(backends))
+    }
+
+    /// Creates a surface on `target`; no device of the instance has to be open.
+    ///
+    /// # Errors
+    /// The target has no usable native handles or the backend refused them.
+    pub fn create_surface(
+        &self,
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+    ) -> Result<UnboundSurface, RenderError> {
+        let surface = self
+            .0
+            .create_surface(target)
+            .map_err(|error| RenderError::Initialization(error.to_string()))?;
+        Ok(UnboundSurface {
+            surface,
+            instance: self.clone(),
+        })
+    }
+}
+
+/// A native surface before a device presents it. It was never configured, so dropping
+/// it needs no queue; it cannot be configured either:
+///
+/// ```compile_fail
+/// fn bypass(
+///     gpu: &wlr_render::Gpu,
+///     surface: &wlr_render::UnboundSurface,
+///     config: &wgpu::SurfaceConfiguration,
+/// ) {
+///     surface.configure(&gpu.device, config);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct UnboundSurface {
+    /// Keeps its target alive.
+    surface: wgpu::Surface<'static>,
+    instance: GpuInstance,
+}
+
+impl UnboundSurface {
+    /// What the surface supports on `adapter`.
+    pub fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
+        self.surface.get_capabilities(adapter)
     }
 }
 
@@ -72,11 +110,6 @@ impl GpuSurface {
             .expect("the surface is taken only by drop")
     }
 
-    /// What the surface supports on `adapter`.
-    pub fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
-        self.get().get_capabilities(adapter)
-    }
-
     /// Configures the surface while no thread submits. Errors go to the
     /// caller's error scopes.
     pub fn configure(&self, config: &wgpu::SurfaceConfiguration) {
@@ -98,21 +131,18 @@ impl Drop for GpuSurface {
 }
 
 impl Gpu {
-    /// Creates a surface on `target` that this device presents.
+    /// The surface, from now on presented by this device.
     ///
     /// # Errors
-    /// The target has no usable native handles or the backend refused them.
-    pub fn create_surface(
-        &self,
-        target: impl Into<wgpu::SurfaceTarget<'static>>,
-    ) -> Result<GpuSurface, RenderError> {
-        let surface = self
-            .instance
-            .0
-            .create_surface(target)
-            .map_err(|error| RenderError::Initialization(error.to_string()))?;
+    /// The surface belongs to another instance.
+    pub fn bind_surface(&self, surface: UnboundSurface) -> Result<GpuSurface, RenderError> {
+        if surface.instance != self.instance {
+            return Err(RenderError::Initialization(
+                "the surface belongs to another graphics instance".into(),
+            ));
+        }
         Ok(GpuSurface {
-            surface: Some(surface),
+            surface: Some(surface.surface),
             device: self.device.clone(),
             queue: self.queue.clone(),
         })

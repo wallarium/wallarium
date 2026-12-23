@@ -60,7 +60,11 @@ fn surface(gpu: &Gpu) -> (GpuSurface, Receiver<()>, Sender<()>) {
         dropping,
         release: Mutex::new(release),
     };
-    let surface = gpu.create_surface(window).expect("noop surface");
+    let surface = gpu
+        .instance
+        .create_surface(window)
+        .and_then(|surface| gpu.bind_surface(surface))
+        .expect("noop surface");
     (surface, dropped, finish)
 }
 
@@ -170,4 +174,23 @@ fn queue_work_waits_for_the_surface_change_in_progress() {
                 .unwrap_or_else(|_| panic!("{name} continues after the surface change"));
         });
     }
+}
+
+/// The device of another instance cannot present the surface; refusing it leaves the
+/// target to its owner.
+#[test]
+fn a_surface_of_another_instance_is_refused() {
+    let (gpu, other) = (self::gpu(), self::gpu());
+    let (dropping, dropped) = channel();
+    let (finish, release) = channel();
+    drop(finish);
+    let window = Window {
+        dropping,
+        release: Mutex::new(release),
+    };
+    let surface = other.instance.create_surface(window).expect("noop surface");
+    assert!(gpu.bind_surface(surface).is_err());
+    dropped
+        .recv_timeout(FINISHED)
+        .expect("the refused surface lets its target go");
 }

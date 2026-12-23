@@ -22,7 +22,7 @@ mod effect_cache;
 mod frame;
 mod gpu_budget;
 mod gpu_queue;
-pub use gpu_queue::{GpuInstance, GpuQueue, GpuSurface};
+pub use gpu_queue::{GpuInstance, GpuQueue, GpuSurface, UnboundSurface};
 mod gpu_timing;
 mod layer_work;
 mod material_storage;

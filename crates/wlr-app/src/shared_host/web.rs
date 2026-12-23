@@ -53,6 +53,53 @@ pub(crate) struct WebStart<'source> {
     pub completion: Option<WebCompletion>,
     pub management: Option<&'source crate::manager::WorkerControl>,
     pub stop: &'source wlr_platform::StopToken,
+    /// The browser, once the first surface started it.
+    pub launched: Option<LaunchedBrowser>,
+}
+
+/// A browser started before the renderer's device was open.
+pub(crate) struct LaunchedBrowser {
+    playback: WebPlayback,
+    page: WebPageId,
+    surface: SurfaceSize,
+    viewport: CefViewport,
+}
+
+impl WebStart<'_> {
+    /// Starts the browser at `frame_rate` with one page of the size of `surface`; a
+    /// second call keeps the one that runs.
+    pub(super) fn launch(&mut self, surface: SurfaceSize, frame_rate: u32) -> Result<(), Cleanup> {
+        if self.launched.is_some() {
+            return Ok(());
+        }
+        let refused = |error| Cleanup::confirmed(input(error));
+        let config = self
+            .config
+            .clone()
+            .with_frame_rate(frame_rate)
+            .map_err(refused)?;
+        let viewport = crate::web::surface_viewport(surface)
+            .map_err(|error| Cleanup::confirmed(input(error)))?;
+        let assets = crate::web::WebAssets::open(self.project, self.entry).map_err(refused)?;
+        // A browser that failed to launch has no process: nothing after its spawn fails.
+        let (playback, page) =
+            WebPlayback::launch_presented(&config, &self.frame_path, assets, viewport)
+                .map_err(|error| Cleanup::confirmed(initialization(error)))?;
+        self.launched = Some(LaunchedBrowser {
+            playback,
+            page,
+            surface,
+            viewport,
+        });
+        Ok(())
+    }
+
+    /// Stops a started browser nobody took; `false` if its retirement is not confirmed.
+    pub(super) fn withdraw(&mut self) -> bool {
+        self.launched
+            .take()
+            .is_none_or(|mut browser| crate::web::retirement_confirmed(&browser.playback.stop()))
+    }
 }
 
 /// Hands the retired browser's diagnostic packet to the run owner; a packet
@@ -641,40 +688,38 @@ pub(super) struct WebProducer {
 }
 
 impl WebProducer {
-    /// Launches the browser at `frame_rate` for the first admitted surface
-    /// of `surface` size and binds it to `gpu`; its first page paints that
-    /// surface's viewport. The canvas of that page is made first, so a GPU
-    /// failure never starts a browser. The renderers use the default
-    /// placement: Web refuses `--fit` and `--position`.
+    /// Binds the browser [`WebStart::launch`] started, or starts now, to `gpu`: its first
+    /// page paints the viewport of the surface it was started for. The renderers use the
+    /// default placement: Web refuses `--fit` and `--position`.
     pub(super) fn prepare(
         gpu: &Arc<Gpu>,
         format: wgpu::TextureFormat,
-        start: WebStart<'_>,
+        mut start: WebStart<'_>,
         surface: SurfaceSize,
         frame_rate: u32,
     ) -> Result<Self, Cleanup> {
+        start.launch(surface, frame_rate)?;
+        let renderer = match FrameRenderer::new(gpu, format) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                let confirmed = start.withdraw();
+                return Err(Cleanup { error, confirmed });
+            }
+        };
         let WebStart {
-            config,
-            frame_path,
-            project,
-            entry,
+            launched,
             group,
             policy,
             completion,
             management,
             ..
         } = start;
-        let refused = |error| Cleanup::confirmed(input(error));
-        let config = config.with_frame_rate(frame_rate).map_err(refused)?;
-        let viewport = crate::web::surface_viewport(surface)
-            .map_err(|error| Cleanup::confirmed(input(error)))?;
-        let assets = crate::web::WebAssets::open(project, entry).map_err(refused)?;
-        let renderer = FrameRenderer::new(gpu, format).map_err(Cleanup::confirmed)?;
-        // A browser that failed to launch has no process: nothing after its
-        // spawn fails.
-        let (mut playback, page) =
-            WebPlayback::launch_presented(&config, &frame_path, assets, viewport)
-                .map_err(|error| Cleanup::confirmed(initialization(error)))?;
+        let LaunchedBrowser {
+            mut playback,
+            page,
+            surface,
+            viewport,
+        } = launched.expect("the browser was just launched");
         if let Some(group) = group {
             playback.attach_group(group);
         }
