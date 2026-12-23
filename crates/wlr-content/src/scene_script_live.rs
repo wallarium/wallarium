@@ -108,8 +108,6 @@ pub struct LiveLayers {
     props: Value,
     scene_asset: String,
     scene_size: [u32; 2],
-    decoded_bytes: usize,
-    decoded_limit: usize,
     /// Boxed: rarely used, and the live scene sits inline in the playback state.
     system_fonts: Box<crate::scene::LiveSystemFonts>,
     /// Script-driven light objects, when the scene has any.
@@ -488,10 +486,6 @@ impl Target {
     }
 }
 
-fn canvas_bytes([width, height]: [u32; 2]) -> usize {
-    width as usize * height as usize * 4
-}
-
 /// Resolves placement on the original pixel grid and grows symmetrically if
 /// needed (decision `scenescript/live-text-canvas-grows`).
 fn canvas_placement(
@@ -500,7 +494,6 @@ fn canvas_placement(
     local: [f32; 2],
     raster: [u32; 2],
     margin: [u32; 2],
-    max_bytes: usize,
 ) -> Option<CanvasPlacement> {
     let max_side = crate::scene::CANVAS_MAX_SIDE;
     let delta = [
@@ -527,23 +520,18 @@ fn canvas_placement(
         let overhang = (-start).max(end - size).max(0);
         (size + 2 * overhang) as u32
     });
-    if minimum.iter().any(|&side| side > max_side) || canvas_bytes(minimum) > max_bytes {
+    if minimum.iter().any(|&side| side > max_side) {
         return None;
     }
     let extent = if minimum == before {
         before
     } else {
-        let preferred = std::array::from_fn(|axis| {
+        std::array::from_fn(|axis| {
             let parity = before[axis] % 2;
             let grown = (3 * before[axis]).div_ceil(2);
             let grown = grown + u32::from(grown % 2 != parity);
             minimum[axis].max(grown.min(max_side - parity))
-        });
-        if canvas_bytes(preferred) <= max_bytes {
-            preferred
-        } else {
-            minimum
-        }
+        })
     };
     Some(CanvasPlacement {
         extent,
@@ -688,7 +676,7 @@ impl SceneScriptPlan {
             })
         };
         let mut image_objects = Vec::new();
-        let (mut scene, decoded_bytes) = crate::scene::load_scene_scripted(
+        let mut scene = crate::scene::load_scene_scripted(
             resolved,
             &assets,
             budget,
@@ -862,8 +850,6 @@ impl SceneScriptPlan {
                 props,
                 scene_asset: name.to_owned(),
                 scene_size: [scene.width, scene.height],
-                decoded_bytes,
-                decoded_limit: budget.bytes(),
                 system_fonts: Box::new(crate::scene::live_system_fonts()),
                 lights,
             },
@@ -1113,7 +1099,7 @@ impl LiveLayers {
         self.targets.get(layer)?.as_ref().map(|t| t.applied.size)
     }
 
-    /// Last applied layer states for a renderer built after `prepare_scene`.
+    /// Last applied layer states for a renderer built in [`Self::with_applied_text`].
     pub fn states(&self) -> impl Iterator<Item = (usize, &ImageLayerState)> {
         self.targets
             .iter()
@@ -1121,12 +1107,18 @@ impl LiveLayers {
             .map(|target| (target.image, &target.applied))
     }
 
-    /// Rebuilds acknowledged text in the scene before renderer preparation.
-    /// Each replacement takes the place of the previously loaded CPU canvas.
-    /// Returns the errors of individual layers whose previous image was kept.
-    #[must_use]
-    pub fn prepare_scene(&self, scene: &mut Scene) -> BTreeMap<usize, ContentError> {
+    /// Shows `prepare` the scene with acknowledged text in place of the loaded
+    /// rasters, to build a renderer from it. The scene gets its loaded images
+    /// back afterwards: the renderer owns the text, and only the loaded pixels
+    /// are charged to the scene budget. `prepare` also receives the errors of
+    /// individual layers whose loaded image was kept.
+    pub fn with_applied_text<T>(
+        &self,
+        scene: &mut Scene,
+        prepare: impl FnOnce(&Scene, BTreeMap<usize, ContentError>) -> T,
+    ) -> T {
         let mut errors = BTreeMap::new();
+        let mut loaded = Vec::new();
         for target in self.targets.iter().flatten() {
             let Some(text) = &target.text else {
                 continue;
@@ -1143,23 +1135,32 @@ impl LiveLayers {
                         "missing live text image during preparation",
                     )
                 })
-                .and_then(|destination| {
-                    self.restore_text(destination, text, replay, &target.applied)
+                .and_then(|image| {
+                    let applied = self.applied_text(image, text, replay, &target.applied)?;
+                    Ok(std::mem::replace(image, applied))
                 });
-            if let Err(error) = result {
-                errors.insert(target.image, error);
+            match result {
+                Ok(image) => loaded.push((target.image, image)),
+                Err(error) => {
+                    errors.insert(target.image, error);
+                }
             }
         }
-        errors
+        let prepared = prepare(scene, errors);
+        for (index, image) in loaded {
+            scene.images[index] = image;
+        }
+        prepared
     }
 
-    fn restore_text(
+    /// The loaded text layer as the last acknowledged update left it.
+    fn applied_text(
         &self,
-        destination: &mut SceneImage,
+        loaded: &SceneImage,
         text: &TextTarget,
         replay: &TextReplay,
         state: &ImageLayerState,
-    ) -> Result<(), ContentError> {
+    ) -> Result<SceneImage, ContentError> {
         let mut object = text.object.clone();
         object["pointsize"] = Value::from(replay.pointsize);
         let (image, _) = crate::scene::rebuild_text(
@@ -1176,12 +1177,18 @@ impl LiveLayers {
         };
         if let (Some(placement), Some(canvas)) = (replay.placement, &text.canvas) {
             let pixels = placement.pixels(&raster, &self.scene_asset)?;
-            *destination = canvas.image(pixels, state)?;
+            canvas.image(pixels, state)
         } else {
-            destination.source = ImageSource::Texture(raster);
-            destination.size = state.size;
+            // Text without a canvas has no effects.
+            Ok(SceneImage {
+                source: ImageSource::Texture(raster),
+                size: state.size,
+                effects: Vec::new(),
+                puppet: None,
+                mesh: None,
+                ..*loaded
+            })
         }
-        Ok(())
     }
 
     /// Remembers a successful render commit. Pixels are transient upload data.
@@ -1201,16 +1208,14 @@ impl LiveLayers {
         }
     }
 
-    /// Releases a refused layer's speculative growth charge.
+    /// Forgets a refused layer's speculative growth.
     pub fn reject(&mut self, image: usize) {
         let Some(target) = self.targets.iter_mut().flatten().find(|t| t.image == image) else {
             return;
         };
         target.refused = true;
         if let Some(canvas) = target.text.as_mut().and_then(|text| text.canvas.as_mut()) {
-            let applied = target.applied.size.map(|side| side as u32);
-            self.decoded_bytes -= canvas_bytes(canvas.extent) - canvas_bytes(applied);
-            canvas.extent = applied;
+            canvas.extent = target.applied.size.map(|side| side as u32);
         }
     }
 
@@ -1372,20 +1377,15 @@ impl LiveLayers {
                     return Err(invalid(&self.scene_asset, "text raster source"));
                 };
                 let (pixels, placement) = if let Some(canvas) = &text.canvas {
-                    let other_images = self.decoded_bytes - canvas_bytes(canvas.extent);
                     let prepared = canvas_placement(
                         canvas.extent,
                         canvas.local,
                         local,
                         [raster.width, raster.height],
                         canvas.margin,
-                        self.decoded_limit - other_images,
                     )
                     .ok_or_else(|| {
-                        invalid(
-                            &self.scene_asset,
-                            "live text canvas exceeds 4096 pixels or scene decoded image budget",
-                        )
+                        invalid(&self.scene_asset, "live text canvas exceeds 4096 pixels")
                     })
                     .and_then(|placement| {
                         placement
@@ -1423,8 +1423,6 @@ impl LiveLayers {
                         .canvas
                         .as_mut()
                         .expect("placement was computed for a canvas");
-                    self.decoded_bytes = self.decoded_bytes - canvas_bytes(canvas.extent)
-                        + canvas_bytes(placement.extent);
                     canvas.extent = placement.extent;
                     target.size = placement.extent.map(|side| side as f32);
                     let centre = canvas.local;
@@ -1742,7 +1740,6 @@ mod tests {
                 target.size,
                 text.local,
                 text.canvas.as_ref().unwrap().extent,
-                layers.decoded_bytes,
             )
         };
         let before = raster_geometry(&layers);
@@ -1936,25 +1933,16 @@ mod tests {
     }
 
     #[test]
-    fn growth_preserves_half_pixel_ties_and_fits_the_smallest_canvas_within_budget() {
+    fn growth_preserves_half_pixel_ties_and_stops_at_the_largest_side() {
         let before = [3, 4];
         let extent = [4, 1];
         let centre = [0.0; 2];
-        let grow = |bytes| canvas_placement(before, centre, centre, extent, [0; 2], bytes);
-        let preferred = grow(usize::MAX).unwrap();
+        let preferred = canvas_placement(before, centre, centre, extent, [0; 2]).unwrap();
         assert_eq!(preferred.extent, [5, 6]);
         assert_eq!(preferred.offset, [1, 3]);
 
-        let minimal = grow(canvas_bytes([5, 4])).unwrap();
-        assert_eq!(minimal.extent, [5, 4]);
-        assert_eq!(minimal.offset, [1, 2]);
-        assert!(grow(canvas_bytes([5, 4]) - 1).is_none());
-
-        let capped =
-            canvas_placement([4093, 4], centre, centre, [4094, 1], [0; 2], usize::MAX).unwrap();
+        let capped = canvas_placement([4093, 4], centre, centre, [4094, 1], [0; 2]).unwrap();
         assert_eq!(capped.extent, [4095, 6]);
-        assert!(
-            canvas_placement([4095, 4], centre, centre, [4096, 1], [0; 2], usize::MAX).is_none()
-        );
+        assert!(canvas_placement([4095, 4], centre, centre, [4096, 1], [0; 2]).is_none());
     }
 }

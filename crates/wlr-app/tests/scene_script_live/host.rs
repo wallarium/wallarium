@@ -1876,9 +1876,12 @@ fn text_with_an_effect_changes_live_and_the_effect_follows_the_new_string() {
     assert!(renderer.prepared_gpu_bytes() > initial_bytes);
     assert!(live.dead_images.is_empty());
     assert_eq!(scene.images[0].source.extent(), initial_extent);
-    live.prepare_scene(&mut scene);
-    let mut attached =
-        wlr_render::SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut attached = live
+        .prepare_scene(&mut scene, |scene| {
+            wlr_render::SceneRenderer::new(&gpu, scene, wgpu::TextureFormat::Rgba8Unorm)
+        })
+        .unwrap();
+    assert_eq!(scene.images[0].source.extent(), initial_extent);
     assert_eq!(attached.image_texture_extent(0), Some(grown));
     live.attach();
     live.commit(&mut attached, &gpu);
@@ -2086,9 +2089,12 @@ fn pending_growth_then_a_move_replays_the_acknowledged_text_and_placement() {
     assert!((centre - 24.0).abs() <= 2.0, "moved centre: {centre}");
     drop(renderer);
 
-    live.prepare_scene(&mut scene);
-    assert_eq!(scene.images[0].source.as_texture(), Some(&long_pixels));
-    let mut reconnected = wlr_render::SceneRenderer::new(&gpu, &scene, format).unwrap();
+    let mut reconnected = live
+        .prepare_scene(&mut scene, |scene| {
+            assert_eq!(scene.images[0].source.as_texture(), Some(&long_pixels));
+            wlr_render::SceneRenderer::new(&gpu, scene, format)
+        })
+        .unwrap();
     live.attach();
     live.commit(&mut reconnected, &gpu);
     assert!(live.dead_images.is_empty());
@@ -2154,18 +2160,20 @@ fn reconnect_prepares_two_acknowledged_extents_that_cannot_be_restored_in_order(
     // Reconstructing the old renderer and replaying A then B hits the peak,
     // even though the live order B then A and one-shot preparation both fit.
     let mut rebuilt = load_live_with(&project, Some(&worker)).0;
-    assert!(live.layers.prepare_scene(&mut rebuilt).is_empty());
-    let error = {
-        let mut states = live.layers.states();
-        let (_, a) = states.next().unwrap();
-        let (_, b) = states.next().unwrap();
-        sequential
-            .grow_text_canvas(&gpu, 0, &rebuilt.images[0], a)
-            .unwrap();
-        sequential
-            .grow_text_canvas(&gpu, 1, &rebuilt.images[1], b)
-            .unwrap_err()
-    };
+    let error = live
+        .layers
+        .with_applied_text(&mut rebuilt, |rebuilt, errors| {
+            assert!(errors.is_empty());
+            let mut states = live.layers.states();
+            let (_, a) = states.next().unwrap();
+            let (_, b) = states.next().unwrap();
+            sequential
+                .grow_text_canvas(&gpu, 0, &rebuilt.images[0], a)
+                .unwrap();
+            sequential
+                .grow_text_canvas(&gpu, 1, &rebuilt.images[1], b)
+                .unwrap_err()
+        });
     assert!(error.to_string().contains("GPU profile"));
     drop(sequential);
     drop(rebuilt);
@@ -2189,7 +2197,7 @@ fn reconnect_prepares_two_acknowledged_extents_that_cannot_be_restored_in_order(
     )
     .unwrap();
     for (index, extent) in grown.into_iter().enumerate() {
-        assert_eq!(scene.images[index].source.extent(), extent);
+        assert_eq!(scene.images[index].source.extent(), initial[index]);
         assert_eq!(
             reconnected.renderer_mut().image_texture_extent(index),
             Some(extent)

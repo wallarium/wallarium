@@ -512,7 +512,7 @@ impl SceneScriptPlan {
         }
         let assets = Assets::open(resolved.base_root(), assets_dir, Limits::default())?;
         let applied = self.apply_indexed(outcome, |asset| assets.json(asset).is_ok())?;
-        let (mut scene, _) = crate::scene::load_scene_scripted(
+        let mut scene = crate::scene::load_scene_scripted(
             resolved,
             &assets,
             budget,

@@ -443,7 +443,7 @@ pub fn load_scene_from_resolved_indexed(
     });
     check_preparation(bounded.as_ref(), "project.json")?;
     let mut bindings = Vec::new();
-    let (scene, _) = load_scene_indexed(
+    let scene = load_scene_indexed(
         &open_scene_assets(resolved.base_root(), assets_dir, resolved.project())?,
         resolved.project(),
         bounded.as_ref(),
@@ -561,7 +561,7 @@ pub(crate) fn load_scene_scripted(
     options: Option<&crate::SceneLoadOptions<'_>>,
     script: ScriptLoad<'_>,
     image_objects: Option<&mut Vec<Option<ScriptImage>>>,
-) -> Result<(Scene, usize), ContentError> {
+) -> Result<Scene, ContentError> {
     let bounded = options.map(|options| crate::SceneLoadOptions {
         shader_host: options.shader_host,
         deadline: options
@@ -614,7 +614,6 @@ fn load_scene_inner(
         script,
         None,
     )
-    .map(|(scene, _)| scene)
 }
 
 /// The prefetch plan of a scripted scene, read the way the loader reads it.
@@ -644,7 +643,7 @@ fn load_scene_indexed(
     text_inputs: Option<&crate::scene_text::TextSceneInputs<'_>>,
     script: Option<ScriptLoad<'_>>,
     mut image_objects: Option<&mut Vec<Option<ScriptImage>>>,
-) -> Result<(Scene, usize), ContentError> {
+) -> Result<Scene, ContentError> {
     let (props, name) = (metadata.properties(), metadata.file());
     let (assets, data, dynamic_alpha) = read_scene(assets, metadata, budget, text_inputs, script)?;
     let (scene, layers) = scene_layers(&assets, &data, &dynamic_alpha, props, name, script)?;
@@ -816,7 +815,7 @@ fn load_scene_objects(
     text_inputs: Option<&crate::scene_text::TextSceneInputs<'_>>,
     script: Option<ScriptLoad<'_>>,
     mut image_objects: Option<&mut Vec<Option<ScriptImage>>>,
-) -> Result<(Scene, usize), ContentError> {
+) -> Result<Scene, ContentError> {
     let SceneLayers {
         planned,
         dynamic_alpha,
@@ -1211,7 +1210,7 @@ fn load_scene_objects(
         return Err(invalid(name, "scene contains no supported visible objects"));
     }
     scene.particle_atlases = particle_atlases.into_resources();
-    Ok((scene, budget))
+    Ok(scene)
 }
 
 fn finish_draw_order(

@@ -599,15 +599,14 @@ impl LiveScripts {
         self.sound.attach(control);
     }
 
-    /// Installs acknowledged text before the renderer reserves its GPU resources.
-    pub(crate) fn prepare_scene(&mut self, scene: &mut wlr_content::Scene) {
-        self.restore = Some(
-            self.layers
-                .prepare_scene(scene)
-                .into_iter()
-                .map(|(image, error)| (image, error.into()))
-                .collect(),
-        );
+    /// Builds a renderer from the scene with acknowledged text installed; the
+    /// scene itself keeps only what it loaded. The first commit after
+    /// [`Self::attach_renderer`] restores the applied layer states.
+    pub(crate) fn prepare_scene<T>(
+        &mut self,
+        scene: &mut wlr_content::Scene,
+        prepare: impl FnOnce(&wlr_content::Scene) -> T,
+    ) -> T {
         self.cursor_groups = scene
             .draw_order
             .iter()
@@ -617,6 +616,16 @@ impl LiveScripts {
                 _ => None,
             })
             .collect();
+        let restore = &mut self.restore;
+        self.layers.with_applied_text(scene, |scene, errors| {
+            *restore = Some(
+                errors
+                    .into_iter()
+                    .map(|(image, error)| (image, error.into()))
+                    .collect(),
+            );
+            prepare(scene)
+        })
     }
 
     /// Retains only cursor candidates and their clip owners from the produced frame.
