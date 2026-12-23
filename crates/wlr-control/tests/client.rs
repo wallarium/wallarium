@@ -537,13 +537,34 @@ fn only_an_absent_manager_is_not_running() {
 
     // Told not to wait for it, the client answers from the first attempt.
     let mut at_once = options.clone();
-    at_once.retry_absent = false;
+    at_once.retry_missing = false;
     at_once.first_retry_pause = Duration::from_secs(3600);
     at_once.retry_budget = Duration::from_secs(7200);
     assert!(matches!(
         Client::new(dir.path().join("gone.sock"), at_once).hello(),
         Err(ClientError::NotRunning { .. })
     ));
+
+    // A socket that refuses may be about to listen: that is waited for.
+    {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, listen, socket};
+        let path = dir.path().join("starting.sock");
+        let starting = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        bind(&starting, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        let mut patient = options.clone();
+        patient.retry_missing = false;
+        patient.retry_budget = Duration::from_secs(10);
+        let client = Client::new(&path, patient);
+        let attempt = std::thread::spawn(move || client.hello());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!attempt.is_finished(), "refused, not absent");
+        listen(&starting, 1).unwrap();
+        let (peer, _) = UnixListener::from(starting).accept().unwrap();
+        // Connected; it goes away without an answer.
+        std::fs::remove_file(&path).unwrap();
+        drop(peer);
+        assert!(attempt.join().unwrap().is_err());
+    }
 
     // Linux refuses a connection over the backlog with EAGAIN.
     if cfg!(target_os = "linux") {

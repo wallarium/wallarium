@@ -70,7 +70,7 @@ fn only_another_entry_ends_the_wait() {
     drop(UnixListener::bind(&socket).unwrap());
     let replace = || {
         let fresh = root.path().join("fresh");
-        std::os::unix::fs::symlink("/nowhere", &fresh).unwrap();
+        std::mem::forget(UnixListener::bind(&fresh).unwrap());
         fs::rename(&fresh, &socket).unwrap();
     };
     let watch = SocketWatch::new(&socket);
@@ -86,6 +86,64 @@ fn only_another_entry_ends_the_wait() {
     let watch = SocketWatch::new(&socket);
     replace();
     assert_eq!(watch.wait(Some(GUARD), &waker), Waited::Appeared);
+
+    // A link to nowhere is no socket yet.
+    let watch = SocketWatch::new(&socket);
+    fs::remove_file(&socket).unwrap();
+    std::os::unix::fs::symlink("nowhere", &socket).unwrap();
+    assert_eq!(
+        watch.wait(Some(Duration::from_millis(50)), &waker),
+        Waited::Elapsed
+    );
+}
+
+/// A link the user keeps, whose target comes later, through directories that do
+/// not exist yet and a link among them.
+#[test]
+fn a_new_target_of_a_standing_link_ends_the_wait() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new();
+    let link = root.path().join("my.sock");
+    let real = root.path().join("real");
+    symlink("run/wallarium/manager.sock", &link).unwrap();
+    symlink(&real, root.path().join("run")).unwrap();
+    let socket = real.join("wallarium/manager.sock");
+    let bind = || {
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::mem::forget(UnixListener::bind(&socket).unwrap());
+    };
+    for _ in 0..2 {
+        let (waited, late) = after(link.clone(), bind);
+        assert_eq!(waited, Waited::Appeared);
+        assert!(late < AT_ONCE, "{late:?}");
+        fs::remove_file(&socket).unwrap();
+    }
+    // Links in a circle lead nowhere, and the wait does not spin over them.
+    let circle = root.path().join("circle");
+    symlink("circle", &circle).unwrap();
+    let watch = SocketWatch::new(&circle);
+    let waited = watch.wait(Some(Duration::from_millis(50)), &Waker::new().unwrap());
+    assert_eq!(waited, Waited::Elapsed);
+}
+
+/// A directory far above is renamed and another one takes its place.
+#[test]
+fn a_replaced_directory_above_is_followed() {
+    let root = TempDir::new();
+    let home = root.path().join("home");
+    let socket = home.join("run/wallarium/manager.sock");
+    let directory = socket.parent().unwrap();
+    fs::create_dir_all(directory).unwrap();
+    let (waited, late) = after(socket.clone(), || {
+        fs::rename(&home, root.path().join("old")).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        fs::create_dir_all(directory).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        std::mem::forget(UnixListener::bind(&socket).unwrap());
+    });
+    assert_eq!(waited, Waited::Appeared);
+    assert!(late < AT_ONCE, "{late:?}");
 }
 
 /// A directory that cannot be read cannot be watched either: the path is

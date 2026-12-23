@@ -69,10 +69,11 @@ pub struct ClientOptions {
     pub client: String,
     /// Total time spent retrying before a command is committed (2 s).
     pub retry_budget: Duration,
-    /// Whether an absent manager ([`ClientError::NotRunning`]) is retried too,
-    /// which covers its restart (yes). A caller with a loop of its own turns it
-    /// off to learn of the absence from the first attempt.
-    pub retry_absent: bool,
+    /// Whether a missing socket is retried, which covers a restart of the
+    /// manager (yes). A caller that waits for the socket itself turns it off to
+    /// learn of the absence from the first attempt. A socket nobody listens on
+    /// is always retried: its manager may be just about to.
+    pub retry_missing: bool,
     /// First pause between attempts; each later pause doubles (10 ms).
     pub first_retry_pause: Duration,
     /// Wait for the handshake reply and the first reply to a request (10 s).
@@ -105,7 +106,7 @@ impl Default for ClientOptions {
         Self {
             client: concat!("wlr-control/", env!("CARGO_PKG_VERSION")).to_owned(),
             retry_budget: Duration::from_secs(2),
-            retry_absent: true,
+            retry_missing: true,
             first_retry_pause: Duration::from_millis(10),
             reply_wait: Duration::from_secs(10),
             inspect_reply_wait: Duration::from_secs(15),
@@ -123,7 +124,7 @@ pub enum ClientError {
     #[error(transparent)]
     Discovery(#[from] DiscoveryError),
     /// No manager runs at this address: the socket is missing or nobody listens
-    /// on it, also after the retries ([`ClientOptions::retry_absent`]). Nothing
+    /// on it, also after the retries ([`ClientOptions::retry_missing`]). Nothing
     /// was sent.
     #[error("no wallpaper service answers at {path:?}")]
     NotRunning {
@@ -335,6 +336,8 @@ impl PendingOffer {
 #[derive(Debug)]
 pub struct Client {
     socket: PathBuf,
+    /// Another path to the same socket to connect through.
+    through: Option<PathBuf>,
     options: ClientOptions,
     next_id: AtomicU64,
 }
@@ -344,9 +347,18 @@ impl Client {
     pub fn new(socket: impl Into<PathBuf>, options: ClientOptions) -> Self {
         Self {
             socket: socket.into(),
+            through: None,
             options,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// Connects through `path`, which leads to the same socket, such as a
+    /// descriptor that pins it. Errors still name the socket itself.
+    #[must_use]
+    pub fn through(mut self, path: impl Into<PathBuf>) -> Self {
+        self.through = Some(path.into());
+        self
     }
 
     /// A client for the socket found by [`discovery::discover`]
@@ -516,7 +528,11 @@ impl Client {
                 Attempt::Retry(cause) => {
                     let spent = Instant::now() + pause > deadline;
                     match cause {
-                        ClientError::NotRunning { .. } if spent || !self.options.retry_absent => {
+                        ClientError::NotRunning { ref source, .. }
+                            if spent
+                                || !self.options.retry_missing
+                                    && source.kind() == io::ErrorKind::NotFound =>
+                        {
                             return Err(cause);
                         }
                         cause if spent => {
@@ -543,7 +559,10 @@ impl Client {
         deadline: Option<Instant>,
         pin: impl FnOnce(&Stream) -> Result<P, ClientError>,
     ) -> Result<Attempt<(Connection, ServerHello, P)>, ClientError> {
-        let stream = match transport::connect(&self.socket)? {
+        let stream = match transport::connect(
+            self.through.as_ref().unwrap_or(&self.socket),
+            &self.socket,
+        )? {
             Attempt::Done(stream) => stream,
             Attempt::Retry(cause) => return Ok(Attempt::Retry(cause)),
         };

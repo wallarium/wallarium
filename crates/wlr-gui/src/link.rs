@@ -33,7 +33,7 @@ use wlr_control::{
         Capability, Dependency, ErrorCode, Event, Inspect, OutputInfo, RejectionCode, Reply,
         Request, ServerHello, Status, WallpaperAudio,
     },
-    socket_watch::{SocketWatch, Waited, Waker},
+    socket_watch::{SocketWatch, Waker},
 };
 
 use crate::tr;
@@ -499,8 +499,8 @@ struct Shared {
     queues: Mutex<Queues>,
     commands_ready: Condvar,
     reads_ready: Condvar,
-    /// Wakes the watcher early (stop or reconnect request).
-    /// Ends the watcher's wait.
+    /// Ends the watcher's wait: a stop, a reconnect request or a command that
+    /// found nobody.
     waker: Waker,
     closer: Mutex<Option<SubscriptionCloser>>,
     next_ticket: AtomicU64,
@@ -768,12 +768,11 @@ impl Shared {
         Client::new(socket, ClientOptions::new(self.client_name.as_str()))
     }
 
-    /// The watcher's client. [`watcher`] itself waits for an absent manager, so
-    /// the window hears of the absence at once, unless its socket has just
-    /// `appeared`: a listener follows then.
-    fn watching_client_at(&self, socket: PathBuf, appeared: bool) -> Client {
+    /// The watcher's client. [`watcher`] itself waits for a missing socket, so
+    /// the window hears of the absence at once.
+    fn watching_client_at(&self, socket: PathBuf) -> Client {
         let mut options = ClientOptions::new(self.client_name.as_str());
-        options.retry_absent = appeared;
+        options.retry_missing = false;
         Client::new(socket, options)
     }
 
@@ -811,7 +810,6 @@ fn connection_closed() -> Failure {
 
 fn watcher(shared: &Shared) {
     let mut pause = FIRST_RECONNECT_PAUSE;
-    let mut appeared = false;
     while !shared.stopped() {
         shared.emit(LinkEvent::Connecting);
         let socket = shared.discover_socket();
@@ -819,7 +817,7 @@ fn watcher(shared: &Shared) {
         let watch = socket.as_deref().ok().map(SocketWatch::new);
         let failure = socket
             .map_err(Failure::from)
-            .and_then(|socket| watch_once(shared, &socket, appeared, &mut pause))
+            .and_then(|socket| watch_once(shared, &socket, &mut pause))
             .err()
             .unwrap_or_else(connection_closed);
         shared.generation.fetch_add(1, Ordering::AcqRel);
@@ -841,13 +839,12 @@ fn watcher(shared: &Shared) {
         }
         let absent = failure.kind == FailureKind::NotRunning;
         shared.emit(LinkEvent::Offline(failure));
-        let waited = match watch {
+        match watch {
             // Only a new socket ends the absence.
             Some(watch) if absent => watch.wait(None, &shared.waker),
             Some(watch) => watch.wait(Some(pause), &shared.waker),
             None => shared.waker.wait(pause),
         };
-        appeared = waited == Waited::Appeared;
         pause = if absent {
             FIRST_RECONNECT_PAUSE
         } else {
@@ -857,20 +854,12 @@ fn watcher(shared: &Shared) {
 }
 
 /// One connected period: returns when the subscription ends.
-fn watch_once(
-    shared: &Shared,
-    socket: &Path,
-    appeared: bool,
-    pause: &mut Duration,
-) -> Result<(), Failure> {
+fn watch_once(shared: &Shared, socket: &Path, pause: &mut Duration) -> Result<(), Failure> {
     let endpoint = Endpoint::open(socket);
-    let client = shared.watching_client_at(
-        endpoint.as_ref().map_or_else(
-            |_| socket.to_owned(),
-            |endpoint| endpoint.connect_to.clone(),
-        ),
-        appeared,
-    );
+    let mut client = shared.watching_client_at(socket.to_owned());
+    if let Ok(endpoint) = &endpoint {
+        client = client.through(&endpoint.connect_to);
+    }
     let hello = client.hello()?;
     if !REQUIRED_CAPABILITIES
         .iter()
@@ -1011,7 +1000,10 @@ fn execute_command(
         }
     };
     check_endpoint()?;
-    let exchange = shared.client_at(endpoint.connect_to.clone()).begin(request);
+    let exchange = shared
+        .client_at(socket.clone())
+        .through(&endpoint.connect_to)
+        .begin(request);
     match exchange.map_err(Failure::from)? {
         // A reply or refusal before any offer changed nothing; report it as is.
         Exchange::Done(reply) => Ok(reply),
@@ -1851,6 +1843,31 @@ mod tests {
         let _peer = handshake(&listener);
         let took = began.elapsed();
         assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// What a crashed service left is named by its path, not by the descriptor
+    /// that pins it.
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_socket_is_named_by_its_path() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        drop(UnixListener::bind(&socket).unwrap());
+        let (tx, events) = mpsc::channel();
+        let _link = ManagerLink::start(Some(socket.clone()), "test/1", move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            LinkEvent::Connecting
+        ));
+        let LinkEvent::Offline(failure) = events.recv_timeout(WAIT).unwrap() else {
+            panic!("nobody listens");
+        };
+        assert_eq!(failure.kind, FailureKind::NotRunning);
+        let path = format!("{socket:?}");
+        assert!(failure.message.contains(&path), "{}", failure.message);
     }
 
     #[test]

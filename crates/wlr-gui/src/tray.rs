@@ -297,7 +297,6 @@ impl Summary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs, reason = "each variant is named after its text")]
 pub enum Text {
-    /// Offline: the manager speaks another protocol version.
     Lost,
     OtherVersion,
     NoAddress,
