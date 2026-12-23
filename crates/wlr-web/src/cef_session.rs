@@ -4769,6 +4769,7 @@ mod tests {
     fn native_missing_ack_fails_with_bounded_ticket() {
         let mut config = configuration();
         config.injected_fault = Some("--wlr-audio-test-no-ack");
+        config.lifetime = CefLifetime::Continuous;
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-freshness");
         let mut session = CefInstance::launch_project(
             &config,
@@ -4809,7 +4810,7 @@ mod tests {
         let started = Instant::now();
         loop {
             assert!(
-                started.elapsed() < Duration::from_secs(7),
+                started.elapsed() < crate::cef_activity::ACK_BUDGET,
                 "missing ACK must fail boundedly"
             );
             session
@@ -4836,7 +4837,11 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(3));
         }
-        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert!(started.elapsed() >= crate::cef_activity::PAGE_BUDGET);
+        assert_eq!(
+            session.recovery_reason(),
+            Some(CefRecoveryReason::RendererTerminated)
+        );
         println!(
             "one in-flight ACK timeout cleaned owned helper after {:?}",
             started.elapsed()

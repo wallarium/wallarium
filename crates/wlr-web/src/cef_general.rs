@@ -99,8 +99,6 @@ impl General {
         now: Duration,
         document_ready: bool,
     ) -> Result<Option<Ticket>, WebError> {
-        // Check even while a resize/user update temporarily closes DocumentReady.
-        self.check_deadline(now)?;
         if self.stopped
             || !document_ready
             || self.applied
@@ -136,7 +134,6 @@ impl General {
         if self.stopped || self.inflight.is_none_or(|(sent, _)| sent != ticket) {
             return Ok(None);
         }
-        self.check_deadline(now)?;
         self.inflight = None;
         let acknowledgement = match outcome {
             Outcome::Applied => {
@@ -169,14 +166,10 @@ impl General {
             .acknowledge_with_discovery(ticket, outcome, now)?
             .is_some())
     }
-    fn check_deadline(&self, now: Duration) -> Result<(), WebError> {
-        if self
-            .inflight
-            .is_some_and(|(_, sent)| now.saturating_sub(sent) > Duration::from_secs(2))
-        {
-            return Err(WebError::Limit("renderer general property ACK timeout"));
-        }
-        Ok(())
+    /// The page has owed an answer for longer than any page gets.
+    pub fn ack_expired(&self, now: Duration) -> bool {
+        self.inflight
+            .is_some_and(|(_, sent)| now.saturating_sub(sent) > crate::cef_activity::PAGE_BUDGET)
     }
     pub fn stop(&mut self) {
         self.stopped = true;
@@ -260,13 +253,14 @@ mod tests {
         let mut state = General::new(30).unwrap();
         state.context(Some(PAGE));
         let ticket = state.request(ms(100_000), true).unwrap().unwrap();
-        assert!(state.request(ms(102_000), false).unwrap().is_none());
-        assert!(state.request(ms(102_001), false).is_err());
-        assert!(
-            state
-                .acknowledge(ticket, Outcome::Applied, ms(102_001))
-                .is_err()
-        );
+        // A page busy for a few seconds answers late, and the answer counts.
+        assert!(state.request(ms(104_000), false).unwrap().is_none());
+        assert!(!state.ack_expired(ms(104_000)));
+        assert!(!state.ack_expired(ms(100_000) + crate::cef_activity::PAGE_BUDGET));
+        let late = ms(100_001) + crate::cef_activity::PAGE_BUDGET;
+        assert!(state.ack_expired(late));
+        assert!(state.acknowledge(ticket, Outcome::Applied, late).unwrap());
+        assert!(!state.ack_expired(late));
         state.stop();
         assert!(state.request(ms(200_000), true).unwrap().is_none());
     }

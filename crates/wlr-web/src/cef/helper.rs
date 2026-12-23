@@ -19,6 +19,7 @@ use super::navigation::Navigation;
 use super::readiness::{Readiness, Tick};
 use super::refs::Ref;
 use crate::WebError;
+use crate::cef_activity::PAGE_BUDGET;
 use crate::cef_damage::Damage;
 use crate::cef_frames::{GpuPaint, Pixels};
 use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, FrameModifiers, RejectReason, Request};
@@ -93,7 +94,7 @@ impl SpectrumBridge {
     }
     fn ack_expired(&self, now: Instant) -> bool {
         self.inflight
-            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) > Duration::from_secs(2))
+            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) > PAGE_BUDGET)
     }
     fn acknowledge(&mut self, page: (i32, i32), serial: u64, now: Option<Instant>) -> bool {
         if self.page != Some(page) || !self.inflight.is_some_and(|(sent, _)| sent == serial) {
@@ -3811,7 +3812,7 @@ fn send_activity_command(view: &View, message: &str) -> bool {
     });
     sent
 }
-const ACTIVITY_QUIESCENCE_BUDGET: Duration = crate::cef_activity::PAGE_BUDGET;
+const ACTIVITY_QUIESCENCE_BUDGET: Duration = PAGE_BUDGET;
 
 struct PendingActivity {
     serial: u64,
@@ -3842,6 +3843,63 @@ impl PendingActivity {
         }
         Ok(!self.paused || quiescent())
     }
+}
+
+/// Gives the page of `view` up: the next turn hands the instance over to recovery,
+/// and the last frame stays on screen (decision `web/late-page-is-waited-for`).
+fn give_up(
+    view: &View,
+    termination: cef_ipc::RendererTermination,
+    reason: std::fmt::Arguments<'_>,
+) {
+    if view.renderer_terminated.set(Some(termination)).is_ok() {
+        diagnostic(format_args!("{reason} view={}", view.id.get()));
+    }
+}
+
+/// What the page has owed for longer than [`PAGE_BUDGET`]. A page that works on its
+/// own, or gets no CPU, answers late; only one that never will is given up.
+fn overdue_answer(view: &View) -> Option<&'static str> {
+    let elapsed = view.process.started.elapsed();
+    if view
+        .properties
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .ack_expired(elapsed)
+    {
+        return Some("property ACK");
+    }
+    if view
+        .general
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .ack_expired(elapsed)
+    {
+        return Some("general property ACK");
+    }
+    if view
+        .activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .expired(elapsed)
+    {
+        return Some("activation picture");
+    }
+    let now = Instant::now();
+    let mut bridge = view
+        .spectrum
+        .lock()
+        .unwrap_or_else(|_| std::process::abort());
+    if !bridge.ack_expired(now) {
+        return None;
+    }
+    if view.process.transfer_trace
+        && let Some(trace) = bridge.trace.as_mut()
+        && let Some(line) = trace.fault(now)
+    {
+        diagnostic(format_args!("{line}"));
+    }
+    Some("audio ACK")
 }
 
 fn tick_activity(
@@ -4050,7 +4108,6 @@ fn activation_published(view: &View, sequence: u64) -> Result<(), WebError> {
             .activation
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        activation.check(view.process.started.elapsed())?;
         activation.published(sequence)
     };
     if !published {
@@ -4100,7 +4157,6 @@ fn tick_activation(
         if !shown {
             activation.covered_by_readiness(now);
         }
-        activation.check(now)?;
         if !ready || !activation.needs_capture(activation_view(view)) {
             return Ok(());
         }
@@ -4278,15 +4334,6 @@ fn tick_spectrum(api: &CefApi, view: &View) -> Result<(), WebError> {
             .spectrum
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        if bridge.ack_expired(Instant::now()) {
-            if view.process.transfer_trace
-                && let Some(trace) = bridge.trace.as_mut()
-                && let Some(line) = trace.fault(Instant::now())
-            {
-                diagnostic(format_args!("{line}"));
-            }
-            return Err(WebError::Limit("renderer audio ACK timeout"));
-        }
         if bridge.available && crate::audio::monotonic_nanos() > bridge.deadline {
             bridge.available = false;
             bridge.dirty = true;
@@ -4764,13 +4811,21 @@ impl ViewLoop {
                     .fail("CEF startup capture request refused");
             }
         }
-        let readiness_fault = view
-            .readiness
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .terminal_fault();
-        if let Some(readiness_fault) = readiness_fault {
-            fault.replace(WebError::Limit(readiness_fault.reason()));
+        let (readiness_fault, shown) = {
+            let readiness = view
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort());
+            (readiness.terminal_fault(), readiness.shown())
+        };
+        match readiness_fault {
+            Some(timeout @ super::readiness::Fault::Timeout) if shown => give_up(
+                view,
+                cef_ipc::RendererTermination::Unresponsive,
+                format_args!("{}", timeout.reason()),
+            ),
+            Some(readiness_fault) => fault.replace(WebError::Limit(readiness_fault.reason())),
+            None => {}
         }
     }
 
@@ -4983,14 +5038,13 @@ impl ViewLoop {
         if !view.process.stopping.load(Ordering::Acquire)
             && let Err(error) =
                 tick_activity(api, view, &mut self.activity_input, self.initial_ready)
-            && view
-                .renderer_terminated
-                .set(Some(cef_ipc::RendererTermination::ActivityFailed))
-                .is_ok()
         {
-            // The page is stuck or changed under the pause: the next turn hands the
-            // instance over to recovery (decision `web/late-activity-is-waited-for`).
-            diagnostic(format_args!("{error} view={}", view.id.get()));
+            // The page is stuck or changed under the pause.
+            give_up(
+                view,
+                cef_ipc::RendererTermination::ActivityFailed,
+                format_args!("{error}"),
+            );
         }
         if self.activity_reply.is_none() && !view.process.stopping.load(Ordering::Acquire) {
             let done = view
@@ -5061,6 +5115,16 @@ impl ViewLoop {
     /// Properties, general settings, activation capture and spectrum of the page.
     fn tick_page(&mut self, api: &CefApi, fault: &mut LoopFault<'_>) {
         let view = &*self.view;
+        if !view.process.stopping.load(Ordering::Acquire)
+            && let Some(answer) = overdue_answer(view)
+        {
+            give_up(
+                view,
+                cef_ipc::RendererTermination::Unresponsive,
+                format_args!("renderer {answer} timeout"),
+            );
+            return;
+        }
         if !view.process.stopping.load(Ordering::Acquire)
             && let Err(error) = tick_properties(api, view)
         {
@@ -6203,7 +6267,7 @@ mod tests {
         assert_eq!(trace.entry, first);
         assert_eq!(bridge.inflight, Some((1, now)), "entry/reject do not ACK");
         assert!(!bridge.acknowledge((2, 9), 1, None));
-        assert!(bridge.ack_expired(now + Duration::from_secs(2) + Duration::from_nanos(1)));
+        assert!(bridge.ack_expired(now + PAGE_BUDGET + Duration::from_nanos(1)));
         let mut fresh = SpectrumTrace::new(header.page, 2, 4, now);
         fresh.entry_observation(header, 8, 9, false, now, true);
         assert!(fresh.entry.is_none(), "old serial ignored");
@@ -6247,7 +6311,7 @@ mod tests {
         assert!(!bridge.available);
         assert_eq!(bridge.deadline, 0);
         assert!(bridge.dirty);
-        assert!(!bridge.ack_expired(now + Duration::from_secs(3)));
+        assert!(!bridge.ack_expired(now + PAGE_BUDGET * 2));
         assert!(!bridge.acknowledge(page, 11, None));
         let replacement = (3, 1);
         bridge.page = Some(replacement);
@@ -6258,7 +6322,7 @@ mod tests {
         assert_eq!(bridge.inflight, Some((12, now)));
         assert!(bridge.trace.is_some());
         assert!(
-            bridge.ack_expired(now + Duration::from_secs(2) + Duration::from_nanos(1)),
+            bridge.ack_expired(now + PAGE_BUDGET + Duration::from_nanos(1)),
             "live context deadline unchanged"
         );
         assert!(bridge.acknowledge(replacement, 12, None));
@@ -6308,8 +6372,8 @@ mod tests {
             Some((99, start)),
             "diagnostic stages never clear a ticket"
         );
-        assert!(!bridge.ack_expired(start + Duration::from_secs(2)));
-        assert!(bridge.ack_expired(start + Duration::from_secs(2) + Duration::from_nanos(1)));
+        assert!(!bridge.ack_expired(start + PAGE_BUDGET));
+        assert!(bridge.ack_expired(start + PAGE_BUDGET + Duration::from_nanos(1)));
         assert!(!bridge.acknowledge((8, 321), 99, Some(start)));
         assert!(!bridge.acknowledge(page, 98, Some(start)));
         assert_eq!(bridge.inflight, Some((99, start)));
@@ -8016,8 +8080,9 @@ mod tests {
             .unwrap();
         assert!(retry.attempt > first.attempt);
         begin_activity_quiescence(&view);
+        let late = Duration::from_millis(2001) + PAGE_BUDGET;
         assert!(
-            general_request(&view, true, Duration::from_millis(4001)).is_err(),
+            view.general.lock().unwrap().ack_expired(late),
             "closed gate never waives existing ACK timeout"
         );
     }

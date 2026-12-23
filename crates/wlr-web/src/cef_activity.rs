@@ -2,9 +2,10 @@
 use crate::{CefViewId, WebError};
 use std::time::{Duration, Instant};
 
-/// How long a page may take to become ready for a pause, and again to finish a
-/// pause or a resume. A busy machine is no reason to give the page up sooner than
-/// a new browser would show its first picture.
+/// How long a page may owe an answer or a picture: to its settings and sound, for a
+/// change of the picture, to become ready for a pause, to finish a pause or a resume.
+/// Work of its own or a busy machine is no reason to give the page up sooner than a
+/// new browser would show its first picture.
 pub(crate) const PAGE_BUDGET: Duration = crate::CEF_FIRST_PAINT_BUDGET;
 /// The host waits for the helper's own verdict: both waits of the page and the
 /// way there and back.

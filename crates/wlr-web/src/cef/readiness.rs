@@ -155,6 +155,10 @@ impl Readiness {
     pub fn fault(&self) -> Option<Fault> {
         self.fault
     }
+    /// A page was shown: a later failure must not take the picture away.
+    pub fn shown(&self) -> bool {
+        !self.initial
+    }
     pub fn terminal_fault(&self) -> Option<Fault> {
         // The host owns the initial GPU first-paint timeout and knows whether
         // a frame was delivered.
