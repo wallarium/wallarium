@@ -1,4 +1,4 @@
-//! When the tray tells the panel something again.
+//! When the tray announces a changed icon again.
 //!
 //! A StatusNotifierItem signal (`NewIcon`, `NewToolTip`) says only that
 //! something changed; the panel then reads it. A panel can miss the signal:
@@ -6,8 +6,7 @@
 //! signals that arrive while it reads. Nothing tells the item, and the panel
 //! keeps the old picture until the next change, which may be hours away. So
 //! every change is announced a few more times, further and further apart
-//! (decision `gui/tray-repeats-changes`). The registration with a panel that
-//! has just started is repeated the same way: each monitor's bar can miss it.
+//! (decision `gui/tray-repeats-changes`).
 
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ const AFTER: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
-/// The pending repeats of the last change (or registration).
+/// The pending repeats of the last change.
 #[derive(Debug, Default)]
 pub struct Repeats {
     /// When the state last changed and how many repeats are done.

@@ -144,7 +144,8 @@ impl ksni::Tray for Tray {
             title: Text::Title.get().into(),
             description: self.summary.description(),
             icon_name: String::new(),
-            icon_pixmap: self.announced(self.icon()),
+            // Without the spinner: every frame of it would be a new tooltip.
+            icon_pixmap: self.announced(self.icons.for_mood(self.summary.mood)),
         }
     }
 
@@ -401,25 +402,20 @@ pub fn run() -> anyhow::Result<ExitCode> {
         .context("starting the session watcher")?;
 
     let mut repeats = Repeats::default();
-    let mut registrations = Repeats::default();
     loop {
-        // While the manager restarts a wallpaper, the badge spins; what the panel may have
-        // missed is repeated; otherwise wait for news.
+        // While the manager restarts a wallpaper, the badge spins; a change the panel may
+        // have missed is repeated; otherwise wait for news.
         let spins = summary.is_reconfiguring();
         let now = Instant::now();
         let wake = spins
             .then(|| now + SPINNER_STEP)
             .into_iter()
             .chain(repeats.due())
-            .chain(registrations.due())
             .min();
         let message = match wake {
             Some(wake) => match rx.recv_timeout(wake.saturating_duration_since(now)) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if registrations.take(Instant::now()) {
-                        register_again();
-                    }
                     let again = repeats.take(Instant::now());
                     handle.update(|tray| {
                         tray.spin = tray.spin.wrapping_add(u8::from(spins));
@@ -466,7 +462,6 @@ pub fn run() -> anyhow::Result<ExitCode> {
             }
             Message::HostRegistered => {
                 register_again();
-                registrations.changed(Instant::now());
                 continue;
             }
             Message::SessionEnded => break,
@@ -768,6 +763,31 @@ mod tests {
             }
             before = after;
         }
+    }
+
+    #[test]
+    fn the_spinner_turns_in_the_icon_but_not_in_the_tooltip() {
+        use ksni::Tray as _;
+
+        let (tx, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            summary: Summary {
+                mood: Mood::Running,
+                reconfiguring: vec!["DP-1".into()],
+                ..Summary::offline()
+            },
+            spin: 0,
+            repeats: 0,
+            service: None,
+            icons: Icons::load(),
+            tx,
+        };
+        let data = |icons: Vec<Icon>| icons.into_iter().map(|icon| icon.data).collect::<Vec<_>>();
+        let (icon, tooltip) = (data(tray.icon_pixmap()), data(tray.tool_tip().icon_pixmap));
+        assert_ne!(icon, tooltip);
+        tray.spin += 1;
+        assert_ne!(data(tray.icon_pixmap()), icon);
+        assert_eq!(data(tray.tool_tip().icon_pixmap), tooltip);
     }
 
     #[test]

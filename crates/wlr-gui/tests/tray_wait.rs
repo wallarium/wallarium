@@ -171,10 +171,8 @@ fn a_waiting_tray_registers_with_a_late_panel_and_again_after_its_restart() {
             &(),
         )
         .expect("the panel announces its host");
-    for repeat in ["at once", "a second later"] {
-        let missed = registered.recv_timeout(LIMIT);
-        assert_eq!(missed.as_ref(), Ok(&first), "{repeat}");
-    }
+    let once_more = registered.recv_timeout(LIMIT);
+    assert_eq!(once_more, Ok(first));
 }
 
 #[test]
