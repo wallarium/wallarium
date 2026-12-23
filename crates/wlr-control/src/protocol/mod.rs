@@ -73,7 +73,7 @@ pub use assignment::{
     SHARED_PROCESSES_VERSION, VideoColor, WALLPAPER_AUDIO_VERSION, WallpaperAudio,
     WallpaperSettings, WebRendererPolicy, WebSettings, valid_output_name,
 };
-pub use assignment::{FPS_RANGE, MAX_FPS, WEB_MAX_FPS};
+pub use assignment::{FPS_RANGE, MAX_FPS};
 pub use capability::{Capability, CapabilityParseError};
 pub use envelope::{
     ClientFrame, ClientHello, Offer, PROTOCOL_VERSION, ProtocolRange, ServerFrame, ServerHello,

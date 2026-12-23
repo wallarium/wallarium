@@ -5,7 +5,10 @@ use crate::{
     CefViewId, WebError,
     audio::SPECTRUM_CONTROL_BYTES,
     cef_activity::CONTROL_BYTES as ACTIVITY_BYTES,
-    cef_ipc::{CLOSE_VIEW_BYTES, CREATE_VIEW_BYTES, MAX_VIEWS, SOUND_VIEW_BYTES, VIEWPORT_BYTES},
+    cef_ipc::{
+        CLOSE_VIEW_BYTES, CREATE_VIEW_BYTES, FRAME_RATE_BYTES, MAX_VIEWS, SOUND_VIEW_BYTES,
+        VIEWPORT_BYTES,
+    },
 };
 use std::collections::VecDeque;
 use std::fs::File;
@@ -43,12 +46,13 @@ struct ViewSlots {
 /// Unsent lifecycle commands (each view is created and closed at most once, its
 /// close preceded by at most one `WLSV`, and at most [`MAX_VIEWS`] views hold
 /// places, so at most [`LIFECYCLE_COMMANDS`] wait), the slots of each open view and
-/// the instance's spectrum state.
+/// the instance's spectrum state and paint rate.
 #[derive(Debug)]
 pub(crate) struct Priority {
     lifecycle: VecDeque<Lifecycle>,
     views: Vec<ViewSlots>,
     spectrum: Option<[u8; SPECTRUM_CONTROL_BYTES]>,
+    frame_rate: Option<[u8; FRAME_RATE_BYTES]>,
 }
 impl Default for Priority {
     fn default() -> Self {
@@ -56,6 +60,7 @@ impl Default for Priority {
             lifecycle: VecDeque::with_capacity(LIFECYCLE_COMMANDS),
             views: Vec::with_capacity(MAX_VIEWS),
             spectrum: None,
+            frame_rate: None,
         }
     }
 }
@@ -107,6 +112,9 @@ impl Priority {
     pub fn spectrum(&mut self, message: [u8; SPECTRUM_CONTROL_BYTES]) {
         self.spectrum = Some(message);
     }
+    pub fn frame_rate(&mut self, message: [u8; FRAME_RATE_BYTES]) {
+        self.frame_rate = Some(message);
+    }
     fn slots(&mut self, view: CefViewId) -> Result<&mut ViewSlots, WebError> {
         let at = match self.views.iter().position(|slots| slots.view == view) {
             Some(at) => at,
@@ -133,6 +141,7 @@ impl Priority {
                 .iter()
                 .any(|slots| slots.activity.is_some() || slots.viewport.is_some())
             || self.spectrum.is_some()
+            || self.frame_rate.is_some()
     }
     /// False retains exact required controls after kernel backpressure/signals.
     /// A sample/property packet must not overtake these pending state controls,
@@ -163,6 +172,12 @@ impl Priority {
                 return Ok(false);
             }
             self.spectrum = None;
+        }
+        if let Some(frame_rate) = &self.frame_rate {
+            if !atomic(pipe, frame_rate)? {
+                return Ok(false);
+            }
+            self.frame_rate = None;
         }
         Ok(true)
     }
@@ -343,6 +358,29 @@ mod tests {
             &resize_second,
         ]
         .concat();
+        assert_eq!(read_all(&mut reader), expected);
+    }
+
+    /// Only the latest unsent paint rate leaves, after the `WLVC` queued with it.
+    #[test]
+    fn latest_frame_rate_follows_lifecycle_commands() {
+        let (mut reader, mut writer) = nonblocking_pipe();
+        let create = crate::cef_ipc::CreateView {
+            view: crate::CefViewId::FIRST.next().unwrap(),
+            viewport: crate::CefViewport::new([256, 160], 180).unwrap(),
+            generation: 1,
+            properties: 0,
+            startup_deadline: Duration::from_secs(1),
+        }
+        .encode();
+        let mut controls = Priority::default();
+        controls.frame_rate(crate::cef_ipc::frame_rate(180));
+        controls.frame_rate(crate::cef_ipc::frame_rate(60));
+        controls.create(create).unwrap();
+        assert!(controls.pending());
+        assert!(controls.flush(&mut writer).unwrap());
+        assert!(!controls.pending());
+        let expected = [&create[..], &crate::cef_ipc::frame_rate(60)].concat();
         assert_eq!(read_all(&mut reader), expected);
     }
 

@@ -1102,6 +1102,14 @@ impl WebProducer {
         self.desktop_paused = paused;
     }
 
+    /// Lets the browser paint as often as the fastest output shows frames. While
+    /// none does, the page is paused and keeps its rate.
+    pub(super) fn set_frame_interval(&mut self, interval: Option<Duration>) {
+        if let Some(interval) = interval {
+            self.playback.set_frame_interval(interval);
+        }
+    }
+
     /// The browser's own service cadence, bounded for frame delivery.
     pub(super) fn update_interval(&self) -> Duration {
         self.playback

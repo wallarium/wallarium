@@ -669,72 +669,6 @@ component ApplyButton inherits Button {
     }
 }
 
-struct FpsCeilingData { note: string, details: string }
-
-component FpsCeilingNote inherits VerticalLayout {
-    property <FpsCeilingData> data: {
-        note: Backend.details.fps-note,
-        details: Backend.details.fps-details,
-    };
-    property <bool> shown: root.data.note != "";
-    property <bool> expanded: false;
-    property <FpsCeilingData> last-data;
-    property <FpsCeilingData> displayed: root.shown ? root.data : root.last-data;
-    init => { if root.shown { root.last-data = root.data; } }
-    changed data => { if root.shown { root.last-data = root.data; } }
-    changed shown => { if !root.shown { root.expanded = false; } }
-    spacing: 0px;
-
-    Reveal {
-        shown: root.shown;
-        reserve: true;
-        slide: 0px;
-        Rectangle {
-            // Reserve one line like StatusNote (decision `gui/no-layout-shift-animated`).
-            height: max(Theme.font-s * 1.4, 13px);
-            accessible-role: groupbox;
-            accessible-label: root.displayed.note;
-            HorizontalLayout {
-                spacing: 6px;
-                Icon {
-                    source: @image-url("icons/info.svg");
-                    tint: Theme.muted;
-                    width: 13px;
-                    height: 13px;
-                    y: (parent.height - self.height) / 2;
-                    accessible-role: none;
-                }
-                Text {
-                    text: root.displayed.note;
-                    color: Theme.muted;
-                    font-size: Theme.font-s;
-                    overflow: elide;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    accessible-role: none;
-                }
-                DetailsLink {
-                    expanded: root.shown && root.expanded;
-                    enabled: root.shown;
-                    clicked => { root.expanded = !root.expanded; }
-                }
-            }
-        }
-    }
-    Reveal {
-        shown: root.shown && root.expanded;
-        top-gap: 6px;
-        Text {
-            text: root.displayed.details;
-            color: Theme.muted;
-            font-size: Theme.font-xs;
-            wrap: word-wrap;
-            min-width: 0px;
-        }
-    }
-}
-
 component DetailsPreview inherits Rectangle {
     in property <string> selected-dir;
     in property <image> selected-image;
@@ -1082,7 +1016,6 @@ export component DetailsPanel inherits Rectangle {
                     padding-bottom: 14px;
                     spacing: 8px;
                     ApplyButton { }
-                    FpsCeilingNote { }
                 }
             }
         }

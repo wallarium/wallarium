@@ -460,6 +460,9 @@ struct Process {
     gpu_capture: Option<GpuCapture>,
     wayland: Option<WaylandStub>,
     transfer_trace: bool,
+    /// Frames per second every browser paints at most: the launch argument until the
+    /// host sends `WLFR`. Changed on the UI thread only.
+    paint_rate: AtomicU32,
     free_string: unsafe extern "C" fn(cef_string_userfree_utf16_t),
     stopping: AtomicBool,
     started: Instant,
@@ -2227,6 +2230,8 @@ unsafe extern "C" fn after_created(
         if !view.browser.swap(browser, Ordering::AcqRel).is_null() {
             abort_with_diagnostics(CALLBACK_DRAIN_TIMEOUT);
         }
+        // CEF creates the browser asynchronously: a `WLFR` handled meanwhile found none.
+        apply_paint_rate(view);
     });
 }
 unsafe extern "C" fn before_close(this: *mut cef_life_span_handler_t, browser: *mut cef_browser_t) {
@@ -2530,13 +2535,9 @@ fn frame_socket(
     Ok(Some(file))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct WindowlessFrameRate {
-    configured: u32,
-    effective: u32,
-}
-
-fn parse_windowless_frame_rate(arguments: &[String]) -> Result<WindowlessFrameRate, WebError> {
+/// The frame rate the user set: what the page is told, and the paint rate until the
+/// host sends `WLFR`.
+fn configured_frame_rate(arguments: &[String]) -> Result<u32, WebError> {
     let configured = arguments
         .iter()
         .find_map(|arg| arg.strip_prefix("--wlr-fps="))
@@ -2545,11 +2546,7 @@ fn parse_windowless_frame_rate(arguments: &[String]) -> Result<WindowlessFrameRa
                 .parse()
                 .map_err(|_| WebError::Browser("invalid helper argument --wlr-fps=".into()))
         })?;
-    let configured = crate::cef_session::validate_frame_rate(configured)?;
-    Ok(WindowlessFrameRate {
-        configured,
-        effective: configured.min(wlr_control::protocol::WEB_MAX_FPS),
-    })
+    crate::cef_session::validate_frame_rate(configured)
 }
 
 pub(crate) fn run() -> Result<(), WebError> {
@@ -2786,7 +2783,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     let width = parse("--wlr-width=", 128)?;
     let height = parse("--wlr-height=", 96)?;
     let scale120 = parse("--wlr-scale120=", 120)?;
-    let frame_rate = parse_windowless_frame_rate(arguments)?;
+    let frame_rate = configured_frame_rate(arguments)?;
     let viewport = crate::CefViewport::new([width, height], scale120)?;
     let (wayland, gpu_capture) = if let Some(socket) = gpu_socket {
         let render_node = identity
@@ -2876,6 +2873,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         gpu_capture,
         wayland,
         transfer_trace: arguments.iter().any(|arg| arg == "--wlr-transfer-trace"),
+        paint_rate: AtomicU32::new(frame_rate),
         free_string: api.cef_string_userfree_utf16_free,
         stopping: AtomicBool::new(false),
         started: Instant::now(),
@@ -2980,7 +2978,8 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
 #[derive(Debug)]
 struct PageTemplate {
     target_url: String,
-    frame_rate: WindowlessFrameRate,
+    /// The frame rate the user set, as the page is told.
+    frame_rate: u32,
     accelerated: bool,
     local_audio: bool,
     epoch: u64,
@@ -3068,9 +3067,7 @@ fn build_view(
         properties: Mutex::new(crate::cef_property_state::Properties::new(
             params.properties,
         )),
-        general: Mutex::new(crate::cef_general::General::new(
-            template.frame_rate.effective,
-        )?),
+        general: Mutex::new(crate::cef_general::General::new(template.frame_rate)?),
         media: Mutex::default(),
         activation: Mutex::new(super::activation::ActivationCapture::new()),
         activity: Mutex::new(crate::cef::activity::Activity::default()),
@@ -3233,8 +3230,7 @@ impl Views {
         let roots = self.template.roots(&view);
         let mut frames = crate::cef_frames::FrameSender::new(view.id, self.template.epoch);
         frames.trace(process.transfer_trace);
-        match ViewLoop::create_browser(api, &view, roots.client(), self.template.frame_rate, frames)
-        {
+        match ViewLoop::create_browser(api, &view, roots.client(), frames) {
             Ok(page) => {
                 self.open.push(OpenView { page, roots });
                 Ok(())
@@ -4649,7 +4645,6 @@ impl ViewLoop {
         api: &CefApi,
         view: &Arc<View>,
         client: *mut cef_client_t,
-        frame_rate: WindowlessFrameRate,
         frames: crate::cef_frames::FrameSender,
     ) -> Result<Self, WebError> {
         // SAFETY: generated C POD window/browser settings have documented zero defaults.
@@ -4661,18 +4656,9 @@ impl ViewLoop {
         // SAFETY: generated C POD with size initialized immediately.
         let mut browser_settings: cef_browser_settings_t = unsafe { mem::zeroed() };
         browser_settings.size = mem::size_of::<cef_browser_settings_t>();
-        let WindowlessFrameRate {
-            configured,
-            effective,
-        } = frame_rate;
-        browser_settings.windowless_frame_rate = effective as i32;
-        if effective == configured {
-            diagnostic(format_args!("CEF158 windowless_frame_rate={effective}"));
-        } else {
-            diagnostic(format_args!(
-                "CEF158 windowless_frame_rate={effective} configured={configured}"
-            ));
-        }
+        let paint_rate = view.process.paint_rate.load(Ordering::Acquire);
+        browser_settings.windowless_frame_rate = paint_rate.cast_signed();
+        diagnostic(format_args!("CEF158 windowless_frame_rate={paint_rate}"));
         browser_settings.background_color = 0xff000000;
         let url = &view.target_url;
         let (_url_backing, url) = text(url);
@@ -5677,6 +5663,19 @@ fn route_control(
                     Err(error) => reject(error, fault),
                 }
             }
+            Addressed::Instance(InstanceControl::FrameRate) => {
+                match cef_ipc::requested_frame_rate(control_bytes) {
+                    Ok(None) => ControlStep::Wait,
+                    Ok(Some(rate)) => {
+                        process.paint_rate.store(rate, Ordering::Release);
+                        for page in views.pages() {
+                            apply_paint_rate(&page.view);
+                        }
+                        ControlStep::Next(cef_ipc::FRAME_RATE_BYTES)
+                    }
+                    Err(error) => reject(error, fault),
+                }
+            }
             Addressed::Instance(InstanceControl::CreateView) => {
                 match admit_create(&mut views.ids, control_bytes) {
                     Ok(None) => ControlStep::Wait,
@@ -6155,6 +6154,19 @@ fn receive_pointer(
     result
 }
 
+/// Sets the paint rate of the instance on the browser of `view`, if it exists.
+fn apply_paint_rate(view: &View) {
+    let rate = view.process.paint_rate.load(Ordering::Acquire);
+    with_host(view, |host| {
+        // SAFETY: live host reference for this UI-thread call; an integer is passed.
+        unsafe {
+            if let Some(set) = (*host).set_windowless_frame_rate {
+                set(host, rate.cast_signed());
+            }
+        }
+    });
+}
+
 fn with_host(view: &View, work: impl FnOnce(*mut cef_browser_host_t)) {
     let browser = view.browser.load(Ordering::Acquire);
     if browser.is_null() {
@@ -6206,13 +6218,15 @@ mod tests {
         assert_eq!(super::address(&ids, b"WLVP\x02\0").unwrap(), None);
     }
     #[test]
-    fn helper_caps_windowless_frame_rate() {
-        let cases = [(240, 60), (120, 60), (61, 60), (60, 60), (30, 30), (1, 1)];
-        for (configured, effective) in cases {
+    fn helper_takes_the_configured_frame_rate_as_it_is() {
+        for configured in [1, 30, 60, 61, 120, 180, 240] {
             let arg = format!("--wlr-fps={configured}");
-            let rate = super::parse_windowless_frame_rate(&[arg]).unwrap();
-            assert_eq!(rate.configured, configured);
-            assert_eq!(rate.effective, effective, "--wlr-fps={configured}");
+            assert_eq!(super::configured_frame_rate(&[arg]).unwrap(), configured);
+        }
+        assert_eq!(super::configured_frame_rate(&[]).unwrap(), 30);
+        for refused in ["0", "241", "fast"] {
+            let arg = format!("--wlr-fps={refused}");
+            assert!(super::configured_frame_rate(&[arg]).is_err(), "{refused}");
         }
     }
 
@@ -6434,6 +6448,7 @@ mod tests {
             gpu_capture,
             wayland: None,
             transfer_trace: false,
+            paint_rate: AtomicU32::new(30),
             free_string: unused_string_free,
             stopping: AtomicBool::new(false),
             started: Instant::now(),
@@ -7335,10 +7350,7 @@ mod tests {
     fn template(local_audio: bool) -> PageTemplate {
         PageTemplate {
             target_url: "http://127.0.0.1:1/index.html".into(),
-            frame_rate: WindowlessFrameRate {
-                configured: 30,
-                effective: 30,
-            },
+            frame_rate: 30,
             accelerated: false,
             local_audio,
             epoch: 0,

@@ -451,12 +451,12 @@ impl CefConfig {
         self
     }
 
-    /// Sets the CEF158 windowless paint cap, default30; actual delivery may be lower.
+    /// Sets the configured frame rate, default 30: the page is told it, and the browser
+    /// paints at most this often until [`CefInstance::set_paint_rate`]. Actual delivery
+    /// may be lower.
     ///
     /// # Errors
-    /// Rejects configured caps outside1..=240. Pinned CEF implementation accepts
-    /// these positive values despite its header's1..60 comment. This sets a requested
-    /// producer cap, not measured delivery FPS; default30 is unchanged.
+    /// Rejects rates outside 1..=240.
     pub fn with_frame_rate(mut self, frame_rate: u32) -> Result<Self, WebError> {
         self.frame_rate = validate_frame_rate(frame_rate)?;
         Ok(self)
@@ -1672,6 +1672,25 @@ impl CefInstance {
         }
         self.instance.properties = Some(desired);
         Ok(crate::PropertyRevision::accepted(revision))
+    }
+
+    /// Bounds how often every view paints from now on, in frames per second. The
+    /// page keeps the configured rate it was told at launch.
+    ///
+    /// # Errors
+    /// Rejects rates outside 1..=240, a stopped session or failed control writes.
+    /// Kernel backpressure retains the latest rate.
+    pub fn set_paint_rate(&mut self, rate: u32) -> Result<(), WebError> {
+        let rate = validate_frame_rate(rate)?;
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || self.instance.input.is_none()
+        {
+            return Err(WebError::Stopped);
+        }
+        self.instance.priority.frame_rate(cef_ipc::frame_rate(rate));
+        self.instance.flush_priority(&mut self.views)?; // false means retained, not lost.
+        Ok(())
     }
 
     /// Replaces the latest unsent media snapshot of every view. Delivery is

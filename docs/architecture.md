@@ -84,9 +84,7 @@ FFmpeg не линкует.
   `wlr-process` (Unix).
 - `wlr-video-hwdec` зависит от `wlr-video` (протокол помощника). От него не
   зависит ни один крейт: это отдельный исполняемый файл установки.
-- `wlr-web` зависит от `wlr-content`, `wlr-host-env`, `wlr-process` (Linux) и
-  `wlr-control` (Linux, только константа потолка частоты кадров `WEB_MAX_FPS`
-  для CEF helper).
+- `wlr-web` зависит от `wlr-content`, `wlr-host-env` и `wlr-process` (Linux).
 - `wlr-script` зависит от `wlr-script-protocol` и `wlr-process` (Unix).
 - `wlr-audio` не зависит от других крейтов workspace.
 - `wlr-platform` зависит от `wlr-control` для общего режима частоты кадров.
@@ -98,9 +96,8 @@ FFmpeg не линкует.
 - `wlr-control` зависит от `wlr-process` (macOS), чтобы дождаться выхода manager
   в `quiesce` через kqueue. Для протокола он использует сериализацию и системные
   вызовы сокета. От `wlr-control` зависят `wlr-app` (сервер manager и CLI),
-  `wlr-gui` (выбор обоев и трей), `wlr-platform` (режим частоты кадров) и
-  `wlr-web` (Linux, только константа протокола). Сервер проверяет wire-назначения
-  тем же строгим валидатором хранилища.
+  `wlr-gui` (выбор обоев и трей) и `wlr-platform` (режим частоты кадров). Сервер
+  проверяет wire-назначения тем же строгим валидатором хранилища.
 - `wlr-process` не зависит от других крейтов workspace. Для системных вызовов он
   использует `rustix`. От него зависят `wlr-shader-worker`, `wlr-script`,
   `wlr-video` и `wlr-app` на Unix, `wlr-web` на Linux и `wlr-control` на macOS.

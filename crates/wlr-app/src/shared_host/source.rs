@@ -574,10 +574,9 @@ impl SourceCore {
             .map_err(|error| self.fail(error))
     }
 
-    /// The fastest configured frame cap of the participants: a browser paints
-    /// all its views at one rate, which must not slow any output (decision
-    /// `web/views-follow-output-viewports`). The caps hold for the whole
-    /// source; one output's cap is its own.
+    /// The fastest configured frame cap of the participants, fixed for the whole
+    /// source: a page is told it, and its browser starts at it and then follows
+    /// the outputs (decision `web/paint-rate-follows-outputs`).
     pub(super) fn frame_rate_cap(&self) -> u32 {
         self.frame_rate_cap
     }

@@ -149,7 +149,8 @@ the wallpaper and is the same on every monitor that shows it.
 - Pages use your system time zone (`TZ` or `/etc/localtime`), or UTC if it cannot be read.
 - Identical web wallpapers on several monitors share one browser (see
   [Shared process](#shared-process)); with that setting off, each monitor runs its own browser.
-  Web wallpapers are limited to 60 frames/s.
+- The frame rate limit works as for scenes and video, from 1 to 240. A page is not drawn more often
+  than the monitor shows frames.
 
 ## Assignments from a file
 

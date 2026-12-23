@@ -972,13 +972,6 @@ msgstr "Очистить"
 msgid "Fewer frames"
 msgstr "Меньше кадров"
 
-# src/frame_ceiling.rs
-msgid "Web wallpapers: up to {} fps"
-msgstr "Web-обои: не больше {} к/с"
-
-msgid "Web wallpapers are drawn by a built-in browser that shows at most {} frames per second. At higher rates it keeps using more and more memory. If you set a higher frame rate for the monitor, Web wallpapers still run at up to {} fps. Scene and video wallpapers can run faster."
-msgstr "Web-обои рисует встроенный браузер, который показывает не больше {} кадров в секунду. При большей частоте он забирает всё больше памяти. Если в настройках монитора указана частота выше, Web-обои всё равно идут с частотой до {} к/с. Обои-сцены и видео могут идти с большей частотой."
-
 # src/properties.rs
 msgid "Scheme color"
 msgstr "Цвет схемы"

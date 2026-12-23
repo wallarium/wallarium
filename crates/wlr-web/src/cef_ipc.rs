@@ -23,6 +23,8 @@ pub(crate) const CREATE_VIEW_BYTES: usize = 48;
 pub(crate) const CLOSE_VIEW_BYTES: usize = 16;
 /// `WLSV`: signature, view.
 pub(crate) const SOUND_VIEW_BYTES: usize = 8;
+/// `WLFR`: signature, frames per second.
+pub(crate) const FRAME_RATE_BYTES: usize = 8;
 /// Views one instance holds at once (decision `web/browser-scope-limits-follow-views`).
 pub const MAX_VIEWS: usize = 5;
 pub(crate) const MAX_WIDTH: u32 = 8192;
@@ -568,6 +570,8 @@ pub(crate) enum InstanceControl {
     CloseView,
     /// `WLSV`: the view numbered in the body sounds from now on.
     SoundView,
+    /// `WLFR`: every view paints at most this often from now on.
+    FrameRate,
 }
 
 #[cfg(target_os = "linux")]
@@ -608,6 +612,7 @@ pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
         b"WLVC" => return Ok(Some(Route::Instance(InstanceControl::CreateView))),
         b"WLVX" => return Ok(Some(Route::Instance(InstanceControl::CloseView))),
         b"WLSV" => return Ok(Some(Route::Instance(InstanceControl::SoundView))),
+        b"WLFR" => return Ok(Some(Route::Instance(InstanceControl::FrameRate))),
         b"WLVP" => ViewControl::Viewport,
         b"WLBA" => ViewControl::Activity,
         b"WLPT" => ViewControl::Pointer,
@@ -749,6 +754,27 @@ pub(crate) fn sounding_view(control: &[u8]) -> Result<Option<CefViewId>, WebErro
         return Err(WebError::Limit("invalid CEF sound view control"));
     }
     view_at(data).map(Some)
+}
+
+/// `WLFR`: the browser paints at most `rate` frames per second.
+pub(crate) fn frame_rate(rate: u32) -> [u8; FRAME_RATE_BYTES] {
+    let mut data = [0; FRAME_RATE_BYTES];
+    data[..4].copy_from_slice(b"WLFR");
+    data[4..].copy_from_slice(&rate.to_le_bytes());
+    data
+}
+
+/// Reads the rate of a `WLFR` at the head of `control`; `None` until all of it has
+/// arrived.
+#[cfg(target_os = "linux")]
+pub(crate) fn requested_frame_rate(control: &[u8]) -> Result<Option<u32>, WebError> {
+    let Some(data) = control.first_chunk::<FRAME_RATE_BYTES>() else {
+        return Ok(None);
+    };
+    let [b'W', b'L', b'F', b'R', rate @ ..] = *data else {
+        return Err(WebError::Limit("invalid CEF frame rate control"));
+    };
+    crate::cef_session::validate_frame_rate(u32::from_le_bytes(rate)).map(Some)
 }
 
 /// The status that `view` sounds now and its PCM starts `epoch`.
@@ -1404,6 +1430,25 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn frame_rate_control_roundtrips_and_rejects_malformed() {
+        for rate in [1, 60, 180, 240] {
+            let control = frame_rate(rate);
+            assert_eq!(
+                route(&control).unwrap(),
+                Some(Route::Instance(InstanceControl::FrameRate))
+            );
+            assert_eq!(requested_frame_rate(&control).unwrap(), Some(rate));
+            assert_eq!(
+                requested_frame_rate(&control[..FRAME_RATE_BYTES - 1]).unwrap(),
+                None
+            );
+        }
+        for refused in [0, 241, u32::MAX] {
+            assert!(requested_frame_rate(&frame_rate(refused)).is_err());
+        }
+        assert!(requested_frame_rate(&sound_view(CefViewId::FIRST)).is_err());
+    }
     #[test]
     fn sound_view_control_and_status_roundtrip_and_reject_malformed() {
         let second = CefViewId::FIRST.next().unwrap();
