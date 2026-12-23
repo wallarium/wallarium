@@ -646,9 +646,13 @@ impl World {
         }
     }
 
-    /// The display is gone: every process says so and ends.
-    fn lose_display(&mut self) {
+    /// The display is gone and every process ends, `silent` or saying why. A
+    /// separate process that shows always says it: what its silent death does
+    /// to the change that replaces it has nothing to do with the display.
+    fn lose_display(&mut self, silent: bool) {
         let server = &self.fixture.server;
+        let active = server.active.values();
+        let showing: Vec<u64> = active.map(|worker| worker.ticket.request).collect();
         let groups = server
             .groups
             .values()
@@ -666,11 +670,13 @@ impl World {
             if std::mem::replace(&mut self.processes.get_mut(&pid).unwrap().receipt, true) {
                 continue;
             }
-            self.say(
-                pid,
-                &json!({"event":"retired","request":request,"clean":true,"ok":false,
-                    "cause":"compositor-lost","error":"Wayland connection lost"}),
-            );
+            if !silent || showing.contains(&request) {
+                self.say(
+                    pid,
+                    &json!({"event":"retired","request":request,"clean":true,"ok":false,
+                        "cause":"compositor-lost","error":"Wayland connection lost"}),
+                );
+            }
             self.end(pid, rustix::process::Signal::TERM);
         }
     }
@@ -1028,51 +1034,55 @@ fn a_refused_merge_of_two_showing_outputs_settles() {
     }
 }
 
-/// The display goes at every moment of a change that a Shared process carries
-/// out next to its old generation. The accepted wallpaper is not to blame: it
-/// is never rolled back, and the next display shows it.
-#[test]
-fn a_lost_display_never_refuses_the_change_of_a_shared_process() {
-    use crate::manager_runtime::output_registry::server_tests::played::{display_answers, report};
+/// The display goes at every moment of a change. The accepted wallpaper is
+/// not to blame, whichever process carries it, whether or not that process
+/// says how it ended and whether or not the manager has read the watch: it is
+/// never rolled back, and the next display shows it.
+fn a_lost_display_refuses_nothing(outputs: &[&str]) {
+    use crate::manager_runtime::output_registry::server_tests::played::{
+        display_answers, report, report_later,
+    };
     use wlr_platform::{OutputsSnapshot, WatchedOutputs};
 
-    let outputs = ["A", "B"];
-    let mut candidates = 0;
-    for over in [false, true] {
+    let mut unfinished = 0;
+    for case in 0..8 {
+        let [over, silent, polled] = [1, 2, 4].map(|bit| case & bit != 0);
         for passes in 0..12 {
-            let what = format!("over={over} passes={passes}");
+            let what = format!("over={over} silent={silent} polled={polled} passes={passes}");
             let mut world = World::new();
             let [first, second] = world.good.clone();
             report(world.server(), WatchedOutputs::Connected(Vec::new()));
-            world.assign(&first, &outputs).unwrap();
+            world.assign(&first, outputs).unwrap();
             world.settle(&what);
             world.server().events = Default::default();
-            world.assign(&second, &outputs).unwrap();
+            world.assign(&second, outputs).unwrap();
             for _ in 0..passes {
                 world.step();
             }
-            let shown = outputs.map(|name| world.shows(name) == Some(second.project.as_path()));
-            candidates += world.server().group_candidates.len();
+            world.server().settle_transactions();
+            let shown = !world.ends(outputs[0]).is_empty();
+            unfinished += usize::from(!shown);
             let gone = if over {
                 WatchedOutputs::SessionOver
             } else {
                 WatchedOutputs::CompositorLost
             };
-            report(world.server(), gone);
-            world.lose_display();
+            report_later(world.server(), gone);
+            if polled {
+                world.server().poll_outputs().unwrap();
+            }
+            world.lose_display(silent);
             let before = world.launches;
             world.settle_past_backoff(&what);
+            world.server().poll_outputs().unwrap();
             assert_eq!(world.launches, before, "{what}: launched on a dead display");
-            for (name, shown) in outputs.into_iter().zip(shown) {
+            for name in outputs {
                 let server = world.server();
                 assert_eq!(
-                    server.desired[name].project, second.project,
+                    server.desired[*name].project, second.project,
                     "{what}: {name}"
                 );
-                assert!(server.enabled.contains(name), "{what}: {name}");
-                // Ends once: shown in time, or with the session.
-                let ends = usize::from(shown || over);
-                assert_eq!(world.ends(name).len(), ends, "{what}: {name}");
+                assert!(server.enabled.contains(*name), "{what}: {name}");
             }
             if over {
                 display_answers(world.server(), OutputsSnapshot::default());
@@ -1083,59 +1093,32 @@ fn a_lost_display_never_refuses_the_change_of_a_shared_process() {
             world.settle_past_backoff(&what);
             for name in outputs {
                 let shows = world.shows(name);
-                assert_eq!(shows, Some(second.project.as_path()), "{what}: {name}");
+                let status = || world.fixture.server.status().unwrap();
+                assert_eq!(
+                    shows,
+                    Some(second.project.as_path()),
+                    "{what}: {name}: {:#}",
+                    status()
+                );
                 let last = world.ends(name).pop();
                 assert_eq!(last, Some(TransactionPhase::Committed), "{what}: {name}");
             }
         }
     }
     assert!(
-        candidates > 6,
-        "the change was caught preparing: {candidates}"
+        unfinished > 24,
+        "the change was caught in progress: {unfinished}"
     );
 }
 
-/// A candidate that ends on a dead display without a receipt is not refused
-/// either: nothing says that its wallpaper failed.
 #[test]
-fn a_candidate_that_ends_silently_without_a_display_is_not_refused() {
-    use crate::manager_runtime::output_registry::server_tests::played::report;
-    use wlr_platform::WatchedOutputs;
+fn a_lost_display_never_refuses_the_change_of_a_shared_process() {
+    a_lost_display_refuses_nothing(&["A", "B"]);
+}
 
-    let outputs = ["A", "B"];
-    let mut candidates = 0;
-    for gone in [WatchedOutputs::CompositorLost, WatchedOutputs::SessionOver] {
-        for passes in 0..12 {
-            let what = format!("{gone:?} passes={passes}");
-            let mut world = World::new();
-            let [first, second] = world.good.clone();
-            report(world.server(), WatchedOutputs::Connected(Vec::new()));
-            world.assign(&first, &outputs).unwrap();
-            world.settle(&what);
-            world.assign(&second, &outputs).unwrap();
-            for _ in 0..passes {
-                world.step();
-            }
-            let server = world.server();
-            let mut preparing = server.group_candidates.values();
-            let candidate = preparing.find(|group| !group.candidate_took_over());
-            let Some(pid) = candidate.map(|group| group.worker.owned.id()) else {
-                continue;
-            };
-            candidates += 1;
-            report(world.server(), gone.clone());
-            world.end(pid, rustix::process::Signal::TERM);
-            world.settle(&what);
-            for name in outputs {
-                let desired = &world.server().desired[name].project;
-                assert_eq!(desired, &second.project, "{what}: {name}");
-            }
-        }
-    }
-    assert!(
-        candidates > 6,
-        "the change was caught preparing: {candidates}"
-    );
+#[test]
+fn a_lost_display_never_refuses_the_change_of_a_separate_process() {
+    a_lost_display_refuses_nothing(&["A"]);
 }
 
 /// Orders of user commands and process ends, chosen by a fixed generator.

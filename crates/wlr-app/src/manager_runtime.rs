@@ -6369,19 +6369,29 @@ impl Server {
                 }
                 self.poll_retiring_candidate(&mut worker, false)
             };
-            // A retirement receipt after an observation error may also report
-            // compositor loss. The observation error owns that failure path.
-            let compositor_failed =
-                result.is_ok() && worker.compositor_lost && current && !worker.stop_failures.any();
+            let compositor_failed = current
+                && !worker.stop_failures.any()
+                && (worker.compositor_lost || result.is_err())
+                && self.failed_for_the_display(&worker);
             let result = if compositor_failed && audio_handoff {
-                Err(anyhow::anyhow!(
+                result.and(Err(anyhow::anyhow!(
                     "Wayland compositor lost during audio handoff"
-                ))
+                )))
             } else {
                 result
             };
             let failure_reported = compositor_failed || result.is_err();
             let refusal = if compositor_failed && !audio_handoff {
+                if let Err(error) = &result {
+                    // It did not end by itself, or did not say how.
+                    worker.error.get_or_insert_with(|| bounded(error));
+                    if !self.recovery.bounds_own_stop(&worker) {
+                        let _ = stop_worker(&mut worker);
+                    }
+                    if worker.stage != Stage::CleanupUnconfirmed {
+                        worker.stage = Stage::Failed;
+                    }
+                }
                 let reason = worker.error.as_deref().unwrap_or("Wayland compositor lost");
                 worker.report_failure(reason, "candidate cancelled after compositor loss");
                 self.cancel_controller_candidate(&name);
@@ -6455,7 +6465,7 @@ impl Server {
                         // `manager/retry-once-after-destructive-retirement`).
                         // A lost compositor is no fault of the assignment: it
                         // takes the ordinary bounded restart.
-                        let retry = if worker.compositor_lost {
+                        let retry = if self.failed_for_the_display(&worker) {
                             self.recovery.failed_active(&worker);
                             self.recovery.retry_pending(&name)
                         } else {

@@ -2368,16 +2368,14 @@ impl Server {
     }
 
     /// Why the candidate of `worker` that failed with `error` gives way;
-    /// `None`: its wallpaper is refused. A lost display comes first: without
-    /// one no failure tells anything about the wallpaper, and a process that
-    /// lost it may end without a receipt that says so.
+    /// `None`: its wallpaper is refused.
     fn candidate_fallback(
         &self,
         error: &anyhow::Error,
         reason: &str,
         worker: &Worker,
     ) -> Option<CandidateFallback> {
-        if worker.compositor_lost || self.launches_wait_for_display() {
+        if self.failed_for_the_display(worker) {
             return Some(CandidateFallback::DisplayLost);
         }
         let known = error.downcast_ref::<CandidateFallback>().cloned();
@@ -3340,7 +3338,7 @@ impl Server {
         }
         let crashed_now = !group.stopping && self.quiesce.is_none();
         let was_active = group.worker.stage == Stage::Active;
-        let compositor_lost = audio.is_none() && group.worker.compositor_lost;
+        let compositor_lost = audio.is_none() && self.failed_for_the_display(&group.worker);
         // The cause on each output (decision `protocol/status-error-codes`).
         let code = if audio.is_some() {
             wlr_control::protocol::ProblemCode::AudioFailed

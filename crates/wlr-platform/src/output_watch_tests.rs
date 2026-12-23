@@ -88,6 +88,34 @@ fn output_watch_pauses_between_short_connections() {
     wait_for(&watch, "DP-1");
 }
 
+/// The answer does not wait for the thread, which here never gets to read.
+#[test]
+fn output_watch_knows_of_the_loss_before_its_thread() {
+    let (client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let connection = wayland_client::Connection::from_socket(client).expect("connection");
+    let (stop, _stopped) = std::os::unix::net::UnixStream::pair().expect("stop");
+    let shown = OutputsSnapshot {
+        revision: 1,
+        outputs: WatchedOutputs::Connected(Vec::new()),
+    };
+    let watch = OutputWatch {
+        stop,
+        join: None,
+        latest: std::sync::Arc::new(std::sync::Mutex::new(super::Latest {
+            snapshot: shown.clone(),
+            connection: Some(connection),
+        })),
+    };
+    assert_eq!(watch.snapshot(), shown);
+    drop(server);
+    let lost = OutputsSnapshot {
+        revision: 2,
+        outputs: WatchedOutputs::CompositorLost,
+    };
+    assert_eq!(watch.snapshot(), lost);
+    assert_eq!(watch.snapshot(), lost, "one change");
+}
+
 #[test]
 fn output_watch_ends_with_the_session() {
     let mut display = Display::new("output-watch-end");

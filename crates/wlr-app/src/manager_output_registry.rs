@@ -189,23 +189,10 @@ impl OutputRegistry {
     }
 }
 
-/// Whether a display process launched now can show anything, as the watch last
-/// reported (decision `manager/compositor-loss-is-a-restart`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Display {
-    /// Nothing says it cannot.
-    Usable,
-    /// The compositor is starting again: every launch waits for it.
-    CompositorAway,
-    /// The session ended: every launch waits until a command of the user
-    /// finds a later session under the display's name.
-    SessionOver,
-}
-
 /// A running watch of the outputs: [`wlr_platform::OutputWatch`], or one that
 /// a test feeds by hand.
 pub(crate) trait LiveOutputs: Send {
-    /// The latest snapshot; its revision grows with every change.
+    /// The snapshot as of now; its revision grows with every change.
     fn snapshot(&self) -> OutputsSnapshot;
 }
 
@@ -221,21 +208,16 @@ type Connect = Box<
 >;
 
 /// One watch and what was taken from it. Another connection is another
-/// value: neither the revision nor the display outlives its watch.
+/// value: the revision does not outlive its watch.
 struct Watched {
     live: Box<dyn LiveOutputs>,
     /// Revision of the last snapshot taken.
     revision: u64,
-    display: Display,
 }
 
 impl Watched {
     fn new(live: Box<dyn LiveOutputs>) -> Self {
-        Self {
-            live,
-            revision: 0,
-            display: Display::Usable,
-        }
+        Self { live, revision: 0 }
     }
 
     /// The outputs, if the watch published something since the last call.
@@ -245,11 +227,6 @@ impl Watched {
             return None;
         }
         self.revision = snapshot.revision;
-        self.display = match &snapshot.outputs {
-            WatchedOutputs::CompositorLost => Display::CompositorAway,
-            WatchedOutputs::SessionOver => Display::SessionOver,
-            WatchedOutputs::Unknown | WatchedOutputs::Connected(_) => Display::Usable,
-        };
         Some(snapshot.outputs)
     }
 }
@@ -281,18 +258,23 @@ impl OutputSource {
         Ok(())
     }
 
-    /// Whether a launch can reach a display now. Without a watch nothing
-    /// says it cannot.
+    /// What the watch knows at this moment, taken or not; `None` without one.
+    fn now(&self) -> Option<WatchedOutputs> {
+        let watched = self.watched.as_ref()?;
+        Some(watched.live.snapshot().outputs)
+    }
+
+    /// Whether a display process can show anything now. Without a watch
+    /// nothing says it cannot.
     fn usable(&self) -> bool {
-        self.watched
-            .as_ref()
-            .is_none_or(|watched| watched.display == Display::Usable)
+        !matches!(
+            self.now(),
+            Some(WatchedOutputs::CompositorLost | WatchedOutputs::SessionOver)
+        )
     }
 
     fn session_over(&self) -> bool {
-        self.watched
-            .as_ref()
-            .is_some_and(|watched| watched.display == Display::SessionOver)
+        self.now() == Some(WatchedOutputs::SessionOver)
     }
 
     /// Takes the watch away, to be stopped off this thread.
@@ -416,10 +398,23 @@ impl super::Server {
     /// Every launch waits for a display (decision
     /// `manager/compositor-loss-is-a-restart`). The one question about it:
     /// whoever starts a display process asks here and otherwise leaves the
-    /// launch owed or the restart pending. The watch, or a command after the
-    /// session ended ([`Self::reach_display`]), wakes the loop that takes them.
+    /// launch owed or the restart pending. The watch answers as of now, so it
+    /// does not matter what the loop has read before. The watch, or a command
+    /// after the session ended ([`Self::reach_display`]), wakes the loop that
+    /// takes the launches.
     pub(crate) fn launches_wait_for_display(&self) -> bool {
         !self.output_source.usable()
+    }
+
+    /// The failure of `worker` says nothing about its wallpaper: the process
+    /// lost the compositor, or there is none now. The one rule for every
+    /// process whose failure could refuse an accepted change: the change is
+    /// kept and shown by the next display. A process that lost the compositor
+    /// need not say so (a driver can end it), and one that found none cannot
+    /// tell a lost display from a wrong name. A resource limit is a reason of
+    /// its own.
+    pub(super) fn failed_for_the_display(&self, worker: &super::Worker) -> bool {
+        worker.compositor_lost || (worker.exhausted.is_none() && self.launches_wait_for_display())
     }
 
     /// The command being accepted owes its changes. After the session ended
@@ -439,6 +434,8 @@ impl super::Server {
             return;
         }
         eprintln!("manager: a display answers again after the session ended");
+        // Nothing is known about its monitors until the new watch reports.
+        self.seen_outputs.lost();
         // It followed the ended session too; the other sources connect again
         // by themselves.
         if let Err(error) = self.signals.restart_idle(&self.waker) {
@@ -461,7 +458,9 @@ impl super::Server {
 
     /// Takes what the sources reported since the last iteration into the
     /// registry and saves it when a monitor or its facts are new. The watch
-    /// is authoritative while it runs; one-shot offers only add facts.
+    /// is authoritative while it runs; one-shot offers only add facts. Whether
+    /// a display can be used is not decided here
+    /// ([`Self::launches_wait_for_display`]).
     pub(crate) fn poll_outputs(&mut self) -> Result<()> {
         let mut changed = false;
         let watched = self.output_source.watched.as_mut();

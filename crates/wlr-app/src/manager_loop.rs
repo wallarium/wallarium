@@ -72,9 +72,10 @@ pub(super) fn run(
         server.clear_pointer_analyses();
         iterations.fetch_add(1, Ordering::Relaxed);
         let mut failed = false;
-        // First: a command must know that the session it was sent in is not the
-        // one the manager started in, and a compositor that came back lets the
-        // poll below launch.
+        // Only for its events: monitors for the registry, and the end of the
+        // changes that waited when the session ended. Whether a display can be
+        // used is asked of the watch itself, so no step below depends on this
+        // one coming first.
         if let Err(error) = server.poll_outputs() {
             server.last_error = Some(crate::manager::problem(
                 wlr_control::protocol::ProblemCode::InternalError,

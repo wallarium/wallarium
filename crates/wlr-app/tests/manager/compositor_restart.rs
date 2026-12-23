@@ -6,7 +6,7 @@
 use super::*;
 use group_runtime::transitions::seam;
 use output_registry::server_tests::played::{
-    display_answers, display_answers_noticed, no_display, report as watch, report_later,
+    display_answers, no_display, report as watch, report_later,
 };
 use wlr_control::protocol::{Event, ProblemCode, Stage as WireStage, TransactionPhase};
 use wlr_platform::{OutputsSnapshot, WatchedOutputs};
@@ -177,9 +177,8 @@ fn start_while_the_compositor_is_away_waits_for_it() {
     assert_eq!(starts(server, due), ["A"]);
 }
 
-/// Queues `request` as a client does and runs the manager loop until the
-/// watch asks `stop` to end it.
-fn run_loop(server: &mut Server, request: Request, stop: &wlr_platform::StopToken) {
+/// Queues `request` as a client does and runs a few passes of the manager loop.
+fn run_loop(server: &mut Server, request: Request) {
     let (queue, requests) = std::sync::mpsc::sync_channel(1);
     let receiver = ControlReceiver {
         receiver: requests,
@@ -217,8 +216,20 @@ fn run_loop(server: &mut Server, request: Request, stop: &wlr_platform::StopToke
     };
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(server)));
     let mut publisher = control::Publisher::new(hub);
-    let passes = std::sync::atomic::AtomicU64::new(0);
-    event_loop::run(server, &mut inputs, &mut publisher, stop, &passes).unwrap();
+    let stop = wlr_platform::StopToken::default();
+    let passes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (counted, ended) = (std::sync::Arc::clone(&passes), stop.clone());
+    let waker = server.waker.clone();
+    let watchdog = thread::spawn(move || {
+        while counted.load(std::sync::atomic::Ordering::Relaxed) < 4 {
+            waker.wake();
+            thread::sleep(Duration::from_millis(2));
+        }
+        ended.stop();
+        waker.wake();
+    });
+    event_loop::run(server, &mut inputs, &mut publisher, &stop, &passes).unwrap();
+    watchdog.join().unwrap();
     client.join().unwrap();
 }
 
@@ -228,22 +239,12 @@ fn run_loop(server: &mut Server, request: Request, stop: &wlr_platform::StopToke
 fn a_command_does_not_overtake_the_end_of_the_session() {
     let mut fixture = desk_of(&["A", "B"]);
     let server = &mut fixture.server;
-    let stop = wlr_platform::StopToken::default();
-    // The first pass reads the end. The loop ends at the next look at either
-    // watch, that of the next session or, if the command came first, the old.
-    let (seen, mut looks) = (stop.clone(), 0);
-    report_later(server, WatchedOutputs::SessionOver, move || {
-        looks += 1;
-        if looks == 2 {
-            seen.stop();
-        }
-    });
-    let seen = stop.clone();
-    display_answers_noticed(server, move || seen.stop());
+    report_later(server, WatchedOutputs::SessionOver);
+    display_answers(server, OutputsSnapshot::default());
     let request = Request::Start {
         outputs: outputs(Some("A")),
     };
-    run_loop(server, request, &stop);
+    run_loop(server, request);
     assert_eq!(failures(server), []);
     assert!(server.rejections.owes("A"));
     assert!(!server.launches_wait_for_display());
