@@ -572,6 +572,39 @@ fn sound_layers_carry_their_state_and_share_volume_with_its_program() {
     assert!(plan.apply(&outcome, exists(&plan)).is_err());
 }
 
+/// Decision `scene/one-rule-of-object-presence`: the sound loader has no sound below a hidden
+/// object, so there is nothing to warn about and nothing that plays.
+#[test]
+fn a_sound_with_a_hidden_ancestor_is_neither_deferred_nor_playing() {
+    let sound = |id: u64, parent: u64| json!({"id":id,"parent":parent,"sound":["a.mp3","b.mp3"]});
+    let fixture = Fixture::new(json!([
+        {"id":1,"image":"models/plain.json","visible":false,
+         "alpha":{"value":1.0,"script":IDENTITY}},
+        {"id":2,"image":"models/plain.json"},
+        sound(11, 1),
+        sound(12, 2),
+        {"id":13,"sound":["a.mp3","b.mp3"],"visible":false},
+    ]));
+    let plan = fixture.plan().unwrap().unwrap();
+    assert_eq!(
+        plan.deferred_sounds(),
+        [(12, crate::SoundDeferral::Playlist)]
+    );
+    let setup = plan.setup(0);
+    let states: Vec<_> = setup.layers[2..]
+        .iter()
+        .map(|layer| layer.sound.unwrap().state)
+        .collect();
+    assert_eq!(
+        states,
+        [
+            SoundPlayState::Stopped,
+            SoundPlayState::Playing,
+            SoundPlayState::Stopped
+        ]
+    );
+}
+
 #[test]
 fn template_created_layers_clone_the_authored_object_without_its_scripts() {
     // Decision `particles/initial-layer-config-clone`: createLayer(getInitialLayerConfig(layer)).
