@@ -199,6 +199,8 @@ impl Paint {
 struct Pool {
     free: Vec<Vec<u8>>,
     gpu_free: Vec<u32>,
+    /// The browser draws into CPU buffers (`OnPaint`), not only captures.
+    paints_cpu: bool,
     gpu_extent: Option<[u32; 2]>,
     pending: Option<Paint>,
     held: Option<Paint>,
@@ -224,11 +226,15 @@ impl Pool {
 
     fn recycle(&mut self, pixels: Pixels) {
         match pixels {
-            Pixels::Cpu(buffer) => self.free.push(buffer),
+            // A capture is the only CPU frame of a browser that draws GPU frames;
+            // its buffer stays as a credit, without the memory of a whole frame.
+            Pixels::Cpu(buffer) => {
+                self.free
+                    .push(if self.paints_cpu { buffer } else { Vec::new() })
+            }
             Pixels::Gpu(gpu) => {
                 self.gpu_free.push(gpu.slot);
-                // Only captures use CPU buffers from here on. The buffers stay as
-                // credits; their memory, a whole frame each, goes.
+                self.paints_cpu = false;
                 self.free.fill_with(Vec::new);
             }
         }
@@ -1615,7 +1621,9 @@ unsafe extern "C" fn capture_result(
             return;
         }
         // The browser cannot read its own surface, as when its GPU process keeps
-        // ending: shared memory with Vulkan may still work.
+        // ending: shared memory with Vulkan may still work. This holds for every
+        // capture the page waits for, also after a navigation or a new size; without
+        // the other path the same failure ends the browser for good.
         if success == 0
             && let Some(capture) = &view.process.gpu_capture
         {
@@ -1835,6 +1843,7 @@ unsafe extern "C" fn on_paint(
             } else {
                 &mut pool.pending
             };
+            pool.paints_cpu = true;
             let mut bytes = match pool.free.pop() {
                 Some(bytes) => bytes,
                 None if target
@@ -2550,6 +2559,8 @@ pub(crate) fn run() -> Result<(), WebError> {
     } else {
         None
     };
+    #[cfg(target_env = "gnu")]
+    crate::cef_gpu::return_driver_heap(&arguments);
     let outcome = run_cef(&arguments, abi_only, browser_process);
     if let Err(error) = &outcome {
         super::diagnostic::report_exit_error(diagnostics, error);
@@ -3074,6 +3085,7 @@ fn build_view(
             } else {
                 Vec::new()
             },
+            paints_cpu: false,
             gpu_extent: None,
             pending: None,
             held: None,
@@ -6474,6 +6486,7 @@ mod tests {
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 gpu_free: (0..cef_gpu_frames::SLOTS).rev().collect(),
+                paints_cpu: false,
                 gpu_extent: None,
                 pending: None,
                 held: None,

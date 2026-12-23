@@ -66,17 +66,6 @@ pub(crate) enum Angle {
 }
 
 impl Angle {
-    /// GL where it is measured to cost less, NVIDIA's own driver, and only with its
-    /// EGL installed: a missing or unusable library leaves Vulkan, not a refusal.
-    fn choose(layout: &Layout, nvidia: bool) -> Self {
-        let installed = |library| matches!(find_library(layout, library), Ok(Some(_)));
-        if nvidia && installed("libEGL.so.1") && installed(NVIDIA_EGL) {
-            Self::Gl
-        } else {
-            Self::Vulkan
-        }
-    }
-
     /// The interface of a DMA-BUF launch, by its flags; `None` for another launch.
     pub(crate) fn of_launch(arguments: &[String]) -> Option<Self> {
         let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
@@ -88,6 +77,19 @@ impl Angle {
             }
         })
     }
+}
+
+/// NVIDIA's EGL library for ANGLE on GL, where that is measured to cost less: on
+/// NVIDIA's own driver. The path is the resolved one, as for the Vulkan driver: a link
+/// through `/etc/alternatives` leads nowhere in the sandbox. A missing or unusable
+/// library leaves Vulkan, not a refusal.
+fn nvidia_egl(layout: &Layout, nvidia: bool) -> Option<PathBuf> {
+    let find = |library| find_library(layout, library).ok().flatten();
+    if !nvidia {
+        return None;
+    }
+    find("libEGL.so.1")?;
+    Some(find(NVIDIA_EGL)?.target)
 }
 
 /// The one browser launch profile, chosen from whether the DMA-BUF frame path is
@@ -253,7 +255,6 @@ pub(crate) struct Hardware {
     /// Name of the device on the PCI bus; `None` for a GPU that is not on it.
     pci_address: Option<String>,
     nvidia: Option<nvidia::Nvidia>,
-    angle: Angle,
     description: String,
 }
 impl Hardware {
@@ -334,7 +335,14 @@ impl Hardware {
             &node.parent,
             node.pci.as_ref().map(|pci| pci.address.as_str()),
         )?;
-        let angle = Angle::choose(layout, nvidia.is_some());
+        let egl = nvidia_egl(layout, nvidia.is_some());
+        let egl_vendor = egl.map(|library| {
+            let vendor = serde_json::json!({
+                "file_format_version": "1.0.0",
+                "ICD": { "library_path": library },
+            });
+            sealed(c"wlr-egl-vendor", vendor.to_string().as_bytes())
+        });
         let pci = display_pci(&node).map_or_else(|_| "non-PCI".to_owned(), |pci| pci.to_string());
         let description = format!(
             "{} {pci} ICD {} driver {} loader {}",
@@ -347,24 +355,13 @@ impl Hardware {
             render,
             sysfs,
             icd,
-            egl_vendor: match angle {
-                Angle::Gl => Some(sealed(
-                    c"wlr-egl-vendor",
-                    &serde_json::to_vec(&serde_json::json!({
-                        "file_format_version": "1.0.0",
-                        "ICD": { "library_path": NVIDIA_EGL },
-                    }))
-                    .map_err(|_| unavailable("serialize private EGL vendor"))?,
-                )?),
-                Angle::Vulkan => None,
-            },
+            egl_vendor: egl_vendor.transpose()?,
             loader: loader.file,
             identity,
             sysfs_parent: node.parent,
             sysfs_render: node.render,
             pci_address: node.pci.map(|pci| pci.address),
             nvidia,
-            angle,
             description,
         })
     }
@@ -374,7 +371,11 @@ impl Hardware {
     }
     /// The interface ANGLE uses on the DMA-BUF frame path of this GPU.
     pub(crate) fn angle(&self) -> Angle {
-        self.angle
+        if self.egl_vendor.is_some() {
+            Angle::Gl
+        } else {
+            Angle::Vulkan
+        }
     }
     /// The render node the browser is confined to.
     pub(crate) fn render_node(&self) -> PathBuf {
@@ -415,7 +416,7 @@ impl Hardware {
             .arg(&self.sysfs_render)
             .arg(Path::new("/sys/class/drm").join(self.identity.name()));
         // Other drivers were measured without it and keep Chromium's view of them.
-        if self.angle == Angle::Gl
+        if self.angle() == Angle::Gl
             && let Some(address) = &self.pci_address
         {
             list_on_pci_bus(command, &self.sysfs_parent, address);
@@ -454,23 +455,44 @@ fn list_on_pci_bus(command: &mut Command, device: &Path, address: &str) {
         .arg(Path::new(PCI_DEVICES).join(address));
 }
 
-/// glibc's heap for the GPU driver; the browser's own memory is in its allocator.
-/// Drivers compile shaders at startup, and glibc keeps what they freed: a fixed
-/// threshold and one arena give it back (decision `web/angle-gl-on-nvidia`).
-const DRIVER_HEAP: [(&str, &str); 3] = [
-    ("MALLOC_MMAP_THRESHOLD_", "131072"),
-    ("MALLOC_TRIM_THRESHOLD_", "131072"),
-    ("MALLOC_ARENA_MAX", "1"),
-];
+/// Makes glibc return the heap the GPU driver frees: it compiles shaders at startup and
+/// leaves tens of megabytes behind. Called in the zygote that only the GPU process is
+/// forked from; the environment would reach the page processes too, whose memory grows
+/// with these settings. Only for ANGLE on GL, where it was measured.
+#[cfg(target_env = "gnu")]
+#[allow(unsafe_code, reason = "sets glibc's allocator parameters")]
+pub(crate) fn return_driver_heap(arguments: &[String]) {
+    const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+    unsafe extern "C" {
+        fn mallopt(parameter: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    if !forks_gpu_process(arguments) || std::env::var_os(EGL_VENDOR_ENV).is_none() {
+        return;
+    }
+    for (parameter, value) in [
+        (M_MMAP_THRESHOLD, 128 * 1024),
+        (M_TRIM_THRESHOLD, 128 * 1024),
+        (M_ARENA_MAX, 1),
+    ] {
+        // SAFETY: glibc documents these parameters; the process has one thread yet.
+        unsafe { mallopt(parameter, value) };
+    }
+}
+
+/// Chromium forks the GPU process from its zygote without a sandbox of its own, and the
+/// page processes from the other one.
+fn forks_gpu_process(arguments: &[String]) -> bool {
+    let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
+    has("--type=zygote") && has("--no-zygote-sandbox")
+}
 
 /// The hardware profile's loader confinement: only the retained private ICD, no
 /// implicit (host) layers, and the expected node identity for the helper guard.
 /// Layers such as MESA device_select or anti_lag are not needed: the loader sees
 /// one ICD and the sandbox one render node, so there is nothing to select.
 fn hardware_environment(command: &mut Command, identity: NodeIdentity) {
-    for (name, value) in DRIVER_HEAP {
-        command.args(["--setenv", name, value]);
-    }
     command
         .args([
             "--setenv",

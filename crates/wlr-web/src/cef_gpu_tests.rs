@@ -537,15 +537,6 @@ fn hardware_loader_sees_only_the_private_icd_without_host_layers() {
         args,
         [
             "--setenv",
-            "MALLOC_MMAP_THRESHOLD_",
-            "131072",
-            "--setenv",
-            "MALLOC_TRIM_THRESHOLD_",
-            "131072",
-            "--setenv",
-            "MALLOC_ARENA_MAX",
-            "1",
-            "--setenv",
             "VK_DRIVER_FILES",
             "/wlr-gpu/icd.json",
             "--setenv",
@@ -906,13 +897,43 @@ fn angle_uses_gl_only_on_nvidia_with_its_egl_installed() {
     let fixture = Fixture::new();
     let egl = fixture.libraries.join("libEGL.so.1");
     let vendor = fixture.libraries.join("libEGL_nvidia.so.0");
-    let choose = |nvidia| Angle::choose(&fixture.layout(), nvidia);
-    assert_eq!(choose(true), Angle::Vulkan, "no EGL");
+    let choose = |nvidia| nvidia_egl(&fixture.layout(), nvidia);
+    assert_eq!(choose(true), None, "no EGL");
     std::fs::write(&egl, elf(true)).unwrap();
-    assert_eq!(choose(true), Angle::Vulkan, "no EGL of the driver");
+    assert_eq!(choose(true), None, "no EGL of the driver");
     std::fs::write(&vendor, elf(true)).unwrap();
-    assert_eq!(choose(true), Angle::Gl);
-    assert_eq!(choose(false), Angle::Vulkan, "another driver");
+    assert_eq!(choose(true), Some(vendor.canonicalize().unwrap()));
+    assert_eq!(choose(false), None, "another driver");
     std::fs::write(&vendor, b"not an object").unwrap();
-    assert_eq!(choose(true), Angle::Vulkan, "an unusable library");
+    assert_eq!(choose(true), None, "an unusable library");
+}
+
+/// Debian links the library through `/etc/alternatives`, which the sandbox lacks.
+#[test]
+fn the_egl_vendor_names_the_library_behind_alternatives() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.libraries.join("libEGL.so.1"), elf(true)).unwrap();
+    let current = fixture.libraries.join("nvidia/current");
+    std::fs::create_dir_all(&current).unwrap();
+    let library = current.join("libEGL_nvidia.so.550.163.01");
+    std::fs::write(&library, elf(true)).unwrap();
+    let alternatives = fixture.root.join("etc/alternatives");
+    std::fs::create_dir_all(&alternatives).unwrap();
+    let alternative = alternatives.join("glx--libEGL_nvidia.so.0");
+    symlink(&library, &alternative).unwrap();
+    symlink(&alternative, fixture.libraries.join("libEGL_nvidia.so.0")).unwrap();
+    assert_eq!(
+        nvidia_egl(&fixture.layout(), true),
+        Some(library.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn only_the_zygote_of_the_gpu_process_changes_its_heap() {
+    assert!(forks_gpu_process(&args(&[
+        "--type=zygote",
+        "--no-zygote-sandbox"
+    ])));
+    assert!(!forks_gpu_process(&args(&["--type=zygote"])));
+    assert!(!forks_gpu_process(&args(&["--no-zygote-sandbox"])));
 }

@@ -1259,7 +1259,11 @@ impl FrameReceiver {
                 "paint canvas lease owner/epoch/base mismatch",
             ));
         }
-        if let PaintStorage::Cpu(bytes) = storage {
+        // Without GPU frames the next CPU frame reuses the canvas. Among GPU frames
+        // only one that later patches build on does; a capture gives its memory back.
+        if let PaintStorage::Cpu(bytes) = storage
+            && (lease.patch_base || self.gpu_slots.is_none())
+        {
             self.canvas = Some(bytes);
         }
         self.base = lease.patch_base.then_some(lease.id);
