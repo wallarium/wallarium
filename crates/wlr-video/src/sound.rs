@@ -687,7 +687,14 @@ impl PreparedSceneSound {
                 "prepared sounds already activated/retired",
             ));
         }
-        let playback = RecoveringPlayback::new_grouped(options, group)?;
+        let playback = RecoveringPlayback::new_grouped(
+            options,
+            group,
+            crate::recovery::Stream {
+                buffer: wlr_audio::BufferRequest::default(),
+                underrun: wlr_audio::UnderrunPolicy::Retire,
+            },
+        )?;
         Ok(SceneSoundSession {
             sounds: self.sounds.take().expect("validated prepared sounds"),
             playback,

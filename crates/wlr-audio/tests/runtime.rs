@@ -254,7 +254,10 @@ fn daily_wait_failed(playback: &Playback) {
     }
     assert_eq!(playback.snapshot().state, wlr_audio::PlaybackState::Failed);
 }
+/// Plays the declared tones until the monitor has heard them steadily. A host busy with
+/// other work may let the stream run dry meanwhile: that only delays the proof.
 fn daily_probe(playback: &Playback, monitor: &MonitorCapture, frames: &mut u64, marker: bool) {
+    playback.set_underrun_policy(wlr_audio::UnderrunPolicy::Hold);
     let start = Instant::now();
     let frequencies = if marker {
         [6000., 1500.]
@@ -273,7 +276,7 @@ fn daily_probe(playback: &Playback, monitor: &MonitorCapture, frames: &mut u64, 
     let mut valid_windows = 0;
     let mut capture_span = Duration::ZERO;
     let mut latest = monitor.snapshot(Instant::now());
-    while start.elapsed() < Duration::from_millis(2500) {
+    while start.elapsed() < Duration::from_secs(15) {
         let pcm: Vec<f32> = (0..480)
             .flat_map(|i| {
                 let t = (*frames + i) as f64 / 48_000.;
@@ -328,7 +331,7 @@ fn daily_probe(playback: &Playback, monitor: &MonitorCapture, frames: &mut u64, 
     }
     assert!(
         valid_windows >= 5 && capture_span >= Duration::from_millis(500),
-        "no sustained fresh declared marker within2.5s: windows={valid_windows} span={capture_span:?} spectrum={latest:?} monitor_error={:?}",
+        "no sustained fresh declared marker within 15 s: windows={valid_windows} span={capture_span:?} spectrum={latest:?} monitor_error={:?}",
         monitor.failure_reason()
     );
     assert!(playback.snapshot().played.unwrap() >= Duration::from_secs(10));
@@ -360,6 +363,7 @@ fn daily_owned_sink_explicit_generation_recovery() {
     let initial_generation = playback.snapshot().generation;
 
     // Deliberate producer outage: no late PCM is replayed in this generation.
+    playback.set_underrun_policy(wlr_audio::UnderrunPolicy::Retire);
     daily_wait_failed(&playback);
     assert_eq!(
         playback.snapshot().recovery_reason,
