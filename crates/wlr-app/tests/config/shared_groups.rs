@@ -9,7 +9,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::memory_dir::root().join(format!(
             "wlr-shared-config-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

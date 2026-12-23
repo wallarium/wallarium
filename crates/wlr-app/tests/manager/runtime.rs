@@ -214,7 +214,7 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::memory_dir::root().join(format!(
             "wlr-manager-runtime-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

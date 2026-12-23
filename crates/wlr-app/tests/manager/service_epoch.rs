@@ -17,7 +17,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::memory_dir::root().join(format!(
             "wlr-service-epoch-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
