@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::Value;
 
 use super::{
-    EffectPreparation, SceneLayers, array, authored_base_material, boolean, check_preparation,
-    effect_preparations, graph,
+    EffectPreparation, Presence, SceneLayers, array, authored_base_material, boolean,
+    check_preparation, effect_preparations, graph,
     imports::{BindingPlan, binding_error, read_stamped_json},
     lit_material, number, particles, pulse_legacy, reads_scene_prefix, shape, text,
     unless_interrupted, zero_area_solid,
@@ -42,14 +42,15 @@ pub(super) fn plan(
         seen: HashSet::new(),
     };
     let mut particle_plan = particles::NativePlanner::new(assets, props, options);
-    let candidates = layers.objects.iter().enumerate();
+    let planned = &layers.planned;
+    let candidates = planned.objects.iter().enumerate();
     let passes = [false, true]
         .into_iter()
-        .take(if layers.scripted { 2 } else { 1 });
+        .take(if planned.scripted { 2 } else { 1 });
     for (hidden_pass, (index, authored)) in
         passes.flat_map(|hidden| candidates.clone().map(move |item| (hidden, item)))
     {
-        let object = layers.world.get(layers.objects, index);
+        let object = planned.world.get(planned.objects, index);
         let is_shape = shape::is_object(authored);
         let model_name = (!is_shape)
             .then(|| object.get("image").and_then(Value::as_str))
@@ -62,13 +63,15 @@ pub(super) fn plan(
             continue;
         }
         check_preparation(Some(options), name)?;
-        let offscreen = layers.graph.offscreen(index);
-        let hidden = !offscreen
-            && (!boolean(object.get("visible"), true, props, name).unwrap_or(false)
-                || layers.groups.hidden_with_group(index));
+        let offscreen = planned.graph.offscreen(index);
+        // The loader reports a visibility that cannot be resolved.
+        let hidden = match planned.presence(index, props, name) {
+            Ok(Presence::Shown) => false,
+            Ok(Presence::Deferred) => true,
+            Ok(Presence::Absent) | Err(_) => continue,
+        };
         if let Some(particle) = particle {
-            // The loader skips hidden particle layers.
-            if !hidden && !hidden_pass {
+            if !hidden_pass {
                 for comparison in particle_plan.layer(object, particle)? {
                     if !plan.push_compare(Box::new(comparison)) {
                         return Ok(plan);
@@ -78,7 +81,7 @@ pub(super) fn plan(
             continue;
         }
         if hidden != hidden_pass
-            || (hidden && model_name.is_none() && !(is_shape && layers.graph.is_referenced(index)))
+            || (hidden && model_name.is_none() && !(is_shape && planned.graph.is_referenced(index)))
         {
             continue;
         }

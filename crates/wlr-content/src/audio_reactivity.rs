@@ -13,6 +13,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::scene::ScenePart;
 use crate::shader::input::{image_instance_for_scan, layered_combos};
 use crate::{ContentError, Limits, ProjectKind, ResolvedProject, assets::Assets};
 
@@ -85,7 +86,7 @@ impl AudioReactivity {
 
 /// Decides whether `resolved` reads the sound spectrum (module docs).
 ///
-/// Scene: a shader of an image, effect or particle material with an active
+/// Scene, on the objects that take part in it: a shader of an image, effect or particle material with an active
 /// spectrum uniform, a particle emitter with `audioprocessingmode` other than
 /// 0, or a script calling `registerAudioBuffers`. Web: the project flag or the
 /// listener call in the entry page or the scripts it references. Video: never.
@@ -120,7 +121,7 @@ pub fn audio_reactivity(
                 assets: &assets,
                 reads: 0,
             };
-            Ok(walk.scene(project.file(), project.properties())?.map_or(
+            Ok(walk.scene(resolved, assets_dir)?.map_or(
                 AudioReactivity::NotReactive("the scene reads no sound spectrum"),
                 AudioReactivity::Reactive,
             ))
@@ -159,7 +160,12 @@ impl SceneWalk<'_> {
         Ok(())
     }
 
-    fn scene(&mut self, name: &str, props: &Value) -> Result<Option<AudioReader>, ContentError> {
+    fn scene(
+        &mut self,
+        resolved: &ResolvedProject,
+        assets_dir: Option<&Path>,
+    ) -> Result<Option<AudioReader>, ContentError> {
+        let (name, props) = (resolved.project().file(), resolved.project().properties());
         let data = self.json(name)?;
         let objects = data
             .get("objects")
@@ -178,39 +184,39 @@ impl SceneWalk<'_> {
         {
             return Ok(Some(AudioReader::Script));
         }
-        for object in objects {
-            if let Some(model) = object.get("image").and_then(Value::as_str) {
-                let instance_combos = image_instance_for_scan(object, name)
-                    .and_then(|instance| instance.get("combos"));
-                let model = self.json(model)?;
-                if let Some(material) = model.get("material").and_then(Value::as_str)
-                    && let Some(reader) = self.material(material, |pass| {
-                        layered_combos(pass.get("combos"), instance_combos)
-                            .get(AUDIO_COMBO)
-                            .copied()
-                            .and_then(authored_combo_value)
-                    })?
-                {
-                    return Ok(Some(reader));
-                }
-            }
-            if let Some(particle) = object.get("particle").and_then(Value::as_str)
-                && let Some(reader) = self.particle(particle, props, 0)?
+        let scripts = crate::SceneScriptPlan::read(resolved, assets_dir)?;
+        crate::scene::find_in_scene(resolved, self.assets, scripts.as_ref(), |part| match part {
+            ScenePart::Object(object) => self.object(object, name, props),
+            ScenePart::Effect(effect) => self.effect(effect),
+        })
+    }
+
+    /// The image or the particles of an object.
+    fn object(
+        &mut self,
+        object: &Value,
+        scene: &str,
+        props: &Value,
+    ) -> Result<Option<AudioReader>, ContentError> {
+        if let Some(model) = object.get("image").and_then(Value::as_str) {
+            let instance_combos =
+                image_instance_for_scan(object, scene).and_then(|instance| instance.get("combos"));
+            let model = self.json(model)?;
+            if let Some(material) = model.get("material").and_then(Value::as_str)
+                && let Some(reader) = self.material(material, |pass| {
+                    layered_combos(pass.get("combos"), instance_combos)
+                        .get(AUDIO_COMBO)
+                        .copied()
+                        .and_then(authored_combo_value)
+                })?
             {
                 return Ok(Some(reader));
             }
-            for effect in object
-                .get("effects")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(reader) = self.effect(effect)? {
-                    return Ok(Some(reader));
-                }
-            }
         }
-        Ok(None)
+        match object.get("particle").and_then(Value::as_str) {
+            Some(particle) => self.particle(particle, props, 0),
+            None => Ok(None),
+        }
     }
 
     /// An effect instance: its file's passes, each with the instance combos

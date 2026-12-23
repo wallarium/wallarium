@@ -120,7 +120,11 @@ fn scene_pointer_capability_distinguishes_parallax_plain_and_unreadable_content(
         SharedSupport::Unsupported { code, .. } if code == "pointer"
     ));
 
-    std::fs::write(&scene_file, br#"{"objects":[]}"#).unwrap();
+    std::fs::write(
+        &scene_file,
+        br#"{"general":{"orthogonalprojection":{"width":8,"height":8}},"objects":[]}"#,
+    )
+    .unwrap();
     let capabilities = inspect_scene();
     assert_eq!(
         capabilities.pointer,
@@ -130,12 +134,34 @@ fn scene_pointer_capability_distinguishes_parallax_plain_and_unreadable_content(
     );
     assert_eq!(capabilities.shared, SharedSupport::Supported {});
 
+    // The plan of the manager keeps such a scene separate, and so does this answer.
     std::fs::remove_file(&scene_file).unwrap();
+    let capabilities = inspect_scene();
     assert!(matches!(
-        inspect_scene().pointer,
+        capabilities.pointer,
         Support::Unsupported { reason }
             if reason.contains("pointer analysis failed:") && reason.contains("scene.json")
     ));
+    assert!(matches!(
+        capabilities.shared,
+        SharedSupport::Unsupported { code, reason }
+            if code == "unsupported-kind" && reason.contains("scene.json")
+    ));
+}
+
+#[test]
+fn a_scene_with_a_hidden_unreadable_layer_can_be_shared() {
+    use wlr_control::protocol::SharedSupport;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/scenes/layered-anchors");
+    let capabilities = inspect_project(&root).unwrap().capabilities;
+    assert_eq!(
+        capabilities.pointer,
+        Support::Unsupported {
+            reason: "the scene does not read pointer input".into(),
+        }
+    );
+    assert_eq!(capabilities.shared, SharedSupport::Supported {});
 }
 
 #[test]
@@ -352,6 +378,11 @@ fn shared_capability_comes_from_the_group_content_check() {
         ("web", "index.html"),
     ] {
         let project = Project::new(json!({"type":kind,"file":file}));
+        std::fs::write(
+            project.0.join("scene.json"),
+            br#"{"general":{"orthogonalprojection":{"width":8,"height":8}},"objects":[]}"#,
+        )
+        .unwrap();
         let result = inspect_project(&project.0).unwrap();
         assert_eq!(
             result.capabilities.shared,
@@ -400,12 +431,17 @@ fn audio_reactive_capability_follows_the_static_analysis() {
     let scene = Project::new(json!({"type":"scene","file":"scene.json"}));
     std::fs::write(
         scene.0.join("scene.json"),
-        r#"{"objects":[{"name":"t","origin":{"value":"0 0 0",
+        r#"{"general":{"orthogonalprojection":{"width":8,"height":8}},
+            "objects":[{"name":"t","origin":{"value":"0 0 0",
             "script":"export function update(v){engine.registerAudioBuffers(16);return v;}"}}]}"#,
     )
     .unwrap();
     assert_eq!(reactive(&scene), json!({"type":"supported"}));
-    std::fs::write(scene.0.join("scene.json"), r#"{"objects":[]}"#).unwrap();
+    std::fs::write(
+        scene.0.join("scene.json"),
+        r#"{"general":{"orthogonalprojection":{"width":8,"height":8}},"objects":[]}"#,
+    )
+    .unwrap();
     assert_eq!(
         reactive(&scene),
         json!({"type":"unsupported","reason":"the scene reads no sound spectrum"})
