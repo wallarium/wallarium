@@ -36,6 +36,8 @@ serde_json.workspace = true
 tempfile.workspace = true
 wlr-content.workspace = true
 wlr-shader-worker.workspace = true
+# The queue lock is tested on the noop backend: a device and surface without a GPU.
+wgpu = { workspace = true, features = ["noop"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["mm"] }

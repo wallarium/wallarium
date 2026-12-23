@@ -214,9 +214,16 @@ the rest. linux-wallpaperengine opens black_clock faster, but costs more on near
 - **black_clock appears later** than in linux-wallpaperengine: 1.0 s against 0.7 s.
 - **niri works slightly harder** with Wallarium than with Waywallen on Abstract Landscape: 4.2 % of a core against 3.5–3.9 %.
 
-**What is drawn differently.** linux-wallpaperengine shows a black screen for Hexagon New, puts the Knight clock at the bottom
-instead of the top and does not run the colour cycle of Abstract Landscape, so it does less work there. It redraws the 30 fps
-video 60 times a second, which is extra work. The video in all three matches the file.
+**linux-wallpaperengine draws both scenes incorrectly**, so its numbers there are for less work:
+
+- **Abstract Landscape** keeps one colour. The scene is made to cycle through all of them, which changes the whole picture all the
+  time; in linux-wallpaperengine only a few highlights and specks of dust move, about 1 % of the pixels.
+- **Knight** has no readable clock: it is drawn tiny at the bottom, lost among the flowers, instead of at the top.
+- **Hexagon New** is a black screen.
+
+Even so, on a real monitor Wallarium runs these scenes with less than two thirds of its memory, about a tenth of its CPU load and no
+more power. linux-wallpaperengine also redraws the 30 fps video 60 times a second, which is extra work. The video in all three
+matches the file.
 
 **Two monitors** were tested on virtual outputs only: no real second screen was driven, so take those numbers as a guide.
 Scenes still added the least power in Wallarium.

@@ -267,6 +267,30 @@ class ArchCheckTests(unittest.TestCase):
             """)
         self.assert_clean()
 
+    def test_gpu_queue_is_reached_only_through_its_owner(self):
+        for call in (
+            "buffer.slice(..).map_async(mode, done)", "wgpu::Buffer::map_async(&buffer, mode, .., done)",
+            "device.raw_device().get_device_queue(0, 0)", "hal.raw_queue()",
+            "device.queue_submit(queue, &work, fence)", "device.queue_submit2(queue, &work, fence)",
+            "swapchain.queue_present(queue, &info)", "device.device_wait_idle()",
+        ):
+            with self.subTest(call=call):
+                self.write(CONFIG, DEPS)
+                self.write(RUN, f"fn run() {{\n    {call};\n}}\n")
+                self.assert_violation(f"{RUN}:2: gpu-queue:")
+                self.write(CONFIG, DEPS + self.exception(check="gpu-queue"))
+                self.assert_clean()
+
+    def test_gpu_queue_ignores_tests_text_and_other_names(self):
+        self.write(RUN, """
+            // buffer.map_async(
+            const EXAMPLE: &str = "queue_submit(";
+            fn run() { queue.submit([]); stats.queue_wait_count(); }
+            #[cfg(test)]
+            mod tests { fn t() { buffer.map_async(mode, done); } }
+        """)
+        self.assert_clean()
+
     def test_sleep_without_exception(self):
         for source, line in (
             ("fn run() { std::thread::sleep(d); }", 1),

@@ -1,0 +1,69 @@
+[
+ {
+  "version": 11,
+  "assignments": [
+   {
+    "output": "Virtual-0",
+    "project": "/wallpapers/clock",
+    "fps": 24
+   },
+   {
+    "output": "Virtual-1",
+    "project": "/wallpapers/clock",
+    "fps": 24
+   }
+  ]
+ },
+ {
+  "version": 11,
+  "assignments": [
+   {
+    "output": "Virtual-0",
+    "project": "/wallpapers/clock",
+    "fps": 30,
+    "assets": "/assets"
+   }
+  ]
+ },
+ {
+  "version": 11,
+  "assignments": [
+   {
+    "output": "Virtual-0",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   },
+   {
+    "output": "Virtual-1",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   }
+  ],
+  "manager": {
+   "shared_processes": true
+  }
+ },
+ {
+  "version": 11,
+  "assignments": [
+   {
+    "output": "Virtual-0",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   },
+   {
+    "output": "Virtual-1",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   },
+   {
+    "output": "Unplugged-0",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   }
+  ],
+  "manager": {
+   "shared_processes": false
+  }
+ }
+]

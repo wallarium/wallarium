@@ -1661,11 +1661,8 @@ mod gpu {
             callback_jitter: Duration::ZERO,
             size: PhysicalSize { width, height },
         });
-        let sink = OutputSink::create(
-            &gpu.instance,
-            OutputTarget::Sim(SimTarget(Arc::clone(&display))),
-        )
-        .expect("offscreen sink");
+        let sink = OutputSink::create(gpu, OutputTarget::Sim(SimTarget(Arc::clone(&display))))
+            .expect("offscreen sink");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: FORMAT,
@@ -2538,11 +2535,8 @@ mod gpu {
                 callback_jitter: Duration::ZERO,
                 size: PhysicalSize { width, height },
             });
-            let sink = OutputSink::create(
-                &gpu.instance,
-                OutputTarget::Sim(SimTarget(Arc::clone(&display))),
-            )
-            .expect("simulated output sink");
+            let sink = OutputSink::create(&gpu, OutputTarget::Sim(SimTarget(Arc::clone(&display))))
+                .expect("simulated output sink");
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: FORMAT,
