@@ -126,9 +126,10 @@ Usage:
       [--duration SECONDS | --forever] [--fps FPS] [--fps-mode cap]
       [--fps-mode refresh-divisor --divisor 1..8] [--presentation-mode source|fixed]
       [--playback-rate 0.25..4]
-  wallarium manager serve|status|start|stop|apply|recover|quiesce
-      --state-dir ABSOLUTE_DIR [--config FILE] [--output OUTPUT]
-      (serve: [--intent-dir ABSOLUTE_DIR])
+  wallarium manager status|start|stop|apply|recover|pause|resume
+      [--config FILE] [--output OUTPUT] [--state-dir ABSOLUTE_DIR]
+      (finds the running service itself; manager --help lists every command)
+  wallarium manager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR]
 
 Inspect --verdict prints only the verdict JSON. Any verdict exits 0.
 Parse or preparation errors exit nonzero. Inspect --shader-worker prepares

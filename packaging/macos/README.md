@@ -149,9 +149,8 @@ Manager на macOS — обычный `manager serve` без owned-режима 
 Support/wallarium/manager`. Так manager после падения стартует чисто: на macOS
 нет службы, которая доказала бы, что процессы упавшего manager'а завершились, а его
 worker'ы останавливаются сами, увидев выход родителя. Отсюда и ограничения: Shared
-закрыт (нужен owned-режим), состояние до падения не восстанавливается. Окно выбора находит
-manager по ссылке `$TMPDIR/wallarium/manager.sock`. CLI manager'а требует
-`--state-dir`: текущий каталог — единственный в `$TMPDIR/wallarium-store/`.
+закрыт (нужен owned-режим), состояние до падения не восстанавливается. Окно выбора и команды
+`wallarium manager …` находят manager по ссылке `$TMPDIR/wallarium/manager.sock`.
 
 Что делает `install.sh` по порядку: проверка системы (macOS 14+, arm64, CLT, rustup; о
 ffmpeg — только предупреждение) → проверка прав каталогов на пути установки →
@@ -171,7 +170,7 @@ arm64 Mach-O → копия во временный каталог, `codesign --
 | LaunchAgent | `~/Library/LaunchAgents/local.wallarium.manager.plist` |
 | Лаунчер агента | `~/Applications/Wallarium/bin/wallarium-session` |
 | Состояние manager'а (на запуск) | `$TMPDIR/wallarium-store/XXXXXXXX/` (сокет `manager.sock`, `manager.json`) |
-| Ссылка для окна выбора | `$TMPDIR/wallarium/manager.sock` |
+| Ссылка для окна выбора и команд | `$TMPDIR/wallarium/manager.sock` |
 | Логи службы | `~/Library/Logs/wallarium/engine.out.log`, `engine.err.log` (прошлый запуск — `.1`) |
 | Журнал окна выбора | своего файла нет: stderr терминала, из которого оно запущено |
 | Отчёты о падениях | `~/Library/Logs/DiagnosticReports/<процесс>-*.ips` |
@@ -193,8 +192,7 @@ launchctl print "$S"                     # состояние, pid, last exit co
 launchctl kickstart -k "$S"              # перезапустить
 launchctl bootout "$S"                   # остановить до следующего входа или bootstrap
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.wallarium.manager.plist
-D=$(ls -d "$TMPDIR"/wallarium-store/*)             # каталог состояния текущего запуска
-~/Applications/Wallarium/bin/wallarium manager status --state-dir "$D"
+~/Applications/Wallarium/bin/wallarium manager status
 ```
 
 Остановку (`bootout`) manager отрабатывает как SIGTERM: гасит worker'ы и выходит; launchd
@@ -281,7 +279,7 @@ others» или «belongs to another user», исправьте права на�
    `deny` нужных операций.
 6. **Явные отказы**: тексты — в [списке выше](#7-что-в-бете-не-работает).
 7. **Manager**: после `install.sh` `launchctl print "$S"` — `state = running`; в
-   `engine.err.log` нет ошибки старта; `manager status --state-dir "$D"` отвечает;
+   `engine.err.log` нет ошибки старта; `manager status` отвечает;
    `wallarium-picker` видит экраны и включает обои; выйти и войти — обои на месте;
    `launchctl kickstart -k "$S"` — перезапуск с теми же обоями, в `$TMPDIR/wallarium-store/` новый
    каталог; `kill -9` manager'а — его worker'ы гаснут сами, launchd поднимает manager снова

@@ -156,10 +156,16 @@ fn online_events_commands_and_offline() {
     assert!(
         matches!(
             failure.kind,
-            FailureKind::Unavailable | FailureKind::NotFound
+            FailureKind::Unavailable | FailureKind::NotRunning
         ),
         "{failure:?}"
     );
+    // The first report may still be about the closed connection; the next
+    // attempt finds nobody.
+    next(&events, |e| {
+        matches!(e, LinkEvent::Offline(failure)
+            if wlr_gui::link::Offline::of(failure) == wlr_gui::link::Offline::NotRunning)
+    });
     drop(link);
     let _ = std::fs::remove_dir_all(&dir);
 }

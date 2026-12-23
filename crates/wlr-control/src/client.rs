@@ -117,6 +117,16 @@ pub enum ClientError {
     /// The socket could not be located.
     #[error(transparent)]
     Discovery(#[from] DiscoveryError),
+    /// No manager runs at this address: the socket is missing or nobody listens
+    /// on it, also after the retries. Nothing was sent.
+    #[error("no wallpaper service answers at {path:?}")]
+    NotRunning {
+        /// Socket path.
+        path: PathBuf,
+        /// What connecting reported.
+        #[source]
+        source: io::Error,
+    },
     /// Connecting failed for a reason that retrying does not fix.
     #[error("connecting to manager socket {path:?}")]
     Connect {
@@ -192,7 +202,8 @@ pub enum ClientError {
         "manager closed the connection before replying; the request may have been applied, check status"
     )]
     ClosedBeforeReply,
-    /// Retries before commit were exhausted.
+    /// Retries before commit were exhausted and a manager is there: its
+    /// absence is [`ClientError::NotRunning`].
     #[error("manager is busy or not responding ({attempts} attempts in {budget:?})")]
     Unavailable {
         /// Attempts made.
@@ -337,7 +348,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`ClientError::Discovery`] when no usable source is configured.
+    /// [`ClientError::Discovery`] when no usable source is configured. A
+    /// manager that is not running is not an error here.
     pub fn discover(state_dir: Option<&Path>, options: ClientOptions) -> Result<Self, ClientError> {
         let endpoint = discovery::discover(state_dir)?;
         Ok(Self::new(endpoint.into_path(), options))
@@ -383,7 +395,8 @@ impl Client {
     /// [`ClientError::UnsupportedProtocol`] when the handshake reveals an
     /// incompatible manager,
     /// [`ClientError::MissingCapability`] when the handshake lacks the request's
-    /// capability, [`ClientError::Unavailable`] when retries are exhausted,
+    /// capability, [`ClientError::NotRunning`] or [`ClientError::Unavailable`]
+    /// when retries are exhausted,
     /// [`ClientError::Timeout`], [`ClientError::Protocol`],
     /// [`ClientError::UseSubscribe`] for `subscribe`, and connection errors.
     pub fn begin(&self, request: Request) -> Result<Exchange, ClientError> {
@@ -496,10 +509,13 @@ impl Client {
                 Attempt::Done(value) => return Ok(value),
                 Attempt::Retry(cause) => {
                     if Instant::now() + pause > deadline {
-                        return Err(ClientError::Unavailable {
-                            attempts,
-                            budget,
-                            last: Box::new(cause),
+                        return Err(match cause {
+                            ClientError::NotRunning { .. } => cause,
+                            cause => ClientError::Unavailable {
+                                attempts,
+                                budget,
+                                last: Box::new(cause),
+                            },
                         });
                     }
                     thread::sleep(pause);

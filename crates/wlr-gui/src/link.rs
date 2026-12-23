@@ -259,8 +259,8 @@ pub struct Failure {
 /// Category of a [`Failure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureKind {
-    /// No manager socket was found.
-    NotFound,
+    /// No manager runs; nothing changed.
+    NotRunning,
     /// The manager is unreachable or busy; nothing changed.
     Unavailable,
     /// The client did not receive a reply in time; the outcome may be unknown.
@@ -298,21 +298,8 @@ impl Offline {
         if failure.code == Some(wlr_control::protocol::ErrorCode::UnsupportedProtocol) {
             return Self::OtherVersion;
         }
-        let not_running = [
-            "os error 2)",
-            "os error 111)",
-            "No such file",
-            "Connection refused",
-        ];
         match failure.kind {
-            FailureKind::NotFound => Self::NotRunning,
-            FailureKind::Unavailable | FailureKind::TimedOut
-                if not_running
-                    .iter()
-                    .any(|needle| failure.message.contains(needle)) =>
-            {
-                Self::NotRunning
-            }
+            FailureKind::NotRunning => Self::NotRunning,
             _ => Self::Lost,
         }
     }
@@ -331,10 +318,10 @@ impl From<ClientError> for Failure {
     fn from(error: ClientError) -> Self {
         let message = error_chain(&error);
         let (kind, code) = match &error {
-            ClientError::Discovery(_) => (FailureKind::NotFound, None),
-            ClientError::Connect { .. } | ClientError::Unavailable { .. } => {
-                (FailureKind::Unavailable, None)
-            }
+            ClientError::NotRunning { .. } => (FailureKind::NotRunning, None),
+            ClientError::Discovery(_)
+            | ClientError::Connect { .. }
+            | ClientError::Unavailable { .. } => (FailureKind::Unavailable, None),
             ClientError::Timeout { .. } => (FailureKind::TimedOut, None),
             ClientError::Refused(body) => {
                 return Self {
@@ -921,7 +908,7 @@ fn command_worker(shared: &Shared) {
         if let Err(failure) = &result
             && matches!(
                 failure.kind,
-                FailureKind::NotFound | FailureKind::Unavailable | FailureKind::TimedOut
+                FailureKind::NotRunning | FailureKind::Unavailable | FailureKind::TimedOut
             )
         {
             shared.nudge();
@@ -1680,6 +1667,32 @@ mod tests {
         );
     }
 
+    /// «Not running» comes from the typed error alone: the same words in the
+    /// message of another failure do not make it that.
+    #[test]
+    fn the_window_says_not_running_only_for_an_absent_manager() {
+        let absent = Failure::from(ClientError::NotRunning {
+            path: PathBuf::from("manager.sock"),
+            source: io::Error::from_raw_os_error(2),
+        });
+        assert_eq!(Offline::of(&absent), Offline::NotRunning);
+        for other in [
+            ClientError::Unavailable {
+                attempts: 3,
+                budget: Duration::from_secs(2),
+                last: Box::new(ClientError::Frame(wlr_control::framing::FrameError::Io(
+                    io::Error::from_raw_os_error(2),
+                ))),
+            },
+            ClientError::Discovery(wlr_control::discovery::DiscoveryError::NotPrivate {
+                path: PathBuf::from("/run/user/1/wallarium"),
+            }),
+        ] {
+            let failure = Failure::from(other);
+            assert_eq!(Offline::of(&failure), Offline::Lost, "{failure:?}");
+        }
+    }
+
     #[test]
     fn only_a_client_timeout_maps_to_timed_out() {
         let wait = Duration::from_secs(10);
@@ -1689,7 +1702,7 @@ mod tests {
 
         let connect = Failure::from(ClientError::Connect {
             path: PathBuf::from("manager.sock"),
-            source: io::Error::from(io::ErrorKind::ConnectionRefused),
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
         });
         assert_eq!(connect.kind, FailureKind::Unavailable);
 

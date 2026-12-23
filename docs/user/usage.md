@@ -188,16 +188,18 @@ saved wallpaper choices, settings, and enabled monitors. Previous failures and t
 `desktop-policy` switch reset.
 
 ```sh
-S="$XDG_RUNTIME_DIR/wallarium/store"
-
-wallarium manager status --state-dir "$S"                    # monitors, wallpapers, state, problems
-wallarium manager pause  --state-dir "$S" --output eDP-1     # pause one monitor (repeat --output)
-wallarium manager resume --state-dir "$S" --output eDP-1
-wallarium manager stop   --state-dir "$S"                    # stop the wallpapers (assignments are kept)
-wallarium manager start  --state-dir "$S"                    # start the saved assignments again
-wallarium manager recover --state-dir "$S"                   # restart monitors that failed
-wallarium manager apply  --state-dir "$S" --config desired.json   # apply assignments from a file
+wallarium manager status                    # monitors, wallpapers, state, problems
+wallarium manager pause  --output eDP-1     # pause one monitor (repeat --output)
+wallarium manager resume --output eDP-1
+wallarium manager stop                      # stop the wallpapers (assignments are kept)
+wallarium manager start                     # start the saved assignments again
+wallarium manager recover                   # restart monitors that failed
+wallarium manager apply  --config desired.json   # apply assignments from a file
 ```
+
+The commands find the running service themselves. If it is not running, they say so and name the
+command that starts it. To address another service than the one of your session, name its state
+directory with `--state-dir`, or its socket in `WLR_CONTROL_SOCKET`.
 
 `wallarium manager --help` explains every command and the format of `desired.json`. Service
 logs: `journalctl --user -u wallarium.service`.

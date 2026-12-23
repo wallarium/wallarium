@@ -1248,3 +1248,214 @@ fn cli_refuses_malformed_protocol_2_forms_before_sending() {
     assert_eq!(fixture.status()["revision"], 0, "nothing was sent");
     fixture.stop_controller();
 }
+
+/// `wallarium manager ARGS…` as a user types it: no state directory, the
+/// session's runtime directory in the environment.
+fn typed(fixture: &Fixture, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+    fixture.isolate(&mut command).arg("manager").args(args);
+    command
+}
+
+/// The failure of a command that reached no service: exit code 1, nothing on
+/// stdout; returns stderr.
+fn reaches_no_service(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// `settings.recent.keep` from the manager a `status` command reaches.
+fn reached_keep_recent(command: &mut Command) -> serde_json::Value {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    status["settings"]["recent"]["keep"].clone()
+}
+
+/// Every client command reaches the running service without being told where
+/// it keeps its state: the manager's own answer, a result or a refusal, is on
+/// stdout.
+#[test]
+fn every_client_command_finds_the_running_service() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let assignment = serde_json::json!({"output":"CPU-1","project":project(&fixture)});
+    let config = |name: &str, value: serde_json::Value| {
+        write_json(&fixture, name, &value)
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    };
+    let apply = config(
+        "apply.json",
+        serde_json::json!({"version":DESIRED_VERSION,"assignments":[assignment]}),
+    );
+    let policy = config(
+        "policy.json",
+        serde_json::json!({"version":2,"mode":"auto"}),
+    );
+    let set_assignment = config(
+        "set-assignment.json",
+        serde_json::json!({"assignments":{"CPU-1":assignment}}),
+    );
+    let sound = config(
+        "sound.json",
+        serde_json::json!({"wallpaper":"/no/such","audio":{}}),
+    );
+    let settings = config("settings.json", serde_json::json!({}));
+    let commands: [&[&str]; 13] = [
+        &["status"],
+        &["start"],
+        &["stop"],
+        &["pause"],
+        &["resume"],
+        &["recover"],
+        &["desktop-policy", "--config", &policy],
+        &["set-settings", "--config", &settings],
+        &["set-settings", "--keep-recent", "4"],
+        &["set-wallpaper-audio", "--config", &sound],
+        &["forget-output", "--output", "CPU-9"],
+        &["apply", "--config", &apply],
+        &["set-assignment", "--config", &set_assignment],
+    ];
+    for args in commands {
+        let output = typed(&fixture, args).output().unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {output:?}"));
+        assert!(
+            output.status.success() || answer["code"].is_string(),
+            "{args:?}: {output:?}"
+        );
+    }
+    fixture.stop_controller();
+}
+
+/// Without a service a command says so and how to start it: before the first
+/// start, when nothing exists yet, and after a crash that left the link.
+#[test]
+fn a_command_without_a_service_names_the_command_that_starts_it() {
+    let fixture = Fixture::new();
+    let directory = fixture.runtime().join("wallarium");
+    let absent = reaches_no_service(&mut typed(&fixture, &["status"]));
+    assert!(!directory.exists(), "the command created nothing");
+
+    let launcher = fixture.root.join("wallarium-session");
+    let install = fixture.data_home().join("wallarium/install.json");
+    fs::write(
+        install,
+        serde_json::to_vec(&serde_json::json!({"version":wlr_host_env::INSTALL_SCHEMA,
+            "service_unit":"wallpaper.service","launcher":launcher}))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    std::os::unix::fs::symlink(
+        fixture.state().join("manager.sock"),
+        directory.join("manager.sock"),
+    )
+    .unwrap();
+    let crashed = reaches_no_service(&mut typed(&fixture, &["pause"]));
+
+    let start = if cfg!(target_os = "macos") {
+        "launchctl kickstart gui/".to_owned()
+    } else {
+        format!("Start it with: {} start\n", launcher.display())
+    };
+    for (stderr, start) in [
+        (absent, "wallarium manager serve --state-dir"),
+        (crashed, start.as_str()),
+    ] {
+        assert!(
+            stderr.contains("the wallpaper service is not running") && stderr.contains(start),
+            "{stderr}"
+        );
+    }
+}
+
+/// `--state-dir`, then `$WLR_CONTROL_SOCKET`, then the link. The first one set
+/// decides: when nobody answers there, the error names it and no other
+/// manager gets the command.
+#[test]
+fn the_first_configured_source_decides_and_is_named() {
+    let mut first = Fixture::new();
+    first.serve();
+    // Another manager of the same session, with a state directory of its own.
+    let mut second = Fixture::new();
+    std::os::unix::fs::symlink(first.runtime(), second.root.join("runtime")).unwrap();
+    second.serve();
+    for (fixture, keep) in [(&first, "1"), (&second, "2")] {
+        let set = cli(
+            fixture,
+            "set-settings",
+            &["--keep-recent".as_ref(), keep.as_ref()],
+        );
+        assert!(set.status.success(), "{set:?}");
+    }
+    let socket = second.state().join("manager.sock");
+    let status = || typed(&second, &["status"]);
+
+    // The link belongs to the first manager, also for the second's own user.
+    assert_eq!(reached_keep_recent(&mut status()), 1);
+    assert_eq!(
+        reached_keep_recent(status().env("WLR_CONTROL_SOCKET", &socket)),
+        2
+    );
+    assert_eq!(
+        reached_keep_recent(
+            status()
+                .env("WLR_CONTROL_SOCKET", &socket)
+                .arg("--state-dir")
+                .arg(first.state())
+        ),
+        1
+    );
+
+    let nowhere = first.root.join("nowhere");
+    let stderr = reaches_no_service(status().arg("--state-dir").arg(&nowhere));
+    assert!(
+        stderr.contains(&format!("--state-dir {}", nowhere.display())),
+        "{stderr}"
+    );
+    let stderr = reaches_no_service(status().env("WLR_CONTROL_SOCKET", &nowhere));
+    assert!(
+        stderr.contains(&format!("$WLR_CONTROL_SOCKET ({})", nowhere.display())),
+        "{stderr}"
+    );
+
+    // The first one leaves with its link. The second does not take the link
+    // over, so the error must not deny that it runs.
+    first.stop_controller();
+    let stderr = reaches_no_service(&mut status());
+    assert!(
+        stderr.contains("If a service still runs with a state directory of its own")
+            && stderr.contains("--state-dir"),
+        "{stderr}"
+    );
+    assert_eq!(
+        reached_keep_recent(status().arg("--state-dir").arg(second.state())),
+        2
+    );
+    second.stop_controller();
+}
+
+/// The service's own commands never look for a manager: `quiesce` from a
+/// shell must not stop whichever one the link names.
+#[test]
+fn serve_and_quiesce_require_their_state_directory() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    for action in ["serve", "quiesce"] {
+        let stderr = reaches_no_service(&mut typed(&fixture, &[action]));
+        assert!(
+            stderr.contains(&format!("manager {action} requires --state-dir")),
+            "{stderr}"
+        );
+    }
+    assert_eq!(fixture.status()["revision"], 0);
+    fixture.stop_controller();
+}

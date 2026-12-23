@@ -7,8 +7,7 @@ Start with the service log and status; they almost always say what is wrong and 
 ```sh
 journalctl --user -u wallarium.service -b          # service log of this boot
 systemctl --user status wallarium.service          # is it running?
-S="$XDG_RUNTIME_DIR/wallarium/store"
-wallarium manager status --state-dir "$S"           # per-monitor state, problems, sound, power
+wallarium manager status                           # per-monitor state, problems, sound, power
 ```
 
 The picker shows the same problems in plain words on the Monitors page, with the original message
@@ -24,7 +23,7 @@ under **Details**.
   the newer version again, or move `~/.local/state/wallarium` aside to start clean.
 - **"Recovery required" after restarting the service following a crash.** The service could not prove that every
   wallpaper process of the previous run has ended. Reboot, or make sure no `wallarium` processes are
-  left, then remove `manager.json` from the state folder (`$S`) and start the service again.
+  left, then remove `manager.json` from the [runtime state folder](configuration.md#files-and-folders) and start the service again.
 
 ## The picker says "No connection to the wallpaper service"
 

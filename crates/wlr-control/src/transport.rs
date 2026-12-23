@@ -26,8 +26,9 @@ mod imp {
 
     pub(crate) type Stream = UnixStream;
 
-    /// Connects without blocking on a full backlog. A missing socket, a socket
-    /// without a listener and a full backlog are retryable: nothing was sent.
+    /// Connects without blocking on a full backlog. A missing socket and a
+    /// socket without a listener ([`ClientError::NotRunning`]) and a full
+    /// backlog are retryable: nothing was sent.
     pub(crate) fn connect(path: &Path) -> Result<Attempt<Stream>, ClientError> {
         let failed = |source: io::Error| ClientError::Connect {
             path: path.to_owned(),
@@ -38,12 +39,15 @@ mod imp {
         let fd = socket().map_err(|errno| failed(errno.into()))?;
         match rustix::net::connect(&fd, &address) {
             Ok(()) => {}
-            Err(
-                errno @ (rustix::io::Errno::NOENT
-                | rustix::io::Errno::CONNREFUSED
-                | rustix::io::Errno::AGAIN
-                | rustix::io::Errno::INTR),
-            ) => return Ok(Attempt::Retry(failed(errno.into()))),
+            Err(errno @ (rustix::io::Errno::NOENT | rustix::io::Errno::CONNREFUSED)) => {
+                return Ok(Attempt::Retry(ClientError::NotRunning {
+                    path: path.to_owned(),
+                    source: errno.into(),
+                }));
+            }
+            Err(errno @ (rustix::io::Errno::AGAIN | rustix::io::Errno::INTR)) => {
+                return Ok(Attempt::Retry(failed(errno.into())));
+            }
             Err(errno) => return Err(failed(errno.into())),
         }
         let stream = UnixStream::from(fd);
