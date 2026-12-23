@@ -15,8 +15,8 @@ use std::{
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use wlr_control::protocol::{
     ApplyMode, Assignment, DesktopMode, Inspect, ManagerPower, ManagerSettings, OutputInfo,
-    OutputSet, PlaybackRateSupport, PropertyValue, Reply, Request, Status, Target,
-    TransactionPhase,
+    OutputSet, PlaybackRateSupport, PropertyValue, RecentWallpapers, Reply, Request, Status,
+    Target, TransactionPhase,
 };
 use wlr_gui::{
     apply_truth::{self, EarlyFailures, Feedback, Kind, Notice, Sent},
@@ -472,6 +472,8 @@ enum ManagerEdit {
     Power(ManagerPower),
     SharedProcesses(bool),
     Pointer(bool),
+    /// `manager.recent.keep`.
+    Recent(u32),
 }
 
 impl ManagerEdit {
@@ -483,6 +485,13 @@ impl ManagerEdit {
             }
             Self::Pointer(on) => {
                 settings.pointer = (!*on).then_some(false);
+            }
+            Self::Recent(keep) => {
+                let recent = RecentWallpapers {
+                    keep: (*keep != RecentWallpapers::DEFAULT_KEEP).then_some(*keep),
+                    ..settings.recent.unwrap_or_default()
+                };
+                settings.recent = (recent != RecentWallpapers::default()).then_some(recent);
             }
         }
     }
@@ -502,8 +511,14 @@ impl ManagerEdit {
             }
             Self::SharedProcesses(on) => *on == settings.shared_processes_or_default(),
             Self::Pointer(on) => *on == settings.pointer_or_default(),
+            Self::Recent(keep) => *keep == recent_keep(settings),
         }
     }
+}
+
+/// How many recent wallpapers `settings` keep ready.
+fn recent_keep(settings: &ManagerSettings) -> u32 {
+    settings.recent.unwrap_or_default().keep_or_default()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -586,7 +601,9 @@ impl ManagerEditQueue {
         let request = edit.request(&status.settings);
         let pending = match edit {
             ManagerEdit::Power(_) => Pending::GlobalSettings,
-            ManagerEdit::SharedProcesses(_) | ManagerEdit::Pointer(_) => Pending::ManagerSwitch,
+            ManagerEdit::SharedProcesses(_) | ManagerEdit::Pointer(_) | ManagerEdit::Recent(_) => {
+                Pending::ManagerSwitch
+            }
         };
         Some((request, pending))
     }
@@ -3517,6 +3534,19 @@ impl App {
                     .is_none_or(ManagerSettings::pointer_or_default),
             );
             b.set_global_power_known(settings.is_some());
+            let keep = settings
+                .as_ref()
+                .map_or(RecentWallpapers::DEFAULT_KEEP, recent_keep);
+            let choices = wlr_gui::limits::recent_choices(keep);
+            let chosen = settings
+                .as_ref()
+                .and_then(|_| choices.iter().position(|count| *count == keep));
+            let labels: Vec<SharedString> = choices
+                .iter()
+                .map(|count| count.to_string().into())
+                .collect();
+            b.set_recent_choices(ModelRc::from(Rc::new(VecModel::from(labels))));
+            b.set_recent_choice(chosen.map_or(-1, |index| i32::try_from(index).unwrap_or(-1)));
             if let Some(settings) = settings {
                 show_global_fields(
                     b,
@@ -3743,6 +3773,21 @@ impl App {
     /// «Wallpapers react to the mouse» switched on the settings page.
     pub fn pointer_enabled_changed(&mut self, on: bool) {
         self.queue_manager_edit(ManagerEdit::Pointer(on));
+    }
+
+    /// A number of «Recent wallpapers kept ready» chosen on the settings page.
+    pub fn recent_chosen(&mut self, index: i32) {
+        let Some(shown) = self
+            .status
+            .as_ref()
+            .map(|status| self.manager_edits.effective_settings(&status.settings))
+        else {
+            return;
+        };
+        let choices = wlr_gui::limits::recent_choices(recent_keep(&shown));
+        if let Some(keep) = usize::try_from(index).ok().and_then(|i| choices.get(i)) {
+            self.queue_manager_edit(ManagerEdit::Recent(*keep));
+        }
     }
 
     pub fn monitor_command(&mut self, request: Request, pending: Pending) {
@@ -4531,6 +4576,7 @@ fn wire_callbacks(window: &AppWindow) {
     b.on_forget_cancelled(|| with_app(App::forget_cancelled));
     b.on_shared_processes_changed(|on| with_app(move |app| app.shared_processes_changed(on)));
     b.on_pointer_enabled_changed(|on| with_app(move |app| app.pointer_enabled_changed(on)));
+    b.on_recent_chosen(|index| with_app(move |app| app.recent_chosen(index)));
     b.on_fps_multiple_toggled(|on| with_app(move |app| app.knobs_multiple(on)));
     b.on_pause_all(|pause| {
         let request = if pause {
@@ -6044,6 +6090,40 @@ mod tests {
         );
         assert!(!matches!(failed.inspection, LaunchInspection::Ready(_)));
         assert_eq!(failed.selector.as_deref(), Some("Beach"));
+    }
+
+    /// The default is not written, and the duration set elsewhere stays.
+    #[test]
+    fn recent_edit_changes_only_the_number() {
+        let current = ManagerSettings {
+            pointer: Some(false),
+            recent: Some(RecentWallpapers {
+                keep: Some(12),
+                for_s: Some(3600),
+            }),
+            ..ManagerSettings::default()
+        };
+        let edited = |settings: &ManagerSettings, keep| {
+            let edit = ManagerEdit::Recent(keep);
+            assert!(!edit.already_shown(settings));
+            let Request::SetSettings { manager } = edit.request(settings) else {
+                panic!("expected set-settings");
+            };
+            assert!(edit.already_shown(&manager));
+            manager
+        };
+        let default = edited(&current, RecentWallpapers::DEFAULT_KEEP);
+        assert_eq!(default.pointer, Some(false));
+        assert_eq!(
+            default.recent,
+            Some(RecentWallpapers {
+                keep: None,
+                for_s: Some(3600)
+            })
+        );
+        let none = edited(&ManagerSettings::default(), 0);
+        assert_eq!(none.recent.unwrap().keep, Some(0));
+        assert_eq!(edited(&none, 8).recent, None);
     }
 
     #[test]

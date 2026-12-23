@@ -1719,6 +1719,12 @@ msgstr "Меньше нагрузка, и мониторы показывают 
 msgid "Each monitor draws its own copy: more load, but a crash on one monitor does not affect the others."
 msgstr "Каждый монитор рисует свою копию: нагрузка выше, зато сбой на одном мониторе не задевает остальные."
 
+msgid "Recent wallpapers kept ready"
+msgstr "Недавние обои наготове"
+
+msgid "Switching back to one of them is almost instant, for example with a wallpaper per workspace. Each keeps its memory and video memory for a while after the last change; when memory runs short, fewer are kept. 0 keeps none."
+msgstr "Возврат к ним почти мгновенный — удобно, когда на каждом рабочем столе свои обои. Каждые занимают оперативную память и видеопамять ещё какое-то время после последней смены; если памяти не хватает, наготове остаётся меньше. 0 — не держать."
+
 msgid "Wallpapers react to the mouse"
 msgstr "Обои реагируют на мышь"
 

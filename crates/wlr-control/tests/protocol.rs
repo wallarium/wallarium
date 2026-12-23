@@ -15,10 +15,10 @@ use wlr_control::protocol::{
     OutputPower, OutputSet, OutputStatus, PROTOCOL_VERSION, PauseState, PhysicalSize, PlaybackRate,
     PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState, PresentationMode,
     Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, ProjectKind,
-    PropertyKind, PropertyOutcome, PropertySchema, PropertyValue, ProtocolRange, RejectedCode,
-    RejectionCode, Reply, Request, RestartState, SeparateReason, ServerFrame, ServerHello,
-    SharedSupport, SoundStatus, Stage, Support, Target, TransactionPhase, Transform, ValueSource,
-    Verdict, VideoColor, WallpaperAudio, WallpaperAudioApplied, WallpaperCapabilities,
+    PropertyKind, PropertyOutcome, PropertySchema, PropertyValue, ProtocolRange, RecentWallpapers,
+    RejectedCode, RejectionCode, Reply, Request, RestartState, SeparateReason, ServerFrame,
+    ServerHello, SharedSupport, SoundStatus, Stage, Support, Target, TransactionPhase, Transform,
+    ValueSource, Verdict, VideoColor, WallpaperAudio, WallpaperAudioApplied, WallpaperCapabilities,
     WallpaperSettings, WallpaperStatus, WebRendererPolicy, WebSettings, parse_assignment,
 };
 
@@ -1747,6 +1747,10 @@ fn power_policies_in_assignments_and_the_manager_section() {
         shared_processes: Some(false),
         pointer: None,
         audio: None,
+        recent: Some(RecentWallpapers {
+            keep: Some(12),
+            for_s: None,
+        }),
     };
     let config = DesiredConfig {
         assignments: vec![assignment],
@@ -1761,7 +1765,7 @@ fn power_policies_in_assignments_and_the_manager_section() {
     assert_eq!(
         encoded["manager"],
         json!({"power":{"idle":{"mode":"pause","after_s":900},"battery":{"mode":"reduce","fps":20}},
-            "shared_processes":false})
+            "shared_processes":false,"recent":{"keep":12}})
     );
     exact(&config, encoded);
     // `{}` is a reset (present, complete); absent leaves settings unchanged.

@@ -279,6 +279,7 @@ mod tests {
             shared_processes: None,
             pointer: None,
             audio: None,
+            recent: None,
         };
         let off = Request::SetSettings {
             manager: with_shared_processes(&current, false),

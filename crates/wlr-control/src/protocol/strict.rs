@@ -18,7 +18,8 @@ use serde_json::{Map, Value};
 
 use super::{
     Assignment, IdlePolicy, ManagerAudio, ManagerPower, ManagerSettings, OutputPower, PowerPolicy,
-    ShapeError, WallpaperAudio, WallpaperSettings, WebSettings, assignment::check_wallpaper_keys,
+    RecentWallpapers, ShapeError, WallpaperAudio, WallpaperSettings, WebSettings,
+    assignment::check_wallpaper_keys,
 };
 
 /// The JSON keys serde accepts for the struct `T` (its `deserialize_struct`
@@ -98,9 +99,17 @@ static MANAGER_AUDIO: Shape = Shape {
     fields: fields::<ManagerAudio>,
     nested: &[],
 };
+static RECENT: Shape = Shape {
+    fields: fields::<RecentWallpapers>,
+    nested: &[],
+};
 static MANAGER: Shape = Shape {
     fields: fields::<ManagerSettings>,
-    nested: &[("power", &MANAGER_POWER), ("audio", &MANAGER_AUDIO)],
+    nested: &[
+        ("power", &MANAGER_POWER),
+        ("audio", &MANAGER_AUDIO),
+        ("recent", &RECENT),
+    ],
 };
 
 struct UnknownKey<'a> {
@@ -193,6 +202,21 @@ fn check_manager(manager: &Value) -> Result<(), ShapeError> {
             "/audio/automute",
             Value::is_boolean,
             "manager.audio.automute must be a boolean",
+        ),
+        (
+            "/recent",
+            Value::is_object,
+            "manager.recent must be an object",
+        ),
+        (
+            "/recent/keep",
+            Value::is_u64,
+            "manager.recent.keep must be an unsigned integer",
+        ),
+        (
+            "/recent/for_s",
+            Value::is_u64,
+            "manager.recent.for_s must be an unsigned integer",
         ),
         (
             "/power",

@@ -9,6 +9,7 @@
 //! manager applies exactly what a client reads there.
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Map, Value, json};
+use std::ops::RangeInclusive;
 use wlr_control::protocol::{self as wire, FPS_RANGE, IdlePolicy, PowerMode};
 
 /// One policy: leave the output alone, cap its presented frame rate, or pause it.
@@ -162,6 +163,75 @@ pub(crate) struct ManagerPower {
     /// `manager.audio.automute`: mute wallpaper audio while another application
     /// plays sound (decision `audio/audio-duck-others`).
     pub(crate) automute: bool,
+    /// `manager.recent`: the wallpapers kept ready after a change.
+    pub(crate) recent: Recent,
+}
+
+/// `manager.recent` with its defaults filled in (decision
+/// `manager/recent-wallpapers-setting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Recent {
+    /// Parked processes of this manager, on every output together.
+    pub(crate) keep: u32,
+    /// How long they stay after the last change of an output.
+    pub(crate) for_s: u32,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self {
+            keep: wire::RecentWallpapers::DEFAULT_KEEP,
+            for_s: wire::RecentWallpapers::DEFAULT_FOR_S,
+        }
+    }
+}
+
+impl Recent {
+    fn parse(value: &Value) -> Result<Self> {
+        let fields = object(value, "manager.recent", &["keep", "for_s"])?;
+        let mut recent = Self::default();
+        for (key, slot, range) in [
+            ("keep", &mut recent.keep, wire::RecentWallpapers::KEEP_RANGE),
+            (
+                "for_s",
+                &mut recent.for_s,
+                wire::RecentWallpapers::FOR_S_RANGE,
+            ),
+        ] {
+            if let Some(value) = fields.get(key) {
+                *slot = integer_in(value, &format!("manager.recent.{key}"), &range)?;
+            }
+        }
+        Ok(recent)
+    }
+
+    /// Only the keys that differ from the default.
+    fn value(self) -> Value {
+        let default = Self::default();
+        let mut section = Map::new();
+        if self.keep != default.keep {
+            section.insert("keep".into(), json!(self.keep));
+        }
+        if self.for_s != default.for_s {
+            section.insert("for_s".into(), json!(self.for_s));
+        }
+        Value::Object(section)
+    }
+}
+
+/// `value`, an integer within `range`; `path` names it in the refusal.
+fn integer_in(value: &Value, path: &str, range: &RangeInclusive<u32>) -> Result<u32> {
+    value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| range.contains(value))
+        .with_context(|| {
+            format!(
+                "{path} must be an integer in {}..{}",
+                range.start(),
+                range.end()
+            )
+        })
 }
 
 impl Default for ManagerPower {
@@ -174,6 +244,7 @@ impl Default for ManagerPower {
             shared_processes: wire::ManagerSettings::DEFAULT_SHARED_PROCESSES,
             pointer: wire::ManagerSettings::DEFAULT_POINTER,
             automute: wire::ManagerAudio::DEFAULT_AUTOMUTE,
+            recent: Recent::default(),
         }
     }
 }
@@ -190,7 +261,7 @@ impl ManagerPower {
         let fields = object(
             manager,
             "manager",
-            &["power", "shared_processes", "pointer", "audio"],
+            &["power", "shared_processes", "pointer", "audio", "recent"],
         )?;
         let mut power = Self::default();
         if let Some(value) = fields.get("shared_processes") {
@@ -222,23 +293,19 @@ impl ManagerPower {
                     .context("manager.audio.automute must be a boolean")?;
             }
         }
+        if let Some(value) = fields.get("recent") {
+            power.recent = Recent::parse(value)?;
+        }
         if let Some(value) = fields.get("power") {
             let fields = object(value, "manager.power", &["idle", "locked", "battery"])?;
             if let Some(value) = fields.get("idle") {
                 power.idle = Action::parse(value, "manager.power.idle", &["after_s"])?;
                 if let Some(after) = value.get("after_s") {
-                    let range = IdlePolicy::AFTER_S_RANGE;
-                    power.idle_after_s = after
-                        .as_u64()
-                        .and_then(|after| u32::try_from(after).ok())
-                        .filter(|after| range.contains(after))
-                        .with_context(|| {
-                            format!(
-                                "manager.power.idle.after_s must be an integer in {}..{}",
-                                range.start(),
-                                range.end()
-                            )
-                        })?;
+                    power.idle_after_s = integer_in(
+                        after,
+                        "manager.power.idle.after_s",
+                        &IdlePolicy::AFTER_S_RANGE,
+                    )?;
                 }
             }
             if let Some(value) = fields.get("locked") {
@@ -278,6 +345,9 @@ impl ManagerPower {
         }
         if self.automute != default.automute {
             section["audio"] = json!({"automute":self.automute});
+        }
+        if self.recent != default.recent {
+            section["recent"] = self.recent.value();
         }
         section
     }

@@ -378,3 +378,45 @@ fn pointer_toggle_manager_off_round_trips_and_on_is_implicit() {
         assert!(parse(json!({"manager":{"pointer":invalid}})).is_err());
     }
 }
+
+/// `manager.recent`: 8 wallpapers for 10 minutes unless set; only what
+/// differs is saved.
+#[test]
+fn recent_wallpapers_have_defaults_and_bounds() {
+    let parse = |recent: Value| ManagerPower::from_document(&json!({"manager":{"recent":recent}}));
+    let recent = |value: Value| parse(value).unwrap().unwrap().recent;
+    assert_eq!((recent(json!({})).keep, recent(json!({})).for_s), (8, 600));
+    for (given, saved) in [
+        (json!({"keep":8,"for_s":600}), json!({"power":{}})),
+        (json!({"keep":0}), json!({"power":{},"recent":{"keep":0}})),
+        (
+            json!({"keep":32,"for_s":86400}),
+            json!({"power":{},"recent":{"keep":32,"for_s":86400}}),
+        ),
+    ] {
+        let power = parse(given.clone()).unwrap().unwrap();
+        assert_eq!(power.value(), saved, "{given}");
+        assert_eq!(
+            ManagerPower::from_document(&json!({"manager":saved})).unwrap(),
+            Some(power)
+        );
+    }
+    for (invalid, message) in [
+        (
+            json!({"keep":33}),
+            "manager.recent.keep must be an integer in 0..32",
+        ),
+        (
+            json!({"keep":null}),
+            "manager.recent.keep must be an integer in 0..32",
+        ),
+        (
+            json!({"for_s":59}),
+            "manager.recent.for_s must be an integer in 60..86400",
+        ),
+        (json!({"kept":1}), "manager.recent: unknown field \"kept\""),
+        (json!(8), "manager.recent must be an object"),
+    ] {
+        assert_eq!(parse(invalid).unwrap_err().to_string(), message);
+    }
+}

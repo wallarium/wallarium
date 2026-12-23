@@ -32,22 +32,34 @@ pub(super) fn run(directory: &Path, cli: &Value) -> Result<()> {
     );
     let request = match request_from_cli(cli)? {
         Some(request) => request,
-        // `set-settings --shared-processes`: the other settings as status
-        // reports them, with this one changed.
+        // `set-settings` with single settings: the others as status reports
+        // them, with these changed.
         None => {
-            let shared = cli["shared_processes"]
-                .as_bool()
-                .context("set-settings needs a setting")?;
-            let mut manager = match client.request(Request::Status {}) {
+            let manager = match client.request(Request::Status {}) {
                 Ok(Reply::Status(status)) => status.settings,
                 Ok(other) => bail!("status answered {other:?}"),
                 Err(error) => return answer(Err(error)),
             };
-            manager.shared_processes = Some(shared);
-            Request::SetSettings { manager }
+            let mut section = serde_json::to_value(manager)?;
+            merge(&mut section, &cli["change"]);
+            Request::SetSettings {
+                manager: parse_manager_settings(section).context("invalid settings")?,
+            }
         }
     };
     answer(client.request(request))
+}
+
+/// Writes the keys of `change` into `section`, section by section.
+fn merge(section: &mut Value, change: &Value) {
+    match change {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                merge(&mut section[key], value);
+            }
+        }
+        value => *section = value.clone(),
+    }
 }
 
 /// Prints the reply to a CLI request or reports the failure.
@@ -162,7 +174,7 @@ fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
 }
 
 /// The control protocol form of a CLI request already validated by `manager_runtime::cli`;
-/// `None` for `set-settings --shared-processes`, which needs the current
+/// `None` for `set-settings` with single settings, which needs the current
 /// settings first.
 fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
     let outputs = cli["outputs"]
@@ -605,22 +617,24 @@ mod tests {
         }
     }
 
-    /// `set-settings --shared-processes` changes only that setting: the
-    /// others are sent back as status reports them.
+    /// `set-settings` with single settings changes only those: the others are
+    /// sent back as status reports them.
     #[test]
-    fn set_settings_shared_processes_keeps_the_other_settings() {
+    fn set_settings_with_single_settings_keeps_the_others() {
         fn status(id: u64) -> Value {
             json!({"id":id,"result":{"type":"status","revision":3,
                 "durability_unknown":false,"previous_owner_unconfirmed":false,
                 "last_error":null,"desktop_policy":{"mode":"auto"},"outputs":[],"wallpapers":[],
                 "installation":wlr_control::protocol::InstallationStatus::default(),
-                "settings":{"power":{"battery":{"mode":"pause"}},"shared_processes":true}}})
+                "settings":{"power":{"battery":{"mode":"pause"}},"shared_processes":true,
+                    "recent":{"for_s":3600}}}})
         }
         let directory = directory("shared-processes");
         let manager = fake_manager(&directory, vec![status, refused]);
         let result = run(
             &directory,
-            &json!({"command":"set-settings","outputs":null,"shared_processes":false}),
+            &json!({"command":"set-settings","outputs":null,
+                "change":{"shared_processes":false,"recent":{"keep":12}}}),
         );
         let requests = manager.join().unwrap();
         let _ = std::fs::remove_dir_all(&directory);
@@ -629,7 +643,8 @@ mod tests {
         assert_eq!(
             requests[1],
             json!({"type":"set-settings","manager":{
-                "power":{"battery":{"mode":"pause"}},"shared_processes":false}})
+                "power":{"battery":{"mode":"pause"}},"shared_processes":false,
+                "recent":{"keep":12,"for_s":3600}}})
         );
     }
 
@@ -655,6 +670,9 @@ mod tests {
             (json!({"audio":null}), "manager.audio must be an object"),
             (json!({"audio":{"automute":null}}), "manager.audio.automute"),
             (json!({"shared_processes":null}), "manager.shared_processes"),
+            (json!({"recent":null}), "manager.recent must be an object"),
+            (json!({"recent":{"keep":-1}}), "manager.recent.keep"),
+            (json!({"recent":{"kept":1}}), "unknown field"),
             (
                 json!({"power":{"idle":{"mode":"reduce","fps":null}}}),
                 "manager.power.idle.fps",

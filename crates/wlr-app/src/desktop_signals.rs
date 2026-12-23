@@ -559,20 +559,20 @@ impl Signals {
         }
     }
 
-    /// Power source for status. Without the watcher (battery policy `off` or
-    /// automatic reasons off) sysfs is read once per status request: no
-    /// thread, no socket and no wake-ups between requests (decision `power/supply-source-always-in-status`).
+    /// Power source for status, as its watcher last read it; `off` without the
+    /// watcher (battery policy `off` or automatic reasons off). Status is built
+    /// on the manager loop before every reply, and a battery driver takes tens
+    /// of milliseconds to answer, so sysfs is never read for it (decision
+    /// `power/supply-source-only-when-watched`).
     pub(crate) fn power_supply_status(&self) -> Value {
         let (power, watch) = match &self.battery.monitor {
             Some(source) => {
                 let snapshot = source.snapshot();
                 (snapshot.power, snapshot.watch)
             }
-            None => match &self.environment.power_supply {
-                Some(root) => (power_supply::read(root).ok(), "on-demand"),
-                // No battery source on this OS.
-                None => (None, "unavailable"),
-            },
+            None if self.environment.power_supply.is_some() => (None, "off"),
+            // No battery source on this OS.
+            None => (None, "unavailable"),
         };
         json!({"power":power.map(power_supply::Power::name),"watch":watch})
     }

@@ -50,7 +50,32 @@ const WORKER_STOP_GRACE: Duration = Duration::from_secs(10);
 const WORKER_KILL_RETRY_DELAY: Duration = Duration::from_secs(1);
 const WORKER_HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 
-const HELP: &str = "manager serve|status|start|stop|apply|recover|quiesce|pause|resume|desktop-policy|set-assignment|set-wallpaper-audio|forget-output|set-settings --state-dir ABSOLUTE_DIR [--config FILE] [--output OUTPUT]...\nserve additionally accepts --intent-dir ABSOLUTE_DIR (boot-independent saved assignments and enabled outputs; serve starts what was enabled).\nmanager hold-display holds a connection to the session's Wayland or X11 display and exits 0 when the server closes it (the session hook of the service launcher).\nserve is explicit; no OS autostart is installed. apply accepts pending intent; status distinguishes waiting/prepared/active/recovery.\nThe CLI speaks control protocol 3. --output may be repeated to select outputs for start, stop, recover, pause, resume and apply (one command, one accepted revision). Apply can also rebuild other enabled outputs that share the changed wallpaper sound. Implicit recover skips healthy running outputs in the independent path. Which outputs share one display process is the manager's choice (setting shared_processes), never a command.\npause/resume change an output-local manual reason without changing wallpaper intent.\napply --config takes a desired.json {\"version\":11,\"assignments\":[...],\"wallpapers\":{...},\"manager\":{...}}; apply merges the selected assignments into the saved state. Sound belongs to the wallpaper, not to an output: \"wallpapers\" maps the canonical base project directory of an assigned wallpaper (status.wallpapers[].key) to {\"audio\":{\"volume\":0..100,\"mute\":bool,\"sink\":NAME,\"analysis\":bool,\"source\":MONITOR}} (absent fields use defaults, including volume 0). Apply resets the sound of applied wallpapers when their record is missing or empty. Without --output, apply also replaces records explicitly listed in the file. With --output, records for wallpapers outside the selected assignments are ignored. An applied key without an assignment is refused. Shader/script worker and browser helper/runtime paths come from install.json. Per assignment (output) the frame rate is \"fps_mode\": \"cap\" (default) with \"fps\": integer 1..240 (default 30), the upper bound of the average frame rate with about 1% tolerance for panel clock error (up to about 1.01% above the cap). For example, 100 on a 144 Hz output averages 100 frames per second across one- and two-refresh holds. The other mode is \"refresh-divisor\" with \"divisor\": integer 1..8 and no fps, every divisor-th refresh (144 Hz and 3 give an even 48; 1 is every refresh). Only refresh-divisor gives even frame spacing. Invalid values are refused before the request is sent, naming the assignment.\nset-assignment --config FILE replaces the named assignments in one revision: {\"assignments\":{\"OUTPUT\":ASSIGNMENT,...},\"expected_assignment\":{\"OUTPUT\":ASSIGNMENT|null,...},\"wallpapers\":{...}}; ASSIGNMENT is one desired.json version 11 assignment whose \"output\" is its key. expected_assignment is optional; when given, any mismatch with an output's current assignment (null: none) refuses the whole command as conflict and changes nothing. The optional wallpaper records are saved in the same revision and rebuild all enabled outputs whose wallpaper sound changes.\nset-wallpaper-audio --config FILE replaces the sound of one wallpaper on every output that shows it: {\"wallpaper\":KEY,\"audio\":{...},\"expected_audio\":{...}}; KEY is status.wallpapers[].key, audio is the complete record ({} = defaults), expected_audio is optional and a mismatch refuses the command as conflict.\nforget-output --output OUTPUT... forgets disconnected monitors: their assignment and their entry among the seen outputs, in one revision; a connected one refuses the whole command.\nset-settings replaces the machine-wide manager settings: --config FILE takes the complete section {\"power\":{...},\"shared_processes\":true|false,\"pointer\":true|false,\"audio\":{\"automute\":true|false}} (absent keys = defaults); --shared-processes true|false changes only that setting, keeping the others as status reports them just before (a concurrent settings change in between is overwritten). shared_processes (default true) lets outputs that show the same wallpaper with the same recipe share one process; false gives every output its own process.\nPower policies: a policy is {\"mode\":\"off\"|\"reduce\"|\"pause\",\"fps\":1..240}; fps only with reduce (default 15); reduce caps presented frames (clocks and sound keep going), pause is the ordinary pause. Per assignment \"power\":{\"occluded\":P (default reduce 15),\"fullscreen\":P (default pause)}. Top level \"manager\":{\"power\":{\"idle\":P plus \"after_s\" 30..86400 (default pause after 600),\"locked\":P (default pause),\"battery\":P (default off)},\"shared_processes\":true|false}; apply without \"manager\" keeps the current settings, a present section is complete (absent keys = defaults). The manager and each assignment accept \"pointer\":true|false (default true). Both must be true for independent Web and pointer-reading Scene input. Only non-default keys are written.\ndesktop-policy --config FILE accepts version 2, mode off or auto, e.g. {\"version\":2,\"mode\":\"off\"}; default auto (automatic reasons on; layout without niri, sway, Hyprland or KWin IPC and idle without Wayland are unknown = open, full rate). off removes every automatic power reason (occluded, fullscreen, idle, locked, battery); manual pause stays.\nStatus reports the verified generation fence (owned_recovery) and attested recovery of a bound extinct prior epoch (service_recovery). Independent Scene/Video can be covered without delegation. Covered Web/Shared require the delegated unit policy, and Shared also requires a held generation scope.";
+/// The options of `set-settings` that change one setting each and keep the others.
+const SETTING_OPTIONS: [&str; 3] = ["--shared-processes", "--keep-recent", "--keep-recent-for"];
+
+/// The part of the `manager` section the [`SETTING_OPTIONS`] in `options` change;
+/// `None` without any. The values are checked with the whole section.
+fn changed_settings(options: &BTreeMap<String, String>) -> Result<Option<Value>> {
+    let mut change = json!({});
+    if let Some(value) = options.get("--shared-processes") {
+        change["shared_processes"] = json!(match value.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => bail!("--shared-processes takes true or false"),
+        });
+    }
+    for (option, key) in [("--keep-recent", "keep"), ("--keep-recent-for", "for_s")] {
+        if let Some(value) = options.get(option) {
+            let value: u32 = value
+                .parse()
+                .with_context(|| format!("{option} takes a whole number"))?;
+            change["recent"][key] = json!(value);
+        }
+    }
+    Ok((change != json!({})).then_some(change))
+}
+
+const HELP: &str = "manager serve|status|start|stop|apply|recover|quiesce|pause|resume|desktop-policy|set-assignment|set-wallpaper-audio|forget-output|set-settings --state-dir ABSOLUTE_DIR [--config FILE] [--output OUTPUT]...\nserve additionally accepts --intent-dir ABSOLUTE_DIR (boot-independent saved assignments and enabled outputs; serve starts what was enabled).\nmanager hold-display holds a connection to the session's Wayland or X11 display and exits 0 when the server closes it (the session hook of the service launcher).\nserve is explicit; no OS autostart is installed. apply accepts pending intent; status distinguishes waiting/prepared/active/recovery.\nThe CLI speaks control protocol 3. --output may be repeated to select outputs for start, stop, recover, pause, resume and apply (one command, one accepted revision). Apply can also rebuild other enabled outputs that share the changed wallpaper sound. Implicit recover skips healthy running outputs in the independent path. Which outputs share one display process is the manager's choice (setting shared_processes), never a command.\npause/resume change an output-local manual reason without changing wallpaper intent.\napply --config takes a desired.json {\"version\":11,\"assignments\":[...],\"wallpapers\":{...},\"manager\":{...}}; apply merges the selected assignments into the saved state. Sound belongs to the wallpaper, not to an output: \"wallpapers\" maps the canonical base project directory of an assigned wallpaper (status.wallpapers[].key) to {\"audio\":{\"volume\":0..100,\"mute\":bool,\"sink\":NAME,\"analysis\":bool,\"source\":MONITOR}} (absent fields use defaults, including volume 0). Apply resets the sound of applied wallpapers when their record is missing or empty. Without --output, apply also replaces records explicitly listed in the file. With --output, records for wallpapers outside the selected assignments are ignored. An applied key without an assignment is refused. Shader/script worker and browser helper/runtime paths come from install.json. Per assignment (output) the frame rate is \"fps_mode\": \"cap\" (default) with \"fps\": integer 1..240 (default 30), the upper bound of the average frame rate with about 1% tolerance for panel clock error (up to about 1.01% above the cap). For example, 100 on a 144 Hz output averages 100 frames per second across one- and two-refresh holds. The other mode is \"refresh-divisor\" with \"divisor\": integer 1..8 and no fps, every divisor-th refresh (144 Hz and 3 give an even 48; 1 is every refresh). Only refresh-divisor gives even frame spacing. Invalid values are refused before the request is sent, naming the assignment.\nset-assignment --config FILE replaces the named assignments in one revision: {\"assignments\":{\"OUTPUT\":ASSIGNMENT,...},\"expected_assignment\":{\"OUTPUT\":ASSIGNMENT|null,...},\"wallpapers\":{...}}; ASSIGNMENT is one desired.json version 11 assignment whose \"output\" is its key. expected_assignment is optional; when given, any mismatch with an output's current assignment (null: none) refuses the whole command as conflict and changes nothing. The optional wallpaper records are saved in the same revision and rebuild all enabled outputs whose wallpaper sound changes.\nset-wallpaper-audio --config FILE replaces the sound of one wallpaper on every output that shows it: {\"wallpaper\":KEY,\"audio\":{...},\"expected_audio\":{...}}; KEY is status.wallpapers[].key, audio is the complete record ({} = defaults), expected_audio is optional and a mismatch refuses the command as conflict.\nforget-output --output OUTPUT... forgets disconnected monitors: their assignment and their entry among the seen outputs, in one revision; a connected one refuses the whole command.\nset-settings replaces the machine-wide manager settings: --config FILE takes the complete section {\"power\":{...},\"shared_processes\":true|false,\"pointer\":true|false,\"audio\":{\"automute\":true|false},\"recent\":{...}} (absent keys = defaults); --shared-processes true|false, --keep-recent COUNT and --keep-recent-for SECONDS change only those settings, keeping the others as status reports them just before (a concurrent settings change in between is overwritten). \"recent\":{\"keep\":0..32 (default 8),\"for_s\":60..86400 (default 600)} is how many recently shown wallpapers stay ready for an instant return, on all outputs together, and how long after the last change; 0 keeps none. The memory limits hold whatever is set: a quarter of RAM and 3 GiB of GPU memory. shared_processes (default true) lets outputs that show the same wallpaper with the same recipe share one process; false gives every output its own process.\nPower policies: a policy is {\"mode\":\"off\"|\"reduce\"|\"pause\",\"fps\":1..240}; fps only with reduce (default 15); reduce caps presented frames (clocks and sound keep going), pause is the ordinary pause. Per assignment \"power\":{\"occluded\":P (default reduce 15),\"fullscreen\":P (default pause)}. Top level \"manager\":{\"power\":{\"idle\":P plus \"after_s\" 30..86400 (default pause after 600),\"locked\":P (default pause),\"battery\":P (default off)},\"shared_processes\":true|false}; apply without \"manager\" keeps the current settings, a present section is complete (absent keys = defaults). The manager and each assignment accept \"pointer\":true|false (default true). Both must be true for independent Web and pointer-reading Scene input. Only non-default keys are written.\ndesktop-policy --config FILE accepts version 2, mode off or auto, e.g. {\"version\":2,\"mode\":\"off\"}; default auto (automatic reasons on; layout without niri, sway, Hyprland or KWin IPC and idle without Wayland are unknown = open, full rate). off removes every automatic power reason (occluded, fullscreen, idle, locked, battery); manual pause stays.\nStatus reports the verified generation fence (owned_recovery) and attested recovery of a bound extinct prior epoch (service_recovery). Independent Scene/Video can be covered without delegation. Covered Web/Shared require the delegated unit policy, and Shared also requires a held generation scope.";
 
 #[path = "manager_controller_audio.rs"]
 mod controller_audio;
@@ -219,13 +244,12 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         "{HELP}"
     );
     ensure!(
-        options.keys().all(|key| [
-            "--state-dir",
-            "--config",
-            "--shared-processes",
-            "--intent-dir"
-        ]
-        .contains(&key.as_str())),
+        options
+            .keys()
+            .all(
+                |key| ["--state-dir", "--config", "--intent-dir"].contains(&key.as_str())
+                    || SETTING_OPTIONS.contains(&key.as_str())
+            ),
         "unknown manager option"
     );
     let directory = PathBuf::from(
@@ -265,23 +289,22 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         action != "forget-output" || !outputs.is_empty(),
         "forget-output requires --output"
     );
-    ensure!(
-        action == "set-settings" || !options.contains_key("--shared-processes"),
-        "--shared-processes is only valid with set-settings"
-    );
+    if action != "set-settings"
+        && let Some(option) = SETTING_OPTIONS
+            .iter()
+            .find(|option| options.contains_key(**option))
+    {
+        bail!("{option} is only valid with set-settings");
+    }
     // Internal CLI request form, translated to a control command by manager_client.rs.
     let mut request = json!({"command":action,"outputs":(!outputs.is_empty()).then_some(&outputs)});
     if action == "set-settings" {
-        match (options.get("--config"), options.get("--shared-processes")) {
+        match (options.get("--config"), changed_settings(&options)?) {
             (Some(path), None) => request["config"] = read_config_file(Path::new(path))?,
-            (None, Some(value)) => {
-                request["shared_processes"] = json!(match value.as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => bail!("--shared-processes takes true or false"),
-                });
-            }
-            _ => bail!("set-settings takes either --config FILE or --shared-processes true|false"),
+            (None, Some(change)) => request["change"] = change,
+            _ => bail!(
+                "set-settings takes either --config FILE or some of --shared-processes true|false, --keep-recent COUNT, --keep-recent-for SECONDS"
+            ),
         }
     } else if action == "set-assignment" {
         let path = options

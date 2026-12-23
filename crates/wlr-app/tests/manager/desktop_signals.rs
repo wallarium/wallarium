@@ -264,10 +264,10 @@ fn desktop_signals_lock_and_battery_work_without_niri_or_wayland() {
     );
     assert_eq!(policy.status()["global"]["battery"], "unknown");
     assert_eq!(signals.lock_status(), Value::Null);
-    // Without the watcher status still reads the power source on demand.
+    // Without the watcher status names no power source.
     assert_eq!(
         signals.power_supply_status(),
-        json!({"power":"battery","watch":"on-demand"})
+        json!({"power":null,"watch":"off"})
     );
     drop(signals);
     fs::remove_dir_all(root).unwrap();
@@ -468,12 +468,13 @@ fn desktop_signals_server_starts_only_what_the_configuration_needs() {
         fixture.server.signals.running(),
         (false, false, false, false, false)
     );
-    // Auto with the default battery policy (off): no power-supply watcher.
+    // Auto with the default battery policy (off): no power-supply watcher, and
+    // status does not read sysfs itself: it is built before every launch.
     fixture.server.configure_desktop(Mode::Auto).unwrap();
     assert!(!fixture.server.signals.running().3);
     assert_eq!(
         fixture.server.status().unwrap()["power_supply"],
-        json!({"power":"ac","watch":"on-demand"})
+        json!({"power":null,"watch":"off"})
     );
     // A battery policy starts it; dropping the policy stops it and clears
     // the reason.

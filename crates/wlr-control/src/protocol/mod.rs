@@ -70,8 +70,8 @@ pub use assignment::{
     Assignment, ComboValue, DESIRED_VERSION, Dependency, DesiredConfig, FpsMode, IdlePolicy,
     MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS, ManagerAudio, ManagerPower, ManagerSettings, OutputPower,
     POINTER_TOGGLE_VERSION, PowerMode, PowerPolicy, PresentationMode, PropertyValue,
-    SHARED_PROCESSES_VERSION, VideoColor, WALLPAPER_AUDIO_VERSION, WallpaperAudio,
-    WallpaperSettings, WebRendererPolicy, WebSettings, valid_output_name,
+    RecentWallpapers, SHARED_PROCESSES_VERSION, VideoColor, WALLPAPER_AUDIO_VERSION,
+    WallpaperAudio, WallpaperSettings, WebRendererPolicy, WebSettings, valid_output_name,
 };
 pub use assignment::{FPS_RANGE, MAX_FPS};
 pub use capability::{Capability, CapabilityParseError};

@@ -5,7 +5,7 @@
 
 use std::ops::RangeInclusive;
 
-use wlr_control::protocol::{FPS_RANGE, IdlePolicy};
+use wlr_control::protocol::{FPS_RANGE, IdlePolicy, RecentWallpapers};
 
 /// Highest cap of the `reduce` slider of a power policy. A UI choice, not a
 /// protocol limit (that is [`wlr_control::protocol::MAX_FPS`]): reducing means
@@ -15,6 +15,22 @@ pub const REDUCE_SLIDER_MAX: u32 = 60;
 
 /// Idle delay presets of the settings page, in minutes.
 const IDLE_AFTER_MINUTES: [u32; 6] = [1, 5, 10, 15, 30, 60];
+
+/// Presets of «Recent wallpapers kept ready» on the settings page.
+const RECENT_PRESETS: [u32; 5] = [0, 4, 8, 16, 32];
+
+/// The numbers of recent wallpapers the settings page offers while `keep` is
+/// saved: the presets [`RecentWallpapers::KEEP_RANGE`] accepts, and `keep`.
+pub fn recent_choices(keep: u32) -> Vec<u32> {
+    let mut choices: Vec<u32> = RECENT_PRESETS
+        .into_iter()
+        .filter(|count| RecentWallpapers::KEEP_RANGE.contains(count))
+        .collect();
+    if let Err(index) = choices.binary_search(&keep) {
+        choices.insert(index, keep);
+    }
+    choices
+}
 
 /// `fps` within [`FPS_RANGE`].
 pub fn clamp_fps(fps: u32) -> u32 {
@@ -94,6 +110,13 @@ mod tests {
                 .idle_after_choices
                 .contains(&IdlePolicy::DEFAULT_AFTER_S)
         );
+    }
+
+    #[test]
+    fn recent_choices_show_the_saved_number() {
+        assert!(RECENT_PRESETS.contains(&RecentWallpapers::DEFAULT_KEEP));
+        assert_eq!(recent_choices(8), RECENT_PRESETS);
+        assert_eq!(recent_choices(12), [0, 4, 8, 12, 16, 32]);
     }
 
     #[test]

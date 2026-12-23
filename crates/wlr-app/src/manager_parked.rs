@@ -14,23 +14,20 @@
 //! show that does not reach its first frame is rolled back as any launch.
 //!
 //! The set lives only while outputs switch: every change extends the
-//! activity window, and [`ACTIVITY_WINDOW`] after the last one every parked
-//! process goes, so a desktop that is not being switched keeps none. It is
-//! bounded per output, in all, by memory and by the GPU budgets the
-//! processes report; the process shown longest ago goes first. Eviction is
+//! activity window, and some time after the last one every parked process
+//! goes, so a desktop that is not being switched keeps none. How many it
+//! holds and for how long is the user's (`manager.recent`, decision
+//! `manager/recent-wallpapers-setting`); memory and the GPU budgets the
+//! processes report bound it whatever is set. The process shown longest ago
+//! goes first, on whichever output. Eviction is
 //! the process's end: its root killed and its scope removed. A parked
 //! process that dies leaves the set: no failure, no restart episode.
 
 use super::unshown::{Retirements, exited, memory_admits, scope_memory};
 use super::*;
+use crate::config::power::Recent;
 use crate::managed_audio as audio;
 
-/// How long the parked set lives after the last change of an output.
-pub(in crate::manager_runtime) const ACTIVITY_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// Parked processes of one output.
-pub(in crate::manager_runtime) const PER_OUTPUT: usize = 5;
-/// Parked processes of this manager.
-pub(in crate::manager_runtime) const TOTAL: usize = 8;
 /// How long a leaving process may take to confirm its park; then it stops
 /// as it would have without parking.
 pub(in crate::manager_runtime) const PARK_LIMIT: Duration = Duration::from_secs(1);
@@ -47,7 +44,7 @@ const GPU_LIMIT: u64 = 3 << 30;
 /// Why a parked process was evicted; names its journal entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::manager_runtime) enum EvictReason {
-    /// The set's bound per output, in all, of memory or of GPU budgets.
+    /// The set's bound in number, of memory or of GPU budgets.
     Limit,
     /// A Shared candidate's fit counted the parked memory as available.
     CandidateMemory,
@@ -55,7 +52,7 @@ pub(in crate::manager_runtime) enum EvictReason {
     OutputRemoved,
     /// The output shows no wallpaper any more: stopped or forgotten.
     IntentChanged,
-    /// The manager settings changed.
+    /// The setting keeps fewer now.
     Settings,
     /// The manager quiesces.
     Quiesce,
@@ -72,7 +69,7 @@ impl EvictReason {
             Self::CandidateMemory => "a Shared candidate needs its memory",
             Self::OutputRemoved => "its output was disconnected",
             Self::IntentChanged => "its output shows no wallpaper",
-            Self::Settings => "manager settings changed",
+            Self::Settings => "the setting keeps fewer recent wallpapers",
             Self::Quiesce => "manager quiesce",
             Self::Stop => "manager stop",
             Self::ActivityWindow => "no change within the activity window",
@@ -198,8 +195,10 @@ pub(in crate::manager_runtime) struct Unparked {
 /// The parked processes, shown longest ago first, and the ones being retired.
 pub(super) struct ParkedSet {
     parked: Vec<ParkedWorker>,
-    /// The end of the activity window; `None` while no output switches.
-    window: Option<Instant>,
+    /// How many it holds and how long after the last change.
+    recent: Recent,
+    /// The last change of an output; `None` once the activity window ended.
+    switched: Option<Instant>,
     retired: Retirements,
     /// Numbers park requests.
     nonce: u64,
@@ -209,7 +208,8 @@ impl Default for ParkedSet {
     fn default() -> Self {
         Self {
             parked: Vec::new(),
-            window: None,
+            recent: Recent::default(),
+            switched: None,
             retired: Retirements::new("manager parked process"),
             nonce: 0,
         }
@@ -255,69 +255,60 @@ impl ParkedSet {
         }
     }
 
-    /// Evicts the process shown longest ago among those `counted` takes
-    /// while `over` holds for them.
-    fn evict_oldest_while(
-        &mut self,
-        counted: impl Fn(&ParkedWorker) -> bool,
-        over: impl Fn(&[&ParkedWorker]) -> bool,
-    ) {
-        loop {
-            let held: Vec<&ParkedWorker> = self
-                .parked
-                .iter()
-                .filter(|parked| counted(parked))
-                .collect();
-            if !over(&held) {
-                return;
-            }
-            let index = self
-                .parked
-                .iter()
-                .position(&counted)
-                .expect("an over-limit set holds a process");
-            self.evict(index, EvictReason::Limit);
+    /// The end of the activity window; `None` while no output switches.
+    fn window(&self) -> Option<Instant> {
+        self.switched
+            .map(|at| at + Duration::from_secs(self.recent.for_s.into()))
+    }
+
+    /// Evicts the process shown longest ago while `over` holds for the set.
+    fn evict_oldest_while(&mut self, reason: EvictReason, over: impl Fn(&[ParkedWorker]) -> bool) {
+        while !self.parked.is_empty() && over(&self.parked) {
+            self.evict(0, reason);
         }
     }
 
-    /// Keeps the set within its bounds after a process of `output` parked.
-    fn bound(&mut self, output: &str, roots: &wlr_host_env::memory::Roots) {
-        self.evict_oldest_while(
-            |parked| parked.key.assignment.output == output,
-            |held| held.len() > PER_OUTPUT,
-        );
-        self.evict_oldest_while(|_| true, |held| held.len() > TOTAL);
-        self.evict_oldest_while(
-            |_| true,
-            |held| {
-                held.iter()
-                    .map(|parked| parked.report.gpu_bytes)
-                    .fold(0, u64::saturating_add)
-                    > GPU_LIMIT
-            },
-        );
+    /// Keeps the number of processes the setting allows.
+    fn bound_number(&mut self, reason: EvictReason) {
+        let keep = self.recent.keep as usize;
+        self.evict_oldest_while(reason, |held| held.len() > keep);
+    }
+
+    /// Keeps the set within its bounds after a process parked.
+    fn bound(&mut self, roots: &wlr_host_env::memory::Roots) {
+        self.bound_number(EvictReason::Limit);
+        self.evict_oldest_while(EvictReason::Limit, |held| {
+            held.iter()
+                .map(|parked| parked.report.gpu_bytes)
+                .fold(0, u64::saturating_add)
+                > GPU_LIMIT
+        });
         // An unreadable total keeps the other bounds; an unreadable scope
         // counts nothing.
         if let Ok(system) = wlr_host_env::memory::system_memory(roots) {
             let share = system.total / MEMORY_SHARE;
-            self.evict_oldest_while(
-                |_| true,
-                |held| {
-                    held.iter()
-                        .filter_map(|parked| scope_memory(&parked.scope).ok())
-                        .fold(0, u64::saturating_add)
-                        > share
-                },
-            );
+            self.evict_oldest_while(EvictReason::Limit, |held| {
+                held.iter()
+                    .filter_map(|parked| scope_memory(&parked.scope).ok())
+                    .fold(0, u64::saturating_add)
+                    > share
+            });
         }
     }
 }
 
 impl Recovery {
     /// Whether a process may park now: this manager holds the delegated
-    /// scope and does not stop.
+    /// scope, does not stop and is set to keep recent wallpapers.
     pub(in crate::manager_runtime) fn parking_open(&self) -> bool {
-        self.capability.is_some() && !self.shutdown_started()
+        self.capability.is_some() && !self.shutdown_started() && self.parked.recent.keep > 0
+    }
+
+    /// Takes over the setting: what no longer fits goes, the shown longest
+    /// ago first, and the rest stays.
+    pub(in crate::manager_runtime) fn keep_recent(&mut self, recent: Recent) {
+        self.parked.recent = recent;
+        self.parked.bound_number(EvictReason::Settings);
     }
 
     /// The nonce of the next park request.
@@ -398,7 +389,6 @@ impl Recovery {
             key.assignment.output,
             report.gpu_bytes >> 20
         ));
-        let output = key.assignment.output.clone();
         self.parked.parked.push(ParkedWorker {
             root,
             scope,
@@ -409,8 +399,8 @@ impl Recovery {
             layers,
             media_sent,
         });
-        self.parked.window = Some(now + ACTIVITY_WINDOW);
-        self.parked.bound(&output, roots);
+        self.parked.switched = Some(now);
+        self.parked.bound(roots);
     }
 
     /// A change replaced the wallpaper of an independent output at `now`:
@@ -419,7 +409,7 @@ impl Recovery {
     pub(in crate::manager_runtime) fn output_switched(&mut self, now: Instant) {
         self.open_spare_window(now);
         if self.parking_open() {
-            self.parked.window = Some(now + ACTIVITY_WINDOW);
+            self.parked.switched = Some(now);
         }
     }
 
@@ -587,8 +577,8 @@ impl Recovery {
     /// a park ([`Self::park_memory_admits`]).
     pub(in crate::manager_runtime) fn poll_parked(&mut self, now: Instant) {
         let set = &mut self.parked;
-        if set.window.is_some_and(|until| now >= until) {
-            set.window = None;
+        if set.window().is_some_and(|until| now >= until) {
+            set.switched = None;
             set.evict_where(|_| true, EvictReason::ActivityWindow);
         }
         while let Some(index) = set.parked.iter().position(|parked| exited(&parked.root)) {
@@ -610,7 +600,7 @@ impl Recovery {
     /// wakes then to evict them.
     pub(in crate::manager_runtime) fn parked_deadline(&self) -> Option<Instant> {
         self.parked
-            .window
+            .window()
             .filter(|_| !self.parked.parked.is_empty())
     }
 
@@ -781,10 +771,11 @@ impl Server {
         true
     }
 
-    /// Keeps the parked set to its policy on every pass: the processes of an
-    /// output that was disconnected or shows no wallpaper go, and all go
+    /// Keeps the parked set to its policy on every pass: the setting holds,
+    /// the processes of an output that was disconnected or shows no wallpaper go, and all go
     /// when a Shared candidate prepares (its fit counted their memory).
     pub(in crate::manager_runtime) fn keep_parked(&mut self) {
+        self.recovery.keep_recent(self.desktop.manager().recent);
         let outputs = self.recovery.parked_outputs();
         if outputs.is_empty() {
             return;
