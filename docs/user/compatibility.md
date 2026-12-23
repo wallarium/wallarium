@@ -75,7 +75,9 @@ Shown as partially supported (the picker names what is not played):
 Ignored without a refusal (the scene plays, but differs from Wallpaper Engine):
 
 - the HDR bloom settings (the standard bloom is used);
-- a particle emitter placed on a control point that follows the mouse emits from its own origin.
+- a particle emitter placed on a control point that follows the mouse emits from its own origin;
+- a script that changes a particle system's instance settings while the scene plays, for example its
+  playback rate with the music: the system keeps the value the scene starts with.
 
 Very large scenes can exceed the engine's memory budget for decoded textures and are refused with
 `BudgetExceeded`; a hidden layer over the budget is skipped with a warning instead.
