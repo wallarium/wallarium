@@ -290,9 +290,9 @@ impl Timing {
             if slot.state.load(Ordering::Acquire) == RESOLVED {
                 let state = Arc::clone(&slot.state);
                 state.store(MAPPING, Ordering::Release);
-                slot.buffer
-                    .slice(..u64::from(slot.labels.len() as u32 * 2) * 8)
-                    .map_async(wgpu::MapMode::Read, move |result| {
+                let resolved = ..u64::from(slot.labels.len() as u32 * 2) * 8;
+                gpu.queue
+                    .map_read(slot.buffer.slice(resolved), move |result| {
                         state.store(if result.is_ok() { READY } else { FREE }, Ordering::Release);
                     });
             }
