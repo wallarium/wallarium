@@ -106,10 +106,11 @@ struct Connection {
     stream: Option<StreamBody>,
     /// The place a body over 4 MiB holds until the connection ends.
     place: Option<Place>,
-    /// Whatever is not sent by then is lost with the connection. For media that is
-    /// ordinary: the browser stops reading when it has enough, and later asks for the
-    /// rest from where it stopped.
-    deadline: Instant,
+    /// When the connection ends whatever is left of it. A request comes at once, and a
+    /// sound or a video may stay unread: the browser takes what it needs and later asks
+    /// for the rest from where it stopped. A file of the page itself has no deadline: a
+    /// busy page reads late, and one that never reads is not for this server to judge.
+    deadline: Option<Instant>,
     /// Views whose watched navigation this request may answer: those watching at
     /// accept time, narrowed to the ones whose target the request names. Every view
     /// of the instance shares the origin, so a document request for a path is the
@@ -278,7 +279,7 @@ impl AssetServer {
                         response: None,
                         stream: None,
                         place: None,
-                        deadline: now + SHORT_DEADLINE,
+                        deadline: Some(now + SHORT_DEADLINE),
                         documents: self
                             .documents
                             .iter()
@@ -329,7 +330,7 @@ fn process(
     // A previous connection may have spent time in a regular-file syscall. The
     // injected clock cannot make production entry use an older deadline check.
     let now = now.max(Instant::now());
-    if now >= connection.deadline {
+    if connection.deadline.is_some_and(|deadline| now >= deadline) {
         return Ok(true);
     }
     if connection.response.is_none() {
@@ -400,6 +401,9 @@ fn process(
             }
             _ => None,
         };
+        if !matches!(asset, Some((AssetBody::Media { .. }, ..))) {
+            connection.deadline = None;
+        }
         let mut content_range = String::new();
         let (status, status_code, bytes, mime, length) = match asset {
             Some((AssetBody::Metadata(length), mime, _)) => {
@@ -416,8 +420,8 @@ fn process(
             Some((AssetBody::Stream(body) | AssetBody::Media { body, range: None }, mime, _)) => {
                 let length = body.length();
                 connection.stream = Some(body);
-                if connection.place.is_some() {
-                    connection.deadline = now + stream_deadline(length);
+                if connection.place == Some(Place::Media) {
+                    connection.deadline = Some(now + stream_deadline(length));
                 }
                 ("200 OK", 200, Vec::new(), mime, length)
             }
@@ -472,7 +476,8 @@ fn process(
             let Ok(finished) = stream.write_next(&mut connection.socket) else {
                 return Ok(true);
             };
-            if finished || now.max(Instant::now()) >= connection.deadline {
+            let late = |deadline| now.max(Instant::now()) >= deadline;
+            if finished || connection.deadline.is_some_and(late) {
                 return Ok(true);
             }
             if stream.sent() == sent {

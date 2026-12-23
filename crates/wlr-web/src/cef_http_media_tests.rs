@@ -366,7 +366,9 @@ fn a_reader_that_stops_is_dropped_and_goes_on_from_the_same_place() {
             server.tick_at(start).unwrap();
         }
         assert_eq!(server.connections.len(), 1);
-        let deadline = server.connections[0].deadline;
+        let deadline = server.connections[0]
+            .deadline
+            .expect("media may stay unread");
         server
             .tick_at(deadline)
             .expect("a held video is no fault of the browser");

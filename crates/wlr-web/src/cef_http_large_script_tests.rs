@@ -216,29 +216,30 @@ fn active_streams(server: &AssetServer) -> usize {
         .count()
 }
 #[test]
-fn actual_process_deadline_and_truncation_cannot_report_successful_partial_body() {
+fn a_file_of_a_busy_page_waits_for_it_as_long_as_it_takes() {
+    let fixture = Fixture::new();
+    let script = fixture.script();
+    let small = vec![b'y'; 4 * 1024 * 1024];
+    std::fs::write(fixture.0.join("small.json"), &small).unwrap();
+    for (target, expected) in [("/big.js", &script), ("/small.json", &small)] {
+        let mut server = fixture.server();
+        let client = request(&server, target, "");
+        rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096).unwrap();
+        let start = Instant::now();
+        for _ in 0..50 {
+            server.tick_at(start).unwrap();
+        }
+        server.tick_at(start + Duration::from_secs(3600)).unwrap();
+        assert_eq!(server.connections.len(), 1, "{target} is still wanted");
+        let response = drain(&mut server, client, expected.len() + 8192);
+        assert!(body(&response) == expected, "{target}");
+    }
+}
+#[test]
+fn a_file_cut_short_is_no_whole_file_and_a_request_has_a_deadline() {
     let fixture = Fixture::new();
     fixture.script();
-    fixture.sparse("max.data", 256 * 1024 * 1024);
-    let mut server = fixture.server();
     let start = Instant::now();
-    let client = request(&server, "/max.data", "");
-    let admission_before = Instant::now();
-    server.tick_at(start).unwrap();
-    let admission_after = Instant::now();
-    let deadline = server.connections[0].deadline;
-    let max_binary_duration = Duration::from_secs(31);
-    assert!(deadline >= admission_before + max_binary_duration);
-    assert!(deadline <= admission_after + max_binary_duration);
-    server.tick_at(deadline - Duration::from_millis(1)).unwrap();
-    assert_eq!(
-        server.connections[0].deadline, deadline,
-        "progress cannot extend the admission deadline"
-    );
-    server.tick_at(deadline).expect("the browser stays");
-    assert!(server.connections.is_empty());
-    drop(client);
-    drop(server);
     let mut server = fixture.server();
     let client = request(&server, "/big.js", "");
     server.tick().unwrap();
@@ -261,7 +262,7 @@ fn actual_process_deadline_and_truncation_cannot_report_successful_partial_body(
     let _held = TcpStream::connect(ordinary.listener.local_addr().unwrap()).unwrap();
     ordinary.tick().unwrap();
     let real = Instant::now();
-    ordinary.connections[0].deadline = real - Duration::from_secs(1);
+    ordinary.connections[0].deadline = Some(real - Duration::from_secs(1));
     ordinary.tick_at(real - Duration::from_secs(10)).unwrap();
     assert!(
         ordinary.connections.is_empty(),

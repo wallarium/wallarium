@@ -140,3 +140,58 @@ fn large_valid_script_final_statement_paints_literal_pixels_and_stops() {
         "LARGE_SCRIPT firstparty end-of-payload5MiB JS executed; literal128x96 BGRA+GPU RGBA exact; sequence={sequence}; normalstop. No Unity/blob/Wasm/performance/scanout claim."
     );
 }
+
+/// A Unity or Wasm page asks for its data and then works on something else first.
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, user scope and sandbox; the page is busy for 25 s"]
+fn data_of_a_page_that_is_busy_for_25_seconds_arrives() {
+    let fixture = Fixture::new();
+    File::create(fixture.0.join("game.data"))
+        .unwrap()
+        .set_len(60 * 1024 * 1024)
+        .unwrap();
+    std::fs::write(
+        fixture.0.join("busy.html"),
+        r#"<!doctype html><body style="background:#000"><script>
+        const color = color => document.body.style.background = color;
+        setTimeout(async () => {
+          const response = await fetch('game.data');
+          for (const until = performance.now() + 25000; performance.now() < until;);
+          const length = (await response.arrayBuffer()).byteLength;
+          color(length === 60 * 1024 * 1024 ? '#0f0' : '#f00');
+        }, 500);
+        </script>"#,
+    )
+    .unwrap();
+    let config = CefConfig::new(
+        Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
+        &PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME")),
+    )
+    .unwrap()
+    .with_lifetime(CefLifetime::Continuous)
+    .unwrap();
+    let mut session = CefInstance::launch_project_scaled(
+        &config,
+        WebAssets::open(&fixture.0, "busy.html").unwrap(),
+        CefViewport::new([128, 96], 120).unwrap(),
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            Instant::now() < until,
+            "the data never arrived: {}",
+            session.diagnostics()
+        );
+        let mut view = session.view_mut(wlr_web::CefViewId::FIRST).unwrap();
+        if let CefPoll::Frame(frame) = view.poll_frame().expect("the page stays") {
+            let green = frame.pixels[..4] == [0, 255, 0, 255];
+            view.recycle_paint(frame).unwrap();
+            if green {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    session.stop().unwrap();
+}
