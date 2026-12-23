@@ -491,8 +491,7 @@ impl Gpu {
         open_with_foreign: impl FnOnce(
             &wgpu::Adapter,
             &wgpu::DeviceDescriptor<'_>,
-        )
-            -> Result<Option<(wgpu::Device, wgpu::Queue)>, RenderError>,
+        ) -> Result<Option<(wgpu::Device, GpuQueue)>, RenderError>,
     ) -> Result<Self, RenderError> {
         let optional_features = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
             | wgpu::Features::TEXTURE_COMPRESSION_BC
@@ -521,6 +520,7 @@ impl Gpu {
         let (device, queue) = match with_foreign {
             Some(device_queue) => device_queue,
             None => pollster::block_on(adapter.request_device(&desc))
+                .map(|(device, queue)| (device, GpuQueue::new(queue)))
                 .map_err(|e| RenderError::Initialization(e.to_string()))?,
         };
         let device_lost = Arc::new(AtomicBool::new(false));
@@ -535,7 +535,7 @@ impl Gpu {
             instance,
             adapter,
             device,
-            queue: GpuQueue::new(queue),
+            queue,
             device_lost,
             staged_upload_bytes: AtomicU64::new(0),
             pipelines: None,

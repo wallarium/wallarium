@@ -272,7 +272,10 @@ class ArchCheckTests(unittest.TestCase):
             "buffer.slice(..).map_async(mode, done)", "wgpu::Buffer::map_async(&buffer, mode, .., done)",
             "device.raw_device().get_device_queue(0, 0)", "hal.raw_queue()",
             "device.queue_submit(queue, &work, fence)", "device.queue_submit2(queue, &work, fence)",
-            "swapchain.queue_present(queue, &info)", "device.device_wait_idle()",
+            "swapchain.queue_present(queue, &info)", "device.device_wait_idle()", "hal_queue.wait_for_idle()",
+            "let instance = wgpu::Instance::new(descriptor)", "let instance = wgpu :: Instance::default()",
+            "let queue: wgpu::Queue = open()", "use wgpu::{Device, Queue}", "use wgpu::{self, Instance as Raw}",
+            "wgpu::util::StagingBelt::new(device, 1)", "wgpu::util::DownloadBuffer::read_buffer(&device, &queue, &slice, done)",
         ):
             with self.subTest(call=call):
                 self.write(CONFIG, DEPS)
@@ -285,7 +288,8 @@ class ArchCheckTests(unittest.TestCase):
         self.write(RUN, """
             // buffer.map_async(
             const EXAMPLE: &str = "queue_submit(";
-            fn run() { queue.submit([]); stats.queue_wait_count(); }
+            use wgpu::{Device, InstanceDescriptor, QueueWriteBufferView};
+            fn run(queue: &GpuQueue, wgpu: wgpu::InstanceDescriptor) { queue.submit([]); stats.queue_wait_count(); }
             #[cfg(test)]
             mod tests { fn t() { buffer.map_async(mode, done); } }
         """)
