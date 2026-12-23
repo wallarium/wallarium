@@ -444,8 +444,8 @@ impl CefConfig {
         });
         Ok(self)
     }
-    /// Enables bounded local browser audio capture and same-origin media. Default
-    /// configurations stay silent. The host must drain poll_audio and owns playback.
+    /// Enables bounded local browser audio capture. Without it the browser is muted;
+    /// media of the page plays either way. The host must drain poll_audio and owns playback.
     pub fn with_local_audio(mut self) -> Self {
         self.local_audio = true;
         self

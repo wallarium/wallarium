@@ -1,7 +1,8 @@
-//! One owned regular-file body, with one reusable chunk and no full-resource buffer.
+//! One owned regular-file body, whole or a range, with one reusable chunk and no full-resource buffer.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::FileExt;
 
 use crate::WebError;
 
@@ -11,6 +12,7 @@ pub(crate) const STREAM_CHUNK: usize = 64 * 1024;
 #[derive(Debug)]
 pub(crate) struct StreamBody {
     file: File,
+    offset: u64,
     length: u64,
     read: u64,
     sent: u64,
@@ -19,9 +21,10 @@ pub(crate) struct StreamBody {
     end: usize,
 }
 impl StreamBody {
-    pub(super) fn new(file: File, length: u64) -> Self {
+    pub(super) fn new(file: File, offset: u64, length: u64) -> Self {
         Self {
             file,
+            offset,
             length,
             read: 0,
             sent: 0,
@@ -50,7 +53,10 @@ impl StreamBody {
         if self.start == self.end {
             // One chunk fits in usize on every target.
             let count = (self.length - self.read).min(STREAM_CHUNK as u64) as usize;
-            match self.file.read(&mut self.buffer[..count]) {
+            match self
+                .file
+                .read_at(&mut self.buffer[..count], self.offset + self.read)
+            {
                 Ok(0) => return Err(WebError::Asset("asset stream body truncated".into())),
                 Ok(count) => {
                     self.read += count as u64;

@@ -39,7 +39,7 @@ fn stream(assets: &mut WebAssets, name: &str, now: Instant) -> Result<AssetBody,
         .request_http(
             &format!("{ORIGIN}{name}"),
             "GET",
-            true,
+            Places::FREE,
             ByteRange::Absent,
             now,
         )?
@@ -85,7 +85,7 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
         let url = format!("{ORIGIN}{name}");
         assert!(
             matches!(
-                assets.request_http(&url, "HEAD", false, ByteRange::Absent, now).unwrap(),
+                assets.request_http(&url, "HEAD", Places::TAKEN, ByteRange::Absent, now).unwrap(),
                 Some((AssetBody::Metadata(11), actual_mime, actual_encoding))
                     if actual_mime == mime && actual_encoding == encoding
             ),
@@ -97,7 +97,7 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
             .request_http(
                 &format!("{ORIGIN}x.exe.br"),
                 "GET",
-                true,
+                Places::FREE,
                 ByteRange::Absent,
                 now
             )
@@ -108,7 +108,7 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
         assert!(
             matches!(
                 assets
-                    .request_http(&format!("{ORIGIN}{name}"), "GET", true, ByteRange::Absent, now)
+                    .request_http(&format!("{ORIGIN}{name}"), "GET", Places::FREE, ByteRange::Absent, now)
                     .unwrap(),
                 Some((AssetBody::Buffered(bytes), actual_mime, actual_encoding))
                     if bytes.len() == 11 && actual_mime == mime && actual_encoding == encoding
@@ -136,7 +136,7 @@ fn compressed_unityweb_assets_have_metadata_and_stream_body() {
         let url = format!("{ORIGIN}{name}");
         assert!(
             matches!(
-                assets.request_http(&url, "HEAD", false, ByteRange::Absent, now).unwrap(),
+                assets.request_http(&url, "HEAD", Places::TAKEN, ByteRange::Absent, now).unwrap(),
                 Some((AssetBody::Metadata(LENGTH), "application/octet-stream", Some(actual_encoding)))
                     if actual_encoding == encoding
             ),
@@ -144,7 +144,7 @@ fn compressed_unityweb_assets_have_metadata_and_stream_body() {
         );
         assert!(
             matches!(
-                assets.request_http(&url, "GET", true, ByteRange::Absent, now).unwrap(),
+                assets.request_http(&url, "GET", Places::FREE, ByteRange::Absent, now).unwrap(),
                 Some((AssetBody::Stream(body), "application/octet-stream", Some(actual_encoding)))
                     if body.length() == LENGTH && actual_encoding == encoding
             ),
@@ -176,7 +176,7 @@ fn unity_loader_and_binary_limits_apply_to_on_disk_length() {
                 assets.request_http(
                     &format!("{ORIGIN}{name}"),
                     "GET",
-                    false,
+                    Places::TAKEN,
                     ByteRange::Absent,
                     start
                 ),
@@ -216,7 +216,7 @@ fn unity_loader_and_binary_limits_apply_to_on_disk_length() {
             .request_http(
                 &format!("{ORIGIN}Build/game.wasm.br"),
                 "GET",
-                true,
+                Places::FREE,
                 ByteRange::Ignored,
                 start,
             )
@@ -233,17 +233,15 @@ fn cancelled_streams_keep_their_full_session_reservations() {
     fixture.sparse("second.data.gz", 256 * MIB);
     let mut assets = fixture.assets();
     let start = Instant::now();
-    for (name, expected) in [("first.data", 256 * MIB), ("second.data.gz", 512 * MIB)] {
+    for name in ["first.data", "second.data.gz"] {
         let body = stream(&mut assets, name, start).unwrap();
         assert!(matches!(&body, AssetBody::Stream(body) if body.length() == 256 * MIB));
         drop(body);
-        assert_eq!(assets.stream_reserved, expected);
     }
     assert!(matches!(
         stream(&mut assets, "first.data", start),
         Err(WebError::Limit(_))
     ));
-    assert_eq!(assets.stream_reserved, 512 * MIB);
     assert!(
         tests::buffered_get(&mut assets, &format!("{ORIGIN}small.css"))
             .unwrap()
@@ -270,10 +268,6 @@ fn continuous_stream_reservation_renews_at_sixty_seconds() {
         stream(&mut assets, "max.data", start + Duration::from_secs(60)),
         Ok(AssetBody::Stream(_))
     ));
-    assert_eq!(
-        assets.stream_reserved, 0,
-        "continuous charges use their own fixed window"
-    );
     let mut ordinary = fixture.assets();
     for _ in 0..7 {
         assert_eq!(
@@ -311,7 +305,7 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
                 .request_http(
                     &format!("{ORIGIN}{path}"),
                     "GET",
-                    true,
+                    Places::FREE,
                     ByteRange::Absent,
                     now
                 )
@@ -326,16 +320,24 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
                 .request_http(
                     &format!("{ORIGIN}{path}"),
                     "GET",
-                    true,
+                    Places::FREE,
                     ByteRange::Absent,
                     now
                 )
-                .is_err()
+                .unwrap()
+                .is_none(),
+            "{path} is not served and ends nothing"
         );
     }
     assert!(
         assets
-            .request_http("file:///big.js", "GET", true, ByteRange::Absent, now)
+            .request_http(
+                "file:///big.js",
+                "GET",
+                Places::FREE,
+                ByteRange::Absent,
+                now
+            )
             .unwrap()
             .is_none()
     );
@@ -344,7 +346,7 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
             .request_http(
                 &format!("{ORIGIN}big.js"),
                 "POST",
-                true,
+                Places::FREE,
                 ByteRange::Absent,
                 now
             )
@@ -356,7 +358,7 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
             .request_http(
                 &format!("{ORIGIN}big.js"),
                 "GET",
-                false,
+                Places::TAKEN,
                 ByteRange::Absent,
                 now
             )
@@ -370,7 +372,7 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
             .request_http(
                 &format!("{ORIGIN}big.js"),
                 "GET",
-                true,
+                Places::FREE,
                 ByteRange::Ignored,
                 now
             )
@@ -379,5 +381,9 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
             .0,
         AssetBody::RangeUnsupported
     ));
-    assert_eq!(assets.stream_reserved, 0, "refusals were not admissions");
+    fixture.sparse("max.data", 256 * MIB);
+    for _ in 0..2 {
+        // The whole budget is left: refusals were not admissions.
+        stream(&mut assets, "max.data", now).unwrap();
+    }
 }

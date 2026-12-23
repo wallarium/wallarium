@@ -105,7 +105,6 @@ fn every_media_extension_is_served_with_its_type() {
         ("webm", "video/webm"),
         ("mp4", "video/mp4"),
         ("m4v", "video/mp4"),
-        ("ogv", "video/ogg"),
         ("m4a", "audio/mp4"),
         ("aac", "audio/aac"),
         ("ogg", "audio/ogg"),
@@ -189,74 +188,163 @@ fn a_whole_file_comes_without_a_range_and_over_the_budget_the_page_is_refused() 
     let answer = exchange(&mut server, "GET", "whole.webm", "");
     assert_eq!(answer.status(), "200");
     assert!(answer.body == file);
-    for name in ["max.mp4", "small.ogg"] {
-        // 512 MiB a minute: the first is over the rest of it, the second is not.
+    // 512 MiB a minute: the long file is over what is left of them, the short is not.
+    for (name, expected) in [("max.mp4", "503"), ("small.ogg", "200")] {
         let answer = exchange(&mut server, "GET", name, "");
-        let expected = if name == "max.mp4" { "503" } else { "200" };
         assert_eq!(answer.status(), expected, "{name}");
     }
 }
 
-#[test]
-fn media_takes_nothing_from_the_budget_of_ordinary_files() {
-    let fixture = Fixture::new("budget");
-    fixture.sparse("video.webm", 600 * 5_000_000);
-    let mut assets = WebAssets::open(&fixture.0, "index.html").unwrap();
-    assets.continuous();
-    let start = Instant::now();
-    let mut at = 0;
-    // Ten minutes of 5 MB/s.
-    while at < 600 * 5_000_000 {
-        let answer = assets
-            .request_http(
-                "https://wallpaper.invalid/video.webm",
-                "GET",
-                true,
-                ByteRange::From {
-                    first: at,
-                    last: None,
-                },
-                start + Duration::from_millis(at / 5_000),
-            )
-            .unwrap();
-        let Some((AssetBody::Part { bytes, .. }, _, _)) = answer else {
-            panic!("at {at}: {answer:?}");
-        };
-        at += bytes.len() as u64;
-    }
+fn get(
+    assets: &mut WebAssets,
+    name: &str,
+    range: ByteRange,
+    now: Instant,
+) -> Result<Option<AssetBody>, WebError> {
+    let url = format!("https://wallpaper.invalid/{name}");
+    let answer = assets.request_http(&url, "GET", Places::FREE, range, now)?;
+    Ok(answer.map(|(body, _, _)| body))
 }
 
 #[test]
-fn too_many_media_requests_are_refused_and_do_not_end_the_browser() {
-    let fixture = Fixture::new("requests");
-    fixture.numbered("loop.webm", 100);
+fn media_that_spent_its_budgets_is_refused_and_the_page_still_loads_its_files() {
+    let fixture = Fixture::new("budgets");
+    fixture.sparse("video.webm", 600 * 5_000_000);
+    fixture.sparse("music.ogg", 256 * MIB);
+    fixture.sparse("engine.js", 20 * MIB);
     let mut assets = WebAssets::open(&fixture.0, "index.html").unwrap();
     assets.continuous();
-    let now = Instant::now();
-    let mut get = |name: &str, now| {
-        assets.request_http(
-            &format!("https://wallpaper.invalid/{name}"),
-            "GET",
-            true,
-            ByteRange::Suffix(1),
-            now,
-        )
-    };
-    for _ in 0..512 {
-        assert!(matches!(
-            get("loop.webm", now),
-            Ok(Some((AssetBody::Part { .. }, _, _)))
-        ));
+    let start = Instant::now();
+    // Ten minutes of 5 MB/s.
+    for at in (0..600 * 5_000_000).step_by(4 * MIB as usize) {
+        let range = ByteRange::From {
+            first: at,
+            last: None,
+        };
+        let now = start + Duration::from_millis(at / 5_000);
+        let answer = get(&mut assets, "video.webm", range, now).unwrap();
+        assert!(matches!(answer, Some(AssetBody::Media { .. })), "at {at}");
+    }
+
+    let now = start + Duration::from_secs(700);
+    for _ in 0..2 {
+        let answer = get(&mut assets, "music.ogg", ByteRange::Absent, now).unwrap();
+        assert!(matches!(answer, Some(AssetBody::Media { .. })));
+    }
+    for _ in 0..600 {
+        get(&mut assets, "video.webm", ByteRange::Suffix(1), now).expect("the browser stays");
+    }
+    for range in [ByteRange::Absent, ByteRange::Suffix(1)] {
+        let refused = get(&mut assets, "video.webm", range, now).unwrap();
+        assert!(matches!(refused, Some(AssetBody::Busy)), "{range:?}");
     }
     assert!(matches!(
-        get("loop.webm", now),
-        Ok(Some((AssetBody::Busy, _, _)))
+        get(&mut assets, "small.css", ByteRange::Absent, now),
+        Ok(Some(AssetBody::Buffered(_)))
     ));
-    assert!(get("small.css", now).is_err(), "as before");
     assert!(matches!(
-        get("loop.webm", now + Duration::from_secs(60)),
-        Ok(Some((AssetBody::Part { .. }, _, _)))
+        get(&mut assets, "engine.js", ByteRange::Absent, now),
+        Ok(Some(AssetBody::Stream(_)))
     ));
+    let later = now + Duration::from_secs(60);
+    let again = get(&mut assets, "video.webm", ByteRange::Suffix(1), later).unwrap();
+    assert!(matches!(again, Some(AssetBody::Media { .. })));
+}
+
+#[test]
+fn held_media_takes_no_place_of_a_large_script() {
+    let fixture = Fixture::new("places");
+    fixture.sparse("held.webm", 64 * MIB);
+    let script = fixture.numbered("engine.js", 5 * MIB);
+    let mut server = fixture.server();
+    let held: Vec<_> = (0..4)
+        .map(|_| send(&server, "GET", "held.webm", ""))
+        .collect();
+    let until = Instant::now() + Duration::from_secs(2);
+    while server
+        .connections
+        .iter()
+        .filter(|connection| connection.stream.is_some())
+        .count()
+        < held.len()
+    {
+        assert!(Instant::now() < until);
+        server.tick().unwrap();
+    }
+    let answer = exchange(&mut server, "GET", "held.webm", "");
+    assert_eq!(answer.status(), "503", "a fifth whole video waits");
+    let answer = exchange(&mut server, "GET", "held.webm", "Range: bytes=5-9\r\n");
+    assert_eq!(answer.body, [0; 5], "a range needs no place");
+    let answer = exchange(&mut server, "GET", "engine.js", "");
+    assert_eq!(answer.status(), "200");
+    assert!(answer.body == script);
+}
+
+/// One damaged file of a project is a missing file, and the rest goes on.
+#[test]
+fn a_file_that_cannot_be_served_is_not_there_and_the_page_goes_on() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let fixture = Fixture::new("damaged");
+    let outside = Fixture::new("outside");
+    let mut server = fixture.server();
+    for extension in ["webm", "mp4", "ogg", "js", "png", "wasm"] {
+        std::fs::write(outside.0.join("secret"), "secret").unwrap();
+        symlink(
+            outside.0.join("secret"),
+            fixture.0.join(format!("link.{extension}")),
+        )
+        .unwrap();
+        std::fs::create_dir(fixture.0.join(format!("folder.{extension}"))).unwrap();
+        let closed = fixture.0.join(format!("closed.{extension}"));
+        std::fs::write(&closed, "closed").unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        for name in ["link", "folder", "closed"] {
+            for method in ["GET", "HEAD"] {
+                let answer = exchange(&mut server, method, &format!("{name}.{extension}"), "");
+                assert_eq!(answer.status(), "404", "{method} {name}.{extension}");
+                assert!(answer.body.is_empty());
+            }
+        }
+    }
+    let below = exchange(&mut server, "GET", "small.css/below.js", "");
+    assert_eq!(below.status(), "404");
+    let answer = exchange(&mut server, "GET", "small.css", "");
+    assert_eq!(answer.body, b"html{color:red}");
+}
+
+#[test]
+fn a_file_cut_short_while_it_is_sent_ends_only_its_connection() {
+    let fixture = Fixture::new("cut");
+    let mut server = fixture.server();
+    for (name, range) in [
+        ("cut.webm", ""),
+        ("cut.webm", "Range: bytes=1048576-\r\n"),
+        ("cut.js", ""),
+    ] {
+        fixture.sparse(name, 24 * MIB);
+        let mut client = send(&server, "GET", name, range);
+        rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096).unwrap();
+        while server
+            .connections
+            .iter()
+            .all(|connection| connection.stream.is_none())
+        {
+            server.tick().unwrap();
+        }
+        fixture.sparse(name, 0);
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut response = Vec::new();
+        while !read(&mut client, &mut response) {
+            assert!(Instant::now() < until, "{name} {range}");
+            server.tick().expect("the browser stays");
+        }
+        let response = Response::new(&response);
+        let promised: usize = response.header("Content-Length").unwrap().parse().unwrap();
+        assert!(response.body.len() < promised, "the browser sees the cut");
+        assert!(server.connections.is_empty());
+        let answer = exchange(&mut server, "GET", "small.css", "");
+        assert_eq!(answer.body, b"html{color:red}");
+    }
 }
 
 /// Chromium stops reading when it has enough of a video. The connection ends and leaves

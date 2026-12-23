@@ -145,7 +145,11 @@ fn rooted_reads_distinguish_literal_percent_namespace_and_refuse_symlink_escape(
             .unwrap()
             .is_none()
     );
-    assert!(tests::buffered_get(&mut assets, &format!("{ORIGIN}linked.js")).is_err());
+    assert!(
+        tests::buffered_get(&mut assets, &format!("{ORIGIN}linked.js"))
+            .unwrap()
+            .is_none()
+    );
     assert!(WebAssets::open(&scratch.0.join("root-link"), "index.html").is_err());
 }
 

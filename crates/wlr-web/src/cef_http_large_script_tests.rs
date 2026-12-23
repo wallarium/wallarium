@@ -235,10 +235,8 @@ fn actual_process_deadline_and_truncation_cannot_report_successful_partial_body(
         server.connections[0].deadline, deadline,
         "progress cannot extend the admission deadline"
     );
-    assert!(matches!(
-        server.tick_at(deadline),
-        Err(WebError::Limit("asset stream HTTP body deadline"))
-    ));
+    server.tick_at(deadline).expect("the browser stays");
+    assert!(server.connections.is_empty());
     drop(client);
     drop(server);
     let mut server = fixture.server();
@@ -248,12 +246,8 @@ fn actual_process_deadline_and_truncation_cannot_report_successful_partial_body(
         .unwrap()
         .set_len(0)
         .unwrap();
-    assert!(matches!(server.tick(),Err(WebError::Asset(reason)) if reason.contains("truncated")));
-    assert_eq!(
-        server.connections[0].stream.as_ref().unwrap().progress().1,
-        0
-    );
-    drop(client);
+    let response = drain(&mut server, client, 8192);
+    assert!(body(&response).is_empty(), "the length promised more");
     drop(server);
     let mut ordinary = fixture.server();
     let mut partial = TcpStream::connect(ordinary.listener.local_addr().unwrap()).unwrap();

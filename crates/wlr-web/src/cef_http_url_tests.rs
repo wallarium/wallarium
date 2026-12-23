@@ -396,7 +396,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                 .request_http(
                     "https://wallpaper.invalid/large.Js",
                     "HEAD",
-                    false,
+                    Places::TAKEN,
                     ByteRange::Ignored,
                     Instant::now()
                 )
@@ -412,7 +412,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                 .request_http(
                     "https://wallpaper.invalid/large.Js",
                     "GET",
-                    true,
+                    Places::FREE,
                     ByteRange::Ignored,
                     Instant::now()
                 )
@@ -433,7 +433,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                 .request_http(
                     &format!("https://wallpaper.invalid/{name}"),
                     "HEAD",
-                    true,
+                    Places::FREE,
                     ByteRange::Absent,
                     Instant::now()
                 )
@@ -472,7 +472,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                 .request_http(
                     "https://wallpaper.invalid/local.json",
                     "HEAD",
-                    true,
+                    Places::FREE,
                     ByteRange::Absent,
                     Instant::now()
                 )
@@ -486,7 +486,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
             .request_http(
                 "https://wallpaper.invalid/local.json",
                 "HEAD",
-                true,
+                Places::FREE,
                 ByteRange::Absent,
                 Instant::now()
             )
