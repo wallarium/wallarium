@@ -57,6 +57,10 @@ pub enum VideoAudioError {
     Audio(#[from] wlr_audio::AudioError),
 }
 
+/// Longest wait of the picture for a stream that ran dry (decision
+/// `audio/stall-degradation-wallclock`).
+const STARVATION_BOUND: Duration = Duration::from_millis(500);
+
 fn audio_return_retryable(error: &VideoAudioError) -> bool {
     use wlr_audio::AudioError;
     matches!(
@@ -96,7 +100,16 @@ impl PreparedVideoAudio {
         options: PlaybackOptions,
         group: Option<String>,
     ) -> Result<VideoAudioSession, VideoAudioError> {
-        self.activate_with(|| RecoveringPlayback::new_grouped(options, group))
+        self.activate_with(|| {
+            RecoveringPlayback::new_grouped(
+                options,
+                group,
+                crate::recovery::Stream {
+                    buffer: wlr_audio::BufferRequest::CONTINUOUS,
+                    underrun: wlr_audio::UnderrunPolicy::Hold,
+                },
+            )
+        })
     }
     fn activate_with(
         &mut self,
@@ -193,7 +206,7 @@ impl PreparedVideoAudio {
             stopped: false,
             started: false,
             last_clock: Duration::ZERO,
-            underruns: 0,
+            starved: None,
             fallback: None,
             audio_return: AudioReturn::default(),
             retirement_fault: None,
@@ -331,7 +344,8 @@ pub struct VideoAudioSession {
     stopped: bool,
     started: bool,
     last_clock: Duration,
-    underruns: u64,
+    /// Since when this host has seen the stream dry.
+    starved: Option<Instant>,
     fallback: Option<(Instant, Duration)>,
     audio_return: AudioReturn,
     retirement_fault: Option<std::sync::Arc<str>>,
@@ -1192,10 +1206,7 @@ impl VideoAudioSession {
             )
             .into());
         }
-        if self.started && snapshot.underruns > self.underruns {
-            self.playback.pause();
-            return Err(wlr_audio::AudioError::Backend("audio underflow: terminal timeline fault; host must use anchored video clock fallback".into()).into());
-        }
+        self.watch_starvation(&snapshot)?;
         if let Some(clock) = snapshot.played {
             self.last_clock = clock;
         }
@@ -1404,6 +1415,22 @@ impl VideoAudioSession {
         }
         Ok(due)
     }
+    /// A dry stream keeps its place: the clock, and with it the picture, waits for the PCM
+    /// this session goes on submitting. Past [`STARVATION_BOUND`] the wait shows, so the
+    /// session returns to its own clock and reopens the stream.
+    fn watch_starvation(&mut self, snapshot: &PlaybackSnapshot) -> Result<(), VideoAudioError> {
+        if snapshot.state != PlaybackState::Underrun {
+            if let Some(since) = self.starved.take() {
+                eprintln!("video audio ran dry; resumed after {:?}", since.elapsed());
+            }
+            return Ok(());
+        }
+        if self.starved.get_or_insert_with(Instant::now).elapsed() < STARVATION_BOUND {
+            return Ok(());
+        }
+        self.starved = None;
+        Err(wlr_audio::AudioError::Backend("playback stayed dry; restart required".into()).into())
+    }
     /// One submission through the playback rate: stretched audio left from a
     /// full stream goes first (and `samples` waits); otherwise `samples` (the
     /// next media frames, `consume` of them from the current block) is taken
@@ -1464,7 +1491,6 @@ impl VideoAudioSession {
 
     fn start_playback(&mut self) {
         if !self.started {
-            self.underruns = self.playback.snapshot().underruns;
             self.started = true;
         }
         self.playback.start();
@@ -2245,6 +2271,54 @@ mod tests {
             session.stop().unwrap();
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// The server ran dry for a moment: sound and picture wait and go on from the same
+    /// place on the same stream.
+    #[test]
+    fn a_short_starvation_resumes_the_same_stream_where_it_stopped() {
+        let (dir, mut session, output, length) = looping_session("starved");
+        let clock = std::sync::atomic::AtomicU64::new(0);
+        play_loops(&mut session, &output, &clock, 1, Duration::ZERO);
+        while output.consume(480) {}
+        let held = session.playback_snapshot().played.expect("audible");
+        assert!(session.tick_output().is_ok());
+        assert!(!session.recovery_snapshot().recovering);
+        assert_eq!(session.playback_snapshot().played, Some(held));
+        play_loops(&mut session, &output, &clock, 2, Duration::ZERO);
+        assert_eq!(output.opened(), 1, "the stream was kept");
+        let played = session.playback_snapshot().played.expect("audible");
+        assert_eq!(
+            saturating_frames(played) - saturating_frames(held),
+            (2 * length).next_multiple_of(480),
+            "nothing skipped or repeated"
+        );
+        session.stop().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stream that stays dry does not hold the picture for long.
+    #[test]
+    fn a_long_starvation_returns_the_picture_to_its_own_clock() {
+        let (dir, mut session, output, _) = looping_session("starved-long");
+        let clock = std::sync::atomic::AtomicU64::new(0);
+        play_loops(&mut session, &output, &clock, 1, Duration::ZERO);
+        while output.consume(480) {}
+        let held = session.recovery_snapshot().media_position;
+        let started = Instant::now();
+        while output.opened() == 1 {
+            session.tick_output().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10), "no new stream");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.elapsed() >= STARVATION_BOUND);
+        assert_eq!(
+            session.recovery_snapshot().reason,
+            Some(wlr_audio::PlaybackRecoveryReason::Underrun)
+        );
+        assert!(session.recovery_snapshot().media_position > held);
+        session.stop().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The server's audible output frame: what the stream reports as played.

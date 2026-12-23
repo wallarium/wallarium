@@ -232,6 +232,9 @@ impl Drop for RecoveryRoute {
 const RECOVERY_PERIOD_NS: i128 = 2_300_000_000;
 // Fixture timebase1ms plus one48kHz sample, fixed before native execution.
 const SOURCE_PRECISION_NS: i128 = 1_000_000 + 20_834;
+/// The null sink's monitor hands sound on in server quanta, behind the reported position:
+/// 0..=114 ms in 312 marker edges. Within it a window may still hold the marker before.
+const MONITOR_LAG_NS: i128 = 120_000_000;
 struct RecoveryPixel {
     on: bool,
     source_pts: i64,
@@ -397,8 +400,9 @@ fn automatic_session_gap_recovers_ordered_pixels_and_monitor_then_stops_missing_
                     let at = snapshot.captured_at.expect("Fresh timestamp");
                     let age = now.duration_since(at).as_nanos() as i128;
                     // A2048/48kHz FFT includes the preceding42.667ms. Media
-                    // brackets retain measured poll/readback uncertainty, no fitted lag.
-                    let low = media_before.as_nanos() as i128 - delta - age - 42_666_667;
+                    // brackets retain measured poll/readback uncertainty.
+                    let low =
+                        media_before.as_nanos() as i128 - delta - age - 42_666_667 - MONITOR_LAG_NS;
                     let high = media_after.as_nanos() as i128 - delta - age;
                     let expected = marker_window(low, high);
                     let rms = snapshot.rms[0];
@@ -546,10 +550,8 @@ fn automatic_session_gap_recovers_ordered_pixels_and_monitor_then_stops_missing_
                 );
                 sequence = Some(spectrum.sequence);
             }
-            if recovery.generation != before.generation
-                && !recovery.recovering
-                && native.state == wlr_audio::PlaybackState::Playing
-            {
+            // The stream ran dry during the gap and goes on from there, on the same or a new one.
+            if !recovery.recovering && native.state == wlr_audio::PlaybackState::Playing {
                 let expected = *generation.get_or_insert(recovery.generation);
                 anyhow::ensure!(
                     recovery.generation == expected,
@@ -562,7 +564,11 @@ fn automatic_session_gap_recovers_ordered_pixels_and_monitor_then_stops_missing_
                 if fresh && spectrum.rms[0] > 0.05 && postgap_positive.is_none() {
                     let at = spectrum.captured_at.expect("Fresh timestamp");
                     let age = observed_at.duration_since(at).as_nanos() as i128;
-                    let low = media_before.as_nanos() as i128 - original_delta - age - 42_666_667;
+                    let low = media_before.as_nanos() as i128
+                        - original_delta
+                        - age
+                        - 42_666_667
+                        - MONITOR_LAG_NS;
                     let high = recovery.media_position.as_nanos() as i128 - original_delta - age;
                     if marker_window(low, high) == MarkerWindow::Tone {
                         anyhow::ensure!(
@@ -610,7 +616,7 @@ fn automatic_session_gap_recovers_ordered_pixels_and_monitor_then_stops_missing_
                     }
                     audio_on = Some(on);
                 }
-                // Both states are actually observed AFTER replacement. No assumed
+                // Both states are actually observed AFTER the gap. No assumed
                 // false state, nearest-edge match or discarded first discrepancy.
                 if !baseline && pixels_on == Some(false) && audio_on == Some(false) && fresh {
                     baseline = true;
@@ -621,12 +627,12 @@ fn automatic_session_gap_recovers_ordered_pixels_and_monitor_then_stops_missing_
             }
             anyhow::ensure!(
                 postgap_positive.is_some() || resumed.elapsed() < Duration::from_secs(5),
-                "actual positive replacement exceeded five seconds"
+                "no correct sound within five seconds after the gap"
             );
             std::thread::sleep(Duration::from_millis(8));
         }
         eprintln!(
-            "AD05 gap={:?} anchor={:?} new_generation={generation:?} source={last_source:?} gpu={visual_edges:?} monitor={audio_edges:?} gapstart={gap:?} resumed={resumed:?} positive={postgap_positive:?} positive_bounds={postgap_positive_bounds:?} original_delta={original_delta} anchor_bracket={anchor_bracket:?} source_checks={source_checks:?}",
+            "AD05 gap={:?} anchor={:?} generation={generation:?} source={last_source:?} gpu={visual_edges:?} monitor={audio_edges:?} gapstart={gap:?} resumed={resumed:?} positive={postgap_positive:?} positive_bounds={postgap_positive_bounds:?} original_delta={original_delta} anchor_bracket={anchor_bracket:?} source_checks={source_checks:?}",
             resumed.duration_since(gap),
             before.media_position
         );

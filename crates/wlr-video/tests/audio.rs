@@ -235,7 +235,7 @@ fn real_audio_master_offsets_unequal_ends_three_cycles() {
 
 #[test]
 #[ignore = "needs the gate's null sink WLR_AUDIO_TEST_SINK on its isolated Pulse server"]
-fn audio_underflow_recovers_generation_without_media_rewind() {
+fn audio_underflow_resumes_the_same_stream_without_media_rewind() {
     use wlr_video::{VideoAudioOpen, VideoAudioSession};
     let sink = std::env::var("WLR_AUDIO_TEST_SINK").expect("the audio gate supplies the null sink");
     assert!(sink.starts_with("wlr_audio_test_"));
@@ -271,16 +271,21 @@ fn audio_underflow_recovers_generation_without_media_rewind() {
             last_pts = frame.pts;
             presented += 1;
         }
-        let recovery = session.recovery_snapshot();
-        if recovery.generation != old_generation && !recovery.recovering && presented >= 5 {
+        let snapshot = session.playback_snapshot();
+        if snapshot.state == wlr_audio::PlaybackState::Playing && presented >= 5 {
+            assert!(
+                snapshot.underruns > 0,
+                "the pause outlasted all the buffered sound"
+            );
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "recovery did not rejoin: {recovery:?}"
+            "playback did not resume: {snapshot:?}"
         );
         thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(session.playback_snapshot().generation, old_generation);
     assert!(session.playback_snapshot().played.unwrap() >= anchor);
     eprintln!(
         "AUDIO_RECOVERY anchor={anchor:?} last_frame={last_pts:?} frames={presented} generation={}",

@@ -6,8 +6,8 @@ use std::{
 };
 use wlr_audio::reopen::{self, ReopenBackoff};
 use wlr_audio::{
-    AudioError, Playback, PlaybackOptions, PlaybackRecoveryReason, PlaybackRetirement,
-    PlaybackSnapshot, SubmitStatus,
+    AudioError, BufferRequest, Playback, PlaybackOptions, PlaybackRecoveryReason,
+    PlaybackRetirement, PlaybackSnapshot, PlaybackState, SubmitStatus, UnderrunPolicy,
 };
 /// Observable generation/anchor handoff; frames from an older generation must be discarded.
 #[derive(Debug, Clone)]
@@ -50,13 +50,21 @@ pub(crate) struct RecoveringPlayback {
     backoff: ReopenBackoff,
     creation_error: Option<std::sync::Arc<str>>,
     submitted: Cell<bool>,
+    stream: Stream,
+}
+/// How a session's stream buffers and what it does when it runs dry.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stream {
+    pub(crate) buffer: BufferRequest,
+    pub(crate) underrun: UnderrunPolicy,
 }
 impl RecoveringPlayback {
     pub(crate) fn new_grouped(
         options: PlaybackOptions,
         group: Option<String>,
+        stream: Stream,
     ) -> Result<Self, AudioError> {
-        let playback = create_playback(options.clone(), group.as_deref())?;
+        let playback = create_playback(options.clone(), group.as_deref(), stream)?;
         Ok(Self {
             playback,
             sink: options.sink,
@@ -70,6 +78,7 @@ impl RecoveringPlayback {
             backoff: ReopenBackoff::default(),
             creation_error: None,
             submitted: Cell::new(false),
+            stream,
         })
     }
     /// A playback whose stream the test drains (see [`test_output::TestOutput`]).
@@ -88,11 +97,20 @@ impl RecoveringPlayback {
             backoff: ReopenBackoff::default(),
             creation_error: None,
             submitted: Cell::new(false),
+            stream: Stream {
+                buffer: BufferRequest::CONTINUOUS,
+                underrun: UnderrunPolicy::Hold,
+            },
         }
     }
     pub(crate) fn begin(&mut self) {
         if !self.recovering {
-            self.reason = self.playback.snapshot().recovery_reason;
+            let snapshot = self.playback.snapshot();
+            // A stream that holds through an underrun leaves it to its host to give up.
+            self.reason = snapshot.recovery_reason.or_else(|| {
+                (snapshot.state == PlaybackState::Underrun)
+                    .then_some(PlaybackRecoveryReason::Underrun)
+            });
             self.recovering = true;
             self.retired = false;
             self.retry_at = None;
@@ -188,6 +206,7 @@ impl RecoveringPlayback {
                 muted: self.muted.get(),
             },
             self.group.as_deref(),
+            self.stream,
         )
     }
     pub(crate) fn snapshot(&self) -> PlaybackSnapshot {
@@ -269,11 +288,13 @@ fn reopen_allowed(
 ) -> bool {
     retired && owners_ready && retry_at.is_some_and(|at| now >= at)
 }
-fn create_playback(options: PlaybackOptions, group: Option<&str>) -> Result<Native, AudioError> {
-    let playback = match group {
-        Some(group) => Playback::new_grouped(options, group.to_owned()),
-        None => Playback::new(options),
-    }?;
+fn create_playback(
+    options: PlaybackOptions,
+    group: Option<&str>,
+    stream: Stream,
+) -> Result<Native, AudioError> {
+    let group = group.map(str::to_owned);
+    let playback = Playback::open(options, group, stream.buffer, stream.underrun)?;
     #[cfg(test)]
     let playback = Native::Pulse(playback);
     Ok(playback)

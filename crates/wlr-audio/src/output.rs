@@ -57,7 +57,7 @@ impl AudioOutput {
         buffer: BufferRequest,
         underrun: UnderrunPolicy,
     ) -> Result<Self, AudioError> {
-        Playback::open(options, group, buffer, underrun).map(Self::Pulse)
+        Playback::open(options, Some(group), buffer, underrun).map(Self::Pulse)
     }
     /// No native output backend on this OS.
     ///
