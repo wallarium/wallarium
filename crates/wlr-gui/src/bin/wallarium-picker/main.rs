@@ -8,6 +8,7 @@
 mod app;
 mod frame_stats;
 mod media;
+mod opening_size;
 mod raise;
 mod service_ui;
 mod view;
@@ -106,7 +107,13 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
+    let opening_size = opening_size::OpeningSize::default();
+    slint::BackendSelector::new()
+        .with_winit_custom_application_handler(opening_size.clone())
+        .select()
+        .context("starting the window system")?;
     let window = AppWindow::new().context("creating the window")?;
+    opening_size.watch(&window);
     // Wayland app_id / X11 class: what compositor rules (niri `match app-id`)
     // and the launcher (`StartupWMClass` of the .desktop file) match on.
     slint::set_xdg_app_id(wlr_gui::APP_ID).context("setting the window app_id")?;

@@ -532,7 +532,7 @@ component PropEditor inherits HorizontalLayout {
     }
 }
 
-// Detailed verdicts can grow below the apply controls. Checking, supported
+// Detailed verdicts can grow below the monitors. Checking, supported
 // and unknown share one reserved line.
 struct CompatibilityVerdict { code: int, explanation: string, reasons: [string] }
 
@@ -804,6 +804,8 @@ export component DetailsPanel inherits Rectangle {
     // Narrow panels stack rows that do not fit side by side.
     property <bool> narrow: self.width < 430px;
     border-width: 0px;
+    // Height of the pinned apply bar while a wallpaper is shown; notices stay above it.
+    out property <length> apply-height: Backend.details.has ? apply-bar.height : 0px;
     property <bool> playing: Backend.details.animated && Backend.selected-frame-ready;
     property <string> active-output: Backend.details.active-on;
     property <string> active-output-label: @tr("Now on: {}", Backend.details.active-on);
@@ -853,197 +855,215 @@ export component DetailsPanel inherits Rectangle {
         active: Backend.details.has;
         slide: 0px;
         veil-color: Theme.surface;
-        details-scroll := ScrollView {
+        VerticalLayout {
             x: 1px;
             width: parent.width - 1px;
-            content-width: self.visible-width;
-            VerticalLayout {
-                width: details-scroll.visible-width;
-                padding: 20px;
-                spacing: 16px;
-                alignment: start;
-
-                // Preview.
-                Rectangle {
-                    height: (parent.width - 40px) * 9 / 16;
-                    border-radius: Theme.radius-l;
-                    background: Theme.surface2;
-                    clip: true;
-                    drop-shadow-blur: 14px;
-                    drop-shadow-color: #00000080;
-                    DetailsPreview {
-                        width: parent.width;
-                        height: parent.height;
-                        selected-dir: Backend.details.dir;
-                        selected-image: root.playing ? Backend.selected-frame : Backend.details.still;
-                    }
-                    Badge {
-                        x: 10px;
-                        y: parent.height - self.height - 10px + 4px * (1 - self.opacity);
-                        opacity: root.active-output != "" ? 1 : 0;
-                        visible: self.opacity > 0;
-                        animate opacity { duration: Theme.normal; easing: ease-out; }
-                        label: root.last-active-output-label;
-                        fill: #2f9e5ee6;
-                        has-icon: true;
-                        icon: @image-url("icons/monitor.svg");
-                    }
-                }
-
-                // Title and meta.
+            details-scroll := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
                 VerticalLayout {
-                    spacing: 6px;
-                    Text {
-                        min-width: 0px;
-                        text: Backend.details.title;
-                        color: Theme.text;
-                        font-size: Theme.font-xl;
-                        font-weight: 750;
-                        wrap: word-wrap;
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: start;
-                        Badge {
-                            label: Labels.kind(Backend.details.kind);
-                            fill: Theme.surface3;
-                            tint: Theme.text;
-                        }
-                        Badge {
-                            label: Labels.rating(Backend.details.rating);
-                            fill: Backend.details.rating == 2 ? Theme.danger-soft : Theme.surface3;
-                            tint: Backend.details.rating == 2 ? Theme.danger : Theme.muted;
-                        }
-                        Text {
-                            text: Labels.source(Backend.details.source) + (Backend.details.workshop-id != "" ? " · " + Backend.details.workshop-id : "");
-                            color: Theme.faint;
-                            font-size: Theme.font-s;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-                    // Tags as one wrapped line: a row of chips cannot wrap.
-                    if Backend.details.tags-line != "": Text {
-                        min-width: 0px;
-                        text: Backend.details.tags-line;
-                        color: Theme.muted;
-                        font-size: Theme.font-xs;
-                        wrap: word-wrap;
-                    }
-                }
+                    width: details-scroll.visible-width;
+                    padding: 20px;
+                    spacing: 16px;
+                    alignment: start;
 
-                // Monitors and apply.
-                Section {
-                    title: @tr("Where to show");
-                    subtitle: Backend.monitors.length > 1 ? @tr("Click monitors to select them.") : "";
-                    MonitorMap {
-                        monitors: Backend.monitors;
-                        toggled(name) => { Backend.toggle-monitor(name); }
-                    }
-                    if Backend.monitors.length > 1: HorizontalLayout {
-                        spacing: 8px;
-                        Button {
-                            text: @tr("All monitors");
-                            variant: 1;
-                            compact: true;
+                    // Preview.
+                    Rectangle {
+                        height: (parent.width - 40px) * 9 / 16;
+                        border-radius: Theme.radius-l;
+                        background: Theme.surface2;
+                        clip: true;
+                        drop-shadow-blur: 14px;
+                        drop-shadow-color: #00000080;
+                        DetailsPreview {
+                            width: parent.width;
+                            height: parent.height;
+                            selected-dir: Backend.details.dir;
+                            selected-image: root.playing ? Backend.selected-frame : Backend.details.still;
+                        }
+                        Badge {
+                            x: 10px;
+                            y: parent.height - self.height - 10px + 4px * (1 - self.opacity);
+                            opacity: root.active-output != "" ? 1 : 0;
+                            visible: self.opacity > 0;
+                            animate opacity { duration: Theme.normal; easing: ease-out; }
+                            label: root.last-active-output-label;
+                            fill: #2f9e5ee6;
                             has-icon: true;
                             icon: @image-url("icons/monitor.svg");
-                            clicked => { Backend.select-all-monitors(); }
                         }
-                        Rectangle { horizontal-stretch: 1; }
                     }
+
+                    // Title and meta.
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            min-width: 0px;
+                            text: Backend.details.title;
+                            color: Theme.text;
+                            font-size: Theme.font-xl;
+                            font-weight: 750;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Badge {
+                                label: Labels.kind(Backend.details.kind);
+                                fill: Theme.surface3;
+                                tint: Theme.text;
+                            }
+                            Badge {
+                                label: Labels.rating(Backend.details.rating);
+                                fill: Backend.details.rating == 2 ? Theme.danger-soft : Theme.surface3;
+                                tint: Backend.details.rating == 2 ? Theme.danger : Theme.muted;
+                            }
+                            Text {
+                                text: Labels.source(Backend.details.source) + (Backend.details.workshop-id != "" ? " · " + Backend.details.workshop-id : "");
+                                color: Theme.faint;
+                                font-size: Theme.font-s;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        // Tags as one wrapped line: a row of chips cannot wrap.
+                        if Backend.details.tags-line != "": Text {
+                            min-width: 0px;
+                            text: Backend.details.tags-line;
+                            color: Theme.muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // Monitors.
+                    Section {
+                        title: @tr("Where to show");
+                        subtitle: Backend.monitors.length > 1 ? @tr("Click monitors to select them.") : "";
+                        MonitorMap {
+                            monitors: Backend.monitors;
+                            toggled(name) => { Backend.toggle-monitor(name); }
+                        }
+                        if Backend.monitors.length > 1: HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: @tr("All monitors");
+                                variant: 1;
+                                compact: true;
+                                has-icon: true;
+                                icon: @image-url("icons/monitor.svg");
+                                clicked => { Backend.select-all-monitors(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                    SupportVerdict { }
+
+                    // One sound for every monitor with this wallpaper.
+                    WallpaperSound { }
+
+                    // Description.
+                    if Backend.details.description != "": Section {
+                        title: @tr("Description");
+                        Text {
+                            min-width: 0px;
+                            text: Backend.details.description;
+                            color: Theme.muted;
+                            font-size: Theme.font-s;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Divider { }
+
+                    // Properties.
+                    Section {
+                        title: @tr("Properties");
+                        subtitle: Backend.props-state == 1 ? @tr("Loading properties…")
+                            : Backend.props-state == 2 ? @tr("No connection to the wallpaper service. Properties appear when it is running.")
+                            : Backend.props-state == 3 ? @tr("Properties are unavailable because the wallpaper service could not inspect this wallpaper.")
+                            : Backend.props.length == 0 ? @tr("This wallpaper has no adjustable properties.")
+                            : Backend.props-mode == 1 ? @tr("View only: properties change on a wallpaper that is on a monitor. Apply it first.")
+                            : Backend.props-mode == 2 ? @tr("View only: the wallpaper service is not running.")
+                            : @tr("Changes show at once and are saved on release.");
+                        // A preview on a monitor of a Shared process shows on all of its monitors.
+                        if Backend.props-mode == 0 && Backend.props.length > 0: StatusNote {
+                            data: {
+                                text: Backend.preview-spreads ? @tr("The change also shows on the other monitors where these wallpapers are drawn together") : "",
+                                icon: @image-url("icons/info.svg"),
+                                tint: Theme.warning,
+                            };
+                        }
+                        if Backend.presets.length > 0: VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: @tr("Preset");
+                                color: Theme.text;
+                                font-size: Theme.font-m;
+                            }
+                            ComboBox {
+                                enabled: Backend.preset-editable;
+                                accessible-label: @tr("Preset");
+                                model: Backend.presets;
+                                current-index: Backend.preset-selected;
+                                selected => { Backend.preset-chosen(self.current-index); }
+                            }
+                        }
+                        for item in Backend.props: PropEditor {
+                            prop: item;
+                            editable: Backend.props-mode == 0;
+                        }
+                        if Backend.playback-mode != 0: Row {
+                            label: @tr("Speed of effects");
+                            hint: Backend.playback-note;
+                        }
+                        if Backend.props-resettable && Backend.props-mode == 0: HorizontalLayout {
+                            alignment: end;
+                            Button {
+                                text: @tr("Reset to author's values");
+                                variant: 2;
+                                compact: true;
+                                clicked => { Backend.prop-reset(); }
+                            }
+                        }
+                    }
+
+                    // Location.
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Backend.details.dir-label;
+                            color: Theme.faint;
+                            font-size: Theme.font-xs;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        IconButton {
+                            icon: @image-url("icons/folder.svg");
+                            label: @tr("Open folder");
+                            width: 26px;
+                            height: 26px;
+                            clicked => { Backend.open-folder(Backend.details.dir); }
+                        }
+                    }
+                }
+            }
+            // The apply button stays in view whatever the content above needs.
+            apply-bar := Rectangle {
+                vertical-stretch: 0;
+                Rectangle {
+                    y: 0px;
+                    height: 1px;
+                    background: Theme.border;
+                }
+                VerticalLayout {
+                    padding: 20px;
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: 8px;
                     ApplyButton { }
                     FpsCeilingNote { }
-                }
-                SupportVerdict { }
-
-                // One sound for every monitor with this wallpaper.
-                WallpaperSound { }
-
-                // Description.
-                if Backend.details.description != "": Section {
-                    title: @tr("Description");
-                    Text {
-                        min-width: 0px;
-                        text: Backend.details.description;
-                        color: Theme.muted;
-                        font-size: Theme.font-s;
-                        wrap: word-wrap;
-                    }
-                }
-
-                Divider { }
-
-                // Properties.
-                Section {
-                    title: @tr("Properties");
-                    subtitle: Backend.props-state == 1 ? @tr("Loading properties…")
-                        : Backend.props-state == 2 ? @tr("No connection to the wallpaper service. Properties appear when it is running.")
-                        : Backend.props-state == 3 ? @tr("Properties are unavailable because the wallpaper service could not inspect this wallpaper.")
-                        : Backend.props.length == 0 ? @tr("This wallpaper has no adjustable properties.")
-                        : Backend.props-mode == 1 ? @tr("View only: properties change on a wallpaper that is on a monitor. Apply it first.")
-                        : Backend.props-mode == 2 ? @tr("View only: the wallpaper service is not running.")
-                        : @tr("Changes show at once and are saved on release.");
-                    // A preview on a monitor of a Shared process shows on all of its monitors.
-                    if Backend.props-mode == 0 && Backend.props.length > 0: StatusNote {
-                        data: {
-                            text: Backend.preview-spreads ? @tr("The change also shows on the other monitors where these wallpapers are drawn together") : "",
-                            icon: @image-url("icons/info.svg"),
-                            tint: Theme.warning,
-                        };
-                    }
-                    if Backend.presets.length > 0: VerticalLayout {
-                        spacing: 4px;
-                        Text {
-                            text: @tr("Preset");
-                            color: Theme.text;
-                            font-size: Theme.font-m;
-                        }
-                        ComboBox {
-                            enabled: Backend.preset-editable;
-                            accessible-label: @tr("Preset");
-                            model: Backend.presets;
-                            current-index: Backend.preset-selected;
-                            selected => { Backend.preset-chosen(self.current-index); }
-                        }
-                    }
-                    for item in Backend.props: PropEditor {
-                        prop: item;
-                        editable: Backend.props-mode == 0;
-                    }
-                    if Backend.playback-mode != 0: Row {
-                        label: @tr("Speed of effects");
-                        hint: Backend.playback-note;
-                    }
-                    if Backend.props-resettable && Backend.props-mode == 0: HorizontalLayout {
-                        alignment: end;
-                        Button {
-                            text: @tr("Reset to author's values");
-                            variant: 2;
-                            compact: true;
-                            clicked => { Backend.prop-reset(); }
-                        }
-                    }
-                }
-
-                // Location.
-                HorizontalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: Backend.details.dir-label;
-                        color: Theme.faint;
-                        font-size: Theme.font-xs;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                    }
-                    IconButton {
-                        icon: @image-url("icons/folder.svg");
-                        label: @tr("Open folder");
-                        width: 26px;
-                        height: 26px;
-                        clicked => { Backend.open-folder(Backend.details.dir); }
-                    }
                 }
             }
         }

@@ -331,6 +331,8 @@ export component CatalogPage inherits Rectangle {
     // Narrow windows stack the filters in more rows.
     // Set by the window from its own width (a page's width comes from its layout).
     in property <bool> compact: false;
+    // Height of the apply bar at the bottom of the wallpaper panel.
+    out property <length> apply-height: details.apply-height;
     property <length> gap: 16px;
     property <length> min-card: 190px;
     property <length> grid-w: grid.visible-width - 4px;
@@ -656,7 +658,7 @@ export component CatalogPage inherits Rectangle {
             }
         }
         // Narrow windows give the grid more room (the panel wraps and scrolls).
-        DetailsPanel {
+        details := DetailsPanel {
             min-width: root.compact ? 300px : 360px;
             max-width: 460px;
             horizontal-stretch: 0.35;

@@ -362,10 +362,15 @@ enum PageWarmup { waiting, monitors, settings, done }
 export component AppWindow inherits Window {
     title: @tr("Wallarium");
     icon: @image-url("../data/wallarium.svg");
-    preferred-width: 1440px;
-    preferred-height: 900px;
+    // The size the window opens with; opening_size.rs lowers it to the bounds
+    // the compositor gives.
+    in-out property <length> opening-width: 1440px;
+    in-out property <length> opening-height: 900px;
+    preferred-width: root.opening-width;
+    preferred-height: root.opening-height;
     min-width: 880px;
-    min-height: 620px;
+    // Fits a 1920×1080 screen at 200 % with a panel and a title bar.
+    min-height: 460px;
     background: Theme.bg;
     default-font-size: Theme.font-m;
     // Narrow windows get an icon-only sidebar.
@@ -585,7 +590,9 @@ export component AppWindow inherits Window {
 
         dock := VerticalLayout {
             x: parent.width - self.width - 24px;
-            y: parent.height - self.height - 24px;
+            // Above the apply bar of the catalog.
+            property <length> apply-height: Backend.page == 0 ? catalog.apply-height : 0px;
+            y: parent.height - self.height - 24px - self.apply-height;
             width: 380px;
             height: self.preferred-height;
             alignment: end;
