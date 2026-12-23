@@ -2,9 +2,10 @@
 //!
 //! wgpu lets anyone who holds an instance create a surface and configure it on
 //! any device of that instance. The raw instance and surfaces therefore never
-//! leave this module: a surface change that skips the lock does not compile.
-//! Buffers and the raw Vulkan device stay reachable; `tools/arch_check.py`
-//! refuses mappings and raw queue calls in the other modules.
+//! leave this module: through a [`Gpu`], a surface change that skips the lock
+//! does not compile. Code can still open a wgpu instance and device of its own,
+//! map a buffer or take the raw Vulkan device; `tools/arch_check.py` refuses
+//! these in the other modules.
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::{Gpu, RenderError};
