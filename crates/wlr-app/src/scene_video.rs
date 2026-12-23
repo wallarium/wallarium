@@ -234,27 +234,33 @@ impl SceneVideos {
     }
 }
 
+/// The loop length of a stream that fits its TEX.
+fn loop_duration(texture: &SceneVideoTexture, info: &wlr_video::VideoInfo) -> Result<Duration> {
+    let [width, height] = texture.extent;
+    ensure!(
+        [info.width, info.height] == texture.extent,
+        "stream is {}x{}, the TEX declares {width}x{height}",
+        info.width,
+        info.height,
+    );
+    // The video stream's own duration, not the container's: an audio
+    // track (never played) can outlast the frames.
+    info.stream_duration
+        .filter(|duration| !duration.is_zero())
+        .context("video stream has no finite non-zero duration")
+}
+
 impl SceneVideo {
     fn open(texture: &SceneVideoTexture, file: File) -> Result<Self> {
-        let playback = VideoPlayback::new_with_output(
+        let mut playback = VideoPlayback::new_with_output(
             file,
             VideoOutput::RgbaSrgb,
             VideoDecodePolicy::Software,
         )?;
-        let info = playback.info();
-        let [width, height] = texture.extent;
-        ensure!(
-            [info.width, info.height] == texture.extent,
-            "stream is {}x{}, the TEX declares {width}x{height}",
-            info.width,
-            info.height,
-        );
-        // The video stream's own duration, not the container's: an audio
-        // track (never played) can outlast the frames.
-        let duration = info
-            .stream_duration
-            .filter(|duration| !duration.is_zero())
-            .context("video stream has no finite non-zero duration")?;
+        let duration = match loop_duration(texture, playback.info()) {
+            Ok(duration) => duration,
+            Err(refusal) => return Err(crate::cleanup::failed(refusal, playback.stop())),
+        };
         Ok(Self {
             id: texture.id,
             name: texture.name.clone(),
