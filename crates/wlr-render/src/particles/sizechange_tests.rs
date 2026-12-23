@@ -276,7 +276,7 @@ impl Fixture {
             ("grow", GROW, "0 0 255"),
             ("control", "[]", "128 128 128"),
         ] {
-            fixture.write(&format!("particles/{name}.json"),format!(r#"{{"maxcount":1,"material":"materials/root.json","starttime":5,"emitter":[{{"name":"sphererandom","rate":0.25}}],"initializer":[{{"name":"lifetimerandom","min":4,"max":4}},{{"name":"sizerandom","min":80,"max":80}},{{"name":"colorrandom","min":"{color}","max":"{color}"}}],"operator":{ops}}}"#).as_bytes());
+            fixture.write(&format!("particles/{name}.json"),format!(r#"{{"maxcount":1,"material":"materials/root.json","starttime":5,"emitter":[{{"name":"sphererandom","distancemax":0,"rate":0.25}}],"initializer":[{{"name":"lifetimerandom","min":4,"max":4}},{{"name":"sizerandom","min":80,"max":80}},{{"name":"colorrandom","min":"{color}","max":"{color}"}}],"operator":{ops}}}"#).as_bytes());
         }
         fixture.write("scene.json",br#"{"general":{"orthogonalprojection":{"width":200,"height":200}},"objects":[{"particle":"particles/magic.json","origin":"50 50 0","instanceoverride":{"size":2}},{"particle":"particles/reversed.json","origin":"150 50 0","instanceoverride":{"size":2}},{"particle":"particles/grow.json","origin":"50 150 0","instanceoverride":{"size":2}},{"particle":"particles/control.json","origin":"150 150 0"}]}"#);
         fixture

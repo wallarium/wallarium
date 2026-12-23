@@ -3,7 +3,8 @@
 // background behind it.
 //
 // TEX0FORMAT is the pixel format of the sprite: 8 is RG88 (luminance and
-// alpha), 9 is R8 (alpha only).
+// alpha), 9 is R8 (alpha only). TEX1FORMAT is the pixel format of the normal
+// map: 4, 6 and 7 are BC3, BC2 and BC1.
 uniform sampler2D g_Texture0;
 uniform float g_Overbright; // {"material":"ui_editor_properties_overbright","default":1.0}
 #if REFRACT
@@ -48,9 +49,17 @@ void main() {
 #if REFRACT
     vec2 background = v_ScreenCoord.xy / v_ScreenCoord.w * 0.5 + 0.5;
 #if NORMALMAP
-    // X is stored in alpha, Y in green and the mask in red.
+    // X is stored in alpha, Y in green and the mask in red; RG88 has X in
+    // green, Y in red and no mask.
     vec4 stored = texSample2D(g_Texture1, v_TexCoord.xy);
+#if TEX1FORMAT == 8
+    stored = stored.arbg;
+#endif
+#if TEX1FORMAT == 4 || TEX1FORMAT == 6 || TEX1FORMAT == 7
+    vec2 normal = stored.ag * 2.0 - vec2(0.965, 1.0);
+#else
     vec2 normal = stored.ag * 2.0 - 1.0;
+#endif
     vec2 offset = v_ScreenTangents.xy * normal.x + v_ScreenTangents.zw * normal.y;
     background += vec2(offset.x, -offset.y) * (stored.r * v_Color.a);
 #endif

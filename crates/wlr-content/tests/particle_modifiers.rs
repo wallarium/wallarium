@@ -144,8 +144,8 @@ fn supported_compound_modifiers_preserve_sequence_and_future_operator_guards() {
         ),
         (
             "operator",
-            json!([{"name":"vortex"}]),
-            "particle operator vortex",
+            json!([{"name":"movement"},{"name":"vortex","flags":4}]),
+            "particle vortex flags 4",
         ),
     ] {
         let mut data = node();

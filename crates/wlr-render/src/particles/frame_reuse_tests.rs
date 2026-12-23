@@ -116,6 +116,7 @@ fn fixtures() -> Vec<(&'static str, ParticleSystem, bool)> {
         scale: 0.5,
         time_scale: 0.1,
         mask: [1.; 3],
+        audio: None,
     });
     list.push(("pool_turbulence", turbulent, false));
     let mut worldspace = pooled();

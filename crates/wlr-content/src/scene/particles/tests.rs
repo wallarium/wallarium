@@ -832,7 +832,8 @@ fn continuous_fireworks_defaults_order_and_unknown_fields_use_public_loader() {
             phase: [0.; 2],
             scale: 0.01,
             time_scale: 0.01,
-            mask: [1., 1., 0.]
+            mask: [1., 1., 0.],
+            audio: None,
         })
     );
     node["operator"] = json!([{"name":"movement"},{"name":"turbulence"}]);
@@ -1122,7 +1123,7 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
     let mut unmapped = pass.clone();
     unmapped["textures"] = json!(["original"]);
     particle_material_state(&unmapped, "material", true).unwrap();
-    let flat = flat_normal();
+    let flat = flat_normal().texture;
     assert_eq!(flat.mips[0].bytes[0], 0, "zero displacement mask");
     assert_eq!((flat.info.flags, flat.info.logical), (2, [1, 1]));
     for (key, value) in [
@@ -1155,19 +1156,14 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
     fixture.write("materials/normal.tex", &chain);
     let assets = Assets::open(&fixture.0, None, crate::Limits::default()).unwrap();
     let mut charge = 0;
-    let normal = refraction_normal(&assets, "normal", &mut charge, None).unwrap();
+    let normal = refraction_normal(&assets, "normal", &mut charge, None)
+        .unwrap()
+        .texture;
     assert_eq!(normal.mips.len(), 2);
     assert_eq!(normal.mips[0].bytes, [64, 128, 7, 255].repeat(4));
     assert_eq!(normal.mips[1].bytes, [32, 64, 8, 128]);
     assert_eq!(normal.info.flags, 2);
     assert_eq!(charge, 20);
-    let mut wrong = fixture::texture([64, 128, 7, 255]);
-    wrong[22..26].copy_from_slice(&0u32.to_le_bytes());
-    fixture.write("materials/wrong.tex", &wrong);
-    assert!(matches!(
-        refraction_normal(&assets, "wrong", &mut charge, None),
-        Err(ContentError::Unsupported { .. })
-    ));
     fixture.write("materials/original.json",br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["original"],"cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","combos":{},"constantshadervalues":{}}]}"#);
     let mut node = fixture::node();
     node["renderer"] = json!([{"name":"spritetrail"}]);
@@ -1492,5 +1488,130 @@ fn refract_amount_beyond_the_slider_is_bounded_by_eight() {
     }
     for amount in [8.5, -9.] {
         assert!(particle_material_state(&pass(amount), "material", true).is_err());
+    }
+}
+
+/// One-level static TEX of `format` with 4x4 storage.
+fn normal_tex(format: u32, flags: u32, logical: u32, payload: &[u8]) -> Vec<u8> {
+    let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
+    for value in [format, flags, 4, 4, logical, logical, 0] {
+        tex.extend_from_slice(&value.to_le_bytes());
+    }
+    tex.extend_from_slice(b"TEXB0001\0");
+    for value in [1, 1, 4, 4, u32::try_from(payload.len()).unwrap()] {
+        tex.extend_from_slice(&value.to_le_bytes());
+    }
+    tex.extend_from_slice(payload);
+    tex
+}
+
+/// `util/flatnormal` is BC3 with repeat sampling; the engine takes a normal map
+/// in any TEX format and decodes X by it (`DecompressNormalWithMask`).
+#[test]
+fn refraction_normal_follows_the_tex_format() {
+    let fixture = fixture::Fixture::new();
+    // Alpha 127 everywhere, colour (255, 130, 0): the first block of flatnormal.
+    let flat = [
+        0x7f, 0x84, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x00, 0xfa, 0xff, 0xff, 0xff, 0xff,
+    ];
+    fixture.write("materials/bc3.tex", &normal_tex(4, 0, 4, &flat));
+    fixture.write(
+        "materials/rg.tex",
+        &normal_tex(8, 0, 4, &[10, 200].repeat(16)),
+    );
+    fixture.write("materials/padded.tex", &normal_tex(4, 0, 3, &flat));
+    fixture.write("materials/r8.tex", &normal_tex(9, 0, 4, &[9; 16]));
+    let assets = Assets::open(&fixture.0, None, crate::Limits::default()).unwrap();
+    let load = |name| refraction_normal(&assets, name, &mut 0, None);
+
+    let bc3 = load("bc3").unwrap();
+    assert_eq!(bc3.encoding, crate::NormalEncoding::BlockCompressed);
+    assert_eq!(
+        bc3.texture.info.sampling.address,
+        crate::TextureAddress::Repeat
+    );
+    let [mask, y, _, x] = bc3.texture.mips[0].bytes[..4] else {
+        unreachable!("RGBA8 texel")
+    };
+    assert_eq!((mask, x), (255, 127));
+    assert!((126..=131).contains(&y), "flat Y is {y}");
+
+    let rg = load("rg").unwrap();
+    assert_eq!(rg.encoding, crate::NormalEncoding::Uncompressed);
+    assert_eq!(rg.texture.mips[0].bytes, [255, 10, 0, 200].repeat(16));
+
+    for refused in ["padded", "r8"] {
+        assert!(matches!(
+            load(refused),
+            Err(ContentError::Unsupported { .. })
+        ));
+    }
+}
+
+#[test]
+fn vortex_loads_with_defaults_audio_and_its_control_point() {
+    let load = |operator: serde_json::Value| {
+        let fixture = fixture::Fixture::new();
+        let mut node = fixture::node();
+        node["controlpoint"] = json!([{"id": 1, "offset": "10 20 0"}]);
+        node["operator"] = json!([{"name": "movement", "drag": 1}, operator]);
+        fixture.node("root", &node);
+        crate::load_scene(&fixture.0, None).map(|scene| {
+            let system = &scene.particles[0];
+            assert_eq!(scene.reads_audio_spectrum(), system.operators_read_audio());
+            system.control_points.vortices[0]
+        })
+    };
+    let vortex = load(
+        json!({"name": "vortex", "speedinner": 7500, "audioprocessingmode": 3,
+        "audioprocessingbounds": "0.9 1"}),
+    )
+    .unwrap();
+    assert_eq!((vortex.distance, vortex.speed), ([500., 650.], [7500., 0.]));
+    assert_eq!((vortex.center, vortex.axis), ([0.; 3], [0., 0., 1.]));
+    assert_eq!(vortex.audio.unwrap().bounds, [0.9, 1.]);
+    let vortex = load(
+        json!({"name": "vortex", "flags": 1, "controlpoint": 1, "axis": "0 2 0",
+        "offset": "1 2 3"}),
+    )
+    .unwrap();
+    assert!(vortex.infinite_axis && vortex.audio.is_none());
+    assert_eq!((vortex.center, vortex.axis), ([11., 22., 3.], [0., 1., 0.]));
+    for refused in [
+        json!({"name": "vortex", "flags": 2}),
+        json!({"name": "vortex", "unknown": 1}),
+    ] {
+        assert!(matches!(
+            load(refused),
+            Err(ContentError::Unsupported { .. })
+        ));
+    }
+}
+
+/// `dust_motes_0` of the engine has no `rate`, its spheres no `distancemax`.
+#[test]
+fn an_emitter_without_rate_and_distance_uses_the_engine_defaults() {
+    for (name, shape) in [
+        (
+            "sphererandom",
+            ParticleEmitterShape::Sphere {
+                distance: [0., 256.],
+            },
+        ),
+        (
+            "boxrandom",
+            ParticleEmitterShape::Box {
+                distance_min: [0.; 3],
+                distance_max: [256., 256., 0.],
+            },
+        ),
+    ] {
+        let fixture = fixture::Fixture::new();
+        let mut node = fixture::node();
+        node["emitter"] = json!([{"name": name}]);
+        fixture.node("root", &node);
+        let scene = crate::load_scene(&fixture.0, None).unwrap();
+        assert_eq!(scene.particles[0].rate, 10.);
+        assert_eq!(scene.particles[0].emitter_shape, shape);
     }
 }

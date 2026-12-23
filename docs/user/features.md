@@ -47,7 +47,7 @@ the exact limits are in [Details](#details).
   - [x] Renderers (sprite, trail, rope)
   - [x] Emitters *(one per system)*
   - [x] Initializers *(the common ones)*
-  - [x] Operators *(the common ones, no vortex)*
+  - [x] Operators *(the common ones)*
   - [x] Control points
     - [x] Mouse follow (attract and repel)
   - [x] Children
@@ -159,7 +159,7 @@ Systems:
 - [x] World-space systems, perspective systems, frame blending on and off
 - [x] Sprite sheet animation: `sequence` and `randomframe` modes, sequence speed
 - [x] Additive and translucent particle materials, refraction
-  (partial: refraction only on flat (orthographic) sprites with a plain normal map; custom
+  (partial: refraction only on flat (orthographic) sprites; custom
   combinations of the particle atlas material are refused)
 - [ ] More than one emitter in a single system
 
@@ -188,8 +188,10 @@ Operators:
 - [x] `colorchange`
 - [x] `oscillateposition`, `turbulence`
 - [x] `controlpointattract` (attraction and repulsion, see control points)
-- [ ] `vortex` and other operators (for example `capvelocity`, `remapvalue`,
-  `maintaindistancetocontrolpoint`)
+- [x] `vortex` around a control point, including the audio response
+  (partial: the ring shape, the kept distance to the center and a control point that follows the
+  mouse are refused)
+- [ ] Other operators (for example `capvelocity`, `remapvalue`, `maintaindistancetocontrolpoint`)
 
 Renderers:
 

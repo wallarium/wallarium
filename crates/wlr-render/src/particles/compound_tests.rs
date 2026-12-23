@@ -161,8 +161,8 @@ fn compound_graph_places_distinct_sprites_and_preserves_independent_child_prewar
         br#"{"type":"scene","file":"scene.json","title":"Compound GPU"}"#,
     );
     write("scene.json",br#"{"general":{"orthogonalprojection":{"width":200,"height":200}},"objects":[{"particle":"particles/root.json","origin":"100 100 0","scale":"2 1 1"}]}"#);
-    write("particles/root.json",br#"{"maxcount":8,"material":"materials/root.json","starttime":1,"emitter":[{"name":"boxrandom","rate":1}],"initializer":[{"name":"lifetimerandom","min":0.25,"max":0.25},{"name":"sizerandom","min":80,"max":80},{"name":"colorrandom","min":"51 0 0","max":"51 0 0"}],"operator":[],"children":[{"name":"particles/child.json","origin":"20 10 0","angles":"0 0 0.7853981633974483"}]}"#);
-    write("particles/child.json",br#"{"maxcount":16,"material":"materials/child.json","starttime":3,"emitter":[{"name":"boxrandom","rate":1}],"initializer":[{"name":"lifetimerandom","min":10,"max":10},{"name":"sizerandom","min":40,"max":40},{"name":"colorrandom","min":"0 51 0","max":"0 51 0"}],"operator":[],"children":[]}"#);
+    write("particles/root.json",br#"{"maxcount":8,"material":"materials/root.json","starttime":1,"emitter":[{"name":"boxrandom","distancemax":0,"rate":1}],"initializer":[{"name":"lifetimerandom","min":0.25,"max":0.25},{"name":"sizerandom","min":80,"max":80},{"name":"colorrandom","min":"51 0 0","max":"51 0 0"}],"operator":[],"children":[{"name":"particles/child.json","origin":"20 10 0","angles":"0 0 0.7853981633974483"}]}"#);
+    write("particles/child.json",br#"{"maxcount":16,"material":"materials/child.json","starttime":3,"emitter":[{"name":"boxrandom","distancemax":0,"rate":1}],"initializer":[{"name":"lifetimerandom","min":10,"max":10},{"name":"sizerandom","min":40,"max":40},{"name":"colorrandom","min":"0 51 0","max":"0 51 0"}],"operator":[],"children":[]}"#);
     write(
         "materials/root.json",
         br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["root"]}]}"#,
@@ -222,14 +222,14 @@ fn compound_graph_places_distinct_sprites_and_preserves_independent_child_prewar
                 } else {
                     None
                 };
-                // Independent inverse of parent S(2,1) then child Rz(-pi/4). The
-                // child centre (+10 scene Y, Y-up: decision `particles/ortho-center-mirror-once`) is raster row 90;
-                // the sprite extent keeps its raster form.
+                // Independent inverse of parent S(2,1) then child Rz(+pi/4) in
+                // the Y-up scene: the child centre (+10 scene Y) is raster row 90
+                // and its quad turns counterclockwise (decision `particles/sprite-extent-turns-with-layer`).
                 let a = (x as f64 + 0.5 - 140.) / 2.;
                 let b = 90. - (y as f64 + 0.5);
                 let c = std::f64::consts::FRAC_1_SQRT_2;
-                let u = (c * (a - b)).abs();
-                let v = (c * (a + b)).abs();
+                let u = (c * (a + b)).abs();
+                let v = (c * (a - b)).abs();
                 let child = if u < 9. && v < 4. {
                     Some(true)
                 } else if u > 11. || v > 6. {

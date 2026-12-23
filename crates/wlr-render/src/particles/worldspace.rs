@@ -349,6 +349,7 @@ mod tests {
             scale: 0.5,
             time_scale: 0.,
             mask: [0., 1., 1.],
+            audio: None,
         });
         let mut simulation = Simulation::new(&system, SEED).unwrap();
         let sample = simulation

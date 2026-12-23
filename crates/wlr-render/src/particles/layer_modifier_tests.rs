@@ -56,7 +56,7 @@ impl Fixture {
     }
     fn node(&self, name: &str, profile: (u32, f32, f32, f32), children: &str) {
         let (capacity, rate, lifetime, prewarm) = profile;
-        self.write(&format!("particles/{name}.json"),format!(r#"{{"maxcount":{capacity},"material":"materials/root.json","starttime":{prewarm},"emitter":[{{"name":"sphererandom","rate":{rate}}}],"initializer":[{{"name":"lifetimerandom","min":{lifetime},"max":{lifetime}}},{{"name":"alpharandom","min":0.2,"max":0.2}},{{"name":"sizerandom","min":40,"max":40}},{{"name":"colorrandom","min":"204 153 102","max":"204 153 102"}},{{"name":"velocityrandom","min":"8 0 0","max":"8 0 0"}}],"operator":[{{"name":"alphafade","fadeintime":0.25,"fadeouttime":0.75}}],"children":{children}}}"#).as_bytes());
+        self.write(&format!("particles/{name}.json"),format!(r#"{{"maxcount":{capacity},"material":"materials/root.json","starttime":{prewarm},"emitter":[{{"name":"sphererandom","distancemax":0,"rate":{rate}}}],"initializer":[{{"name":"lifetimerandom","min":{lifetime},"max":{lifetime}}},{{"name":"alpharandom","min":0.2,"max":0.2}},{{"name":"sizerandom","min":40,"max":40}},{{"name":"colorrandom","min":"204 153 102","max":"204 153 102"}},{{"name":"velocityrandom","min":"8 0 0","max":"8 0 0"}}],"operator":[{{"name":"alphafade","fadeintime":0.25,"fadeouttime":0.75}}],"children":{children}}}"#).as_bytes());
     }
     fn load(&self, modifiers: &str) -> Scene {
         self.write("scene.json",format!(r#"{{"general":{{"orthogonalprojection":{{"width":200,"height":200}}}},"objects":[{{"particle":"particles/root.json","origin":"40 40 0","scale":"2 1 1","instanceoverride":{modifiers}}},{{"particle":"particles/untreated.json","origin":"40 160 0"}}]}}"#).as_bytes());
@@ -79,7 +79,7 @@ fn parsed_graph_applies_literal_factors_once_to_size_color_velocity_and_fade() {
         let simulation = Simulation::new(&scene.particles[index], SEED).unwrap();
         let instance = simulation.particle(1, age).unwrap();
         assert_eq!(instance.position_size, [4. * age, 0., 0., 40.]);
-        for (actual, expected) in instance.color.into_iter().zip([0.2, 0.3, 0.3, 0.1]) {
+        for (actual, expected) in instance.color.into_iter().zip([0.25, 0.5, 0.75, 0.1]) {
             assert!((actual - expected).abs() < 1e-7, "node={index}");
         }
         assert_eq!(instance.rotation, [0.; 4]);
@@ -203,10 +203,9 @@ fn static_layer_policy_composites_all_nodes_with_distinct_rectangles_and_exact_r
         } else {
             (4., 1., 3.)
         };
-        fixture.write(&format!("particles/{name}.json"),format!(r#"{{"maxcount":1,"material":"materials/root.json","starttime":{prewarm},"emitter":[{{"name":"sphererandom","rate":{rate}}}],"initializer":[{{"name":"lifetimerandom","min":{lifetime},"max":{lifetime}}},{{"name":"sizerandom","min":40,"max":40}},{{"name":"colorrandom","min":"{color}","max":"{color}"}}],"operator":[{{"name":"alphafade","fadeintime":0,"fadeouttime":0.5}}],"children":{children}}}"#).as_bytes());
+        fixture.write(&format!("particles/{name}.json"),format!(r#"{{"maxcount":1,"material":"materials/root.json","starttime":{prewarm},"emitter":[{{"name":"sphererandom","distancemax":0,"rate":{rate}}}],"initializer":[{{"name":"lifetimerandom","min":{lifetime},"max":{lifetime}}},{{"name":"sizerandom","min":40,"max":40}},{{"name":"colorrandom","min":"{color}","max":"{color}"}}],"operator":[{{"name":"alphafade","fadeintime":0,"fadeouttime":0.5}}],"children":{children}}}"#).as_bytes());
     }
-    let mut scene = fixture
-        .load(r#"{"alpha":0.5,"lifetime":1.5,"count":1.5,"rate":0.5,"size":2,"colorn":"1 1 1"}"#);
+    let mut scene = fixture.load(r#"{"alpha":0.5,"lifetime":1.5,"count":1.5,"rate":0.5,"size":2}"#);
     scene.clear_color = [0., 0., 0., 1.];
     let gpu = Gpu::new(Gpu::instance(), None).expect("explicit P04 offscreen gate");
     eprintln!(

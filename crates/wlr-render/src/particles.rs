@@ -10,8 +10,8 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use wlr_content::{
     ParticleAlpha, ParticleAlphaComposition, ParticleAlphaOscillation, ParticleAngularMotion,
-    ParticleBlend, ParticleColorChange, ParticleControlPointAttract, ParticleEmitterShape,
-    ParticleSizeChange, ParticleSizeOscillation, ParticleSystem, Scene,
+    ParticleBlend, ParticleColorChange, ParticleEmitterShape, ParticleSizeChange,
+    ParticleSizeOscillation, ParticleSystem, Scene,
 };
 use wlr_cpu::{
     budget::FrameBudget,
@@ -571,7 +571,7 @@ struct Simulation {
     emission_burst: Option<u32>,
     /// Audio-driven rate (decision `particles/sound-emitter-pulse-law`) and the response of the frame being
     /// prepared (set by [`ParticleRenderer::set_audio_spectrum`]).
-    audio: Option<wlr_content::ParticleAudioEmission>,
+    audio: Option<wlr_content::ParticleAudioResponse>,
     audio_response: f32,
     burst_finished: bool,
     track_deaths: bool,
@@ -636,6 +636,14 @@ struct Simulation {
 }
 
 impl Simulation {
+    /// One draw picks a point between both colours for all channels: a range of
+    /// greys stays grey (decision `particles/colorrandom-one-draw`). Callers
+    /// still draw once per axis, so the motion drawn between them stays put.
+    fn birth_color(&self, axis: usize, tint: f32) -> f32 {
+        let (min, max) = (self.color_min[axis], self.color_max[axis]);
+        (min + (max - min) * tint) * self.color_multiplier[axis]
+    }
+
     const SNAPSHOT_SLOT_BYTES: u64 = (std::mem::size_of::<SnapshotParticle>()
         + std::mem::size_of::<PreparedSample>()) as u64
         + continuous::Batch::SLOT_BYTES;
@@ -791,11 +799,16 @@ impl Simulation {
             #[cfg(test)]
             unbatched_continuous: false,
         };
-        result.validate(&system.control_points.attractions)?;
+        result.validate(&system.control_points)?;
         Ok(result)
     }
 
-    fn validate(&self, attractions: &[ParticleControlPointAttract]) -> Result<(), RenderError> {
+    fn validate(&self, control: &wlr_content::ParticleControlPoints) -> Result<(), RenderError> {
+        let wlr_content::ParticleControlPoints {
+            attractions,
+            vortices,
+            ..
+        } = control;
         let values = [
             self.rate,
             self.start_time,
@@ -955,9 +968,14 @@ impl Simulation {
             ));
         }
         let max_life = self.lifetime[0].max(self.lifetime[1]);
-        let pointer_acceleration_bound: f64 = attractions
+        let operator_acceleration_bound: f64 = attractions
             .iter()
             .map(|attraction| f64::from(attraction.scale.abs()))
+            .chain(
+                vortices
+                    .iter()
+                    .map(|vortex| f64::from(vortex.speed[0].abs().max(vortex.speed[1].abs()))),
+            )
             .sum();
         if !drag_fits_f32(
             self.linear_drag,
@@ -978,8 +996,8 @@ impl Simulation {
                     + self.emitter_speed[0].abs().max(self.emitter_speed[1].abs())
             }),
             self.gravity
-                .map(|axis| f64::from(axis.abs()) + pointer_acceleration_bound),
-            !attractions.is_empty(),
+                .map(|axis| f64::from(axis.abs()) + operator_acceleration_bound),
+            !attractions.is_empty() || !vortices.is_empty(),
         ) || self.angular_motion.is_some_and(|motion| {
             !drag_fits_f32(
                 motion.drag,
@@ -1685,6 +1703,7 @@ impl Simulation {
         let mut initial_velocity = [0.; 3];
         let mut current_velocity = [0.; 3];
         let mut oscillation = [[0f32; 3]; 3];
+        let mut tint = None;
         for axis in 0..3 {
             let direction = if axis == 1 { -1.0 } else { 1.0 };
             let velocity = rng.range([self.velocity_min[axis], self.velocity_max[axis]]);
@@ -1716,8 +1735,7 @@ impl Simulation {
                 current_velocity[axis] = f64::from(self.speed)
                     * (initial_velocity[axis] * (-drag * t).exp() + gravity * first);
             }
-            color[axis] = rng.range([self.color_min[axis], self.color_max[axis]])
-                * self.color_multiplier[axis];
+            color[axis] = self.birth_color(axis, *tint.get_or_insert(rng.unit()));
             let frequency = rng.range(self.frequency);
             let amplitude = rng.range(self.amplitude);
             let phase = rng.range([self.phase[0], self.phase[1] + TAU]);
@@ -2755,7 +2773,7 @@ impl ParticleRenderer {
                 wlr_content::ParticleTexture::Atlas(id) => DrawSource::Atlas(id.index()),
             };
             let normal_texture = match system.refraction.as_ref().map(|profile| &profile.normal) {
-                Some(wlr_content::ParticleNormal::Texture(texture)) => Some(texture),
+                Some(wlr_content::ParticleNormal::Texture(map)) => Some(&map.texture),
                 Some(wlr_content::ParticleNormal::Atlas(_)) | None => None,
             };
             let normal = normal_texture
@@ -2918,6 +2936,9 @@ impl ParticleRenderer {
         for draw in &mut self.systems {
             if let Some(audio) = draw.state.simulation.audio {
                 draw.state.simulation.audio_response = audio.response(bands16);
+            }
+            if let Some(field) = &mut draw.state.simulation.turbulence {
+                field.set_audio_spectrum(bands16);
             }
         }
     }
@@ -3411,7 +3432,14 @@ fn make_uniform_with_atlases(
                 profile.amount,
                 scene_size[0] as f32,
                 scene_size[1] as f32,
-                1.,
+                match &profile.normal {
+                    wlr_content::ParticleNormal::Texture(map) => map.encoding,
+                    // Normal atlases are admitted only as plain RGBA.
+                    wlr_content::ParticleNormal::Atlas(_) => {
+                        wlr_content::NormalEncoding::Uncompressed
+                    }
+                }
+                .x_bias(),
             ]
         }),
         trail: match (system.trail, system.rope) {
@@ -3525,16 +3553,11 @@ fn rendered_uniform(
             [params.model[3][0], params.model[3][1]],
             layer,
         )?;
-        // The camera delta is a Y-up scene displacement; an orthographic model
-        // lives in the Y-mirrored simulation space the vertex stage mirrors back.
-        let mirror = if params.texture_ratio[1] > 0. {
-            -1.
-        } else {
-            1.
-        };
+        // The camera delta is a Y-up scene displacement; the model lives in the
+        // Y-mirrored simulation space the vertex stage mirrors back.
         let delta = [
             origin[0] - params.model[3][0],
-            mirror * (origin[1] - params.model[3][1]),
+            -(origin[1] - params.model[3][1]),
         ];
         params.worldspace_camera[0] = delta[0];
         params.worldspace_camera[1] = delta[1];
@@ -3662,16 +3685,8 @@ pub(crate) fn reservation(scene: &Scene) -> Result<u64, RenderError> {
         if let Some(profile) = &system.refraction {
             let normal_fits = match (&profile.normal, &system.texture) {
                 // A static map serves every atlas page too (decision `particles/refraction-wider-support`).
-                (wlr_content::ParticleNormal::Texture(normal), _) => {
-                    normal.info.flags == 2
-                        && normal.info.logical == normal.info.storage
-                        && normal.info.sampling
-                            == (wlr_content::TextureSampling {
-                                address: wlr_content::TextureAddress::ClampToEdge,
-                                mag: wlr_content::TextureFilter::Linear,
-                                min: wlr_content::TextureFilter::Linear,
-                                mip: wlr_content::TextureFilter::Linear,
-                            })
+                (wlr_content::ParticleNormal::Texture(map), _) => {
+                    map.texture.info.logical == map.texture.info.storage
                 }
                 // Sampled at the sprite's frame UVs: page for page, plain RGBA
                 // sprite and normal channels (decision `particles/refraction-atlas-no-normal`).
@@ -3701,9 +3716,9 @@ pub(crate) fn reservation(scene: &Scene) -> Result<u64, RenderError> {
                     "invalid bounded particle refraction profile".into(),
                 ));
             }
-            if let wlr_content::ParticleNormal::Texture(normal) = &profile.normal {
+            if let wlr_content::ParticleNormal::Texture(map) = &profile.normal {
                 bytes = bytes
-                    .checked_add(crate::authored::rgba_material_bytes(normal)?)
+                    .checked_add(crate::authored::rgba_material_bytes(&map.texture)?)
                     .ok_or_else(|| {
                         RenderError::Input("particle normal reservation overflow".into())
                     })?;
@@ -4601,6 +4616,35 @@ mod wave2_bench_tests;
 #[path = "particles/wave2_motion_tests.rs"]
 mod wave2_motion_tests;
 
+/// `smoke1` of the engine draws greys from 114 to 146: puffs never get a hue.
+#[cfg(test)]
+#[test]
+fn a_random_colour_lies_on_the_line_between_both_authored_colours() {
+    let mut system = tests::system();
+    system.color_min = [146. / 255.; 3];
+    system.color_max = [114. / 255.; 3];
+    let greys = Simulation::new(&system, 7).unwrap();
+    system.color_min = [0., 1., 0.5];
+    system.color_max = [1., 0., 0.5];
+    let mixed = Simulation::new(&system, 7).unwrap();
+    let mut distinct = std::collections::BTreeSet::new();
+    for birth in 0..16 {
+        let time = Duration::from_millis(1);
+        let [r, g, b, _] = greys
+            .particle_state(birth, time, 0.001, true)
+            .unwrap()
+            .color;
+        assert!(r == g && g == b, "{r} {g} {b}");
+        distinct.insert(r.to_bits());
+        let [r, g, b, _] = mixed
+            .particle_state(birth, time, 0.001, true)
+            .unwrap()
+            .color;
+        assert!((r + g - 1.).abs() < 1e-6 && (b - 0.5).abs() < 1e-6);
+    }
+    assert!(distinct.len() > 8);
+}
+
 #[cfg(test)]
 #[test]
 fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_trail_eye() {
@@ -4637,10 +4681,11 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         Some(camera.offset()),
     )
     .unwrap();
-    // A perspective system is not mirrored: the camera delta enters as is.
-    assert_eq!(visible.model[3], [22.5, 13.75, 7., 1.]);
+    // The model lives in the mirrored simulation space: a Y-up delta is
+    // subtracted there, for either camera.
+    assert_eq!(visible.model[3], [22.5, 26.25, 7., 1.]);
     assert_eq!(visible.model[..3], original[..3]);
-    assert_eq!(visible.eye_local, [-6.875, -7.5, 993., 1.]);
+    assert_eq!(visible.eye_local, [-13.125, -7.5, 993., 1.]);
     assert_eq!(
         frozen.model, original,
         "rendering never mutates simulation/event placement"

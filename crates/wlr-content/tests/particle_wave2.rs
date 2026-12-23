@@ -102,7 +102,7 @@ fn finite_burst_child_capacity_is_its_burst() {
     fixture.node("root", &root);
     let mut hit = node();
     hit["maxcount"] = json!(100_000);
-    hit["emitter"] = json!([{"name":"sphererandom","instantaneous":40}]);
+    hit["emitter"] = json!([{"name":"sphererandom","rate":0,"instantaneous":40}]);
     hit["starttime"] = json!(0);
     fixture.node("hit", &hit);
     let scene = load_scene(&fixture.0, None).unwrap();

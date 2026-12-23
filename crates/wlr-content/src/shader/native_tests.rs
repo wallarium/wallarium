@@ -96,6 +96,14 @@ fn particle_variants() -> Vec<(Combos, Vec<u32>)> {
                 (&[][..], &[0][..]),
                 (&[("REFRACT", 1)], &[0]),
                 (&[("REFRACT", 1), ("NORMALMAP", 1)], &[0, 1]),
+                (
+                    &[("REFRACT", 1), ("NORMALMAP", 1), ("TEX1FORMAT", 4)],
+                    &[0, 1],
+                ),
+                (
+                    &[("REFRACT", 1), ("NORMALMAP", 1), ("TEX1FORMAT", 8)],
+                    &[0, 1],
+                ),
             ] {
                 // The sprite conversion is independent of refraction.
                 let formats = if refraction.is_empty() {

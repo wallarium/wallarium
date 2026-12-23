@@ -282,6 +282,7 @@ fn particle_pointer_attract_without_a_sample_preserves_motion_bits() {
         scale: 0.5,
         time_scale: 0.1,
         mask: [1.; 3],
+        audio: None,
     };
     for turbulence in [None, Some(turbulence)] {
         let mut system = system(120., 64.);

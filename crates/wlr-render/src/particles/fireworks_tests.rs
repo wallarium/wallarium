@@ -52,7 +52,10 @@ fn refractive(raw: [u8; 4]) -> ParticleSystem {
     system.emitter_origin = [-0.5, 0., 0.];
     system.alpha_multiplier = 0.5;
     system.refraction = Some(ParticleRefraction {
-        normal: wlr_content::ParticleNormal::Texture(normal(raw)),
+        normal: wlr_content::ParticleNormal::Texture(wlr_content::ParticleNormalMap {
+            texture: normal(raw),
+            encoding: wlr_content::NormalEncoding::Uncompressed,
+        }),
         amount: 255. / 512.,
     });
     system
@@ -359,6 +362,22 @@ fn refraction_channel_axis_alpha_and_event_system_boundary_use_actual_renderer()
     expected[4..8].copy_from_slice(&[64, 80, 100, 255]);
     assert_eq!(draw(&gpu, &input, &background, Duration::ZERO), expected);
     normal_mut(&mut input).mips[0].bytes[3] = 255;
+    // A near-zero X under a full mask and a strong amount shows the bias alone.
+    let weak = std::mem::replace(
+        &mut normal_mut(&mut input).mips[0].bytes,
+        vec![255, 128, 0, 128],
+    );
+    set_amount(&mut input, 4.);
+    let unbiased = draw(&gpu, &input, &background, Duration::ZERO);
+    set_encoding(&mut input, wlr_content::NormalEncoding::BlockCompressed);
+    let biased = draw(&gpu, &input, &background, Duration::ZERO);
+    assert!(
+        biased[4] > unbiased[4],
+        "a block-compressed map decodes X with the smaller bias: {biased:?} {unbiased:?}"
+    );
+    set_encoding(&mut input, wlr_content::NormalEncoding::Uncompressed);
+    set_amount(&mut input, 255. / 512.);
+    normal_mut(&mut input).mips[0].bytes = weak;
     if let wlr_content::ParticleTexture::Static(albedo) = &mut input.particles[0].texture {
         albedo.rgba[3] = 128;
     }
@@ -417,11 +436,12 @@ fn refraction_channel_axis_alpha_and_event_system_boundary_use_actual_renderer()
         "second event child sees first child composition, not root-wide snapshot"
     );
     assert_ne!(same_system, separate);
-    // The visible child basis is Rz(+pi/2)*S(2,3,4), not local unit axes.
-    // Its right=(0,2,0) normalizes to world up, hence negative raster Y.
+    // The visible child basis is Rz(+pi/2)*S(2,3,4) in the mirrored simulation
+    // space, not local unit axes. Its right=(0,2,0) normalizes to world down,
+    // hence positive raster Y: row1 reads towards row2.
     // Stored halfsize.5 compensates scale2 so only row1 is covered. Translation
     // Z7 cannot alter a direction. Local-projection mutant leaves row1 at80;
-    // missing normalization shifts one whole texel and gives48 instead of64.
+    // missing normalization shifts one whole texel and gives112 instead of96.
     let mut transformed = refractive([128, 128, 7, 255]);
     transformed.size = [1.; 2];
     // Local X maps to simulation Y -0.5, which the orthographic mirror puts on
@@ -449,6 +469,8 @@ fn refraction_channel_axis_alpha_and_event_system_boundary_use_actual_renderer()
         systems: vec![transformed],
     }];
     let transformed_child = scene(vec![parent], [1, 4]);
+    let mut transformed_expected = background.clone();
+    transformed_expected[4..8].copy_from_slice(&[96, 112, 128, 255]);
     assert_eq!(
         draw(
             &gpu,
@@ -456,7 +478,7 @@ fn refraction_channel_axis_alpha_and_event_system_boundary_use_actual_renderer()
             &background,
             Duration::from_millis(500)
         ),
-        vertical_expected
+        transformed_expected
     );
 }
 /// Background row under one refractive system, both at their own camera depth.
@@ -584,6 +606,19 @@ fn refraction_under_parallax_reads_what_lies_under_the_shifted_particle() {
     );
     assert_ne!(together, moved);
 }
+fn set_amount(input: &mut Scene, amount: f32) {
+    let refraction = input.particles[0].refraction.as_mut();
+    refraction.expect("refractive fixture").amount = amount;
+}
+fn set_encoding(input: &mut Scene, encoding: wlr_content::NormalEncoding) {
+    if let Some(ParticleRefraction {
+        normal: wlr_content::ParticleNormal::Texture(map),
+        ..
+    }) = &mut input.particles[0].refraction
+    {
+        map.encoding = encoding;
+    }
+}
 fn normal_mut(input: &mut Scene) -> &mut wlr_content::MaterialTexture {
     match &mut input.particles[0]
         .refraction
@@ -591,7 +626,7 @@ fn normal_mut(input: &mut Scene) -> &mut wlr_content::MaterialTexture {
         .expect("refractive fixture")
         .normal
     {
-        wlr_content::ParticleNormal::Texture(normal) => normal,
+        wlr_content::ParticleNormal::Texture(map) => &mut map.texture,
         wlr_content::ParticleNormal::Atlas(_) => unreachable!("static fixture normal"),
     }
 }

@@ -25,6 +25,7 @@ fn fireflies() -> ParticleSystem {
         scale: 0.01,
         time_scale: 0.,
         mask: [1., 1., 0.],
+        audio: None,
     });
     system
 }
@@ -172,7 +173,7 @@ fn frame_work_is_one_scene_budget() {
 
 #[test]
 fn audio_emitter_follows_the_pulse_response_and_is_silent_without_sound() {
-    let audio = wlr_content::ParticleAudioEmission {
+    let audio = wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Stereo,
         bands: [0, 15],
         bounds: [0., 1.],
@@ -181,7 +182,7 @@ fn audio_emitter_follows_the_pulse_response_and_is_silent_without_sound() {
     // effects/pulse law: band mean, smoothstep(bounds), pow(exponent).
     assert_eq!(audio.response(&[[0.5; 16]; 2]), 0.5);
     assert_eq!(audio.response(&[[1.; 16], [0.; 16]]), 0.5);
-    let left = wlr_content::ParticleAudioEmission {
+    let left = wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Left,
         bands: [2, 3],
         bounds: [0.5, 1.],

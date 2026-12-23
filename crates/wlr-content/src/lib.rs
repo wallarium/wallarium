@@ -549,6 +549,7 @@ impl Scene {
     pub fn reads_audio_spectrum(&self) -> bool {
         fn particle(system: &ParticleSystem) -> bool {
             system.audio_emission.is_some()
+                || system.operators_read_audio()
                 || system
                     .event_children
                     .iter()
@@ -758,7 +759,7 @@ pub struct ParticleSystem {
     /// Finite instantaneous emission at event-child system creation; otherwise continuous.
     pub emission_burst: Option<u32>,
     /// Continuous rate scaled by the live audio response; silence emits nothing.
-    pub audio_emission: Option<ParticleAudioEmission>,
+    pub audio_emission: Option<ParticleAudioResponse>,
     /// Authored-order natural-death children with independently owned finite lifetimes.
     pub event_children: Vec<ParticleEventChild>,
     /// Atlas playback speed only; zero freezes frame zero, default one.
@@ -911,7 +912,7 @@ impl ParticleAlphaChange {
     }
 }
 
-/// Plain RGBA normal-map profile: XY from AG, displacement mask from R.
+/// Refraction of `genericparticle`: XY from the normal's AG, displacement mask from R.
 #[derive(Debug)]
 pub struct ParticleRefraction {
     pub normal: ParticleNormal,
@@ -928,11 +929,11 @@ pub enum ParticleAudioChannels {
     Stereo,
 }
 
-/// Emitter rate scaled by the audio response of `effects/pulse` (decision `particles/sound-emitter-pulse-law`):
+/// Emitter rate or operator strength scaled by the audio response of `effects/pulse` (decision `particles/sound-emitter-pulse-law`):
 /// the mean of the selected 16-band spectrum bands (inclusive), then
 /// `smoothstep(bounds)`, then `saturate(pow(·, exponent))`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ParticleAudioEmission {
+pub struct ParticleAudioResponse {
     pub channels: ParticleAudioChannels,
     /// First and last band, `0 <= first <= last <= 15`.
     pub bands: [u32; 2],
@@ -940,7 +941,7 @@ pub struct ParticleAudioEmission {
     pub bounds: [f32; 2],
     pub exponent: f32,
 }
-impl ParticleAudioEmission {
+impl ParticleAudioResponse {
     /// Shared loader/renderer admission for directly constructed DTOs.
     pub fn is_valid(self) -> bool {
         self.bands[0] <= self.bands[1]
@@ -976,12 +977,40 @@ impl ParticleAudioEmission {
     }
 }
 
+/// A static normal map expanded to RGBA8 with X in alpha, Y in green and the
+/// displacement mask in red.
+#[derive(Debug)]
+pub struct ParticleNormalMap {
+    pub texture: MaterialTexture,
+    pub encoding: NormalEncoding,
+}
+
+/// How the engine's `DecompressNormalWithMask` centres the stored X, which
+/// depends on the TEX format of the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormalEncoding {
+    Uncompressed,
+    /// ETC, BC1-BC3: X is biased so that the block-compressed grey decodes near zero.
+    BlockCompressed,
+}
+
+impl NormalEncoding {
+    /// Subtracted from twice the stored X.
+    #[must_use]
+    pub fn x_bias(self) -> f32 {
+        match self {
+            Self::Uncompressed => 1.,
+            Self::BlockCompressed => 0.965,
+        }
+    }
+}
+
 /// Refraction normal source, sampled at the sprite's own texture coordinates.
 #[derive(Debug)]
 pub enum ParticleNormal {
-    /// Static plain-RGBA map over a static sprite. A material without a normal
-    /// slot gets a 1x1 map with a zero displacement mask (decision `particles/refraction-atlas-no-normal`).
-    Texture(MaterialTexture),
+    /// Static map. A material without a normal slot gets a 1x1 map with a zero
+    /// displacement mask (decision `particles/refraction-atlas-no-normal`).
+    Texture(ParticleNormalMap),
     /// Atlas with the albedo atlas's exact pages and frame grid, so every frame
     /// UV addresses the matching normal frame (decision `particles/refraction-atlas-no-normal`).
     Atlas(AtlasId),
@@ -1075,6 +1104,58 @@ pub struct ParticleControlPoints {
     pub points: [ParticleControlPoint; PARTICLE_CONTROL_POINTS],
     /// Attraction operators in authored order.
     pub attractions: Vec<ParticleControlPointAttract>,
+    /// Vortex operators in authored order.
+    pub vortices: Vec<ParticleVortex>,
+}
+
+/// `vortex` operator: spins particles about an axis through a control point.
+/// Within `distance[0]` the tangential acceleration is `speed[0]`, beyond
+/// `distance[1]` it is `speed[1]`, and it blends linearly in between.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParticleVortex {
+    /// Centre in emitter-origin units (Y up).
+    pub center: [f32; 3],
+    /// Unit axis (Y up); a positive speed turns counterclockwise about it.
+    pub axis: [f32; 3],
+    /// Measure the distance from the axis instead of from the centre.
+    pub infinite_axis: bool,
+    pub distance: [f32; 2],
+    pub speed: [f32; 2],
+    /// Strength follows the sound; without sound the vortex does not turn.
+    pub audio: Option<ParticleAudioResponse>,
+}
+
+impl ParticleVortex {
+    /// Checks the numeric bounds of the operator.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        let bounded = |values: &[f32]| {
+            values
+                .iter()
+                .all(|value| value.is_finite() && value.abs() <= 1_000_000.)
+        };
+        let length: f32 = self.axis.iter().map(|value| value * value).sum();
+        bounded(&self.center)
+            && bounded(&self.speed)
+            && bounded(&self.distance)
+            && self.distance[0] >= 0.
+            && self.distance[1] >= 0.
+            && (length - 1.).abs() < 1e-3
+            && self.audio.is_none_or(ParticleAudioResponse::is_valid)
+    }
+}
+
+impl ParticleSystem {
+    /// Whether an operator of this system follows the sound.
+    #[must_use]
+    pub fn operators_read_audio(&self) -> bool {
+        self.turbulence.is_some_and(|field| field.audio.is_some())
+            || self
+                .control_points
+                .vortices
+                .iter()
+                .any(|vortex| vortex.audio.is_some())
+    }
 }
 
 /// One authored control point, resolved once per layer (offsets, flags, overrides).
@@ -1145,6 +1226,8 @@ pub struct ParticleTurbulence {
     pub scale: f32,
     pub time_scale: f32,
     pub mask: [f32; 3],
+    /// Strength follows the sound; without sound the field does not act.
+    pub audio: Option<ParticleAudioResponse>,
 }
 impl ParticleTurbulence {
     pub fn is_valid(self) -> bool {
@@ -1165,6 +1248,7 @@ impl ParticleTurbulence {
                 .mask
                 .into_iter()
                 .all(|v| v.is_finite() && (0. ..=1.).contains(&v))
+            && self.audio.is_none_or(ParticleAudioResponse::is_valid)
     }
 }
 
