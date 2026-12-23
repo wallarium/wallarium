@@ -484,6 +484,7 @@ pub const cef_runtime_style_t_CEF_RUNTIME_STYLE_DEFAULT: cef_runtime_style_t = 0
 pub const cef_runtime_style_t_CEF_RUNTIME_STYLE_CHROME: cef_runtime_style_t = 1;
 pub const cef_runtime_style_t_CEF_RUNTIME_STYLE_ALLOY: cef_runtime_style_t = 2;
 pub type cef_runtime_style_t = ::std::os::raw::c_uint;
+pub type cef_cursor_handle_t = ::std::os::raw::c_ulong;
 pub type cef_window_handle_t = ::std::os::raw::c_ulong;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1377,6 +1378,80 @@ pub const cef_file_dialog_mode_t_FILE_DIALOG_OPEN_FOLDER: cef_file_dialog_mode_t
 pub const cef_file_dialog_mode_t_FILE_DIALOG_SAVE: cef_file_dialog_mode_t = 3;
 pub const cef_file_dialog_mode_t_FILE_DIALOG_NUM_VALUES: cef_file_dialog_mode_t = 4;
 pub type cef_file_dialog_mode_t = ::std::os::raw::c_uint;
+pub const cef_cursor_type_t_CT_POINTER: cef_cursor_type_t = 0;
+pub const cef_cursor_type_t_CT_CROSS: cef_cursor_type_t = 1;
+pub const cef_cursor_type_t_CT_HAND: cef_cursor_type_t = 2;
+pub const cef_cursor_type_t_CT_IBEAM: cef_cursor_type_t = 3;
+pub const cef_cursor_type_t_CT_WAIT: cef_cursor_type_t = 4;
+pub const cef_cursor_type_t_CT_HELP: cef_cursor_type_t = 5;
+pub const cef_cursor_type_t_CT_EASTRESIZE: cef_cursor_type_t = 6;
+pub const cef_cursor_type_t_CT_NORTHRESIZE: cef_cursor_type_t = 7;
+pub const cef_cursor_type_t_CT_NORTHEASTRESIZE: cef_cursor_type_t = 8;
+pub const cef_cursor_type_t_CT_NORTHWESTRESIZE: cef_cursor_type_t = 9;
+pub const cef_cursor_type_t_CT_SOUTHRESIZE: cef_cursor_type_t = 10;
+pub const cef_cursor_type_t_CT_SOUTHEASTRESIZE: cef_cursor_type_t = 11;
+pub const cef_cursor_type_t_CT_SOUTHWESTRESIZE: cef_cursor_type_t = 12;
+pub const cef_cursor_type_t_CT_WESTRESIZE: cef_cursor_type_t = 13;
+pub const cef_cursor_type_t_CT_NORTHSOUTHRESIZE: cef_cursor_type_t = 14;
+pub const cef_cursor_type_t_CT_EASTWESTRESIZE: cef_cursor_type_t = 15;
+pub const cef_cursor_type_t_CT_NORTHEASTSOUTHWESTRESIZE: cef_cursor_type_t = 16;
+pub const cef_cursor_type_t_CT_NORTHWESTSOUTHEASTRESIZE: cef_cursor_type_t = 17;
+pub const cef_cursor_type_t_CT_COLUMNRESIZE: cef_cursor_type_t = 18;
+pub const cef_cursor_type_t_CT_ROWRESIZE: cef_cursor_type_t = 19;
+pub const cef_cursor_type_t_CT_MIDDLEPANNING: cef_cursor_type_t = 20;
+pub const cef_cursor_type_t_CT_EASTPANNING: cef_cursor_type_t = 21;
+pub const cef_cursor_type_t_CT_NORTHPANNING: cef_cursor_type_t = 22;
+pub const cef_cursor_type_t_CT_NORTHEASTPANNING: cef_cursor_type_t = 23;
+pub const cef_cursor_type_t_CT_NORTHWESTPANNING: cef_cursor_type_t = 24;
+pub const cef_cursor_type_t_CT_SOUTHPANNING: cef_cursor_type_t = 25;
+pub const cef_cursor_type_t_CT_SOUTHEASTPANNING: cef_cursor_type_t = 26;
+pub const cef_cursor_type_t_CT_SOUTHWESTPANNING: cef_cursor_type_t = 27;
+pub const cef_cursor_type_t_CT_WESTPANNING: cef_cursor_type_t = 28;
+pub const cef_cursor_type_t_CT_MOVE: cef_cursor_type_t = 29;
+pub const cef_cursor_type_t_CT_VERTICALTEXT: cef_cursor_type_t = 30;
+pub const cef_cursor_type_t_CT_CELL: cef_cursor_type_t = 31;
+pub const cef_cursor_type_t_CT_CONTEXTMENU: cef_cursor_type_t = 32;
+pub const cef_cursor_type_t_CT_ALIAS: cef_cursor_type_t = 33;
+pub const cef_cursor_type_t_CT_PROGRESS: cef_cursor_type_t = 34;
+pub const cef_cursor_type_t_CT_NODROP: cef_cursor_type_t = 35;
+pub const cef_cursor_type_t_CT_COPY: cef_cursor_type_t = 36;
+pub const cef_cursor_type_t_CT_NONE: cef_cursor_type_t = 37;
+pub const cef_cursor_type_t_CT_NOTALLOWED: cef_cursor_type_t = 38;
+pub const cef_cursor_type_t_CT_ZOOMIN: cef_cursor_type_t = 39;
+pub const cef_cursor_type_t_CT_ZOOMOUT: cef_cursor_type_t = 40;
+pub const cef_cursor_type_t_CT_GRAB: cef_cursor_type_t = 41;
+pub const cef_cursor_type_t_CT_GRABBING: cef_cursor_type_t = 42;
+pub const cef_cursor_type_t_CT_MIDDLE_PANNING_VERTICAL: cef_cursor_type_t = 43;
+pub const cef_cursor_type_t_CT_MIDDLE_PANNING_HORIZONTAL: cef_cursor_type_t = 44;
+pub const cef_cursor_type_t_CT_CUSTOM: cef_cursor_type_t = 45;
+pub const cef_cursor_type_t_CT_DND_NONE: cef_cursor_type_t = 46;
+pub const cef_cursor_type_t_CT_DND_MOVE: cef_cursor_type_t = 47;
+pub const cef_cursor_type_t_CT_DND_COPY: cef_cursor_type_t = 48;
+pub const cef_cursor_type_t_CT_DND_LINK: cef_cursor_type_t = 49;
+pub const cef_cursor_type_t_CT_NUM_VALUES: cef_cursor_type_t = 50;
+pub type cef_cursor_type_t = ::std::os::raw::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _cef_cursor_info_t {
+    pub hotspot: cef_point_t,
+    pub image_scale_factor: f32,
+    pub buffer: *mut ::std::os::raw::c_void,
+    pub size: cef_size_t,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _cef_cursor_info_t"][::std::mem::size_of::<_cef_cursor_info_t>() - 32usize];
+    ["Alignment of _cef_cursor_info_t"][::std::mem::align_of::<_cef_cursor_info_t>() - 8usize];
+    ["Offset of field: _cef_cursor_info_t::hotspot"]
+        [::std::mem::offset_of!(_cef_cursor_info_t, hotspot) - 0usize];
+    ["Offset of field: _cef_cursor_info_t::image_scale_factor"]
+        [::std::mem::offset_of!(_cef_cursor_info_t, image_scale_factor) - 8usize];
+    ["Offset of field: _cef_cursor_info_t::buffer"]
+        [::std::mem::offset_of!(_cef_cursor_info_t, buffer) - 16usize];
+    ["Offset of field: _cef_cursor_info_t::size"]
+        [::std::mem::offset_of!(_cef_cursor_info_t, size) - 24usize];
+};
+pub type cef_cursor_info_t = _cef_cursor_info_t;
 pub const cef_pdf_print_margin_type_t_PDF_PRINT_MARGIN_DEFAULT: cef_pdf_print_margin_type_t = 0;
 pub const cef_pdf_print_margin_type_t_PDF_PRINT_MARGIN_NONE: cef_pdf_print_margin_type_t = 1;
 pub const cef_pdf_print_margin_type_t_PDF_PRINT_MARGIN_CUSTOM: cef_pdf_print_margin_type_t = 2;
@@ -3530,17 +3605,125 @@ const _: () = {
         [::std::mem::align_of::<_cef_dialog_handler_t>() - 8usize];
 };
 #[repr(C)]
-#[repr(align(8))]
 #[derive(Debug, Copy, Clone)]
 pub struct _cef_display_handler_t {
-    pub _bindgen_opaque_blob: [u64; 16usize],
+    pub base: cef_base_ref_counted_t,
+    pub on_address_change: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            frame: *mut _cef_frame_t,
+            url: *const cef_string_t,
+        ),
+    >,
+    pub on_title_change: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            title: *const cef_string_t,
+        ),
+    >,
+    pub on_favicon_urlchange: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            icon_urls: cef_string_list_t,
+        ),
+    >,
+    pub on_fullscreen_mode_change: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            fullscreen: ::std::os::raw::c_int,
+        ),
+    >,
+    pub on_tooltip: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            text: *mut cef_string_t,
+        ) -> ::std::os::raw::c_int,
+    >,
+    pub on_status_message: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            value: *const cef_string_t,
+        ),
+    >,
+    pub on_console_message: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            level: cef_log_severity_t,
+            message: *const cef_string_t,
+            source: *const cef_string_t,
+            line: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int,
+    >,
+    pub on_auto_resize: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            new_size: *const cef_size_t,
+        ) -> ::std::os::raw::c_int,
+    >,
+    pub on_loading_progress_change: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            progress: f64,
+        ),
+    >,
+    pub on_cursor_change: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            cursor: cef_cursor_handle_t,
+            type_: cef_cursor_type_t,
+            custom_cursor_info: *const cef_cursor_info_t,
+        ) -> ::std::os::raw::c_int,
+    >,
+    pub on_media_access_change: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut _cef_display_handler_t,
+            browser: *mut _cef_browser_t,
+            has_video_access: ::std::os::raw::c_int,
+            has_audio_access: ::std::os::raw::c_int,
+        ),
+    >,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of _cef_display_handler_t"][::std::mem::size_of::<_cef_display_handler_t>() - 128usize];
     ["Alignment of _cef_display_handler_t"]
         [::std::mem::align_of::<_cef_display_handler_t>() - 8usize];
+    ["Offset of field: _cef_display_handler_t::base"]
+        [::std::mem::offset_of!(_cef_display_handler_t, base) - 0usize];
+    ["Offset of field: _cef_display_handler_t::on_address_change"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_address_change) - 40usize];
+    ["Offset of field: _cef_display_handler_t::on_title_change"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_title_change) - 48usize];
+    ["Offset of field: _cef_display_handler_t::on_favicon_urlchange"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_favicon_urlchange) - 56usize];
+    ["Offset of field: _cef_display_handler_t::on_fullscreen_mode_change"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_fullscreen_mode_change) - 64usize];
+    ["Offset of field: _cef_display_handler_t::on_tooltip"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_tooltip) - 72usize];
+    ["Offset of field: _cef_display_handler_t::on_status_message"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_status_message) - 80usize];
+    ["Offset of field: _cef_display_handler_t::on_console_message"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_console_message) - 88usize];
+    ["Offset of field: _cef_display_handler_t::on_auto_resize"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_auto_resize) - 96usize];
+    ["Offset of field: _cef_display_handler_t::on_loading_progress_change"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_loading_progress_change) - 104usize];
+    ["Offset of field: _cef_display_handler_t::on_cursor_change"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_cursor_change) - 112usize];
+    ["Offset of field: _cef_display_handler_t::on_media_access_change"]
+        [::std::mem::offset_of!(_cef_display_handler_t, on_media_access_change) - 120usize];
 };
+pub type cef_display_handler_t = _cef_display_handler_t;
 #[repr(C)]
 #[repr(align(8))]
 #[derive(Debug, Copy, Clone)]

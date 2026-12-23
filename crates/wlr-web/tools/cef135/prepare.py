@@ -21,7 +21,7 @@ VERSION = '135.0.17+gcbc1c5b+chromium-135.0.7049.52'
 # What the pinned source is, for its version header; the runtime is another build.
 SOURCE_VERSION = {'cef_major': 135, 'cef_minor': 0, 'cef_patch': 17, 'cef_commit_number': 3166,
                   'chrome_major': 135, 'chrome_minor': 0, 'chrome_build': 7049, 'chrome_patch': 52}
-BINDINGS_SHA256 = '179898743bd526b7d739ddf9c919a2125326a09d4d5179f42b56729788acad77'
+BINDINGS_SHA256 = 'f2cb7cf681ccb7b50c9cf0666531c64288e437fab785a606c378f303630ad85d'
 INPUTS = {
     'cef-source.tar.gz': {
         'url': f'https://codeload.github.com/chromiumembedded/cef/tar.gz/{COMMIT}',

@@ -34,6 +34,11 @@ fn main() {
         std::mem::offset_of!(cef_request_handler_t, on_before_browse),
         40
     );
+    assert_eq!(std::mem::size_of::<cef_display_handler_t>(), 128);
+    assert_eq!(
+        std::mem::offset_of!(cef_display_handler_t, on_console_message),
+        88
+    );
     println!("Rust/C API13500 layout smoke PASS");
     // SAFETY: this is the explicit trusted installed CEF shared object. The generated
     // function ABI is that of API13500, which the hash below attests; object remains

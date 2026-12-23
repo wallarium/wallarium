@@ -18,6 +18,8 @@ _Static_assert(offsetof(cef_frame_t, get_url) == 200, "frame URL generated offse
 _Static_assert(sizeof(cef_audio_parameters_t) == 24, "audio parameters generated size matches C");
 _Static_assert(sizeof(cef_audio_handler_t) == 80, "audio handler generated size matches C");
 _Static_assert(offsetof(cef_audio_handler_t, on_audio_stream_packet) == 56, "PCM callback offset matches C");
+_Static_assert(sizeof(cef_display_handler_t) == 128, "display handler generated size matches C");
+_Static_assert(offsetof(cef_display_handler_t, on_console_message) == 88, "console callback offset matches C");
 _Static_assert(sizeof(cef_render_process_handler_t) == 112, "render process handler size matches C");
 _Static_assert(offsetof(cef_render_process_handler_t, on_context_created) == 72, "context callback offset matches C");
 _Static_assert(sizeof(cef_v8_context_t) == 112, "V8 context size matches C");
