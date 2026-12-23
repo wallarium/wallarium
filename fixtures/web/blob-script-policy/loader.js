@@ -1,5 +1,6 @@
 "use strict";
-// Green requires both Blob onload stages AND actual CSP refusal of each URL.
+// Green requires both Blob onload stages, code from strings that runs AND actual CSP
+// refusal of each URL.
 // Startup red and failure magenta cannot satisfy the full-frame native oracle.
 let failed = false;
 const watchdog = setTimeout(fail, 6000);
@@ -36,29 +37,24 @@ function blockedScript(url, prefix) {
   });
 }
 window.policyControls = async () => {
-  const evalViolations = new Promise(resolve => {
-    let count = 0;
-    const onViolation = event => {
-      if (event.blockedURI === "eval" && event.effectiveDirective === "script-src") {
-        if (++count === 2) {
-          document.removeEventListener("securitypolicyviolation", onViolation);
-          resolve();
-        }
-      }
+  // Wallpaper pages build code from strings: a clock that reschedules itself with
+  // setTimeout("tick()", 1000) stands still when the policy refuses it.
+  eval("window.evalRan = true");
+  new Function("window.functionRan = true")();
+  const stringTimers = new Promise(resolve => {
+    let ticks = 0;
+    window.tick = () => {
+      if (++ticks === 3) resolve();
+      else setTimeout("tick()", 10);
     };
-    document.addEventListener("securitypolicyviolation", onViolation);
+    setTimeout("tick()", 10);
   });
-  let evalBlocked = false;
-  let functionBlocked = false;
-  try { eval("window.forbiddenRan = true"); } catch (error) { evalBlocked = error instanceof EvalError; }
-  try { new Function("window.forbiddenRan = true")(); } catch (error) { functionBlocked = error instanceof EvalError; }
-  if (!evalBlocked || !functionBlocked || window.forbiddenRan) throw new Error("eval policy opened");
   await Promise.all([
-    evalViolations,
+    stringTimers,
     blockedScript("data:text/javascript,window.forbiddenRan=true", "data"),
     blockedScript("https://example.invalid/forbidden.js", "https://example.invalid")
   ]);
-  if (window.forbiddenRan || window.blobStages !== 2 || failed) throw new Error("policy oracle failed");
+  if (!window.evalRan || !window.functionRan || window.forbiddenRan || window.blobStages !== 2 || failed) throw new Error("policy oracle failed");
   clearTimeout(watchdog);
   document.documentElement.style.background = "rgb(19,157,67)";
   if (document.body) document.body.style.background = "rgb(19,157,67)";
