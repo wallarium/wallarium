@@ -509,8 +509,8 @@ case ":${XDG_CURRENT_DESKTOP:-}:" in
 *:sway:*) say "  at login, in the Sway config: exec wallarium-session session" ;;
 *:KDE:*)
 	say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session"
-	say "  to see the desktop icons over the wallpaper, right-click the desktop, open \"Desktop and Wallpaper\""
-	say "  and choose the wallpaper type \"Wallarium\""
+	say "  to see the desktop icons over the wallpaper, switch them on in Wallarium: Settings,"
+	say "  \"Desktop icons in KDE Plasma\""
 	;;
 *) say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session" ;;
 esac

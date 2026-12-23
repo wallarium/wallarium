@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What the switch in Wallarium's settings (`wlr_gui::plasma`) notes on a desktop. -->
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <!-- The wallpaper type the desktop had before. -->
+    <entry name="PreviousPlugin" type="String"><default></default></entry>
+    <!-- The switch that is not confirmed yet. -->
+    <entry name="Attempt" type="String"><default></default></entry>
+    <!-- The attempt under which this type came to the desktop. -->
+    <entry name="Shown" type="String"><default></default></entry>
+  </group>
+</kcfg>

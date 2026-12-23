@@ -186,6 +186,7 @@ class InstallTests(GuiFixture):
         self.assertEqual(json.loads((plasma / "metadata.json").read_text())["KPlugin"]["Id"], plasma.name)
         for name in ("main.qml", "Announce.qml"):
             self.assertTrue((plasma / "contents/ui" / name).is_file(), name)
+        self.assertTrue((plasma / "contents/config/main.xml").is_file())
         self.assertTrue(self.config.is_symlink(), "the dotfiles symlink must survive")
         config = self.real_config.read_bytes()
         self.assertTrue(config.startswith(USER_CONFIG))

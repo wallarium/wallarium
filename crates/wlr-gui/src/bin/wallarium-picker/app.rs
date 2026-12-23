@@ -2604,6 +2604,8 @@ impl App {
                 self.sound_offline();
                 self.typing = None;
                 self.status = None;
+                #[cfg(target_os = "linux")]
+                crate::plasma_ui::status(None);
                 self.inspecting = None;
                 self.assigned_details = None;
                 self.monitor_inspects.clear();
@@ -2940,6 +2942,8 @@ impl App {
             self.update_picks();
         }
         self.sound_status();
+        #[cfg(target_os = "linux")]
+        crate::plasma_ui::status(self.status.as_ref());
         if hotplug && let Some(link) = &self.link {
             link.refresh_outputs();
         }

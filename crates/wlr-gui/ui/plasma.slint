@@ -1,0 +1,113 @@
+// "Desktop icons in KDE Plasma" in settings: switches Plasma's desktops to the
+// Wallarium wallpaper type and back. Rust side:
+// src/bin/wallarium-picker/plasma_ui.rs, logic: wlr_gui::plasma.
+import { Theme } from "theme.slint";
+import { Reveal } from "notice.slint";
+import { Button, Callout } from "widgets.slint";
+
+export global PlasmaBackend {
+    // plasmashell runs in this session (Wayland).
+    in property <bool> available: false;
+    // What the service sees on the monitors with a wallpaper: 0 no service,
+    // 1 no wallpaper there, 2 it covers the icons, 3 the icons are above it.
+    in property <int> icons: 0;
+    // Its desktops, one per monitor and activity, and those with our type.
+    in property <int> desktops: 0;
+    in property <int> ours: 0;
+    // 0 idle, 1 switching on (until the service confirms), 2 going back.
+    in property <int> busy: 0;
+    // wlr_gui::plasma::Refusal::code of the last try; 0 none.
+    in property <int> refusal: 0;
+    in property <string> refusal-detail;
+
+    callback enable();
+    callback restore();
+    // Reads Plasma's desktops once (the page opened).
+    callback query();
+
+    public pure function refusal-text(code: int) -> string {
+        if code == 1 { return @tr("The Plasma wallpaper type “Wallarium” is not installed. Install Wallarium again, then try once more."); }
+        if code == 2 { return @tr("Plasma did not answer. Nothing was changed."); }
+        if code == 3 { return @tr("Plasma refused the change. Its desktop settings may be locked."); }
+        if code == 4 { return @tr("Plasma did not show the wallpaper type “Wallarium”, so the previous types are back. Log out and in again, then try once more."); }
+        if code == 6 { return @tr("The wallpaper service did not put the wallpaper under the icons, so the previous types are back."); }
+        if code == 5 { return @tr("The previous wallpaper types could not be returned. Choose one in Plasma: right-click the desktop, “Desktop and Wallpaper”."); }
+        return "";
+    }
+}
+
+export component PlasmaSection inherits VerticalLayout {
+    property <bool> all: PlasmaBackend.desktops > 0 && PlasmaBackend.ours == PlasmaBackend.desktops;
+    property <bool> any: PlasmaBackend.ours > 0;
+    spacing: 12px;
+    init => { PlasmaBackend.query(); }
+    Text {
+        text: PlasmaBackend.busy == 1 ? @tr("Plasma is changing its desktops; this can take up to 15 seconds.")
+            : PlasmaBackend.icons == 3 ? @tr("The desktop icons are above the wallpaper.")
+            : PlasmaBackend.icons == 2 ? @tr("The wallpaper covers the desktop icons.")
+            : root.any ? @tr("The wallpaper type “Wallarium” is on {} of {} Plasma desktops.", PlasmaBackend.ours, PlasmaBackend.desktops)
+            : @tr("Plasma shows its own wallpapers.");
+        color: Theme.text;
+        font-size: Theme.font-m;
+        wrap: word-wrap;
+    }
+    Text {
+        text: @tr("Switching on changes a Plasma setting: every desktop, on all monitors and in all activities, gets the wallpaper type “Wallarium”. Plasma's own picture is then not drawn: a monitor without a Wallarium wallpaper is black. Wallpapers no longer react to the mouse. Switching back returns each desktop the type it had.");
+        color: Theme.muted;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        if !root.all || PlasmaBackend.busy == 1: Button {
+            text: PlasmaBackend.busy == 1 ? @tr("Switching on…") : @tr("Show desktop icons above the wallpaper");
+            alt-text: PlasmaBackend.busy == 1 ? @tr("Show desktop icons above the wallpaper") : @tr("Switching on…");
+            variant: 0;
+            busy: PlasmaBackend.busy == 1;
+            has-icon: true;
+            icon: @image-url("icons/grid.svg");
+            enabled: PlasmaBackend.busy == 0 && PlasmaBackend.icons >= 2;
+            clicked => { PlasmaBackend.enable(); }
+        }
+        if root.any && PlasmaBackend.busy != 1: Button {
+            text: PlasmaBackend.busy == 2 ? @tr("Switching back…") : @tr("Return Plasma's previous wallpapers");
+            alt-text: PlasmaBackend.busy == 2 ? @tr("Return Plasma's previous wallpapers") : @tr("Switching back…");
+            busy: PlasmaBackend.busy == 2;
+            has-icon: true;
+            icon: @image-url("icons/refresh.svg");
+            enabled: PlasmaBackend.busy == 0;
+            clicked => { PlasmaBackend.restore(); }
+        }
+    }
+    VerticalLayout {
+        Reveal {
+            shown: !root.all && PlasmaBackend.icons < 2;
+            slide: 0px;
+            Text {
+                text: PlasmaBackend.icons == 0
+                    ? @tr("The wallpaper service is not running: start it first.")
+                    : @tr("No Plasma desktop has a wallpaper behind it yet: put one on a monitor first, or the desktop would be black.");
+                color: Theme.muted;
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+            }
+        }
+        Reveal {
+            shown: PlasmaBackend.refusal != 0;
+            top-gap: PlasmaBackend.icons < 2 ? 10px : 0px;
+            Callout {
+                tone: 2;
+                title: @tr("The desktop icons were not switched");
+                text: PlasmaBackend.refusal-text(PlasmaBackend.refusal);
+                if PlasmaBackend.refusal-detail != "": Text {
+                    text: @tr("Details: {}", PlasmaBackend.refusal-detail);
+                    color: Theme.faint;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                }
+            }
+        }
+    }
+}
