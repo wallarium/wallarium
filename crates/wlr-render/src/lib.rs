@@ -5113,7 +5113,7 @@ fn readback(gpu: &Gpu, target: &ImageTarget, size: [u32; 2]) -> Result<Vec<u8>, 
     );
     gpu.queue.submit([encoder.finish()]);
     let (tx, rx) = mpsc::sync_channel(1);
-    buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+    gpu.queue.map_read(buffer.slice(..), move |r| {
         let _ = tx.send(r);
     });
     gpu.device

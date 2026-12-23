@@ -10,9 +10,11 @@ use std::sync::{Arc, PoisonError, RwLock};
 /// Submissions and presents therefore share this lock, and
 /// [`Self::configure_surface`] and [`Self::release_surface`] take it alone.
 ///
+/// wgpu also submits on its own when it maps a buffer with staged writes, so
+/// buffers are mapped through [`Self::map_read`].
+///
 /// Callbacks of finished work may run inside any of these calls. They must not
-/// use the queue. wgpu also submits on its own when a buffer with staged writes
-/// is mapped, so only buffers filled by the GPU may be mapped.
+/// use the queue.
 #[derive(Clone, Debug)]
 pub struct GpuQueue {
     queue: wgpu::Queue,
@@ -45,6 +47,16 @@ impl GpuQueue {
     /// pending writes.
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
         self.shared(|| self.queue.on_submitted_work_done(callback));
+    }
+
+    /// Maps `slice` for reading and runs `callback` once it is mapped; submits
+    /// the pending writes if they touch its buffer.
+    pub fn map_read(
+        &self,
+        slice: wgpu::BufferSlice<'_>,
+        callback: impl FnOnce(Result<(), wgpu::BufferAsyncError>) + Send + 'static,
+    ) {
+        self.shared(|| slice.map_async(wgpu::MapMode::Read, callback));
     }
 
     /// Stages a buffer write for the next submission.
