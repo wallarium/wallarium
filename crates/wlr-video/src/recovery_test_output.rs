@@ -137,6 +137,14 @@ impl TestOutput {
             ..PlaybackSnapshot::default()
         }
     }
+    /// A new stream on the same server, as after a recovery.
+    pub(crate) fn reopen(&self) {
+        let mut state = self.state();
+        *state = State {
+            capacity: state.capacity,
+            ..State::default()
+        };
+    }
     /// Frames accepted and not yet consumed.
     pub(crate) fn queued(&self) -> u64 {
         self.state().queued

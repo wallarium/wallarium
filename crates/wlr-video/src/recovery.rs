@@ -156,14 +156,7 @@ impl RecoveringPlayback {
                 self.retry_at,
             );
         }
-        match create_playback(
-            PlaybackOptions {
-                sink: self.sink.clone(),
-                volume: self.volume.get(),
-                muted: self.muted.get(),
-            },
-            self.group.as_deref(),
-        ) {
+        match self.reopened() {
             Ok(playback) => {
                 self.playback = playback;
                 self.submitted.set(false);
@@ -180,6 +173,22 @@ impl RecoveringPlayback {
                 Ok(RecoveryStep::Waiting)
             }
         }
+    }
+    /// The next stream after the retired one.
+    fn reopened(&self) -> Result<Native, AudioError> {
+        #[cfg(test)]
+        if let Native::Test(output) = &self.playback {
+            output.reopen();
+            return Ok(Native::Test(output.clone()));
+        }
+        create_playback(
+            PlaybackOptions {
+                sink: self.sink.clone(),
+                volume: self.volume.get(),
+                muted: self.muted.get(),
+            },
+            self.group.as_deref(),
+        )
     }
     pub(crate) fn snapshot(&self) -> PlaybackSnapshot {
         let mut snapshot = self.playback.snapshot();

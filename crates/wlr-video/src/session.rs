@@ -203,6 +203,8 @@ impl PreparedVideoAudio {
             video_retiring: false,
             period_hint,
             audio_cycle: None,
+            video_tail: true,
+            audio_tail: true,
             handed_over: false,
             tempo: crate::session_tempo::SessionTempo::default(),
         };
@@ -341,6 +343,10 @@ pub struct VideoAudioSession {
     /// Audio frames of a cycle from the media origin, measured at the first
     /// boundary that ended on the audio EOF (decision `audio/loop-boundary-last-block-swap`).
     audio_cycle: Option<u64>,
+    /// Since its last seek each stream has delivered something, so its end in this cycle
+    /// is known. A seek behind the last frame or block of a stream delivers nothing.
+    video_tail: bool,
+    audio_tail: bool,
     /// The audio of this cycle already continued on the standby at its last
     /// block ([`LoopStandby::hand_over`]); the boundary only resets state.
     handed_over: bool,
@@ -834,6 +840,8 @@ impl VideoAudioSession {
             self.block_used = 0;
             self.video_eof = false;
             self.audio_eof = false;
+            self.video_tail = false;
+            self.audio_tail = false;
             self.epoch = epoch;
             self.cursor = cursor;
             self.tempo.reset(cursor);
@@ -1206,6 +1214,7 @@ impl VideoAudioSession {
             if self.block.is_none() && !self.audio_eof {
                 match self.audio.poll_block()? {
                     AudioPoll::Block(block) => {
+                        self.audio_tail = true;
                         self.first_audio.get_or_insert(block.source_pts_ns);
                         self.after_audio_block(&block)?;
                         self.block = Some(block);
@@ -1265,7 +1274,13 @@ impl VideoAudioSession {
                     continue;
                 }
             } else if self.audio_eof {
-                let end = self.video_end.max(self.audio_end);
+                let measured = self.video_tail && self.audio_tail;
+                let mut end = self.video_end.max(self.audio_end);
+                if !measured && let Some(length) = self.cycle.or(self.period_hint) {
+                    let known = u64::try_from(self.epoch + i128::from(length))
+                        .map_err(|_| VideoError::Limit("media cycle end"))?;
+                    end = end.max(known);
+                }
                 if self.cursor < end {
                     samples.resize((end - self.cursor).min(480) as usize * 2, 0.);
                 } else if self.video_eof {
@@ -1276,12 +1291,20 @@ impl VideoAudioSession {
                     if self.cycle.is_some_and(|old| old != length) {
                         return Err(VideoError::Protocol("changed media loop duration").into());
                     }
-                    self.cycle = Some(length);
+                    if measured {
+                        self.cycle = Some(length);
+                    } else if self.cycle.is_none() {
+                        // Later cycles count from here, whatever this one lasted.
+                        self.loop_base = i128::from(end);
+                    }
                     if !self.handed_over {
-                        // Ended on the audio EOF: that cycle's audio length.
-                        self.audio_cycle = u64::try_from(i128::from(self.audio_end) - self.epoch)
-                            .ok()
-                            .filter(|frames| *frames > 0);
+                        if self.audio_tail {
+                            // Ended on the audio EOF: that cycle's audio length.
+                            self.audio_cycle =
+                                u64::try_from(i128::from(self.audio_end) - self.epoch)
+                                    .ok()
+                                    .filter(|frames| *frames > 0);
+                        }
                         // The standby started the lead before the end: no FFmpeg
                         // start on the audio path.
                         self.standby.take_over(&mut self.audio)?;
@@ -1294,6 +1317,8 @@ impl VideoAudioSession {
                     self.video.restart()?;
                     self.audio_eof = false;
                     self.video_eof = false;
+                    self.video_tail = true;
+                    self.audio_tail = true;
                     self.audio_end = end;
                     self.video_end = end;
                     continue;
@@ -1480,6 +1505,7 @@ impl VideoAudioSession {
             Err(FrameUnavailable::Eof) => self.video_eof = true,
             Err(FrameUnavailable::Pending) => {}
             Ok(mut frame) => {
+                self.video_tail = true;
                 self.first_video.get_or_insert(frame.source_pts());
                 if let Some(origin) = self.origin {
                     frame.set_pts(frame_time(mapped_frame(
@@ -1651,10 +1677,15 @@ mod tests {
 
     /// Tagged BT.709 limited H.264 with audio: the NV12 profile with an audio stream.
     fn h264_with_audio(dir: &std::path::Path) -> std::path::PathBuf {
-        h264_with_audio_lasting(dir, "0.5")
+        h264_with_audio_lasting(dir, 20, "0.5", "0.5")
     }
-    /// The same profile lasting `seconds` (both streams).
-    fn h264_with_audio_lasting(dir: &std::path::Path, seconds: &str) -> std::path::PathBuf {
+    /// The same profile at `rate` frames per second with streams of these lengths.
+    fn h264_with_audio_lasting(
+        dir: &std::path::Path,
+        rate: u32,
+        video: &str,
+        audio: &str,
+    ) -> std::path::PathBuf {
         let path = dir.join("clip.mp4");
         let status = std::process::Command::new("/usr/bin/ffmpeg")
             .args([
@@ -1664,11 +1695,11 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("testsrc=size=64x64:rate=20:duration={seconds}"),
+                &format!("testsrc=size=64x64:rate={rate}:duration={video}"),
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("sine=frequency=1000:sample_rate=48000:duration={seconds}"),
+                &format!("sine=frequency=1000:sample_rate=48000:duration={audio}"),
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -1967,7 +1998,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("wlr-video-loop-standby-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = h264_with_audio_lasting(&dir, "1");
+        let path = h264_with_audio_lasting(&dir, 20, "1", "1");
         let mut prepared = VideoAudioSession::prepare(File::open(&path).unwrap())
             .unwrap()
             .expect("fixture has audio");
@@ -2027,10 +2058,24 @@ mod tests {
         crate::recovery::test_output::TestOutput,
         u64,
     ) {
+        looping_clip(tag, 20, "1", "1")
+    }
+
+    fn looping_clip(
+        tag: &str,
+        rate: u32,
+        video: &str,
+        audio: &str,
+    ) -> (
+        std::path::PathBuf,
+        VideoAudioSession,
+        crate::recovery::test_output::TestOutput,
+        u64,
+    ) {
         use crate::recovery::test_output::TestOutput;
         let dir = std::env::temp_dir().join(format!("wlr-video-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = h264_with_audio_lasting(&dir, "1");
+        let path = h264_with_audio_lasting(&dir, rate, video, audio);
         let mut prepared = VideoAudioSession::prepare(File::open(&path).unwrap())
             .unwrap()
             .expect("fixture has audio");
@@ -2176,6 +2221,30 @@ mod tests {
             position <= latest,
             "audio recovery position {position:?} is ahead of the allowed fallback position {latest:?}"
         );
+    }
+
+    /// After an interruption the sound resumes behind the last frame of the clip, where
+    /// neither stream has anything left to decode. That pass says nothing about the length
+    /// of a cycle, whether or not one was measured before.
+    #[test]
+    fn a_return_behind_the_last_frame_does_not_change_the_loop_length() {
+        use std::sync::atomic::AtomicU64;
+        for heard in [0, 2] {
+            // Frames at 0 s and 1 s, sound until 0.5 s: from 1 s to 2 s nothing is left.
+            let (dir, mut session, output, length) =
+                looping_clip(&format!("tail-{heard}"), 1, "2", "0.5");
+            let clock = AtomicU64::new(0);
+            play_loops(&mut session, &output, &clock, heard, Duration::ZERO);
+            let measured = session.cycle;
+            let position = heard * length + 52_800;
+            session.seek_to_media(frame_time(position)).unwrap();
+            play_loops(&mut session, &output, &clock, 3, Duration::ZERO);
+            let cycle = session.cycle.expect("three cycles measured");
+            assert!(cycle.abs_diff(length) < 2_400, "{cycle} vs header {length}");
+            assert!(measured.is_none_or(|before| before == cycle));
+            session.stop().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// The server's audible output frame: what the stream reports as played.
