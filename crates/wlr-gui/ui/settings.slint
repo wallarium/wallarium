@@ -5,6 +5,7 @@ import { Theme, Labels } from "theme.slint";
 import { Backend } from "backend.slint";
 import { Badge, Button, Callout, DetailsLink, Divider, Icon, IconButton, PolicyRow, Row, Section, Segmented, TextField, Toggle } from "widgets.slint";
 import { Reveal } from "notice.slint";
+import { PlasmaBackend, PlasmaSection } from "plasma.slint";
 import { ServiceSection } from "service.slint";
 import { LibraryText, Onboarding, WizardButton } from "onboarding.slint";
 import { AppearanceSection } from "a11y.slint";
@@ -422,6 +423,12 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
                     }
+                }
+
+                if PlasmaBackend.available: Card {
+                    title: @tr("Desktop icons in KDE Plasma");
+                    icon: @image-url("icons/monitor.svg");
+                    PlasmaSection { }
                 }
 
                 Card {

@@ -9,6 +9,8 @@ mod app;
 mod frame_stats;
 mod media;
 mod opening_size;
+#[cfg(target_os = "linux")]
+mod plasma_ui;
 mod raise;
 mod service_ui;
 mod view;
@@ -130,6 +132,8 @@ fn main() -> anyhow::Result<()> {
         },
     )?;
     service_ui::install(&window);
+    #[cfg(target_os = "linux")]
+    plasma_ui::install(&window);
     if let Some(primary) = primary {
         primary.serve(|launch| app::post(move |app| app.launch(launch)))?;
     }
