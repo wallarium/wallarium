@@ -72,6 +72,11 @@ impl GpuSurface {
             .expect("the surface is taken only by drop")
     }
 
+    /// The device that presents the surface.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
     /// What the surface supports on `adapter`.
     pub fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
         self.get().get_capabilities(adapter)

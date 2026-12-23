@@ -169,7 +169,7 @@ impl OutputSink {
         gpu.ensure_device_available()?;
         let state = match self {
             Self::Surface(surface) => {
-                checked_surface_configure(&gpu.device, || surface.configure(config))?
+                checked_surface_configure(surface.device(), || surface.configure(config))?
             }
             #[cfg(feature = "bench")]
             Self::Offscreen(ring) => {
