@@ -268,7 +268,7 @@ download() {
 			wget "$continue" --tries=1 --timeout="$DOWNLOAD_STALL" -O "$1" "$CEF_URL" || status=$?
 			case $status in
 			3) unwritable=1 ;;
-			8) refused="the server refused the file, its answer is above" ;;
+			8) refused="the server refused the file, its answer is above; for a 5xx answer run the installer again later" ;;
 			esac
 		fi
 		now=$(size "$1")
