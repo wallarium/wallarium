@@ -521,16 +521,25 @@ mod tests {
             height: 1080.,
         };
         monitor.set_outputs(&BTreeMap::from([("A".to_owned(), Some(size))]));
+        // The revision and the classification come from one reading: the stream
+        // may publish between two.
         let mut seen = None;
         wait_until("connected and classified open", || {
-            if let Some(layout) = monitor.changed_since(seen) {
-                seen = Some((layout.epoch, layout.revision));
-            }
-            monitor
-                .changed_since(None)
-                .and_then(|layout| layout.visibility)
-                == Some(BTreeMap::from([("A".to_owned(), Visibility::Open)]))
+            let Some(layout) = monitor.changed_since(None) else {
+                return false;
+            };
+            seen = Some((layout.epoch, layout.revision));
+            layout.visibility == Some(BTreeMap::from([("A".to_owned(), Visibility::Open)]))
         });
+        // The stream wakes after it publishes. Once it has read one more event,
+        // the wake for the classification is counted.
+        let quiet = tiled(9, 2, 9, (900., 1000.));
+        send.send(format!(
+            "{}\n",
+            json!({"WindowOpenedOrChanged":{"window":quiet}})
+        ))
+        .unwrap();
+        wait_until("one more event read", || monitor.status()["windows"] == 1);
         let settled = wakes.count();
         assert!(settled >= 1, "connecting with a classification wakes once");
         // A storm on the inactive workspace and focus/layout churn: the
@@ -552,7 +561,7 @@ mod tests {
             }
         }
         send.send(storm).unwrap();
-        wait_until("storm consumed", || monitor.status()["windows"] == 100);
+        wait_until("storm consumed", || monitor.status()["windows"] == 101);
         assert_eq!(
             wakes.count(),
             settled,
