@@ -178,75 +178,60 @@ Desktops, distributions and graphics cards: [Supported systems](#supported-syste
 
 ## Performance
 
-Measured on 2026-12-01 against [Waywallen](https://github.com/waywallen/waywallen) 0.6.1 and
-[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (git a0ddce5), on the same
-laptop, same wallpapers, same frame-rate limits.
+![The same five wallpapers in three players](docs/images/comparison.jpg)
 
-Each cell is **Wallarium / Waywallen / linux-wallpaperengine**, the range over two runs. Lower is better
-for CPU, memory and GPU; frames/s should match the content (30 for scenes and web, the source rate for video).
-"n/s" — the player showed no picture for this wallpaper.
+Measured on 2026-12-23 against the newest [Waywallen](https://github.com/waywallen/waywallen) (0.7.2, Wallpaper
+Engine plugin 0.4.3) and [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (git a0ddce5):
+two scenes, one 4K video and two web pages, limited to 60 fps, on an RTX 4070 SUPER with a 180 Hz monitor.
 
-| Wallpaper | Monitors | CPU, % of one core | PSS, MiB | GPU busy, % | Frames/s per output | niri CPU, % of one core |
-|---|---:|---:|---:|---:|---:|---:|
-| Abstract Landscape (scene)¹ | 1 | 4.4–4.8 / 10.0–12.1 / 2.6 | 85 / 80–98 / 159–160 | 13 / 17–20 / 39–40 | 30 / 30 / 30 | 9.7–10.5 / 8.5–8.7 / 10.4–10.9 |
-| Abstract Landscape (scene)¹ | 2 | 5.7–6.3 / 10.0–11.6 / 3.1–3.2 | 87–88 / 80–98 / 160 | 17–18 / 21 / 44 | 30 / 30 / 30 | 10.8–11.2 / 8.5–8.7 / 11.9–12.4 |
-| Winter Comfy (scene)³ | 1 | 4.1–4.4 / 10.0–10.6 / 2.8–4.0 | 73–74 / 80–97 / 165 | 10 / 11 / 30–31 | 30 / 30 / 30 | 10.2–10.4 / 8.1–8.5 / 10.9–13.5 |
-| Winter Comfy (scene)³ | 2 | 5.3–5.6 / 10.2–13.1 / 3.5–3.6 | 75–77 / 80–97 / 166–170 | 13 / 13–15 / 40–41 | 30 / 30 / 30 | 10.2–10.9 / 8.0–8.4 / 11.1–11.8 |
-| Animated Forest Snow (video, 4K H.264, 30 fps) | 1 | 6.9–7.1 / 7.7–8.8 / 28.0–40.0 | 108–109 / 112–117 / 205–388 | 12–13 / 15 / 44–51 | 30 / 30 / 56–59² | 9.7–10.3 / 8.9–9.3 / 15.3–16.1 |
-| Animated Forest Snow (video, 4K H.264, 30 fps) | 2 | 8.5 / 8.4–9.0 / 64.3–64.6 | 108 / 112–118 / 434–519 | 14–16 / 18–19 / 69–70 | 30 / 30 / 58–59² | 9.6–9.7 / 7.8–8.8 / 18.1–18.2 |
-| Floating In Space (video, 1080p H.264, 24 fps) | 1 | 4.5–4.8 / 7.5–8.0 / 13.1–13.2 | 94–95 / 104 / 356–361 | 7 / 6 / 26–28 | 24 / 24 / 58² | 9.1–9.2 / 8.7–8.8 / 16.0–16.3 |
-| Floating In Space (video, 1080p H.264, 24 fps) | 2 | 5.1–5.5 / 8.0–9.3 / 22.7–24.5 | 95 / 103–104 / 565–566 | 8 / 7–9 / 45–46 | 24 / 24 / 57–59² | 8.9–9.4 / 7.4–8.0 / 15.0 |
-| black_clock (web) | 1 | 16.1–17.9 / 16.4–18.9 / 39.5–41.7 | 492–496 / 397–415 / 597–601 | 25–26 / 24–25 / 14 | 20 / 29 / 25–27 | 6.2–6.6 / 7.8–8.1 / 10.5–10.7 |
-| black_clock (web) | 2 | 33.0–34.9 / 18.4–18.7 / 66.1–66.9 | 707–708 / 394–408 / 889–900 | 32–34 / 26–27 / 18–19 | 20–21 / 29 / 16–18 | 7.6–7.9 / 7.9–8.2 / 9.0–9.4 |
-| Hexagon New (web, Canvas 2D) | 1 | 35.1–42.5 / 32.5–34.0 / n/s | 487–488 / 370–374 / n/s | 95 / 94–95 / n/s | 3–4 / 11 / n/s | 4.0–4.5 / 5.9–6.4 / n/s |
-| Hexagon New (web, Canvas 2D) | 2 | 28.3–44.7 / 31.1–33.1 / n/s | 680–683 / 360–368 / n/s | 93 / 94 / n/s | 1 / 11 / n/s | 3.8 / 5.9–6.1 / n/s |
+**Wallarium is ahead of Waywallen in start time and memory on all five wallpapers**, and level with it on much of
+the rest. linux-wallpaperengine opens black_clock faster, but costs more on nearly everything else.
 
-¹ linux-wallpaperengine does not run this scene's colour cycle, so it does less work here than the other two.
-² linux-wallpaperengine redraws video at its 60 fps cap instead of the source rate.
-³ linux-wallpaperengine renders this scene incompletely (no lighting, no water motion), so it does less work here than the other two.
+| One monitor, warm caches | Wallarium | Waywallen | linux-wallpaperengine |
+|---|---:|---:|---:|
+| First picture: scenes / video, s | **0.3 / 0.6** | 2.7 / 2.6 | 0.5 / 0.8 |
+| First picture: black_clock / Hexagon New, s | 1.0 / **2.2** | 3.1 / 4.6 | **0.7** / black screen |
+| Memory: scenes / video, MiB | **142–145 / 239** | 274–294 / 309 | 227–233 / 430 |
+| Memory: black_clock / Hexagon New, MiB | **634 / 628** | 703 / 691 | 735 / black screen |
+| CPU: scenes / video, % of a core | **3 / 2** | 17–18 / 3 | 24–29 / 23 |
 
-Application wallpapers are not in the table: none of the three players supports them.
+**Level**
 
-**Where Wallarium loses.** Web is its weak spot: on two monitors black_clock uses about 1.8× the CPU
-and memory of Waywallen, because in the measured version each monitor got its own sandboxed browser
-([#1](https://github.com/wallarium/wallarium/issues/1)). Identical web wallpapers now share one
-browser; these rows have not been measured again yet. On the GPU-heavy Hexagon New it shows
-1–4 frames/s against Waywallen's 11 ([#2](https://github.com/wallarium/wallarium/issues/2)).
-On scenes linux-wallpaperengine uses less CPU (but 2–3× more GPU and about twice the memory).
+- **Power for video:** +0.8 W over idle against +1.9 W in Waywallen; the gap is smaller than the spread of idle itself.
+- **Hexagon New against Waywallen:** power (+44 and +47 W), CPU (122 and 124 % of a core), frames (29 and 30 a second)
+  and energy per frame. With the page on both monitors: 29 and 30 frames; next to a scene on the other monitor: 27 and 30, with
+  overlapping ranges.
+- **black_clock against Waywallen:** 39 different frames a second in both; Waywallen sends 50 a second and Wallarium 40,
+  because it sends one only when the page changes. Our median power is lower (+5 against +10 W),
+  but only because the card jumped to its top clock in one of our eight runs and in six of theirs; without the jumps it is level.
+- **Power for Abstract Landscape** against linux-wallpaperengine: +7 W each. Waywallen adds 9 W; on the Knight scene
+  Wallarium adds 2 W and the other two 6–7 W.
 
-Two columns need a note. black_clock's ~20 frames/s is not a slowdown: the page animates for only
-about half of every second, and Wallarium sends a frame only when the picture changes, while Waywallen
-sends one on every tick. The niri column is not like for like either: Waywallen does not draw on the
-layer niri uses for wallpapers, so niri does less work for it.
+**Behind**
 
-<details>
-<summary>How it was measured</summary>
+- **Web pages never go above 60 fps in Wallarium**, by design. With the limit lifted, Waywallen sends 162 frames a second
+  for black_clock and Wallarium 40.
+- **black_clock appears later** than in linux-wallpaperengine: 1.0 s against 0.7 s.
+- **niri works slightly harder** with Wallarium than with Waywallen on Abstract Landscape: 4.2 % of a core against 3.5–3.9 %.
 
-- Laptop with Intel Core Ultra 9 285H, integrated Intel Arc graphics (Mesa 26.3.1), 32 GB RAM, Linux 7.3, niri 26.04; on AC power, `performance` power profile.
-- Monitors: built-in 2880×1800 @ 120 Hz, scale 1.25, and external 2560×1440 @ 144 Hz, scale 1. "1 monitor" draws only on the built-in panel; the external one stays on with an empty desktop.
-- Each player ran the way it ships: Wallarium's service with one shared process for the same wallpaper on two monitors, Waywallen 0.6.1 with its Wallpaper Engine plugin 0.3.4, linux-wallpaperengine (git a0ddce5) with one `--screen-root` per monitor. Sound off everywhere; 30 fps limit for scenes and web, 60 for video.
-- Runs alternate A,B,C,C,B,A per wallpaper and monitor setup; each run is 10 s warm-up and 30 s measured, sampled once a second. A screenshot before and after every run confirms a moving, non-empty picture.
-- CPU is the whole process tree, browser processes included, from its cgroup; memory is the median PSS; GPU is the player's own busy time on the render and video engines (DRM fdinfo); frames/s are new buffers sent to the compositor per monitor; niri is measured separately and never added in.
-- Short windows, two runs per player: treat differences of a few percent as noise.
+**What is drawn differently.** linux-wallpaperengine shows a black screen for Hexagon New, puts the Knight clock at the bottom
+instead of the top and does not run the colour cycle of Abstract Landscape, so it does less work there. It redraws the 30 fps
+video 60 times a second, which is extra work. The video in all three matches the file.
 
-</details>
+**Two monitors** were tested on virtual outputs only: no real second screen was driven, so take those numbers as a guide.
+Scenes still added the least power in Wallarium.
+
+All numbers and the method: [docs/user/benchmarks.md](docs/user/benchmarks.md).
 
 ## Comparison
 
-All three projects let Linux users enjoy Wallpaper Engine content, and Wallarium would not exist
-without the work that went into the other two.
-
-- **[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine)** is the pioneer: a
-  command-line player in C++/OpenGL that also runs on X11 and wherever its window can be placed. It
-  is the reference Wallarium learned the Wallpaper Engine formats from. Compared with it, Wallarium
-  adds a picker, a tray, a background service with saved assignments and power policies, sandboxes,
-  and uses much less memory and GPU time; linux-wallpaperengine is lighter on CPU for scenes.
-- **[Waywallen](https://github.com/waywallen/waywallen)** is a wallpaper manager with its own GUI,
-  several wallpaper sources beyond Steam and GNOME and KDE integrations. Its Wallpaper Engine
-  support comes through a plugin. It is currently ahead of Wallarium on web wallpapers; Wallarium uses
-  about half its CPU on scenes and less on video.
-
-Pick the one that suits your desktop; the numbers above should help.
+- **[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine)** is the pioneer and the reference Wallarium
+  learned the formats from: one command-line program that also runs on X11. It opens black_clock fastest and has no window,
+  tray or service of its own.
+- **[Waywallen](https://github.com/waywallen/waywallen)** is a wallpaper manager with its own window and sources beyond Steam;
+  Wallpaper Engine support is a plugin. Choose it if you want web pages above 60 fps.
+- **Wallarium** starts sooner than Waywallen and takes less memory than both, and comes with a picker, a tray, a service that
+  restores your wallpapers, and power policies.
 
 ## Known limitations
 
@@ -280,6 +265,7 @@ More symptoms and fixes: [docs/user/troubleshooting.md](docs/user/troubleshootin
 - [Supported features](docs/user/features.md): a checklist of the scene, video and web features.
 - [Compatibility](docs/user/compatibility.md): what plays and what does not.
 - [Troubleshooting](docs/user/troubleshooting.md): logs and common problems.
+- [Benchmarks](docs/user/benchmarks.md): all measurements against other players and the method.
 
 The [docs/](docs/README.md) folder also holds the design documents the project is built against
 (in Russian).
