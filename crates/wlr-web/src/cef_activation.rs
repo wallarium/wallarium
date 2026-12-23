@@ -1,8 +1,8 @@
 //! Capture-after-dispatch receipts, not compositor-commit/presentation certificates.
 use crate::{CefFrameIdentity, WebError};
 
-/// One exact FULL screenshot copied to the host after a named post-ACK request.
-/// This does not certify Chromium committed callback effects or scanout.
+/// The first full frame painted after the capture that followed the page's settings, copied
+/// to the host. This does not certify scanout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CefActivationReceipt {
     identity: CefFrameIdentity,
@@ -12,7 +12,7 @@ impl CefActivationReceipt {
     pub(crate) fn copied(identity: CefFrameIdentity, sequence: u64) -> Self {
         Self { identity, sequence }
     }
-    /// Whole source identity associated with these exact capture bytes.
+    /// Whole source identity of this frame.
     pub fn frame_identity(self) -> CefFrameIdentity {
         self.identity
     }

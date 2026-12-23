@@ -591,7 +591,7 @@ fn negative_capture_result_fails_without_ready_pixels() {
                 assert!(
                     error
                         .to_string()
-                        .contains("CEF startup capture failed or exceeded result budget"),
+                        .contains("CEF capture failed or exceeded result budget"),
                     "{error}; {}",
                     session.diagnostics()
                 );

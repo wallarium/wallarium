@@ -1,70 +1,59 @@
-//! Startup captures, not a presentation-success certificate.
+//! When a page may be shown: after a Draw that certainly holds the loaded document.
 //!
-//! A finished capture proves that the compositor drew what the loaded document
-//! committed; a Draw captured after it shows that document. Shared-memory paints
-//! are partial and need a base: the Seed capture supplies its pixels, and a Draw
-//! held during the Drain capture continues them. Frames on the DMA-BUF path are
-//! complete: one Barrier capture, then the next Draw.
+//! A CEF frame names neither its document nor its commit, and frames drawn earlier may
+//! still be on their way. A DevTools capture is the barrier: Chromium commits what the
+//! document has, draws it and copies the result before it answers. The image is thrown
+//! away; the next Draw, asked for with `Invalidate` if the page stands still, is the
+//! first frame of the page (decision `web/one-barrier-confirms-a-page`).
 //!
-//! Chromium135 ForceRedraw discards PresentationFeedback failure. Request identity
-//! and held-Draw ordering below cannot repair that upstream information loss.
+//! Chromium discards the presentation feedback of that redraw, so a failed present
+//! cannot be told from a successful one here.
 use std::io::Cursor;
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use image::ImageDecoder;
 
-use crate::cef_ipc::{MAX_FRAME_BYTES, frame_bytes};
 use crate::{CEF_FIRST_PAINT_BUDGET, WebError};
 
 // Wayland output changes and CEF resize notifications reach Chromium asynchronously.
 const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RESIZE_RETRIES: u8 = 2;
-const PNG_EXTENT_MISMATCH: &str = "CEF screenshot PNG extent mismatch";
-// PNG filter bytes, DEFLATE block overhead and metadata fit within this bound for
-// a screenshot encoded by our pinned runtime. This is separate from decoded RGBA.
-const MAX_PNG_BYTES: usize = MAX_FRAME_BYTES + MAX_FRAME_BYTES / 64 + 65536;
-pub(super) const MAX_RESULT_BYTES: usize = MAX_PNG_BYTES.div_ceil(3) * 4 + 65536;
+/// More than any capture of the lowest quality needs.
+pub(super) const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn now() -> Duration {
     Duration::from_nanos(crate::audio::monotonic_nanos())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Capture {
-    Seed,
-    Drain,
-    Barrier,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Request {
     pub id: i32,
     pub revision: u64,
     pub generation: u64,
     pub paint_floor: u64,
-    pub capture: Capture,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Tick {
     pub paused: bool,
     pub activity_engaged: bool,
-    pub properties_ready: bool,
+    /// The page got its properties and general settings: the Draw after the capture
+    /// shows their effect.
+    pub settings_delivered: bool,
     pub now: Duration,
     pub paint_floor: u64,
-    pub free_buffers: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Loading,
-    Need(Capture),
+    Need,
     Waiting(Request),
-    Retry { capture: Capture, at: Duration },
-    SeedQueued(u64),
+    /// The capture showed another size: the browser has not followed a resize yet.
+    Retry(Duration),
     WaitingDraw(Request),
-    CatchupQueued(Request, u64),
+    Queued(Request, u64),
     Ready,
     Stopped,
 }
@@ -128,8 +117,8 @@ impl Readiness {
             self.defer_for_activity(tick.now);
         }
         self.check_deadline(tick.now);
-        if tick.properties_ready && !tick.activity_engaged {
-            self.request(tick.now, tick.paint_floor, tick.free_buffers)
+        if tick.settings_delivered && !tick.activity_engaged {
+            self.request(tick.now, tick.paint_floor)
         } else {
             None
         }
@@ -149,7 +138,7 @@ impl Readiness {
         })
     }
     pub fn defer_for_activity(&mut self, now: Duration) {
-        if !self.initial && matches!(self.phase, Phase::Loading | Phase::Need(_)) {
+        if !self.initial && matches!(self.phase, Phase::Loading | Phase::Need) {
             self.deadline = now + CEF_FIRST_PAINT_BUDGET;
         }
     }
@@ -232,66 +221,41 @@ impl Readiness {
     }
     fn maybe_loaded(&mut self) {
         if self.phase == Phase::Loading && self.main_loaded && !self.loading {
-            self.phase = Phase::Need(if self.accelerated {
-                Capture::Barrier
-            } else {
-                Capture::Seed
-            });
+            self.phase = Phase::Need;
         }
     }
-    pub fn request(
-        &mut self,
-        now: Duration,
-        paint_floor: u64,
-        free_buffers: usize,
-    ) -> Option<Request> {
+    pub fn request(&mut self, now: Duration, paint_floor: u64) -> Option<Request> {
         self.check_deadline(now);
-        if free_buffers < 2 {
-            return None;
-        }
-        let capture = match self.phase {
-            Phase::Need(capture) => capture,
-            Phase::Retry { capture, at } if now >= at => capture,
+        match self.phase {
+            Phase::Need => {}
+            Phase::Retry(at) if now >= at => {}
             _ => return None,
-        };
-        let id = self.reserve_id()?;
+        }
         let request = Request {
-            id,
+            id: self.reserve_id()?,
             revision: self.revision,
             generation: self.generation,
             paint_floor,
-            capture,
         };
         self.phase = Phase::Waiting(request);
         Some(request)
     }
-    /// Reports whether a decode error scheduled another capture for the same view.
-    pub fn capture_decode_failed(&mut self, id: i32, error: WebError, now: Duration) -> bool {
+    /// The capture `id` showed another size than the view has: schedules another one
+    /// after a recent change of the output, else the page fails.
+    pub fn captured_other_size(&mut self, id: i32, now: Duration) {
         self.check_deadline(now);
-        let Some(request) = self.expected(id) else {
-            return false;
-        };
-        let reason = match error {
-            WebError::Limit(reason) => reason,
-            _ => "CEF startup decode failed",
-        };
+        if self.expected(id).is_none() {
+            return;
+        }
         let at = now + RESIZE_RETRY_DELAY;
         let deadline = self.effective_deadline(now);
-        if reason == PNG_EXTENT_MISMATCH
-            && let Some(retry) = &mut self.resize_retry
-            && retry.remaining > 0
-            && at <= retry.until
-            && at < deadline
-        {
-            retry.remaining -= 1;
-            self.phase = Phase::Retry {
-                capture: request.capture,
-                at,
-            };
-            return true;
+        match &mut self.resize_retry {
+            Some(retry) if retry.remaining > 0 && at <= retry.until && at < deadline => {
+                retry.remaining -= 1;
+                self.phase = Phase::Retry(at);
+            }
+            _ => self.fail("CEF capture extent mismatch"),
         }
-        self.fail(reason);
-        false
     }
     /// One allocator for document and activation requests; late IDs cannot alias.
     pub fn reserve_id(&mut self) -> Option<i32> {
@@ -309,31 +273,29 @@ impl Readiness {
             _ => None,
         }
     }
-    /// The capture that keeps the Draws arriving now. None during a Barrier: they
-    /// may precede what it proves.
-    pub fn held_draw(&self) -> Option<Request> {
-        match self.phase {
-            Phase::Waiting(request) if request.capture == Capture::Drain => Some(request),
-            Phase::WaitingDraw(request) | Phase::CatchupQueued(request, _) => Some(request),
-            _ => None,
-        }
-    }
     pub fn waiting_for_draw(&self) -> bool {
         matches!(self.phase, Phase::WaitingDraw(_))
     }
-    pub fn seed_queued(&mut self, id: i32, sequence: u64) {
-        if self
-            .expected(id)
-            .is_some_and(|r| r.capture == Capture::Seed)
+    /// The capture `id` finished; the next Draw shows the document.
+    pub fn captured(&mut self, id: i32) {
+        if let Some(request) = self.expected(id) {
+            self.phase = Phase::WaitingDraw(request);
+        }
+    }
+    /// The Draw `sequence` is prepared for publication as the first of the document.
+    pub fn draw_queued(&mut self, revision: u64, sequence: u64) -> bool {
+        if let Phase::WaitingDraw(request) = self.phase
+            && request.revision == revision
+            && sequence > request.paint_floor
         {
-            self.phase = Phase::SeedQueued(sequence);
+            self.phase = Phase::Queued(request, sequence);
+            true
+        } else {
+            false
         }
     }
     pub fn published(&mut self, sequence: u64) -> bool {
-        if matches!(self.phase, Phase::SeedQueued(seed) if sequence == seed) {
-            self.phase = Phase::Need(Capture::Drain);
-        }
-        if matches!(self.phase, Phase::CatchupQueued(_, catchup) if sequence == catchup) {
+        if matches!(self.phase, Phase::Queued(_, queued) if sequence == queued) {
             self.initial = false;
             self.paused_since = None;
             self.phase = Phase::Ready;
@@ -341,23 +303,6 @@ impl Readiness {
             return true;
         }
         false
-    }
-    /// The capture whose pixels are not used finished; the next Draw is current.
-    pub fn drain_completed(&mut self, id: i32) {
-        if let Some(request) = self.expected(id).filter(|r| r.capture != Capture::Seed) {
-            self.phase = Phase::WaitingDraw(request);
-        }
-    }
-    pub fn catchup_queued(&mut self, revision: u64, sequence: u64) -> bool {
-        if let Phase::WaitingDraw(request) = self.phase
-            && request.revision == revision
-            && sequence > request.paint_floor
-        {
-            self.phase = Phase::CatchupQueued(request, sequence);
-            true
-        } else {
-            false
-        }
     }
     pub fn check_deadline(&mut self, now: Duration) {
         if self.paused_since.is_none()
@@ -369,139 +314,52 @@ impl Readiness {
     }
 }
 
-/// The DevTools request of capture `id`. The PNG only crosses a pipe on this
-/// machine: `optimizeForSpeed` trades its size for encoding time, which every
-/// start waits for.
+/// The DevTools request of capture `id`. Only the size of its image is read, so it is the
+/// cheapest one to encode. A `clip` would be cheaper still, but it puts the page under
+/// device emulation, which the frames around it would show.
 pub(super) fn capture_message(id: i32) -> String {
     serde_json::json!({
         "id": id,
         "method": "Page.captureScreenshot",
-        "params": {"format": "png", "fromSurface": true, "optimizeForSpeed": true},
+        "params": {"format": "jpeg", "quality": 1, "fromSurface": true, "optimizeForSpeed": true},
     })
     .to_string()
 }
 
-/// The PNG of a bounded screenshot result whose header names `extent`.
+/// The size of a finished capture.
 ///
 /// # Errors
-/// [`WebError::Limit`] for a malformed or excessive result or another extent.
-pub(super) fn screenshot(json: &[u8], extent: [u32; 2]) -> Result<Vec<u8>, WebError> {
-    if json.len() > MAX_RESULT_BYTES {
-        return Err(WebError::Limit("CEF screenshot JSON budget"));
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(json).map_err(|_| WebError::Limit("invalid CEF screenshot JSON"))?;
-    let data = value
-        .get("data")
-        .and_then(serde_json::Value::as_str)
-        .ok_or(WebError::Limit("CEF screenshot has no PNG data"))?;
-    if data.len() > MAX_PNG_BYTES.div_ceil(3) * 4 {
-        return Err(WebError::Limit("CEF screenshot base64 budget"));
-    }
-    let png = STANDARD
-        .decode(data)
-        .map_err(|_| WebError::Limit("invalid CEF screenshot base64"))?;
-    if png.len() > MAX_PNG_BYTES
-        || png.len() < 33
-        || &png[..8] != b"\x89PNG\r\n\x1a\n"
-        || png[8..12] != 13u32.to_be_bytes()
-        || &png[12..16] != b"IHDR"
-    {
-        return Err(WebError::Limit("invalid or excessive CEF screenshot PNG"));
-    }
-    let actual = [16, 20].map(|i| u32::from_be_bytes([png[i], png[i + 1], png[i + 2], png[i + 3]]));
-    if actual != extent {
-        frame_bytes(actual[0], actual[1])?;
-        return Err(WebError::Limit(PNG_EXTENT_MISMATCH));
-    }
-    Ok(png)
-}
-
-/// Decodes only a bounded, exact-extent opaque screenshot. No color is a readiness
-/// heuristic: legitimate all-black pixels are accepted. Unexpected transparency
-/// fails the existing opaque BGRA profile rather than changing alpha semantics.
-pub(super) fn decode_result(
-    json: &[u8],
-    extent: [u32; 2],
-    out: &mut Vec<u8>,
-) -> Result<(), WebError> {
-    let length = frame_bytes(extent[0], extent[1])?;
-    let png = screenshot(json, extent)?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(extent[0]);
-    limits.max_image_height = Some(extent[1]);
-    limits.max_alloc = Some(MAX_FRAME_BYTES as u64);
-    let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(png), limits)
-        .map_err(|_| WebError::Limit("invalid or excessive CEF screenshot PNG"))?;
-    if decoder.dimensions() != (extent[0], extent[1]) {
-        return Err(WebError::Limit("CEF screenshot decoded extent mismatch"));
-    }
-    let channels = match decoder.color_type() {
-        image::ColorType::Rgba8 => 4,
-        image::ColorType::Rgb8 => 3,
-        _ => return Err(WebError::Limit("CEF screenshot unsupported PNG color type")),
-    };
-    let decoded = length / 4 * channels;
-    if decoder.total_bytes() != decoded as u64 {
-        return Err(WebError::Limit("CEF screenshot decoded byte mismatch"));
-    }
-    out.resize(length, 0);
-    decoder
-        .read_image(&mut out[..decoded])
-        .map_err(|_| WebError::Limit("truncated CEF screenshot PNG"))?;
-    if channels == 3 {
-        for pixel in (0..length / 4).rev() {
-            let rgb = [out[pixel * 3], out[pixel * 3 + 1], out[pixel * 3 + 2]];
-            out[pixel * 4..pixel * 4 + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
-        }
-    } else {
-        for pixel in out.as_chunks_mut::<4>().0 {
-            if pixel[3] != 255 {
-                return Err(WebError::Limit(
-                    "CEF screenshot is unexpectedly transparent",
-                ));
-            }
-            pixel.swap(0, 2);
-        }
-    }
-    Ok(())
+/// [`WebError::Limit`] for a result that holds no image.
+pub(super) fn captured_extent(json: &[u8]) -> Result<[u32; 2], WebError> {
+    let image = serde_json::from_slice::<serde_json::Value>(json)
+        .ok()
+        .and_then(|value| STANDARD.decode(value.get("data")?.as_str()?).ok())
+        .ok_or(WebError::Limit("CEF capture result holds no image"))?;
+    image::ImageReader::with_format(Cursor::new(image), image::ImageFormat::Jpeg)
+        .into_dimensions()
+        .map(|(width, height)| [width, height])
+        .map_err(|_| WebError::Limit("invalid CEF capture image"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn loaded() -> Readiness {
-        let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, false);
+
+    fn loaded(accelerated: bool) -> Readiness {
+        let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
         state.navigate(Duration::ZERO);
         state.main_loaded();
         state.loading(false);
         state
     }
 
-    /// Takes a loaded state to its last capture: past the Seed with shared memory,
-    /// to the Barrier on the DMA-BUF path.
-    fn last_capture(state: &mut Readiness, at: Duration) -> Request {
-        let first = state.request(at, 0, 3).expect("first startup capture");
-        if state.accelerated {
-            assert_eq!(first.capture, Capture::Barrier);
-            return first;
-        }
-        assert_eq!(first.capture, Capture::Seed);
-        state.seed_queued(first.id, 1);
-        assert!(!state.published(1));
-        let drain = state.request(at, 1, 3).expect("drain after the seed");
-        assert_eq!(drain.capture, Capture::Drain);
-        drain
-    }
-
-    fn capture_tick(now: Duration) -> Tick {
+    fn tick(now: Duration) -> Tick {
         Tick {
             paused: false,
             activity_engaged: false,
-            properties_ready: true,
+            settings_delivered: true,
             now,
             paint_floor: 0,
-            free_buffers: 3,
         }
     }
 
@@ -509,58 +367,53 @@ mod tests {
         Tick {
             paused: true,
             activity_engaged: true,
-            ..capture_tick(now)
+            ..tick(now)
         }
     }
 
     #[test]
-    fn subframes_finish_before_capture_and_two_only_after_seed_sent() {
-        let mut s = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, false);
-        s.main_loaded();
-        assert!(s.request(Duration::ZERO, 0, 3).is_none());
-        s.loading(false);
-        let p = s.request(Duration::ZERO, 0, 3).expect("seed request");
-        s.seed_queued(p.id, 1);
-        assert!(s.request(Duration::ZERO, 1, 3).is_none());
-        s.published(2);
-        assert!(
-            s.request(Duration::ZERO, 1, 3).is_none(),
-            "unrelated publication is not P"
-        );
-        s.published(1);
-        assert!(
-            s.request(Duration::ZERO, 1, 1).is_none(),
-            "held Draw and PNG validation need two reusable buffers"
-        );
-        let q = s.request(Duration::ZERO, 1, 3).expect("drain request");
-        assert!(!s.catchup_queued(q.revision, 2));
-        s.drain_completed(q.id);
-        assert!(
-            !s.catchup_queued(q.revision, 1),
-            "old paint is not progress"
-        );
-        assert!(s.catchup_queued(q.revision, 2));
-        assert!(
-            !s.ready(),
-            "do not unlock cached Invalidate before catch-up is sent"
-        );
-        assert!(s.published(2));
-        assert!(s.ready());
-        assert!(
-            s.request(Duration::ZERO, 2, 3).is_none(),
-            "no screenshot loop"
-        );
+    fn a_page_is_ready_with_the_first_draw_after_its_one_capture() {
+        for accelerated in [false, true] {
+            let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
+            state.main_loaded();
+            assert!(state.request(Duration::ZERO, 4).is_none(), "still loading");
+            state.loading(false);
+            let capture = state.request(Duration::ZERO, 4).expect("capture");
+            // A Draw delivered during the capture may still show the previous document.
+            assert!(!state.draw_queued(capture.revision, 5));
+            state.captured(capture.id);
+            assert!(state.waiting_for_draw());
+            assert!(!state.draw_queued(capture.revision, 4), "an old paint");
+            assert!(state.draw_queued(capture.revision, 5));
+            assert!(!state.ready(), "queued, not published");
+            assert!(!state.published(4), "another publication");
+            assert!(state.published(5));
+            assert!(state.ready());
+            assert!(
+                state.request(Duration::ZERO, 5).is_none(),
+                "no capture loop"
+            );
+        }
     }
+
     #[test]
-    fn initial_capture_expires_once_at_thirty_seconds_even_after_view_changes() {
+    fn a_page_without_its_settings_is_not_captured() {
+        let mut state = loaded(true);
+        let waiting = Tick {
+            settings_delivered: false,
+            ..tick(Duration::ZERO)
+        };
+        assert!(state.tick(waiting).is_none());
+        assert!(state.tick(tick(Duration::ZERO)).is_some());
+    }
+
+    #[test]
+    fn the_first_page_expires_once_at_thirty_seconds_even_after_view_changes() {
         for accelerated in [false, true] {
             let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
             for seconds in 10..30 {
                 state.check_deadline(Duration::from_secs(seconds));
-                assert!(
-                    state.fault().is_none(),
-                    "{seconds}s, accelerated={accelerated}"
-                );
+                assert!(state.fault().is_none(), "{seconds}s, {accelerated}");
             }
             let before_deadline = Duration::from_secs(29);
             state.navigate(before_deadline);
@@ -573,464 +426,138 @@ mod tests {
     }
 
     #[test]
-    fn startup_captures_after_a_confirmed_pause_keep_the_shifted_deadline() {
-        for accelerated in [false, true] {
-            let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
-            state.observe_pause(true, Duration::from_secs(1));
-            let resumed_at = Duration::from_secs(40);
-            state.check_deadline(resumed_at);
-            assert!(state.fault().is_none(), "accelerated={accelerated}");
-            state.observe_pause(false, resumed_at);
-
-            state.main_loaded();
-            state.loading(false);
-            let last = last_capture(&mut state, resumed_at);
-            state.drain_completed(last.id);
-
-            let deadline = Duration::from_secs(69);
-            state.check_deadline(deadline - Duration::from_millis(1));
-            assert!(state.fault().is_none(), "accelerated={accelerated}");
-            state.check_deadline(deadline);
-            assert!(matches!(state.fault(), Some(Fault::Timeout)));
-            assert_eq!(state.terminal_fault().is_none(), accelerated);
-        }
-    }
-
-    #[test]
-    fn resumed_startup_without_a_seed_expires_at_the_shifted_deadline() {
-        for accelerated in [false, true] {
-            let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
-            state.observe_pause(true, Duration::from_secs(1));
-            let resumed_at = Duration::from_secs(40);
-            state.check_deadline(resumed_at);
-            assert!(state.fault().is_none(), "accelerated={accelerated}");
-            state.observe_pause(false, resumed_at);
-
-            let deadline = Duration::from_secs(69);
-            state.check_deadline(deadline - Duration::from_millis(1));
-            assert!(state.fault().is_none(), "accelerated={accelerated}");
-            state.check_deadline(deadline);
-            assert!(matches!(state.fault(), Some(Fault::Timeout)));
-            assert_eq!(state.terminal_fault().is_none(), accelerated);
-        }
-    }
-
-    #[test]
-    fn startup_tick_waits_through_a_confirmed_pause_and_reaches_ready_after_resume() {
-        for accelerated in [false, true] {
+    fn a_confirmed_pause_shifts_the_startup_deadline() {
+        for (accelerated, captured) in [(false, false), (false, true), (true, false), (true, true)]
+        {
             let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
             state.main_loaded();
             state.loading(false);
             let paused_at = Duration::from_secs(1);
-            let resumed_at = paused_at + Duration::from_secs(39);
+            let resumed_at = Duration::from_secs(40);
             assert!(state.tick(paused_tick(paused_at)).is_none());
             assert!(state.tick(paused_tick(resumed_at)).is_none());
-            assert!(state.fault().is_none(), "accelerated={accelerated}");
-
-            let mut resumed = capture_tick(resumed_at);
-            let first = state.tick(resumed).expect("capture request after resume");
-            let last = if accelerated {
-                assert_eq!(first.capture, Capture::Barrier);
-                first
-            } else {
-                assert_eq!(first.capture, Capture::Seed);
-                state.seed_queued(first.id, 1);
-                assert!(!state.published(1));
-                resumed.paint_floor = 1;
-                let drain = state
-                    .tick(resumed)
-                    .expect("drain request after seed publication");
-                assert_eq!(drain.capture, Capture::Drain);
-                assert_eq!(drain.revision, first.revision);
-                assert_eq!(drain.generation, first.generation);
-                drain
-            };
-            state.drain_completed(last.id);
-            assert!(state.catchup_queued(last.revision, 2));
-            assert!(state.published(2));
-            assert!(state.ready());
-        }
-    }
-
-    #[test]
-    fn startup_tick_expires_without_a_seed_at_the_resumed_deadline() {
-        for accelerated in [false, true] {
-            let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
-            state.main_loaded();
-            state.loading(false);
-            let paused_at = Duration::from_secs(1);
-            let resumed_at = paused_at + Duration::from_secs(39);
-            assert!(state.tick(paused_tick(paused_at)).is_none());
-            assert!(state.tick(paused_tick(resumed_at)).is_none());
-            assert!(state.fault().is_none(), "accelerated={accelerated}");
-
-            let mut resumed = capture_tick(resumed_at);
-            resumed.properties_ready = false;
-            assert!(state.tick(resumed).is_none());
-            let deadline = CEF_FIRST_PAINT_BUDGET + (resumed_at - paused_at);
-            resumed.now = deadline - Duration::from_nanos(1);
-            assert!(state.tick(resumed).is_none());
-            assert!(state.fault().is_none(), "accelerated={accelerated}");
-            resumed.now = deadline;
-            assert!(state.tick(resumed).is_none());
-            assert!(matches!(state.fault(), Some(Fault::Timeout)));
-            assert_eq!(state.terminal_fault().is_none(), accelerated);
-        }
-    }
-
-    #[test]
-    fn startup_decode_retry_uses_the_effective_deadline_while_paused() {
-        for accelerated in [false, true] {
-            let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
-            state.main_loaded();
-            state.loading(false);
-            let resized_at = Duration::from_secs(20);
-            state.resize(2, resized_at, true);
-            let seed = state.request(resized_at, 0, 3).expect("seed after resize");
-            state.observe_pause(true, Duration::from_secs(21));
-
-            let decoded_at = Duration::from_secs(40);
-            assert!(state.capture_decode_failed(
-                seed.id,
-                WebError::Limit(PNG_EXTENT_MISMATCH),
-                decoded_at
-            ));
-            assert!(state.fault().is_none(), "accelerated={accelerated}");
-            state.observe_pause(false, decoded_at);
-            let retry = state
-                .request(decoded_at + RESIZE_RETRY_DELAY, 0, 3)
-                .expect("seed retry after resume");
-            assert_eq!(retry.capture, seed.capture);
-            assert_ne!(retry.id, seed.id);
-        }
-    }
-
-    #[test]
-    fn accelerated_startup_is_ready_with_the_first_draw_after_one_capture() {
-        let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, true);
-        state.main_loaded();
-        state.loading(false);
-        let barrier = state.request(Duration::ZERO, 4, 3).expect("barrier");
-        assert_eq!(barrier.capture, Capture::Barrier);
-        // A Draw delivered during the capture may still show the previous document.
-        assert!(state.held_draw().is_none());
-        assert!(!state.catchup_queued(barrier.revision, 5));
-
-        state.drain_completed(barrier.id);
-        assert!(state.waiting_for_draw());
-        assert!(!state.catchup_queued(barrier.revision, 4), "an old paint");
-        assert!(state.catchup_queued(barrier.revision, 5));
-        assert!(!state.ready(), "queued, not published");
-        assert!(state.published(5));
-        assert!(state.ready());
-        assert!(
-            state.request(Duration::ZERO, 5, 3).is_none(),
-            "one capture per document"
-        );
-    }
-
-    #[test]
-    fn accelerated_startup_without_a_draw_leaves_the_timeout_to_the_host() {
-        let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, true);
-        state.main_loaded();
-        state.loading(false);
-        let barrier = state.request(Duration::ZERO, 0, 3).expect("barrier");
-        state.drain_completed(barrier.id);
-        state.check_deadline(CEF_FIRST_PAINT_BUDGET - Duration::from_nanos(1));
-        assert!(state.fault().is_none());
-        state.check_deadline(CEF_FIRST_PAINT_BUDGET);
-        assert!(matches!(state.fault(), Some(Fault::Timeout)));
-        assert!(state.terminal_fault().is_none());
-        assert!(!state.catchup_queued(barrier.revision, 1));
-    }
-
-    #[test]
-    fn completed_drain_without_a_draw_waits_within_the_original_budget() {
-        for draw_arrives in [true, false] {
-            let mut state = loaded();
-            let seed = state.request(Duration::ZERO, 0, 3).unwrap();
-            state.seed_queued(seed.id, 1);
-            state.published(1);
-            let before_deadline = CEF_FIRST_PAINT_BUDGET - Duration::from_millis(1);
-            let drain = state.request(before_deadline, 1, 3).unwrap();
-            state.drain_completed(drain.id);
-            assert!(state.waiting_for_draw());
-            assert_eq!(state.held_draw(), Some(drain));
-            assert!(!state.ready());
-            assert!(state.request(before_deadline, 1, 3).is_none());
             assert!(state.fault().is_none());
-
-            if draw_arrives {
-                assert!(state.catchup_queued(drain.revision, 2));
-                assert!(!state.ready());
-                assert!(state.published(2));
-                assert!(state.ready());
-            } else {
-                state.check_deadline(CEF_FIRST_PAINT_BUDGET + Duration::from_millis(1));
-                assert!(matches!(state.fault(), Some(Fault::Timeout)));
-                assert!(!state.catchup_queued(drain.revision, 2));
-                assert!(!state.published(2));
+            let resumed = Tick {
+                settings_delivered: captured,
+                ..tick(resumed_at)
+            };
+            let request = state.tick(resumed);
+            assert_eq!(request.is_some(), captured);
+            if let Some(request) = request {
+                state.captured(request.id);
             }
+            let deadline = CEF_FIRST_PAINT_BUDGET + (resumed_at - paused_at);
+            state.check_deadline(deadline - Duration::from_nanos(1));
+            assert!(state.fault().is_none());
+            state.check_deadline(deadline);
+            assert!(matches!(state.fault(), Some(Fault::Timeout)));
+            // The host owns this timeout on the DMA-BUF path.
+            assert_eq!(state.terminal_fault().is_none(), accelerated);
         }
     }
+
     #[test]
-    fn navigation_same_extent_resize_cancel_late_ids() {
-        let mut s = loaded();
-        let old = s.request(Duration::ZERO, 0, 3).expect("old request");
-        s.navigate(Duration::from_secs(1));
-        assert!(s.expected(old.id).is_none());
-        s.main_loaded();
-        s.loading(false);
-        let next = s
-            .request(Duration::from_secs(1), 0, 3)
-            .expect("new request");
-        s.resize(2, Duration::from_secs(2), false);
-        assert!(s.expected(next.id).is_none());
-        let resized = s
-            .request(Duration::from_secs(2), 0, 3)
-            .expect("resize request");
-        assert_eq!(resized.generation, 2);
-        assert_ne!(resized.revision, next.revision);
-        s.stop();
-        assert!(s.expected(resized.id).is_none());
-        assert!(!s.ready());
-    }
-    #[test]
-    fn timeout_never_becomes_ready() {
-        let mut s = loaded();
-        let p = s.request(Duration::ZERO, 0, 3).expect("seed");
-        s.check_deadline(Duration::from_secs(31));
-        s.seed_queued(p.id, 1);
-        assert!(!s.ready());
-        assert!(matches!(s.fault(), Some(Fault::Timeout)));
-        s.navigate(Duration::from_secs(32));
-        s.resize(2, Duration::from_secs(32), false);
-        s.main_loaded();
-        s.loading(false);
-        assert!(s.request(Duration::from_secs(32), 10, 3).is_none());
-        let mut stopped = loaded();
-        stopped.stop();
-        stopped.resize(3, Duration::ZERO, false);
-        stopped.navigate(Duration::ZERO);
-        stopped.main_loaded();
-        stopped.loading(false);
-        assert!(stopped.request(Duration::ZERO, 0, 3).is_none());
-        let mut failed = loaded();
-        failed.fail("load failed");
-        failed.navigate(Duration::ZERO);
-        failed.resize(4, Duration::ZERO, false);
-        failed.main_loaded();
-        failed.loading(false);
-        assert!(failed.request(Duration::ZERO, 0, 3).is_none());
-        failed.check_deadline(Duration::from_secs(31));
-        assert!(matches!(failed.fault(), Some(Fault::Failed("load failed"))));
-        let mut late = loaded();
-        let p = late.request(Duration::ZERO, 0, 3).expect("P");
-        late.seed_queued(p.id, 1);
-        late.published(1);
-        let q = late.request(Duration::ZERO, 1, 3).expect("Q");
-        late.check_deadline(Duration::from_secs(31));
-        late.drain_completed(q.id);
-        assert!(!late.catchup_queued(q.revision, 2));
-        assert!(!late.published(2));
-    }
-    #[test]
-    fn every_capture_phase_cancels_pending_identity_and_stays_terminal_after_stop() {
-        for phase in 0..7 {
-            let mut state = loaded();
-            let p = state.request(Duration::ZERO, 0, 3).unwrap();
-            let mut last_id = p.id;
+    fn a_new_document_or_size_cancels_every_phase_and_stop_is_final() {
+        for phase in 0..4 {
+            let mut state = loaded(false);
+            let old = state.request(Duration::ZERO, 0).unwrap();
             if phase >= 1 {
-                state.seed_queued(p.id, 1);
+                state.captured(old.id);
             }
             if phase >= 2 {
-                state.published(1);
+                assert!(state.draw_queued(old.revision, 1));
             }
             if phase >= 3 {
-                let q = state.request(Duration::ZERO, 1, 3).unwrap();
-                last_id = q.id;
-                if phase >= 4 {
-                    state.drain_completed(q.id);
-                }
-                if phase >= 5 {
-                    assert!(state.catchup_queued(q.revision, 2));
-                }
-                if phase >= 6 {
-                    assert!(state.published(2));
-                }
+                assert!(state.published(1));
             }
-            let old_revision = state.revision();
+            let revision = state.revision();
             state.navigate(Duration::from_secs(1));
-            assert!(state.revision() > old_revision);
-            assert!(state.expected(last_id).is_none());
+            assert!(state.revision() > revision);
+            assert!(state.expected(old.id).is_none());
+            state.captured(old.id);
+            assert!(!state.waiting_for_draw(), "a late capture result");
+            assert!(!state.draw_queued(old.revision, 2));
             assert!(!state.published(1));
             assert!(!state.ready());
-            assert!(state.request(Duration::from_secs(1), 2, 3).is_none());
+            assert!(state.request(Duration::from_secs(1), 2).is_none());
             state.main_loaded();
             state.loading(false);
-            let replacement = state.request(Duration::from_secs(1), 2, 3).unwrap();
+            let next = state.request(Duration::from_secs(1), 2).unwrap();
             state.resize(2, Duration::from_secs(2), false);
-            assert!(state.expected(replacement.id).is_none());
-            let resized = state.request(Duration::from_secs(2), 2, 3).unwrap();
+            assert!(state.expected(next.id).is_none());
+            let resized = state.request(Duration::from_secs(2), 2).unwrap();
             assert_eq!(resized.generation, 2);
-            state.resize(3, Duration::from_secs(3), false);
-            assert!(state.expected(resized.id).is_none());
+            assert_ne!(resized.id, next.id);
             state.stop();
             state.main_loaded();
             state.loading(false);
-            assert!(state.request(Duration::from_secs(3), 2, 3).is_none());
-        }
-    }
-    fn png_result(rgba: &[u8], extent: [u32; 2]) -> Vec<u8> {
-        use image::ImageEncoder;
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(rgba, extent[0], extent[1], image::ExtendedColorType::Rgba8)
-            .expect("encode fixture");
-        serde_json::to_vec(&serde_json::json!({"data":STANDARD.encode(png)})).expect("JSON")
-    }
-    #[test]
-    fn resized_capture_retries_the_old_png_extent_with_fresh_ids() {
-        let mut state = loaded();
-        let resized_at = Duration::from_secs(1);
-        state.resize(2, resized_at, true);
-        let seed = state.request(resized_at, 0, 3).unwrap();
-        let old_png = png_result(&[0, 0, 0, 255], [1, 1]);
-        let new_png = png_result(&[0, 0, 0, 255, 1, 2, 3, 255], [2, 1]);
-        let mut pixels = Vec::new();
-        let extent = [2, 1];
-        let wrong_extent = decode_result(&old_png, extent, &mut pixels).unwrap_err();
-        assert!(state.capture_decode_failed(seed.id, wrong_extent, resized_at));
-        assert!(state.expected(seed.id).is_none());
-        assert!(state.request(resized_at, 0, 3).is_none());
-
-        let retry_at = resized_at + RESIZE_RETRY_DELAY;
-        let retry = state.request(retry_at, 0, 3).unwrap();
-        assert_eq!(retry.capture, Capture::Seed);
-        assert_eq!(retry.generation, 2);
-        assert_eq!(retry.revision, seed.revision);
-        assert_ne!(retry.id, seed.id);
-        decode_result(&new_png, extent, &mut pixels).unwrap();
-        assert_eq!(pixels, [0, 0, 0, 255, 3, 2, 1, 255]);
-        state.seed_queued(retry.id, 1);
-        state.published(1);
-
-        let drain = state.request(retry_at, 1, 3).unwrap();
-        let wrong_extent = decode_result(&old_png, extent, &mut pixels).unwrap_err();
-        assert!(state.capture_decode_failed(drain.id, wrong_extent, retry_at));
-        let retry_at = retry_at + RESIZE_RETRY_DELAY;
-        let retry = state.request(retry_at, 2, 3).unwrap();
-        assert_eq!(retry.capture, Capture::Drain);
-        assert_eq!(retry.generation, 2);
-        assert_ne!(retry.id, drain.id);
-        assert_eq!(retry.paint_floor, 2);
-        let wrong_extent = decode_result(&old_png, extent, &mut pixels).unwrap_err();
-        assert!(!state.capture_decode_failed(retry.id, wrong_extent, retry_at));
-        assert!(matches!(
-            state.fault(),
-            Some(Fault::Failed(PNG_EXTENT_MISMATCH))
-        ));
-    }
-
-    #[test]
-    fn capture_retry_requires_a_recent_output_resize_and_time_left() {
-        let resized_at = Duration::from_secs(1);
-        for (output_changed, since_resize, error) in [
-            (false, Duration::ZERO, PNG_EXTENT_MISMATCH),
-            (
-                true,
-                CEF_FIRST_PAINT_BUDGET - resized_at - RESIZE_RETRY_DELAY / 2,
-                PNG_EXTENT_MISMATCH,
-            ),
-            (true, Duration::ZERO, "invalid CEF screenshot JSON"),
-        ] {
-            let mut state = loaded();
-            state.resize(2, resized_at, output_changed);
-            let now = resized_at + since_resize;
-            let request = state.request(now, 0, 3).unwrap();
-            assert!(!state.capture_decode_failed(request.id, WebError::Limit(error), now));
-            assert!(matches!(state.fault(), Some(Fault::Failed(reason)) if reason == error));
+            state.resize(3, Duration::from_secs(3), false);
+            assert!(state.request(Duration::from_secs(3), 2).is_none());
         }
     }
 
     #[test]
-    fn exact_bgra_including_legitimate_black_and_transparency_rejection() {
-        let json = png_result(&[17, 31, 71, 255, 0, 0, 0, 255], [2, 1]);
-        let mut out = Vec::new();
-        decode_result(&json, [2, 1], &mut out).expect("opaque screenshot");
-        assert_eq!(out, [71, 31, 17, 255, 0, 0, 0, 255]);
-        assert!(decode_result(&json, [1, 2], &mut out).is_err());
-        assert!(decode_result(&png_result(&[17, 31, 71, 128], [1, 1]), [1, 1], &mut out).is_err());
+    fn a_fault_never_becomes_ready() {
+        let mut late = loaded(false);
+        let capture = late.request(Duration::ZERO, 0).unwrap();
+        late.check_deadline(Duration::from_secs(31));
+        late.captured(capture.id);
+        assert!(!late.draw_queued(capture.revision, 1));
+        assert!(matches!(late.fault(), Some(Fault::Timeout)));
+        late.navigate(Duration::from_secs(32));
+        late.main_loaded();
+        late.loading(false);
+        assert!(late.request(Duration::from_secs(32), 1).is_none());
+
+        let mut failed = loaded(false);
+        failed.fail("load failed");
+        failed.navigate(Duration::ZERO);
+        failed.main_loaded();
+        failed.loading(false);
+        assert!(failed.request(Duration::ZERO, 0).is_none());
+        failed.check_deadline(Duration::from_secs(31));
+        assert!(matches!(failed.fault(), Some(Fault::Failed("load failed"))));
     }
+
     #[test]
-    fn malformed_missing_base64_and_truncated_png_fail() {
-        let mut out = Vec::new();
-        for json in [
-            b"{".as_slice(),
-            b"{}",
-            b"{\"data\":\"!\"}",
-            b"{\"data\":\"AAAA\"}",
-        ] {
-            assert!(decode_result(json, [1, 1], &mut out).is_err());
+    fn a_capture_of_the_old_size_is_repeated_only_after_an_output_change_in_time() {
+        let mut state = loaded(true);
+        state.resize(2, Duration::ZERO, true);
+        let mut at = Duration::ZERO;
+        let mut old = state.request(at, 0).unwrap();
+        for _ in 0..MAX_RESIZE_RETRIES {
+            state.captured_other_size(old.id, at);
+            assert!(state.request(at, 0).is_none(), "the browser needs a moment");
+            at += RESIZE_RETRY_DELAY;
+            let next = state.request(at, 0).unwrap();
+            assert_ne!(next.id, old.id);
+            old = next;
         }
-        let json = png_result(&[0, 0, 0, 255], [1, 1]);
-        let mut value: serde_json::Value = serde_json::from_slice(&json).expect("fixture");
-        let mut bytes = STANDARD
-            .decode(value["data"].as_str().expect("data"))
-            .expect("base64");
-        bytes.truncate(35);
-        value["data"] = STANDARD.encode(bytes).into();
-        assert!(
-            decode_result(&serde_json::to_vec(&value).expect("JSON"), [1, 1], &mut out).is_err()
-        );
+        state.captured_other_size(old.id, at);
+        assert!(matches!(state.fault(), Some(Fault::Failed(_))));
+
+        let mut unchanged = loaded(true);
+        let capture = unchanged.request(Duration::ZERO, 0).unwrap();
+        unchanged.captured_other_size(capture.id + 1, Duration::ZERO);
+        assert!(unchanged.fault().is_none(), "a late result");
+        unchanged.captured_other_size(capture.id, Duration::ZERO);
+        assert!(matches!(unchanged.fault(), Some(Fault::Failed(_))));
     }
+
     #[test]
-    fn compressed_ancillary_is_bounded_without_rejecting_legitimate_profiles() {
-        let json = png_result(&[0, 0, 0, 255], [1, 1]);
-        let value: serde_json::Value = serde_json::from_slice(&json).expect("fixture");
-        let mut png = STANDARD
-            .decode(value["data"].as_str().expect("data"))
-            .expect("base64");
-        // First-party generated zlib-compressed1024-byte profile payload: exact
-        // chunk length/CRC, tiny encoded size. This checks PNG payload retention,
-        // not semantic validity of an ICC color transform.
-        let profile = [
-            0, 0, 0, 34, 105, 67, 67, 80, 102, 105, 120, 116, 117, 114, 101, 45, 112, 114, 111,
-            102, 105, 108, 101, 0, 0, 120, 156, 99, 96, 24, 5, 163, 96, 20, 140, 84, 0, 0, 4, 0, 0,
-            1, 70, 173, 131, 45,
-        ];
-        png.splice(33..33, profile);
-        let json =
-            serde_json::to_vec(&serde_json::json!({"data": STANDARD.encode(&png)})).expect("JSON");
-        let mut pixels = Vec::new();
-        decode_result(&json, [1, 1], &mut pixels).expect("bounded ancillary profile payload");
-        assert_eq!(pixels, [0, 0, 0, 255]);
-        let mut generous = image::Limits::default();
-        generous.max_alloc = Some(4096);
-        let mut decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(&png), generous)
-            .expect("generous bounded header parsing");
+    fn the_size_of_a_capture_comes_from_its_image() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 1)
+            .encode_image(&image::RgbImage::new(37, 21))
+            .unwrap();
+        let result = |data: &str| serde_json::json!({ "data": data }).to_string();
+        let encoded = STANDARD.encode(&jpeg);
         assert_eq!(
-            decoder.icc_profile().expect("profile payload"),
-            Some(vec![0; 1024])
+            captured_extent(result(&encoded).as_bytes()).unwrap(),
+            [37, 21]
         );
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(64);
-        let mut decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(png), limits)
-            .expect("png0.18 deliberately discards over-budget optional ICC payload");
-        assert_eq!(
-            decoder.icc_profile().expect("bounded profile lookup"),
-            None,
-            "profile payload cannot be retained beyond the header parsing budget"
-        );
-        let mut decoded = [0; 4];
-        decoder
-            .read_image(&mut decoded)
-            .expect("pixels still decode within budget");
-        assert_eq!(decoded, [0, 0, 0, 255]);
-        let oversized = vec![b' '; MAX_RESULT_BYTES + 1];
-        assert!(matches!(
-            decode_result(&oversized, [1, 1], &mut Vec::new()),
-            Err(WebError::Limit("CEF screenshot JSON budget"))
-        ));
+        for broken in [result("AAAA"), result("%"), "{}".into(), "no json".into()] {
+            assert!(captured_extent(broken.as_bytes()).is_err(), "{broken}");
+        }
     }
 }

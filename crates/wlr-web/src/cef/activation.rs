@@ -1,4 +1,6 @@
-//! One named capture after a settled General result, never a commit certificate.
+//! Which Draw shows the page after it got its general settings: the first one after a
+//! capture asked for once their result is known (see `readiness`), never a commit
+//! certificate.
 use crate::{
     WebError,
     cef_general::{Outcome, Ticket as GeneralTicket},
@@ -22,6 +24,7 @@ enum Phase {
     Dormant,
     Need,
     Waiting(Request),
+    WaitingDraw(Request),
     Queued(Request, u64),
     Settled,
     Stopped,
@@ -49,6 +52,11 @@ impl ActivationCapture {
         if self.phase == Phase::Need {
             self.since = now;
         }
+    }
+    /// The page is not shown yet: its readiness deadline covers this capture too, and
+    /// the own one starts only after it.
+    pub fn covered_by_readiness(&mut self, now: Duration) {
+        self.since = now;
     }
     pub fn context(&mut self, context: Option<(i32, i32, u64)>) {
         if self.phase != Phase::Stopped && self.context != context {
@@ -86,18 +94,19 @@ impl ActivationCapture {
     pub fn check(&self, now: Duration) -> Result<(), WebError> {
         if matches!(
             self.phase,
-            Phase::Need | Phase::Waiting(_) | Phase::Queued(..)
+            Phase::Need | Phase::Waiting(_) | Phase::WaitingDraw(_) | Phase::Queued(..)
         ) && now.saturating_sub(self.since) > Duration::from_secs(10)
         {
             return Err(WebError::Limit("CEF activation capture deadline exceeded"));
         }
         Ok(())
     }
-    pub fn needs_capture(&self, view: View, ready: bool, free: usize) -> bool {
-        ready
-            && free >= 2
-            && self.phase == Phase::Need
-            && self.context.is_some_and(|(_, _, doc)| doc == view.document)
+    /// The page's answer to its settings is known, or no script context waits for them.
+    pub fn settings_delivered(&self) -> bool {
+        self.context.is_none() || matches!(self.phase, Phase::Need | Phase::Settled)
+    }
+    pub fn needs_capture(&self, view: View) -> bool {
+        self.phase == Phase::Need && self.context.is_some_and(|(_, _, doc)| doc == view.document)
     }
     pub fn begin(&mut self, id: i32, view: View, floor: u64) -> Option<Request> {
         if self.phase != Phase::Need
@@ -126,15 +135,32 @@ impl ActivationCapture {
             _ => None,
         }
     }
+    /// Draws arriving now wait behind the qualifying one.
     pub fn holding(&self) -> bool {
-        matches!(self.phase, Phase::Waiting(_) | Phase::Queued(..))
+        matches!(
+            self.phase,
+            Phase::Waiting(_) | Phase::WaitingDraw(_) | Phase::Queued(..)
+        )
+    }
+    /// The capture `id` finished; the next Draw qualifies.
+    pub fn captured(&mut self, id: i32) {
+        if let Some(request) = self.expected(id) {
+            self.phase = Phase::WaitingDraw(request);
+        }
+    }
+    /// The request whose qualifying Draw is the next one of `view`.
+    pub fn waiting_for_draw(&self, view: View) -> Option<Request> {
+        match self.phase {
+            Phase::WaitingDraw(request) if request.view == view => Some(request),
+            _ => None,
+        }
     }
     /// A property probe may fence paints only after the named capture publishes.
     pub fn property_dispatch_allowed(&self) -> bool {
         !self.holding()
     }
     pub fn queued(&mut self, request: Request, sequence: u64) -> bool {
-        if self.expected(request.id) != Some(request) || sequence <= request.floor {
+        if self.waiting_for_draw(request.view) != Some(request) || sequence <= request.floor {
             return false;
         }
         self.phase = Phase::Queued(request, sequence);
@@ -178,18 +204,21 @@ mod tests {
         let mut c = ActivationCapture::new();
         c.context(Some((1, 2, 1)));
         c.outcome(ticket(), Outcome::NoListener, Duration::ZERO);
-        assert!(!c.needs_capture(view(), false, 3));
-        assert!(!c.needs_capture(view(), true, 1));
+        assert!(c.needs_capture(view()));
         let r = c.begin(10, view(), 4).unwrap();
         assert!(c.holding());
         assert!(c.expected(9).is_none());
+        assert!(!c.queued(r, 5), "a Draw before the capture finished");
+        c.captured(9);
+        assert!(c.waiting_for_draw(view()).is_none());
+        c.captured(r.id);
         assert!(!c.queued(r, 4));
         assert!(c.queued(r, 5));
         assert!(!c.published(6));
         assert!(c.published(5));
         assert!(!c.holding());
         c.outcome(ticket(), Outcome::NoListener, Duration::from_secs(99));
-        assert!(!c.needs_capture(view(), true, 3));
+        assert!(!c.needs_capture(view()));
         assert!(c.check(Duration::from_secs(99)).is_ok());
         c.outcome(ticket(), Outcome::Applied, Duration::from_secs(100));
         assert_eq!(c.begin(11, view(), 6).unwrap().kind, 1);
@@ -202,10 +231,18 @@ mod tests {
         let old = c.begin(1, view(), 0).unwrap();
         c.cancel_view(Duration::ZERO);
         assert!(c.expected(old.id).is_none());
+        c.captured(old.id);
         assert!(!c.queued(old, 1));
         let r = c.begin(2, view(), 1).unwrap();
+        c.captured(r.id);
         assert!(c.queued(r, 2));
         assert!(c.check(Duration::from_millis(10001)).is_err());
+        c.covered_by_readiness(Duration::from_secs(20));
+        assert!(
+            c.check(Duration::from_secs(30)).is_ok(),
+            "a page not shown yet has its readiness deadline"
+        );
+        assert!(c.check(Duration::from_secs(31)).is_err());
         c.context(Some((3, 2, 2)));
         c.released(1, 2);
         assert!(!c.published(2));
@@ -237,7 +274,7 @@ mod tests {
         let request = capture.begin(10, view(), 4).unwrap();
         let due = Duration::from_millis(250);
         // This is the production dispatch gate: the due retry must not create a
-        // property fence that would discard the sole returning PNG result.
+        // property fence that would discard the qualifying Draw.
         assert!(
             properties
                 .request(due, capture.property_dispatch_allowed(), true)
@@ -246,6 +283,7 @@ mod tests {
         );
         assert!(properties.capture_ready());
         assert_eq!(capture.expected(request.id), Some(request));
+        capture.captured(request.id);
         assert!(capture.queued(request, 5));
         assert!(
             properties
@@ -267,7 +305,7 @@ mod tests {
                 .unwrap()
         );
         capture.outcome(ticket(), Outcome::NoListener, due);
-        assert!(!capture.needs_capture(view(), true, 3));
+        assert!(!capture.needs_capture(view()));
         assert!(capture.check(Duration::from_secs(11)).is_ok());
     }
 }
