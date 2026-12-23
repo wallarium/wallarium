@@ -35,7 +35,7 @@ impl Fixture {
             .unwrap();
     }
     fn server(&self) -> AssetServer {
-        AssetServer::at_root(&self.0, "index.html", false).unwrap()
+        AssetServer::at_root(&self.0, "index.html").unwrap()
     }
 }
 impl Drop for Fixture {

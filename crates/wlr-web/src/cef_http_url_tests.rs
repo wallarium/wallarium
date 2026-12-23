@@ -41,7 +41,7 @@ fn exchange(server: &mut AssetServer, path: &str, method: &str, extra: &str) -> 
 #[test]
 fn encoded_entry_and_fifteen_script_targets_resolve_over_bounded_http() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/url-paths");
-    let mut server = AssetServer::at_root(&root, "入口 % start.html", false).unwrap();
+    let mut server = AssetServer::at_root(&root, "入口 % start.html").unwrap();
     assert!(
         server
             .url()
@@ -169,7 +169,7 @@ fn truetype_and_opentype_fonts_use_bounded_same_origin_http() {
         b"ttcf unsupported collection",
     )
     .unwrap();
-    let mut server = AssetServer::at_root(&root.0, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&root.0, "index.html").unwrap();
     for (_, encoded, mime, expected) in fonts {
         let response = get(&mut server, encoded);
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), "{encoded}");
@@ -205,7 +205,7 @@ fn local_gif_asset_http_preserves_encoded_animation() {
     assert_eq!(bytes.last(), Some(&0x3b), "complete animation trailer");
     std::fs::write(fixture.base.join("animation %2e.gif"), &bytes).unwrap();
     std::fs::write(fixture.base.join("unsupported.bin"), &bytes).unwrap();
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     let response = get(&mut server, "animation%20%252e.gif");
     assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let split = response
@@ -257,7 +257,7 @@ fn known_asset_extensions_ignore_case_without_folding_paths() {
         .unwrap();
     }
     std::fs::write(fixture.base.join("unknown.XyZ"), b"not admitted").unwrap();
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     for (name, mime, bytes) in cases {
         let response = get(&mut server, name);
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -295,7 +295,7 @@ fn same_origin_json_policy_keeps_foreign_connect_closed() {
     )
     .unwrap();
     std::fs::write(fixture.base.join("local.json"), &bytes).unwrap();
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     let response = get(&mut server, "local.json");
     assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let split = response
@@ -362,7 +362,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
     let ordinary = std::fs::File::create(fixture.base.join("bounded.json")).unwrap();
     ordinary.set_len(4 * 1024 * 1024).unwrap();
     std::fs::write(fixture.base.join("unknown.bin"), b"unknown").unwrap();
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     server
         .install_imports(properties.imports().unwrap().mounted().unwrap())
         .unwrap();
@@ -397,7 +397,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                     "https://wallpaper.invalid/large.Js",
                     "HEAD",
                     false,
-                    true,
+                    ByteRange::Ignored,
                     Instant::now()
                 )
                 .unwrap(),
@@ -413,7 +413,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                     "https://wallpaper.invalid/large.Js",
                     "GET",
                     true,
-                    true,
+                    ByteRange::Ignored,
                     Instant::now()
                 )
                 .unwrap(),
@@ -434,7 +434,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                     &format!("https://wallpaper.invalid/{name}"),
                     "HEAD",
                     true,
-                    false,
+                    ByteRange::Absent,
                     Instant::now()
                 )
                 .is_err()
@@ -459,7 +459,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
     );
     assert!(get(&mut server, route).ends_with(&gif));
     // Metadata requests still consume the unchanged 512-request admission budget.
-    let mut limited = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut limited = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     metadata(
         &exchange(&mut limited, "local.json", "HEAD", ""),
         "application/json",
@@ -473,7 +473,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                     "https://wallpaper.invalid/local.json",
                     "HEAD",
                     true,
-                    false,
+                    ByteRange::Absent,
                     Instant::now()
                 )
                 .unwrap(),
@@ -487,7 +487,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                 "https://wallpaper.invalid/local.json",
                 "HEAD",
                 true,
-                false,
+                ByteRange::Absent,
                 Instant::now()
             )
             .is_err()
@@ -495,7 +495,7 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
 }
 
 #[test]
-fn audio_single_byte_ranges_preserve_bounds_and_http_semantics() {
+fn media_ranges_preserve_bounds_and_http_semantics() {
     fn verify(response: &[u8], status: &str, mime: &str, expected: &[u8], range: Option<&str>) {
         assert!(response.starts_with(format!("HTTP/1.1 {status}\r\n").as_bytes()));
         let split = response
@@ -533,7 +533,7 @@ fn audio_single_byte_ranges_preserve_bounds_and_http_semantics() {
     std::fs::write(fixture.base.join("empty.wav"), b"").unwrap();
     let large = std::fs::File::create(fixture.base.join("large.js")).unwrap();
     large.set_len(5 * 1024 * 1024).unwrap();
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     for (name, mime) in [
         ("sound.wav", "audio/wav"),
         ("sound.mp3", "audio/mpeg"),
@@ -646,56 +646,6 @@ fn audio_single_byte_ranges_preserve_bounds_and_http_semantics() {
         b"",
         None,
     );
-    assert_eq!(
-        audio_range("GET / HTTP/1.1\r\nRange: bytes=0-18446744073709551615", 10),
-        AudioRange::Part(0..10)
-    );
-    // Partial and unsatisfiable requests still charge the complete buffered read.
-    let full = std::fs::File::create(fixture.base.join("full.wav")).unwrap();
-    full.set_len(4 * 1024 * 1024).unwrap();
-    let mut limited = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
-    for index in 0..7 {
-        let (field, status, body, range) = if index % 2 == 0 {
-            (
-                "bytes=-0",
-                "416 Range Not Satisfiable",
-                &b""[..],
-                "bytes */4194304",
-            )
-        } else {
-            (
-                "bytes=0-0",
-                "206 Partial Content",
-                &b"\0"[..],
-                "bytes 0-0/4194304",
-            )
-        };
-        verify(
-            &exchange(
-                &mut limited,
-                "full.wav",
-                "GET",
-                &format!("Range: {field}\r\n"),
-            ),
-            status,
-            "audio/wav",
-            body,
-            Some(range),
-        );
-    }
-    assert!(
-        limited
-            .assets
-            .request_http(
-                "https://wallpaper.invalid/full.wav",
-                "GET",
-                true,
-                true,
-                Instant::now()
-            )
-            .is_err(),
-        "range must not evade full-read byte budget"
-    );
 }
 
 #[test]
@@ -726,7 +676,7 @@ fn unity_http_serves_encoded_representations_and_head_metadata() {
         // Transport fixtures verify byte preservation without requiring a browser decoder.
         std::fs::write(fixture.base.join(path), bytes).unwrap();
     }
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     for (path, mime, encoding, bytes) in cases {
         for method in ["GET", "HEAD"] {
             let range = if encoding.is_some() {

@@ -246,8 +246,10 @@ per34ms; one current-context envelope is in flight and one pending snapshot is r
 The separate30s ACK watchdog limits renderer liveness. Reload releases every old V8 reference;
 old context data/ACKs cannot invoke the replacement listener or clear its ticket.
 
-`CefConfig::with_local_audio()` explicitly enables local-media/WebAudio capture:
-self-only media CSP, explicit media MIME and autoplay, retaining all filesystem/network/cgroup limits.
+Pages play the sound and video files of their project in every configuration: the browser
+asks for ranges, and the origin answers with up to 4 MiB of a file of any length.
+`CefConfig::with_local_audio()` explicitly enables local-media/WebAudio capture, retaining
+all filesystem/network/cgroup limits; without it the browser is muted.
 Default capture and rendering configurations remain silent. CEF's Alloy audio handler
 intercepts source playback; no browser audio device or host audio/session socket is exposed.
 The host owns actual audible playback. Installed CEF158 decoded first-party MP3,

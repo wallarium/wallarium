@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -10,19 +10,33 @@ use stream_body::StreamBody;
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 
 use crate::WebError;
+use crate::byte_range::{ByteRange, Selection};
 
 const MAX_ASSET_BYTES: u64 = crate::cef_imports::MAX_FILE_BYTES;
 const MAX_SESSION_ASSET_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REQUESTS: usize = 512;
 const MAX_SCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+/// One answer to a media range. Chromium asks for the rest by itself, so the length of
+/// the file does not matter.
+const MEDIA_CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_STREAM_RESERVATIONS: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum AssetBody {
     Buffered(Vec<u8>),
+    /// Bytes of a media file of `total` bytes, from `start`.
+    Part {
+        bytes: Vec<u8>,
+        start: u64,
+        total: u64,
+    },
+    /// The range begins after the end of a media file of this length.
+    Unsatisfiable(u64),
     Metadata(u64),
     Stream(StreamBody),
+    /// A media file whose body the page may stop reading at any time.
+    MediaStream(StreamBody),
     Busy,
     RangeUnsupported,
 }
@@ -44,10 +58,20 @@ impl ContentEncoding {
 
 type AssetResponse = (AssetBody, &'static str, Option<ContentEncoding>);
 
+/// How the file of a representation is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delivery {
+    /// At once or as a stream; a file over the limit ends the browser.
+    UpTo(u64),
+    /// Sound and video, of any length: by ranges, or whole from the stream budget. A
+    /// refusal is an answer to the page, since media is never what the page is made of.
+    Media,
+}
+
 #[derive(Clone, Copy)]
 struct HttpAdmission {
     stream_available: bool,
-    range_requested: bool,
+    range: ByteRange,
 }
 pub(crate) const ORIGIN: &str = "https://wallpaper.invalid/";
 
@@ -73,7 +97,8 @@ impl WebAssets {
     /// a session permits 512 requests and 32 MiB of buffered asset reads, including repeat reads.
     /// HTTP streams are limited to 64 MiB per script and 256 MiB per binary asset.
     /// The shared reservation budget is 512 MiB per session or per 60 seconds in
-    /// continuous mode (decision `web/unity-webgl-supported`).
+    /// continuous mode (decision `web/unity-webgl-supported`). Sound and video of any
+    /// length go by ranges of up to 4 MiB (decision `web/media-by-ranges`).
     ///
     /// # Errors
     /// Returns an error for an invalid entry, symlink, missing file, or exceeded budget.
@@ -161,7 +186,7 @@ impl WebAssets {
         url: &str,
         method: &str,
         stream_available: bool,
-        range_requested: bool,
+        range: ByteRange,
         now: Instant,
     ) -> Result<Option<AssetResponse>, WebError> {
         self.request_inner(
@@ -169,7 +194,7 @@ impl WebAssets {
             method,
             HttpAdmission {
                 stream_available,
-                range_requested,
+                range,
             },
             now,
         )
@@ -182,19 +207,18 @@ impl WebAssets {
         http: HttpAdmission,
         now: Instant,
     ) -> Result<Option<AssetResponse>, WebError> {
-        if let Some(rate) = self.request_rate.as_mut() {
-            rate.charge(now, 1)?;
-        } else {
-            self.requests = self
-                .requests
-                .checked_add(1)
-                .ok_or(WebError::Limit("asset request overflow"))?;
-            if self.requests > MAX_REQUESTS {
-                return Err(WebError::Limit("more than512asset requests"));
-            }
-        }
         let head = method == "HEAD";
-        let Some(name) = request_name(url, if head { "GET" } else { method }) else {
+        let name = request_name(url, if head { "GET" } else { method });
+        let representation = name
+            .as_ref()
+            .and_then(|name| asset_representation(Path::new(name.as_str())));
+        if let Err(error) = self.charge_request(now) {
+            return match representation {
+                Some((_, _, Delivery::Media)) => Ok(Some((AssetBody::Busy, "text/plain", None))),
+                _ => Err(error),
+            };
+        }
+        let Some(name) = name else {
             return Ok(None);
         };
         if let Some(imports) = self.imports.as_ref()
@@ -222,11 +246,20 @@ impl WebAssets {
             }
             return Ok(bytes.map(|(bytes, mime)| (AssetBody::Buffered(bytes), mime, None)));
         }
-        let Some((mime, encoding, maximum)) = asset_representation(Path::new(name.as_str())) else {
+        let Some((mime, encoding, delivery)) = representation else {
             return Ok(None);
         };
         let Some((file, length)) = self.open_regular(name.as_str())? else {
             return Ok(None);
+        };
+        let maximum = match delivery {
+            Delivery::Media if head => return Ok(Some((AssetBody::Metadata(length), mime, None))),
+            Delivery::Media => {
+                return self
+                    .media(file, length, http, now)
+                    .map(|body| Some((body, mime, None)));
+            }
+            Delivery::UpTo(maximum) => maximum,
         };
         if head {
             if length > maximum {
@@ -242,7 +275,7 @@ impl WebAssets {
                     "asset stream exceeds representation byte limit",
                 ));
             }
-            if http.range_requested && encoding.is_none() {
+            if http.range != ByteRange::Absent && encoding.is_none() {
                 return Ok(Some((AssetBody::RangeUnsupported, "text/plain", None)));
             }
             if !http.stream_available {
@@ -258,6 +291,61 @@ impl WebAssets {
         }
         self.read_buffered(file, length, name.as_str())
             .map(|bytes| Some((AssetBody::Buffered(bytes), mime, encoding)))
+    }
+
+    /// The body of a sound or video file. It never draws on the budget of ordinary files.
+    fn media(
+        &mut self,
+        mut file: File,
+        length: u64,
+        http: HttpAdmission,
+        now: Instant,
+    ) -> Result<AssetBody, WebError> {
+        match http.range.select(length) {
+            Selection::Unsatisfiable => Ok(AssetBody::Unsatisfiable(length)),
+            Selection::Part(range) => {
+                let count = (range.end - range.start).min(MEDIA_CHUNK);
+                file.seek(SeekFrom::Start(range.start))?;
+                let mut bytes = Vec::with_capacity(count as usize);
+                file.take(count).read_to_end(&mut bytes)?;
+                if bytes.is_empty() {
+                    return Err(WebError::Asset("media file truncated".into()));
+                }
+                Ok(AssetBody::Part {
+                    bytes,
+                    start: range.start,
+                    total: length,
+                })
+            }
+            // The reservation bounds what a page reads by asking for whole files again
+            // and again; ranges are bounded by the number of requests.
+            Selection::Whole => {
+                let small = length <= MAX_ASSET_BYTES;
+                if !(small || http.stream_available) || self.reserve_stream(now, length).is_err() {
+                    return Ok(AssetBody::Busy);
+                }
+                if !small {
+                    return Ok(AssetBody::MediaStream(StreamBody::new(file, length)));
+                }
+                let mut bytes = Vec::with_capacity(length as usize);
+                file.take(MAX_ASSET_BYTES).read_to_end(&mut bytes)?;
+                Ok(AssetBody::Buffered(bytes))
+            }
+        }
+    }
+
+    fn charge_request(&mut self, now: Instant) -> Result<(), WebError> {
+        if let Some(rate) = self.request_rate.as_mut() {
+            return rate.charge(now, 1);
+        }
+        self.requests = self
+            .requests
+            .checked_add(1)
+            .ok_or(WebError::Limit("asset request overflow"))?;
+        if self.requests > MAX_REQUESTS {
+            return Err(WebError::Limit("more than512asset requests"));
+        }
+        Ok(())
     }
 
     fn read(&mut self, name: &str) -> Result<Vec<u8>, WebError> {
@@ -338,7 +426,7 @@ impl WebAssets {
 }
 
 /// Classifies on-disk HTTP representations as specified in decision `web/unity-webgl-supported`.
-fn asset_representation(path: &Path) -> Option<(&'static str, Option<ContentEncoding>, u64)> {
+fn asset_representation(path: &Path) -> Option<(&'static str, Option<ContentEncoding>, Delivery)> {
     let outer = path.extension()?.to_str()?.to_ascii_lowercase();
     let encoding = match outer.as_str() {
         "br" => Some(ContentEncoding::Brotli),
@@ -366,8 +454,13 @@ fn asset_representation(path: &Path) -> Option<(&'static str, Option<ContentEnco
         "css" => "text/css; charset=utf-8",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
-        "ogg" => "audio/ogg",
+        "ogg" | "oga" | "opus" => "audio/ogg",
         "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "webm" => "video/webm",
+        "mp4" | "m4v" => "video/mp4",
+        "ogv" => "video/ogg",
         "json" => "application/json",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -382,12 +475,13 @@ fn asset_representation(path: &Path) -> Option<(&'static str, Option<ContentEnco
         "data" | "mem" | "unityweb" => "application/octet-stream",
         _ => return None,
     };
-    let maximum = match extension.as_str() {
-        "js" | "mjs" => MAX_SCRIPT_BYTES,
-        "wasm" | "data" | "mem" | "unityweb" => MAX_BINARY_BYTES,
-        _ => MAX_ASSET_BYTES,
+    let delivery = match extension.as_str() {
+        "js" | "mjs" => Delivery::UpTo(MAX_SCRIPT_BYTES),
+        "wasm" | "data" | "mem" | "unityweb" => Delivery::UpTo(MAX_BINARY_BYTES),
+        _ if mime.starts_with("audio/") || mime.starts_with("video/") => Delivery::Media,
+        _ => Delivery::UpTo(MAX_ASSET_BYTES),
     };
-    Some((mime, encoding, maximum))
+    Some((mime, encoding, delivery))
 }
 
 fn validate_name(name: &str) -> Result<(), WebError> {
@@ -501,7 +595,7 @@ pub(crate) mod tests {
         url: &str,
     ) -> Result<Option<(Vec<u8>, &'static str)>, WebError> {
         Ok(
-            match assets.request_http(url, "GET", true, false, Instant::now())? {
+            match assets.request_http(url, "GET", true, ByteRange::Absent, Instant::now())? {
                 None => None,
                 Some((AssetBody::Buffered(bytes), mime, None)) => Some((bytes, mime)),
                 Some(other) => panic!("expected a buffered unencoded asset, got {other:?}"),

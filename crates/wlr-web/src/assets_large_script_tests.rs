@@ -36,7 +36,13 @@ const MIB: u64 = 1024 * 1024;
 
 fn stream(assets: &mut WebAssets, name: &str, now: Instant) -> Result<AssetBody, WebError> {
     Ok(assets
-        .request_http(&format!("{ORIGIN}{name}"), "GET", true, false, now)?
+        .request_http(
+            &format!("{ORIGIN}{name}"),
+            "GET",
+            true,
+            ByteRange::Absent,
+            now,
+        )?
         .unwrap()
         .0)
 }
@@ -79,7 +85,7 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
         let url = format!("{ORIGIN}{name}");
         assert!(
             matches!(
-                assets.request_http(&url, "HEAD", false, false, now).unwrap(),
+                assets.request_http(&url, "HEAD", false, ByteRange::Absent, now).unwrap(),
                 Some((AssetBody::Metadata(11), actual_mime, actual_encoding))
                     if actual_mime == mime && actual_encoding == encoding
             ),
@@ -88,7 +94,13 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
     }
     assert!(
         assets
-            .request_http(&format!("{ORIGIN}x.exe.br"), "GET", true, false, now)
+            .request_http(
+                &format!("{ORIGIN}x.exe.br"),
+                "GET",
+                true,
+                ByteRange::Absent,
+                now
+            )
             .unwrap()
             .is_none()
     );
@@ -96,7 +108,7 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
         assert!(
             matches!(
                 assets
-                    .request_http(&format!("{ORIGIN}{name}"), "GET", true, false, now)
+                    .request_http(&format!("{ORIGIN}{name}"), "GET", true, ByteRange::Absent, now)
                     .unwrap(),
                 Some((AssetBody::Buffered(bytes), actual_mime, actual_encoding))
                     if bytes.len() == 11 && actual_mime == mime && actual_encoding == encoding
@@ -124,7 +136,7 @@ fn compressed_unityweb_assets_have_metadata_and_stream_body() {
         let url = format!("{ORIGIN}{name}");
         assert!(
             matches!(
-                assets.request_http(&url, "HEAD", false, false, now).unwrap(),
+                assets.request_http(&url, "HEAD", false, ByteRange::Absent, now).unwrap(),
                 Some((AssetBody::Metadata(LENGTH), "application/octet-stream", Some(actual_encoding)))
                     if actual_encoding == encoding
             ),
@@ -132,7 +144,7 @@ fn compressed_unityweb_assets_have_metadata_and_stream_body() {
         );
         assert!(
             matches!(
-                assets.request_http(&url, "GET", true, false, now).unwrap(),
+                assets.request_http(&url, "GET", true, ByteRange::Absent, now).unwrap(),
                 Some((AssetBody::Stream(body), "application/octet-stream", Some(actual_encoding)))
                     if body.length() == LENGTH && actual_encoding == encoding
             ),
@@ -161,7 +173,13 @@ fn unity_loader_and_binary_limits_apply_to_on_disk_length() {
     for name in ["max.js", "max.data"] {
         assert!(
             matches!(
-                assets.request_http(&format!("{ORIGIN}{name}"), "GET", false, false, start),
+                assets.request_http(
+                    &format!("{ORIGIN}{name}"),
+                    "GET",
+                    false,
+                    ByteRange::Absent,
+                    start
+                ),
                 Ok(Some((AssetBody::Busy, "text/plain", None)))
             ),
             "large {name} is never buffered"
@@ -199,7 +217,7 @@ fn unity_loader_and_binary_limits_apply_to_on_disk_length() {
                 &format!("{ORIGIN}Build/game.wasm.br"),
                 "GET",
                 true,
-                true,
+                ByteRange::Ignored,
                 start,
             )
             .unwrap(),
@@ -290,7 +308,13 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
     ] {
         assert!(
             assets
-                .request_http(&format!("{ORIGIN}{path}"), "GET", true, false, now)
+                .request_http(
+                    &format!("{ORIGIN}{path}"),
+                    "GET",
+                    true,
+                    ByteRange::Absent,
+                    now
+                )
                 .unwrap()
                 .is_none(),
             "{path}"
@@ -299,25 +323,43 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
     for path in ["linked.js", "directory.js"] {
         assert!(
             assets
-                .request_http(&format!("{ORIGIN}{path}"), "GET", true, false, now)
+                .request_http(
+                    &format!("{ORIGIN}{path}"),
+                    "GET",
+                    true,
+                    ByteRange::Absent,
+                    now
+                )
                 .is_err()
         );
     }
     assert!(
         assets
-            .request_http("file:///big.js", "GET", true, false, now)
+            .request_http("file:///big.js", "GET", true, ByteRange::Absent, now)
             .unwrap()
             .is_none()
     );
     assert!(
         assets
-            .request_http(&format!("{ORIGIN}big.js"), "POST", true, false, now)
+            .request_http(
+                &format!("{ORIGIN}big.js"),
+                "POST",
+                true,
+                ByteRange::Absent,
+                now
+            )
             .unwrap()
             .is_none()
     );
     assert!(matches!(
         assets
-            .request_http(&format!("{ORIGIN}big.js"), "GET", false, false, now)
+            .request_http(
+                &format!("{ORIGIN}big.js"),
+                "GET",
+                false,
+                ByteRange::Absent,
+                now
+            )
             .unwrap()
             .unwrap()
             .0,
@@ -325,7 +367,13 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
     ));
     assert!(matches!(
         assets
-            .request_http(&format!("{ORIGIN}big.js"), "GET", true, true, now)
+            .request_http(
+                &format!("{ORIGIN}big.js"),
+                "GET",
+                true,
+                ByteRange::Ignored,
+                now
+            )
             .unwrap()
             .unwrap()
             .0,

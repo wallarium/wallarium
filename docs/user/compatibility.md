@@ -98,6 +98,9 @@ Very large scenes can exceed the engine's memory budget for decoded textures and
 - HTML, CSS, JavaScript, Canvas, WebAssembly and part of WebGL in a sandboxed CEF 158 browser.
 - The Wallpaper Engine web API: properties, audio visualizer data, pause notifications, mouse
   input.
+- Video and sound files of the page: WebM with VP8, VP9 or AV1, MP4 with VP9 or AV1, and MP3, Ogg,
+  FLAC and WAV. The browser has no H.264, HEVC or AAC, so most MP4 files do not play inside a web
+  wallpaper; video wallpapers are not affected.
 - No network access: pages load only their own files.
 - Identical web wallpapers on several monitors share one browser; with the shared process off, each
   monitor runs its own (see [configuration](configuration.md#shared-process)). A page gets a new frame only when its picture changes, up to

@@ -7,6 +7,7 @@ use crate::assets::{
     AssetBody,
     stream_body::{STREAM_CHUNK, StreamBody},
 };
+use crate::byte_range::ByteRange;
 use crate::{CefViewId, WebAssets, WebError};
 
 const MAX_CONNECTIONS: usize = 8;
@@ -20,8 +21,9 @@ const STREAM_DEADLINE_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 // A page runs any script of its own project, also one built from a string: eval,
 // Function, setTimeout("tick()", 1000), blob scripts and WebAssembly. The browser's
 // sandbox isolates the project; CSP keeps out scripts from data: and other origins
-// (decision `web/code-from-strings-allowed`).
-const CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
+// (decision `web/code-from-strings-allowed`). Media plays whether the wallpaper has sound
+// or not: the browser is muted by its launch flags, not by this policy.
+const CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob: data:; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
 
 fn stream_deadline(length: u64) -> Duration {
     Duration::from_secs(STREAM_DEADLINE_BASE_SECS + length.div_ceil(STREAM_DEADLINE_BYTES_PER_SEC))
@@ -92,6 +94,9 @@ struct Connection {
     request: Vec<u8>,
     response: Option<(Vec<u8>, Vec<u8>, usize)>,
     stream: Option<StreamBody>,
+    /// The body is a sound or video, which the browser stops reading when it has enough
+    /// of it: the deadline then ends the connection, and the browser asks for the rest.
+    media: bool,
     deadline: Instant,
     /// Views whose watched navigation this request may answer: those watching at
     /// accept time, narrowed to the ones whose target the request names. Every view
@@ -102,6 +107,14 @@ struct Connection {
 }
 
 impl Connection {
+    /// The deadline passed: the connection ends, and with it the browser when a page's
+    /// own script or data did not get through.
+    fn overdue(&self) -> Result<bool, WebError> {
+        if self.stream.is_some() && !self.media {
+            return Err(WebError::Limit("asset stream HTTP body deadline"));
+        }
+        Ok(true)
+    }
     fn record_completed_header(&mut self, current: &mut [ViewDocument]) {
         let complete = self
             .response
@@ -131,15 +144,14 @@ pub(crate) struct AssetServer {
     assets: WebAssets,
     url: String,
     connections: Vec<Connection>,
-    csp: String,
     /// One entry per view that watches a navigation, at most `MAX_VIEWS`.
     documents: Vec<ViewDocument>,
 }
 impl AssetServer {
-    pub fn open(entry: &str, local_audio: bool) -> Result<Self, WebError> {
-        Self::at_root(Path::new("/assets"), entry, local_audio)
+    pub fn open(entry: &str) -> Result<Self, WebError> {
+        Self::at_root(Path::new("/assets"), entry)
     }
-    pub(crate) fn at_root(root: &Path, entry: &str, local_audio: bool) -> Result<Self, WebError> {
+    pub(crate) fn at_root(root: &Path, entry: &str) -> Result<Self, WebError> {
         let assets = WebAssets::open(root, entry)?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
@@ -154,11 +166,6 @@ impl AssetServer {
             url,
             connections: Vec::with_capacity(MAX_CONNECTIONS),
             documents: Vec::with_capacity(crate::cef_ipc::MAX_VIEWS),
-            csp: if local_audio {
-                CSP.replace("media-src 'none'", "media-src 'self'")
-            } else {
-                CSP.to_owned()
-            },
         })
     }
     pub fn install_imports(
@@ -266,6 +273,7 @@ impl AssetServer {
                         request: Vec::with_capacity(MAX_HEADER),
                         response: None,
                         stream: None,
+                        media: false,
                         deadline: now + Duration::from_secs(3),
                         documents: self
                             .documents
@@ -292,7 +300,6 @@ impl AssetServer {
             let finished = process(
                 &mut self.connections[index],
                 &mut self.assets,
-                &self.csp,
                 &mut self.documents,
                 stream_available,
                 now,
@@ -306,78 +313,9 @@ impl AssetServer {
         Ok(())
     }
 }
-// Ordinary audio stays fully buffered/charged before range selection.
-#[derive(Debug, PartialEq, Eq)]
-enum AudioRange {
-    Whole,
-    Unsatisfiable,
-    Part(std::ops::Range<usize>),
-}
-fn audio_range(headers: &str, length: usize) -> AudioRange {
-    let mut value = None;
-    for line in headers.split("\r\n").skip(1) {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            return AudioRange::Whole;
-        }
-        let Some((name, field)) = line.split_once(':') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("If-Range") {
-            return AudioRange::Whole;
-        }
-        if name.eq_ignore_ascii_case("Range") {
-            if value.is_some() {
-                return AudioRange::Whole;
-            }
-            value = Some(field.trim());
-        }
-    }
-    let Some(spec) = value.and_then(|value| value.strip_prefix("bytes=")) else {
-        return AudioRange::Whole;
-    };
-    let Some((first, last)) = spec.split_once('-') else {
-        return AudioRange::Whole;
-    };
-    let number = |text: &str| {
-        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-            None
-        } else {
-            text.parse::<u64>().ok()
-        }
-    };
-    if first.is_empty() {
-        let Some(suffix) = number(last) else {
-            return AudioRange::Whole;
-        };
-        if suffix == 0 || length == 0 {
-            return AudioRange::Unsatisfiable;
-        }
-        return AudioRange::Part(length.saturating_sub(suffix.min(length as u64) as usize)..length);
-    }
-    let Some(start) = number(first) else {
-        return AudioRange::Whole;
-    };
-    let end = if last.is_empty() {
-        None
-    } else {
-        let Some(end) = number(last) else {
-            return AudioRange::Whole;
-        };
-        if end < start {
-            return AudioRange::Whole;
-        }
-        Some(end)
-    };
-    if start >= length as u64 {
-        return AudioRange::Unsatisfiable;
-    }
-    let end = end.map_or(length, |end| end.min(length as u64 - 1) as usize + 1);
-    AudioRange::Part(start as usize..end)
-}
 fn process(
     connection: &mut Connection,
     assets: &mut WebAssets,
-    csp: &str,
     current_documents: &mut [ViewDocument],
     stream_available: bool,
     now: Instant,
@@ -386,10 +324,7 @@ fn process(
     // injected clock cannot make production entry use an older deadline check.
     let now = now.max(Instant::now());
     if now >= connection.deadline {
-        if connection.stream.is_some() {
-            return Err(WebError::Limit("asset stream HTTP body deadline"));
-        }
-        return Ok(true);
+        return connection.overdue();
     }
     if connection.response.is_none() {
         let mut chunk = [0; 2048];
@@ -440,60 +375,49 @@ fn process(
                 && document_request(request, watch.url.split('/').nth(2).unwrap_or(""))
         });
         let header_end = request.find("\r\n\r\n").unwrap_or(request.len());
-        let range_requested = request[..header_end].split("\r\n").skip(1).any(|line| {
-            line.split_once(':')
-                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("Range"))
-        });
         let asset = if allowed {
             assets.request_http(
                 &format!("https://wallpaper.invalid/{}", &path[1..]),
                 method,
                 stream_available,
-                range_requested,
+                ByteRange::parse(&request[..header_end]),
                 now,
             )?
         } else {
             None
         };
         let encoding = asset.as_ref().and_then(|(_, _, encoding)| *encoding);
+        connection.media = matches!(asset, Some((AssetBody::MediaStream(_), _, _)));
         let mut content_range = String::new();
         let (status, status_code, bytes, mime, length) = match asset {
             Some((AssetBody::Metadata(length), mime, _)) => {
                 ("200 OK", 200, Vec::new(), mime, length)
             }
-            Some((AssetBody::Buffered(mut bytes), mime, _)) => {
-                let length = bytes.len();
-                let selection = if method == "GET"
-                    && encoding.is_none()
-                    && matches!(
-                        mime,
-                        "audio/wav" | "audio/mpeg" | "audio/ogg" | "audio/flac"
-                    ) {
-                    audio_range(&request[..header_end], length)
-                } else {
-                    AudioRange::Whole
-                };
-                match selection {
-                    AudioRange::Whole => ("200 OK", 200, bytes, mime, length as u64),
-                    AudioRange::Unsatisfiable => {
-                        content_range = format!("Content-Range: bytes */{length}\r\n");
-                        bytes.clear();
-                        ("416 Range Not Satisfiable", 416, bytes, mime, 0)
-                    }
-                    AudioRange::Part(range) => {
-                        content_range = format!(
-                            "Content-Range: bytes {}-{}/{length}\r\n",
-                            range.start,
-                            range.end - 1
-                        );
-                        let count = range.len();
-                        bytes.copy_within(range, 0);
-                        bytes.truncate(count);
-                        ("206 Partial Content", 206, bytes, mime, count as u64)
-                    }
-                }
+            Some((AssetBody::Buffered(bytes), mime, _)) => {
+                let length = bytes.len() as u64;
+                ("200 OK", 200, bytes, mime, length)
             }
-            Some((AssetBody::Stream(body), mime, _)) => {
+            Some((
+                AssetBody::Part {
+                    bytes,
+                    start,
+                    total,
+                },
+                mime,
+                _,
+            )) => {
+                let length = bytes.len() as u64;
+                content_range = format!(
+                    "Content-Range: bytes {start}-{}/{total}\r\n",
+                    start + length - 1
+                );
+                ("206 Partial Content", 206, bytes, mime, length)
+            }
+            Some((AssetBody::Unsatisfiable(total), mime, _)) => {
+                content_range = format!("Content-Range: bytes */{total}\r\n");
+                ("416 Range Not Satisfiable", 416, Vec::new(), mime, 0)
+            }
+            Some((AssetBody::Stream(body) | AssetBody::MediaStream(body), mime, _)) => {
                 let length = body.length();
                 connection.stream = Some(body);
                 connection.deadline = now + stream_deadline(length);
@@ -517,7 +441,7 @@ fn process(
             }
             _ => String::new(),
         };
-        let header = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nContent-Type: {mime}\r\n{content_range}{content_encoding}Content-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").into_bytes();
+        let header = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nContent-Type: {mime}\r\n{content_range}{content_encoding}Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").into_bytes();
         connection.response_status = Some(status_code);
         connection.response = Some((header, bytes, 0));
     }
@@ -531,7 +455,7 @@ fn process(
             let sent = stream.sent();
             let result = stream.write_next(&mut connection.socket);
             if now.max(Instant::now()) >= connection.deadline {
-                return Err(WebError::Limit("asset stream HTTP body deadline"));
+                return connection.overdue();
             }
             match result {
                 Ok(false) if stream.sent() > sent => {}
@@ -587,6 +511,10 @@ mod missing_tests;
 #[cfg(test)]
 #[path = "cef_http_url_tests.rs"]
 mod url_tests;
+
+#[cfg(test)]
+#[path = "cef_http_media_tests.rs"]
+mod media_tests;
 
 #[cfg(test)]
 #[path = "cef_http_status_tests.rs"]

@@ -2791,7 +2791,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     let mut asset_server = arguments
         .iter()
         .find_map(|argument| argument.strip_prefix("--wlr-entry="))
-        .map(|entry| AssetServer::open(entry, local_audio))
+        .map(AssetServer::open)
         .ok_or(WebError::Limit("rooted project entry missing"))??;
     if let Some(imports) = crate::cef_imports::MountedImports::from_arguments(arguments)? {
         asset_server.install_imports(imports)?;
@@ -7399,7 +7399,7 @@ mod tests {
     fn asset_server() -> AssetServer {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
-        AssetServer::at_root(&root, "index.html", false).unwrap()
+        AssetServer::at_root(&root, "index.html").unwrap()
     }
 
     #[test]

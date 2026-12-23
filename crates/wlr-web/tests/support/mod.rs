@@ -1,25 +1,14 @@
 //! Fixtures shared by the native CEF test targets.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// A private directory removed when dropped.
-pub struct TemporaryRoot(PathBuf);
-impl TemporaryRoot {
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TemporaryRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+mod root;
+pub use root::{TemporaryRoot, private_root};
 
 /// The `audio-playback` page in a private root named after `name` and this
 /// process, with its looping `tone.wav`: a 440 Hz tone on the left channel and a
 /// 1760 Hz tone on the right, one second long.
 pub fn audio_playback(name: &str) -> TemporaryRoot {
-    let root = TemporaryRoot(std::env::temp_dir().join(format!("{name}-{}", std::process::id())));
-    std::fs::create_dir(root.path()).expect("private authored audio root");
+    let root = private_root(name);
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-playback");
     for file in ["index.html", "main.js"] {
         std::fs::copy(fixture.join(file), root.path().join(file))

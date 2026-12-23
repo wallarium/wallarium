@@ -267,6 +267,8 @@ Children:
 - [x] Wallpaper Engine web API: `wallpaperPropertyListener` (user and general properties, pause),
   audio listener, media listeners (status, properties, thumbnail, playback, timeline)
 - [x] Mouse input
+- [x] Video and sound files of the page: WebM, MP4 with VP9 or AV1, MP3, Ogg, FLAC, WAV
+- [ ] H.264, HEVC and AAC inside a page
 - [ ] Network access (pages load only their own files)
 
 ### Application

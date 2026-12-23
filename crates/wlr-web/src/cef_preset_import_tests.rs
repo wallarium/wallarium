@@ -80,7 +80,7 @@ fn selected_origin_url_production_http_and_png_pixels_are_exact() {
     assert_eq!(projected["nil"]["value"], Value::Null);
     assert_eq!(projected["empty"]["value"], "");
     assert!(projected["absent"].get("value").is_none());
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     server
         .install_imports(properties.imports().unwrap().mounted().unwrap())
         .unwrap();
@@ -125,7 +125,7 @@ fn deterministic_base_collision_and_unknown_namespaces_never_shadow_or_fall_back
         Fixture::png([30, 40, 50, 255]),
     )
     .unwrap();
-    let mut plain = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut plain = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     assert_eq!(
         body(&get(&mut plain, authored)),
         Fixture::png([30, 40, 50, 255]),
@@ -141,7 +141,7 @@ fn deterministic_base_collision_and_unknown_namespaces_never_shadow_or_fall_back
     let collision = fixture.base.join(&route[1..]);
     std::fs::create_dir_all(collision.parent().unwrap()).unwrap();
     std::fs::write(&collision, Fixture::png([255, 0, 0, 255])).unwrap();
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     assert!(matches!(
         server.install_imports(properties.imports().unwrap().mounted().unwrap()),
         Err(WebError::Asset(_))
@@ -332,7 +332,7 @@ fn jpeg_winning_origin_http_magic_mime_bytes_and_fixed_pixels() {
         let anchored = fixture.outer.join(format!("files/retained-{suffix}"));
         std::fs::rename(fixture.outer.join(&path), &anchored).unwrap();
         std::fs::write(fixture.outer.join(&path), Fixture::png([255, 0, 0, 255])).unwrap();
-        let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+        let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
         server
             .install_imports(properties.imports().unwrap().mounted().unwrap())
             .unwrap();
@@ -447,7 +447,7 @@ fn static_webp_winning_origin_http_bytes_mime_and_literal_rgba() {
     assert!(url.ends_with(".png"), "opaque slot label stays compatible");
     std::fs::rename(&selected, fixture.outer.join("files/retained-webp")).unwrap();
     std::fs::write(&selected, Fixture::png([255, 0, 255, 255])).unwrap();
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     server
         .install_imports(properties.imports().unwrap().mounted().unwrap())
         .unwrap();
@@ -594,7 +594,7 @@ fn gif_winning_origin_http_retains_bytes_frames_delays_and_repeat() {
     assert!(url.ends_with(".png"));
     std::fs::rename(&selected, fixture.outer.join("files/retained-gif")).unwrap();
     std::fs::write(&selected, Fixture::png([0, 255, 0, 255])).unwrap();
-    let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+    let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     server
         .install_imports(properties.imports().unwrap().mounted().unwrap())
         .unwrap();
@@ -698,7 +698,7 @@ fn known_import_suffixes_ignore_case_without_folding_paths() {
         let properties = UserProperties::from_resolved(&resolved).unwrap();
         let projected = event(&properties);
         let url = projected["picture"]["value"].as_str().unwrap();
-        let mut server = AssetServer::at_root(&fixture.base, "index.html", false).unwrap();
+        let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
         server
             .install_imports(properties.imports().unwrap().mounted().unwrap())
             .unwrap();

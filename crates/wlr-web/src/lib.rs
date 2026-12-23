@@ -19,6 +19,8 @@
 
 #[cfg(target_os = "linux")]
 mod assets;
+#[cfg(target_os = "linux")]
+mod byte_range;
 mod cef_activity;
 pub use cef_activity::{CefBrowserActivity, CefBrowserActivityStatus};
 mod cef_activation;
