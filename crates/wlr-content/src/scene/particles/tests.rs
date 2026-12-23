@@ -584,10 +584,10 @@ fn eventdeath_fireworks_own_properties_finite_bursts_graph_bounds_and_refusals()
     let scene = crate::load_scene(&fixture.0, None).unwrap();
     assert_eq!(scene.particles.len(), 1);
     let root = &scene.particles[0];
-    assert_eq!(root.max_count, 32);
+    assert_eq!(root.max_count, 16);
     assert_eq!(root.lifetime, [20.; 2]);
     assert_eq!(root.speed, 2.);
-    assert_eq!(root.rate, 3.);
+    assert_eq!((root.rate, root.playback_rate), (2., 3.));
     assert_eq!(root.event_children.len(), 4);
     for (record, count) in root.event_children.iter().zip([1, 1, 150, 50]) {
         assert_eq!((record.max_count, record.probability), (20, 1.));

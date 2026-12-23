@@ -750,12 +750,15 @@ pub struct ParticleSystem {
     pub near_z: f32,
     /// Far clipping plane greater than the near plane.
     pub far_z: f32,
-    /// Live slots: `trunc(maxcount * count)`; above [`PARTICLE_MAX_CAPACITY`] it is
+    /// Live slots: `maxcount`; above [`PARTICLE_MAX_CAPACITY`] it is
     /// reduced to the steady-state bound of the emission (`ceil(rate * max
     /// lifetime) + 2`, or the burst) and must then fit the limit.
     pub max_count: u32,
-    /// Effective emissions per second after the supported instance rate multiplier.
+    /// Emissions per second of the system's own clock, after the instance count.
     pub rate: f32,
+    /// Speed of the clock of the system and its event children: birth, life,
+    /// motion and operators (decision `particles/instance-rate-is-playback`).
+    pub playback_rate: f32,
     /// Finite instantaneous emission at event-child system creation; otherwise continuous.
     pub emission_burst: Option<u32>,
     /// Continuous rate scaled by the live audio response; silence emits nothing.
@@ -768,7 +771,7 @@ pub struct ParticleSystem {
     pub random_frame: bool,
     /// Smooth sequence frame transitions unless the system disables them.
     pub frame_blend: bool,
-    /// Initial simulation age in seconds.
+    /// Initial simulation age in seconds of the system's own clock.
     pub start_time: f32,
     /// Initial velocity multiplier.
     pub speed: f32,
@@ -1086,6 +1089,13 @@ pub const PARTICLE_MAX_CAPACITY: u32 = 32_768;
 /// Upper bound of [`ParticleSystem::rate`] (effective emissions per second);
 /// a larger finite rate is unsupported, a negative or non-finite one invalid.
 pub const PARTICLE_MAX_RATE: f32 = 100_000.;
+
+/// Upper bound of [`ParticleSystem::playback_rate`]: the fixed simulation steps
+/// of one frame grow with it.
+pub const PARTICLE_MAX_PLAYBACK_RATE: f32 = 64.;
+
+/// Upper bound of the authored prewarm in seconds of the scene clock.
+pub const PARTICLE_MAX_PREWARM: f32 = 120.;
 
 /// Upper bound of the summed [`ParticleSystem::max_count`] of a scene's
 /// top-level systems (layers and their static children): with

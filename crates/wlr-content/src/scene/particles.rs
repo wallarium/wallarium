@@ -61,13 +61,15 @@ fn alpha_multiplier(instance: &Value, props: &Value, asset: &str) -> Result<f32,
     Ok(value as f32)
 }
 
-/// Static layer overrides: declared compatibility policy; WE propagation unverified.
-/// One immutable layer value is applied independently at every static graph node.
+/// The layer's Particle Instance settings (documented `IParticleSystemInstance`),
+/// applied once at every node of the static graph.
 #[derive(Clone, Copy, Debug)]
 struct LayerModifiers {
     alpha: f32,
     lifetime: f32,
+    /// Factor of every emitter's `rate`; bursts and `maxcount` ignore it.
     count: f32,
+    /// Playback rate: the clock of the whole system.
     rate: f32,
     speed: f32,
     size: f32,
@@ -146,6 +148,22 @@ fn instance_modifiers(
         return Err(invalid(
             asset,
             "particle instance lifetime must be positive",
+        ));
+    }
+    if modifiers.rate < 0. {
+        return Err(invalid(
+            asset,
+            "particle instance playback rate must be nonnegative",
+        ));
+    }
+    if modifiers.rate > crate::PARTICLE_MAX_PLAYBACK_RATE {
+        return Err(unsupported(
+            asset,
+            format!(
+                "particle instance playback rate {} above {}",
+                modifiers.rate,
+                crate::PARTICLE_MAX_PLAYBACK_RATE
+            ),
         ));
     }
     Ok(modifiers)
@@ -1785,18 +1803,15 @@ fn parse_node(
         }
     }
     let authored = integer(data, "maxcount", name)?;
-    let scaled = f64::from(authored) * f64::from(modifiers.count);
-    // trunc(maxcount * count); a positive product below one keeps one slot
-    // (port policy: upstream falls back to 1000, which is not an authored value).
-    let capacity = if authored >= 1 && scaled > 0. && scaled < 1. {
-        1.
-    } else {
-        scaled.trunc()
-    };
-    // The authored product is only an upper bound; the live slot count is
+    // The authored count is only an upper bound; the live slot count is
     // resolved after rate and lifetime (`live_capacity`).
-    if !capacity.is_finite() || capacity < 1. {
+    if authored < 1 {
         return Err(invalid(name, "particle capacity below 1"));
+    }
+    let capacity = f64::from(authored);
+    let prewarm = number(data.get("starttime"), 0., props, name)?;
+    if !(0. ..=crate::PARTICLE_MAX_PREWARM).contains(&prewarm) {
+        return Err(invalid(name, "particle prewarm outside 0..120 seconds"));
     }
     let overbright = number(
         passes[0]
@@ -1911,14 +1926,16 @@ fn parse_node(
         // Resolved by `live_capacity` once lifetimes are known.
         max_count: 0,
         rate: {
-            let rate = effective_rate(emitter, modifiers.rate, props, name)?;
-            bounded_rate(
-                control
-                    .rate_ceiling
-                    .map_or(rate, |ceiling| rate.min(ceiling)),
-                name,
-            )?
+            // Emissions per second of the system's own clock. The per-frame
+            // ceiling and the capability limit belong to the scene clock.
+            let rate = effective_rate(emitter, modifiers.count, props, name)?;
+            let rate = control
+                .rate_ceiling
+                .map_or(rate, |ceiling| rate.min(ceiling / modifiers.rate));
+            bounded_rate(rate * modifiers.rate.max(1.), name)?;
+            rate
         },
+        playback_rate: modifiers.rate,
         emission_burst,
         audio_emission: match audio_response(emitter, props, name)? {
             Some(_) if event.is_some() => {
@@ -1927,7 +1944,8 @@ fn parse_node(
             audio => audio,
         },
         event_children: Vec::new(),
-        start_time: number(data.get("starttime"), 0.0, props, name)?,
+        // As if the system had already run that long, at its playback rate.
+        start_time: prewarm * modifiers.rate,
         speed: modifiers.speed,
         size_multiplier: modifiers.size,
         // Brightness scales RGB like the material overbright constant.
@@ -2754,7 +2772,8 @@ fn parse_node(
         ));
     }
     if system.lifetime.iter().any(|v| *v <= 0.0 || *v > 3600.0)
-        || !(0.0..=120.0).contains(&system.start_time)
+        || !(0. ..=crate::PARTICLE_MAX_PREWARM * crate::PARTICLE_MAX_PLAYBACK_RATE)
+            .contains(&system.start_time)
         || !(0.0..=crate::PARTICLE_MAX_RATE).contains(&system.rate)
         || system.near_z <= 0.0
         || system.far_z <= system.near_z

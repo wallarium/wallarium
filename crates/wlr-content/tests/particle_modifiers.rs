@@ -33,9 +33,9 @@ fn leaf_modifiers_preserve_distribution_and_resolve_effective_seconds_once() {
         })
     );
     assert_eq!(particle.lifetime, [4.5, 7.5]);
-    assert_eq!(particle.max_count, 24);
-    assert_eq!(particle.rate, 2.);
-    assert_eq!(particle.start_time, 1.);
+    assert_eq!(particle.max_count, 16);
+    assert_eq!((particle.rate, particle.playback_rate), (1.5, 2.));
+    assert_eq!(particle.start_time, 2.);
     assert_eq!(particle.speed, 0.1);
     assert_eq!(particle.size_multiplier, 2.5);
     // The independently specified quarter-range control is 5.25 seconds.

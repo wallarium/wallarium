@@ -507,6 +507,7 @@ mod offscreen {
             sequence_multiplier: 1.0,
             frame_blend: true,
             random_frame: false,
+            playback_rate: 1.,
             start_time: 0.0,
             speed: 1.0,
             size_multiplier: 1.0,

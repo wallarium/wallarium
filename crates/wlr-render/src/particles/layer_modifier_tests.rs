@@ -1,4 +1,5 @@
-//! Static layer overrides: declared compatibility policy; WE propagation unverified.
+//! Layer instance settings applied once at every node of the static graph.
+//! `count` scales emission here; the clock of `rate` belongs to the renderer.
 use super::*;
 
 struct Fixture(std::path::PathBuf);
@@ -39,15 +40,15 @@ impl Fixture {
         fixture.write("materials/root.tex", &texture);
         fixture.node(
             "root",
-            (2, 4., 2., 0.),
+            (3, 4., 2., 0.),
             r#"[{"name":"particles/child.json","origin":"60 0 0"}]"#,
         );
         fixture.node(
             "child",
-            (3, 2., 4., 1.),
+            (4, 2., 4., 1.),
             r#"[{"name":"particles/grand.json","origin":"0 80 0"}]"#,
         );
-        fixture.node("grand", (4, 1., 6., 3.), "[]");
+        fixture.node("grand", (6, 1., 6., 3.), "[]");
         fixture.node("untreated", (2, 4., 2., 0.), "[]");
         fixture
     }
@@ -69,7 +70,8 @@ impl Drop for Fixture {
     }
 }
 
-const FACTORS: &str = r#"{"alpha":0.5,"lifetime":1.5,"count":1.5,"rate":0.5,"size":2,"speed":0.5,"colorn":"0.25 0.5 0.75"}"#;
+const FACTORS: &str =
+    r#"{"alpha":0.5,"lifetime":1.5,"count":0.5,"size":2,"speed":0.5,"colorn":"0.25 0.5 0.75"}"#;
 
 #[test]
 fn parsed_graph_applies_literal_factors_once_to_size_color_velocity_and_fade() {
@@ -159,14 +161,11 @@ fn independent_clocks_and_effective_saturated_lifetime_survive_partition_seek_an
 }
 
 #[test]
-fn alpha_zero_keeps_all_node_admissions_but_rate_zero_keeps_them_all_empty() {
+fn alpha_zero_keeps_all_node_admissions_but_count_zero_keeps_them_all_empty() {
     let fixture = Fixture::new();
     for (factors, counts) in [
-        (
-            r#"{"alpha":0,"count":1.5,"lifetime":1.5,"rate":0.5}"#,
-            [3, 3, 2],
-        ),
-        (r#"{"rate":0,"alpha":0.5}"#, [0, 0, 0]),
+        (r#"{"alpha":0,"count":0.5,"lifetime":1.5}"#, [3, 3, 2]),
+        (r#"{"count":0,"alpha":0.5}"#, [0, 0, 0]),
     ] {
         let scene = fixture.load(factors);
         for (index, particle) in scene.particles[..3].iter().enumerate() {
@@ -205,12 +204,10 @@ fn static_layer_policy_composites_all_nodes_with_distinct_rectangles_and_exact_r
         };
         fixture.write(&format!("particles/{name}.json"),format!(r#"{{"maxcount":1,"material":"materials/root.json","starttime":{prewarm},"emitter":[{{"name":"sphererandom","distancemax":0,"rate":{rate}}}],"initializer":[{{"name":"lifetimerandom","min":{lifetime},"max":{lifetime}}},{{"name":"sizerandom","min":40,"max":40}},{{"name":"colorrandom","min":"{color}","max":"{color}"}}],"operator":[{{"name":"alphafade","fadeintime":0,"fadeouttime":0.5}}],"children":{children}}}"#).as_bytes());
     }
-    let mut scene = fixture.load(r#"{"alpha":0.5,"lifetime":1.5,"count":1.5,"rate":0.5,"size":2}"#);
+    let mut scene = fixture.load(r#"{"alpha":0.5,"lifetime":1.5,"count":0.5,"size":2}"#);
     scene.clear_color = [0., 0., 0., 1.];
     let gpu = Gpu::new(Gpu::instance(), None).expect("explicit P04 offscreen gate");
-    eprintln!(
-        "P04 capability: static layer overrides: declared compatibility policy; WE propagation unverified"
-    );
+    eprintln!("P04 capability: static layer overrides: the same settings at every node");
     eprintln!("P04 adapter: {:?}", gpu.adapter.get_info());
     let mut renderer =
         crate::SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();

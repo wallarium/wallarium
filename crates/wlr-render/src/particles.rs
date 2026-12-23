@@ -579,6 +579,8 @@ struct Simulation {
     event_clock: Option<Duration>,
     pending_deaths: Vec<NaturalDeath>,
     pending_births: Vec<NaturalDeath>,
+    /// Speed of this system's clock against the scene clock.
+    playback_rate: f64,
     start_time: f32,
     sequence_multiplier: f32,
     random_frame: bool,
@@ -737,6 +739,7 @@ impl Simulation {
             event_clock: None,
             pending_deaths: Vec::new(),
             pending_births: Vec::new(),
+            playback_rate: f64::from(system.playback_rate),
             start_time: system.start_time,
             sequence_multiplier: system.sequence_multiplier,
             random_frame: system.random_frame,
@@ -905,7 +908,10 @@ impl Simulation {
             || !(0.0..=wlr_content::PARTICLE_MAX_RATE).contains(&self.rate)
             || !self.sequence_multiplier.is_finite()
             || !(0.0..=1024.0).contains(&self.sequence_multiplier)
-            || !(0.0..=120.0).contains(&self.start_time)
+            || !(0. ..=wlr_content::PARTICLE_MAX_PREWARM * wlr_content::PARTICLE_MAX_PLAYBACK_RATE)
+                .contains(&self.start_time)
+            || !(0. ..=f64::from(wlr_content::PARTICLE_MAX_PLAYBACK_RATE))
+                .contains(&self.playback_rate)
             || self.lifetime.iter().any(|v| *v <= 0.0 || *v > 3600.0)
             || match self.emitter_shape {
                 ParticleEmitterShape::Sphere { distance } => distance
@@ -1042,6 +1048,12 @@ impl Simulation {
         work: &mut usize,
     ) -> Result<Snapshot, RenderError> {
         self.snapshot_reusing(time, atlas, work, None)
+    }
+
+    /// The system's own clock at a scene time: birth, life, motion and
+    /// operators run on it (decision `particles/instance-rate-is-playback`).
+    fn clock(&self, scene: Duration) -> Duration {
+        scene.mul_f64(self.playback_rate)
     }
 
     fn has_continuous_motion(&self) -> bool {
@@ -3020,10 +3032,9 @@ impl ParticleRenderer {
                     DrawSource::Static(_) => None,
                     DrawSource::Atlas(index) => Some(&self.atlases[*index].playback),
                 };
-                let snapshot = system
-                    .state
-                    .simulation
-                    .snapshot_with_atlas_budget(time, playback, &mut work)?;
+                let simulation = &mut system.state.simulation;
+                let clock = simulation.clock(time);
+                let snapshot = simulation.snapshot_with_atlas_budget(clock, playback, &mut work)?;
                 if let Some(started) = started {
                     cost += started.elapsed();
                 }
@@ -3044,14 +3055,10 @@ impl ParticleRenderer {
                 DrawSource::Static(_) => None,
                 DrawSource::Atlas(index) => Some(&self.atlases[*index].playback),
             };
-            system
-                .state
-                .simulation
-                .set_model(system.state.params.model)?;
-            let frame = system
-                .state
-                .simulation
-                .snapshot_with_atlas_budget(time, playback, &mut work);
+            let simulation = &mut system.state.simulation;
+            simulation.set_model(system.state.params.model)?;
+            let clock = simulation.clock(time);
+            let frame = simulation.snapshot_with_atlas_budget(clock, playback, &mut work);
             match frame {
                 Ok(frame) => frames.push(frame),
                 Err(error) => {
@@ -3497,7 +3504,7 @@ fn orientation_basis(
     let basis = if in_scene == placement.worldspace {
         basis
     } else {
-        let rotation = model_rotation(&placement.model, placement.worldspace).ok_or_else(|| {
+        let rotation = rotation(placement.worldspace).ok_or_else(|| {
             RenderError::Input(if placement.worldspace {
                 "particle local orientation on a singular worldspace system basis".into()
             } else {
@@ -3853,6 +3860,7 @@ mod tests {
             sequence_multiplier: 1.0,
             frame_blend: true,
             random_frame: false,
+            playback_rate: 1.,
             start_time: 0.0,
             speed: 1.0,
             size_multiplier: 1.0,
