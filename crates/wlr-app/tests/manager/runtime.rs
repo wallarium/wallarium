@@ -2383,6 +2383,54 @@ fn unscoped_worker_without_receipt_during_terminate_is_unclean() {
     assert_eq!(saved["runtime_active"], true);
 }
 
+/// The service stops while a new process has not read its bootstrap yet. The
+/// process says that it started nothing, which is a clean end; one that ends
+/// without a word stays in doubt unless its scope proves its end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_stopped_before_its_bootstrap_ends_clean_only_by_its_word() {
+    for (fenced, says) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut fixture = waiting_candidate("cpu", fenced, Stdio::null(), stream);
+        let server = &mut fixture.server;
+        server.candidates.get_mut("A").unwrap().stage = Stage::Launched;
+        if says {
+            send(&mut peer, &json!({"event":NEVER_STARTED})).unwrap();
+        }
+        drop(peer);
+        let ended = server.terminate(None, &wlr_platform::StopToken::default());
+        let clean = says || fenced;
+        assert_eq!(ended.is_ok(), clean, "fenced {fenced}: {ended:?}");
+        assert_eq!(server.recovery.shutdown_unclean(), !clean);
+        let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+        assert_eq!(saved["runtime_active"], !clean);
+    }
+}
+
+/// A Shared root owes the receipt of its source as well: the word stands for
+/// both, under the ticket the manager gave it.
+#[test]
+fn a_root_stopped_before_its_bootstrap_retires_its_source_too() {
+    let mut fixture = Fixture::new();
+    for (name, receipts) in [
+        ("A", vec!["retired"]),
+        ("@shared:desk", vec!["shared-source-retired", "retired"]),
+    ] {
+        let (mut worker, mut peer) = fixture.cpu_worker(name);
+        worker.ticket.request = 41;
+        send(&mut peer, &json!({"event":NEVER_STARTED})).unwrap();
+        let events = worker.events().unwrap();
+        let said: Vec<_> = events.iter().map(|event| &event["event"]).collect();
+        assert_eq!(said, receipts, "{name}");
+        assert!(
+            events
+                .iter()
+                .all(|event| event["request"] == 41 && event["clean"] == true)
+        );
+        worker.owned.request_stop().unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn worker_signal_exit_with_proven_cleanup_is_clean() {
