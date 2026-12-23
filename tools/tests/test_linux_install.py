@@ -4,6 +4,9 @@ The archive holds fake ELF binaries; nothing is started and the user's systemd i
 the fake systemctl answers every call itself and logs it.
 """
 
+import hashlib
+import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +14,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -27,6 +32,44 @@ case "$*" in
 esac
 exit 0
 """
+
+
+class StallingServer(http.server.ThreadingHTTPServer):
+    """Serves `body`; each request but the last allowed one stops after `portion` bytes and hangs."""
+
+    def __init__(self, body, stalls, portion):
+        super().__init__(("127.0.0.1", 0), StallingHandler)
+        self.body, self.stalls, self.portion = body, stalls, portion
+        self.offsets, self.closing = [], threading.Event()
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.closing.set()
+        self.shutdown()
+        self.server_close()
+
+
+class StallingHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        server = self.server
+        asked = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range", ""))
+        offset = int(asked[1]) if asked else 0
+        server.offsets.append(offset)
+        rest = server.body[offset:]
+        self.send_response(206 if asked else 200)
+        if asked:
+            self.send_header("Content-Range", f"bytes {offset}-{len(server.body) - 1}/{len(server.body)}")
+        self.send_header("Content-Length", str(len(rest)))
+        self.end_headers()
+        if len(server.offsets) > server.stalls:
+            self.wfile.write(rest)
+            return
+        self.wfile.write(rest[:server.portion])
+        self.wfile.flush()
+        server.closing.wait(60)
+
+    def log_message(self, *arguments):
+        pass
 
 
 class LinuxInstall(unittest.TestCase):
@@ -316,6 +359,10 @@ exec /bin/rm "$@"
         self.assertEqual(".".join(numbers), version)
         info = json.loads((self.archive / "release-info.json").read_text())
         self.assertEqual(info["cef"], version)
+        # The window tells the user which package to install.
+        for path in ("crates/wlr-gui/ui/errors.slint", "crates/wlr-gui/translations/ru/LC_MESSAGES/wlr-gui.po"):
+            packages = re.findall(r"wallarium-cef(\d+)", (repo / path).read_text())
+            self.assertEqual(set(packages), {version.split(".")[0]}, path)
 
     def test_the_installation_is_writable_only_by_its_owner_under_umask_002(self):
         def writable():
@@ -374,18 +421,92 @@ exec /bin/rm "$@"
                 done = self.run_script("install.sh", "--no-start", *options, WLR_TOOL_BWRAP=str(self.stub / "absent"))
                 self.assertEqual("package bubblewrap" in done.stderr, required, done.stderr)
 
+    def path_without(self, *missing):
+        """A PATH with the stubs and every program of the system but the `missing` ones."""
+        tools = Path(tempfile.mkdtemp(dir=self.stub))
+        for path in Path("/usr/bin").iterdir():
+            if path.name not in missing:
+                (tools / path.name).symlink_to(path)
+        return f"{self.stub}:{tools}"
+
+    def installer_from(self, server, name, body):
+        """An unpacked archive whose install.sh takes its CEF archive `body` from `server`."""
+        archive = self.home / "archive"
+        shutil.copytree(self.archive, archive)
+        script = archive / "install.sh"
+        text = script.read_text()
+        for key, value in (("CEF_URL", f"http://127.0.0.1:{server.server_port}/cef"), ("CEF_DIST", name),
+                           ("CEF_SHA256", hashlib.sha256(body).hexdigest()), ("DOWNLOAD_STALL", "2"),
+                           ("DOWNLOAD_ATTEMPTS", "3")):
+            text, count = re.subn(rf"^{key}=.*$", f"{key}={value}", text, flags=re.M)
+            self.assertEqual(count, 1, key)
+        script.write_text(text)
+        # The fake libraries are not ELF files.
+        (self.stub / "strip").write_text("#!/bin/sh\n")
+        (self.stub / "strip").chmod(0o755)
+        return archive
+
+    def fake_cef(self, name):
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w:bz2") as tar:
+            for path in ("Release/libcef.so", "Release/libvk_swiftshader.so", "Release/v8_context_snapshot.bin",
+                         "Release/vk_swiftshader_icd.json", "Resources/icudtl.dat", "Resources/resources.pak",
+                         "Resources/chrome_100_percent.pak", "Resources/chrome_200_percent.pak",
+                         "Resources/locales/en-US.pak", "LICENSE.txt", "CREDITS.html"):
+                data = path.encode() * 40
+                entry = tarfile.TarInfo(f"{name}/{path}")
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
+        return packed.getvalue()
+
+    def download_with(self, tool, stalls, portion):
+        name = "cef_fake"
+        body = self.fake_cef(name)
+        server = StallingServer(body, stalls, portion)
+        self.addCleanup(server.close)
+        archive = self.installer_from(server, name, body)
+        other = {"curl": "wget", "wget": "curl"}[tool]
+        env = {"HOME": str(self.home), "PATH": self.path_without(other), "XDG_RUNTIME_DIR": str(self.runtime)}
+        done = subprocess.run(["/bin/sh", str(archive / "install.sh"), "--no-start", "--skip-checks", "--systemctl",
+                               str(self.systemctl)], env=env, capture_output=True, text=True, timeout=120, check=False)
+        return done, server.offsets
+
+    def test_a_stalled_download_continues_where_it_stopped(self):
+        for tool in ("curl", "wget"):
+            if not shutil.which(tool, path="/usr/bin"):
+                continue
+            with self.subTest(tool=tool):
+                self.setUp()
+                done, offsets = self.download_with(tool, stalls=2, portion=100)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(offsets, [0, 100, 200])
+                self.assertIn("continuing (attempt 3 of 3)", done.stdout)
+                self.assertIn("SHA-256 verified", done.stdout)
+                runtime = self.home / ".local/share/wallarium/runtime/cef158-158.0.7"
+                self.assertEqual((runtime / "libcef.so").read_bytes(), b"Release/libcef.so" * 40)
+
+    def test_a_download_without_data_ends_with_what_to_do(self):
+        for tool in ("curl", "wget"):
+            if not shutil.which(tool, path="/usr/bin"):
+                continue
+            with self.subTest(tool=tool):
+                self.setUp()
+                done, offsets = self.download_with(tool, stalls=99, portion=0)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(offsets, [0, 0, 0])
+                self.assertIn("no data in 3 attempts", done.stderr)
+                self.assertIn("--cef-archive FILE", done.stderr)
+                self.assertFalse((self.home / ".local/opt").exists())
+                self.assertEqual(list((self.home / ".local/share/wallarium").glob(".install.*")), [])
+
     def test_strip_is_required_only_with_web_wallpapers(self):
         # The engine refuses a libcef.so with its symbols, so an installation without strip has no Web wallpapers.
-        tools = self.stub / "tools"
-        tools.mkdir()
-        for path in Path("/usr/bin").iterdir():
-            if path.name != "strip":
-                (tools / path.name).symlink_to(path)
+        path = self.path_without("strip")
         archive = self.dir / "no-cef.tar.bz2"
         archive.write_bytes(b"not cef")
         for options, required in ((["--cef-archive", str(archive)], True), (["--no-cef"], False)):
             with self.subTest(options=options):
-                done = self.run_script("install.sh", "--no-start", *options, PATH=f"{self.stub}:{tools}")
+                done = self.run_script("install.sh", "--no-start", *options, PATH=path)
                 self.assertEqual("package binutils" in done.stderr, required, done.stderr)
 
     def test_the_gnome_extension_goes_only_where_gnome_shell_is(self):

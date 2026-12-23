@@ -17,6 +17,9 @@ CEF_DIST=cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal
 CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2
 CEF_SHA256=c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085
 CEF_MARKER=.wallarium-cef-sha256
+# A download without data for this many seconds is started again from where it stopped.
+DOWNLOAD_STALL=25
+DOWNLOAD_ATTEMPTS=10
 # The browser runtime of releases before 0.1.0, which do not name it in release-info.json.
 CEF_BEFORE_0_1_0=135.0.17
 UNIT=wallarium.service
@@ -232,6 +235,32 @@ own_dir() {
 
 # ---------------------------------------------------------------- CEF
 
+size() { wc -c 2>/dev/null <"$1" || echo 0; }
+
+# Downloads $1 to $2. A connection that hangs or breaks is replaced by a new one, which continues the
+# file. Only attempts in a row that bring nothing are counted: a slow or unstable network gets there.
+download() {
+	: >"$2"
+	attempt=1
+	while :; do
+		before=$(size "$2")
+		status=0
+		if command -v curl >/dev/null 2>&1; then
+			curl -fL -C - --connect-timeout "$DOWNLOAD_STALL" --speed-limit 1024 --speed-time "$DOWNLOAD_STALL" -o "$2" "$1" || status=$?
+			# The server cannot continue a file: from the beginning.
+			[ "$status" != 33 ] || : >"$2"
+		else
+			wget -c --tries=1 --timeout="$DOWNLOAD_STALL" -O "$2" "$1" || status=$?
+		fi
+		[ "$status" != 0 ] || return 0
+		after=$(size "$2")
+		if [ "$after" -ge $((before + 1048576)) ]; then attempt=1; else attempt=$((attempt + 1)); fi
+		[ "$attempt" -le "$DOWNLOAD_ATTEMPTS" ] || return 1
+		say "the download stopped at $((after / 1048576)) MB; continuing (attempt $attempt of $DOWNLOAD_ATTEMPTS)"
+		sleep 1
+	done
+}
+
 install_cef() {
 	if [ -f "$cef_dir/$CEF_MARKER" ] && [ "$(cat "$cef_dir/$CEF_MARKER")" = "$CEF_SHA256" ]; then
 		own_dir "$(dirname "$cef_dir")"
@@ -242,12 +271,8 @@ install_cef() {
 	if [ -z "$archive" ]; then
 		archive=$work/cef.tar.bz2
 		say "downloading CEF $CEF_VERSION (about 340 MB): $CEF_URL"
-		if command -v curl >/dev/null 2>&1; then
-			# A server that stops sending must not hold the installer for ever.
-			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
-		else
-			wget --timeout=60 -O "$archive" "$CEF_URL" || die "CEF download failed"
-		fi
+		download "$CEF_URL" "$archive" ||
+			die "CEF download failed: no data in $DOWNLOAD_ATTEMPTS attempts. Check the network and run install.sh again, download the file another way and pass it with --cef-archive FILE, or install without Web wallpapers for now: --no-cef"
 	fi
 	[ -f "$archive" ] || die "CEF archive not found: $archive"
 	sum=$(sha256sum "$archive" | cut -d' ' -f1)
