@@ -17,10 +17,47 @@ pub(crate) const STABLE_RUN: Duration = Duration::from_secs(60);
 pub(crate) const FAILURE_WINDOW: Duration = Duration::from_secs(3600);
 pub(crate) const MAX_WINDOW_FAILURES: usize = 10;
 
+/// Owed launches in a row (none of them settled) after which an output gets
+/// no further process until the user changes it.
+pub(crate) const MAX_OWED_LAUNCHES: u8 = 10;
+
 /// Delay before the retry that follows `failures` failures in a row.
 pub(crate) fn retry_delay(failures: u8) -> Duration {
     let doublings = u32::from(failures.saturating_sub(1)).min(3);
     (RETRY_DELAY * 2u32.pow(doublings)).min(MAX_RETRY_DELAY)
+}
+
+/// Accounting of the processes started for one output because a launch was
+/// owed: a changed wallpaper, a merge, a detach, a rollback. A restart after
+/// a failure is counted by [`RestartBudget`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LaunchBudget {
+    starts: u8,
+    last: Option<Instant>,
+}
+
+impl LaunchBudget {
+    /// Counts a start at `now`; `false` when the limit is reached. An output
+    /// that `shows` and needed no process for [`STABLE_RUN`] has settled.
+    pub(crate) fn admit(&mut self, now: Instant, shows: bool) -> bool {
+        let settled = self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) >= STABLE_RUN);
+        if shows && settled {
+            self.starts = 0;
+        }
+        if self.starts >= MAX_OWED_LAUNCHES {
+            return false;
+        }
+        self.starts += 1;
+        self.last = Some(now);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exhausted(&self) -> bool {
+        self.starts >= MAX_OWED_LAUNCHES
+    }
 }
 
 /// Failure accounting of one restarted owner.

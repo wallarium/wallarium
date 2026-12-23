@@ -2740,6 +2740,8 @@ struct Server {
     hub: Option<std::sync::Arc<control::Hub>>,
     /// Fallbacks of accepted assignments and their rejections (decision `manager/rollback-before-first-frame`).
     rejections: rejection::Rejections,
+    /// Owed process starts per output since the user last changed it.
+    launch_budgets: BTreeMap<String, crate::restart_policy::LaunchBudget>,
     /// Outputs `forget-output` forgot whose worker is still retiring: their
     /// state record stays until the worker is reaped (the reap records its
     /// outcome there), then goes unless the cleanup was unconfirmed. Hidden
@@ -3853,6 +3855,7 @@ impl Server {
             events: control::Outbox::default(),
             hub: None,
             rejections: rejection::Rejections::default(),
+            launch_budgets: BTreeMap::new(),
             forgetting: BTreeSet::new(),
             // Keep start-up observations here until `serve` selects the registry store.
             seen_outputs: output_registry::OutputRegistry::default(),

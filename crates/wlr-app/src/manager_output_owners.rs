@@ -81,6 +81,18 @@ impl Server {
             .owns_member(address)
     }
 
+    /// Whether the failure of this member is one of its group. A root names
+    /// the reason and exits at once: a pass that reads both at the same time
+    /// no longer finds a live owner, yet the reason is that of the change the
+    /// root carried (decision `shared/no-candidate-without-output`).
+    pub(super) fn owns_member_failure(&self, group: &GroupWorker, address: &MemberAddress) -> bool {
+        self.owns_member_signal(group, address)
+            || (!group.stopping
+                && !group.crashed
+                && !live_independent_worker(&group.worker)
+                && self.generation_outputs(group).contains(&address.output))
+    }
+
     /// A configure replaces the showing member's frame with preparation.
     /// When another process already prepares the output (a new generation
     /// or an independent candidate, e.g. after Shared is switched off), that

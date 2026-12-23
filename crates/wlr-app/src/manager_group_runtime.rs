@@ -1791,6 +1791,7 @@ impl Server {
                 return Ok(false);
             }
         }
+        self.admit_launch(&enabled.into_iter().collect::<Vec<_>>())?;
         match self.launch_generation(specification, replaces, true) {
             Ok(candidate) => {
                 match replaces {
@@ -2111,15 +2112,25 @@ impl Server {
             candidate.worker.ticket.request
         ));
         let mut result = released;
+        let mut left = Vec::new();
         for index in 0..running.members.len() {
             if running.members[index].stop_requested {
                 continue;
+            }
+            let output = &running.members[index].expected.address.output;
+            if !joined.contains(output) {
+                left.push(output.clone());
             }
             let nonce = self
                 .revision
                 .checked_add(1)
                 .context("member stop nonce exhausted")?;
             result = crate::web::finish(result, running.stop_member(index, nonce));
+        }
+        // An output the plan already took out of this group was still shown by
+        // it, so its own launch had nothing to do; now it has.
+        for output in left {
+            self.owe_separated_output(&output);
         }
         result
     }
@@ -2298,6 +2309,12 @@ impl Server {
         );
         if !rejected {
             self.fail_outputs(&outputs, code, reason);
+            if !outputs.is_empty() {
+                // The owed launch ran and failed on its own: the same launch
+                // would fail again (decision
+                // `shared/no-candidate-without-output`).
+                self.launches.remove(&Launch::Group(id.clone()));
+            }
         }
         if let Err(error) = stopped
             && !peer_gone(&error)
@@ -3180,12 +3197,22 @@ impl Server {
         Some(crate::manager::problem(code, &message))
     }
     /// [`Self::group_fault`] of the configured group that has `name` as member.
+    /// An output shown by another process, or one whose group is about to
+    /// launch, does not wait for `recover`.
     pub(super) fn group_member_fault(&self, name: &str) -> Option<wlr_control::protocol::Problem> {
+        if self.other_process_shows(name) {
+            return None;
+        }
         self.shared_desired
             .as_ref()?
             .specifications()
             .into_iter()
             .find(|specification| specification.members.iter().any(|m| m.output == name))
+            .filter(|specification| {
+                !self
+                    .launches
+                    .contains(&Launch::Group(specification.id.clone()))
+            })
             .and_then(|specification| self.group_fault(&specification.id))
     }
     /// The failure or warning of the running Shared process of group `id`,
@@ -3934,6 +3961,12 @@ impl Server {
                     continue;
                 }
                 for member in specification.members {
+                    // The process that ended never showed this output. What
+                    // shows it keeps its frame, monitor and state (decision
+                    // `shared/no-candidate-without-output`).
+                    if self.other_process_shows(&member.output) {
+                        continue;
+                    }
                     self.state.failed(
                         &member.output,
                         wlr_control::protocol::ProblemCode::ProcessExited,
@@ -5300,8 +5333,8 @@ impl Server {
             MemberEvent::VisualState { .. } => self.owns_member_visual(group, address),
             MemberEvent::Prepared { .. }
             | MemberEvent::FirstPresent(_)
-            | MemberEvent::ConfirmedPresent { .. }
-            | MemberEvent::MemberFailed(_) => self.owns_member_signal(group, address),
+            | MemberEvent::ConfirmedPresent { .. } => self.owns_member_signal(group, address),
+            MemberEvent::MemberFailed(_) => self.owns_member_failure(group, address),
             _ => false,
         };
         let member = &mut group.members[index];
