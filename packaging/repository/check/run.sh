@@ -86,7 +86,7 @@ failed=0
 common=(--rm --user root --network "$network" "${add_hosts[@]}" --security-opt label=disable -e MIRROR="${MIRROR:-}"
 	-v "$out/client:/check:ro" -v "$here:/scripts:ro")
 for image in "${images[@]}"; do
-	podman run --init "${common[@]}" "$image" bash /scripts/client.sh || failed=1
+	podman run --init --tmpfs /full-tmp:rw,size=1m,mode=1777 --tmpfs /full-etc:rw,size=16m,mode=0755 "${common[@]}" "$image" bash /scripts/client.sh || failed=1
 	# The same image with systemd as the first process.
 	podman build -q --build-arg "BASE=$image" --build-arg "MIRROR=${MIRROR:-}" -t "$network" -f "$here/Containerfile" "$here" >/dev/null
 	podman run -d --systemd=always --name "$network-session" "${common[@]}" "$network" >/dev/null

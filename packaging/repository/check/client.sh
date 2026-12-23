@@ -19,7 +19,7 @@ if command -v apt-get >/dev/null; then
 	apt-get update -q >/dev/null
 	# A fresh Debian has wget and no curl.
 	if [ "$ID" = debian ]; then tool=wget; else tool=curl; fi
-	apt-get install -y -q ca-certificates $tool >/dev/null 2>&1
+	apt-get install -y -q ca-certificates sudo $tool >/dev/null 2>&1
 	cp /check/ca.pem /usr/local/share/ca-certificates/check.crt && update-ca-certificates >/dev/null 2>&1
 	version() { dpkg-query -W -f '${db:Status-Status} ${Version}' "$1" 2>/dev/null | sed -n 's/^installed //p'; }
 	update() { apt-get update && apt-get upgrade -y; }
@@ -33,7 +33,7 @@ elif command -v dnf >/dev/null; then
 			/etc/yum.repos.d/fedora{,-updates}.repo
 	}
 	cp /check/ca.pem /etc/pki/ca-trust/source/anchors/ && update-ca-trust
-	dnf -y install util-linux >/dev/null 2>&1
+	dnf -y install util-linux sudo >/dev/null 2>&1
 	version() { rpm -q --qf '%{VERSION}-%{RELEASE}' "$1" 2>/dev/null | grep -v 'not installed'; }
 	update() { dnf -y --refresh upgrade 'wallarium*'; }
 	forget() { dnf clean all; }
@@ -51,6 +51,10 @@ if [ "${tool:-curl}" = wget ]; then get() { wget -qO- "$1"; }; else get() { curl
 snapshot() { find $config -type f ! -path '*/gnupg/*' -exec sha256sum {} + | sort; }
 all_at() { local name; for name in wallarium wallarium-web; do [[ $(version $name) = *"-$1" ]] || { echo "$name $(version $name)"; return 1; }; done; }
 none() { [ -z "$(version wallarium)$(version wallarium-web)$(version wallarium-cef158)" ]; }
+
+useradd -m admin
+mkdir -p /etc/sudoers.d
+echo 'admin ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/check
 
 # The key of the repository is among those the package manager trusts.
 trusted() {
@@ -135,8 +139,6 @@ check "--remove again" script --remove
 
 # As a user with sudo, where pacman.conf is a link to a file that only root and a group may read.
 if [ -e /etc/pacman.conf ]; then
-	useradd -m admin
-	echo 'admin ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/check
 	as_admin() { runuser -u admin -- env -i HOME=/home/admin PATH=/usr/bin sh -c "curl -fsSL $SCRIPT | sh -s -- $*"; }
 	cp /etc/pacman.conf /etc/pacman.conf.check
 	mv /etc/pacman.conf /etc/pacman.real.conf
@@ -154,7 +156,7 @@ if [ -e /etc/pacman.conf ]; then
 		forget
 		inode=$(stat -L -c %i /etc/pacman.conf)
 		check "pacman.conf is a link, $mode: installation" as_admin --no-web
-		[ "$(stat -L -c %i /etc/pacman.conf)" = "$inode" ] && [ "$(head -n -2 /etc/pacman.conf | sha256sum)" = "$(tail -n 1 <<<"$before")" ] &&
+		[ "$(stat -L -c %i /etc/pacman.conf)" = "$inode" ] && [ "$(head -n -1 /etc/pacman.conf | sha256sum)" = "$(tail -n 1 <<<"$before")" ] &&
 			grep -qx 'Include = /etc/pacman.d/wallarium.conf' /etc/pacman.conf && pass "  only the line was added" || { config_state >/tmp/log; fail "  only the line was added"; }
 		check "pacman.conf is a link, $mode: --remove" as_admin --remove
 		[ "$(config_state)" = "$before" ] && none && ! trusted && [ ! -e /etc/pacman.d/wallarium.conf ] && pass "  pacman.conf is as before" || { config_state >/tmp/log; fail "  pacman.conf is as before"; }
@@ -179,6 +181,138 @@ if [ -e /etc/pacman.conf ]; then
 	[ -n "$(version wallarium)" ] && ! pacman -Qq | grep -q 'wallarium-' && pass "  only the program is there" || fail "  only the program is there"
 	check "  --remove" as_admin --remove
 fi
+
+# A full disk. The script may stop at any step; the package manager has to work after it, and a second
+# attempt with enough space has to finish the job.
+case $config in
+*pacman*)
+	parts="/etc/pacman.conf /etc/pacman.d"
+	named() { grep -qxF 'Include = /etc/pacman.d/wallarium.conf' /etc/pacman.conf; }
+	complete() { [ -s /etc/pacman.d/wallarium.conf ] && trusted; }
+	refresh() { pacman -Sy; }
+	;;
+*yum*)
+	parts="/etc/yum.repos.d /etc/pki/rpm-gpg"
+	named() { [ -e /etc/yum.repos.d/wallarium.repo ]; }
+	complete() { grep -q '^gpgkey' /etc/yum.repos.d/wallarium.repo && grep -q 'END PGP' /etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium; }
+	refresh() { dnf -y makecache; }
+	;;
+*)
+	mkdir -p /etc/apt/keyrings
+	parts="/etc/apt/sources.list.d /etc/apt/keyrings"
+	named() { [ -e /etc/apt/sources.list.d/wallarium.sources ]; }
+	complete() { grep -q '^Signed-By' /etc/apt/sources.list.d/wallarium.sources && grep -q 'END PGP' /etc/apt/keyrings/wallarium.asc; }
+	refresh() { apt-get update; }
+	;;
+esac
+# DIRECTORY KIB: fills its file system and leaves so much free.
+fill() {
+	[ "$2" = 0 ] || dd if=/dev/zero of="$1/reserve" bs=1K count="$2" status=none
+	dd if=/dev/zero of="$1/filler" bs=1K status=none 2>/dev/null
+	rm -f "$1/reserve"
+}
+release() { rm -f /full-tmp/filler /full-etc/filler; }
+works() { { ! named || complete; } && forget >/dev/null 2>&1 && refresh; }
+gone() { none && ! named && ! trusted; }
+# NAME: after an attempt that ended with $status, on the disk that is still full.
+after_attempt() {
+	cp /tmp/log /tmp/attempt
+	check "$1: the package manager works" works
+	[ "$status" = 0 ] || grep -q "Wallarium is removed\|Wallarium is installed" /tmp/attempt && said=1 || said=0
+	if [ "$status" = 0 ] || [ "$said" = 0 ]; then pass "  the script says how it ended"; else cp /tmp/attempt /tmp/log; fail "  the script says how it ended"; fi
+	if [ "$status" = 0 ] && [ "$2" = remove ]; then gone && pass "  removed" || { cp /tmp/attempt /tmp/log; fail "  removed"; }; fi
+	if [ "$status" != 0 ] && [ "$2" = install ] && none; then ! named && pass "  no repository left" || { cp /tmp/attempt /tmp/log; fail "  no repository left"; }; fi
+	release
+	check "  --remove with enough space" script --remove
+	gone && pass "  nothing left" || fail "  nothing left"
+}
+attempt() { get "$SCRIPT" | TMPDIR=$1 sh -s -- "${@:2}" >/tmp/log 2>&1; status=$?; }
+publication 1
+forget >/dev/null 2>&1
+check "installation before the disk is full" script --no-web
+fill /full-tmp 0
+attempt /full-tmp --remove
+after_attempt "--remove with a full TMPDIR" remove
+fill /full-tmp 0
+attempt /full-tmp --no-web
+after_attempt "installation with a full TMPDIR" install
+
+# The next checks start from a good file, whatever the last ones left.
+[ ! -e /etc/pacman.conf.check ] || cat /etc/pacman.conf.check >/etc/pacman.conf
+for part in $parts; do
+	cp -a -L "$part" /full-etc/
+	mv "$part" "$part.before"
+	ln -s "/full-etc/$(basename "$part")" "$part"
+done
+check "installation before /etc is full" script --no-web
+fill /full-etc 0
+attempt /tmp --remove
+after_attempt "--remove with a full /etc" remove
+if [ -d /etc/pacman.d/gnupg ]; then
+	# The keys on another disk: they could be deleted while pacman.conf cannot be changed.
+	mv /etc/pacman.d/gnupg /etc/pacman-keys
+	ln -s /etc/pacman-keys /etc/pacman.d/gnupg
+	check "installation before /etc is full, keys elsewhere" script --no-web
+	fill /full-etc 0
+	attempt /tmp --remove
+	after_attempt "--remove with a full /etc, keys elsewhere" remove
+	rm /etc/pacman.d/gnupg
+	mv /etc/pacman-keys /etc/pacman.d/gnupg
+fi
+for free in 0 4 8 12 24 48 100; do
+	fill /full-etc $free
+	attempt /tmp --no-web
+	after_attempt "installation with $free KiB free in /etc" install
+done
+for part in $parts; do
+	rm "$part"
+	mv "$part.before" "$part"
+done
+
+# A failure at every step in turn: a sudo that refuses the call number $at, or every call from that one on.
+mkdir -p /tmp/fault
+cat >/tmp/fault/sudo <<'EOF'
+#!/bin/sh
+count=$(($(cat /tmp/fault/count) + 1))
+echo "$count" >/tmp/fault/count
+[ "$count" "$(cat /tmp/fault/how)" "$(cat /tmp/fault/at)" ] || exec /usr/bin/sudo "$@"
+echo "refused: $*" | head -n 1 >&2
+exit 1
+EOF
+chmod 0755 /tmp/fault/sudo
+touch /tmp/fault/count
+chown admin /tmp/fault/count
+for how in -eq -ge; do
+	[ $how = -eq ] && kind="one refused step" || kind="everything refused from one step on"
+	for action in --no-web --remove; do
+		bad=''
+		# The first call only asks whether sudo works.
+		for at in $(seq 2 40); do
+			echo $how >/tmp/fault/how
+			echo "$at" >/tmp/fault/at
+			echo 0 >/tmp/fault/count
+			runuser -u admin -- env -i HOME=/home/admin PATH=/tmp/fault:/usr/bin:/usr/sbin sh /tmp/install.sh $action >/tmp/attempt 2>&1 </dev/null
+			status=$?
+			works >/tmp/log 2>&1 || bad="$bad $at"
+			if [ $status = 0 ]; then
+				if [ $action = --remove ]; then gone || bad="$bad $at(left)"; fi
+				[ "$(cat /tmp/fault/count)" -ge "$at" ] || break
+			elif [ $how$action = -eq--no-web ] && none && { named || trusted; }; then
+				bad="$bad $at(left)"
+			fi
+			[ -z "$bad" ] || { cat /tmp/attempt >>/tmp/log; break; }
+			# The next one starts from the same state.
+			if [ $action = --remove ]; then script --no-web; else script --remove; fi >/tmp/log 2>&1 </dev/null || { bad="$bad $at(again)"; break; }
+		done
+		if [ -z "$bad" ] && [ "$at" -gt 4 ] && [ "$at" -lt 40 ]; then
+			pass "$action, $kind: the package manager works after each ($((at - 2)))"
+		else
+			fail "$action, $kind: step$bad of $at"
+		fi
+		[ $action = --no-web ] && check "  installation" script --no-web
+	done
+	check "  --remove" script --remove
+done
 
 # Without root and without sudo the archive is chosen; the container has no session to install it in.
 useradd -m someone 2>/dev/null

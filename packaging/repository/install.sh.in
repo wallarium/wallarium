@@ -122,12 +122,28 @@ find_root() {
 # The package manager must not read the rest of this script from standard input.
 as_root() { $root "$@" </dev/null; }
 
-# Writes standard input to the system file $1.
+# rpm leaves packages half removed when its scripts cannot write temporary files, so nothing starts without room.
+check_temporary() {
+	probe=$(mktemp) || die "no temporary file can be made in ${TMPDIR:-/tmp}; nothing was changed"
+	if head -c 4194304 /dev/zero >"$probe"; then
+		rm -f "$probe"
+	else
+		rm -f "$probe"
+		die "there is no space for temporary files in ${TMPDIR:-/tmp}; nothing was changed"
+	fi
+}
+
+# FILE TEXT: writes the text to a file of the system. The old file stays until the new one is complete. The text
+# is an argument: a temporary file on a full disk would be an empty one.
 write() {
-	cat >"$work/file"
-	[ -s "$work/file" ] || die "nothing to write to $1"
-	as_root mkdir -p "$(dirname "$1")"
-	as_root install -m 0644 "$work/file" "$1"
+	as_root sh -c '
+		mkdir -p "$(dirname "$1")" && new=$(mktemp "$1.XXXXXX") || exit 1
+		if printf "%s\n" "$2" >"$new" && [ "$(cat "$new")" = "$2" ] && chmod 0644 "$new" && mv -f "$new" "$1"; then
+			exit 0
+		fi
+		rm -f "$new"
+		echo "$1 could not be written" >&2
+		exit 1' sh "$1" "$2"
 }
 
 fetch() {
@@ -149,58 +165,56 @@ fetch_checked() {
 
 # ------------------------------------------------------------------ the repositories
 
+# The shell does not stop at an error inside a function that is called in a condition, with || or from
+# clean_up. So every step here says itself what follows when it fails. The order keeps the package manager
+# working wherever it stops: the key is there before the repository is named, and goes after it.
+
 # add or remove: the line of pacman.conf that includes the repository. All of it as root: the file may be
 # readable by root only. It may also be a link, and its owner and mode are the administrator's.
 edit_pacman_config() {
-	cat >"$work/edit.sh" <<'EOF'
-set -eu
-file=$(readlink -f "$2") line=$3
-[ -s "$file" ] || { echo "$file is empty or missing" >&2; exit 1; }
-if [ "$1" = add ]; then
-	! grep -qxF "$line" "$file" || exit 0
-	size=$(stat -c %s "$file")
-	end=$(tail -c 1 "$file")
-	{ { [ -z "$end" ] || echo; } && printf '\n%s\n' "$line"; } >>"$file" || { truncate -s "$size" "$file"; exit 1; }
-	exit 0
-fi
-grep -qxF "$line" "$file" || exit 0
-new=$(mktemp "$file.XXXXXX")
-trap 'rm -f "$new"' EXIT
-cp --attributes-only --preserve=all "$file" "$new"
-# Without the line and the empty one that was added before it.
-awk -v line="$line" '
-	$0 == line { blank = 0; next }
-	blank { print "" }
-	{ blank = ($0 == ""); if (!blank) print }
-	END { if (blank) print "" }' "$file" >"$new"
-# Everything else has to be there still.
-if [ ! -s "$new" ] || [ "$(grep -vxF "$line" "$file" | grep . | cksum)" != "$(grep . "$new" | cksum)" ]; then
-	echo "$file was not changed: the new file is not complete" >&2
-	exit 1
-fi
-mv -f "$new" "$file"
-EOF
-	as_root sh "$work/edit.sh" "$1" "$PACMAN_CONFIG" "Include = $PACMAN_SOURCE"
+	as_root sh -c '
+		line=$3
+		file=$(readlink -f "$2") && [ -s "$file" ] || { echo "$2 is empty or missing" >&2; exit 1; }
+		grep -qxF "$line" "$file"
+		case $1$? in
+		add0 | remove1) exit 0 ;;
+		add1)
+			size=$(stat -c %s "$file") || exit 1
+			if { [ -z "$(tail -c 1 "$file")" ] || echo; } >>"$file" && printf "%s\n" "$line" >>"$file" &&
+				[ "$(tail -n 1 "$file")" = "$line" ]; then
+				exit 0
+			fi
+			truncate -s "$size" "$file"
+			;;
+		remove0)
+			new=$(mktemp "$file.XXXXXX") || exit 1
+			if cp --attributes-only --preserve=all "$file" "$new" && grep -vxF "$line" "$file" >"$new" &&
+				[ "$(grep -vxF "$line" "$file" | cksum)" = "$(cksum <"$new")" ] &&
+				mv -f "$new" "$file" && ! grep -qxF "$line" "$file"; then
+				exit 0
+			fi
+			rm -f "$new"
+			;;
+		esac
+		echo "$file could not be changed" >&2
+		exit 1' sh "$1" "$PACMAN_CONFIG" "Include = $PACMAN_SOURCE"
 }
 
 add_repository() {
 	case $family in
 	apt)
-		printf '%s\n' "$KEY" | write "$APT_KEY"
-		write "$APT_SOURCE" <<EOF
-# Wallarium, live wallpapers: $GITHUB
+		write "$APT_KEY" "$KEY" || return 1
+		write "$APT_SOURCE" "# Wallarium, live wallpapers: $GITHUB
 Types: deb
 URIs: mirror+$SITE/apt/mirrors.txt
 Suites: stable
 Components: main
 Architectures: amd64
-Signed-By: $APT_KEY
-EOF
+Signed-By: $APT_KEY" || return 1
 		;;
 	dnf)
-		printf '%s\n' "$KEY" | write "$RPM_KEY"
-		write "$RPM_SOURCE" <<EOF
-# Wallarium, live wallpapers: $GITHUB
+		write "$RPM_KEY" "$KEY" || return 1
+		write "$RPM_SOURCE" "# Wallarium, live wallpapers: $GITHUB
 [wallarium]
 name=Wallarium
 mirrorlist=$SITE/rpm/mirrorlist
@@ -209,71 +223,90 @@ gpgcheck=1
 repo_gpgcheck=1
 gpgkey=file://$RPM_KEY
 metadata_expire=6h
-skip_if_unavailable=1
-EOF
+skip_if_unavailable=1" || return 1
 		;;
 	pacman)
 		# Makes the key pacman signs trusted keys with, where there is none yet.
-		as_root pacman-key --init
-		printf '%s\n' "$KEY" >"$work/key.asc"
-		as_root pacman-key --add "$work/key.asc"
-		as_root pacman-key --lsign-key "$FINGERPRINT"
-		write "$PACMAN_SOURCE" <<EOF
-# Wallarium, live wallpapers: $GITHUB
+		as_root pacman-key --init || return 1
+		printf '%s\n' "$KEY" >"$work/key.asc" && [ "$(cat "$work/key.asc")" = "$KEY" ] || return 1
+		as_root pacman-key --add "$work/key.asc" || return 1
+		as_root pacman-key --lsign-key "$FINGERPRINT" || return 1
+		write "$PACMAN_SOURCE" "# Wallarium, live wallpapers: $GITHUB
 [wallarium]
 # The database has to be signed, and it holds the signature of each package, which pacman checks too.
-# "PackageOptional" is about a separate .sig file, which pacman cannot get from GitHub.
+# \"PackageOptional\" is about a separate .sig file, which pacman cannot get from GitHub.
 SigLevel = Required PackageOptional
 Server = $SITE/pacman/\$arch
-CacheServer = $GITHUB/releases/download/packages
-EOF
-		edit_pacman_config add
+CacheServer = $GITHUB/releases/download/packages" || return 1
+		edit_pacman_config add || return 1
 		;;
 	esac
 }
 
-# Ends the trust in the key; nothing to do where it is not trusted.
+# Prints the names of the key among the packages of rpm: "version-release", where the version is the end of the
+# fingerprint or all of it.
+rpm_keys() {
+	keys=$(rpm -qa --qf '%{VERSION}-%{RELEASE}\n' 'gpg-pubkey*') || return 1
+	for name in $keys; do
+		case $FINGERPRINT in *"$(printf '%s' "${name%-*}" | tr '[:lower:]' '[:upper:]')") echo "$name" ;; esac
+	done
+}
+
+# The package manager trusts the key, as far as that can be seen without root: pacman.conf may be readable by
+# root only, so pacman-key looks in the usual place.
+key_trusted() {
+	case $family in
+	apt) [ -e "$APT_KEY" ] ;;
+	dnf) [ -e "$RPM_KEY" ] || [ -n "$(rpm_keys)" ] ;;
+	pacman) pacman-key --config /dev/null --list-keys "$FINGERPRINT" >/dev/null 2>&1 ;;
+	esac
+}
+
+# Succeeds only when the key is known to be gone.
 remove_key() {
 	case $family in
+	apt) as_root rm -f "$APT_KEY" || return 1 ;;
 	dnf)
-		rpm -qa --qf '%{NAME} %{VERSION} %{RELEASE}\n' 'gpg-pubkey*' | tr '[:lower:]' '[:upper:]' >"$work/keys"
-		while read -r _ version release; do
-			# The version is the end of the fingerprint, or all of it.
-			case $FINGERPRINT in *"$version") ;; *) continue ;; esac
-			as_root rpmkeys --delete "$FINGERPRINT" >/dev/null 2>&1 ||
-				as_root rpm -e "gpg-pubkey-$(echo "$version-$release" | tr '[:upper:]' '[:lower:]')" || return 1
-		done <"$work/keys"
+		as_root rm -f "$RPM_KEY" || return 1
+		keys=$(rpm_keys) || return 1
+		for name in $keys; do
+			as_root rpmkeys --delete "$FINGERPRINT" >/dev/null 2>&1 || as_root rpm -e "gpg-pubkey-$name" || return 1
+		done
+		keys=$(rpm_keys) && [ -z "$keys" ] || return 1
 		;;
 	pacman)
-		! as_root pacman-key --list-keys "$FINGERPRINT" >/dev/null 2>&1 ||
-			as_root pacman-key --delete "$FINGERPRINT" >/dev/null 2>&1
+		as_root sh -c '
+			pacman-key --list-keys "$1" >/dev/null 2>&1 || exit 0
+			pacman-key --delete "$1" >/dev/null 2>&1
+			! pacman-key --list-keys "$1" >/dev/null 2>&1' sh "$FINGERPRINT" || return 1
 		;;
 	esac
 }
 
 remove_repository() {
-	removed=0
 	case $family in
-	apt) as_root rm -f "$APT_SOURCE" "$APT_KEY" /var/lib/apt/lists/wallarium.github.io_* || removed=1 ;;
-	dnf) as_root rm -rf "$RPM_SOURCE" "$RPM_KEY" /var/cache/libdnf5/wallarium-* || removed=1 ;;
+	apt)
+		as_root rm -f "$APT_SOURCE" && [ ! -e "$APT_SOURCE" ] || return 1
+		as_root rm -f /var/lib/apt/lists/wallarium.github.io_* || return 1
+		;;
+	dnf)
+		as_root rm -f "$RPM_SOURCE" && [ ! -e "$RPM_SOURCE" ] || return 1
+		as_root rm -rf /var/cache/libdnf5/wallarium-* || return 1
+		;;
 	pacman)
-		# The file goes only when nothing includes it: pacman does not start without it.
-		if edit_pacman_config remove; then
-			as_root rm -f "$PACMAN_SOURCE" /var/lib/pacman/sync/wallarium.* || removed=1
-		else
-			removed=1
-		fi
+		# pacman does not start when a file that it includes is missing.
+		edit_pacman_config remove || return 1
+		as_root rm -f "$PACMAN_SOURCE" /var/lib/pacman/sync/wallarium.* || return 1
 		;;
 	esac
-	remove_key || removed=1
-	return "$removed"
+	remove_key
 }
 
 repository_exists() {
 	case $family in
 	apt) [ -f "$APT_SOURCE" ] ;;
 	dnf) [ -f "$RPM_SOURCE" ] ;;
-	pacman) [ -f "$PACMAN_SOURCE" ] ;;
+	pacman) [ -f "$PACMAN_SOURCE" ] || grep -qsxF "Include = $PACMAN_SOURCE" "$PACMAN_CONFIG" ;;
 	esac
 }
 
@@ -502,10 +535,11 @@ main() {
 		return
 	fi
 
+	check_temporary
 	work=$(mktemp -d)
 	[ "$copy" = 0 ] || fetch_uninstaller
 	repository_exists || undo=1
-	add_repository
+	add_repository || die "the repository could not be added, see above"
 	install_packages || die "the packages were not installed or updated, see above"
 	undo=0
 	# Packages of another origin may have been replaced under new names.
@@ -565,7 +599,8 @@ show_plan() {
 remove_all() {
 	names=$(printf '%s\n%s\n' "$have_web" "$have" | sed '/^$/d' | sort -u | tr '\n' ' ')
 	repository=0
-	! { [ -n "$family" ] && repository_exists; } || repository=1
+	# The key alone may be left when an earlier attempt stopped half-way.
+	! { [ -n "$family" ] && { repository_exists || key_trusted; }; } || repository=1
 	if [ -z "$names" ] && [ "$repository$copy" = 00 ]; then say "Wallarium is not installed."; return; fi
 	say "Wallarium will be removed; settings and chosen wallpapers stay:"
 	[ -z "$names" ] || say "  - as root: remove the packages $names"
@@ -573,8 +608,11 @@ remove_all() {
 	[ "$copy" = 0 ] || say "  - remove the copy in the home directory (~/.local/opt/wallarium)"
 	[ "$dry_run" = 0 ] || return 0
 	confirm "Continue?" || die "nothing was changed"
-	work=$(mktemp -d)
-	[ "$copy" = 0 ] || fetch_uninstaller
+	check_temporary
+	if [ "$copy" = 1 ]; then
+		work=$(mktemp -d)
+		fetch_uninstaller
+	fi
 	if [ -n "$names" ] || [ "$repository" = 1 ]; then
 		find_root || die "removing the packages needs root"
 		[ -z "$names" ] || remove_packages "$names"
