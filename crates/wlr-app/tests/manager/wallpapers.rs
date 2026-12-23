@@ -469,12 +469,6 @@ fn one_wallpaper_on_two_outputs_shares_one_process_at_any_volume() {
     let b = on(&a, "B");
     let server = &mut fixture.server;
     server.test_shared_planning = true;
-    for name in ["A", "B"] {
-        server
-            .state
-            .connection(name, true, std::time::Instant::now())
-            .unwrap();
-    }
     let assignments = BTreeMap::from([("A".to_owned(), a.clone()), ("B".to_owned(), b)]);
     let enabled = BTreeSet::from(["A".to_owned(), "B".to_owned()]);
     // Sound is not part of the Shared recipe: the same wallpaper is one

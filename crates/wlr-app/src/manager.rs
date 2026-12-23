@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     config::{Assignment, Config},
@@ -184,9 +184,26 @@ pub(crate) enum Connection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     WaitingForOutput,
-    Preparing,
-    Ready,
+    Preparing {
+        deadline: Instant,
+    },
+    Ready {
+        deadline: Instant,
+    },
+    /// The first frame is shown; the process it replaces has not left yet.
     Activated,
+    /// Nothing but the durable commit is left.
+    OldRetired,
+}
+
+impl Phase {
+    /// The process of a ticket got its output and has until `deadline` to
+    /// prepare, or (`None`) has none and waits for it without a limit.
+    fn bound(deadline: Option<Instant>) -> Self {
+        deadline.map_or(Self::WaitingForOutput, |deadline| Self::Preparing {
+            deadline,
+        })
+    }
 }
 
 /// Receipt from the retained source's renderer, never inferred from a live PID.
@@ -221,15 +238,18 @@ pub(crate) struct Pending {
     pub ticket: Ticket,
     pub assignment: Assignment,
     pub phase: Phase,
-    deadline: Option<Instant>,
-    old_retired: bool,
 }
 
 impl Pending {
     /// Intent parked for an absent output: no preparation deadline and no
     /// activation step has started, so nothing is in exchange with a worker.
     pub(crate) fn awaits_output(&self) -> bool {
-        self.phase == Phase::WaitingForOutput && self.deadline.is_none() && !self.old_retired
+        self.phase == Phase::WaitingForOutput
+    }
+
+    /// The first frame of this ticket is shown.
+    pub(crate) fn presented(&self) -> bool {
+        matches!(self.phase, Phase::Activated | Phase::OldRetired)
     }
 }
 
@@ -277,6 +297,18 @@ impl Output {
             .into_iter()
             .flatten()
             .find(|pending| pending.ticket == ticket)
+    }
+    /// A ticket opened now: it prepares at once on a connected output.
+    fn open(&self, request: u64, assignment: Assignment, now: Instant) -> Pending {
+        let connected = self.connection == Connection::Present;
+        Pending {
+            ticket: Ticket {
+                request,
+                connection: self.generation,
+            },
+            assignment,
+            phase: Phase::bound(connected.then_some(now + PREPARE_LIMIT)),
+        }
     }
     /// The candidate member is bound to its output and preparing or beyond.
     fn candidate_bound(&self) -> bool {
@@ -353,10 +385,32 @@ impl Default for Output {
     }
 }
 
+/// Hands out the request numbers of every ticket, each once.
+#[derive(Debug, Default)]
+struct Requests(u64);
+
+impl Requests {
+    fn next(&mut self) -> Result<u64> {
+        self.0 = self
+            .0
+            .checked_add(1)
+            .context("request sequence exhausted")?;
+        Ok(self.0)
+    }
+}
+
+/// Refuses programmatically constructed settings before any worker exists.
+fn validate(assignment: &Assignment) -> Result<()> {
+    let config = Config {
+        assignments: vec![assignment.clone()],
+    };
+    config.encode().map(drop)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Manager {
     pub outputs: BTreeMap<String, Output>,
-    next_request: u64,
+    requests: Requests,
 }
 
 impl Manager {
@@ -377,7 +431,7 @@ impl Manager {
             .collect();
         Self {
             outputs,
-            next_request: 0,
+            requests: Requests::default(),
         }
     }
 
@@ -423,13 +477,7 @@ impl Manager {
         }
         output.generation = sequence;
         pending.ticket.connection = sequence;
-        pending.phase = if connected {
-            Phase::Preparing
-        } else {
-            Phase::WaitingForOutput
-        };
-        pending.deadline = prepare_deadline;
-        pending.old_retired = false;
+        pending.phase = Phase::bound(prepare_deadline);
         Ok(pending.ticket)
     }
 
@@ -473,8 +521,7 @@ impl Manager {
         {
             // The running member keeps showing its frames meanwhile.
             output.connection = Connection::Present;
-            candidate.phase = Phase::Preparing;
-            candidate.deadline = Some(now + PREPARE_LIMIT);
+            candidate.phase = Phase::bound(Some(now + PREPARE_LIMIT));
             return Ok(());
         }
         if let Some(pending) = &mut output.pending {
@@ -483,8 +530,7 @@ impl Manager {
                 // candidate in the main slot. Leave that ticket's gate alone.
                 return Ok(());
             }
-            pending.phase = Phase::Preparing;
-            pending.deadline = Some(now + PREPARE_LIMIT);
+            pending.phase = Phase::bound(Some(now + PREPARE_LIMIT));
         }
         output.connection = Connection::Present;
         output.running = false;
@@ -499,8 +545,7 @@ impl Manager {
         }
         output.running = false;
         if let Some(pending) = &mut output.pending {
-            pending.phase = Phase::WaitingForOutput;
-            pending.deadline = None;
+            pending.phase = Phase::bound(None);
         }
         Ok(())
     }
@@ -560,37 +605,15 @@ impl Manager {
         assignment: Assignment,
         now: Instant,
     ) -> Result<Ticket> {
-        Config {
-            assignments: vec![assignment.clone()],
-        }
-        .encode()?;
+        validate(&assignment)?;
         let output = self.outputs.entry(assignment.output.clone()).or_default();
         ensure!(
             output.candidate.is_none(),
             "retire the previous candidate member before another"
         );
         ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);
-        self.next_request = self
-            .next_request
-            .checked_add(1)
-            .context("request sequence exhausted")?;
-        let ticket = Ticket {
-            request: self.next_request,
-            connection: output.generation,
-        };
-        let connected = output.connection == Connection::Present;
-        output.candidate = Some(Pending {
-            ticket,
-            assignment,
-            phase: if connected {
-                Phase::Preparing
-            } else {
-                Phase::WaitingForOutput
-            },
-            deadline: connected.then_some(now + PREPARE_LIMIT),
-            old_retired: false,
-        });
-        Ok(ticket)
+        let candidate = output.open(self.requests.next()?, assignment, now);
+        Ok(output.candidate.insert(candidate).ticket)
     }
 
     /// The candidate member `ticket` lost its output.
@@ -601,8 +624,7 @@ impl Manager {
             .as_mut()
             .filter(|candidate| candidate.ticket == ticket)
         {
-            candidate.phase = Phase::WaitingForOutput;
-            candidate.deadline = None;
+            candidate.phase = Phase::bound(None);
             output.connection = Connection::Absent;
         }
         Ok(())
@@ -644,22 +666,14 @@ impl Manager {
 
     /// Group roots consume their own allocator request, never a member ticket.
     pub(crate) fn reserve_group_root(&mut self) -> Result<Ticket> {
-        self.next_request = self
-            .next_request
-            .checked_add(1)
-            .context("request sequence exhausted")?;
         Ok(Ticket {
-            request: self.next_request,
+            request: self.requests.next()?,
             connection: 0,
         })
     }
 
     pub fn begin(&mut self, assignment: Assignment, now: Instant) -> Result<Ticket> {
-        // Validate programmatically constructed settings before creating any worker.
-        Config {
-            assignments: vec![assignment.clone()],
-        }
-        .encode()?;
+        validate(&assignment)?;
         let output = self.outputs.entry(assignment.output.clone()).or_default();
         ensure!(
             output.pending.is_none(),
@@ -667,76 +681,18 @@ impl Manager {
         );
         ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);
         output.last_failure = None;
-        self.next_request = self
-            .next_request
-            .checked_add(1)
-            .context("request sequence exhausted")?;
-        let ticket = Ticket {
-            request: self.next_request,
-            connection: output.generation,
-        };
-        let connected = output.connection == Connection::Present;
-        output.pending = Some(Pending {
-            ticket,
-            assignment,
-            phase: if connected {
-                Phase::Preparing
-            } else {
-                Phase::WaitingForOutput
-            },
-            deadline: connected.then_some(now + PREPARE_LIMIT),
-            old_retired: false,
-        });
-        Ok(ticket)
-    }
-
-    /// Caller retires the returned stale worker before starting the new generation.
-    #[cfg(test)]
-    pub fn connection(
-        &mut self,
-        name: &str,
-        connected: bool,
-        now: Instant,
-    ) -> Result<Option<Ticket>> {
-        let output = self.outputs.entry(name.to_owned()).or_default();
-        let connection = if connected {
-            Connection::Present
-        } else {
-            Connection::Absent
-        };
-        if output.connection == connection {
-            return Ok(None);
-        }
-        output.generation = output
-            .generation
-            .checked_add(1)
-            .context("output generation exhausted")?;
-        output.connection = connection;
-        let previous = if let Some(pending) = &mut output.pending {
-            let previous = pending.ticket;
-            pending.ticket.connection = output.generation;
-            pending.phase = if connected {
-                Phase::Preparing
-            } else {
-                Phase::WaitingForOutput
-            };
-            pending.deadline = connected.then_some(now + PREPARE_LIMIT);
-            pending.old_retired = false;
-            Some(previous)
-        } else {
-            None
-        };
-        Ok(previous)
+        let pending = output.open(self.requests.next()?, assignment, now);
+        Ok(output.pending.insert(pending).ticket)
     }
 
     pub fn retired_old(&mut self, name: &str, ticket: Ticket) -> Result<()> {
         let output = self.outputs.get_mut(name).context("unknown output")?;
         let pending = output.slot_mut(ticket).context("no pending candidate")?;
         ensure!(
-            pending.phase == Phase::Activated,
+            pending.presented(),
             "old retirement acknowledgement does not match active candidate"
         );
-        pending.old_retired = true;
+        pending.phase = Phase::OldRetired;
         Ok(())
     }
 
@@ -750,15 +706,12 @@ impl Manager {
         let Some(pending) = output.slot_mut(receipt.ticket) else {
             return Ok(false);
         };
-        if pending.phase != Phase::Preparing {
+        let Phase::Preparing { deadline } = pending.phase else {
             return Ok(false);
-        }
-        ensure!(
-            pending.deadline.is_some_and(|deadline| now < deadline),
-            "candidate readiness timed out"
-        );
+        };
+        ensure!(now < deadline, "candidate readiness timed out");
         receipt.validate()?;
-        pending.phase = Phase::Ready;
+        pending.phase = Phase::Ready { deadline };
         Ok(true)
     }
 
@@ -766,14 +719,10 @@ impl Manager {
     pub fn activated(&mut self, name: &str, ticket: Ticket, now: Instant) -> Result<()> {
         let output = self.outputs.get_mut(name).context("unknown output")?;
         let pending = output.slot_mut(ticket).context("no pending candidate")?;
-        ensure!(
-            pending.phase == Phase::Ready,
-            "stale or unprepared activation"
-        );
-        ensure!(
-            pending.deadline.is_some_and(|deadline| now < deadline),
-            "candidate activation timed out"
-        );
+        let Phase::Ready { deadline } = pending.phase else {
+            bail!("stale or unprepared activation");
+        };
+        ensure!(now < deadline, "candidate activation timed out");
         pending.phase = Phase::Activated;
         // The shown frame proves the output. The process it replaces may have
         // reported an earlier loss late and leaves without reporting a return.
@@ -797,11 +746,11 @@ impl Manager {
         let output = self.outputs.get(name).context("unknown output")?;
         let pending = output.slot(ticket).context("no pending candidate")?;
         ensure!(
-            pending.phase == Phase::Activated,
+            pending.presented(),
             "candidate is not activated for the current generation"
         );
         ensure!(
-            pending.old_retired,
+            pending.phase == Phase::OldRetired,
             "old session retirement has not been acknowledged"
         );
         ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);

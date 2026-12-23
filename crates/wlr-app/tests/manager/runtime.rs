@@ -4252,9 +4252,12 @@ fn retiring_old_saves_recovery_observation_before_confirmation() {
     let (mut candidate, mut candidate_peer) = fixture.cpu_worker("A");
     let server = &mut fixture.server;
     let now = Instant::now();
-    server.state.connection("A", true, now).unwrap();
     let activated = |state: &mut Manager| {
-        let ticket = state.begin(assignment.clone(), now).unwrap();
+        let begun = state.begin(assignment.clone(), now).unwrap();
+        let deadline = Some(now + crate::manager::worker_prepare_limit(None));
+        let ticket = state
+            .observed_connection("A", begun.request, 1, deadline)
+            .unwrap();
         let receipt = RenderReceipt {
             ticket,
             width: 1,
@@ -9380,9 +9383,12 @@ fn candidate_reconfigure_after_first_present_reports_recovery_required() {
     let server = &mut fixture.server;
 
     let now = Instant::now();
-    server.state.connection(OUTPUT, true, now).unwrap();
     let begin_ready = |state: &mut Manager, assignment| {
-        let ticket = state.begin(assignment, now).unwrap();
+        let begun = state.begin(assignment, now).unwrap();
+        let deadline = Some(now + crate::manager::worker_prepare_limit(None));
+        let ticket = state
+            .observed_connection(OUTPUT, begun.request, 1, deadline)
+            .unwrap();
         let receipt = RenderReceipt {
             ticket,
             width: 1,

@@ -382,9 +382,6 @@ fn two_scene_outputs_reach_spawn_within_a_second_with_slow_analysis() {
     settings.shared_processes = false;
     server.desktop.set_manager(settings).unwrap();
     assert!(settings.pointer && first.pointer && second.pointer);
-    for name in [&first.output, &second.output] {
-        server.state.connection(name, true, Instant::now()).unwrap();
-    }
     server.latency.clock = latency::Clock::manual();
     server.test_delays.pointer_analysis = Duration::from_millis(250);
     server.hub = Some(Arc::new(control::Hub::new(control::initial_snapshot(
