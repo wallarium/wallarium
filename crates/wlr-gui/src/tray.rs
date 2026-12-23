@@ -155,7 +155,13 @@ impl Summary {
         let failures: Vec<(String, String)> = status
             .outputs
             .iter()
-            .filter(|o| matches!(o.stage, Stage::Failed | Stage::RecoveryRequired))
+            .filter(|o| match o.stage {
+                Stage::Failed | Stage::RecoveryRequired => true,
+                // Wanted but not running, and the manager knows why: a wallpaper that
+                // was not restored, for one. Stopped by the user it is not `enabled`.
+                Stage::Stopped => o.enabled && o.desired.is_some() && o.last_failure.is_some(),
+                _ => false,
+            })
             .map(|o| {
                 let code = o
                     .recovery
@@ -479,7 +485,8 @@ mod tests {
         use crate::{errors::ErrorKey, i18n};
         use wlr_control::protocol::{KindStatus, UnavailableCode};
 
-        let mut failed = output("DP-1", Stage::Failed, false, true);
+        // As the manager reports it: stopped, still enabled, with the reason.
+        let mut failed = output("DP-1", Stage::Stopped, false, true);
         failed.last_failure = Some(Problem::bare(ProblemCode::RestoreFailed));
         let mut st = status(vec![failed]);
         let mut said = |code, web| {
@@ -506,6 +513,22 @@ mod tests {
         // The tooltip cuts a message at 120 characters; this one fits in both languages.
         let russian = i18n::translate_in(i18n::Language::Russian, package);
         assert!(package.chars().count() <= 120 && russian.chars().count() <= 120);
+    }
+
+    #[test]
+    fn a_wallpaper_the_user_stopped_is_not_a_failure() {
+        let mut stopped = output("DP-1", Stage::Stopped, false, true);
+        stopped.last_failure = Some(Problem::bare(ProblemCode::RestoreFailed));
+        let failed = Summary::of(&status(vec![stopped.clone()]));
+        assert_eq!(failed.mood, Mood::Error);
+        assert!(
+            actions(&failed).contains(&Text::Start.get()),
+            "it can be tried again"
+        );
+        stopped.enabled = false;
+        let summary = Summary::of(&status(vec![stopped]));
+        assert_eq!(summary.mood, Mood::Idle);
+        assert_eq!(summary.description(), Text::Stopped.get());
     }
 
     #[test]
