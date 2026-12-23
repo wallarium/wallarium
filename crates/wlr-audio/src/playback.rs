@@ -8,7 +8,10 @@
     allow(dead_code, reason = "worker policy has no native backend on this OS")
 )]
 
-use crate::{AudioError, BLOCK_SAMPLES, CHANNELS, QUEUE_FRAMES, SAMPLE_RATE, frames::frame_time};
+use crate::{
+    AudioError, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, QUEUE_FRAMES, SAMPLE_RATE,
+    frames::frame_time,
+};
 use std::{
     collections::VecDeque,
     convert::Infallible,
@@ -129,7 +132,19 @@ impl Default for BufferRequest {
         }
     }
 }
+/// Conservative PipeWire graph quantum: the default `clock.max-quantum`.
+/// The pulse protocol does not expose the actual quantum (decision `audio/buffer-request-prebuf-tlength`).
+const SERVER_QUANTUM_FRAMES: u32 = 2_048;
 impl BufferRequest {
+    /// Request of continuous playback whose clock drives the picture: the server starts
+    /// (and restarts after an underrun) only with two quanta buffered, and its target
+    /// holds them plus one request. PipeWire splits an adjusted target into node latency
+    /// and buffer: buffer = (target + 2 x minreq) / 2 = 4576 frames >= prebuf + minreq.
+    pub const CONTINUOUS: Self = Self {
+        target_frames: 4 * SERVER_QUANTUM_FRAMES,
+        prebuf_frames: 2 * SERVER_QUANTUM_FRAMES,
+        min_request_frames: BLOCK_FRAMES as u32,
+    };
     /// Rejects empty or inconsistent requests and targets beyond the bounded queue.
     pub(crate) fn validate(self) -> Result<Self, AudioError> {
         if self.target_frames == 0
@@ -390,14 +405,20 @@ impl Playback {
     }
     /// Grouped playback with explicit buffering and underrun policy; see
     /// [`crate::AudioOutput::open`].
-    pub(crate) fn open(
+    /// Connect with an explicit buffer and underrun policy, in `group` when given.
+    ///
+    /// # Errors
+    /// As [`Self::new_grouped`], and an inconsistent buffer request.
+    pub fn open(
         options: PlaybackOptions,
-        group: String,
+        group: Option<String>,
         buffer: BufferRequest,
         underrun: UnderrunPolicy,
     ) -> Result<Self, AudioError> {
-        validate_group(&group)?;
-        Self::create(options, Some(group), buffer, underrun)
+        if let Some(group) = &group {
+            validate_group(group)?;
+        }
+        Self::create(options, group, buffer, underrun)
     }
     fn create(
         options: PlaybackOptions,

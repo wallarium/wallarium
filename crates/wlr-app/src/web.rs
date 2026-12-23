@@ -687,6 +687,31 @@ impl WebTrace {
     }
 }
 
+/// How often the browser paints at most: as often as the fastest output shows a
+/// frame, so none is painted for nobody (decision `web/paint-rate-follows-outputs`).
+#[derive(Default)]
+struct PaintRate {
+    wanted: Option<u32>,
+    /// What the running browser was told; a relaunched one starts untold.
+    sent: Option<u32>,
+}
+impl PaintRate {
+    /// The whole rate nearest to one frame every `interval`, within the rates a
+    /// browser accepts.
+    fn of(interval: Duration) -> u32 {
+        let range = wlr_control::protocol::FPS_RANGE;
+        let nearest = (Duration::from_secs(1).as_nanos() + interval.as_nanos() / 2)
+            .checked_div(interval.as_nanos())
+            .and_then(|rate| u32::try_from(rate).ok())
+            .unwrap_or(u32::MAX);
+        nearest.clamp(*range.start(), *range.end())
+    }
+    /// The rate the browser still has to be told.
+    fn unsent(&self) -> Option<u32> {
+        self.wanted.filter(|rate| self.sent != Some(*rate))
+    }
+}
+
 /// The desired activity of the whole instance, separate from applied CEF ACKs;
 /// each page records the request it submitted ([`WebPage::activity`]).
 #[derive(Default)]
@@ -830,6 +855,7 @@ struct AcceleratedWebFrames {
 
 pub struct WebPlayback {
     desktop: DesktopActivity,
+    paint_rate: PaintRate,
     diagnostics: Box<WebDiagnostics>,
     retired_packet: Option<Box<WebRetiredPacket>>,
     diagnostics_finalized: bool,
@@ -1031,6 +1057,7 @@ impl WebPlayback {
         let capture_waits_for_ready = gpu_frames.is_some();
         let mut playback = Self {
             desktop: DesktopActivity::default(),
+            paint_rate: PaintRate::default(),
             diagnostics: Box::new(WebDiagnostics {
                 started: Some(Instant::now()),
                 ..WebDiagnostics::default()
@@ -1381,6 +1408,11 @@ impl WebPlayback {
     pub(crate) fn set_desktop_paused(&mut self, paused: bool) {
         self.desktop.set(paused);
     }
+    /// The fastest output shows a frame every `interval`; the next update tells
+    /// the browser.
+    pub(crate) fn set_frame_interval(&mut self, interval: Duration) {
+        self.paint_rate.wanted = Some(PaintRate::of(interval));
+    }
     /// Whether `page` may present: the browser confirmed its activity after a
     /// resume.
     pub(crate) fn desktop_presentation_allowed(&self, page: &WebPageId) -> Result<bool> {
@@ -1491,11 +1523,34 @@ impl WebPlayback {
         if let Some(failure) = &self.cleanup_failure {
             bail!("CEF cleanup: {failure}");
         }
+        if !self.recovery_requested
+            && self
+                .session
+                .as_ref()
+                .is_some_and(CefInstance::page_graphics_lost)
+        {
+            let reason = "the page lost WebGL with the browser's GPU process";
+            eprintln!("web: {reason}; starting the browser again");
+            self.recreate_browser(reason)?;
+        }
+        if !self.recovery_requested
+            && let Some(session) = &mut self.session
+            && session.relieve(self.desktop.paused, Instant::now())?
+        {
+            let reason = "the browser gathered too much memory over a long run";
+            eprintln!("web: {reason}; starting it again");
+            self.recreate_browser(reason)?;
+        }
         if self.recovery_requested && self.service_recovery(RelaunchPolicy::RetryWithBackoff)? {
             return Ok(());
         }
         self.restarts
             .running(!self.recovery_requested, Instant::now());
+        if let Some(rate) = self.paint_rate.unsent() {
+            let session = self.session.as_mut().context("live CEF session")?;
+            session.set_paint_rate(rate)?;
+            self.paint_rate.sent = Some(rate);
+        }
         // Pause belongs to the whole instance: it holds until every page
         // confirmed the requested activity.
         let mut paused = false;
@@ -1679,26 +1734,30 @@ impl WebPlayback {
     fn request_recovery(&mut self, error: wlr_web::WebError) -> Result<()> {
         self.record_resource_exhaustion(&error);
         self.sync_gpu_frame_path();
-        for view in self.pages.iter_mut().filter_map(|page| page.view.as_mut()) {
-            view.pointer.invalidate();
-            view.pointer_target = None;
-        }
         // Recovery requires a typed cause from the provider.
         // Error text never classifies malformed IPC or resource-limit failures.
         if !can_recover_session(self.session.as_ref()) {
             return Err(error.into());
         }
+        self.recreate_browser(&format!("web browser unavailable: {error}"))
+    }
+    /// Retires the browser, whether it runs or not, and starts another within the
+    /// restart policy; the last picture stays on screen meanwhile.
+    fn recreate_browser(&mut self, reason: &str) -> Result<()> {
+        for view in self.pages.iter_mut().filter_map(|page| page.view.as_mut()) {
+            view.pointer.invalidate();
+            view.pointer_target = None;
+        }
         if !self.recovery_requested {
             self.restarts
                 .failed(Instant::now())
-                .with_context(|| format!("web browser unavailable: {error}"))?;
+                .with_context(|| reason.to_owned())?;
             if let Some(trace) = &mut self.trace {
                 trace.recoveries = trace.recoveries.saturating_add(1);
             }
         }
-        self.diagnostics.warning(format!(
-            "web browser unavailable: {error}; retiring before recreation"
-        ));
+        self.diagnostics
+            .warning(format!("{reason}; retiring before recreation"));
         self.recovery_requested = true;
         // The instance is gone for the pages: their paints go back to it and
         // they wait without views for the recreated one.
@@ -1764,6 +1823,7 @@ impl WebPlayback {
                 self.sync_gpu_frame_path();
                 self.restore_pages()?;
                 self.spectrum = SpectrumForwarding::default();
+                self.paint_rate.sent = None;
                 if let Some(managed) = &mut self.management {
                     managed.media = Default::default();
                 }
@@ -2894,6 +2954,62 @@ mod tests {
             helper.next_viewport(Duration::from_secs(5)).unwrap(),
             (CefViewId::FIRST, viewport, view.generation)
         );
+        playback.stop().unwrap();
+    }
+
+    #[test]
+    fn paint_rate_is_the_nearest_rate_a_browser_accepts() {
+        for (interval, rate) in [
+            (Duration::from_secs_f64(1.0 / 60.0), 60),
+            (Duration::from_secs_f64(1.0 / 59.94), 60),
+            (Duration::from_secs_f64(1.0 / 143.856), 144),
+            (Duration::from_secs_f64(1.0 / 239.913), 240),
+            (Duration::from_secs_f64(1.0 / 480.0), 240),
+            (Duration::from_secs(5), 1),
+            (Duration::ZERO, 240),
+        ] {
+            assert_eq!(PaintRate::of(interval), rate, "{interval:?}");
+        }
+    }
+
+    /// The browser is told the rate of the fastest output, again only when it
+    /// changes, and a relaunched browser is told it anew.
+    #[test]
+    fn browser_follows_the_frame_interval_across_a_relaunch() {
+        let (mut playback, _page) = super::diagnostic_tests::empty_playback();
+        playback.session = Some(CefInstance::recoverable_fixture(
+            wlr_web::CefRecoveryReason::ProcessExited,
+        ));
+        let at = |rate: f64| Duration::from_secs_f64(1.0 / rate);
+        let timeout = Duration::from_secs(5);
+        playback.set_frame_interval(at(180.0));
+        playback
+            .request_recovery(wlr_web::WebError::Stopped)
+            .unwrap();
+        let (recovery, mut helper) =
+            CefRecovery::relaunched_fixture(&mut playback.session).unwrap();
+        playback.recovery = Some(recovery);
+        playback.update().unwrap();
+        assert_eq!(helper.next_paint_rate(timeout).unwrap(), 180);
+
+        playback.set_frame_interval(at(180.0));
+        assert_eq!(playback.paint_rate.unsent(), None, "nothing changed");
+        playback.set_frame_interval(at(20.0));
+        playback.update().unwrap();
+        assert_eq!(helper.next_paint_rate(timeout).unwrap(), 20);
+
+        helper.crash(playback.session.as_mut().unwrap()).unwrap();
+        let deadline = Instant::now() + timeout;
+        while !playback.recovery_requested {
+            assert!(Instant::now() < deadline, "the failure is noticed");
+            playback.update().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (recovery, mut helper) =
+            CefRecovery::relaunched_fixture(&mut playback.session).unwrap();
+        playback.recovery = Some(recovery);
+        playback.update().unwrap();
+        assert_eq!(helper.next_paint_rate(timeout).unwrap(), 20);
         playback.stop().unwrap();
     }
 

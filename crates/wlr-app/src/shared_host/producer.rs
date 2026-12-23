@@ -117,8 +117,8 @@ impl Produced {
 impl GroupProducer {
     /// Prepares the source for `format` on the GPU of the first admitted
     /// surface, of `surface` size; returns it with its prepared GPU bytes.
-    /// `frame_rate`: the fastest configured cap of the outputs, the rate a
-    /// browser paints all its views at.
+    /// `frame_rate`: the fastest configured cap of the outputs, the rate a page
+    /// is told and its browser starts at.
     ///
     /// # Errors
     /// The refusal with whether the preparation left nothing running.
@@ -370,9 +370,12 @@ impl GroupProducer {
         }
     }
 
+    /// The interval of the fastest output that shows frames; `None` while none does.
     pub(super) fn set_frame_interval(&mut self, interval: Option<Duration>) {
-        if let Self::Scene(producer) = self {
-            producer.set_frame_interval(interval);
+        match self {
+            Self::Scene(producer) => producer.set_frame_interval(interval),
+            Self::Web(producer) => producer.set_frame_interval(interval),
+            Self::Video(_) => {}
         }
     }
 

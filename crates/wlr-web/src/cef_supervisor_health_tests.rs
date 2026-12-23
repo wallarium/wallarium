@@ -2253,6 +2253,30 @@ fn renderer_terminated_status_recovers_with_its_reason() {
     peer.retire();
 }
 
+/// A page that drops its own WebGL context reports it too: only one lost around the
+/// end of the GPU process broke the wallpaper.
+#[test]
+fn graphics_lost_with_the_gpu_process_breaks_the_page_and_alone_does_not() {
+    let mut peer = Peer::new();
+    peer.send(cef_ipc::graphics_lost_status(crate::CefViewId::FIRST));
+    peer.health(0).unwrap();
+    assert!(!peer.owner.page_graphics_lost());
+    let lost = peer.time;
+    peer.owner.instance.gpu_ended = lost.checked_sub(Duration::from_secs(31));
+    assert!(
+        !peer.owner.page_graphics_lost(),
+        "an old end is another matter"
+    );
+    peer.owner.instance.gpu_ended = Some(lost + Duration::from_secs(1));
+    assert!(peer.owner.page_graphics_lost(), "the pipes keep no order");
+    assert_eq!(
+        peer.owner.recovery_reason(),
+        None,
+        "the browser itself lives"
+    );
+    peer.retire();
+}
+
 /// A renderer termination for a number never issued, or from an instance whose
 /// scope is not verified, is a protocol violation, never recovery.
 #[test]

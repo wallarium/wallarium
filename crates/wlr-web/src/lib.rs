@@ -215,7 +215,11 @@ mod cef_caps;
 #[cfg(target_os = "linux")]
 mod cef_contained;
 #[cfg(target_os = "linux")]
+mod cef_graphics_loss;
+#[cfg(target_os = "linux")]
 mod cef_scope_limits;
+#[cfg(target_os = "linux")]
+mod cef_wear;
 #[cfg(target_os = "linux")]
 mod sandbox;
 

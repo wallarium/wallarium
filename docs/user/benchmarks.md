@@ -446,6 +446,8 @@ linux-wallpaperengine shows nothing on the Hexagon New monitor, so its column is
 
 ## No 60 fps limit: DP-1, 180 Hz
 
+The Wallarium build measured here and in the next table still held web pages to 60 fps; that limit is gone since.
+
 | Wallpaper | Frames sent per second | Board power, W |
 |---|---:|---:|
 | Abstract Landscape | 181 / 181 / 181 | 29 / 31–32 / 29–30 |

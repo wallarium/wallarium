@@ -102,20 +102,48 @@ impl CefHelperFixture {
         &mut self,
         timeout: Duration,
     ) -> Result<(crate::CefViewId, CefViewport, u64), WebError> {
+        self.next(timeout, |route, control| {
+            let Route::View(view, cef_ipc::ViewControl::Viewport) = route else {
+                return Ok(None);
+            };
+            let (viewport, generation) = cef_ipc::viewport_request(control)?
+                .ok_or(WebError::Limit("partial fixture viewport control"))?;
+            Ok(Some((view, viewport, generation)))
+        })
+    }
+
+    /// The next paint rate the host requested, as [`Self::next_viewport`].
+    ///
+    /// # Errors
+    /// A malformed control, or none requested within `timeout`.
+    pub fn next_paint_rate(&mut self, timeout: Duration) -> Result<u32, WebError> {
+        self.next(timeout, |route, control| match route {
+            Route::Instance(InstanceControl::FrameRate) => cef_ipc::requested_frame_rate(control),
+            _ => Ok(None),
+        })
+    }
+
+    /// What `pick` reads from the first control it wants; the others are
+    /// skipped whole.
+    fn next<T>(
+        &mut self,
+        timeout: Duration,
+        pick: impl Fn(Route, &[u8]) -> Result<Option<T>, WebError>,
+    ) -> Result<T, WebError> {
         let deadline = Instant::now() + timeout;
         loop {
             while let Some((route, bytes)) = next_control(&self.received)? {
-                if let Route::View(view, cef_ipc::ViewControl::Viewport) = route {
-                    let (viewport, generation) = cef_ipc::viewport_request(&self.received)?
-                        .ok_or(WebError::Limit("partial fixture viewport control"))?;
-                    self.received.drain(..bytes);
-                    return Ok((view, viewport, generation));
-                }
+                let picked = pick(route, &self.received)?;
                 self.received.drain(..bytes);
+                if let Some(picked) = picked {
+                    return Ok(picked);
+                }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(WebError::Limit("fixture helper received no viewport"));
+                return Err(WebError::Limit(
+                    "fixture helper did not receive the awaited control",
+                ));
             }
             self.controls.set_read_timeout(Some(remaining))?;
             let mut chunk = [0; 4096];
@@ -137,13 +165,14 @@ fn next_control(control: &[u8]) -> Result<Option<(Route, usize)>, WebError> {
         return Ok(None);
     };
     let bytes = match route {
-        Route::Instance(InstanceControl::Heartbeat | InstanceControl::Stop) => {
-            Some(cef_ipc::INSTANCE_CONTROL_BYTES)
-        }
+        Route::Instance(
+            InstanceControl::Heartbeat | InstanceControl::Stop | InstanceControl::RestartGpu,
+        ) => Some(cef_ipc::INSTANCE_CONTROL_BYTES),
         Route::Instance(InstanceControl::Spectrum) => Some(crate::audio::SPECTRUM_CONTROL_BYTES),
         Route::Instance(InstanceControl::CreateView) => Some(cef_ipc::CREATE_VIEW_BYTES),
         Route::Instance(InstanceControl::CloseView) => Some(cef_ipc::CLOSE_VIEW_BYTES),
         Route::Instance(InstanceControl::SoundView) => Some(cef_ipc::SOUND_VIEW_BYTES),
+        Route::Instance(InstanceControl::FrameRate) => Some(cef_ipc::FRAME_RATE_BYTES),
         Route::View(_, kind) => cef_ipc::view_message_bytes(control, kind)?,
     };
     Ok(bytes

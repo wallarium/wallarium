@@ -224,6 +224,8 @@ fn window_json(start: &Snapshot, end: &Snapshot, outputs: &[OutputArg], window: 
                 "age_p50_ms": stats.production_age.quantile_ms(0.5),
                 "age_p99_ms": stats.production_age.quantile_ms(0.99),
                 "acquire_wait_mean_ms": stats.acquire_wait.mean_ms(),
+                "planned_frames": stats.planned_frames,
+                "planned_fps": planned_fps(&stats, *output),
                 "scanout_mean_ms": stats.scanout_interval.mean_ms(),
                 "scanout_p99_ms": stats.scanout_interval.quantile_ms(0.99),
                 "scanout_p999_ms": stats.scanout_interval.quantile_ms(0.999),
@@ -264,6 +266,29 @@ fn segment_json(start: &Snapshot, end: &Snapshot) -> Value {
             .iter()
             .zip(&start.displays)
             .map(|(end, start)| end.since(start).presents)
+            .collect::<Vec<_>>()
+    )
+}
+
+/// The rate at which the loop of `output` asked for its frames.
+fn planned_fps(stats: &SimStats, output: OutputArg) -> f64 {
+    f64::from(output.hz) * stats.planned_frames as f64 / stats.planned_refreshes.max(1) as f64
+}
+
+/// The pace of every display in each part of a hotplug window.
+fn segment_paces_json(start: &Snapshot, end: &Snapshot, outputs: &[OutputArg]) -> Value {
+    json!(
+        end.displays
+            .iter()
+            .zip(&start.displays)
+            .zip(outputs)
+            .map(|((end, start), output)| {
+                let stats = end.since(start);
+                json!({
+                    "planned_frames": stats.planned_frames,
+                    "planned_fps": planned_fps(&stats, *output),
+                })
+            })
             .collect::<Vec<_>>()
     )
 }
@@ -374,6 +399,7 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
                 std::thread::sleep(warmup);
                 let start = snapshot(&displays, true, &perf);
                 let mut segments = Vec::new();
+                let mut paces = Vec::new();
                 let end = if let Some(hotplug) = &hotplug {
                     // Thirds: before the join, while joined, after the leave.
                     std::thread::sleep(window / 3);
@@ -388,6 +414,11 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
                         segment_json(&start, &joined),
                         segment_json(&joined, &left),
                         segment_json(&left, &end),
+                    ];
+                    paces = vec![
+                        segment_paces_json(&start, &joined, &outputs),
+                        segment_paces_json(&joined, &left, &outputs),
+                        segment_paces_json(&left, &end, &outputs),
                     ];
                     end
                 } else {
@@ -407,6 +438,7 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
                 );
                 if !segments.is_empty() {
                     value["segments"] = json!(segments);
+                    value["segment_paces"] = json!(paces);
                 }
                 Ok(value)
             })?

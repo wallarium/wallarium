@@ -15,6 +15,7 @@ pub(super) fn empty_playback() -> (WebPlayback, WebPageId) {
     );
     let playback = WebPlayback {
         desktop: DesktopActivity::default(),
+        paint_rate: PaintRate::default(),
         diagnostics: Box::new(WebDiagnostics {
             started: Some(Instant::now()),
             ..WebDiagnostics::default()

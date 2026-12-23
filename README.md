@@ -209,8 +209,6 @@ the rest. linux-wallpaperengine opens black_clock faster, but costs more on near
 
 **Behind**
 
-- **Web pages never go above 60 fps in Wallarium**, by design. With the limit lifted, Waywallen sends 162 frames a second
-  for black_clock and Wallarium 40.
 - **black_clock appears later** than in linux-wallpaperengine: 1.0 s against 0.7 s.
 - **niri works slightly harder** with Wallarium than with Waywallen on Abstract Landscape: 4.2 % of a core against 3.5–3.9 %.
 
@@ -236,7 +234,7 @@ All numbers and the method: [docs/user/benchmarks.md](docs/user/benchmarks.md).
   learned the formats from: one command-line program that also runs on X11. It opens black_clock fastest and has no window,
   tray or service of its own.
 - **[Waywallen](https://github.com/waywallen/waywallen)** is a wallpaper manager with its own window and sources beyond Steam;
-  Wallpaper Engine support is a plugin. Choose it if you want web pages above 60 fps.
+  Wallpaper Engine support is a plugin.
 - **Wallarium** starts sooner than Waywallen and takes less memory than both, and comes with a picker, a tray, a service that
   restores your wallpapers, and power policies.
 

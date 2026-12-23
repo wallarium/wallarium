@@ -301,6 +301,8 @@ unsafe extern "C" fn context_created(
             // runs here, before registering a context for property invocation.
             let import_bridge_ready = super::import_image::install(api, &context_ref).is_ok();
             let activity_witness = super::activity_v8::install(&context_ref).ok();
+            retain::<cef_v8_handler_t>(root.other);
+            let _ = super::graphics_v8::install(api, &context_ref, root.other.cast());
             register_context(
                 browser,
                 Registration {
@@ -439,6 +441,10 @@ unsafe extern "C" fn register(
         // are borrowed for this call and one valid function is retained before return.
         unsafe {
             let _object_owner = Ref::owned(object);
+            if is_named(name, super::graphics_v8::REPORT) {
+                super::graphics_v8::report(&*(*this.cast::<Root<cef_v8_handler_t>>()).api);
+                return 1;
+            }
             // CEF transfers every argument element independently; the pointer array
             // storage itself is borrowed. Rejecting arity still releases all elements.
             if count != 1 || values.is_null() {
@@ -685,6 +691,22 @@ pub(super) unsafe fn message_list(
     unsafe { named_message_list(free_string, message, MESSAGE) }
 }
 
+/// # Safety
+/// `name` is null or a CEF string live for this call.
+unsafe fn is_named(name: *const cef_string_t, expected: &str) -> bool {
+    // SAFETY: a non-null CEF string holds `length` units at a non-null `str_`.
+    unsafe {
+        !name.is_null()
+            && (*name).length == expected.len()
+            && !(*name).str_.is_null()
+            && expected
+                .encode_utf16()
+                .eq(std::slice::from_raw_parts((*name).str_, (*name).length)
+                    .iter()
+                    .copied())
+    }
+}
+
 pub(super) unsafe fn named_message_list(
     free_string: unsafe extern "C" fn(cef_string_userfree_utf16_t),
     message: *mut cef_process_message_t,
@@ -697,13 +719,7 @@ pub(super) unsafe fn named_message_list(
         if name.is_null() {
             return None;
         }
-        let matches = (*name).length == expected.len()
-            && !(*name).str_.is_null()
-            && expected
-                .encode_utf16()
-                .eq(std::slice::from_raw_parts((*name).str_, (*name).length)
-                    .iter()
-                    .copied());
+        let matches = is_named(name, expected);
         free_string(name);
         if !matches {
             return None;

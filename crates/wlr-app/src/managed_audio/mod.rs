@@ -100,18 +100,8 @@ const MAX_OUTPUT_LEAD: Duration = Duration::from_millis(150);
 /// The native stream starts once one whole lead is accepted (start by fill),
 /// not after the 100 ms source prefix.
 const START_FRAMES: u64 = MAX_OUTPUT_LEAD.as_millis() as u64 * RATE / 1_000;
-/// Conservative PipeWire graph quantum: the default `clock.max-quantum`.
-/// The pulse protocol does not expose the actual quantum (decision `audio/buffer-request-prebuf-tlength`).
-const SERVER_QUANTUM_FRAMES: u32 = 2_048;
-/// Native request of the managed output: the server starts (and restarts after
-/// an underrun) only with two quanta buffered, and its target holds them plus
-/// one request. PipeWire splits an adjusted target into node latency and
-/// buffer: buffer = (target + 2 x minreq) / 2 = 4576 frames >= prebuf + minreq.
-const NATIVE_BUFFER: wlr_audio::BufferRequest = wlr_audio::BufferRequest {
-    target_frames: 4 * SERVER_QUANTUM_FRAMES,
-    prebuf_frames: 2 * SERVER_QUANTUM_FRAMES,
-    min_request_frames: BLOCK as u32,
-};
+/// Native request of the managed output.
+const NATIVE_BUFFER: wlr_audio::BufferRequest = wlr_audio::BufferRequest::CONTINUOUS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SourceKey {

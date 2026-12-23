@@ -350,25 +350,35 @@ fn exact_cap_is_an_upper_bound_on_an_idle_compositor() {
     }
 }
 
-/// Without presentation feedback the loop wakes twice a frame: for the callback
-/// and for the frame, which also requests the next callback or falls on its
-/// answer. Only a late loop takes a third wakeup.
+/// Without presentation feedback a frame at every refresh takes one wakeup, its
+/// callback. A cap below the refresh takes two: for the callback and for the
+/// frame, which also requests the next callback or falls on its answer. Only a
+/// late loop takes one more. The frames come at the rate meanwhile.
 #[test]
 fn a_cap_without_feedback_takes_few_wakeups_a_frame() {
-    for refresh_mhz in [120_000, 144_000] {
+    for (refresh_mhz, fps, wakeups) in [
+        (120_000, 180, 1.0),
+        (60_000, 60, 1.0),
+        (120_000, 60, 2.0),
+        (144_000, 60, 2.0),
+    ] {
         for work in [300, 1_000, 3_000].map(Duration::from_micros) {
             let timer = Callbacks::Timer {
                 delay: Duration::from_micros(1600),
                 extra: Duration::ZERO,
                 work,
             };
-            let run = simulate(refresh_mhz, 60, FpsMode::Cap, None, timer, 10);
+            let run = simulate(refresh_mhz, fps, FpsMode::Cap, None, timer, 10);
+            let label = format!("{refresh_mhz} mHz cap {fps}, work {work:?}");
             let per_frame = run.wakeups as f64 / run.shown.len() as f64;
-            eprintln!("{refresh_mhz} mHz cap 60, work {work:?}: {per_frame:.3} wakeups a frame");
+            eprintln!("{label}: {per_frame:.3} wakeups a frame");
             assert!(
-                per_frame <= 2.05,
-                "{refresh_mhz} mHz cap 60, work {work:?}: {per_frame:.3} wakeups a frame"
+                per_frame <= wakeups + 0.05,
+                "{label}: {per_frame:.3} wakeups a frame"
             );
+            let expected = (f64::from(refresh_mhz) / 1000.0).min(f64::from(fps));
+            let rate = run.fps();
+            assert!(rate >= expected * 0.99, "{label}: {rate:.2} fps");
         }
     }
 }

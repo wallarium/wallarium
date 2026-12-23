@@ -229,8 +229,7 @@ pub fn dependencies_of(entry: &CatalogEntry, entries: &[CatalogEntry]) -> Vec<De
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{frame_ceiling, test_support::TempDir};
-    use wlr_control::protocol::WEB_MAX_FPS;
+    use crate::test_support::TempDir;
 
     fn project(root: &Path, name: &str, json: &str) -> PathBuf {
         let dir = root.join(name);
@@ -323,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_frame_rate_ceiling_depends_on_its_installed_base() {
+    fn preset_engine_kind_is_its_installed_base() {
         let root = TempDir::new();
         let workshop = root.path().join("431960");
         project(&workshop, "555", r#"{"title":"Web Base","type":"web"}"#);
@@ -358,16 +357,12 @@ mod tests {
 
         let web = engine_kind_by_title("Web Preset");
         assert_eq!(web, ProjectType::Web);
-        assert_eq!(frame_ceiling::max_fps(web), Some(WEB_MAX_FPS));
-        assert!(!frame_ceiling::note(web).is_empty());
 
         let scene = engine_kind_by_title("Scene Preset");
         assert_eq!(scene, ProjectType::Scene);
-        assert_eq!(frame_ceiling::max_fps(scene), None);
 
         let orphan = engine_kind_by_title("Orphan");
         assert_eq!(orphan, ProjectType::Preset);
-        assert_eq!(frame_ceiling::max_fps(orphan), None);
     }
 
     #[test]

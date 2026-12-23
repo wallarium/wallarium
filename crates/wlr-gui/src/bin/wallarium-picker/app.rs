@@ -32,7 +32,6 @@ use wlr_gui::{
         steam::{Source, SourceKind, SteamLibraries},
     },
     errors::{self, ErrorKey},
-    frame_ceiling,
     i18n::{self, LanguageChoice},
     inflight::{Gate, Start},
     instance::{Launch, Page},
@@ -1787,7 +1786,6 @@ impl App {
                 details.project == entry.dir
                     && matches!(details.inspection, EffectiveInspect::Loading(_))
             });
-        let engine_kind = scan::engine_kind(entry, &self.entries);
         let details = DetailsData {
             has: true,
             title: entry.meta.title.as_str().into(),
@@ -1819,8 +1817,6 @@ impl App {
                 .map(|o| o.join(", "))
                 .unwrap_or_default()
                 .into(),
-            fps_note: frame_ceiling::note(engine_kind).into(),
-            fps_details: frame_ceiling::details(engine_kind).into(),
         };
         let targets = self.property_targets();
         let assignments: Vec<_> = self
