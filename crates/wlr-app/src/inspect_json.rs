@@ -192,17 +192,9 @@ fn analyse(
             audio: Support::Supported {},
             audio_reactive: audio_reactive(resolved, assets),
             pointer,
-            // The static reasons are `SeparateReason` codes (decision
-            // `protocol/v2-without-groups`): the kind, and content that
-            // reads the pointer exclusively.
-            shared: match crate::config::shared::shared_compatibility(resolved).and_then(|()| {
-                pointer_use
-                    .ok()
-                    .and_then(|pointer_use| {
-                        crate::config::shared::pointer_refusal(pointer_use, true)
-                    })
-                    .map_or(Ok(()), Err)
-            }) {
+            // The reasons are `SeparateReason` codes (decision
+            // `protocol/v2-without-groups`).
+            shared: match crate::config::shared::content_shareable(resolved, true, || pointer_use) {
                 Ok(()) => SharedSupport::Supported {},
                 Err(refusal) => SharedSupport::Unsupported {
                     code: refusal.code.to_owned(),

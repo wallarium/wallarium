@@ -8755,7 +8755,8 @@ fn audio_reactivity_of_an_assignment_reads_its_project() {
     .unwrap();
     fs::write(
         root.join("scene.json"),
-        br#"{"objects":[{"particle":"particles/bars.json"}]}"#,
+        br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},
+            "objects":[{"particle":"particles/bars.json"}]}"#,
     )
     .unwrap();
     fs::write(

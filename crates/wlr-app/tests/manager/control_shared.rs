@@ -119,6 +119,9 @@ fn status(client: &Client) -> Status {
 fn inspect_offers_shared_for_a_scene_with_live_scenescript() {
     let mut fixture = Fixture::new();
     let scripted = super::install_flow::scripted_scene(&fixture, "scripted");
+    let models = scripted.project.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("sq.json"), b"{}").unwrap();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let Reply::Inspect(inspect) = harness
         .client()

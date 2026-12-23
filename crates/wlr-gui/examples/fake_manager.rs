@@ -2149,7 +2149,7 @@ fn inspect(project: &Path) -> Result<Inspect, ErrorBody> {
                     reason: "this wallpaper does not read pointer input".into(),
                 },
             },
-            // Mirrors the manager's static Shared check (`shared_compatibility`).
+            // Mirrors the manager's static Shared check (`content_shareable`).
             shared: match kind {
                 ProjectKind::Scene | ProjectKind::Video => SharedSupport::Supported {},
                 ProjectKind::Web => SharedSupport::Unsupported {

@@ -337,16 +337,13 @@ impl std::fmt::Display for SharedRefusal {
 
 impl std::error::Error for SharedRefusal {}
 
-/// The static (pre-preparation) part of Shared admission: the one place that
-/// decides which project kinds can run in a Shared process. The topology plan
-/// ([`SharedConfig::plan`]) and `inspect` (`capabilities.shared`) use this check.
-/// The plan also checks the assignments and compares their recipes.
+/// The project kinds that can run in a Shared process.
 /// A Shared process runs one live SceneScript worker for its source (decision
 /// `shared/live-scenescript-in-shared`). What is known only after the source
 /// is prepared (output-local uniforms) is checked by `PreparedSource::new`:
 /// the outputs then run separately and the refusal is cached (decision
 /// `shared/refusal-cache`).
-pub(crate) fn shared_compatibility(source: &ResolvedProject) -> Result<(), SharedRefusal> {
+fn shared_compatibility(source: &ResolvedProject) -> Result<(), SharedRefusal> {
     match source.project().kind() {
         // Video: one decoder, media clock and sound for every output; each
         // output fills its own extent like an independent Video (decision `video/shared-group-single-decoder`).
@@ -368,14 +365,28 @@ fn grouped_imports(
     assignment: &Assignment,
     source: &ResolvedProject,
 ) -> Result<BTreeMap<String, (u64, u64)>> {
-    shared_compatibility(source)?;
+    let imports = shareable_imports(source)?;
+    web_settings_fit(assignment, source)?;
+    Ok(imports)
+}
+
+/// Browser settings belong to a Web wallpaper only.
+fn web_settings_fit(
+    assignment: &Assignment,
+    source: &ResolvedProject,
+) -> std::result::Result<(), SharedRefusal> {
     if assignment.web.is_some() && source.project().kind() != ProjectKind::Web {
         return Err(SharedRefusal {
             code: "unsupported-kind",
             reason: "Shared groups forbid Web backend settings on another wallpaper kind".into(),
-        }
-        .into());
+        });
     }
+    Ok(())
+}
+
+/// The import closure of content that can run in a Shared process.
+fn shareable_imports(source: &ResolvedProject) -> Result<BTreeMap<String, (u64, u64)>> {
+    shared_compatibility(source)?;
     import_closure(source)
 }
 
@@ -418,14 +429,27 @@ pub(crate) fn shareable(
     })
 }
 
-/// Checks Shared admission, calling `pointer_use` once the imports pass validation.
+/// [`shareable`] with the pointer analysis given by the caller.
 pub(crate) fn shareable_with(
     assignment: &Assignment,
     source: &ResolvedProject,
     global_pointer: bool,
     pointer_use: impl FnOnce() -> Result<PointerUse>,
 ) -> std::result::Result<(), SharedRefusal> {
-    grouped_imports(assignment, source).map_err(|error| {
+    web_settings_fit(assignment, source)?;
+    let enabled = crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer);
+    content_shareable(source, enabled, pointer_use)
+}
+
+/// Whether the content of `source` can run in a Shared process while pointer input is on or off
+/// (`pointer_enabled`), as far as that is known before the source is prepared. The topology plan
+/// ([`shareable_with`]) and `inspect` (`capabilities.shared`, with the input on) both ask here.
+pub(crate) fn content_shareable(
+    source: &ResolvedProject,
+    pointer_enabled: bool,
+    pointer_use: impl FnOnce() -> Result<PointerUse>,
+) -> std::result::Result<(), SharedRefusal> {
+    shareable_imports(source).map_err(|error| {
         error
             .downcast_ref::<SharedRefusal>()
             .cloned()
@@ -435,11 +459,7 @@ pub(crate) fn shareable_with(
             })
     })?;
     match pointer_use() {
-        Ok(pointer_use) => pointer_refusal(
-            pointer_use,
-            crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer),
-        )
-        .map_or(Ok(()), Err),
+        Ok(pointer_use) => pointer_refusal(pointer_use, pointer_enabled).map_or(Ok(()), Err),
         Err(error) => Err(SharedRefusal {
             code: "unsupported-kind",
             reason: format!("the scene cannot be read: {error}"),

@@ -28,7 +28,11 @@ impl Fixture {
     fn scene(objects: Value) -> Self {
         let fixture = Self::new(json!({"type":"scene","file":"scene.json",
             "general":{"properties":{"bars":{"type":"bool","value":false}}}}));
-        fixture.json("scene.json", &json!({"objects": objects}));
+        fixture.json(
+            "scene.json",
+            &json!({"general": {"orthogonalprojection": {"width": 8, "height": 8}},
+            "objects": objects}),
+        );
         fixture
     }
 
