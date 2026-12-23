@@ -633,28 +633,27 @@ fn a_refused_or_overdue_park_stops_the_process() {
     }
 }
 
-/// The set keeps [`PER_OUTPUT`] per output and [`TOTAL`] in all, evicting
-/// the process shown longest ago; its root ends and its scope goes.
+/// The set keeps as many as the setting says on all outputs together, one
+/// output alone included, evicting the process shown longest ago; its root
+/// ends and its scope goes.
 #[test]
-fn the_set_evicts_the_oldest_beyond_its_limits() {
+fn the_set_evicts_the_oldest_beyond_its_limit() {
+    let keep = Recent::default().keep as usize;
     let mut fixture = fixture();
     let mut pids = Vec::new();
-    for index in 0..=PER_OUTPUT {
+    for index in 0..keep {
         let assignment = scene(&fixture, "A", &format!("a{index}"));
         pids.push(park_direct(&mut fixture, &assignment, 0));
     }
-    assert_eq!(parked_pids(&fixture.server.recovery), pids[1..]);
+    assert_eq!(parked_pids(&fixture.server.recovery), pids, "all of A");
     drop(take_journal());
-    // Five of A, then one each of other outputs: the ninth evicts the
-    // oldest of all, A's.
-    let others = ["B", "C", "D", "E"];
-    for output in others {
-        let assignment = scene(&fixture, output, "other");
-        pids.push(park_direct(&mut fixture, &assignment, 0));
-    }
-    let held = parked_pids(&fixture.server.recovery);
-    assert_eq!(held.len(), TOTAL);
-    assert_eq!(held, pids[2..], "the oldest went first");
+    let other = scene(&fixture, "B", "other");
+    pids.push(park_direct(&mut fixture, &other, 0));
+    assert_eq!(
+        parked_pids(&fixture.server.recovery),
+        pids[1..],
+        "the oldest went first"
+    );
     assert!(
         take_journal()
             .iter()
@@ -709,18 +708,19 @@ fn the_activity_window_evicts_all() {
     let now = Instant::now();
     let first = scene(&fixture, "A", "first");
     park_direct(&mut fixture, &first, 0);
-    let later = now + ACTIVITY_WINDOW / 2;
+    let window = Duration::from_secs(Recent::default().for_s.into());
+    let later = now + window / 2;
     fixture.server.recovery.output_switched(later);
     assert_eq!(
         fixture.server.recovery.parked_deadline(),
-        Some(later + ACTIVITY_WINDOW)
+        Some(later + window)
     );
     fixture
         .server
         .recovery
-        .poll_parked(later + ACTIVITY_WINDOW - Duration::from_millis(1));
+        .poll_parked(later + window - Duration::from_millis(1));
     assert_eq!(fixture.server.recovery.parked.parked.len(), 1);
-    fixture.server.recovery.poll_parked(later + ACTIVITY_WINDOW);
+    fixture.server.recovery.poll_parked(later + window);
     assert!(fixture.server.recovery.parked.parked.is_empty());
     assert_eq!(fixture.server.recovery.parked_deadline(), None);
     poll_until(&mut fixture, settled);
@@ -863,26 +863,58 @@ fn a_key_serves_what_the_process_fixed_at_launch() {
     assert!(!taking.serves(&first, &off), "pointer policy changed");
 }
 
-/// Changed manager settings evict every parked process.
+/// Changed settings keep the parked processes that still fit: a smaller
+/// number evicts the ones shown longest ago, 0 all and parks no more.
 #[test]
-fn settings_evict_every_parked_process() {
-    use wlr_control::protocol::{ManagerSettings, Request};
+fn settings_keep_the_parked_processes_that_fit() {
+    use wlr_control::protocol::{ManagerSettings, RecentWallpapers, Request};
     let mut fixture = fixture();
-    let first = scene(&fixture, "A", "first");
-    park_direct(&mut fixture, &first, 0);
+    let mut pids = Vec::new();
+    for output in ["A", "B", "C"] {
+        let shown = scene(&fixture, output, "shown");
+        fixture.server.desired.insert(output.into(), shown);
+        fixture.server.enabled.insert(output.into());
+        let recent = scene(&fixture, output, "recent");
+        pids.push(park_direct(&mut fixture, &recent, 0));
+    }
+    let mut set = |keep: Option<u32>, for_s: Option<u32>| {
+        crate::manager_runtime::tests::run_accepted(
+            &mut fixture.server,
+            Request::SetSettings {
+                manager: ManagerSettings {
+                    pointer: Some(false),
+                    recent: Some(RecentWallpapers { keep, for_s }),
+                    ..ManagerSettings::default()
+                },
+            },
+        )
+        .unwrap();
+        fixture.server.keep_parked();
+        parked_pids(&fixture.server.recovery)
+    };
+    assert_eq!(set(None, None), pids, "another setting changed");
+    assert_eq!(set(Some(2), None), pids[1..]);
+    assert_eq!(set(Some(32), Some(3600)), pids[1..]);
+    let switched = fixture.server.recovery.parked.switched.unwrap();
+    assert_eq!(
+        fixture.server.recovery.parked_deadline(),
+        Some(switched + Duration::from_secs(3600))
+    );
     drop(take_journal());
-    crate::manager_runtime::tests::run_accepted(
-        &mut fixture.server,
-        Request::SetSettings {
-            manager: ManagerSettings::default(),
-        },
-    )
-    .unwrap();
+    let mut set = |keep| {
+        fixture.server.recovery.keep_recent(Recent {
+            keep,
+            ..Recent::default()
+        });
+        fixture.server.recovery.parking_open()
+    };
+    assert!(!set(0));
+    assert!(set(1));
     assert!(fixture.server.recovery.parked.parked.is_empty());
     assert!(
         take_journal()
             .iter()
-            .any(|line| line.contains("evicted: manager settings changed"))
+            .any(|line| line.contains("evicted: the setting keeps fewer"))
     );
     poll_until(&mut fixture, settled);
 }

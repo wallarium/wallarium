@@ -1116,9 +1116,10 @@ fn cli_set_assignment_takes_a_map_and_a_precondition() {
 }
 
 /// `set-settings` replaces the complete settings section from a file, and
-/// `--shared-processes` changes only that one setting.
+/// options of its own change only their settings. A number out of range is
+/// refused and changes nothing.
 #[test]
-fn cli_set_settings_changes_shared_processes_and_keeps_the_rest() {
+fn cli_set_settings_changes_single_settings_and_keeps_the_rest() {
     let mut fixture = Fixture::new();
     fixture.serve();
     let config = write_json(
@@ -1141,11 +1142,29 @@ fn cli_set_settings_changes_shared_processes_and_keeps_the_rest() {
     let off = cli(
         &fixture,
         "set-settings",
-        &["--shared-processes".as_ref(), "false".as_ref()],
+        &[
+            "--shared-processes".as_ref(),
+            "false".as_ref(),
+            "--keep-recent-for".as_ref(),
+            "3600".as_ref(),
+        ],
     );
     assert!(off.status.success(), "{off:?}");
+    for (count, accepted) in [("12", true), ("33", false)] {
+        let set = cli(
+            &fixture,
+            "set-settings",
+            &["--keep-recent".as_ref(), count.as_ref()],
+        );
+        assert_eq!(set.status.success(), accepted, "{set:?}");
+    }
     let settings = fixture.status()["settings"].clone();
     assert_eq!(settings["shared_processes"], false, "{settings}");
+    assert_eq!(
+        settings["recent"],
+        serde_json::json!({"keep":12,"for_s":3600}),
+        "{settings}"
+    );
     assert_eq!(
         settings["power"]["battery"]["mode"], "pause",
         "the other settings stay: {settings}"
@@ -1170,7 +1189,7 @@ fn cli_refuses_malformed_protocol_2_forms_before_sending() {
     );
     let settings = write_json(&fixture, "settings.json", &serde_json::json!({}));
     let output: &std::ffi::OsStr = "--output".as_ref();
-    let cases: [(&str, Vec<&std::ffi::OsStr>, &str); 7] = [
+    let cases: [(&str, Vec<&std::ffi::OsStr>, &str); 9] = [
         (
             "stop",
             vec![output, "A".as_ref(), output, "A".as_ref()],
@@ -1185,7 +1204,7 @@ fn cli_refuses_malformed_protocol_2_forms_before_sending() {
         (
             "set-settings",
             vec![],
-            "either --config FILE or --shared-processes",
+            "either --config FILE or some of --shared-processes",
         ),
         (
             "set-settings",
@@ -1195,12 +1214,22 @@ fn cli_refuses_malformed_protocol_2_forms_before_sending() {
                 "--shared-processes".as_ref(),
                 "true".as_ref(),
             ],
-            "either --config FILE or --shared-processes",
+            "either --config FILE or some of --shared-processes",
         ),
         (
             "set-settings",
             vec!["--shared-processes".as_ref(), "yes".as_ref()],
             "takes true or false",
+        ),
+        (
+            "set-settings",
+            vec!["--keep-recent".as_ref(), "many".as_ref()],
+            "--keep-recent takes a whole number",
+        ),
+        (
+            "stop",
+            vec!["--keep-recent".as_ref(), "4".as_ref()],
+            "--keep-recent is only valid with set-settings",
         ),
         (
             "set-assignment",

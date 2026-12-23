@@ -413,6 +413,41 @@ impl ManagerAudio {
     }
 }
 
+/// Recently shown wallpapers kept ready in `manager.recent` (decision
+/// `manager/recent-wallpapers-setting`): how many processes stay without a
+/// surface after a change, and for how long after the last change. The
+/// memory bounds of the manager hold whatever is set here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RecentWallpapers {
+    /// Wallpapers kept in all, on every monitor together; 0 keeps none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<u32>,
+    /// Seconds after the last change until all of them go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_s: Option<u32>,
+}
+
+impl RecentWallpapers {
+    /// `keep` when the key is absent: one wallpaper per workspace on eight.
+    pub const DEFAULT_KEEP: u32 = 8;
+    /// Values `keep` accepts.
+    pub const KEEP_RANGE: std::ops::RangeInclusive<u32> = 0..=32;
+    /// `for_s` when the key is absent.
+    pub const DEFAULT_FOR_S: u32 = 600;
+    /// Values `for_s` accepts: a minute to a day.
+    pub const FOR_S_RANGE: std::ops::RangeInclusive<u32> = 60..=86_400;
+
+    /// `keep`, or its default when absent.
+    pub fn keep_or_default(&self) -> u32 {
+        self.keep.unwrap_or(Self::DEFAULT_KEEP)
+    }
+
+    /// `for_s`, or its default when absent.
+    pub fn for_s_or_default(&self) -> u32 {
+        self.for_s.unwrap_or(Self::DEFAULT_FOR_S)
+    }
+}
+
 /// The top-level `manager` section of a desired state: machine-wide settings.
 ///
 /// In `apply`, an absent section leaves the manager's settings unchanged; a
@@ -440,6 +475,9 @@ pub struct ManagerSettings {
     /// Machine-wide audio settings (decision `audio/audio-duck-others`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<ManagerAudio>,
+    /// Recently shown wallpapers kept ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<RecentWallpapers>,
 }
 
 impl ManagerSettings {

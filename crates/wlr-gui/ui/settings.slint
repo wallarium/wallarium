@@ -422,6 +422,21 @@ export component SettingsPage inherits Rectangle {
                                 toggled(on) => { Backend.pointer-enabled-changed(on); }
                             }
                         }
+                        Divider { }
+                        // `manager.recent.keep` (decision `manager/recent-wallpapers-setting`).
+                        recent := Row {
+                            label: @tr("Recent wallpapers kept ready");
+                            hint: @tr("Switching back to one of them is almost instant, for example with a wallpaper per workspace. Each keeps its memory and video memory for a while after the last change; when memory runs short, fewer are kept. 0 keeps none.");
+                            Segmented {
+                                width: 260px * max(1, Theme.font-scale);
+                                y: (parent.height - self.height) / 2;
+                                accessible-label: recent.label;
+                                enabled: root.power-editable;
+                                options: Backend.recent-choices;
+                                current <=> Backend.recent-choice;
+                                changed(i) => { Backend.recent-chosen(i); }
+                            }
+                        }
                     }
                 }
 

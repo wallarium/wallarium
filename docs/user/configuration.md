@@ -105,6 +105,29 @@ S="$XDG_RUNTIME_DIR/wallarium/store"
 wallarium manager set-settings --state-dir "$S" --config settings.json
 ```
 
+## Recent wallpapers
+
+After a change on a monitor the previous wallpaper stays loaded for a while without being shown, so
+switching back to it is almost instant. This helps most with a wallpaper per workspace.
+
+Wallarium keeps the 8 most recent wallpapers, on all monitors together, for 10 minutes after the
+last change. Change the number in Settings, Performance, **Recent wallpapers kept ready**, or from
+the command line, where you can also change the time:
+
+```sh
+wallarium manager set-settings --state-dir "$S" --keep-recent 16
+wallarium manager set-settings --state-dir "$S" --keep-recent-for 7200
+```
+
+The number goes from 0 (keep none) to 32 and the time from 60 to 86400 seconds. For one wallpaper
+per workspace you need one less than you have workspaces.
+
+Every kept wallpaper holds its memory and video memory. The setting does not switch the memory
+limits off: together they take at most a quarter of your RAM and 3 GiB of video memory, and none is
+added while free memory is low. With heavy wallpapers fewer than you asked for may stay.
+`wallarium manager status` lists the kept ones under `parked`. Web wallpapers are not kept, nor are
+videos that are decoded in hardware or play their own sound.
+
 ## Shared process
 
 When several monitors show the same wallpaper with the same settings, the service draws it once and

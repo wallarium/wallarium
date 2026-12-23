@@ -262,6 +262,9 @@ export global Backend {
     // «One process for identical wallpapers» (`manager.shared_processes`).
     in property <bool> shared-processes: true;
     in property <bool> pointer-enabled: true; // manager.pointer
+    // `manager.recent.keep`: the numbers offered, the saved one among them.
+    in property <[string]> recent-choices;
+    in-out property <int> recent-choice: -1;
     in property <MonitorData> monitor;
     in property <bool> monitor-has-assignment: false;
     in property <string> monitor-wallpaper-dir;
@@ -439,6 +442,7 @@ export global Backend {
     callback forget-cancelled();
     callback shared-processes-changed(bool);
     callback pointer-enabled-changed(bool);
+    callback recent-chosen(int);
     callback pause-all(bool);
     callback stop-all();
     // `recover` without an output: every failed output.

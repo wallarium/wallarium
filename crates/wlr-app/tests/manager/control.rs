@@ -1001,6 +1001,7 @@ fn apply_carries_power_policies_and_the_manager_section() {
         shared_processes: None,
         pointer: None,
         audio: None,
+        recent: None,
     };
     let stored_idle = StoredManagerPower {
         idle: Action::Pause,
@@ -1060,6 +1061,7 @@ fn apply_carries_power_policies_and_the_manager_section() {
         shared_processes: None,
         pointer: None,
         audio: None,
+        recent: None,
     });
     let (status, stored) = run(StoredManagerPower::default(), Some(idle.clone()), true);
     assert_eq!(Some(status.settings.clone()), Some(idle.clone()));
@@ -1110,6 +1112,7 @@ fn set_settings_commits_on_accept_without_assignments_or_a_transaction() {
         shared_processes: None,
         pointer: None,
         audio: None,
+        recent: None,
     };
     let stored_idle = StoredManagerPower {
         idle: Action::Pause,
