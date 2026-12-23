@@ -313,14 +313,6 @@ mod tests {
 
     fn normalized_image() -> SceneImage {
         let mut layer = authored::tests::local_image();
-        let ImageSource::TextureWithInfo { image, copy } = layer.source else {
-            panic!("fixture has source COPY metadata")
-        };
-        layer.source = ImageSource::Texture(wlr_content::DecodedImage {
-            width: image.width,
-            height: image.height,
-            rgba: image.bytes,
-        });
         let [
             ImageEffect::AuthoredPass(first),
             ImageEffect::AuthoredPass(second),
@@ -328,7 +320,6 @@ mod tests {
         else {
             panic!("fixture has two authored effects")
         };
-        first.source_copy = Some(copy);
         first.output_extent = [7, 3];
         let PassTexture::LocalTarget { extent, .. } = second.textures.get_mut(&1).unwrap() else {
             panic!("fixture has a named input")
@@ -632,6 +623,15 @@ mod tests {
         assert_eq!(plan.output(3), None, "Pulse reads a native output");
         assert_eq!(plan.native_saved, 0);
 
+        let ImageSource::TextureWithInfo { image: level, .. } = &image.source else {
+            unreachable!("fixture has source COPY metadata")
+        };
+        let raster = wlr_content::DecodedImage {
+            width: level.width,
+            height: level.height,
+            rgba: level.bytes.clone(),
+        };
+        image.source = ImageSource::Texture(raster);
         image.effects = vec![pulse()];
         assert!(
             Plan::new(&image, authored::initial_copy(&image).unwrap())

@@ -321,7 +321,7 @@ fn verify_scene(case: Case, scene: &Scene) -> Result<(), String> {
     {
         return Err("public scene clear/object/deferred blend mismatch".into());
     }
-    if p.context != PassContext::Base || p.output_extent != [2, 2] || p.source_copy.is_some() {
+    if p.context != PassContext::Base || p.output_extent != [2, 2] {
         return Err("base context/extent/copy changed".into());
     }
     if field(p, "g_Color4")? != COLOR4 {
@@ -430,7 +430,6 @@ fn verify_scene(case: Case, scene: &Scene) -> Result<(), String> {
     if let Some(ImageEffect::AuthoredPass(observer)) = scene.images[0].effects.first() {
         if observer.context != PassContext::Effect
             || observer.output_extent != [2, 2]
-            || observer.source_copy.is_some()
             || observer.textures.len() != 1
         {
             return Err("observer changed pass route".into());

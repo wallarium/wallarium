@@ -31,6 +31,13 @@ fn nearest_clamp(sampling: TextureSampling) {
     );
 }
 
+fn source_copy(scene: &Scene, image: usize) -> &wlr_content::SourceCopy {
+    let wlr_content::ImageSource::TextureWithInfo { copy, .. } = &scene.images[image].source else {
+        panic!("the layer source owns its copy metadata")
+    };
+    copy
+}
+
 fn passes(scene: &Scene, image: usize) -> Vec<&AuthoredPass> {
     scene.images[image]
         .effects
@@ -313,15 +320,6 @@ fn public_loader_prepares_versions_input_metadata_sourcecopy_and_scopes() -> Res
         for image in 0..scene.images.len() {
             let draws = passes(&scene, image);
             assert_eq!(draws.len(), case.draw_count(), "{} drawcount", case.label);
-            assert_eq!(
-                draws
-                    .iter()
-                    .filter(|draw| draw.source_copy.is_some())
-                    .count(),
-                1,
-                "{} normalization count",
-                case.label
-            );
             for draw in &draws {
                 if let PassContext::LocalEffect(local) = draw.context {
                     assert_eq!(local.output().unwrap().version, local.draw + 1);
@@ -410,7 +408,7 @@ fn public_loader_prepares_versions_input_metadata_sourcecopy_and_scopes() -> Res
                 kind,
                 controls::Kind::Padded | controls::Kind::WrongRepeatedCrop
             ) {
-                let copy = draws[0].source_copy.as_ref().unwrap();
+                let copy = source_copy(&scene, image);
                 assert_eq!(copy.info.storage, [4, 2]);
                 assert_eq!(copy.info.logical, [2, 2]);
                 assert_eq!(draws[0].output_extent, [1, 1]);
@@ -422,8 +420,7 @@ fn public_loader_prepares_versions_input_metadata_sourcecopy_and_scopes() -> Res
                 controls::Kind::ReducedThenOrdinary | controls::Kind::ReducedThenLocal
             ) {
                 assert_eq!(draws[0].output_extent, [2, 2]);
-                assert_eq!(draws[0].source_copy.as_ref().unwrap().info.logical, [4, 4]);
-                assert!(draws[1].source_copy.is_none());
+                assert_eq!(source_copy(&scene, image).info.logical, [4, 4]);
                 assert_eq!(resolution(draws[1], 0), [2.; 4]);
                 if kind == controls::Kind::ReducedThenLocal {
                     let PassContext::LocalEffect(second) = draws[1].context else {

@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use wlr_content::{
     AuthoredPass, BlendMode, HostUniform, ImageEffect, ImageLayerState, ImageSource,
     LayerOutputRead, PassContext, PreparedUniform, RawImage, RawImageSource, Scene, SceneImage,
-    ScriptOwner, ScriptedUniform, TextureAddress, TextureFilter, TextureSampling, Tint,
+    ScriptOwner, ScriptedUniform, SourceCopy, TexelLayout, TextureAddress, TextureFilter,
+    TextureInfo, TextureSampling, Tint,
     shader::{
         compiler,
         model::{CompilerRoute, Stage, UniformBlock, UniformField, ValueType},
@@ -123,21 +124,9 @@ fn draw(output: usize, input: usize) -> (usize, Reads) {
 }
 
 #[test]
-fn text_copy_and_both_static_blurs_are_cacheable_with_shared_scratch() {
-    let mut text = authored::tests::local_image();
-    let ImageSource::TextureWithInfo { image, copy } = text.source else {
-        unreachable!()
-    };
-    text.source = ImageSource::Texture(DecodedImage {
-        width: image.width,
-        height: image.height,
-        rgba: image.bytes,
-    });
-    let ImageEffect::AuthoredPass(first_blur) = &mut text.effects[0] else {
-        unreachable!()
-    };
-    first_blur.source_copy = Some(copy);
-    let plan = authored::ImagePlan::new(&text, false, false).unwrap();
+fn copy_and_both_static_blurs_are_cacheable_with_shared_scratch() {
+    let layer = authored::tests::local_image();
+    let plan = authored::ImagePlan::new(&layer, false, false).unwrap();
     assert!(matches!(
         plan.source,
         Some(authored::SourcePath::Normalize {
@@ -631,9 +620,9 @@ fn cached_tint_pixels_revisions_and_history_match_uncached_two_output_production
             assert_eq!(
                 stats.effect_passes,
                 if is_cached && (step == 1 || step == 2) {
-                    6
+                    4
                 } else {
-                    8
+                    6
                 }
             );
             for (output, size) in [(&small, [4, 2]), (&large, [8, 4])] {
@@ -711,25 +700,35 @@ fn synthetic_draw(pass: &mut AuthoredPass, body: &str, uniform: Option<(&str, Va
     pass.geometry.bytes = bytemuck::cast_slice(&vertices).to_vec();
 }
 
-const TEXT_STORAGE: [u32; 2] = [8, 4];
 const TEXT_EXTENT: [u32; 2] = [7, 3];
 
 fn text_canvas(ink_at: [usize; 2], ink: [u8; 4]) -> DecodedImage {
-    let [width, height] = TEXT_STORAGE;
-    let [logical_width, logical_height] = TEXT_EXTENT;
-    // Bright padding makes accidental reads past the logical extent visible.
-    let mut pixels = vec![[255; 4]; (width * height) as usize];
-    for row in pixels
-        .chunks_exact_mut(width as usize)
-        .take(logical_height as usize)
-    {
-        row[..logical_width as usize].fill([0, 0, 0, 255]);
-    }
+    let [width, height] = TEXT_EXTENT;
+    let mut pixels = vec![[0, 0, 0, 255]; (width * height) as usize];
     pixels[ink_at[1] * width as usize + ink_at[0]] = ink;
     DecodedImage {
         width,
         height,
         rgba: pixels.into_iter().flatten().collect(),
+    }
+}
+
+/// The source the loader builds for text with effects: a raster whose logical
+/// extent is its storage.
+fn text_source(raster: DecodedImage, sampling: TextureSampling) -> ImageSource {
+    let extent = [raster.width, raster.height];
+    ImageSource::TextureWithInfo {
+        image: raster.into(),
+        copy: SourceCopy {
+            texels: TexelLayout::Rgba8,
+            info: TextureInfo {
+                storage: extent,
+                logical: extent,
+                flags: 3,
+                sampling,
+                mip_extents: vec![extent],
+            },
+        },
     }
 }
 
@@ -756,14 +755,8 @@ fn blur_121(input: &[[u8; 4]], [dx, dy]: [usize; 2], gain: f32) -> Vec<[u8; 4]> 
 }
 
 fn expected_text_blur(canvas: &DecodedImage, gain: f32) -> Vec<u8> {
-    let [width, height] = TEXT_EXTENT.map(|extent| extent as usize);
-    let copy: Vec<[u8; 4]> = canvas
-        .rgba
-        .chunks_exact(canvas.width as usize * 4)
-        .take(height)
-        .flat_map(|row| row[..width * 4].as_chunks::<4>().0.iter().copied())
-        .collect();
-    let horizontal = blur_121(&copy, [1, 0], 1.);
+    let source: Vec<[u8; 4]> = canvas.rgba.as_chunks::<4>().0.to_vec();
+    let horizontal = blur_121(&source, [1, 0], 1.);
     blur_121(&horizontal, [0, 1], gain)
         .into_iter()
         .flatten()
@@ -773,12 +766,6 @@ fn expected_text_blur(canvas: &DecodedImage, gain: f32) -> Vec<u8> {
 fn text_scene() -> Scene {
     let mut scene = scene();
     let mut layer = authored::tests::local_image();
-    // Live text shape: a decoded RGBA8 canvas whose COPY metadata rides on the
-    // first authored effect, so in-place replacement keeps every binding.
-    let ImageSource::TextureWithInfo { mut copy, .. } = layer.source else {
-        unreachable!()
-    };
-    layer.source = ImageSource::Texture(text_canvas([2, 1], [224, 128, 64, 255]));
     // The quad covers the 7×3 output exactly, so output pixel (x, y) samples
     // texel (x, y) in the final pass. All blur taps also land at texel centers.
     layer.origin = [3.5, 1.5, 0.];
@@ -792,9 +779,7 @@ fn text_scene() -> Scene {
         min: TextureFilter::Nearest,
         mip: TextureFilter::Nearest,
     };
-    copy.info.flags |= 1; // No interpolation.
-    copy.info.sampling = sampling;
-    x.source_copy = Some(copy);
+    layer.source = text_source(text_canvas([2, 1], [224, 128, 64, 255]), sampling);
     // local_image normally downsamples X. Keep both axes at the logical
     // extent to test the two kernels without resampling between them.
     for pass in [&mut **x, &mut **y] {
@@ -943,10 +928,7 @@ fn hidden_history_layer_shows_accumulated_feedback_on_first_visible_frame() {
 }
 
 fn history_visibility_scene() -> Scene {
-    use wlr_content::{
-        LocalHistoryId, LocalPass, LocalTargetCopy, LocalTargetId, MaterialLevel, SourceCopy,
-        TexelLayout, TextureInfo,
-    };
+    use wlr_content::{LocalHistoryId, LocalPass, LocalTargetCopy, LocalTargetId, MaterialLevel};
 
     let mut scene = scene();
     let layer = &mut scene.images[0];
@@ -973,7 +955,6 @@ fn history_visibility_scene() -> Scene {
                 sampling,
                 mip_extents: vec![extent],
             },
-            additional_mips: vec![],
         },
     };
 
@@ -1228,31 +1209,26 @@ fn cached_text_blurs_match_uncached_across_pixel_and_uniform_updates() {
     uncached.effect_cache.disable();
     assert_eq!(
         cached.images[0].passes.len(),
-        3,
-        "disabled Tint creates no pass"
+        2,
+        "disabled Tint creates no pass and the identity source needs no COPY"
     );
     let [
-        crate::PreparedPass::Authored(copy),
         crate::PreparedPass::Authored(x),
         crate::PreparedPass::Authored(y),
     ] = cached.images[0].passes.as_slice()
     else {
-        panic!("expected prepared COPY, X and Y")
+        panic!("expected prepared X and Y")
     };
-    assert_eq!(copy.output, y.output, "scratch aliases COPY and Y");
-    assert_ne!(copy.output, x.output);
+    assert_ne!(x.output, y.output);
 
     let output = ImageTarget::new(&gpu, scene.width, scene.height, format).unwrap();
     // Put the replacement impulse on the top edge to exercise clamp-to-edge.
     let replacement = text_canvas([4, 0], [64, 192, 224, 255]);
-    let ImageSource::Texture(initial) = &scene.images[0].source else {
-        unreachable!()
-    };
-    let initial_expected = expected_text_blur(initial, 1.);
+    let initial_expected = expected_text_blur(&text_canvas([2, 1], [224, 128, 64, 255]), 1.);
     let replacement_expected = expected_text_blur(&replacement, 1.);
     let dimmed_expected = expected_text_blur(&replacement, 0.5);
     let owner = ScriptOwner::Effect { effect: 0, pass: 1 };
-    for (step, expected_passes) in [3, 0, 0, 3, 0, 0, 3, 0].into_iter().enumerate() {
+    for (step, expected_passes) in [2, 0, 0, 2, 0, 0, 1, 0].into_iter().enumerate() {
         for renderer in [&mut cached, &mut uncached] {
             match step {
                 3 => renderer
@@ -1280,10 +1256,10 @@ fn cached_text_blurs_match_uncached_across_pixel_and_uniform_updates() {
         };
         let pixels = capture_production(&mut cached, &gpu, &output, time, expected_passes);
         // The full-frame checks include each impulse's diagonal. Initially
-        // (3, 0) is [14, 8, 4, 255]. Y reading COPY would leave it black.
+        // (3, 0) is [14, 8, 4, 255]. Y reading the source would leave it black.
         assert_eq!(&pixels, expected, "cached frame {step}");
         assert_eq!(
-            &capture_production(&mut uncached, &gpu, &output, time, 3),
+            &capture_production(&mut uncached, &gpu, &output, time, 2),
             expected,
             "uncached frame {step}"
         );
@@ -1291,7 +1267,7 @@ fn cached_text_blurs_match_uncached_across_pixel_and_uniform_updates() {
 
     let mut recreated = SceneRenderer::new(&gpu, &scene, format).unwrap();
     assert_eq!(
-        capture_production(&mut recreated, &gpu, &output, Duration::ZERO, 3),
+        capture_production(&mut recreated, &gpu, &output, Duration::ZERO, 2),
         initial_expected
     );
 }
@@ -1313,19 +1289,26 @@ fn grown_text_canvas_rebuilds_and_warms_its_cache_prefix() {
         .set_script_constant(&gpu, 0, owner, "gain", &[0.5])
         .unwrap();
     let time = Duration::ZERO;
-    let before = capture_production(&mut renderer, &gpu, &output, time, 3);
+    let before = capture_production(&mut renderer, &gpu, &output, time, 2);
     assert_eq!(
         capture_production(&mut renderer, &gpu, &output, time, 0),
         before
     );
 
     let grown = &mut scene.images[0];
-    let extent = [10, 6];
-    grown.source = ImageSource::Texture(DecodedImage {
-        width: extent[0],
-        height: extent[1],
-        rgba: [192, 96, 48, 255].repeat((extent[0] * extent[1]) as usize),
-    });
+    let extent = [11, 5];
+    let ImageSource::TextureWithInfo { copy, .. } = &grown.source else {
+        unreachable!()
+    };
+    let sampling = copy.info.sampling;
+    grown.source = text_source(
+        DecodedImage {
+            width: extent[0],
+            height: extent[1],
+            rgba: [192, 96, 48, 255].repeat((extent[0] * extent[1]) as usize),
+        },
+        sampling,
+    );
     grown.size = extent.map(|side| side as f32);
     let [
         _,
@@ -1335,10 +1318,6 @@ fn grown_text_canvas_rebuilds_and_warms_its_cache_prefix() {
     else {
         unreachable!()
     };
-    let copy = &mut x.source_copy.as_mut().unwrap().info;
-    copy.logical = extent;
-    copy.storage = extent;
-    copy.mip_extents = vec![extent];
     for pass in [&mut **x, &mut **y] {
         let PassContext::LocalEffect(local) = &mut pass.context else {
             unreachable!()
@@ -1350,9 +1329,9 @@ fn grown_text_canvas_rebuilds_and_warms_its_cache_prefix() {
         *input = extent;
     }
     x.output_extent = extent;
-    // Dividing by 0.9 rounds the old 7x3 extent back to 7x3. At 10x6,
-    // Y is 11x6, so it needs a different slot and COPY only runs at setup.
-    y.output_extent = [11, 6];
+    // Dividing by 0.9 rounds the old 7x3 extent back to 7x3. At 11x5,
+    // Y is 12x5, so it needs a different slot.
+    y.output_extent = [12, 5];
     renderer
         .grow_text_canvas(&gpu, 0, grown, &layer_state(grown))
         .unwrap();
@@ -1443,7 +1422,7 @@ fn scene_renderer_setters_invalidate_from_changed_active_passes() {
     let scene = text_scene();
     let output = ImageTarget::new(&gpu, scene.width, scene.height, format).unwrap();
     let mut renderer = SceneRenderer::new(&gpu, &scene, format).unwrap();
-    let warmed = capture_production(&mut renderer, &gpu, &output, time, 3);
+    let warmed = capture_production(&mut renderer, &gpu, &output, time, 2);
     let owner = ScriptOwner::Effect { effect: 0, pass: 1 };
     renderer
         .set_script_constant(&gpu, 0, owner, "gain", &[1.])
@@ -1455,7 +1434,7 @@ fn scene_renderer_setters_invalidate_from_changed_active_passes() {
     renderer
         .set_script_constant(&gpu, 0, owner, "gain", &[0.5])
         .unwrap();
-    let dimmed = capture_production(&mut renderer, &gpu, &output, time, 3);
+    let dimmed = capture_production(&mut renderer, &gpu, &output, time, 1);
     assert_ne!(dimmed, warmed);
 
     let mut state = layer_state(&scene.images[0]);

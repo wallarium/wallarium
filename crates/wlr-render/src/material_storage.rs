@@ -311,7 +311,7 @@ mod tests {
                     .as_ref()
                     .is_some_and(authored::ScratchPlan::copy_retained);
             let bytes = if let (true, Some(copy)) = (immutable, copy) {
-                let level = authored::source_level(&image.source, copy).unwrap();
+                let level = authored::source_level(&image.source).unwrap();
                 authored::source_upload_bytes(level, copy, bc).unwrap()
             } else {
                 0

@@ -334,7 +334,6 @@ fn loads_a_shape_quad_with_remapped_authored_uniforms() {
         ],
     );
 
-    assert!(pass.source_copy.is_none());
     assert!(pass.textures.is_empty());
     for (key, point) in POINT_KEYS.into_iter().zip(&mesh.uv) {
         let field = pass

@@ -239,6 +239,13 @@ fn write_texture_prefetch_scene(fixture: &Fixture, mut scene: Value) {
     fixture.write("scene.json", &serde_json::to_vec(&scene).unwrap());
 }
 
+fn source_copy(scene: &wlr_content::Scene) -> &wlr_content::SourceCopy {
+    let wlr_content::ImageSource::TextureWithInfo { copy, .. } = &scene.images[0].source else {
+        panic!("the layer source owns its copy metadata")
+    };
+    copy
+}
+
 #[test]
 fn embedded_mip_zero_prefetch_preserves_scene_and_serves_layers_and_effects() {
     let fixture = Fixture::new();
@@ -705,7 +712,7 @@ fn scene_has_ready_owned_authored_pass_only_with_explicit_host_worker() {
         .expect("active asset retained by prepared pass");
     assert_eq!(mask.info.storage, [2, 2]);
     assert_eq!(mask.mips.len(), 1);
-    assert_eq!(pass.source_copy.as_ref().unwrap().info.storage, [2, 2]);
+    assert_eq!(source_copy(&scene).info.storage, [2, 2]);
     assert!(
         pass.uniforms
             .iter()
@@ -970,11 +977,6 @@ fn modified_godrays_uses_one_authored_graph_plan_without_weakening_legacy_guards
     assert_eq!(passes.len(), 5);
     for (draw, pass) in passes.iter().enumerate() {
         assert_eq!(pass.output_extent, if draw < 4 { [1, 1] } else { [2, 2] });
-        assert_eq!(
-            pass.source_copy.is_some(),
-            draw == 0,
-            "one source normalization planned before loading"
-        );
         assert!(
             matches!(pass.context, wlr_content::PassContext::LocalEffect(local) if local.draw == draw as u32)
         );
@@ -1114,7 +1116,7 @@ fn modified_ripple_selects_authored_three_texture_pass_and_keeps_legacy_refusal(
     };
     assert_eq!(pass.output_extent, [2, 2]);
     assert_eq!(pass.textures.len(), 3);
-    assert!(pass.source_copy.is_some());
+    assert_eq!(source_copy(&scene).info.logical, [2, 2]);
     assert!(matches!(
         pass.textures.get(&0),
         Some(wlr_content::PassTexture::CurrentImage(_))

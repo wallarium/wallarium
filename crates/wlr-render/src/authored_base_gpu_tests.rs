@@ -484,10 +484,7 @@ fn load_fixtures(root: &Path, worker: &Path, deadline: Instant) -> Result<Vec<Fi
         let ImageSource::AuthoredBase(base) = &image.source else {
             return Err("public loader did not return READY AuthoredBase".into());
         };
-        if base.context != PassContext::Base
-            || base.output_extent != profile.extent
-            || base.source_copy.is_some()
-        {
+        if base.context != PassContext::Base || base.output_extent != profile.extent {
             return Err("READY base domain/extent/reset mismatch".into());
         }
         match profile.kind {

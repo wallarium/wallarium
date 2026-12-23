@@ -8,8 +8,8 @@ use std::{
 };
 use tempfile::TempDir;
 use wlr_content::{
-    AuthoredPass, DecodedImage, ImageEffect, ImageSource, PassTexture, Scene, SceneLoadOptions,
-    SourceCopy, TextureAddress, TextureFilter, TextureInfo, TextureSampling,
+    AuthoredPass, ImageEffect, ImageSource, PassTexture, Scene, SceneLoadOptions, SourceCopy,
+    TextureAddress, TextureFilter, TextureInfo, TextureSampling,
     load_scene_from_resolved_with_options, resolve_project,
 };
 
@@ -371,8 +371,7 @@ fn validate(scene: &Scene, order: Order, legacy: bool) -> Result<[f32; 4], Strin
         return Err("decoded first-party GIF canvas mismatch".into());
     }
     let pass = pass(scene)?;
-    if pass.source_copy.is_some()
-        || pass.output_extent != EXTENT
+    if pass.output_extent != EXTENT
         || !matches!(pass.textures.get(&0), Some(PassTexture::CurrentImage(actual)) if *actual == sampling)
     {
         return Err("Raw current target reset or wrong extent/domain".into());
@@ -414,26 +413,25 @@ fn padded(scene: &mut Scene) -> Result<(), String> {
         mip: TextureFilter::Linear,
     };
     let image = &mut scene.images[0];
-    image.source = ImageSource::Texture(DecodedImage {
-        width: 11,
-        height: 9,
-        rgba: padded_bytes(),
-    });
+    image.source = ImageSource::TextureWithInfo {
+        image: wlr_content::MaterialLevel {
+            width: STORAGE[0],
+            height: STORAGE[1],
+            bytes: padded_bytes(),
+        },
+        copy: SourceCopy {
+            texels: wlr_content::TexelLayout::Rgba8,
+            info: TextureInfo {
+                storage: STORAGE,
+                logical: EXTENT,
+                flags: 2,
+                sampling,
+                mip_extents: vec![STORAGE],
+            },
+        },
+    };
     for effect in &mut image.effects {
         if let ImageEffect::AuthoredPass(pass) = effect {
-            // Exact late-attached source metadata shape used by the TEX loader. It
-            // is hoisted before native-first draws, never executed at this position.
-            pass.source_copy = Some(SourceCopy {
-                texels: wlr_content::TexelLayout::Rgba8,
-                info: TextureInfo {
-                    storage: STORAGE,
-                    logical: EXTENT,
-                    flags: 2,
-                    sampling,
-                    mip_extents: vec![STORAGE],
-                },
-                additional_mips: Vec::new(),
-            });
             let resource = pass.textures.get_mut(&0).ok_or("missing Current0")?;
             if !matches!(resource, PassTexture::CurrentImage(_)) {
                 return Err("padded counterpart lost Current0".into());

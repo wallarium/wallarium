@@ -36,7 +36,6 @@ fn base() -> AuthoredPass {
         },
         output_extent: [17, 13],
         output_scale: None,
-        source_copy: None,
     }
 }
 

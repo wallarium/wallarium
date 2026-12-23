@@ -610,7 +610,7 @@ fn undrawable_init_pointsize_keeps_authored_text_and_other_layers() {
     let [authored_text, other, _] = authored.scene.images.as_slice() else {
         panic!("all three authored layers must draw");
     };
-    let authored_texture = authored_text.source.as_texture().unwrap();
+    let authored_texture = text_pixels(&authored_text.source);
     let other_texture = other.source.as_texture().unwrap();
     let expected_draws = [
         wlr_content::SceneDraw::Image(0),
@@ -632,10 +632,7 @@ fn undrawable_init_pointsize_keeps_authored_text_and_other_layers() {
             live.scene.draw_order.as_deref(),
             Some(expected_draws.as_slice())
         );
-        assert_eq!(
-            live.scene.images[0].source.as_texture(),
-            Some(authored_texture)
-        );
+        assert_eq!(text_pixels(&live.scene.images[0].source), authored_texture);
         assert_eq!(
             live.scene.images[1].source.as_texture(),
             Some(other_texture)

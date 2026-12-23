@@ -1425,12 +1425,8 @@ enum LiveSource {
     /// packed resolutions (decision `scenescript/live-text-canvas-grows`).
     /// Colour lives in the composite params.
     ChainSource {
-        /// The texture the chain reads first: the upload, or the
-        /// normalized copy when the upload was retired at preparation.
+        /// The texture the chain reads first.
         target: usize,
-        /// Set when `target` is that normalized copy: a replacement is
-        /// uploaded temporarily and normalized into it again.
-        normalize: Option<Box<wlr_content::TextureInfo>>,
     },
     /// Other native sources: colour lives in the composite params.
     Composite,
@@ -1451,6 +1447,16 @@ impl LiveSource {
         match self {
             Self::Replaceable { .. } | Self::ChainSource { .. } | Self::Composite => true,
             Self::AuthoredBase | Self::TransparentFlatBase | Self::FixedPlacement { .. } => false,
+        }
+    }
+
+    /// Whether decoded RGBA8 pixels may be written straight into the source texture.
+    fn writable(source: &wlr_content::ImageSource, path: Option<authored::SourcePath<'_>>) -> bool {
+        match path {
+            Some(authored::SourcePath::Identity(copy)) => {
+                copy.texels == wlr_content::TexelLayout::Rgba8
+            }
+            _ => matches!(source, wlr_content::ImageSource::Texture(_)),
         }
     }
 
@@ -1484,19 +1490,11 @@ impl LiveSource {
                 Self::TransparentFlatBase
             }
             (ImageSource::AuthoredBase(_), _) => Self::AuthoredBase,
-            (ImageSource::Texture(_), _) | (_, Some(authored::SourcePath::Identity(_))) => {
-                match path {
-                    Some(authored::SourcePath::Normalize { copy, initialize }) => {
-                        Self::ChainSource {
-                            target,
-                            normalize: initialize.then(|| Box::new(copy.info.clone())),
-                        }
-                    }
-                    _ if keep_binding => Self::ChainSource {
-                        target,
-                        normalize: None,
-                    },
-                    _ => Self::Replaceable { target },
+            _ if Self::writable(&image.source, path) => {
+                if keep_binding {
+                    Self::ChainSource { target }
+                } else {
+                    Self::Replaceable { target }
                 }
             }
             _ => Self::Composite,
@@ -2047,11 +2045,7 @@ impl ImagePreparation<'_, '_, '_> {
         let mut timed = None;
         let mut current = match &image.source {
             wlr_content::ImageSource::Texture(texture) => {
-                targets.push(if let Some(source) = plan.source {
-                    authored::upload_source(gpu, &image.source, source.metadata())?
-                } else {
-                    ImageTarget::upload(gpu, texture)?
-                });
+                targets.push(ImageTarget::upload(gpu, texture)?);
                 targets.len() - 1
             }
             wlr_content::ImageSource::TextureWithInfo { copy, .. } => {
@@ -3987,8 +3981,10 @@ impl SceneRenderer {
             .image_texture_extent(image)
             .ok_or_else(|| RenderError::Input("unknown live text canvas source".into()))?;
         let extent = input.source.extent();
+        let bc = gpu.bc_textures();
+        let plan = authored::ImagePlan::new(input, false, bc)?;
         if self.producers[image]
-            || !matches!(input.source, wlr_content::ImageSource::Texture(_))
+            || !LiveSource::writable(&input.source, plan.source)
             || input.puppet.is_some()
             || input.mesh.is_some()
             || state.size != extent.map(|side| side as f32)
@@ -4010,8 +4006,6 @@ impl SceneRenderer {
             }
             path => path,
         };
-        let bc = gpu.bc_textures();
-        let plan = authored::ImagePlan::new(input, false, bc)?;
         let material_storage =
             material_storage::Plan::for_canvas(input, bc, &old.effect_red_slots)?;
         let (bytes, extra) = reserve_image(gpu, input, &plan, &material_storage)?;
@@ -4220,9 +4214,8 @@ impl SceneRenderer {
             .ok_or_else(|| RenderError::Input("unknown live layer image".into()))?;
         let target = match &draw.live {
             LiveSource::Replaceable { target } => *target,
-            LiveSource::ChainSource { target, normalize } => {
-                let normalize = normalize.as_deref().cloned();
-                return self.replace_chain_source(gpu, image, *target, normalize, pixels);
+            LiveSource::ChainSource { target } => {
+                return self.replace_chain_source(gpu, image, *target, pixels);
             }
             _ => {
                 return Err(RenderError::Input(
@@ -4294,7 +4287,6 @@ impl SceneRenderer {
         gpu: &Gpu,
         image: usize,
         target: usize,
-        normalize: Option<wlr_content::TextureInfo>,
         pixels: &DecodedImage,
     ) -> Result<(), RenderError> {
         let texture = &self.targets[target].texture;
@@ -4310,71 +4302,7 @@ impl SceneRenderer {
                 "RGBA buffer length does not match extent".into(),
             ));
         }
-        match normalize {
-            None => {
-                // The chain reads this upload (directly or through its
-                // per-frame COPY pass): overwrite its only level.
-                if texture.format() != wgpu::TextureFormat::Rgba8Unorm {
-                    return Err(RenderError::Input(
-                        "live texture replacement requires an RGBA8 effect chain source".into(),
-                    ));
-                }
-                if texture.mip_level_count() != 1 {
-                    return Err(RenderError::Input(
-                        "live texture replacement of a mipmapped effect source".into(),
-                    ));
-                }
-                self.targets[target].write_source(gpu, 0, pixels);
-            }
-            Some(info) => {
-                // The upload was retired after normalization at preparation:
-                // upload the new pixels temporarily and normalize them into
-                // the same retained target again.
-                let copy = wlr_content::SourceCopy {
-                    texels: wlr_content::TexelLayout::Rgba8,
-                    info,
-                    additional_mips: Vec::new(),
-                };
-                let upload_bytes = authored::source_upload_bytes(
-                    (extent, &pixels.rgba),
-                    &copy,
-                    gpu.bc_textures(),
-                )?;
-                // The destination of COPY is already counted in prepared_bytes.
-                let copy_uniform =
-                    authored::copy_bytes(&copy)? - authored::rgba_bytes(copy.info.logical)?;
-                self.check_live_texture_peak(upload_bytes + copy_uniform)?;
-                let upload = authored::upload_rgba_source(gpu, pixels, &copy)?;
-                let pass = authored::PreparedPass::copy(gpu, &upload, &copy.info, target)?;
-                let view = &self.targets[target].view;
-                authored::checked(gpu, || {
-                    let mut encoder =
-                        gpu.device
-                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("live-source-normalization"),
-                            });
-                    pass.render(
-                        gpu,
-                        &mut encoder,
-                        view,
-                        0.,
-                        &wlr_content::AudioSpectrum::SILENT,
-                        authored::PointerUniforms::CENTRE,
-                        None,
-                    );
-                    gpu.queue.submit([encoder.finish()]);
-                    Ok(())
-                })?;
-                drop(pass);
-                // Upload accounting stays monotonic across the retired upload.
-                self.retired_source_uploads = self.retired_source_uploads.and_then(|count| {
-                    upload
-                        .source_uploads
-                        .snapshot()
-                        .and_then(|uploads| count.checked_add(uploads))
-                });
-            }
-        }
+        self.targets[target].write_source(gpu, 0, pixels);
         self.effect_cache.source_changed(image);
         Ok(())
     }
@@ -5780,10 +5708,7 @@ mod tests {
                 2,
                 None,
                 direct,
-                ChainSource {
-                    target: 0,
-                    normalize: None,
-                },
+                ChainSource { target: 0 },
                 true,
             ),
         ];

@@ -479,22 +479,19 @@ fn texture_accessor_exposes_only_rgba8_in_mixed_bc_scene() {
     assert_eq!(image.bytes, RED);
     assert_eq!(copy.texels, TexelLayout::Bc1);
     assert_eq!(copy.info.mip_extents, [extent]);
-    assert!(copy.additional_mips.is_empty());
     assert!(native.source.as_texture().is_none());
 
-    let image = authored
-        .source
-        .as_texture()
-        .expect("authored RGBA8 mip zero");
+    // Effects do not change how the picture is stored.
+    let crate::ImageSource::TextureWithInfo { image, copy } = &authored.source else {
+        panic!("expected authored BC mip zero");
+    };
     assert_eq!([image.width, image.height], extent);
-    assert_eq!(image.rgba, [255, 0, 0, 255].repeat(16));
-    let [crate::ImageEffect::AuthoredPass(pass)] = authored.effects.as_slice() else {
+    assert_eq!(image.bytes, RED);
+    assert_eq!(copy.texels, TexelLayout::Bc1);
+    assert_eq!(copy.info.mip_extents, [extent]);
+    let [crate::ImageEffect::AuthoredPass(_)] = authored.effects.as_slice() else {
         panic!("expected one authored effect");
     };
-    let copy = pass.source_copy.as_ref().expect("authored copy metadata");
-    assert_eq!(copy.texels, TexelLayout::Rgba8);
-    assert_eq!(copy.info.mip_extents, [extent]);
-    assert!(copy.additional_mips.is_empty());
 }
 
 #[test]
@@ -538,7 +535,7 @@ fn tex_format_mapping_preserves_logical_storage_crop_and_sampler_metadata() {
 }
 
 #[test]
-fn bc1_material_charges_blocks_and_authored_layer_charges_rgba_mip_zero() {
+fn bc1_material_charges_all_mips_and_authored_layer_charges_mip_zero_as_blocks() {
     let mips = [
         ([8, 8], [RED, GREEN, BLUE, WHITE].concat()),
         ([4, 4], RED.to_vec()),
@@ -564,26 +561,26 @@ fn bc1_material_charges_blocks_and_authored_layer_charges_rgba_mip_zero() {
     for (i, mip) in expanded.mips.iter().enumerate() {
         assert_eq!(page.rgba_level(i).unwrap().as_ref(), mip.bytes.as_slice());
     }
-    // An authored layer enters the scene as Texture(DecodedImage), which holds RGBA8.
+    // An authored layer keeps the blocks of mip zero only.
     let layer_limits = Limits {
-        decoded_bytes: 256,
+        decoded_bytes: 32,
         ..limits
     };
     let source = decode_layer_source_page(&data, "layer.tex", layer_limits, None).unwrap();
-    assert_eq!(source.texels, TexelLayout::Rgba8);
+    assert_eq!(source.texels, TexelLayout::Bc1);
     assert_eq!(source.info.mip_extents, [[8, 8]]);
-    assert_eq!(source.mips[0].bytes, expanded.mips[0].bytes);
+    assert_eq!(source.mips, page.mips[..1]);
     let error = decode_layer_source_page(
         &data,
         "layer.tex",
         Limits {
-            decoded_bytes: 255,
+            decoded_bytes: 31,
             ..layer_limits
         },
         None,
     )
     .unwrap_err();
-    assert!(error.to_string().contains("requested RGBA bytes: 256"));
+    assert!(error.to_string().contains("byte limit"), "{error}");
     assert!(
         decode_material_page(
             &data,

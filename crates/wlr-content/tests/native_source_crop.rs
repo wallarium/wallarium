@@ -80,10 +80,6 @@ fn native_padding_retains_actual_storage_logical_extent_and_only_uploaded_mip_ze
     assert_eq!(copy.info.storage, [4, 4]);
     assert_eq!(copy.info.logical, [3, 2]);
     assert_eq!(copy.info.mip_extents, [[4, 4]]);
-    assert!(
-        copy.additional_mips.is_empty(),
-        "native mip-zero path must not decode additional authored mips"
-    );
     assert_eq!(copy.info.sampling.address, TextureAddress::ClampToEdge);
 }
 

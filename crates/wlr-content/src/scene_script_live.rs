@@ -373,7 +373,7 @@ impl TextCanvas {
         let mut effects = self.effects.clone();
         crate::shader::pass::resize_text_effects(&mut effects, [pixels.width, pixels.height])?;
         Ok(SceneImage {
-            source: ImageSource::Texture(pixels),
+            source: crate::scene::chain_source(pixels),
             initially_visible: true,
             origin: state.origin,
             pivot: state.pivot,
@@ -1806,10 +1806,10 @@ mod tests {
             panic!("expected a new raster for the next title");
         };
         assert!(update.state.visible);
-        assert_ne!(
-            update.texture.as_ref().unwrap(),
-            scene.images[image].source.as_texture().unwrap()
-        );
+        let ImageSource::TextureWithInfo { image: level, .. } = &scene.images[image].source else {
+            panic!("text with effects describes its raster");
+        };
+        assert_ne!(update.texture.as_ref().unwrap().rgba, level.bytes);
         let text = layers.targets[1].as_ref().unwrap().text.as_ref().unwrap();
         assert_eq!(text.current, title);
         assert!(text.failed.is_none());

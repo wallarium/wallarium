@@ -226,10 +226,9 @@ fn prepare(root: &Path, worker: &Path, deadline: Instant) -> Result<Vec<Loaded>,
         let [ImageEffect::AuthoredPass(pass)] = image.effects.as_slice() else {
             return Err("requires one READY authored pulse".into());
         };
-        let copy = pass
-            .source_copy
-            .as_ref()
-            .ok_or("missing padded source-copy")?;
+        let wlr_content::ImageSource::TextureWithInfo { copy, .. } = &image.source else {
+            return Err("missing padded source-copy".into());
+        };
         if pass.output_extent != EXTENT
             || copy.info.storage != [4, 2]
             || copy.info.logical != EXTENT

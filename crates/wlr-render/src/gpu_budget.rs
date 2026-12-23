@@ -455,10 +455,9 @@ pub(super) fn format_prepare_report(
 #[derive(Debug, Default)]
 struct Costs {
     uploads: u64,
-    // Diagnostic subsets of uploads; eliminated old mips are NOT charged.
+    // Diagnostic subsets of uploads.
     source_copy_mip0: u64,
     retired_source_mip0: u64,
-    source_copy_old_extra_mips: u64,
     histories: u64,
     native_targets: u64,
     authored_scratch: u64,
@@ -537,7 +536,6 @@ pub(super) fn report_prepared<'a>(
             uploads: costs.uploads,
             source_copy_mip0: costs.source_copy_mip0,
             retired_source_mip0: costs.retired_source_mip0,
-            source_copy_old_extra_mips: costs.source_copy_old_extra_mips,
             histories: costs.histories,
             native_targets: costs.native_targets,
             authored_scratch: costs.authored_scratch,
@@ -552,7 +550,6 @@ pub(super) fn report_prepared<'a>(
                     if let authored::SourcePath::Normalize { .. } = path {
                         add(&mut costs.source_copy_mip0, bytes.upload)?;
                         add(&mut costs.retired_source_mip0, bytes.retired_upload)?;
-                        add(&mut costs.source_copy_old_extra_mips, bytes.unused_mips)?;
                     }
                     (path.metadata().info.logical, bytes.target != 0)
                 } else {
@@ -665,8 +662,6 @@ pub(super) fn report_prepared<'a>(
                     uploads: costs.uploads - before.uploads,
                     source_copy_mip0: costs.source_copy_mip0 - before.source_copy_mip0,
                     retired_source_mip0: costs.retired_source_mip0 - before.retired_source_mip0,
-                    source_copy_old_extra_mips: costs.source_copy_old_extra_mips
-                        - before.source_copy_old_extra_mips,
                     histories: costs.histories - before.histories,
                     native_targets: costs.native_targets - before.native_targets,
                     authored_scratch: costs.authored_scratch - before.authored_scratch,

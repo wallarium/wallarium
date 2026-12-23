@@ -243,14 +243,12 @@ impl PreparedMaterialTexture {
 }
 
 /// Source layout and logical extent for uploading level zero and cropping when needed.
-/// Level zero remains in the image source. This owns any additional source levels.
+/// Level zero itself remains in the image source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCopy {
     pub info: TextureInfo,
-    /// Layout of mip zero in the layer source and all additional mips.
-    /// Copies for [`crate::ImageSource::Texture`] use RGBA8.
+    /// Layout of the level in the layer source.
     pub texels: TexelLayout,
-    pub additional_mips: Vec<MaterialLevel>,
 }
 
 #[derive(Debug, Clone)]
@@ -634,8 +632,6 @@ pub struct AuthoredPass {
     pub output_extent: [u32; 2],
     /// Authored divisor of the layer extent. A missing divisor is full size.
     pub output_scale: Option<f64>,
-    /// Present on the first authored effect only; subsequent targets use full UV.
-    pub source_copy: Option<SourceCopy>,
 }
 
 impl PassTexture {

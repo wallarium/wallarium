@@ -2091,7 +2091,12 @@ fn pending_growth_then_a_move_replays_the_acknowledged_text_and_placement() {
 
     let mut reconnected = live
         .prepare_scene(&mut scene, |scene| {
-            assert_eq!(scene.images[0].source.as_texture(), Some(&long_pixels));
+            let wlr_content::ImageSource::TextureWithInfo { image, .. } = &scene.images[0].source
+            else {
+                panic!("text with effects describes its raster");
+            };
+            assert_eq!([image.width, image.height], grown);
+            assert_eq!(image.bytes, long_pixels.rgba);
             wlr_render::SceneRenderer::new(&gpu, scene, format)
         })
         .unwrap();
@@ -2141,19 +2146,17 @@ fn reconnect_prepares_two_acknowledged_extents_that_cannot_be_restored_in_order(
     let before = frame(&mut renderer, &gpu, 1.0);
     drop(renderer);
 
-    // Each green effect retains its normalized input and output, and COPY
-    // initializes with one temporary upload and a vec4 uniform. Both effects
-    // have identical fixed charges, so A0 < average(A0, B0) < B0.
+    // Each green effect retains its raster and output, and preparation needs
+    // nothing beyond them. Both effects have identical fixed charges, so
+    // A0 < average(A0, B0) < B0.
     let upload = |[width, height]: [u32; 2]| u64::from(width) * u64::from(height) * 4;
-    let extra = |extent| upload(extent) + 16;
     let fixed = initial_bytes / 2 - upload(initial[0]) - upload(initial[1]);
     let retained = |extent| 2 * upload(extent) + fixed;
     assert_eq!(initial_bytes, retained(initial[0]) + retained(initial[1]));
     assert_eq!(final_bytes, retained(grown[0]) + retained(grown[1]));
-    assert!(extra(grown[1]) >= extra(grown[0]));
-    let limit = final_bytes + initial_bytes / 2 + extra(grown[1]);
-    assert!(initial_bytes + retained(grown[1]) + extra(grown[1]) <= limit);
-    assert!(after_b + retained(grown[0]) + extra(grown[0]) <= limit);
+    let limit = final_bytes + initial_bytes / 2;
+    assert!(initial_bytes + retained(grown[1]) <= limit);
+    assert!(after_b + retained(grown[0]) <= limit);
     let external = wlr_render::SCENE_GPU_PROFILE_BYTES - limit;
     sequential.set_live_external_gpu_bytes(external);
 

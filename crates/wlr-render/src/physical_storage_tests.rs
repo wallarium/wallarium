@@ -116,11 +116,26 @@ return vec4(red,red,red,1.);
     pass
 }
 
-fn live_pixels([width, height]: [u32; 2], rgb: [u8; 3]) -> DecodedImage {
-    DecodedImage {
+fn live_pixels([width, height]: [u32; 2], rgb: [u8; 3]) -> wlr_content::DecodedImage {
+    wlr_content::DecodedImage {
         width,
         height,
         rgba: [rgb[0], rgb[1], rgb[2], 255].repeat((width * height) as usize),
+    }
+}
+
+fn raster_source(extent: [u32; 2]) -> ImageSource {
+    ImageSource::TextureWithInfo {
+        image: live_pixels(extent, [15, 45, 75]).into(),
+        copy: SourceCopy {
+            info: TextureInfo {
+                storage: extent,
+                logical: extent,
+                mip_extents: vec![extent],
+                ..super::tests::info()
+            },
+            texels: TexelLayout::Rgba8,
+        },
     }
 }
 
@@ -128,18 +143,8 @@ fn masked_canvas(extent: [u32; 2]) -> SceneImage {
     let mut effect = pass(false, false);
     effect.context = PassContext::Effect;
     effect.output_extent = extent;
-    effect.source_copy = Some(SourceCopy {
-        info: TextureInfo {
-            storage: extent,
-            logical: extent,
-            mip_extents: vec![extent],
-            ..super::tests::info()
-        },
-        texels: TexelLayout::Rgba8,
-        additional_mips: Vec::new(),
-    });
     image(
-        ImageSource::Texture(live_pixels(extent, [15, 45, 75])),
+        raster_source(extent),
         extent,
         vec![ImageEffect::AuthoredPass(Box::new(effect))],
     )
@@ -183,51 +188,23 @@ fn live_texture_replacement_reserves_the_peak_and_keeps_the_old_draw_on_refusal(
 }
 
 #[test]
-fn normalized_live_replacement_reserves_upload_and_copy_uniform_before_mutation() {
+fn live_replacement_of_a_chain_source_writes_in_place_without_new_memory() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
-    let extent = [8, 4];
+    let extent = [16, 16];
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let scene = scene(vec![masked_canvas(extent)], extent);
+    let scene = scene(vec![authored_bc_layer(extent, true)], extent);
     let mut renderer = SceneRenderer::new(&gpu, &scene, format).unwrap();
-    let LiveSource::ChainSource {
-        target,
-        normalize: Some(_),
-    } = renderer.images[0].live
-    else {
-        panic!("the normalized source survives initialization");
-    };
     let pixels = live_pixels(extent, [215, 245, 175]);
     let bytes = renderer.prepared_gpu_bytes();
-    let uploads = renderer.source_upload_count();
-    let before = readback(&gpu, &renderer.targets[target], extent).unwrap();
-    for room in [0, pixels.rgba.len() as u64] {
-        renderer.set_live_external_gpu_bytes(SCENE_GPU_PROFILE_BYTES - bytes - room);
-        assert!(
-            renderer
-                .replace_image_texture(&gpu, 0, &pixels)
-                .unwrap_err()
-                .to_string()
-                .contains("GPU profile")
-        );
-        assert_eq!(renderer.prepared_gpu_bytes(), bytes);
-        assert_eq!(renderer.source_upload_count(), uploads);
-        assert_eq!(renderer.image_texture_extent(0), Some(extent));
-        assert_eq!(
-            readback(&gpu, &renderer.targets[target], extent).unwrap(),
-            before
-        );
-    }
-    renderer.set_live_external_gpu_bytes(
-        SCENE_GPU_PROFILE_BYTES - bytes - pixels.rgba.len() as u64 - COPY_UNIFORM_BYTES,
+    assert_ne!(
+        renderer.capture(&gpu, extent, Duration::ZERO, 0).unwrap(),
+        pixels.rgba
     );
+    renderer.set_live_external_gpu_bytes(SCENE_GPU_PROFILE_BYTES - bytes);
     renderer.replace_image_texture(&gpu, 0, &pixels).unwrap();
     assert_eq!(renderer.prepared_gpu_bytes(), bytes);
     assert_eq!(
-        renderer.source_upload_count(),
-        uploads.map(|count| count + 1)
-    );
-    assert_eq!(
-        readback(&gpu, &renderer.targets[target], extent).unwrap(),
+        renderer.capture(&gpu, extent, Duration::ZERO, 0).unwrap(),
         pixels.rgba
     );
 }
@@ -273,7 +250,10 @@ fn grown_canvas_keeps_the_prepared_red_mask_format_and_reservation() {
     assert_eq!(renderer.prepared_gpu_bytes(), direct.prepared_gpu_bytes());
 }
 fn padded(rgb: [u8; 3]) -> SceneImage {
-    let info = super::tests::info();
+    let info = TextureInfo {
+        mip_extents: vec![[8, 4]],
+        ..super::tests::info()
+    };
     let mut pixels = vec![255; 8 * 4 * 4];
     for y in 0..3 {
         for x in 0..7 {
@@ -281,16 +261,6 @@ fn padded(rgb: [u8; 3]) -> SceneImage {
                 .copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
         }
     }
-    let additional_mips = info
-        .mip_extents
-        .iter()
-        .skip(1)
-        .map(|&[width, height]| MaterialLevel {
-            width,
-            height,
-            bytes: vec![199; (width * height * 4) as usize],
-        })
-        .collect();
     image(
         ImageSource::TextureWithInfo {
             image: MaterialLevel {
@@ -301,7 +271,6 @@ fn padded(rgb: [u8; 3]) -> SceneImage {
             copy: SourceCopy {
                 texels: TexelLayout::Rgba8,
                 info,
-                additional_mips,
             },
         },
         [7, 3],
@@ -509,31 +478,23 @@ fn texture_staging_uses_aligned_texel_and_block_rows() {
 }
 
 #[test]
-fn bc_source_reservation_validates_all_blocks_and_charges_only_mip_zero() {
-    let mut info = super::tests::info();
-    info.mip_extents = vec![[8, 4], [4, 2]];
-    let mut copy = SourceCopy {
-        info,
-        texels: TexelLayout::Bc3,
-        additional_mips: vec![MaterialLevel {
-            width: 4,
-            height: 2,
-            bytes: vec![0; 16],
-        }],
+fn bc_source_reservation_charges_blocks_or_the_expanded_level() {
+    let layer = bc_layer([8, 4], [7, 3]);
+    let ImageSource::TextureWithInfo { mut image, copy } = layer.source else {
+        unreachable!()
     };
-    let mip_zero = MaterialLevel {
-        width: 8,
-        height: 4,
-        bytes: vec![0; 32],
-    };
-    let source = material_level(&mip_zero);
-    assert_eq!(source_bytes(source, &copy, true).unwrap(), 48);
-    assert_eq!(source_upload_bytes(source, &copy, true).unwrap(), 32);
-    assert_eq!(source_bytes(source, &copy, false).unwrap(), 160);
-    assert_eq!(source_upload_bytes(source, &copy, false).unwrap(), 128);
-    copy.additional_mips[0].bytes.pop();
-    assert!(source_upload_bytes(source, &copy, true).is_err());
-    assert!(source_upload_bytes(source, &copy, false).is_err());
+    assert_eq!(
+        source_upload_bytes(material_level(&image), &copy, true).unwrap(),
+        32
+    );
+    assert_eq!(
+        source_upload_bytes(material_level(&image), &copy, false).unwrap(),
+        128
+    );
+    image.bytes.pop();
+    for bc in [false, true] {
+        assert!(source_upload_bytes(material_level(&image), &copy, bc).is_err());
+    }
 }
 
 fn bc_layer(storage: [u32; 2], logical: [u32; 2]) -> SceneImage {
@@ -554,7 +515,6 @@ fn bc_layer(storage: [u32; 2], logical: [u32; 2]) -> SceneImage {
                     sampling,
                     mip_extents: vec![storage],
                 },
-                additional_mips: Vec::new(),
             },
         },
         logical,
@@ -563,24 +523,28 @@ fn bc_layer(storage: [u32; 2], logical: [u32; 2]) -> SceneImage {
 }
 
 #[test]
-fn identity_bc_layer_has_no_copy_and_uses_decoded_texture_live_modes() {
-    let layer = bc_layer([8, 8], [8, 8]);
-    assert!(initial_copy(&layer).unwrap().is_none());
-    for bc in [false, true] {
-        let plan = ImagePlan::new(&layer, false, bc).unwrap();
+fn identity_layer_has_no_copy_and_only_rgba_pixels_are_replaceable() {
+    let target = 3;
+    let live = |layer: &SceneImage, bc| {
+        assert!(initial_copy(layer).unwrap().is_none());
+        let plan = ImagePlan::new(layer, false, bc).unwrap();
         assert!(matches!(plan.source, Some(SourcePath::Identity(_))));
         assert!(plan.scratch.is_none());
-        let target = 3;
+        [false, true].map(|keep| LiveSource::for_image(layer, plan.source, target, keep))
+    };
+    let blocks = bc_layer([8, 8], [8, 8]);
+    let raster = image(raster_source([8, 8]), [8, 8], Vec::new());
+    for bc in [false, true] {
         assert_eq!(
-            LiveSource::for_image(&layer, plan.source, target, false),
-            LiveSource::Replaceable { target },
+            live(&blocks, bc),
+            [LiveSource::Composite, LiveSource::Composite]
         );
         assert_eq!(
-            LiveSource::for_image(&layer, plan.source, target, true),
-            LiveSource::ChainSource {
-                target,
-                normalize: None,
-            },
+            live(&raster, bc),
+            [
+                LiveSource::Replaceable { target },
+                LiveSource::ChainSource { target },
+            ]
         );
     }
     assert_eq!(
@@ -658,6 +622,84 @@ fn identity_bc_layer_reserves_only_its_upload_in_retention_and_initialization() 
         );
         assert!(ledger.contains("authored_scratch: 0,"), "{ledger}");
         assert!(ledger.contains("retired_source_mip0: 0,"), "{ledger}");
+    }
+}
+
+/// An authored effect reading the layer picture, from BC3 blocks or from the
+/// RGBA8 our decoder makes of them.
+fn authored_bc_layer(logical: [u32; 2], expanded: bool) -> SceneImage {
+    let mut layer = bc_layer([16, 16], logical);
+    let ImageSource::TextureWithInfo { image, copy } = &mut layer.source else {
+        unreachable!()
+    };
+    let mut state = 0x2545_f491_u32;
+    for block in image.bytes.as_chunks_mut::<16>().0 {
+        for byte in block {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+    }
+    if expanded {
+        image.bytes = copy
+            .texels
+            .rgba_level([image.width, image.height], &image.bytes)
+            .unwrap()
+            .into_owned();
+        copy.texels = TexelLayout::Rgba8;
+    }
+    let mut effect = pass(false, false);
+    effect.program = super::tests::ready().program;
+    effect.context = PassContext::Effect;
+    effect.output_extent = logical;
+    effect
+        .textures
+        .insert(1, PassTexture::CurrentImage(copy.info.sampling));
+    layer.effects = vec![ImageEffect::AuthoredPass(Box::new(effect))];
+    layer
+}
+
+#[test]
+fn authored_effects_read_native_blocks_like_the_expanded_picture() {
+    let with_bc = Gpu::new(Gpu::instance(), None).unwrap();
+    let mut without_bc = Gpu::new(Gpu::instance(), None).unwrap();
+    let (device, queue) = pollster::block_on(
+        without_bc
+            .adapter
+            .request_device(&wgpu::DeviceDescriptor::default()),
+    )
+    .unwrap();
+    without_bc.device = device;
+    without_bc.queue = crate::GpuQueue::new(queue);
+    assert!(!without_bc.bc_textures());
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    for logical in [[16, 16], [14, 13]] {
+        for gpu in [&with_bc, &without_bc] {
+            let [(blocks, block_bytes), (expanded, expanded_bytes)] = [false, true].map(|rgba| {
+                let scene = scene(vec![authored_bc_layer(logical, rgba)], logical);
+                let mut renderer = SceneRenderer::new(gpu, &scene, format).unwrap();
+                let bytes = renderer.prepared_gpu_bytes();
+                let frame = renderer.capture(gpu, logical, Duration::ZERO, 0).unwrap();
+                (frame, bytes)
+            });
+            assert!(expanded.iter().any(|&value| value != expanded[0]));
+            // Drivers may round interpolated block colours differently.
+            let allowed = if gpu.bc_textures() { 6 } else { 0 };
+            let worst = blocks
+                .iter()
+                .zip(&expanded)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            assert!(worst <= Some(allowed), "{logical:?}: {worst:?} > {allowed}");
+            // A padded source is normalized once and its upload is dropped, so
+            // only the identity source stays resident as blocks.
+            let saved = if gpu.bc_textures() && logical == [16, 16] {
+                16 * 16 * 3
+            } else {
+                0
+            };
+            assert_eq!(expanded_bytes - block_bytes, saved, "{logical:?}");
+        }
     }
 }
 
@@ -774,23 +816,11 @@ fn direct_composite_requires_native_bc_clamp_without_effects_or_readers() {
     tint.enabled = true;
     assert_normalizes(&layer, false, true);
 
-    let ImageSource::TextureWithInfo { image, mut copy } = layer.source else {
+    let ImageSource::TextureWithInfo { copy, .. } = &layer.source else {
         unreachable!()
     };
-    let rgba = copy
-        .texels
-        .rgba_level([image.width, image.height], &image.bytes)
-        .unwrap()
-        .into_owned();
-    copy.texels = TexelLayout::Rgba8;
     let mut pass = super::tests::ready();
     pass.output_extent = copy.info.logical;
-    pass.source_copy = Some(copy);
-    layer.source = ImageSource::Texture(DecodedImage {
-        width: image.width,
-        height: image.height,
-        rgba,
-    });
     layer.effects = vec![ImageEffect::AuthoredPass(Box::new(pass))];
     assert_normalizes(&layer, false, true);
 }

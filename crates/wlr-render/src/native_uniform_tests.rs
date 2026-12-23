@@ -159,7 +159,7 @@ fn native_uniform_reuse_preserves_dynamic_chain_history_and_particles() {
                 .produce_into(&gpu, Duration::from_secs(seconds), &[&small, &large])
                 .unwrap();
             assert_eq!(
-                stats.effect_passes, 12,
+                stats.effect_passes, 10,
                 "uniform reuse never skips dynamic upstream/descendant draws"
             );
             assert_eq!(stats.particle_snapshots, 1);

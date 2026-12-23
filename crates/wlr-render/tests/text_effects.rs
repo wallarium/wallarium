@@ -66,20 +66,26 @@ fn authored_effect_recolors_text_without_moving_it() -> Result<(), String> {
 
 /// The text raster as loaded, mirrored left to right: same extent, other pixels.
 fn mirrored_raster(scene: &wlr_content::Scene) -> Result<wlr_content::DecodedImage, String> {
-    let Some(wlr_content::ImageSource::Texture(raster)) = scene.images.first().map(|i| &i.source)
-    else {
-        return Err("text raster source".into());
+    let [image] = scene.images.as_slice() else {
+        return Err("one text layer".into());
     };
-    let row = raster.width as usize * 4;
-    let mut rgba = Vec::with_capacity(raster.rgba.len());
-    for line in raster.rgba.chunks_exact(row) {
+    let (extent, pixels) = match &image.source {
+        wlr_content::ImageSource::Texture(raster) => ([raster.width, raster.height], &raster.rgba),
+        wlr_content::ImageSource::TextureWithInfo { image, .. } => {
+            ([image.width, image.height], &image.bytes)
+        }
+        _ => return Err("text raster source".into()),
+    };
+    let row = extent[0] as usize * 4;
+    let mut rgba = Vec::with_capacity(pixels.len());
+    for line in pixels.chunks_exact(row) {
         for pixel in line.as_chunks::<4>().0.iter().rev() {
             rgba.extend_from_slice(pixel);
         }
     }
     Ok(wlr_content::DecodedImage {
-        width: raster.width,
-        height: raster.height,
+        width: extent[0],
+        height: extent[1],
         rgba,
     })
 }
