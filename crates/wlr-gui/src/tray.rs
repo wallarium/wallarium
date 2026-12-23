@@ -7,7 +7,15 @@ pub mod menu;
 
 use wlr_control::protocol::{Stage, Status};
 
-use crate::{model::Activity, problem, tr};
+use crate::{
+    catalog::{
+        compat::needs_browser_package,
+        project::{ProjectType, read_project},
+    },
+    model::Activity,
+    problem, tr,
+};
+use std::path::Path;
 
 /// Overall state behind the tray icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -132,6 +140,16 @@ impl Summary {
 
     /// The summary of a status snapshot.
     pub fn of(status: &Status) -> Self {
+        // The assignment names the base project of a preset, so its type is the engine's.
+        Self::with(status, |project| {
+            read_project(project).is_ok_and(|meta| meta.kind == ProjectType::Web)
+        })
+    }
+
+    /// [`Self::of`] with a way to tell a Web project. It is asked only about failed
+    /// outputs while the browser package is missing.
+    fn with(status: &Status, is_web: impl Fn(&Path) -> bool) -> Self {
+        let no_browser = needs_browser_package(&status.installation.web);
         let activity = Activity::of(&status.outputs);
         let failures: Vec<(String, String)> = status
             .outputs
@@ -149,6 +167,12 @@ impl Summary {
                         crate::errors::ErrorKey::NeedsRecovery
                     }
                     None => crate::errors::ErrorKey::DisplayFailed,
+                };
+                let web = || o.desired.as_ref().is_some_and(|a| is_web(&a.project));
+                let key = if no_browser && web() {
+                    key.without_browser_package()
+                } else {
+                    key
                 };
                 (o.name.clone(), problem::what(key).to_owned())
             })
@@ -445,6 +469,42 @@ mod tests {
             "{description}"
         );
         assert!(!description.contains("--script-worker"), "{description}");
+    }
+
+    /// The manager says only that the saved wallpaper was not restored; the window
+    /// and the tray name the missing package.
+    #[test]
+    fn a_saved_web_wallpaper_without_the_browser_package_says_so() {
+        use crate::{errors::ErrorKey, i18n};
+        use wlr_control::protocol::{KindStatus, UnavailableCode};
+
+        let mut failed = output("DP-1", Stage::Failed, false, true);
+        failed.last_failure = Some(Problem::bare(ProblemCode::RestoreFailed));
+        let mut st = status(vec![failed]);
+        let mut said = |code, web| {
+            st.installation.web = KindStatus {
+                available: false,
+                code: Some(code),
+                reason: None,
+            };
+            Summary::with(&st, |project| {
+                assert_eq!(project, Path::new("/w"));
+                web
+            })
+            .failures[0]
+                .1
+                .clone()
+        };
+        let package = problem::what(ErrorKey::BrowserPackageMissing);
+        let restore = problem::what(ErrorKey::RestoreFailed);
+        assert_ne!(package, restore);
+        assert_eq!(said(UnavailableCode::RuntimeMissing, true), package);
+        assert_eq!(said(UnavailableCode::WrongVersion, true), package);
+        assert_eq!(said(UnavailableCode::RuntimeMissing, false), restore);
+        assert_eq!(said(UnavailableCode::PathMissing, true), restore);
+        // The tooltip cuts a message at 120 characters; this one fits in both languages.
+        let russian = i18n::translate_in(i18n::Language::Russian, package);
+        assert!(package.chars().count() <= 120 && russian.chars().count() <= 120);
     }
 
     #[test]
