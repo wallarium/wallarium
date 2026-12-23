@@ -344,7 +344,7 @@ fn run_outputs_inner(
     };
     // Adapter selection precedes surfaces. Every surface must explicitly admit
     // this adapter and the common encoded UNORM format before source activation.
-    let adapter = gpu.adapter();
+    let adapter = gpu.adapter()?;
     group::run(
         start,
         outputs,
@@ -454,7 +454,7 @@ fn sync_source_activity(
 }
 
 /// Admits a surface's capabilities on the host's adapter: render attachment,
-/// FIFO and opaque alpha (`single::Adapter::surface`).
+/// FIFO and opaque alpha (`single::Adapter::sink`).
 fn admit_capabilities(
     caps: wgpu::SurfaceCapabilities,
 ) -> Result<wgpu::SurfaceCapabilities, RenderError> {

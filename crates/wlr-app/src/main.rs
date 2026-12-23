@@ -740,13 +740,6 @@ fn run_wallpaper_group(
             web_runtime.as_deref(),
             monitor.as_deref(),
         )?;
-        // The device opens while the browser is configured and starts; a capture opens
-        // its own once the page is there.
-        let display_gpu = if command == "capture" {
-            shared_host::single::EarlyGpu::inline(pipeline_store::open_user)
-        } else {
-            shared_host::single::EarlyGpu::start(pipeline_store::open_user)
-        };
         let requested_size = size.unwrap_or([640, 360]);
         let fitted_viewport = web::viewport(requested_size)?;
         let timezone = web_timezone.unwrap_or_else(web::default_timezone);
@@ -861,7 +854,6 @@ fn run_wallpaper_group(
             }),
             management: management.as_ref(),
             stop: &web_stop,
-            launched: None,
         }));
         let properties = live_properties::LiveProperties::new(resolved.properties().clone(), None);
         // One browser for every output of a Web group, a view per distinct
@@ -873,7 +865,7 @@ fn run_wallpaper_group(
             control.shared_profile_prepared()?;
             let result = shared_host::run_managed(
                 start,
-                display_gpu,
+                shared_host::single::EarlyGpu::inline(pipeline_store::open_user),
                 shared.views(),
                 presentation_mode,
                 shared_host::Managed {
@@ -890,7 +882,7 @@ fn run_wallpaper_group(
         if is_mirror {
             shared_host::run_background(
                 start,
-                display_gpu,
+                shared_host::single::EarlyGpu::inline(pipeline_store::open_user),
                 mirror_screens,
                 Duration::from_secs_f64(duration),
                 presentation_mode,
@@ -907,7 +899,7 @@ fn run_wallpaper_group(
         let report = shared_host::single::run_single(
             start,
             options.mode,
-            display_gpu,
+            shared_host::single::EarlyGpu::inline(pipeline_store::open_user),
             shared_host::single::Options {
                 duration: options.duration,
                 member: shared_host::single::MemberOptions {

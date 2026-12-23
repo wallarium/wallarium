@@ -197,10 +197,10 @@ fn park_and_show(
     let stored = cache.path().join("wallarium/scene-cache/gpu-pipelines");
     // On a thread named as the display's own opening thread: the driver's
     // unnamed thread takes that name, not the platform loop's.
-    let gpu = std::thread::scope(|scope| {
+    let adapter = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("process-gpu".into())
-            .spawn_scoped(scope, || single::open_process_gpu(pipelines))
+            .spawn_scoped(scope, || single::Adapter::process(pipelines))
             .expect("GPU opening thread")
             .join()
             .expect("GPU opening thread")
@@ -222,7 +222,7 @@ fn park_and_show(
             properties: None,
             rate: wlr_control::protocol::PlaybackRate::NORMAL,
         },
-        gpu.into(),
+        adapter,
         Backend::Sim(Arc::clone(&display)),
     );
     let manager = {

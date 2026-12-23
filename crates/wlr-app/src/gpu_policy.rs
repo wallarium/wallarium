@@ -46,25 +46,16 @@ impl GpuPolicy {
         Vec::new()
     }
 
-    /// The process's instance and the renderer adapter, which admit a surface before
-    /// the device is open.
-    ///
-    /// # Errors
-    /// No renderer adapter.
-    pub fn renderer(&self) -> Result<(&GpuInstance, &wgpu::Adapter), RenderError> {
-        match &self.adapter {
-            Ok(adapter) => Ok((&self.instance, adapter)),
-            Err(reason) => Err(RenderError::Initialization(reason.clone())),
-        }
-    }
-
     /// Opens the renderer on the chosen adapter.
     ///
     /// # Errors
     /// No renderer adapter, or device creation failed.
     pub fn open(&self) -> Result<Gpu, RenderError> {
-        let (instance, adapter) = self.renderer()?;
-        Gpu::open(instance.clone(), adapter.clone())
+        let adapter = self
+            .adapter
+            .as_ref()
+            .map_err(|reason| RenderError::Initialization(reason.clone()))?;
+        Gpu::open(self.instance.clone(), adapter.clone())
     }
 }
 

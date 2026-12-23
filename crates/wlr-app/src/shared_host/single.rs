@@ -531,17 +531,10 @@ impl ClockPolicy {
     }
 }
 
-/// The display process's GPU on the adapter the process policy chose before any
-/// surface. Every surface — an independent output, each member of a group, a
-/// reconnected surface — must admit this adapter. The device may still be opening:
-/// a surface is admitted without it, and [`Self::gpu`] waits.
-pub(crate) struct Adapter(Mutex<Device>);
-
-enum Device {
-    Opening(EarlyGpu),
-    Open(Arc<wlr_render::Gpu>),
-    Failed(String),
-}
+/// The display process's GPU: opened once on the adapter the process policy
+/// chose before any surface. Every surface — an independent output, each
+/// member of a group, a reconnected surface — must admit this adapter.
+pub(crate) struct Adapter(Arc<wlr_render::Gpu>);
 
 /// The GPU a display command hands to its display host. A command that loads
 /// its content first starts opening it on a thread meanwhile
@@ -550,7 +543,7 @@ enum Device {
 #[must_use = "the display takes its GPU from this value"]
 pub(crate) struct EarlyGpu {
     /// Opening on its own thread; `None`: opened when the display asks for it.
-    opening: Option<std::thread::JoinHandle<Result<Arc<wlr_render::Gpu>, RenderError>>>,
+    opening: Option<std::thread::JoinHandle<Result<Adapter, RenderError>>>,
     pipelines: OpenStore,
 }
 
@@ -563,7 +556,7 @@ impl EarlyGpu {
         Self {
             opening: std::thread::Builder::new()
                 .name("process-gpu".into())
-                .spawn(move || open_process_gpu(pipelines))
+                .spawn(move || Adapter::process(pipelines))
                 .ok(),
             pipelines,
         }
@@ -578,30 +571,17 @@ impl EarlyGpu {
         }
     }
 
-    /// The outcome of `thread` instead of opening one.
-    #[cfg(test)]
-    pub(super) fn opening_on(
-        thread: std::thread::JoinHandle<Result<Arc<wlr_render::Gpu>, RenderError>>,
-    ) -> Self {
-        Self {
-            opening: Some(thread),
-            pipelines: || None,
-        }
-    }
-
-    /// The process GPU for the display, which waits for the device where it needs it.
-    pub(crate) fn adapter(self) -> Adapter {
-        Adapter(Mutex::new(Device::Opening(self)))
-    }
-
-    /// The opening thread's outcome, or the GPU opened now. A panic on the opening
-    /// thread continues on this one.
-    fn wait(&mut self) -> Result<Arc<wlr_render::Gpu>, RenderError> {
+    /// The process GPU: the opening thread's outcome, or the GPU opened now.
+    /// A panic on the opening thread continues on this one.
+    ///
+    /// # Errors
+    /// As [`Adapter::process`].
+    pub(crate) fn adapter(mut self) -> Result<Adapter, RenderError> {
         match self.opening.take() {
             Some(opening) => opening
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            None => open_process_gpu(self.pipelines),
+            None => Adapter::process(self.pipelines),
         }
     }
 }
@@ -618,62 +598,40 @@ impl Drop for EarlyGpu {
     }
 }
 
-/// Opens the renderer on the process policy's adapter now; compiled pipelines are kept
-/// in the store `pipelines` opens.
-pub(super) fn open_process_gpu(
-    pipelines: impl FnOnce() -> Option<Arc<dyn wlr_render::PipelineStore>>,
-) -> Result<Arc<wlr_render::Gpu>, RenderError> {
-    let gpu = process_policy()?.open()?;
-    Ok(Arc::new(gpu.with_pipeline_store(pipelines)))
-}
-
-fn process_policy() -> Result<&'static crate::gpu_policy::GpuPolicy, RenderError> {
-    crate::gpu_policy::process().map_err(|error| RenderError::Initialization(format!("{error:#}")))
-}
-
 impl Adapter {
-    /// A surface on `target` and its capabilities on the adapter; the process GPU binds
-    /// it to present there. The surface must admit render attachment, FIFO and opaque
-    /// alpha.
+    /// Opens the renderer on the process policy's adapter now; compiled
+    /// pipelines are kept in the store `pipelines` opens.
     ///
     /// # Errors
-    /// The policy refused (a malformed explicit render node), there is no renderer
-    /// adapter, or the surface does not admit it.
-    pub(super) fn surface(
+    /// The policy refused (a malformed explicit render node), there is no
+    /// renderer adapter, or device creation failed.
+    pub(crate) fn process(
+        pipelines: impl FnOnce() -> Option<Arc<dyn wlr_render::PipelineStore>>,
+    ) -> Result<Self, RenderError> {
+        let policy = crate::gpu_policy::process()
+            .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
+        Ok(Self(Arc::new(
+            policy.open()?.with_pipeline_store(pipelines),
+        )))
+    }
+
+    /// A sink on `target`, its capabilities on the adapter and the GPU it
+    /// renders with. The surface must admit render attachment, FIFO and
+    /// opaque alpha on that adapter.
+    pub(super) fn sink(
         &self,
         target: crate::output_sink::OutputTarget,
-    ) -> Result<(crate::output_sink::UnboundSink, wgpu::SurfaceCapabilities), RenderError> {
-        let (instance, adapter) = process_policy()?.renderer()?;
-        let sink = crate::output_sink::UnboundSink::create(instance, target)?;
-        let caps = super::admit_capabilities(sink.capabilities(adapter))?;
-        Ok((sink, caps))
-    }
-
-    /// The one GPU of the process, once its device is open.
-    ///
-    /// # Errors
-    /// Device creation failed, now or for an earlier surface.
-    pub(super) fn gpu(&self) -> Result<Arc<wlr_render::Gpu>, RenderError> {
-        let mut device = self.0.lock().expect("process GPU poisoned");
-        let early = match &mut *device {
-            Device::Open(gpu) => return Ok(Arc::clone(gpu)),
-            Device::Failed(reason) => return Err(RenderError::Initialization(reason.clone())),
-            Device::Opening(early) => early,
-        };
-        let opened = early.wait();
-        *device = match &opened {
-            Ok(gpu) => Device::Open(Arc::clone(gpu)),
-            Err(error) => Device::Failed(error.to_string()),
-        };
-        opened
-    }
-}
-
-/// A device a test opened itself.
-#[cfg(all(test, feature = "bench"))]
-impl From<Arc<wlr_render::Gpu>> for Adapter {
-    fn from(gpu: Arc<wlr_render::Gpu>) -> Self {
-        Self(Mutex::new(Device::Open(gpu)))
+    ) -> Result<
+        (
+            crate::output_sink::OutputSink,
+            wgpu::SurfaceCapabilities,
+            Arc<wlr_render::Gpu>,
+        ),
+        RenderError,
+    > {
+        let sink = crate::output_sink::OutputSink::create(&self.0, target)?;
+        let caps = super::admit_capabilities(sink.capabilities(&self.0.adapter))?;
+        Ok((sink, caps, Arc::clone(&self.0)))
     }
 }
 
@@ -686,7 +644,7 @@ pub(crate) struct Options {
 }
 
 /// Shows one independent output through the Shared host. Management and stop
-/// come from `start`; the display waits for the device of `gpu` where it needs it.
+/// come from `start`; the display takes `gpu` before any surface.
 pub(crate) fn run_single(
     start: GroupStart<'_>,
     output: OutputMode,
@@ -695,7 +653,7 @@ pub(crate) fn run_single(
     measurement: &mut crate::measurement::Run,
 ) -> Result<RunReport> {
     wlr_content::load_trace::mark("display-begin");
-    let adapter = gpu.adapter();
+    let adapter = gpu.adapter()?;
     let (output, setup) = setup(&start, output, options, adapter, Backend::Native);
     run_on(start, output, setup, Some(measurement))
 }
@@ -841,18 +799,23 @@ mod tests {
         }
     }
 
+    fn opening(thread: std::thread::JoinHandle<Result<Adapter, RenderError>>) -> EarlyGpu {
+        EarlyGpu {
+            opening: Some(thread),
+            pipelines: || None,
+        }
+    }
+
     /// The display takes the opening thread's own outcome.
     #[test]
     fn display_takes_the_opening_outcome() {
-        let gpu = EarlyGpu::opening_on(std::thread::spawn(|| {
+        let gpu = opening(std::thread::spawn(|| {
             Err(RenderError::Initialization("no adapter".into()))
         }));
-        let adapter = gpu.adapter();
         assert!(matches!(
-            adapter.gpu(),
+            gpu.adapter(),
             Err(RenderError::Initialization(reason)) if reason == "no adapter"
         ));
-        assert!(adapter.gpu().is_err(), "a later surface has no GPU either");
     }
 
     /// An opening the display never took is joined when it is dropped.
@@ -860,7 +823,7 @@ mod tests {
     fn untaken_opening_is_joined_on_drop() {
         let held = Arc::new(());
         let thread_held = Arc::clone(&held);
-        let gpu = EarlyGpu::opening_on(std::thread::spawn(move || {
+        let gpu = opening(std::thread::spawn(move || {
             drop(thread_held);
             Err(RenderError::Initialization("not taken".into()))
         }));
@@ -875,7 +838,6 @@ mod tests {
     fn early_gpu_opens_the_process_adapter() {
         EarlyGpu::start(|| None)
             .adapter()
-            .gpu()
             .expect("early process GPU");
     }
 
@@ -885,7 +847,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
     fn process_adapter_serves_every_surface() {
-        let adapter = EarlyGpu::inline(|| None).adapter();
+        let adapter = Adapter::process(|| None).expect("process GPU");
         let target = || {
             crate::output_sink::OutputTarget::Sim(wlr_platform::sim::SimTarget(
                 wlr_platform::sim::SimDisplay::new(wlr_platform::sim::SimConfig {
@@ -901,11 +863,9 @@ mod tests {
                 }),
             ))
         };
-        let (_first_sink, caps) = adapter.surface(target()).expect("first surface");
-        let first = adapter.gpu().expect("process GPU");
+        let (_first_sink, caps, first) = adapter.sink(target()).expect("first surface");
         assert!(caps.present_modes.contains(&wgpu::PresentMode::Fifo));
-        let (_second_sink, _) = adapter.surface(target()).expect("second surface");
-        let second = adapter.gpu().expect("process GPU");
+        let (_second_sink, _, second) = adapter.sink(target()).expect("second surface");
         assert!(
             Arc::ptr_eq(&first, &second),
             "every surface renders on the process GPU"
