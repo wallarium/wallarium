@@ -607,7 +607,9 @@ struct Instance {
     gpu_fault: Option<String>,
     /// Ends of the browser's GPU process so far.
     gpu_exits: u32,
-    graphics_loss: GraphicsLoss,
+    gpu_ended: Option<Instant>,
+    /// The host asked for the next end of the GPU process.
+    gpu_restart_asked: bool,
     wear: crate::cef_wear::Wear,
     /// The view whose renderer ended, as the helper reported it.
     renderer_terminated: Option<(crate::CefViewId, cef_ipc::RendererTermination)>,
@@ -672,6 +674,7 @@ struct View {
     /// startup budget, whichever comes first.
     activity_clock_from: Option<Instant>,
     pointer: crate::cef_pointer::Queue,
+    graphics: crate::cef_graphics_loss::PageGraphics,
 }
 
 /// The views of one instance: the registry of their numbers, kept the way the
@@ -845,24 +848,6 @@ fn error_context(
     compact: impl FnOnce() -> String,
 ) -> String {
     if trace { compact() } else { full() }
-}
-
-/// How far apart the end of the GPU process and the page's report of its lost WebGL
-/// context may arrive: they come on different pipes, and a paused page reports late.
-/// A context lost without such an end was dropped by the page itself.
-#[derive(Debug, Default)]
-struct GraphicsLoss {
-    gpu_ended: Option<Instant>,
-    reported: Option<Instant>,
-}
-impl GraphicsLoss {
-    const APART: Duration = Duration::from_secs(30);
-
-    fn broke_the_page(&self) -> bool {
-        self.gpu_ended
-            .zip(self.reported)
-            .is_some_and(|(end, lost)| end.max(lost).duration_since(end.min(lost)) <= Self::APART)
-    }
 }
 
 /// How many ends of its GPU process one browser may report in the journal.
@@ -1173,7 +1158,8 @@ impl CefInstance {
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 gpu_exits: 0,
-                graphics_loss: GraphicsLoss::default(),
+                gpu_ended: None,
+                gpu_restart_asked: false,
                 wear: crate::cef_wear::Wear::default(),
                 renderer_terminated: None,
                 epoch,
@@ -1785,7 +1771,7 @@ impl CefInstance {
     /// browser gives the growth back.
     ///
     /// # Errors
-    /// An unreadable scope or a failed control write.
+    /// A failed control write.
     pub fn relieve(&mut self, hidden: bool, now: Instant) -> Result<bool, WebError> {
         use crate::cef_wear::Relief;
         if self.instance.child.is_none()
@@ -1794,15 +1780,26 @@ impl CefInstance {
         {
             return Ok(false);
         }
-        let level = self.instance.scope_level()?;
-        let gpu_ended = self.instance.graphics_loss.gpu_ended;
+        // A browser that is just ending takes its scope along: its own end is reported
+        // elsewhere, here there is only nothing to measure this minute.
+        let level = match self.instance.scope_level() {
+            Ok(level) => level,
+            Err(error) => {
+                self.instance
+                    .retain_diagnostic(&format!("host: browser growth not measured: {error}\n"));
+                return Ok(false);
+            }
+        };
+        let gpu_ended = self.instance.gpu_ended;
         match self.instance.wear.observe(level, hidden, gpu_ended, now) {
             None => Ok(false),
             Some(Relief::NewBrowser) => Ok(true),
             Some(Relief::RestartGpu) => {
-                self.instance.retain_diagnostic(&format!(
-                    "host: the browser grew to {level:?}; restarting its GPU process\n"
-                ));
+                eprintln!(
+                    "web: the browser grew over a long run (memory {} ‰, open files {} ‰ of the limits); restarting its GPU process",
+                    level.memory, level.files
+                );
+                self.instance.gpu_restart_asked = true;
                 self.instance.priority.restart_gpu();
                 self.instance.flush_priority(&mut self.views)?; // false means retained, not lost.
                 Ok(false)
@@ -1813,7 +1810,12 @@ impl CefInstance {
     /// restore it: the browser lives, the wallpaper does not. Only a new browser draws
     /// it again.
     pub fn page_graphics_lost(&self) -> bool {
-        self.instance.graphics_loss.broke_the_page()
+        self.instance.gpu_ended.is_some_and(|ended| {
+            self.views
+                .open
+                .iter()
+                .any(|view| view.graphics.broken_by(ended))
+        })
     }
     /// Native helper epoch, advanced only after confirmed retirement and recreation.
     pub fn epoch(&self) -> u64 {
@@ -2771,7 +2773,10 @@ impl Instance {
                     let exits = append_counting_gpu_exits(&mut self.diagnostics, &bytes[..count]);
                     for _ in 0..exits {
                         self.gpu_exits += 1;
-                        self.graphics_loss.gpu_ended = Some(Instant::now());
+                        self.gpu_ended = Some(Instant::now());
+                        if std::mem::take(&mut self.gpu_restart_asked) {
+                            continue;
+                        }
                         if self.gpu_exits <= REPORTED_GPU_EXITS {
                             eprintln!(
                                 "web: the GPU process of the browser ended unexpectedly (time {} of this browser)",
@@ -3120,8 +3125,10 @@ impl Instance {
                 }
                 Kind::Activity(id) if self.caps_verified => {
                     let heard = views.sound.confirmed == id;
+                    let view = &mut views.open[addressed?];
+                    view.graphics.activity(header.height == 1, now);
                     self.accept_activity(
-                        &mut views.open[addressed?],
+                        view,
                         heard,
                         crate::cef_activity::Reply {
                             serial: header.sequence,
@@ -3171,7 +3178,7 @@ impl Instance {
                     self.observe_pcm_epoch(header.generation);
                 }
                 Kind::GraphicsLost(_) if self.caps_verified => {
-                    self.graphics_loss.reported = Some(now);
+                    views.open[addressed?].graphics.lost(now);
                 }
                 Kind::RendererTerminated(view, termination) if self.caps_verified => {
                     if self.renderer_terminated.is_some()
@@ -3814,6 +3821,7 @@ impl View {
             activity: crate::cef_activity::Host::default(),
             activity_clock_from: None,
             pointer: crate::cef_pointer::Queue::default(),
+            graphics: crate::cef_graphics_loss::PageGraphics::default(),
         })
     }
     /// Polls the frame stream; a closed transport is returned to the instance.
@@ -5374,7 +5382,8 @@ impl CefInstance {
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 gpu_exits: 0,
-                graphics_loss: GraphicsLoss::default(),
+                gpu_ended: None,
+                gpu_restart_asked: false,
                 wear: crate::cef_wear::Wear::default(),
                 renderer_terminated: None,
                 epoch: 0,
@@ -5424,6 +5433,7 @@ impl CefInstance {
                 activity: crate::cef_activity::Host::default(),
                 activity_clock_from: None,
                 pointer: crate::cef_pointer::Queue::default(),
+                graphics: crate::cef_graphics_loss::PageGraphics::default(),
             }),
         }
     }

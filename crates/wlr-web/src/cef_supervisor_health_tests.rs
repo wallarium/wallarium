@@ -2244,12 +2244,12 @@ fn graphics_lost_with_the_gpu_process_breaks_the_page_and_alone_does_not() {
     peer.health(0).unwrap();
     assert!(!peer.owner.page_graphics_lost());
     let lost = peer.time;
-    peer.owner.instance.graphics_loss.gpu_ended = lost.checked_sub(Duration::from_secs(31));
+    peer.owner.instance.gpu_ended = lost.checked_sub(Duration::from_secs(31));
     assert!(
         !peer.owner.page_graphics_lost(),
         "an old end is another matter"
     );
-    peer.owner.instance.graphics_loss.gpu_ended = Some(lost + Duration::from_secs(1));
+    peer.owner.instance.gpu_ended = Some(lost + Duration::from_secs(1));
     assert!(peer.owner.page_graphics_lost(), "the pipes keep no order");
     assert_eq!(
         peer.owner.recovery_reason(),
