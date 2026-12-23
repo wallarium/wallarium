@@ -530,8 +530,6 @@ fn desired_keeps_an_explicit_default_wallpaper_record() {
     round_trip(&config);
 }
 
-/// The former per-output `audio` (with `group`) is an unknown field in every
-/// request that carries assignments.
 /// `tools/tests/test_manager_unit.py` checks that the probes send these documents and read this
 /// status (`fixtures/manager/README.md`).
 #[test]
@@ -552,6 +550,8 @@ fn the_probes_and_the_protocol_agree() {
     assert_eq!(serde_json::to_value(&status).unwrap(), wire);
 }
 
+/// The former per-output `audio` (with `group`) is an unknown field in every
+/// request that carries assignments.
 #[test]
 fn assignment_audio_is_refused_in_requests() {
     let audio = json!({"output":"A","project":"/p","audio":{"volume":30}});
