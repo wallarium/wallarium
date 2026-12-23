@@ -85,3 +85,16 @@ fn notices_stay_above_the_apply_bar_of_the_catalog() {
     let dock = block(&app, "dock := VerticalLayout");
     assert!(dock.contains("y: parent.height - self.height - 24px - self.apply-height;"));
 }
+
+#[test]
+fn the_monitor_actions_wrap_when_large_text_needs_the_room() {
+    let monitors = read("ui/monitors.slint");
+    let row = block(
+        &monitors,
+        "if Backend.monitor-has-assignment && !Backend.can-forget: FlexboxLayout",
+    );
+    assert!(row.contains("flex-wrap: wrap;"));
+    for action in ["pause-checked", "stop-checked", "remove-checked"] {
+        assert!(row.contains(action), "{action}");
+    }
+}
