@@ -2837,6 +2837,42 @@ fn shared_execstop_quiesce_certifies_a_root_stopped_before_its_source() {
     }
 }
 
+/// The root is stopped before it read its bootstrap: it says that it started
+/// nothing and leaves the bootstrap unread, which resets the stream.
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_execstop_quiesce_certifies_a_root_that_never_read_its_bootstrap() {
+    let mut fixture = RuntimeFixture::new();
+    let group = fixture.group.as_mut().unwrap();
+    group.profile = false;
+    group.worker.stage = Stage::Launched;
+    let output = group.owner.output.clone();
+    let root = group.worker.ticket.request;
+    send(&mut group.worker.stream, &json!({"bootstrap":"unread"})).unwrap();
+    group.worker.stream.set_nonblocking(true).unwrap();
+    send(
+        &mut fixture.peer,
+        &json!({"event":super::super::NEVER_STARTED}),
+    )
+    .unwrap();
+    let (other, _) = UnixStream::pair().unwrap();
+    drop(std::mem::replace(&mut fixture.peer, other));
+    accept_shared_quiesce(&mut fixture);
+    let server = &mut fixture.base.server;
+    server.observe_group_scope(
+        &output,
+        root,
+        json!({"kind":"clean-scope-retired","request":root,"output":output,
+            "scope":{"epoch":"synthetic"},"clean_receipt":true,
+            "root_exit":{"kind":"exit-code","code":0}}),
+    );
+    server
+        .terminate(None, &wlr_platform::StopToken::default())
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(saved["runtime_active"], false);
+}
+
 /// The compositor leaves as the service stops: the root has ended on its own
 /// and its receipts are still on the socket. Nothing is left to stop once it
 /// is retired.

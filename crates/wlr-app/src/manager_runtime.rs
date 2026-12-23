@@ -2473,6 +2473,13 @@ impl Worker {
                     self.closed = true;
                     break;
                 }
+                // The end of the stream too: the peer left something of ours
+                // unread, as a process stopped before its bootstrap does. All
+                // it said was read before; its receipts still have to be there.
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                    self.closed = true;
+                    break;
+                }
                 Ok(count) => {
                     self.input.extend_from_slice(&chunk[..count]);
                     self.decode_events(events)?;
