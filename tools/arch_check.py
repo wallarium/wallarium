@@ -75,11 +75,13 @@ RUN_METHOD = re.compile(r"\.\s*(?:spawn|output|status)\s*\(\s*\)")
 RUST_TOKEN = re.compile(r"::|\w+|[^\s]")
 BRACKETS = {")": "(", "]": "[", "}": "{"}
 RUST_VISIBILITY = r"(?:pub(?:\([^\n)]*\))?\s+)?"
-# What types cannot keep from the queue: wgpu submits staged writes when it maps
-# their buffer, and the raw Vulkan device reaches the queue directly.
+# What types cannot keep from the queue: an instance or queue of wgpu's own type,
+# buffer mappings (wgpu submits the staged writes of the buffer) with the helpers
+# that map inside, and the raw device, which reaches the queue directly.
 GPU_QUEUE_USE = re.compile(
-    r"\b(?:map_async|raw_queue|get_device_queue2?|queue_submit2?|queue_present"
-    r"|queue_bind_sparse|queue_wait_idle|device_wait_idle)\b"
+    r"\bwgpu\s*::\s*(?:Instance|Queue)\b|\buse\s+wgpu\s*::\s*\{[^;]*\b(?:Instance|Queue)\b"
+    r"|\b(?:StagingBelt|DownloadBuffer|map_async|raw_queue|get_device_queue2?|queue_submit2?"
+    r"|queue_present|queue_bind_sparse|queue_wait_idle|device_wait_idle|wait_for_idle)\b"
 )
 SLEEP_CALL = re.compile(r"\b(?:std\s*::\s*)?thread\s*::\s*sleep\s*\(")
 CFG_TEST = re.compile(r"#\[cfg\((?:test|not\(test\))\)\]")
@@ -583,7 +585,7 @@ def check_gpu_queue(root: Path, _config: Config) -> list[Violation]:
         for use in GPU_QUEUE_USE.finditer(code):
             violations.append(Violation(
                 path.relative_to(root).as_posix(), code.count("\n", 0, use.start()) + 1, "gpu-queue",
-                f"{use[0]} reaches the device queue without its lock and races a surface change; "
+                f"{' '.join(use[0].split())} reaches the device queue without its lock and races a surface change; "
                 "go through wlr_render::GpuQueue",
             ))
     return violations
