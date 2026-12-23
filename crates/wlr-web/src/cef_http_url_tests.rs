@@ -322,7 +322,8 @@ fn same_origin_json_policy_keeps_foreign_connect_closed() {
 }
 
 #[test]
-fn head_returns_get_metadata_without_body_or_stream_reservation() {
+fn head_returns_get_metadata_of_a_file_of_any_length_without_a_body() {
+    const MIB: u64 = 1024 * 1024;
     use crate::cef_properties::UserProperties;
     fn metadata(response: &[u8], mime: &str, length: usize) {
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -389,63 +390,12 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
                 .all(|connection| connection.stream.is_none())
         );
     }
-    assert!(
-        matches!(
-            server
-                .assets
-                .request_http(
-                    "https://wallpaper.invalid/large.Js",
-                    "HEAD",
-                    Places::TAKEN,
-                    ByteRange::Ignored,
-                    Instant::now()
-                )
-                .unwrap(),
-            Some((AssetBody::Metadata(5_242_880), _, None))
-        ),
-        "HEAD does not require the body permit"
-    );
-    assert!(
-        matches!(
-            server
-                .assets
-                .request_http(
-                    "https://wallpaper.invalid/large.Js",
-                    "GET",
-                    Places::FREE,
-                    ByteRange::Ignored,
-                    Instant::now()
-                )
-                .unwrap(),
-            Some((AssetBody::RangeUnsupported, _, None))
-        ),
-        "GET Range policy unchanged"
-    );
-    for (name, length) in [
-        ("over.json", 4 * 1024 * 1024 + 1),
-        ("over.js", 64 * 1024 * 1024 + 1),
-    ] {
+    for (name, length) in [("over.json", 5 * MIB), ("over.js", 5 << 30)] {
         let file = std::fs::File::create(fixture.base.join(name)).unwrap();
         file.set_len(length).unwrap();
-        assert!(
-            server
-                .assets
-                .request_http(
-                    &format!("https://wallpaper.invalid/{name}"),
-                    "HEAD",
-                    Places::FREE,
-                    ByteRange::Absent,
-                    Instant::now()
-                )
-                .is_err()
-        );
-    }
-    for _ in 0..9 {
-        metadata(
-            &exchange(&mut server, "bounded.json", "HEAD", ""),
-            "application/json",
-            4 * 1024 * 1024,
-        );
+        let response = exchange(&mut server, name, "HEAD", "");
+        let headers = String::from_utf8(response).unwrap();
+        assert!(headers.contains(&format!("\r\nContent-Length: {length}\r\n")));
     }
     for path in ["missing.json", "unknown.bin"] {
         let response = exchange(&mut server, path, "HEAD", "");
@@ -455,43 +405,9 @@ fn head_returns_get_metadata_without_body_or_stream_reservation() {
     let response = get(&mut server, "local.json");
     assert!(
         response.ends_with(b"{\"local\":true}"),
-        "GET body still delivered without HEAD byte charges"
+        "GET still sends the body"
     );
     assert!(get(&mut server, route).ends_with(&gif));
-    // Metadata requests still consume the unchanged 512-request admission budget.
-    let mut limited = AssetServer::at_root(&fixture.base, "index.html").unwrap();
-    metadata(
-        &exchange(&mut limited, "local.json", "HEAD", ""),
-        "application/json",
-        14,
-    );
-    for _ in 1..512 {
-        assert!(matches!(
-            limited
-                .assets
-                .request_http(
-                    "https://wallpaper.invalid/local.json",
-                    "HEAD",
-                    Places::FREE,
-                    ByteRange::Absent,
-                    Instant::now()
-                )
-                .unwrap(),
-            Some((AssetBody::Metadata(14), "application/json", None))
-        ));
-    }
-    assert!(
-        limited
-            .assets
-            .request_http(
-                "https://wallpaper.invalid/local.json",
-                "HEAD",
-                Places::FREE,
-                ByteRange::Absent,
-                Instant::now()
-            )
-            .is_err()
-    );
 }
 
 #[test]
@@ -531,8 +447,6 @@ fn media_ranges_preserve_bounds_and_http_semantics() {
         std::fs::write(fixture.base.join(name), b"0123456789").unwrap();
     }
     std::fs::write(fixture.base.join("empty.wav"), b"").unwrap();
-    let large = std::fs::File::create(fixture.base.join("large.js")).unwrap();
-    large.set_len(5 * 1024 * 1024).unwrap();
     let mut server = AssetServer::at_root(&fixture.base, "index.html").unwrap();
     for (name, mime) in [
         ("sound.wav", "audio/wav"),
@@ -625,13 +539,6 @@ fn media_ranges_preserve_bounds_and_http_semantics() {
         !std::str::from_utf8(&head)
             .unwrap()
             .contains("Content-Range:")
-    );
-    verify(
-        &exchange(&mut server, "large.js", "GET", "Range: bytes=0-1\r\n"),
-        "416 Range Not Satisfiable",
-        "text/plain",
-        b"",
-        None,
     );
     assert!(
         server

@@ -2796,9 +2796,6 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     if let Some(imports) = crate::cef_imports::MountedImports::from_arguments(arguments)? {
         asset_server.install_imports(imports)?;
     }
-    if lifetime.is_none() {
-        asset_server.continuous();
-    }
     let mut audio_test = AudioTest {
         delay: 0,
         reload: arguments.iter().any(|arg| arg == "--wlr-audio-test-reload"),

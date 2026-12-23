@@ -170,7 +170,7 @@ fn deterministic_base_collision_and_unknown_namespaces_never_shadow_or_fall_back
     assert!(get(&mut server, route).starts_with(b"HTTP/1.1 200 OK\r\n"));
 }
 #[test]
-fn imports_charge_the_existing_shared_request_and_byte_budgets() {
+fn an_imported_image_may_be_asked_for_any_number_of_times() {
     let fixture = Fixture::new();
     let properties = configured(&fixture);
     let projected = event(&properties);
@@ -180,17 +180,13 @@ fn imports_charge_the_existing_shared_request_and_byte_budgets() {
     assets
         .install_imports(properties.imports().unwrap().mounted().unwrap())
         .unwrap();
-    for _ in 0..512 {
+    for _ in 0..600 {
         assert!(
-            crate::assets::tests::buffered_get(&mut assets, &url)
+            crate::assets::tests::whole_get(&assets, &url)
                 .unwrap()
                 .is_some()
         );
     }
-    assert!(matches!(
-        crate::assets::tests::buffered_get(&mut assets, &url),
-        Err(WebError::Limit(_))
-    ));
     let large = std::fs::OpenOptions::new()
         .write(true)
         .open(fixture.outer.join("files/same.png"))
@@ -206,17 +202,13 @@ fn imports_charge_the_existing_shared_request_and_byte_budgets() {
     assets
         .install_imports(large_properties.imports().unwrap().mounted().unwrap())
         .unwrap();
-    for _ in 0..7 {
+    for _ in 0..20 {
         assert!(
-            crate::assets::tests::buffered_get(&mut assets, &url)
+            crate::assets::tests::whole_get(&assets, &url)
                 .unwrap()
                 .is_some()
         );
     }
-    assert!(matches!(
-        crate::assets::tests::buffered_get(&mut assets, &url),
-        Err(WebError::Limit(_))
-    ));
 }
 #[test]
 fn import_source_type_path_origin_and_size_fail_closed() {
@@ -409,11 +401,11 @@ fn jpeg_malformed_magic_truncation_dimension_working_budget_and_mutation_refuse(
     changed[middle] ^= 1;
     std::fs::write(&path, &changed).unwrap();
     assert!(
-        crate::assets::tests::buffered_get(&mut assets, &url).is_err(),
+        crate::assets::tests::whole_get(&assets, &url).is_err(),
         "same-size magic-preserving content mutation is refused without codec work"
     );
     std::fs::write(&path, b"not a JPEG anymore").unwrap();
-    assert!(crate::assets::tests::buffered_get(&mut assets, &url).is_err());
+    assert!(crate::assets::tests::whole_get(&assets, &url).is_err());
     std::fs::write(&path, &valid).unwrap();
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(4 * 1024 * 1024 + 1).unwrap();
@@ -562,7 +554,7 @@ fn static_webp_bad_container_animation_budget_and_content_mutation_refuse() {
     changed[last] ^= 1;
     std::fs::write(&path, &changed).unwrap();
     assert!(
-        crate::assets::tests::buffered_get(&mut assets, &url).is_err(),
+        crate::assets::tests::whole_get(&assets, &url).is_err(),
         "same-size magic-preserving mutation cannot replace prepared bytes"
     );
 }
@@ -673,7 +665,7 @@ fn gif_bad_container_working_budget_and_content_mutation_refuse() {
     let mut changed = valid.clone();
     changed[11] ^= 1; // Background index: same size and GIF magic, not a new authority.
     std::fs::write(&path, changed).unwrap();
-    assert!(crate::assets::tests::buffered_get(&mut assets, &url).is_err());
+    assert!(crate::assets::tests::whole_get(&assets, &url).is_err());
 }
 
 #[test]

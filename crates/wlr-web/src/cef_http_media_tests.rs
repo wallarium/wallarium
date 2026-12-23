@@ -28,9 +28,7 @@ impl Fixture {
         file.set_len(length).unwrap();
     }
     fn server(&self) -> AssetServer {
-        let mut server = AssetServer::at_root(&self.0, "index.html").unwrap();
-        server.continuous();
-        server
+        AssetServer::at_root(&self.0, "index.html").unwrap()
     }
 }
 impl Drop for Fixture {
@@ -179,105 +177,127 @@ fn a_file_of_any_length_is_read_by_ranges_of_at_most_4_mib() {
 }
 
 #[test]
-fn a_whole_file_comes_without_a_range_and_over_the_budget_the_page_is_refused() {
+fn a_whole_file_comes_without_a_range() {
     let fixture = Fixture::new("whole");
     let file = fixture.numbered("whole.webm", 5 * MIB);
-    fixture.numbered("small.ogg", 3);
-    fixture.sparse("max.mp4", 512 * MIB);
     let mut server = fixture.server();
     let answer = exchange(&mut server, "GET", "whole.webm", "");
     assert_eq!(answer.status(), "200");
     assert!(answer.body == file);
-    // 512 MiB a minute: the long file is over what is left of them, the short is not.
-    for (name, expected) in [("max.mp4", "503"), ("small.ogg", "200")] {
-        let answer = exchange(&mut server, "GET", name, "");
-        assert_eq!(answer.status(), expected, "{name}");
-    }
 }
 
-fn get(
-    assets: &mut WebAssets,
-    name: &str,
-    range: ByteRange,
-    now: Instant,
-) -> Result<Option<AssetBody>, WebError> {
-    let url = format!("https://wallpaper.invalid/{name}");
-    let answer = assets.request_http(&url, "GET", Places::FREE, range, now)?;
-    Ok(answer.map(|(body, _, _)| body))
-}
-
+/// An animation of single pictures, and one picture larger than any limit there was.
 #[test]
-fn media_that_spent_its_budgets_is_refused_and_the_page_still_loads_its_files() {
-    let fixture = Fixture::new("budgets");
-    fixture.sparse("video.webm", 600 * 5_000_000);
-    fixture.sparse("music.ogg", 256 * MIB);
-    fixture.sparse("engine.js", 20 * MIB);
-    let mut assets = WebAssets::open(&fixture.0, "index.html").unwrap();
-    assets.continuous();
-    let start = Instant::now();
-    // Ten minutes of 5 MB/s.
-    for at in (0..600 * 5_000_000).step_by(4 * MIB as usize) {
-        let range = ByteRange::From {
-            first: at,
-            last: None,
-        };
-        let now = start + Duration::from_millis(at / 5_000);
-        let answer = get(&mut assets, "video.webm", range, now).unwrap();
-        assert!(matches!(answer, Some(AssetBody::Media { .. })), "at {at}");
-    }
-
-    let now = start + Duration::from_secs(700);
-    for _ in 0..2 {
-        let answer = get(&mut assets, "music.ogg", ByteRange::Absent, now).unwrap();
-        assert!(matches!(answer, Some(AssetBody::Media { .. })));
-    }
-    for _ in 0..600 {
-        get(&mut assets, "video.webm", ByteRange::Suffix(1), now).expect("the browser stays");
-    }
-    for range in [ByteRange::Absent, ByteRange::Suffix(1)] {
-        let refused = get(&mut assets, "video.webm", range, now).unwrap();
-        assert!(matches!(refused, Some(AssetBody::Busy)), "{range:?}");
-    }
-    assert!(matches!(
-        get(&mut assets, "small.css", ByteRange::Absent, now),
-        Ok(Some(AssetBody::Buffered(_)))
-    ));
-    assert!(matches!(
-        get(&mut assets, "engine.js", ByteRange::Absent, now),
-        Ok(Some(AssetBody::Stream(_)))
-    ));
-    let later = now + Duration::from_secs(60);
-    let again = get(&mut assets, "video.webm", ByteRange::Suffix(1), later).unwrap();
-    assert!(matches!(again, Some(AssetBody::Media { .. })));
-}
-
-#[test]
-fn held_media_takes_no_place_of_a_large_script() {
-    let fixture = Fixture::new("places");
-    fixture.sparse("held.webm", 64 * MIB);
-    let script = fixture.numbered("engine.js", 5 * MIB);
+fn many_files_and_large_files_are_all_served() {
+    let fixture = Fixture::new("many");
+    let picture = fixture.numbered("frame.png", 100_000);
     let mut server = fixture.server();
-    let held: Vec<_> = (0..4)
+    for number in 0..700 {
+        let answer = exchange(&mut server, "GET", &format!("frame.png?{number}"), "");
+        assert_eq!(answer.status(), "200", "{number}");
+        assert!(answer.body == picture);
+    }
+    let large = fixture.numbered("large.png", 12 * MIB);
+    let answer = exchange(&mut server, "GET", "large.png", "");
+    assert!(answer.body == large);
+}
+
+#[test]
+fn unread_bodies_take_nothing_from_a_file_that_is_read() {
+    let fixture = Fixture::new("held");
+    fixture.sparse("held.webm", 64 * MIB);
+    let script = fixture.numbered("engine.js", 20 * MIB);
+    let mut server = fixture.server();
+    let held: Vec<_> = (0..MAX_CONNECTIONS - 1)
         .map(|_| send(&server, "GET", "held.webm", ""))
         .collect();
+    let answer = exchange(&mut server, "GET", "engine.js", "");
+    assert!(answer.body == script);
+    assert_eq!(server.connections.len(), held.len());
+}
+
+#[test]
+fn a_request_beyond_the_places_waits_for_one() {
+    let fixture = Fixture::new("queue");
+    fixture.sparse("held.data", 64 * MIB);
+    let mut server = fixture.server();
+    let mut held: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| send(&server, "GET", "held.data", ""))
+        .collect();
     let until = Instant::now() + Duration::from_secs(2);
-    while server
-        .connections
-        .iter()
-        .filter(|connection| connection.stream.is_some())
-        .count()
-        < held.len()
-    {
+    while server.connections.len() < MAX_CONNECTIONS {
         assert!(Instant::now() < until);
         server.tick().unwrap();
     }
-    let answer = exchange(&mut server, "GET", "held.webm", "");
-    assert_eq!(answer.status(), "503", "a fifth whole video waits");
-    let answer = exchange(&mut server, "GET", "held.webm", "Range: bytes=5-9\r\n");
-    assert_eq!(answer.body, [0; 5], "a range needs no place");
-    let answer = exchange(&mut server, "GET", "engine.js", "");
-    assert_eq!(answer.status(), "200");
-    assert!(answer.body == script);
+    let mut waiting = send(&server, "GET", "small.css", "");
+    let mut response = Vec::new();
+    for _ in 0..50 {
+        server.tick().unwrap();
+        assert!(!read(&mut waiting, &mut response));
+    }
+    assert!(response.is_empty());
+    drop(held.pop());
+    while !read(&mut waiting, &mut response) {
+        assert!(Instant::now() < until, "a freed place is taken");
+        server.tick().unwrap();
+    }
+    assert_eq!(Response::new(&response).body, b"html{color:red}");
+}
+
+/// The loop that shows the pages sends the files too.
+#[test]
+fn one_turn_is_short_however_much_is_asked_for() {
+    let fixture = Fixture::new("turn");
+    fixture.sparse("huge.data", 1024 * MIB);
+    let mut server = fixture.server();
+    let mut readers: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| send(&server, "GET", "huge.data", ""))
+        .collect();
+    let mut longest = Vec::new();
+    for _ in 0..200 {
+        let started = Instant::now();
+        server.tick().unwrap();
+        longest.push(started.elapsed());
+        for reader in &mut readers {
+            read(reader, &mut Vec::new());
+        }
+    }
+    longest.sort_unstable();
+    let usual = longest[longest.len() / 2];
+    assert!(usual < TURN * 5, "a turn takes {usual:?}");
+    let mut sent = server
+        .connections
+        .iter()
+        .filter_map(|connection| Some(connection.stream.as_ref()?.sent()))
+        .collect::<Vec<_>>();
+    sent.sort_unstable();
+    assert_eq!(sent.len(), MAX_CONNECTIONS);
+    assert!(
+        sent[0] > 0 && sent[MAX_CONNECTIONS - 1] < sent[0] * 4,
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_request_that_is_no_request_ends_only_its_connection() {
+    let fixture = Fixture::new("header");
+    let mut server = fixture.server();
+    for headers in [format!("X: {}\r\n", "a".repeat(9000))] {
+        let mut client = send(&server, "GET", "small.css", &headers);
+        let until = Instant::now() + Duration::from_secs(2);
+        // The rest of the request is never read, which the client sees as a reset.
+        let mut chunk = [0; 64];
+        loop {
+            assert!(Instant::now() < until);
+            server.tick().expect("the browser stays");
+            match client.read(&mut chunk) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                _ => break,
+            }
+        }
+    }
+    let answer = exchange(&mut server, "GET", "small.css", "");
+    assert_eq!(answer.body, b"html{color:red}");
 }
 
 /// One damaged file of a project is a missing file, and the rest goes on.
@@ -332,6 +352,7 @@ fn a_file_cut_short_while_it_is_sent_ends_only_its_connection() {
             server.tick().unwrap();
         }
         fixture.sparse(name, 0);
+        rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4 << 20).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
         let mut response = Vec::new();
         while !read(&mut client, &mut response) {
@@ -354,38 +375,37 @@ fn a_reader_that_stops_is_dropped_and_goes_on_from_the_same_place() {
     let fixture = Fixture::new("slow");
     let file = fixture.numbered("slow.webm", 24 * MIB);
     let mut server = fixture.server();
-    for range in ["Range: bytes=0-\r\n", ""] {
-        let mut client = send(&server, "GET", "slow.webm", range);
-        rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096).unwrap();
-        let start = Instant::now();
-        server.tick_at(start).unwrap();
-        for connection in &server.connections {
-            rustix::net::sockopt::set_socket_send_buffer_size(&connection.socket, 4096).unwrap();
-        }
-        for _ in 0..50 {
-            server.tick_at(start).unwrap();
-        }
-        assert_eq!(server.connections.len(), 1);
-        let deadline = server.connections[0]
-            .deadline
-            .expect("media may stay unread");
-        server
-            .tick_at(deadline)
-            .expect("a held video is no fault of the browser");
-        assert!(server.connections.is_empty());
-
-        let mut response = Vec::new();
-        while !read(&mut client, &mut response) {}
-        let first = Response::new(&response).body;
-        let sent = first.len();
-        assert!((1..4 * MIB as usize).contains(&sent), "{range:?}: {sent}");
-        let rest = exchange(
-            &mut server,
-            "GET",
-            "slow.webm",
-            &format!("Range: bytes={}-\r\n", first.len()),
-        );
-        let both = [first, rest.body].concat();
-        assert!(both == file[..both.len()], "no gap and no repeat");
+    let mut client = send(&server, "GET", "slow.webm", "Range: bytes=0-\r\n");
+    rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096).unwrap();
+    let start = Instant::now();
+    server.tick_at(start).unwrap();
+    for connection in &server.connections {
+        rustix::net::sockopt::set_socket_send_buffer_size(&connection.socket, 4096).unwrap();
     }
+    for _ in 0..50 {
+        server.tick_at(start).unwrap();
+    }
+    assert_eq!(server.connections.len(), 1);
+    let deadline = server.connections[0]
+        .deadline
+        .expect("media may stay unread");
+    server
+        .tick_at(deadline)
+        .expect("a held video is no fault of the browser");
+    assert!(server.connections.is_empty());
+
+    rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4 << 20).unwrap();
+    let mut response = Vec::new();
+    while !read(&mut client, &mut response) {}
+    let first = Response::new(&response).body;
+    let sent = first.len();
+    assert!((1..4 * MIB as usize).contains(&sent), "{sent}");
+    let rest = exchange(
+        &mut server,
+        "GET",
+        "slow.webm",
+        &format!("Range: bytes={}-\r\n", first.len()),
+    );
+    let both = [first, rest.body].concat();
+    assert!(both == file[..both.len()], "no gap and no repeat");
 }

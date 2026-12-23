@@ -107,10 +107,10 @@ fn missing_only_does_not_hide_symlink_directory_or_size_faults() {
         .unwrap()
         .set_len(4 * 1024 * 1024 + 1)
         .unwrap();
-    let mut assets = WebAssets::open(&root, "index.html").unwrap();
-    let mut get = |target: &str| {
+    let assets = WebAssets::open(&root, "index.html").unwrap();
+    let get = |target: &str| {
         let url = format!("https://wallpaper.invalid/{target}");
-        crate::assets::tests::buffered_get(&mut assets, &url)
+        crate::assets::tests::whole_get(&assets, &url)
     };
     for target in ["link.js", "dangling.js", "directory.js"] {
         assert!(
@@ -118,8 +118,8 @@ fn missing_only_does_not_hide_symlink_directory_or_size_faults() {
             "not there for a page: {target}"
         );
     }
-    assert!(
-        get("oversized.css").is_err(),
-        "a file over a limit of the engine is an explicit refusal"
+    assert_eq!(
+        get("oversized.css").unwrap().unwrap().0.len(),
+        4 * 1024 * 1024 + 1
     );
 }

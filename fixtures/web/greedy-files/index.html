@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>Greedy files</title>
+<style>html, body { margin: 0; background: #000; }</style>
+<!-- Draws in every frame. After the first ten seconds it also reads one large file over
+     and over in six connections, and never keeps a byte of it. -->
+<script>
+'use strict';
+let frame = 0;
+(function draw() {
+  document.documentElement.style.background = `rgb(${frame++ % 256}, 64, 32)`;
+  requestAnimationFrame(draw);
+})();
+async function read() {
+  for (;;) {
+    const reader = (await fetch(`large.data?${Math.random()}`)).body.getReader();
+    while (!(await reader.read()).done);
+  }
+}
+setTimeout(() => { for (let i = 0; i < 6; i += 1) read(); }, 10000);
+</script>
