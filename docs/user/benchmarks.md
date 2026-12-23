@@ -3,7 +3,8 @@
 A cell is the range over two runs, or the median and the range over more. "Over idle" is the increase over the nearest idle
 windows before and after. "n/s": black screen. An increase inside the spread of idle itself is noise.
 
-- **Less work:** linux-wallpaperengine does not run the colour cycle of Abstract Landscape and shows nothing for Hexagon New.
+- **Less work:** linux-wallpaperengine draws both scenes incorrectly. Abstract Landscape keeps one colour, so about 1 % of its pixels
+  change between two screenshots instead of nearly all; the Knight clock is tiny and at the bottom. Hexagon New is black.
 - **More work:** linux-wallpaperengine redraws the 30 fps video at 60 fps.
 - **Different frames** are counted separately from sent ones: a player may send the same picture again.
 - **CPU of linux-wallpaperengine depends on the compositor:** 24–29 % of a core for scenes under niri, about 2 % under KWin.
