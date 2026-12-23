@@ -732,32 +732,37 @@ export component MonitorsPage inherits Rectangle {
                                 }
                             }
                             // Every action goes to all checked monitors at once.
-                            if Backend.monitor-has-assignment && !Backend.can-forget: HorizontalLayout {
+                            if Backend.monitor-has-assignment && !Backend.can-forget: FlexboxLayout {
+                                // Large text moves "Remove" to a line of its own.
+                                flex-wrap: wrap;
+                                alignment: space-between;
                                 spacing: 8px;
-                                Button {
-                                    compact: true;
-                                    has-icon: true;
-                                    icon: m.paused-manual ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
-                                    text: m.paused-manual ? @tr("Resume") : @tr("Pause");
-                                    alt-text: m.paused-manual ? @tr("Pause") : @tr("Resume");
-                                    enabled: root.online && (m.stage == 6 || Backend.checked-count > 1) && !m.reconfiguring;
-                                    clicked => { Backend.pause-checked(!m.paused-manual); }
-                                }
-                                Button {
-                                    property <bool> starting: m.stage == 0;
-                                    compact: true;
-                                    has-icon: true;
-                                    icon: self.starting ? @image-url("icons/play.svg") : @image-url("icons/stop.svg");
-                                    text: self.starting ? @tr("Start") : @tr("Stop");
-                                    alt-text: self.starting ? @tr("Stop") : @tr("Start");
-                                    enabled: root.online && !m.reconfiguring;
-                                    busy: Backend.run-checked-busy;
-                                    clicked => {
-                                        if self.starting { Backend.start-checked(); }
-                                        else { Backend.stop-checked(); }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Button {
+                                        compact: true;
+                                        has-icon: true;
+                                        icon: m.paused-manual ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
+                                        text: m.paused-manual ? @tr("Resume") : @tr("Pause");
+                                        alt-text: m.paused-manual ? @tr("Pause") : @tr("Resume");
+                                        enabled: root.online && (m.stage == 6 || Backend.checked-count > 1) && !m.reconfiguring;
+                                        clicked => { Backend.pause-checked(!m.paused-manual); }
+                                    }
+                                    Button {
+                                        property <bool> starting: m.stage == 0;
+                                        compact: true;
+                                        has-icon: true;
+                                        icon: self.starting ? @image-url("icons/play.svg") : @image-url("icons/stop.svg");
+                                        text: self.starting ? @tr("Start") : @tr("Stop");
+                                        alt-text: self.starting ? @tr("Stop") : @tr("Start");
+                                        enabled: root.online && !m.reconfiguring;
+                                        busy: Backend.run-checked-busy;
+                                        clicked => {
+                                            if self.starting { Backend.start-checked(); }
+                                            else { Backend.stop-checked(); }
+                                        }
                                     }
                                 }
-                                Rectangle { horizontal-stretch: 1; }
                                 Button {
                                     compact: true;
                                     variant: 3;

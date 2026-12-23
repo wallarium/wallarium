@@ -390,6 +390,7 @@ fn analysis_card(
         .unwrap_or(Tone::Muted);
     SoundCard {
         switch_enabled: base.switch_enabled,
+        reactive: base.reactive,
         line: lines
             .into_iter()
             .map(|(line, _)| line)

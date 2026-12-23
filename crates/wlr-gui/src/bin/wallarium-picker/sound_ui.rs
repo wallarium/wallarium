@@ -138,6 +138,7 @@ impl App {
             b.set_sound_note(SharedString::from(card.note));
             b.set_edit_analysis(audio.analysis_or_default());
             b.set_analysis_switch_enabled(card.analysis.switch_enabled);
+            b.set_analysis_reactive(card.analysis.reactive);
             b.set_analysis_line(card.analysis.line.into());
             b.set_analysis_tone(card.analysis.tone.code());
         });

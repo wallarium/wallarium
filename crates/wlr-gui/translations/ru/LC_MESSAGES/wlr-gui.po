@@ -237,8 +237,8 @@ msgstr "Список мониторов появится после подклю
 msgid "Choose a wallpaper"
 msgstr "Выберите обои"
 
-msgid "Arrows, Home/End, PageUp/PageDown move through the grid; Enter selects, Enter again applies; double-click applies at once; Ctrl+F searches."
-msgstr "Стрелки, Home/End, PageUp/PageDown — перемещение по сетке; Enter — выбрать, ещё раз — применить; двойной щелчок — применить сразу; Ctrl+F — поиск."
+msgid "Arrows, Home/End, PageUp/PageDown move through the grid; Enter selects, Enter again or Ctrl+Enter applies; double-click applies at once; Ctrl+F searches."
+msgstr "Стрелки, Home/End, PageUp/PageDown — перемещение по сетке; Enter — выбрать, ещё раз или Ctrl+Enter — применить; двойной щелчок — применить сразу; Ctrl+F — поиск."
 
 msgid "Now on: {}"
 msgstr "Сейчас на: {}"
@@ -264,8 +264,11 @@ msgstr "Проверяю проект в движке…"
 msgid "Where to show"
 msgstr "Куда поставить"
 
-msgid "Click monitors to select them."
-msgstr "Щёлкните мониторы, чтобы выбрать."
+msgid "Click monitors to select them; Ctrl+Enter applies."
+msgstr "Щёлкните мониторы, чтобы выбрать; Ctrl+Enter — применить."
+
+msgid "Ctrl+Enter applies."
+msgstr "Ctrl+Enter — применить."
 
 msgid "All monitors"
 msgstr "Все мониторы"
@@ -1316,6 +1319,9 @@ msgstr "Слушает звук компьютера, не микрофон. Н�
 
 msgid "More"
 msgstr "Подробнее"
+
+msgid "In silence such a wallpaper can be empty or black."
+msgstr "В тишине такие обои могут быть пустыми или чёрными."
 
 msgid "Reacts to sound"
 msgstr "Реагирует на звук"

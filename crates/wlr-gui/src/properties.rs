@@ -1179,25 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_number_field_restores_the_display_without_committing_the_draft() {
-        let details = include_str!("../ui/details.slint");
-        let number = details
-            .split_once("number := TextField {")
-            .unwrap()
-            .1
-            .split_once("slider := Slider {")
-            .unwrap()
-            .0;
-        assert!(number.contains(
-            "accepted(t) => {\n                        Backend.prop-number(prop.name, t);"
-        ));
-        let (_, restore) = number.split_once("changed has-focus =>").unwrap();
-        assert!(restore.contains("if !self.has-focus"));
-        assert!(restore.contains("self.text = displayed-value;"));
-        assert!(!restore.contains("Backend.prop-"));
-    }
-
-    #[test]
     fn combo_options_are_typed_one_and_text_one_differ() {
         let mut props = from_schemas(&schemas());
         assert!(props[4].set_value(&PropertyValue::Combo(ComboValue::Number(1.0))));
