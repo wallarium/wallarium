@@ -377,6 +377,35 @@ pub(crate) fn capture_owned_controlled(
     let process = Process::spawn_owned(command, input)?;
     capture_owned_process(process, control)
 }
+/// The refusal of a probe that exited with `code`: its error lines without
+/// the reporting component's address and the descriptor path. They can quote the file, so control
+/// characters are dropped and the text is bounded.
+fn refusal(diagnostics: &[u8], code: Option<i32>) -> VideoError {
+    let input = crate::ffmpeg_input::stdin_path().unwrap_or("stdin");
+    const MAX_CHARS: usize = 240;
+    let text = String::from_utf8_lossy(diagnostics);
+    let said = text
+        .lines()
+        .map(|line| match line.strip_prefix('[') {
+            Some(tagged) => tagged.split_once("] ").map_or(line, |(_, rest)| rest),
+            None => line,
+        })
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let said: String = said
+        .replace(&format!("{input}: "), "")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_CHARS)
+        .collect();
+    if said.is_empty() {
+        VideoError::Backend("ffprobe", code)
+    } else {
+        VideoError::Unreadable(said.into())
+    }
+}
 fn capture_owned_process(
     mut process: Process,
     control: &PrepareCancel,
@@ -385,14 +414,14 @@ fn capture_owned_process(
     let started = Instant::now();
     let result = (|| {
         let mut output = Vec::new();
-        let mut error_bytes = 0;
+        let mut diagnostics = Vec::new();
         let mut stdout_eof = false;
         let mut stderr_eof = false;
         let mut buffer = [0; 4096];
         loop {
             control.check_stage("ffprobe-capture", started, format_args!(
                 "owner=probe pid={} reaped={} stdout_eof={} stderr_eof={} stdout_bytes={} stderr_bytes={}",
-                process.id(), process.is_reaped(), stdout_eof, stderr_eof, output.len(), error_bytes,
+                process.id(), process.is_reaped(), stdout_eof, stderr_eof, output.len(), diagnostics.len(),
             ))?;
             if let Some(count) = read_available(&mut process.stdout, &mut buffer)? {
                 stdout_eof |= count == 0;
@@ -403,10 +432,10 @@ fn capture_owned_process(
             }
             if let Some(count) = read_available(&mut process.stderr, &mut buffer)? {
                 stderr_eof |= count == 0;
-                error_bytes += count;
-                if error_bytes > MAX_PROBE_BYTES {
+                if diagnostics.len() + count > MAX_PROBE_BYTES {
                     return Err(VideoError::Limit("probe diagnostics"));
                 }
+                diagnostics.extend_from_slice(&buffer[..count]);
             }
             if stdout_eof
                 && stderr_eof
@@ -415,7 +444,7 @@ fn capture_owned_process(
                 return if status.success() {
                     Ok(output)
                 } else {
-                    Err(VideoError::Backend("ffprobe", status.code()))
+                    Err(refusal(&diagnostics, status.code()))
                 };
             }
             thread::sleep(Duration::from_millis(2));
@@ -446,6 +475,34 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
+
+    /// What ffprobe says about a broken file is the reason the user reads.
+    #[test]
+    fn a_refused_probe_keeps_what_the_tool_said() {
+        let input = crate::ffmpeg_input::stdin_path().unwrap();
+        let said = format!(
+            "[mov,mp4,m4a @ 0x55d0c8a0] moov atom not found\n{input}: Invalid data found\x1b[31m\n"
+        );
+        assert_eq!(
+            refusal(said.as_bytes(), Some(1)).to_string(),
+            "the media file cannot be read: moov atom not found; Invalid data found[31m"
+        );
+        assert!(matches!(
+            refusal(b" \n", Some(1)),
+            VideoError::Backend("ffprobe", Some(1))
+        ));
+        let long = refusal("é".repeat(5000).as_bytes(), None).to_string();
+        assert!(long.chars().count() < 300, "{}", long.len());
+
+        let mut failing = Command::new("/bin/sh");
+        failing.args(["-c", "echo 'moov atom not found' >&2; exit 1"]);
+        let file = File::open("/dev/null").unwrap();
+        let error = capture_controlled(&mut failing, &file, &PrepareCancel::new());
+        assert!(
+            matches!(&error, Err(VideoError::Unreadable(said)) if &**said == "moov atom not found"),
+            "{error:?}"
+        );
+    }
 
     /// Baseline finding 13 on macOS: each spawn reads its stdin from the start,
     /// whatever an earlier spawn consumed. `cat` reads stdin itself, the way

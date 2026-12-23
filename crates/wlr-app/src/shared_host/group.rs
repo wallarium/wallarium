@@ -321,14 +321,35 @@ impl<'start> Group<'start> {
         } else {
             None
         };
-        let target_confirms = if let Some(control) = single_control {
-            control
-                .factory_enter()
-                .map_err(|error| RenderError::Initialization(error.to_string()))?;
-            target.confirms_visual_withdrawal()
-        } else {
-            false
+        let Some(control) = single_control else {
+            return SharedOutputPresenter::attach(self.joining(
+                index,
+                target,
+                size,
+                probe_clock,
+                None,
+            )?);
         };
+        control
+            .factory_enter()
+            .map_err(|error| RenderError::Initialization(error.to_string()))?;
+        let join = self
+            .joining(index, target, size, probe_clock, Some(control))
+            .inspect_err(|_| control.factory_refused())?;
+        SharedOutputPresenter::attach(join)
+    }
+
+    /// The surface of participant `index` admitted to the source, before any
+    /// presenter exists for it.
+    fn joining(
+        &self,
+        index: usize,
+        target: crate::output_sink::OutputTarget,
+        size: wlr_platform::SurfaceSize,
+        probe_clock: Option<crate::measurement::Clock>,
+        single_control: Option<&crate::manager::WorkerControl>,
+    ) -> Result<Join, RenderError> {
+        let target_confirms = single_control.is_some() && target.confirms_visual_withdrawal();
         let pointer_unavailable = target.pointer_input_unavailable();
         wlr_content::load_trace::mark("surface-attach");
         let (sink, caps, gpu) = self.adapter.sink(target)?;
@@ -369,7 +390,7 @@ impl<'start> Group<'start> {
             self.stops[index].clone(),
         )?
         .with_pointer(self.surface_pointer.clone(), pointer_unavailable);
-        SharedOutputPresenter::attach(Join {
+        Ok(Join {
             member,
             surface: size,
             source: Arc::clone(&self.source),
@@ -430,19 +451,15 @@ impl<'start> Group<'start> {
             .take()
             .ok_or_else(|| invalid("shared scene start already consumed"))?;
         let frame_rate = core.frame_rate_cap();
-        let (producer, failure) =
-            match GroupProducer::prepare(gpu, format, start, reserved_bytes, surface, frame_rate) {
-                Ok((producer, bytes)) => {
-                    let failure = self
-                        .budget
-                        .lock()
-                        .expect("GPU reservation poisoned")
-                        .scene(bytes)
-                        .err();
-                    (Some(producer), failure)
-                }
-                Err(error) => (None, Some(error)),
-            };
+        let (producer, bytes) =
+            GroupProducer::prepare(gpu, format, start, reserved_bytes, surface, frame_rate)
+                .map_err(|refusal| core.refuse(refusal))?;
+        let failure = self
+            .budget
+            .lock()
+            .expect("GPU reservation poisoned")
+            .scene(bytes)
+            .err();
         core.install(format, producer, failure)?;
         Ok(format)
     }
@@ -725,6 +742,9 @@ pub(super) fn run(
             None,
         ),
     };
+    if independent && let Some(control) = &group.source_control {
+        independent_source_retired(control, source_clean, source_result.as_ref().err());
+    }
     let clean = source_clean
         && failures
             .iter()
@@ -743,9 +763,6 @@ pub(super) fn run(
     if let Some(control) = group.control.group() {
         control.native_finished(clean);
     }
-    if independent && let Some(control) = &group.source_control {
-        independent_source_retired(control, source_clean);
-    }
     if let Some(measurement) = measurement {
         measurement.finish(result.is_ok());
     }
@@ -754,14 +771,20 @@ pub(super) fn run(
 
 /// The source of an independent worker retired: a retirement that was not
 /// confirmed (`source_clean` false) makes the worker's final receipt unclean.
+/// `error`: how the source ended, the reason the user needs next to it.
 pub(super) fn independent_source_retired(
     control: &crate::manager::WorkerControl,
     source_clean: bool,
+    error: Option<&RenderError>,
 ) {
-    if !source_clean
-        && let Err(error) =
-            control.cleanup_unconfirmed("independent source retirement was not confirmed")
-    {
+    if source_clean {
+        return;
+    }
+    let mut reason = "independent source retirement was not confirmed".to_owned();
+    if let Some(error) = error {
+        reason = format!("{error}; {reason}");
+    }
+    if let Err(error) = control.cleanup_unconfirmed(&reason) {
         eprintln!("independent source retirement notification: {error:#}");
     }
 }

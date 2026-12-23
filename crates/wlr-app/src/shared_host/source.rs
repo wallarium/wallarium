@@ -13,13 +13,14 @@
 //! installed by the first surface that admits it, so a group never migrates or
 //! restarts its source when outputs come and go.
 use super::canvas::{CanvasId, CanvasSet, Canvases, Current};
-use super::producer::{Cleanup, GroupProducer};
+use super::producer::GroupProducer;
 use super::{
     Completion, SourceClock, Summary, Totals, add_count, invalid,
     logic::{Budget, Progress, Receipt},
     measurement, source_should_pause, sync_source_activity,
 };
 use crate::{
+    cleanup::Cleanup,
     live_properties,
     scene_producer::{Activity, AudioClock},
 };
@@ -431,6 +432,9 @@ pub(super) enum FrameTiming {
 
 pub(super) struct SourceCore {
     producer: Option<GroupProducer>,
+    /// The preparation failed and may have left work running
+    /// ([`Self::refuse`]): no producer remains to prove its end.
+    preparation_unretired: bool,
     gpu_budget: Option<Arc<Mutex<Budget>>>,
     format: Option<wgpu::TextureFormat>,
     clock: SourceClock,
@@ -487,6 +491,7 @@ impl SourceCore {
         let now = Instant::now();
         let core = Self {
             producer: None,
+            preparation_unretired: false,
             gpu_budget: None,
             format: None,
             clock: SourceClock::new(setup.started, setup.clock).with_rate(setup.rate),
@@ -529,26 +534,32 @@ impl SourceCore {
         self
     }
 
-    /// Installs the scene prepared for the first admitted surface `format`.
-    /// A preparation or admission failure is the source's failure: every
-    /// participant then reports it and the group stops. A prepared producer is
-    /// kept even then, so retirement still shuts it down.
+    /// The source failed to prepare for the first admitted surface. That is
+    /// the source's failure: every participant reports it and the group stops.
+    /// No source was created, so its retirement is confirmed exactly when the
+    /// preparation left nothing running (decision
+    /// `shared/refused-source-is-not-a-doubt`).
+    pub(super) fn refuse(&mut self, refusal: Cleanup) -> RenderError {
+        wlr_platform::bench::count(wlr_platform::bench::Counter::SourcePreparations);
+        self.preparation_unretired = !refusal.confirmed;
+        self.fail(refusal.error)
+    }
+
+    /// Installs the source prepared for the first admitted surface `format`.
+    /// An admission failure is the source's failure, as in [`Self::refuse`];
+    /// the prepared producer is kept, so retirement still shuts it down.
     pub(super) fn install(
         &mut self,
         format: wgpu::TextureFormat,
-        producer: Option<GroupProducer>,
+        mut producer: GroupProducer,
         failure: Option<RenderError>,
     ) -> Result<(), RenderError> {
         wlr_platform::bench::count(wlr_platform::bench::Counter::SourcePreparations);
         self.format = Some(format);
-        self.producer = producer;
-        let rate = self.clock.rate();
-        let frame_interval = self.script_frame_interval();
-        if let Some(producer) = &mut self.producer {
-            producer.set_playback_rate(rate);
-            producer.set_frame_interval(frame_interval);
-            producer.set_preparation_waker(&self.signals.preparation_waker());
-        }
+        producer.set_playback_rate(self.clock.rate());
+        producer.set_frame_interval(self.script_frame_interval());
+        producer.set_preparation_waker(&self.signals.preparation_waker());
+        let producer = self.producer.insert(producer);
         // The group's own clock runs at the rate; with hosted sound the
         // manager's actor reports it instead, until the sound is detached.
         if let Some(control) = &self.management {
@@ -559,11 +570,8 @@ impl SourceCore {
         }
         // The canvases open before the first service: a measured output
         // names its canvas's source identity before its first frame.
-        let result = match &self.producer {
-            Some(producer) => follow_canvases(producer, &mut self.canvases, &mut self.slots),
-            None => Ok(()),
-        };
-        result.map_err(|error| self.fail(error))
+        follow_canvases(producer, &mut self.canvases, &mut self.slots)
+            .map_err(|error| self.fail(error))
     }
 
     /// The fastest configured frame cap of the participants: a browser paints
@@ -1473,8 +1481,7 @@ impl SourceCore {
             run.final_source(sources, uploads, &self.totals);
         }
         let cleanup = producer.as_mut().map_or(Ok(()), GroupProducer::shutdown);
-        let source_cleanup_confirmed =
-            Cleanup::retired(&cleanup) && !(self.format.is_some() && producer.is_none());
+        let source_cleanup_confirmed = Cleanup::retired(&cleanup) && !self.preparation_unretired;
         if let Some(group) = &self.control {
             group.source_retired(source_cleanup_confirmed);
             if let Some(control) = &self.management

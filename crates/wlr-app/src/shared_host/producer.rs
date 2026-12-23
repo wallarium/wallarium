@@ -14,6 +14,7 @@ use super::logic::Budget;
 use super::source::PausedWork;
 use super::video::{VideoProducer, VideoStart};
 use super::web::{WebProducer, WebStart};
+use crate::cleanup::Cleanup;
 use crate::scene_producer::{Activity, AudioClock, SceneProducer, Start};
 use std::{
     sync::{Arc, Mutex},
@@ -92,29 +93,6 @@ pub(super) enum GroupProducer {
     Web(Box<WebProducer>),
 }
 
-/// A failed source shutdown; `confirmed` says whether the source's owned
-/// work still retired (a Web browser stopped by memory exhaustion).
-pub(super) struct Cleanup {
-    pub(super) error: RenderError,
-    pub(super) confirmed: bool,
-}
-
-impl Cleanup {
-    fn unconfirmed(error: RenderError) -> Self {
-        Self {
-            error,
-            confirmed: false,
-        }
-    }
-
-    /// Whether a shutdown, successful or not, retired the source's owned work.
-    pub(super) fn retired(cleanup: &Result<(), Self>) -> bool {
-        cleanup
-            .as_ref()
-            .map_or_else(|cleanup| cleanup.confirmed, |()| true)
-    }
-}
-
 /// One production: the publication the outputs of its canvas compose and its counts.
 pub(super) struct Produced {
     pub(super) publication: Publication,
@@ -141,6 +119,9 @@ impl GroupProducer {
     /// surface, of `surface` size; returns it with its prepared GPU bytes.
     /// `frame_rate`: the fastest configured cap of the outputs, the rate a
     /// browser paints all its views at.
+    ///
+    /// # Errors
+    /// The refusal with whether the preparation left nothing running.
     pub(super) fn prepare(
         gpu: &Arc<Gpu>,
         format: wgpu::TextureFormat,
@@ -148,7 +129,7 @@ impl GroupProducer {
         reserved_bytes: u64,
         surface: wlr_platform::SurfaceSize,
         frame_rate: u32,
-    ) -> Result<(Self, u64), RenderError> {
+    ) -> Result<(Self, u64), Cleanup> {
         match start {
             GroupStart::Scene(start) => {
                 let producer = SceneProducer::prepare(gpu, format, start, reserved_bytes)?;

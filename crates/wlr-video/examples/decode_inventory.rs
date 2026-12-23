@@ -25,7 +25,7 @@ fn kind(error: &VideoError) -> &'static str {
         VideoError::Unsupported(_) => "unsupported",
         VideoError::Protocol(_) => "protocol",
         VideoError::Timeout(_) => "timeout",
-        VideoError::Backend(_, _) => "backend",
+        VideoError::Unreadable(_) | VideoError::Backend(_, _) => "backend",
     }
 }
 fn error_fact(error: &VideoError) -> Value {

@@ -33,7 +33,7 @@ fn children() -> Vec<u32> {
 fn prepare(
     gpu: &wlr_render::Gpu,
     scene: &mut wlr_content::Scene,
-) -> Result<SceneProducer, wlr_render::RenderError> {
+) -> Result<SceneProducer, crate::cleanup::Cleanup> {
     prepare_managed(gpu, scene, None)
 }
 
@@ -41,7 +41,7 @@ fn prepare_managed(
     gpu: &wlr_render::Gpu,
     scene: &mut wlr_content::Scene,
     management: Option<&crate::manager::WorkerControl>,
-) -> Result<SceneProducer, wlr_render::RenderError> {
+) -> Result<SceneProducer, crate::cleanup::Cleanup> {
     let mut scripts = crate::scene_script_host::Factory::new(None, 60, None).unwrap();
     let stop = wlr_platform::StopToken::default();
     SceneProducer::prepare(
@@ -269,8 +269,10 @@ fn scene_video_whose_stream_size_differs_from_its_tex_fails_preparation_by_name(
     drop(renderer);
 
     let refused = prepare(&gpu, &mut scene);
-    let Err(error) = refused else {
+    let Err(refusal) = refused else {
         panic!("a producer never shows the refused video scene");
     };
+    assert!(refusal.confirmed, "a refused scene left nothing running");
+    let error = refusal.error;
     assert!(error.to_string().contains(fixture::TEX), "{error}");
 }

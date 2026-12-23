@@ -10351,6 +10351,55 @@ fn a_superseded_change_failing_rolls_nothing_back() {
     );
 }
 
+/// A wallpaper whose file cannot be read ends its process with a clean
+/// receipt. The output keeps the previous one, and the rejection says why.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unreadable_wallpaper_is_rejected_with_its_own_reason() {
+    use wlr_control::protocol::RejectedCode;
+    const REASON: &str = "the media file cannot be read: moov atom not found";
+
+    let mut fixture = Fixture::new();
+    let old = running_old(&mut fixture);
+    let next = Assignment {
+        output: "CPU-1".into(),
+        ..fixture.assignment("CPU-1-next")
+    };
+    stage_failing_change(&mut fixture, &next);
+    let staged = fixture.server.candidates.remove("CPU-1").unwrap();
+    let ticket = staged.ticket;
+    fixture.server.quarantine.push(staged); // Reaped with the fixture.
+    let (mut candidate, mut peer) = fixture.failing_worker("CPU-1");
+    candidate.ticket = ticket;
+    candidate.stage = Stage::Preparing;
+    let server = &mut fixture.server;
+    server.owe_transactions(&["CPU-1".to_owned()].into());
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,"error":REASON}),
+    )
+    .unwrap();
+    drop(peer);
+    candidate.owned.request_stop().unwrap();
+    revision_wait_unobserved(&mut candidate);
+    server.candidates.insert("CPU-1".into(), candidate);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.candidates.contains_key("CPU-1") {
+        assert!(Instant::now() < deadline, "the candidate did not retire");
+        server.poll().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(server.desired["CPU-1"], old, "rolled back");
+    assert_eq!(server.active["CPU-1"].stage, Stage::Active);
+    let status = server.wire_status(&mut super::control::WireCache::default());
+    let output = &status.outputs[0];
+    assert!(output.recovery.is_none(), "{:?}", output.recovery);
+    let rejected = output.last_rejected.as_ref().expect("a rejection");
+    assert_eq!(rejected.code, RejectedCode::ActivationFailed);
+    assert!(rejected.message.contains(REASON), "{}", rejected.message);
+}
+
 /// Contract with the display process: `--fit MODE` and `--position X,Y`
 /// (f64 in 0..1, a dot as the separator), each only when not the default.
 #[test]

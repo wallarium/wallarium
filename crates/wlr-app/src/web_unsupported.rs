@@ -381,30 +381,4 @@ pub(crate) fn view(frame: &OwnedPaint) -> Result<CpuFrameView<'_>, wlr_render::R
     })
 }
 
-#[derive(Debug)]
-struct CleanupFailure {
-    primary: anyhow::Error,
-    cleanup: anyhow::Error,
-}
-impl std::fmt::Display for CleanupFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{:#}; additionally, cleanup: {:#}",
-            self.primary, self.cleanup
-        )
-    }
-}
-impl std::error::Error for CleanupFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.primary.as_ref())
-    }
-}
-/// The same primary-plus-cleanup result as in `web.rs`.
-pub(crate) fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
-    match (result, cleanup) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(cleanup)) => Err(cleanup),
-        (Err(primary), Err(cleanup)) => Err(CleanupFailure { primary, cleanup }.into()),
-    }
-}
+pub(crate) use crate::cleanup::finish;

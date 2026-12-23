@@ -210,7 +210,7 @@ fn group_outputs_see_one_script_step_and_one_state() {
     );
     // Cap 1: the reuse window is wide, so both members compose one production.
     let mut core = core(vec![1, 1]);
-    core.install(FORMAT, Some(GroupProducer::Scene(Box::new(producer))), None)
+    core.install(FORMAT, GroupProducer::Scene(Box::new(producer)), None)
         .expect("installed");
     for index in 0..2 {
         let slot = core.slot(index);
@@ -327,7 +327,7 @@ fn paused_source_waits_for_the_tick_in_flight_then_sleeps() {
     )
     .expect("group producer");
     let mut core = core(vec![30]);
-    core.install(FORMAT, Some(GroupProducer::Scene(Box::new(producer))), None)
+    core.install(FORMAT, GroupProducer::Scene(Box::new(producer)), None)
         .expect("installed");
     let slot = core.slot(0);
     slot.attached = true;

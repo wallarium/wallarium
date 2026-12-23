@@ -18,9 +18,9 @@
 //! exact paint captured after the activation dispatch ([`Publisher`]), for
 //! each view on its own.
 use super::canvas::{CanvasId, CanvasSet};
-use super::producer::Cleanup;
 use super::source::MAX_MEMBERS;
 use super::web_views::{Action, ViewTable};
+use crate::cleanup::Cleanup;
 use crate::pointer_input::SurfaceAdmission;
 use crate::web::{WebPageId, WebPlayback};
 use std::{
@@ -652,7 +652,7 @@ impl WebProducer {
         start: WebStart<'_>,
         surface: SurfaceSize,
         frame_rate: u32,
-    ) -> Result<Self, RenderError> {
+    ) -> Result<Self, Cleanup> {
         let WebStart {
             config,
             frame_path,
@@ -664,13 +664,17 @@ impl WebProducer {
             management,
             ..
         } = start;
-        let config = config.with_frame_rate(frame_rate).map_err(input)?;
-        let viewport = crate::web::surface_viewport(surface).map_err(input)?;
-        let assets = crate::web::WebAssets::open(project, entry).map_err(input)?;
-        let renderer = FrameRenderer::new(gpu, format)?;
+        let refused = |error| Cleanup::confirmed(input(error));
+        let config = config.with_frame_rate(frame_rate).map_err(refused)?;
+        let viewport = crate::web::surface_viewport(surface)
+            .map_err(|error| Cleanup::confirmed(input(error)))?;
+        let assets = crate::web::WebAssets::open(project, entry).map_err(refused)?;
+        let renderer = FrameRenderer::new(gpu, format).map_err(Cleanup::confirmed)?;
+        // A browser that failed to launch has no process: nothing after its
+        // spawn fails.
         let (mut playback, page) =
             WebPlayback::launch_presented(&config, &frame_path, assets, viewport)
-                .map_err(initialization)?;
+                .map_err(|error| Cleanup::confirmed(initialization(error)))?;
         if let Some(group) = group {
             playback.attach_group(group);
         }
@@ -679,8 +683,11 @@ impl WebProducer {
         }
         if let Err(error) = policy.attach(&mut playback) {
             let cleanup = playback.stop();
-            return crate::web::finish(Err(error), cleanup)
-                .map_err(|error| RenderError::Initialization(format!("{error:#}")));
+            let confirmed = crate::web::retirement_confirmed(&cleanup);
+            return crate::web::finish(Err(error), cleanup).map_err(|error| Cleanup {
+                error: initialization(error),
+                confirmed,
+            });
         }
         if completion.is_some() {
             playback.sample_diagnostic_start();

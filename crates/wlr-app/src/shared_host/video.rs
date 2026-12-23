@@ -6,6 +6,7 @@
 //! an independent Video session ([`wlr_render::FrameRenderer::compose`]). The
 //! frame is chosen by the group's media time, so every output shows the frame
 //! with the same PTS; only the output's own present schedule differs.
+use crate::cleanup::Cleanup;
 use crate::video::{LiveVideoPlayback, PresentedVideoFrame};
 use std::time::Duration;
 use wlr_render::{
@@ -63,8 +64,8 @@ impl VideoProducer {
         gpu: &Gpu,
         format: wgpu::TextureFormat,
         start: VideoStart<'_>,
-    ) -> Result<Self, RenderError> {
-        let mut renderer = FrameRenderer::new(gpu, format)?;
+    ) -> Result<Self, Cleanup> {
+        let mut renderer = FrameRenderer::new(gpu, format).map_err(Cleanup::confirmed)?;
         let VideoStart {
             input,
             output,
@@ -79,7 +80,7 @@ impl VideoProducer {
             Some((options, group)) => LiveVideoPlayback::new_grouped(input, options, group, output),
             None => LiveVideoPlayback::new_with_output(input, None, output),
         }
-        .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
+        .map_err(|error| Cleanup::of_preparation(&error))?;
         let mut producer = Self::new(renderer, playback);
         if let Some(control) = management {
             producer.sync_sound(control);

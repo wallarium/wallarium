@@ -2296,6 +2296,18 @@ impl WorkerControl {
         self.emit(json!({"event":"preparing-source"}))
     }
 
+    /// The factory entered by [`Self::factory_enter`] refused the surface
+    /// before a presenter existed: nothing it owned is left. What the source
+    /// left behind is reported on its own ([`Self::cleanup_unconfirmed`]).
+    pub(crate) fn factory_refused(&self) {
+        let _transition = self
+            .0
+            .transition
+            .lock()
+            .expect("worker transition lock poisoned");
+        self.0.cleanup_clean.store(true, Ordering::Release);
+    }
+
     pub fn content_preparing(&self, preparation: ContentPreparation) -> Result<()> {
         let _transition = self
             .0
