@@ -41,15 +41,15 @@ fn pump(playback: &Playback, frames: &mut u64, duration: Duration, feed: bool) {
 }
 fn band(hz: f32) -> usize {
     match hz as u32 {
-        750 => 33,
-        3000 => 46,
-        6000 => 52,
+        750 => 25,
+        3000 => 42,
+        6000 => 49,
         _ => panic!("test uses only independently specified probe frequencies"),
     }
 }
 fn tone(s: &SpectrumSnapshot, gain: f32) {
     assert_eq!(s.state, SpectrumState::Fresh);
-    assert_eq!(s.stereo_bands()[110], s.right[46]);
+    assert_eq!(s.stereo_bands()[106], s.right[42]);
     assert!(
         (s.rms[0] - 0.5 * gain / 2_f32.sqrt()).abs() < 0.025,
         "left RMS {s:?}"
@@ -59,11 +59,11 @@ fn tone(s: &SpectrumSnapshot, gain: f32) {
         "right RMS {s:?}"
     );
     assert!(
-        (s.left[band(750.)] - 0.5 * gain).abs() < 0.035,
+        (s.left[band(750.)] - 0.5 * 1.24 * gain).abs() < 0.05,
         "left band {s:?}"
     );
     assert!(
-        (s.right[band(3000.)] - 0.25 * gain).abs() < 0.035,
+        (s.right[band(3000.)] - 0.25 * 2. * gain).abs() < 0.05,
         "right band {s:?}"
     );
     assert!(
@@ -261,10 +261,12 @@ fn daily_probe(playback: &Playback, monitor: &MonitorCapture, frames: &mut u64, 
     } else {
         [750., 3000.]
     };
-    let (left, right, old_left, old_right) = if marker {
-        (52, 40, 33, 46)
+    // Bands of the tones, and the levels of amplitudes 0.25 and 0.125 there: a
+    // tone fills 1.24, 2, 2 and 1.01 bins of bands 25, 42, 49 and 35.
+    let (left, right, old_left, old_right, levels) = if marker {
+        (49, 35, 25, 42, [0.5, 0.126])
     } else {
-        (33, 46, 52, 40)
+        (25, 42, 49, 35, [0.31, 0.25])
     };
     let mut last_window = None;
     let mut first_valid = None;
@@ -305,8 +307,8 @@ fn daily_probe(playback: &Playback, monitor: &MonitorCapture, frames: &mut u64, 
                 && latest.captured_at.is_some_and(|at| at >= start)
                 && (latest.rms[0] - 0.25 / 2_f32.sqrt()).abs() < 0.02
                 && (latest.rms[1] - 0.125 / 2_f32.sqrt()).abs() < 0.02
-                && (latest.left[left] - 0.25).abs() < 0.035
-                && (latest.right[right] - 0.125).abs() < 0.035
+                && (latest.left[left] - levels[0]).abs() < 0.05
+                && (latest.right[right] - levels[1]).abs() < 0.05
                 && latest.left[old_left] < 0.015
                 && latest.right[old_right] < 0.015;
             if valid {

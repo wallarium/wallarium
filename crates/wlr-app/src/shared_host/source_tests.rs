@@ -15,6 +15,9 @@ mod snapshot_controls;
 #[path = "../../tests/shared_host/parking_gpu.rs"]
 mod parking_gpu;
 
+#[path = "service_wakeup_tests.rs"]
+mod service_wakeups;
+
 const MS: Duration = Duration::from_millis(1);
 
 // Only the native Web view test reads the producer back.
@@ -479,10 +482,25 @@ fn a_saved_frame_sample_cannot_rewind_a_shared_scene_after_another_output_advanc
 
 /// A source of `caps` outputs serving a continuous scene (a shaking camera,
 /// no images, scripts, sounds or videos), managed by `management`.
+/// A source of an empty scene that moves with its camera shake.
 fn scene_core(
     gpu: &Gpu,
     management: Option<crate::manager::WorkerControl>,
     caps: Vec<u32>,
+) -> SourceCore {
+    let shake = wlr_content::CameraShake {
+        amplitude: 2.0,
+        roughness: 0.0,
+        speed: 1.0,
+    };
+    empty_scene_core(gpu, management, caps, Some(shake))
+}
+
+fn empty_scene_core(
+    gpu: &Gpu,
+    management: Option<crate::manager::WorkerControl>,
+    caps: Vec<u32>,
+    shake: Option<wlr_content::CameraShake>,
 ) -> SourceCore {
     use crate::{
         scene_producer::{SceneProducer, Start},
@@ -508,11 +526,7 @@ fn scene_core(
         bloom: None,
         parallax: None,
         camera_zoom: wlr_content::CameraZoom::ONE,
-        shake: Some(wlr_content::CameraShake {
-            amplitude: 2.0,
-            roughness: 0.0,
-            speed: 1.0,
-        }),
+        shake,
     };
     let producer = SceneProducer::prepare(
         gpu,

@@ -274,3 +274,21 @@ fn text_script_properties_resolve_project_binding_and_refuse_unsupported_types()
             .is_empty()
     );
 }
+
+#[test]
+fn a_text_script_with_a_hidden_ancestor_does_not_run() {
+    let fixture = Fixture::new();
+    let mut child = object();
+    child["parent"] = json!(1);
+    std::fs::write(
+        fixture.0.join("scene.json"),
+        serde_json::to_vec(&json!({
+            "general": {"orthogonalprojection": {"width": 200, "height": 100}},
+            "objects": [{"id": 1, "image": "models/missing.json", "visible": false}, child],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plan = SceneTextPlan::read(&fixture.resolve(), None).unwrap();
+    assert!(plan.programs().is_empty());
+}

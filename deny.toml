@@ -87,6 +87,10 @@ allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 [[licenses.exceptions]]
 crate = "i-slint-renderer-skia"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+# Draws the window in tests without a display; not part of a release.
+[[licenses.exceptions]]
+crate = "i-slint-renderer-software"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 # Boost licence (permissive, OSI): Windows clipboard support of Slint's winit
 # backend (arboard → clipboard-win → error-code). Not built on Linux.
 [[licenses.exceptions]]

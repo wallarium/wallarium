@@ -107,7 +107,7 @@ GUI_PNG_SIZES = (22, 32, 48, 64, 128, 256)
 # `platform/plasma-wallpaper-type`): file of the data directory -> its place in the installed package.
 PLASMA_WALLPAPER = "plasma/wallpapers/io.github.wallarium"
 PLASMA_FILES = {"plasma/metadata.json": "metadata.json", "plasma/main.qml": "contents/ui/main.qml",
-                "plasma/Announce.qml": "contents/ui/Announce.qml"}
+                "plasma/Announce.qml": "contents/ui/Announce.qml", "plasma/main.xml": "contents/config/main.xml"}
 GUI_LICENSES = ("Slint-Royalty-free-2.0.md", "ksni-UNLICENSE.txt")
 GUI_STATE = "wallarium/gui-install.json"
 ROLE_PATHS = {"engine": "bin/wallarium"}
@@ -1036,7 +1036,7 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
                 out.write(note + "\n")
         result = run_gui(title, changes, notes, False, out)
         # A wallpaper type is a directory: an empty one would stay in Plasma's folder.
-        for folder in ("/contents/ui", "/contents", ""):
+        for folder in ("/contents/ui", "/contents/config", "/contents", ""):
             with contextlib.suppress(OSError):
                 os.rmdir(locations["data_home"] + "/" + PLASMA_WALLPAPER + folder)
         return result

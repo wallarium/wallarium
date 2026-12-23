@@ -1,5 +1,8 @@
 //! The lock seen through the calls that take it, on wgpu's noop backend: a
 //! device and a surface without a GPU or a window.
+//!
+//! A present is not run: that backend acquires no frame. It cannot skip the
+//! lock either, because the queue is reached only through it.
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;

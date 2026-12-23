@@ -63,7 +63,7 @@ export global DesktopText {
     }
 
     public pure function todo(notice: int, who: int) -> string {
-        if notice == 0 && who == 4 { return @tr("To see the icons, right-click the desktop, open “Desktop and Wallpaper” and choose the wallpaper type “Wallarium” for this monitor."); }
+        if notice == 0 && who == 4 { return @tr("To see the icons, open Settings and switch on “Desktop icons in KDE Plasma”."); }
         if notice == 0 { return @tr("If you need the icons on this monitor, remove the wallpaper from it. The engine does not change or stop other programs."); }
         if notice == 1 { return @tr("If that window shows something you need, remove the wallpaper from this monitor or close that program."); }
         if notice == 2 { return @tr("Close the other wallpaper program if one is running. The order is checked again on every change of windows."); }

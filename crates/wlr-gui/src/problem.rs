@@ -86,6 +86,11 @@ pub fn what(key: ErrorKey) -> &'static str {
                 "The wallpaper service encountered an internal error. Wallpapers on other monitors keep running."
             )
         }
+        ErrorKey::BrowserPackageMissing => {
+            tr!(
+                "Web wallpapers need the browser package. It is not installed or is from another version of Wallarium."
+            )
+        }
         _ => "",
     }
 }
@@ -132,7 +137,11 @@ mod tests {
         ProblemCode::KNOWN
             .into_iter()
             .map(|code| key(&code))
-            .chain([ErrorKey::NeedsRecovery, ErrorKey::DisplayFailed])
+            .chain([
+                ErrorKey::NeedsRecovery,
+                ErrorKey::DisplayFailed,
+                ErrorKey::BrowserPackageMissing,
+            ])
     }
 
     #[test]

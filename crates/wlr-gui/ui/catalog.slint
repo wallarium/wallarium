@@ -357,6 +357,14 @@ export component CatalogPage inherits Rectangle {
         search.focus-input();
     }
 
+    // The arrows and Ctrl+Enter work only while something on the page has the
+    // focus.
+    public function focus-grid() {
+        keys.focus();
+    }
+    property <int> focus-request: Backend.grid-focus-request;
+    changed focus-request => { root.focus-grid(); }
+
     // Scrolls the grid by `dy`, back to the top past the end.
     public function scroll-by(dy: length) {
         let bottom = max(0px, grid.content-height - grid.visible-height);
@@ -411,257 +419,271 @@ export component CatalogPage inherits Rectangle {
         Backend.query-changed();
     }
 
-    HorizontalLayout {
-        keys := FocusScope {
-            horizontal-stretch: 1;
-            key-pressed(event) => {
-                root.pointer-used = false;
-                if event.text == Key.LeftArrow { root.step(0); return accept; }
-                if event.text == Key.RightArrow { root.step(1); return accept; }
-                if event.text == Key.UpArrow { root.step(2); return accept; }
-                if event.text == Key.DownArrow { root.step(3); return accept; }
-                if event.text == Key.Home { root.step(4); return accept; }
-                if event.text == Key.End { root.step(5); return accept; }
-                if event.text == Key.PageUp { root.step(6); return accept; }
-                if event.text == Key.PageDown { root.step(7); return accept; }
-                // Enter: the first press selects, the next applies.
-                if event.text == Key.Return {
-                    if Backend.selected-row < 0 { root.select(0); }
-                    else if Backend.apply-block == 0 { Backend.apply(); }
-                    return accept;
-                }
-                // Esc: clears the search first.
-                if event.text == Key.Escape && Backend.query != "" { root.clear-search(); return accept; }
-                if (event.modifiers.control && (event.text == "f" || event.text == "F")) || event.text == "/" { search.focus-input(); return accept; }
-                return reject;
+    // Ctrl+Enter applies from any control of the page, before the control
+    // itself sees Enter.
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if event.text == Key.Return && event.modifiers.control && Backend.details.has {
+                if Backend.apply-block == 0 && !event.repeat { Backend.apply(); }
+                return accept;
             }
+            return reject;
+        }
+        HorizontalLayout {
+            keys := FocusScope {
+                horizontal-stretch: 1;
+                key-pressed(event) => {
+                    root.pointer-used = false;
+                    if event.text == Key.LeftArrow { root.step(0); return accept; }
+                    if event.text == Key.RightArrow { root.step(1); return accept; }
+                    if event.text == Key.UpArrow { root.step(2); return accept; }
+                    if event.text == Key.DownArrow { root.step(3); return accept; }
+                    if event.text == Key.Home { root.step(4); return accept; }
+                    if event.text == Key.End { root.step(5); return accept; }
+                    if event.text == Key.PageUp { root.step(6); return accept; }
+                    if event.text == Key.PageDown { root.step(7); return accept; }
+                    // Enter: the first press selects, the next applies.
+                    if event.text == Key.Return {
+                        if event.repeat { return accept; }
+                        if Backend.selected-row < 0 { root.select(0); }
+                        else if Backend.apply-block == 0 { Backend.apply(); }
+                        return accept;
+                    }
+                    // Esc: clears the search first.
+                    if event.text == Key.Escape && Backend.query != "" { root.clear-search(); return accept; }
+                    if (event.modifiers.control && (event.text == "f" || event.text == "F")) || event.text == "/" { search.focus-input(); return accept; }
+                    return reject;
+                }
 
-            VerticalLayout {
-                padding: 24px;
-                padding-right: 12px;
-                padding-bottom: 0px;
-                spacing: 14px;
+                VerticalLayout {
+                    padding: 24px;
+                    padding-right: 12px;
+                    padding-bottom: 0px;
+                    spacing: 14px;
 
-                // The search field is anchored to the header, independently of its status text.
-                Rectangle {
-                    height: max(heading.preferred-height, search.height);
-                    heading := VerticalLayout {
-                        x: 0px;
-                        y: (parent.height - self.height) / 2;
-                        width: max(0px, parent.width - search.width - 16px);
-                        height: self.preferred-height;
-                        spacing: 2px;
-                        Text {
-                            text: @tr("Library");
-                            color: Theme.text;
-                            font-size: Theme.font-xxl;
-                            font-weight: 750;
-                            overflow: elide;
-                            min-width: 0px;
-                        }
-                        Rectangle {
-                            height: max(12px, Theme.font-s * 1.4);
+                    // The search field is anchored to the header, independently of its status text.
+                    Rectangle {
+                        height: max(heading.preferred-height, search.height);
+                        heading := VerticalLayout {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            width: max(0px, parent.width - search.width - 16px);
+                            height: self.preferred-height;
+                            spacing: 2px;
                             Text {
-                                x: 0px;
-                                width: max(0px, parent.width - compatibility.width - 8px);
-                                height: parent.height;
-                                text: Backend.scanning && Backend.total == 0 ? @tr("Scanning the library…")
-                                    : root.filtered ? @tr("{} of {} wallpapers", Backend.cards.length, Backend.total)
-                                    : @tr("{} wallpapers", Backend.total);
-                                color: Theme.muted;
-                                font-size: Theme.font-s;
-                                vertical-alignment: center;
+                                text: @tr("Library");
+                                color: Theme.text;
+                                font-size: Theme.font-xxl;
+                                font-weight: 750;
                                 overflow: elide;
+                                min-width: 0px;
                             }
-                            compatibility := Rectangle {
-                                x: parent.width - self.width;
-                                width: min(180px * Theme.font-scale, parent.width * 0.55);
-                                height: parent.height;
-                                property <int> pending: Backend.verdicts-pending;
-                                property <int> last-pending;
-                                init => { self.last-pending = self.pending; }
-                                changed pending => {
-                                    if self.pending > 0 { self.last-pending = self.pending; }
-                                }
-                                opacity: self.pending > 0 ? 1 : 0;
-                                visible: self.pending > 0 || self.opacity > 0;
-                                animate opacity { duration: Theme.normal; easing: ease-out; }
-                                if compatibility.visible: Spinner {
-                                    x: 0px;
-                                    y: (parent.height - self.height) / 2;
-                                    width: 12px;
-                                    height: 12px;
-                                    tint: Theme.faint;
-                                }
+                            Rectangle {
+                                height: max(12px, Theme.font-s * 1.4);
                                 Text {
-                                    x: 17px;
-                                    width: max(0px, parent.width - self.x);
+                                    x: 0px;
+                                    width: max(0px, parent.width - compatibility.width - 8px);
                                     height: parent.height;
-                                    text: @tr("checking compatibility: {}", compatibility.pending > 0 ? compatibility.pending : compatibility.last-pending);
-                                    color: Theme.faint;
+                                    text: Backend.scanning && Backend.total == 0 ? @tr("Scanning the library…")
+                                        : root.filtered ? @tr("{} of {} wallpapers", Backend.cards.length, Backend.total)
+                                        : @tr("{} wallpapers", Backend.total);
+                                    color: Theme.muted;
                                     font-size: Theme.font-s;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
-                            }
-                        }
-                    }
-                    search := SearchField {
-                        x: parent.width - self.width;
-                        y: (parent.height - self.height) / 2;
-                        width: min(420px, parent.width * (root.compact ? 0.45 : 0.5));
-                        placeholder: @tr("Search: title, tag, ID  (Ctrl+F)");
-                        text <=> Backend.query;
-                        note: Backend.query != "" ? @tr("found: {}", Backend.cards.length) : "";
-                        edited => { Backend.query-changed(); }
-                        escape => {
-                            root.clear-search();
-                            keys.focus();
-                        }
-                        leave => { root.enter-grid(); }
-                    }
-                }
-
-                // Type chips and sort; tag, rating and support filters. Narrow
-                // windows move the sort under the chips and stretch the boxes.
-                HorizontalLayout {
-                    spacing: 6px;
-                    KindChips { compact: root.compact; }
-                    Rectangle { horizontal-stretch: 1; }
-                    if !root.compact: SortBox { width: 168px; }
-                }
-                if !root.compact: HorizontalLayout {
-                    spacing: 8px;
-                    TagBox { width: 168px; }
-                    RatingBox { width: 168px; }
-                    Rectangle { horizontal-stretch: 1; }
-                    SupportedToggle { }
-                }
-                if root.compact: HorizontalLayout {
-                    spacing: 8px;
-                    TagBox { horizontal-stretch: 1; }
-                    RatingBox { horizontal-stretch: 1; }
-                }
-                if root.compact: HorizontalLayout {
-                    spacing: 8px;
-                    SortBox { horizontal-stretch: 1; }
-                    SupportedToggle { }
-                }
-
-                // Grid or empty state.
-                Rectangle {
-                    vertical-stretch: 1;
-                    grid := ListView {
-                        visible: Backend.cards.length > 0;
-                        for cards[r] in Backend.card-grid.rows: HorizontalLayout {
-                            padding-top: 4px;
-                            padding-bottom: root.gap - 4px;
-                            padding-left: 2px;
-                            spacing: root.gap;
-                            alignment: start;
-                            height: root.row-h;
-                            // A new grid model stages another first draw. An in-place
-                            // update of a card keeps that delegate mounted.
-                            for card[c] in cards: Card {
-                                width: root.card-w;
-                                height: root.card-w;
-                                data: card;
-                                index: r * root.grid-cols + c;
-                                selected: self.index == Backend.selected-row;
-                                focused: self.selected && keys.has-focus && !root.pointer-used;
-                                clicked => {
-                                    root.pointer-used = true;
-                                    keys.focus();
-                                    Backend.select-row(self.index);
-                                }
-                                double-clicked => {
-                                    Backend.select-row(self.index);
-                                    if Backend.apply-block == 0 { Backend.apply(); }
+                                compatibility := Rectangle {
+                                    x: parent.width - self.width;
+                                    width: min(180px * Theme.font-scale, parent.width * 0.55);
+                                    height: parent.height;
+                                    property <int> pending: Backend.verdicts-pending;
+                                    property <int> last-pending;
+                                    init => { self.last-pending = self.pending; }
+                                    changed pending => {
+                                        if self.pending > 0 { self.last-pending = self.pending; }
+                                    }
+                                    opacity: self.pending > 0 ? 1 : 0;
+                                    visible: self.pending > 0 || self.opacity > 0;
+                                    animate opacity { duration: Theme.normal; easing: ease-out; }
+                                    if compatibility.visible: Spinner {
+                                        x: 0px;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 12px;
+                                        height: 12px;
+                                        tint: Theme.faint;
+                                    }
+                                    Text {
+                                        x: 17px;
+                                        width: max(0px, parent.width - self.x);
+                                        height: parent.height;
+                                        text: @tr("checking compatibility: {}", compatibility.pending > 0 ? compatibility.pending : compatibility.last-pending);
+                                        color: Theme.faint;
+                                        font-size: Theme.font-s;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if Backend.cards.length == 0 && Backend.scanning: PageEnter {
-                        active: true;
-                        veil-color: Theme.bg;
-                        EmptyState {
-                            loading: true;
-                            title: @tr("Looking for wallpapers");
-                            text: @tr("Scanning Steam libraries and your folders…");
+                        search := SearchField {
+                            x: parent.width - self.width;
+                            y: (parent.height - self.height) / 2;
+                            width: min(420px, parent.width * (root.compact ? 0.45 : 0.5));
+                            placeholder: @tr("Search: title, tag, ID  (Ctrl+F)");
+                            text <=> Backend.query;
+                            note: Backend.query != "" ? @tr("found: {}", Backend.cards.length) : "";
+                            edited => { Backend.query-changed(); }
+                            escape => {
+                                root.clear-search();
+                                keys.focus();
+                            }
+                            leave => { root.enter-grid(); }
                         }
                     }
-                    if Backend.cards.length == 0 && !Backend.scanning && Backend.total == 0: PageEnter {
-                        active: true;
-                        veil-color: Theme.bg;
-                        EmptyState {
-                            icon: Onboarding.library-state == 3 ? @image-url("icons/sparkle.svg") : @image-url("icons/folder.svg");
-                            title: Onboarding.library-state == 0 ? @tr("The library is empty") : LibraryText.title(Onboarding.library-state);
-                            text: Onboarding.library-state == 0
-                                ? @tr("Neither the Wallpaper Engine Workshop nor your wallpaper folders were found.\nAdd a folder with projects (directories with project.json) in the settings.")
-                                : LibraryText.text(Onboarding.library-state);
-                            WizardButton {
-                                text: @tr("Set up the library");
-                                variant: 0;
-                                step: 0;
-                            }
-                            Button {
-                                text: @tr("Rescan");
-                                has-icon: true;
-                                icon: @image-url("icons/refresh.svg");
-                                clicked => { Backend.rescan(); }
-                            }
-                            Button {
-                                text: @tr("Open settings");
-                                variant: 2;
-                                clicked => { Backend.page = 2; Backend.page-changed(2); }
+
+                    // Type chips and sort; tag, rating and support filters. Narrow
+                    // windows move the sort under the chips and stretch the boxes.
+                    HorizontalLayout {
+                        spacing: 6px;
+                        KindChips { compact: root.compact; }
+                        Rectangle { horizontal-stretch: 1; }
+                        if !root.compact: SortBox { width: 168px; }
+                    }
+                    if !root.compact: HorizontalLayout {
+                        spacing: 8px;
+                        TagBox { width: 168px; }
+                        RatingBox { width: 168px; }
+                        Rectangle { horizontal-stretch: 1; }
+                        SupportedToggle { }
+                    }
+                    if root.compact: HorizontalLayout {
+                        spacing: 8px;
+                        TagBox { horizontal-stretch: 1; }
+                        RatingBox { horizontal-stretch: 1; }
+                    }
+                    if root.compact: HorizontalLayout {
+                        spacing: 8px;
+                        SortBox { horizontal-stretch: 1; }
+                        SupportedToggle { }
+                    }
+
+                    // Grid or empty state.
+                    Rectangle {
+                        vertical-stretch: 1;
+                        grid := ListView {
+                            visible: Backend.cards.length > 0;
+                            for cards[r] in Backend.card-grid.rows: HorizontalLayout {
+                                padding-top: 4px;
+                                padding-bottom: root.gap - 4px;
+                                padding-left: 2px;
+                                spacing: root.gap;
+                                alignment: start;
+                                height: root.row-h;
+                                // A new grid model stages another first draw. An in-place
+                                // update of a card keeps that delegate mounted.
+                                for card[c] in cards: Card {
+                                    width: root.card-w;
+                                    height: root.card-w;
+                                    data: card;
+                                    index: r * root.grid-cols + c;
+                                    selected: self.index == Backend.selected-row;
+                                    focused: self.selected && keys.has-focus && !root.pointer-used;
+                                    clicked => {
+                                        root.pointer-used = true;
+                                        keys.focus();
+                                        Backend.select-row(self.index);
+                                    }
+                                    double-clicked => {
+                                        Backend.select-row(self.index);
+                                        if Backend.apply-block == 0 { Backend.apply(); }
+                                    }
+                                }
                             }
                         }
-                    }
-                    if Backend.cards.length == 0 && !Backend.scanning && Backend.total > 0 && Backend.query == "": PageEnter {
-                        active: true;
-                        veil-color: Theme.bg;
-                        EmptyState {
-                            icon: @image-url("icons/search.svg");
-                            title: @tr("Nothing found");
-                            text: @tr("No wallpaper matches the filters.");
-                            Button {
-                                text: @tr("Reset filters");
-                                clicked => { root.reset-filters(); }
+                        if Backend.cards.length == 0 && Backend.scanning: PageEnter {
+                            active: true;
+                            veil-color: Theme.bg;
+                            EmptyState {
+                                loading: true;
+                                title: @tr("Looking for wallpapers");
+                                text: @tr("Scanning Steam libraries and your folders…");
                             }
                         }
-                    }
-                    if Backend.cards.length == 0 && !Backend.scanning && Backend.total > 0 && Backend.query != "": PageEnter {
-                        active: true;
-                        veil-color: Theme.bg;
-                        EmptyState {
-                            icon: @image-url("icons/search.svg");
-                            title: @tr("Nothing found for “{}”", Backend.query);
-                            text: root.other-filters
-                                ? @tr("Search looks at the title, tags and Workshop ID, ignoring case. Filters are also active: try resetting them.")
-                                : @tr("Search looks at the title, tags and Workshop ID, ignoring case. Check the spelling or shorten the query.");
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: center;
+                        if Backend.cards.length == 0 && !Backend.scanning && Backend.total == 0: PageEnter {
+                            active: true;
+                            veil-color: Theme.bg;
+                            EmptyState {
+                                icon: Onboarding.library-state == 3 ? @image-url("icons/sparkle.svg") : @image-url("icons/folder.svg");
+                                title: Onboarding.library-state == 0 ? @tr("The library is empty") : LibraryText.title(Onboarding.library-state);
+                                text: Onboarding.library-state == 0
+                                    ? @tr("Neither the Wallpaper Engine Workshop nor your wallpaper folders were found.\nAdd a folder with projects (directories with project.json) in the settings.")
+                                    : LibraryText.text(Onboarding.library-state);
+                                WizardButton {
+                                    text: @tr("Set up the library");
+                                    variant: 0;
+                                    step: 0;
+                                }
                                 Button {
-                                    text: @tr("Clear search");
-                                    clicked => { root.clear-search(); search.focus-input(); }
+                                    text: @tr("Rescan");
+                                    has-icon: true;
+                                    icon: @image-url("icons/refresh.svg");
+                                    clicked => { Backend.rescan(); }
                                 }
-                                if root.other-filters: Button {
+                                Button {
+                                    text: @tr("Open settings");
+                                    variant: 2;
+                                    clicked => { Backend.page = 2; Backend.page-changed(2); }
+                                }
+                            }
+                        }
+                        if Backend.cards.length == 0 && !Backend.scanning && Backend.total > 0 && Backend.query == "": PageEnter {
+                            active: true;
+                            veil-color: Theme.bg;
+                            EmptyState {
+                                icon: @image-url("icons/search.svg");
+                                title: @tr("Nothing found");
+                                text: @tr("No wallpaper matches the filters.");
+                                Button {
                                     text: @tr("Reset filters");
-                                    variant: 1;
                                     clicked => { root.reset-filters(); }
+                                }
+                            }
+                        }
+                        if Backend.cards.length == 0 && !Backend.scanning && Backend.total > 0 && Backend.query != "": PageEnter {
+                            active: true;
+                            veil-color: Theme.bg;
+                            EmptyState {
+                                icon: @image-url("icons/search.svg");
+                                title: @tr("Nothing found for “{}”", Backend.query);
+                                text: root.other-filters
+                                    ? @tr("Search looks at the title, tags and Workshop ID, ignoring case. Filters are also active: try resetting them.")
+                                    : @tr("Search looks at the title, tags and Workshop ID, ignoring case. Check the spelling or shorten the query.");
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: center;
+                                    Button {
+                                        text: @tr("Clear search");
+                                        clicked => { root.clear-search(); search.focus-input(); }
+                                    }
+                                    if root.other-filters: Button {
+                                        text: @tr("Reset filters");
+                                        variant: 1;
+                                        clicked => { root.reset-filters(); }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        // Narrow windows give the grid more room (the panel wraps and scrolls).
-        details := DetailsPanel {
-            min-width: root.compact ? 300px : 360px;
-            max-width: 460px;
-            horizontal-stretch: 0.35;
+            // Narrow windows give the grid more room (the panel wraps and scrolls).
+            details := DetailsPanel {
+                min-width: root.compact ? 300px : 360px;
+                max-width: 460px;
+                horizontal-stretch: 0.35;
+            }
         }
     }
 }

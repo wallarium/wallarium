@@ -97,7 +97,7 @@ class ReleaseArchive(unittest.TestCase):
                      "share/installer/leftovers.sh",
                      "share/gui/wallarium-picker.desktop", "share/gui/icons/wallarium-256.png",
                      "share/gui/plasma/metadata.json", "share/gui/plasma/main.qml",
-                     "share/gui/plasma/Announce.qml",
+                     "share/gui/plasma/Announce.qml", "share/gui/plasma/main.xml",
                      "share/licenses/CEF-bindings-LICENSE.txt", "share/licenses/Rust-crates.txt",
                      "share/licenses/Rust-standard-library.html", "share/xdg/wallarium.desktop",
                      "share/gnome-shell/extensions/wallarium@wallarium.github.io/metadata.json",

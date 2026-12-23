@@ -2,9 +2,10 @@
 //!
 //! wgpu lets anyone who holds an instance create a surface and configure it on
 //! any device of that instance. The raw instance and surfaces therefore never
-//! leave this module: a surface change that skips the lock does not compile.
-//! Buffers and the raw Vulkan device stay reachable; `tools/arch_check.py`
-//! refuses mappings and raw queue calls in the other modules.
+//! leave this module: through a [`Gpu`], a surface change that skips the lock
+//! does not compile. Code can still open a wgpu instance and device of its own,
+//! map a buffer or take the raw Vulkan device; `tools/arch_check.py` refuses
+//! these in the other modules.
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::{Gpu, RenderError};
@@ -110,6 +111,11 @@ impl GpuSurface {
             .expect("the surface is taken only by drop")
     }
 
+    /// The device that presents the surface.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
     /// Configures the surface while no thread submits. Errors go to the
     /// caller's error scopes.
     pub fn configure(&self, config: &wgpu::SurfaceConfiguration) {
@@ -155,8 +161,8 @@ impl Gpu {
 /// for the submissions it knew of when the wait began and refuses the surface
 /// (`GpuWaitTimeout`, although nothing timed out) if another thread submitted
 /// meanwhile; Vulkan also forbids queue use during its `vkDeviceWaitIdle`.
-/// Submissions and presents therefore share this lock, and a [`GpuSurface`]
-/// takes it alone to be configured or destroyed.
+/// The queue therefore lives in a lock that its users share, and a
+/// [`GpuSurface`] takes it alone to be configured or destroyed.
 ///
 /// wgpu also submits on its own when it maps a buffer with staged writes, so
 /// buffers are mapped through [`Self::map_read`].
@@ -165,16 +171,15 @@ impl Gpu {
 /// use the queue.
 #[derive(Clone, Debug)]
 pub struct GpuQueue {
-    queue: wgpu::Queue,
-    /// Guards no data, so a panic under it leaves nothing inconsistent.
-    in_use: Arc<RwLock<()>>,
+    /// Read to use the queue, written to keep everyone from it. A panic under
+    /// the lock leaves nothing inconsistent: wgpu guards its own state.
+    queue: Arc<RwLock<wgpu::Queue>>,
 }
 
 impl GpuQueue {
     pub(crate) fn new(queue: wgpu::Queue) -> Self {
         Self {
-            queue,
-            in_use: Arc::default(),
+            queue: Arc::new(RwLock::new(queue)),
         }
     }
 
@@ -183,18 +188,18 @@ impl GpuQueue {
         &self,
         commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
     ) -> wgpu::SubmissionIndex {
-        self.shared(|| self.queue.submit(commands))
+        self.shared(|queue| queue.submit(commands))
     }
 
     /// Presents an acquired frame.
     pub fn present(&self, frame: wgpu::SurfaceTexture) {
-        self.shared(|| self.queue.present(frame));
+        self.shared(|queue| queue.present(frame));
     }
 
     /// Runs `callback` once the work submitted so far is finished; submits the
     /// pending writes.
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
-        self.shared(|| self.queue.on_submitted_work_done(callback));
+        self.shared(|queue| queue.on_submitted_work_done(callback));
     }
 
     /// Maps `slice` for reading and runs `callback` once it is mapped; submits
@@ -204,12 +209,12 @@ impl GpuQueue {
         slice: wgpu::BufferSlice<'_>,
         callback: impl FnOnce(Result<(), wgpu::BufferAsyncError>) + Send + 'static,
     ) {
-        self.shared(|| slice.map_async(wgpu::MapMode::Read, callback));
+        self.shared(|_| slice.map_async(wgpu::MapMode::Read, callback));
     }
 
     /// Stages a buffer write for the next submission.
     pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
-        self.queue.write_buffer(buffer, offset, data);
+        self.shared(|queue| queue.write_buffer(buffer, offset, data));
     }
 
     /// Stages a texture write for the next submission.
@@ -220,21 +225,20 @@ impl GpuQueue {
         layout: wgpu::TexelCopyBufferLayout,
         size: wgpu::Extent3d,
     ) {
-        self.queue.write_texture(texture, data, layout, size);
+        self.shared(|queue| queue.write_texture(texture, data, layout, size));
     }
 
     /// Nanoseconds per timestamp query tick.
     pub fn timestamp_period(&self) -> f32 {
-        self.queue.get_timestamp_period()
+        self.shared(wgpu::Queue::get_timestamp_period)
     }
 
-    fn shared<T>(&self, work: impl FnOnce() -> T) -> T {
-        let _in_use = self.in_use.read().unwrap_or_else(PoisonError::into_inner);
-        work()
+    fn shared<T>(&self, work: impl FnOnce(&wgpu::Queue) -> T) -> T {
+        work(&self.queue.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn exclusive<T>(&self, work: impl FnOnce() -> T) -> T {
-        let _in_use = self.in_use.write().unwrap_or_else(PoisonError::into_inner);
+        let _idle = self.queue.write().unwrap_or_else(PoisonError::into_inner);
         work()
     }
 }

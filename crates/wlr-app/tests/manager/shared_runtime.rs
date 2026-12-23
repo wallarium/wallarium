@@ -1,9 +1,11 @@
 //! Owned CPU process + synthetic wire controls. No frame below proves a native present.
 use super::*;
 use crate::manager::WorkerEvents;
-#[cfg(target_os = "linux")]
-use crate::manager_runtime::tests::memory_roots;
 use crate::manager_runtime::tests::{apply_request, outputs, run_accepted};
+#[cfg(target_os = "linux")]
+use crate::manager_runtime::tests::{
+    assert_escalated_stop_within_its_limits, memory_roots, take_stop_phases,
+};
 use wlr_content::ProjectKind;
 use wlr_control::protocol::Request;
 
@@ -2764,6 +2766,7 @@ fn shared_execstop_quiesce_hung_group_root_is_killed_within_bound() {
     use std::os::unix::process::ExitStatusExt;
     let mut fixture = RuntimeFixture::with_root(true);
     let saved = accept_shared_quiesce(&mut fixture);
+    drop(take_journal());
     let began = Instant::now();
     let error = fixture
         .base
@@ -2773,7 +2776,7 @@ fn shared_execstop_quiesce_hung_group_root_is_killed_within_bound() {
         .to_string();
     let elapsed = began.elapsed();
     assert!(elapsed >= SHUTDOWN_GRACE, "{elapsed:?}");
-    assert!(elapsed < SHUTDOWN_GRACE + ESCALATION_REAP, "{elapsed:?}");
+    assert_escalated_stop_within_its_limits(&take_stop_phases());
     assert!(error.contains("forced manager exit"), "{error}");
     assert!(
         error.contains("all owned processes reaped: true"),
@@ -2850,6 +2853,7 @@ fn shared_execstop_quiesce_three_hung_roots_with_full_sockets_are_killed_within_
         fill_root_socket(id, group);
     }
 
+    drop(take_journal());
     let began = Instant::now();
     let error = server
         .terminate(None, &wlr_platform::StopToken::default())
@@ -2858,10 +2862,7 @@ fn shared_execstop_quiesce_three_hung_roots_with_full_sockets_are_killed_within_
     let elapsed = began.elapsed();
     drop(peers);
     assert!(elapsed >= SHUTDOWN_GRACE, "{elapsed:?}");
-    assert!(
-        elapsed < SHUTDOWN_GRACE + ESCALATION_REAP + Duration::from_secs(1),
-        "{elapsed:?}"
-    );
+    assert_escalated_stop_within_its_limits(&take_stop_phases());
     assert!(error.contains("forced manager exit"), "{error}");
     assert!(
         error.contains("all owned processes reaped: true"),
@@ -4753,27 +4754,34 @@ fn shared_runtime_idle_loop_with_waiting_members_does_not_wake() {
 
 #[test]
 fn shared_runtime_waiting_member_wakes_the_loop_at_its_deadline() {
-    use super::super::event_loop::tests::{PROMPT, Running};
-    const AFTER: Duration = Duration::from_millis(300);
+    use super::super::{control::DIAGNOSTICS_REFRESH, event_loop::tests::Running};
     let mut fixture = RuntimeFixture::new();
     install_waiting_group(&mut fixture);
-    let set = Instant::now();
-    fixture.base.server.groups.get_mut("desk").unwrap().members[1].deadline = Some(set + AFTER);
+    // Past the one diagnostics flush: only the gate can wake the loop then.
+    let gate = Instant::now() + 2 * DIAGNOSTICS_REFRESH;
+    fixture.base.server.groups.get_mut("desk").unwrap().members[1].deadline = Some(gate);
     let running = Running::start(&mut fixture.base);
-    // The start-up iteration, then nothing until the member's gate.
-    while running.iterations() == 0 {
-        std::thread::yield_now();
+    let mut before = 0;
+    loop {
+        let seen = running.iterations();
+        if Instant::now() >= gate {
+            break;
+        }
+        before = seen;
+        std::thread::sleep(Duration::from_millis(1));
     }
-    running.next_iteration(Duration::from_secs(2)).unwrap();
-    let at = set.elapsed();
-    eprintln!("member deadline {AFTER:?} observed after {at:?}");
-    assert!(
-        at >= AFTER && at < AFTER + PROMPT,
-        "member deadline iteration at {at:?}"
-    );
-    // The counter moves at the start of an iteration; let it reach `poll`
-    // before the stop, which would end it first.
-    std::thread::sleep(PROMPT);
+    eprintln!("iterations before the member's gate: {before}");
+    assert!(before <= 2, "loop iterated {before} times before the gate");
+    // The counter moves at the start of an iteration, so the second one from
+    // here proves that one after the gate got through `poll`. The detaching
+    // member keeps the poll tick; a missed gate leaves the loop asleep until
+    // the root child ends by itself after a minute.
+    let at_gate = running.iterations();
+    while running.iterations() < at_gate + 2 {
+        running
+            .next_iteration(Duration::from_secs(30))
+            .expect("the member's gate wakes the loop");
+    }
     running.finish(&mut fixture.base);
     let member = &fixture.base.server.groups["desk"].members[1];
     assert_eq!(

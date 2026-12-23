@@ -293,7 +293,7 @@ fn peak(values: &[f32; 64]) -> usize {
 }
 fn positive(snapshot: &SpectrumSnapshot, after: Instant, now: Instant) -> bool {
     // Declared before native measurement: encoded amplitude .25 × policy gain .5
-    // gives RMS .088388 each. Independent logarithmic bins are440→28,1760→41.
+    // gives RMS .088388 each. Bands of the pink-noise table, by hand: 440→16,1760→36.
     snapshot.state == SpectrumState::Fresh
         && snapshot.captured_at.is_some_and(|at| {
             at >= after
@@ -302,12 +302,12 @@ fn positive(snapshot: &SpectrumSnapshot, after: Instant, now: Instant) -> bool {
                     .is_some_and(|age| age <= Duration::from_millis(250))
         })
         && snapshot.rms.iter().all(|rms| (0.070..=0.105).contains(rms))
-        && peak(&snapshot.left).abs_diff(28) <= 1
-        && peak(&snapshot.right).abs_diff(41) <= 1
-        && snapshot.left[28] >= 0.08
-        && snapshot.right[41] >= 0.08
-        && snapshot.left[41] <= 0.005
-        && snapshot.right[28] <= 0.005
+        && peak(&snapshot.left).abs_diff(16) <= 1
+        && peak(&snapshot.right).abs_diff(36) <= 1
+        && snapshot.left[16] >= 0.08
+        && snapshot.right[36] >= 0.08
+        && snapshot.left[36] <= 0.005
+        && snapshot.right[16] <= 0.005
 }
 fn bars(pixels: &[u8]) -> bool {
     if pixels.len() != 128 * 128 * 4 {
@@ -318,10 +318,10 @@ fn bars(pixels: &[u8]) -> bool {
             .filter(|row| pixels[(row * 128 + column) * 4..][..3] == color)
             .count()
     };
-    (12..=20).contains(&height(28, [255, 0, 0]))
-        && (12..=20).contains(&height(64 + 41, [0, 0, 255]))
-        && height(41, [255, 0, 0]) <= 1
-        && height(64 + 28, [0, 0, 255]) <= 1
+    (12..=20).contains(&height(16, [255, 0, 0]))
+        && (26..=38).contains(&height(64 + 36, [0, 0, 255]))
+        && height(36, [255, 0, 0]) <= 1
+        && height(64 + 16, [0, 0, 255]) <= 1
 }
 fn black(pixels: &[u8]) -> bool {
     pixels.len() == 128 * 128 * 4
@@ -792,12 +792,14 @@ fn route_gpu_oracle_rejects_silence_swapped_and_cross_channel_bars() {
     assert!(black(&pixels));
     assert!(!bars(&pixels));
     for row in 112..128 {
-        pixels[(row * 128 + 28) * 4] = 255;
-        pixels[(row * 128 + 105) * 4 + 2] = 255;
+        pixels[(row * 128 + 16) * 4] = 255;
+    }
+    for row in 96..128 {
+        pixels[(row * 128 + 100) * 4 + 2] = 255;
     }
     assert!(bars(&pixels));
-    pixels[(127 * 128 + 41) * 4] = 255;
-    pixels[(126 * 128 + 41) * 4] = 255;
+    pixels[(127 * 128 + 36) * 4] = 255;
+    pixels[(126 * 128 + 36) * 4] = 255;
     assert!(!bars(&pixels));
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);

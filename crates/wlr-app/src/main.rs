@@ -40,6 +40,9 @@ mod media_source;
 #[cfg(not(target_os = "linux"))]
 #[path = "media_source_unsupported.rs"]
 mod media_source;
+#[cfg(test)]
+#[path = "../tests/support/memory_dir.rs"]
+mod memory_dir;
 mod output_sink;
 mod outputs;
 mod pipeline_store;

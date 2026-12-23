@@ -109,6 +109,15 @@ pub fn with_app(f: impl FnOnce(&mut App) + 'static) {
     }
 }
 
+/// The property whose field has the focus.
+#[cfg(all(test, target_os = "linux"))]
+pub fn typing_in() -> Option<String> {
+    APP.with_borrow(|app| {
+        let app = app.as_ref()?.borrow();
+        app.typing.as_ref().map(|typing| typing.name.clone())
+    })
+}
+
 /// Posts `f` to the UI thread from any thread.
 pub fn post(f: impl FnOnce(&mut App) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || with_app(f));
@@ -824,6 +833,12 @@ fn chunk_cards(cards: &VecModel<CardData>, columns: usize) -> Vec<Rc<VecModel<Ca
         .collect()
 }
 
+/// The property field with the focus and what is typed there, if anything.
+struct Typing {
+    name: String,
+    text: Option<String>,
+}
+
 pub struct App {
     window: slint::Weak<AppWindow>,
     frame_stats: Option<FrameStats>,
@@ -892,6 +907,8 @@ pub struct App {
 
     // Details.
     props: Vec<Property>,
+    /// The property field with the focus.
+    typing: Option<Typing>,
     assigned_details: Option<AssignedDetails>,
     last_preview: Option<Instant>,
     /// «Sound» of the selected wallpaper (`sound_ui`).
@@ -1069,6 +1086,7 @@ impl App {
             manager_edits: ManagerEditQueue::default(),
             applying: false,
             props: Vec::new(),
+            typing: None,
             assigned_details: None,
             last_preview: None,
             sound: sound_ui::SoundUi::default(),
@@ -1571,6 +1589,7 @@ impl App {
         // Rows come only from the manager's schema (decision `gui/properties-from-inspect-schema`); until
         // `inspect` answers the panel says why it is empty.
         self.props.clear();
+        self.typing = None;
         self.inspect_selected();
         self.refresh_details();
         self.refresh_monitors();
@@ -1876,7 +1895,10 @@ impl App {
         };
         self.backend(|b| {
             b.set_details(details);
-            b.set_props(ModelRc::new(VecModel::from(rows)));
+            // New rows build the fields anew: not under the user's hands.
+            if self.typing.is_none() {
+                b.set_props(ModelRc::new(VecModel::from(rows)));
+            }
             b.set_props_mode(props_mode);
             b.set_props_resettable(!resettable.is_empty());
             b.set_preview_spreads(preview_spreads);
@@ -2580,7 +2602,10 @@ impl App {
                 self.forget_status_timer.stop();
                 self.sync_monitor_actions();
                 self.sound_offline();
+                self.typing = None;
                 self.status = None;
+                #[cfg(target_os = "linux")]
+                crate::plasma_ui::status(None);
                 self.inspecting = None;
                 self.assigned_details = None;
                 self.monitor_inspects.clear();
@@ -2917,6 +2942,8 @@ impl App {
             self.update_picks();
         }
         self.sound_status();
+        #[cfg(target_os = "linux")]
+        crate::plasma_ui::status(self.status.as_ref());
         if hotplug && let Some(link) = &self.link {
             link.refresh_outputs();
         }
@@ -3208,6 +3235,7 @@ impl App {
                 let takes = choice.content.map(|c| c.fit).unwrap_or_default();
                 self.fit_memory.settle(Some(status), takes, &mut request);
                 self.fit_rate(&mut request, &choice);
+                self.apply_typed(&mut request, &choice.outputs);
                 // Sound set before the wallpaper is on a monitor goes with it
                 // (decision `gui/wallpaper-sound-in-details-panel`).
                 if let Some((key, settings)) = self.sound_draft_for_apply(&choice.project)
@@ -3220,6 +3248,42 @@ impl App {
                 self.send(request, Pending::Apply { label });
             }
             Err(error) => self.error_toast(15, errors::assign_key(&error), &error.to_string()),
+        }
+    }
+
+    /// Puts a value typed but not yet accepted into `request`, for the monitors
+    /// that already show the wallpaper. The others that show it get the value
+    /// on its own, as after Enter.
+    fn apply_typed(&mut self, request: &mut Request, chosen: &[String]) {
+        let was_typing = self.typing.is_some();
+        if let Some((name, wire)) = self.take_typed() {
+            let (mut shown, mut others) = (BTreeSet::new(), Vec::new());
+            for target in self.property_targets() {
+                if chosen.iter().any(|output| output == target.output()) {
+                    shown.insert(target.output().to_owned());
+                } else {
+                    others.push(target);
+                }
+            }
+            assign::edit_assignments(request, |assignment| {
+                if shown.contains(&assignment.output) {
+                    assignment.properties.insert(name.clone(), wire.clone());
+                }
+            });
+            if let Some(outputs) = output_set(&others) {
+                self.send(
+                    Request::SetProperty {
+                        outputs,
+                        values: BTreeMap::from([(name, wire)]),
+                        mode: ApplyMode::Commit,
+                    },
+                    Pending::Property,
+                );
+            }
+        }
+        if was_typing {
+            self.refresh_details();
+            self.focus_grid();
         }
     }
 
@@ -3245,6 +3309,79 @@ impl App {
         self.refresh_monitors();
     }
 
+    /// A property field got the focus. The rows stay as they are until it
+    /// loses it, so that a new status does not wipe what is typed.
+    fn typing_began(&mut self, name: &str) {
+        self.typing = Some(Typing {
+            name: name.to_owned(),
+            text: None,
+        });
+    }
+
+    fn typed(&mut self, name: &str, text: &str) {
+        self.typing = Some(Typing {
+            name: name.to_owned(),
+            text: Some(text.to_owned()),
+        });
+    }
+
+    fn typing_ended(&mut self, name: &str) {
+        if self
+            .typing
+            .as_ref()
+            .is_none_or(|typing| typing.name != name)
+        {
+            return;
+        }
+        self.typing = None;
+        // The rows held back meanwhile. Not at once: another field may be
+        // about to report that it has the focus now.
+        Timer::single_shot(Duration::ZERO, || {
+            with_app(|app| {
+                if app.typing.is_none() {
+                    app.refresh_details();
+                }
+            });
+        });
+    }
+
+    /// The text `name` was typed as a value of its property.
+    fn typed_value(&self, name: &str, text: &str) -> Option<PropertyValue> {
+        let property = self.props.iter().find(|p| p.name == name)?;
+        match property.kind {
+            properties::PropertyKind::Slider { .. } => {
+                property.slider_value(text.trim().parse().ok()?)
+            }
+            _ => Some(PropertyValue::Text(text.to_owned())),
+        }
+    }
+
+    /// Enter in a property field.
+    fn typed_accepted(&mut self, name: &str, text: &str) {
+        let Some(value) = self.typed_value(name, text) else {
+            return;
+        };
+        self.property_changed(name, value, ApplyMode::Commit);
+        self.focus_grid();
+    }
+
+    /// Takes the text typed but not accepted as the value of its property.
+    fn take_typed(&mut self) -> Option<(String, wlr_control::protocol::PropertyValue)> {
+        let Typing { name, text } = self.typing.take()?;
+        let value = self.typed_value(&name, &text?)?;
+        let property = self.props.iter_mut().find(|p| p.name == name)?;
+        if !properties::is_settable(&property.kind) || !property.set_value(&value) {
+            return None;
+        }
+        let wire = property.typed_value()?;
+        Some((name, wire))
+    }
+
+    /// The arrows and Ctrl+Enter go on from the grid.
+    fn focus_grid(&self) {
+        self.backend(|b| b.set_grid_focus_request(b.get_grid_focus_request().wrapping_add(1)));
+    }
+
     fn slider_changed(&mut self, name: &str, input: f64, mode: ApplyMode) {
         let value = self
             .props
@@ -3264,6 +3401,9 @@ impl App {
             return;
         }
         let wire = property.typed_value();
+        if mode == ApplyMode::Commit {
+            self.typing = None;
+        }
         let visible_before: Vec<bool> = {
             let values = properties::values_by_name(&self.props);
             self.props
@@ -3336,6 +3476,7 @@ impl App {
             return;
         };
         let project = entry.dir.clone();
+        self.typing = None;
         self.send(request, Pending::Reset { project });
     }
 
@@ -3350,6 +3491,7 @@ impl App {
             .and_then(|i| presets.get(i))
             .map(|&i| self.entries[i].dir.clone());
         let targets = self.preset_targets(entry_index);
+        self.typing = None;
         if let Some(outputs) = output_set(&targets) {
             self.send(
                 Request::SelectPreset {
@@ -4313,11 +4455,10 @@ fn wire_callbacks(window: &AppWindow) {
         };
         with_app(move |app| app.slider_changed(&name, f64::from(value), mode));
     });
-    b.on_prop_number(|name, text| {
-        if let Ok(value) = text.trim().parse::<f64>() {
-            with_app(move |app| app.slider_changed(&name, value, ApplyMode::Commit));
-        }
-    });
+    b.on_prop_number(|name, text| with_app(move |app| app.typed_accepted(&name, &text)));
+    b.on_prop_edit_begin(|name| with_app(move |app| app.typing_began(&name)));
+    b.on_prop_edited(|name, text| with_app(move |app| app.typed(&name, &text)));
+    b.on_prop_edit_end(|name| with_app(move |app| app.typing_ended(&name)));
     b.on_prop_bool(|name, value| {
         with_app(move |app| {
             app.property_changed(&name, PropertyValue::Bool(value), ApplyMode::Commit);
@@ -4355,11 +4496,7 @@ fn wire_callbacks(window: &AppWindow) {
             }
         });
     });
-    b.on_prop_text(|name, text| {
-        with_app(move |app| {
-            app.property_changed(&name, PropertyValue::Text(text.into()), ApplyMode::Commit);
-        })
-    });
+    b.on_prop_text(|name, text| with_app(move |app| app.typed_accepted(&name, &text)));
     b.on_prop_reset(|| with_app(App::reset_properties));
     b.on_prop_reset_one(|name| with_app(move |app| app.reset_property(&name)));
     b.on_preset_chosen(|index| with_app(move |app| app.preset_chosen(index)));

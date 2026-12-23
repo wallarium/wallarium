@@ -48,6 +48,9 @@ impl Tone {
 pub struct SoundCard {
     /// Allow changes to the "React to sound" switch.
     pub switch_enabled: bool,
+    /// The engine says that the wallpaper follows sound, so silence can leave
+    /// it empty.
+    pub reactive: bool,
     /// The state line; empty when there is nothing to say yet.
     pub line: String,
     /// Its colour.
@@ -100,6 +103,7 @@ pub fn card(
     match inspect.map(|inspect| &inspect.capabilities.audio_reactive) {
         Some(Support::Unsupported { .. }) => SoundCard {
             switch_enabled: saved_off,
+            reactive: false,
             line: not_reactive(),
             tone: Tone::Muted,
         },
@@ -107,6 +111,7 @@ pub fn card(
             let (line, tone) = state.map_or_else(|| (String::new(), Tone::Muted), state_line);
             SoundCard {
                 switch_enabled: saved_off || support.is_some(),
+                reactive: support.is_some(),
                 line,
                 tone,
             }
@@ -153,7 +158,7 @@ mod tests {
     fn the_switch_enables_after_inspection_confirms_an_audio_reactive_wallpaper() {
         let active = AnalysisState::Active;
         let yes = card(Some(&inspect(Support::Supported {})), Some(&active), false);
-        assert!(yes.switch_enabled);
+        assert!(yes.switch_enabled && yes.reactive);
         assert_eq!(yes.line, "Reacts to sound");
         assert_eq!(yes.tone, Tone::Active);
 
@@ -167,7 +172,7 @@ mod tests {
 
         // The manager can report active analysis before inspection enables the switch.
         let unknown = card(None, Some(&AnalysisState::Active), false);
-        assert!(!unknown.switch_enabled);
+        assert!(!unknown.switch_enabled && !unknown.reactive);
         assert_eq!(unknown.line, "Reacts to sound");
         let nothing = card(None, None, false);
         assert_eq!((nothing.switch_enabled, nothing.line.as_str()), (false, ""));
@@ -190,6 +195,10 @@ mod tests {
         // Not reactive: the switch, and the line that says why it does nothing.
         let not_reactive = card(Some(&inspect(non_reactive())), off, true);
         assert_eq!(not_reactive.line, "This wallpaper does not react to sound");
+        assert!(
+            !not_reactive.reactive,
+            "the switch back says nothing of silence"
+        );
         // Saved on: no exception.
         assert!(!card(Some(&inspect(non_reactive())), None, false).switch_enabled);
     }
@@ -257,6 +266,10 @@ mod tests {
             (
                 "Listens to the computer's sound, not the microphone. Nothing is recorded.",
                 "Слушает звук компьютера, не микрофон. Ничего не записывается.",
+            ),
+            (
+                "In silence such a wallpaper can be empty or black.",
+                "В тишине такие обои могут быть пустыми или чёрными.",
             ),
             ("More", "Подробнее"),
         ] {

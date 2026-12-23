@@ -44,6 +44,11 @@ pub(crate) mod hierarchy;
 #[path = "scene/lights.rs"]
 mod lights;
 
+#[path = "scene/presence.rs"]
+mod presence;
+use presence::{PlannedObjects, Presence};
+pub(crate) use presence::{ScenePart, ShownAtLoad, find_in_scene};
+
 #[path = "scene/shader_prefetch.rs"]
 mod shader_prefetch;
 
@@ -175,6 +180,7 @@ fn load_sound_objects(
     if objects.len() > 4096 {
         return Err(invalid(name, "more than 4096 objects"));
     }
+    let shown = ShownAtLoad::plan(objects, props, name)?;
     let mut sounds = Vec::new();
     let mut audio_bytes = 0;
     let mut audio_tracks = 0;
@@ -193,7 +199,7 @@ fn load_sound_objects(
         {
             continue;
         }
-        if boolean(object.get("visible"), true, props, name)?
+        if shown.shows(index, props, name)?
             && let Some(sound) = sound(
                 &assets,
                 object,
@@ -644,7 +650,7 @@ fn load_scene_indexed(
     let (scene, layers) = scene_layers(&assets, &data, &dynamic_alpha, props, name, script)?;
     if let Some(bindings) = image_objects.as_deref_mut() {
         bindings.clear();
-        bindings.resize_with(layers.objects.len(), || None);
+        bindings.resize_with(layers.planned.objects.len(), || None);
     }
     let pool = script.and_then(|script| script.pool);
     let helpers = match pool {
@@ -659,7 +665,7 @@ fn load_scene_indexed(
     };
     let general = &data["general"];
     let load = |options: Option<&crate::SceneLoadOptions<'_>>| {
-        let scripted = layers.scripted;
+        let scripted = layers.planned.scripted;
         let load = || {
             load_scene_objects(
                 assets,
@@ -761,11 +767,7 @@ fn scene_layers<'a>(
 ) -> Result<(Scene, SceneLayers<'a>), ContentError> {
     let general = &data["general"];
     let shake = camera_shake::parse(general, props, name)?;
-    let width = integer(&general["orthogonalprojection"], "width", name)?;
-    let height = integer(&general["orthogonalprojection"], "height", name)?;
-    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
-        return Err(invalid(name, "orthographic dimensions outside 1..16384"));
-    }
+    let [width, height] = presence::canvas(data, name)?;
     let clear = vector(general.get("clearcolor"), [0.0; 3], props, name)?;
     let scene = Scene {
         width,
@@ -783,81 +785,22 @@ fn scene_layers<'a>(
         shake,
         camera_zoom: scene_zoom(general, props, name)?,
     };
-    let objects = array(data, "objects", name)?;
-    if objects.len() > 4096 {
-        return Err(invalid(name, "more than 4096 objects"));
-    }
     // Lights draw nothing themselves; lit base materials read all of them.
-    let lighting = lights::parse(general, objects, props, name)?;
-    // Producers of cross-layer reads load before their consumers; draws keep
-    // source order. Without such reads the sequence is the source order.
-    let planning_objects = shape::planning_objects(objects);
-    let graph = script
-        .is_none()
-        .then(|| graph::LayerGraph::plan(&planning_objects, props, name))
-        .transpose()?;
-    // Live visibility is known before deciding which placements to prepare.
-    let world = if script.is_some() {
-        hierarchy::WorldObjects::plan_live(objects, props, name)?
-    } else {
-        hierarchy::WorldObjects::resolve(objects, [width, height], props, name)?
-    };
-    let plan_groups = || {
-        groups::CompositionGroups::plan(world.group_objects(objects), props, name, |object| {
-            composition_group(assets, object, props, name)
-        })
-    };
-    let groups = if script.is_some() {
-        crate::warning::with_speculative(plan_groups)?
-    } else {
-        plan_groups()?
-    };
-    let graph = match graph {
-        Some(graph) => graph,
-        None => {
-            let visible = crate::warning::with_speculative(|| {
-                (0..objects.len())
-                    .map(|index| {
-                        let object = world.get(objects, index);
-                        Ok(boolean(object.get("visible"), true, props, name)?
-                            && !groups.hidden_with_group(index))
-                    })
-                    .collect::<Result<Vec<_>, ContentError>>()
-            })?;
-            let graph = graph::LayerGraph::plan_with_visibility(
-                &planning_objects,
-                props,
-                name,
-                Some(&visible),
-            )?;
-            diagnose_scene_animations(data, name, |index, object| {
-                visible[index]
-                    || graph.offscreen(index)
-                    || !(is_timeline_image(object) || shape::is_object(object))
-            });
-            graph
-        }
-    };
+    let lighting = lights::parse(general, presence::objects(data, name)?, props, name)?;
+    let planned =
+        PlannedObjects::plan(assets, data, [width, height], props, name, script.is_some())?;
     let layers = SceneLayers {
-        objects,
+        planned,
         dynamic_alpha: script.map_or(dynamic_alpha, |script| &script.applied.dynamic_alpha),
-        graph,
-        world,
-        groups,
         lighting,
-        scripted: script.is_some(),
     };
     Ok((scene, layers))
 }
 
 struct SceneLayers<'a> {
-    objects: &'a [Value],
+    planned: PlannedObjects<'a>,
     dynamic_alpha: &'a BTreeSet<usize>,
-    graph: graph::LayerGraph,
-    world: hierarchy::WorldObjects,
-    groups: groups::CompositionGroups,
     lighting: crate::SceneLighting,
-    scripted: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -875,14 +818,18 @@ fn load_scene_objects(
     mut image_objects: Option<&mut Vec<Option<ScriptImage>>>,
 ) -> Result<(Scene, usize), ContentError> {
     let SceneLayers {
-        objects,
+        planned,
         dynamic_alpha,
+        lighting,
+    } = layers;
+    let PlannedObjects {
+        objects,
         graph,
         world,
         groups,
-        lighting,
         scripted,
-    } = layers;
+    } = &planned;
+    let (objects, scripted) = (*objects, *scripted);
     let (width, height) = (scene.width, scene.height);
     let mut effect_animation_diagnostics = EffectAnimationDiagnostics {
         objects,
@@ -923,19 +870,19 @@ fn load_scene_objects(
         let model_name = authored.get("image").and_then(Value::as_str);
         let offscreen = graph.offscreen(object_index);
         let show_producer_live = scripted && offscreen && (model_name.is_some() || is_shape);
-        if !offscreen
-            && (!boolean(object.get("visible"), true, props, name)?
-                || groups.hidden_with_group(object_index))
-        {
-            if scripted && (model_name.is_some() || is_shape) {
+        match planned.presence(object_index, props, name)? {
+            Presence::Shown => {}
+            Presence::Deferred => {
                 deferred.push(object_index);
                 continue;
             }
-            warn_static_image_animations(&objects[object_index], name, "hidden image");
-            effect_animation_diagnostics
-                .skipped_layers
-                .insert(object_index, "layer is hidden");
-            continue;
+            Presence::Absent => {
+                warn_static_image_animations(&objects[object_index], name, "hidden image");
+                effect_animation_diagnostics
+                    .skipped_layers
+                    .insert(object_index, "layer is hidden");
+                continue;
+            }
         }
         let placed = if scripted {
             world.place_live(objects, object_index, [width, height], props, name)?
@@ -1185,9 +1132,9 @@ fn load_scene_objects(
     finish_draw_order(
         &mut scene,
         first_pass_draws,
-        &groups,
+        groups,
         &group_images,
-        &graph,
+        graph,
         name,
     )?;
     if scene
@@ -1225,7 +1172,7 @@ fn load_scene_objects(
             image_bindings: image_objects.as_deref_mut().map(Vec::as_mut_slice),
         };
         let (result, warnings) = crate::warning::DeferredWarnings::collect(|| {
-            state.load_hidden(object_index, &context, objects, &world, &groups, &graph)
+            state.load_hidden(object_index, &context, objects, world, groups, graph)
         });
         // The caller needs the cleanup owner even if the load was interrupted.
         let result = match result {
@@ -3576,8 +3523,8 @@ fn slot_zero_extent(
 /// Camera parallax (`general.cameraparallax` with property bindings resolved),
 /// scripts that name the cursor ([`crate::SceneScriptPlan::reads_cursor`]),
 /// shaders that name a pointer uniform ([`POINTER_UNIFORMS`]), and particle
-/// control points linked to the pointer all count. These scenes require
-/// per-output input (decision `shared/auto-topology`).
+/// control points linked to the pointer all count, on the objects that take part in the scene
+/// ([`find_in_scene`]). These scenes require per-output input (decision `shared/auto-topology`).
 ///
 /// # Errors
 /// The scene or a referenced asset cannot be read or parsed by the scan.
@@ -3591,15 +3538,28 @@ pub fn scene_reads_pointer(
     }
     let assets = Assets::open(resolved.base_root(), assets_dir, Limits::default())?;
     let name = project.file();
-    let data = assets.json(name)?;
     let props = project.properties();
-    if scene_parallax(&data["general"], props, name)?.is_some() {
+    if scene_parallax(&assets.json(name)?["general"], props, name)?.is_some() {
         return Ok(true);
     }
-    if materials_or_particles_read_pointer(&assets, &data, props, name)? {
+    let scripts = crate::SceneScriptPlan::read(resolved, assets_dir)?;
+    if scripts
+        .as_ref()
+        .is_some_and(crate::SceneScriptPlan::reads_cursor)
+    {
         return Ok(true);
     }
-    Ok(crate::SceneScriptPlan::read(resolved, assets_dir)?.is_some_and(|plan| plan.reads_cursor()))
+    let mut scan = PointerScan {
+        assets: &assets,
+        props,
+        asset: name,
+        reads: 0,
+        seen: BTreeSet::new(),
+    };
+    let found = find_in_scene(resolved, &assets, scripts.as_ref(), |part| {
+        Ok(scan.part(part)?.then_some(()))
+    })?;
+    Ok(found.is_some())
 }
 
 /// Host uniforms that carry the pointer: the last observed position and the
@@ -3612,93 +3572,16 @@ const MAX_POINTER_FILES: usize = 1024;
 /// follows.
 const MAX_POINTER_DEPTH: usize = 16;
 
-/// Checks particle control points and the shaders of image, effect and
-/// particle materials. The shader text search follows `#include`s from
-/// the project's `shaders/` and counts names in dead branches too.
-fn materials_or_particles_read_pointer(
-    assets: &Assets,
-    data: &Value,
-    props: &Value,
-    asset: &str,
-) -> Result<bool, ContentError> {
-    let objects = data
-        .get("objects")
-        .and_then(Value::as_array)
-        .filter(|objects| objects.len() <= 4096)
-        .ok_or_else(|| invalid(asset, "bounded objects array required"))?;
-    let mut scan = PointerScan {
-        assets,
-        props,
-        asset,
-        reads: 0,
-        seen: std::collections::BTreeSet::new(),
-        materials: std::collections::BTreeSet::new(),
-        has_pointer_control_point: false,
-    };
-    for object in objects {
-        if let Some(model) = object.get("image").and_then(Value::as_str)
-            && let Some(material) = scan.json(model)?.get("material").and_then(Value::as_str)
-        {
-            scan.materials.insert(material.to_owned());
-        }
-        for effect in object
-            .get("effects")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(file) = effect.get("file").and_then(Value::as_str) else {
-                continue;
-            };
-            for pass in scan
-                .json(file)?
-                .get("passes")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(material) = pass.get("material").and_then(Value::as_str) {
-                    scan.materials.insert(material.to_owned());
-                }
-            }
-        }
-        if let Some(particle) = object.get("particle").and_then(Value::as_str) {
-            scan.particle(particle, 0)?;
-        }
-    }
-    if scan.has_pointer_control_point {
-        return Ok(true);
-    }
-    for material in std::mem::take(&mut scan.materials) {
-        for pass in scan
-            .json(&material)?
-            .get("passes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(shader) = pass.get("shader").and_then(Value::as_str) else {
-                continue;
-            };
-            for extension in ["frag", "vert"] {
-                if scan.shader(&format!("shaders/{shader}.{extension}"), 0)? {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// The files one pointer check reads, bounded by [`MAX_POINTER_FILES`].
+/// The files one pointer check reads, bounded by [`MAX_POINTER_FILES`]: particle control points and
+/// the shaders of image, effect and particle materials. The shader text search follows `#include`s
+/// from the project's `shaders/` and counts names in dead branches too.
 struct PointerScan<'a> {
     assets: &'a Assets,
     props: &'a Value,
     asset: &'a str,
     reads: usize,
-    seen: std::collections::BTreeSet<String>,
-    materials: std::collections::BTreeSet<String>,
-    has_pointer_control_point: bool,
+    /// Materials and shader files that were read and do not name the pointer.
+    seen: BTreeSet<String>,
 }
 
 impl PointerScan<'_> {
@@ -3715,8 +3598,61 @@ impl PointerScan<'_> {
         self.assets.json(name)
     }
 
-    /// Collects materials and detects pointer-linked points in a particle tree.
-    fn particle(&mut self, name: &str, depth: usize) -> Result<(), ContentError> {
+    fn part(&mut self, part: ScenePart<'_>) -> Result<bool, ContentError> {
+        match part {
+            ScenePart::Object(object) => {
+                if let Some(model) = object.get("image").and_then(Value::as_str) {
+                    let model = self.json(model)?;
+                    if self.material_of(&model)? {
+                        return Ok(true);
+                    }
+                }
+                match object.get("particle").and_then(Value::as_str) {
+                    Some(particle) => self.particle(particle, 0),
+                    None => Ok(false),
+                }
+            }
+            ScenePart::Effect(effect) => {
+                let Some(file) = effect.get("file").and_then(Value::as_str) else {
+                    return Ok(false);
+                };
+                let definition = self.json(file)?;
+                for pass in passes(&definition) {
+                    if self.material_of(pass)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether the material that `user` (a model, an effect pass, a particle system) names has a
+    /// shader that reads the pointer.
+    fn material_of(&mut self, user: &Value) -> Result<bool, ContentError> {
+        let Some(material) = user.get("material").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        if self.seen.contains(material) {
+            return Ok(false);
+        }
+        let data = self.json(material)?;
+        for pass in passes(&data) {
+            let Some(shader) = pass.get("shader").and_then(Value::as_str) else {
+                continue;
+            };
+            for extension in ["frag", "vert"] {
+                if self.shader(&format!("shaders/{shader}.{extension}"), 0)? {
+                    return Ok(true);
+                }
+            }
+        }
+        self.seen.insert(material.to_owned());
+        Ok(false)
+    }
+
+    /// Whether a particle tree has a pointer-linked control point or such a material.
+    fn particle(&mut self, name: &str, depth: usize) -> Result<bool, ContentError> {
         if depth > MAX_POINTER_DEPTH {
             return Err(invalid(name, "particle children nest too deep"));
         }
@@ -3728,9 +3664,8 @@ impl PointerScan<'_> {
             self.props,
             name,
         )?;
-        self.has_pointer_control_point |= points.iter().any(|point| point.follows_pointer);
-        if let Some(material) = data.get("material").and_then(Value::as_str) {
-            self.materials.insert(material.to_owned());
+        if points.iter().any(|point| point.follows_pointer) || self.material_of(&data)? {
+            return Ok(true);
         }
         for child in data
             .get("children")
@@ -3739,9 +3674,11 @@ impl PointerScan<'_> {
             .flatten()
         {
             let (child, _) = particles::child_reference(child, self.props, name)?;
-            self.particle(child, depth + 1)?;
+            if self.particle(child, depth + 1)? {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Whether shader file `name` or a file it includes names a pointer
@@ -3786,6 +3723,14 @@ impl PointerScan<'_> {
         }
         Ok(false)
     }
+}
+
+/// The `passes` of a material or an effect file.
+fn passes(data: &Value) -> impl Iterator<Item = &Value> {
+    data.get("passes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
 }
 
 fn scene_parallax(

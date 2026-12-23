@@ -6,7 +6,8 @@
 # The sleep check counts thread::sleep calls in production code outside benchmarks.
 # The cfg-test check counts test-gated fields, parameters, initializers and let bindings.
 # Exceptions for sleep and cfg-test require an exact positive count per file.
-# The gpu-queue check finds buffer mappings and raw Vulkan queue calls in production code.
+# The gpu-queue check finds raw wgpu instances and queues, buffer mappings and raw Vulkan queue calls
+# in production code.
 # The constants check compares version references against wlr-control's source.
 # Size warnings have no exceptions.
 [deps]
@@ -34,7 +35,7 @@ wlr-web = ["wlr-content", "wlr-control", "wlr-host-env", "wlr-process"]
 [[exception]]
 check = "gpu-queue"
 path = "crates/wlr-render/src/gpu_queue.rs"
-reason = "GpuQueue maps readbacks under the lock that surface changes take."
+reason = "The module owns the raw instance and queue and maps readbacks under the queue lock."
 debt = "none"
 
 [[exception]]

@@ -237,8 +237,8 @@ msgstr "Список мониторов появится после подклю
 msgid "Choose a wallpaper"
 msgstr "Выберите обои"
 
-msgid "Arrows, Home/End, PageUp/PageDown move through the grid; Enter selects, Enter again applies; double-click applies at once; Ctrl+F searches."
-msgstr "Стрелки, Home/End, PageUp/PageDown — перемещение по сетке; Enter — выбрать, ещё раз — применить; двойной щелчок — применить сразу; Ctrl+F — поиск."
+msgid "Arrows, Home/End, PageUp/PageDown move through the grid; Enter selects, Enter again or Ctrl+Enter applies; double-click applies at once; Ctrl+F searches."
+msgstr "Стрелки, Home/End, PageUp/PageDown — перемещение по сетке; Enter — выбрать, ещё раз или Ctrl+Enter — применить; двойной щелчок — применить сразу; Ctrl+F — поиск."
 
 msgid "Now on: {}"
 msgstr "Сейчас на: {}"
@@ -264,8 +264,11 @@ msgstr "Проверяю проект в движке…"
 msgid "Where to show"
 msgstr "Куда поставить"
 
-msgid "Click monitors to select them."
-msgstr "Щёлкните мониторы, чтобы выбрать."
+msgid "Click monitors to select them; Ctrl+Enter applies."
+msgstr "Щёлкните мониторы, чтобы выбрать; Ctrl+Enter — применить."
+
+msgid "Ctrl+Enter applies."
+msgstr "Ctrl+Enter — применить."
 
 msgid "All monitors"
 msgstr "Все мониторы"
@@ -1317,6 +1320,9 @@ msgstr "Слушает звук компьютера, не микрофон. Н�
 msgid "More"
 msgstr "Подробнее"
 
+msgid "In silence such a wallpaper can be empty or black."
+msgstr "В тишине такие обои могут быть пустыми или чёрными."
+
 msgid "Reacts to sound"
 msgstr "Реагирует на звук"
 
@@ -1385,8 +1391,8 @@ msgstr "Программа, управляющая окнами, или друг
 msgid "If you need the icons on this monitor, remove the wallpaper from it. The engine does not change or stop other programs."
 msgstr "Если иконки на этом мониторе нужны, снимите с него обои. Движок не меняет и не останавливает чужие программы."
 
-msgid "To see the icons, right-click the desktop, open “Desktop and Wallpaper” and choose the wallpaper type “Wallarium” for this monitor."
-msgstr "Чтобы видеть значки, щёлкните рабочий стол правой кнопкой, откройте «Настроить рабочий стол и обои» и выберите для этого монитора тип обоев Wallarium."
+msgid "To see the icons, open Settings and switch on “Desktop icons in KDE Plasma”."
+msgstr "Чтобы видеть значки, откройте «Настройки» и включите «Значки рабочего стола в KDE Plasma»."
 
 msgid "If that window shows something you need, remove the wallpaper from this monitor or close that program."
 msgstr "Если в этом окне что-то нужное, снимите обои с этого монитора или закройте ту программу."
@@ -1992,3 +1998,67 @@ msgstr "Установите пакет wallarium-cef158 со страницы �
 
 msgid "Unavailable"
 msgstr "Недоступно"
+
+# --- KDE Plasma: desktop icons (ui/plasma.slint) ---
+msgid "Desktop icons in KDE Plasma"
+msgstr "Значки рабочего стола в KDE Plasma"
+
+msgid "The Plasma wallpaper type “Wallarium” is not installed. Install Wallarium again, then try once more."
+msgstr "Тип обоев Plasma «Wallarium» не установлен. Установите Wallarium заново и попробуйте ещё раз."
+
+msgid "Plasma did not answer. Nothing was changed."
+msgstr "Plasma не ответила. Ничего не изменено."
+
+msgid "Plasma refused the change. Its desktop settings may be locked."
+msgstr "Plasma отклонила изменение. Возможно, настройки рабочего стола заблокированы."
+
+msgid "Plasma did not show the wallpaper type “Wallarium”, so the previous types are back. Log out and in again, then try once more."
+msgstr "Plasma не показала тип обоев «Wallarium», поэтому прежние типы возвращены. Выйдите из сеанса, войдите снова и попробуйте ещё раз."
+
+msgid "The previous wallpaper types could not be returned. Choose one in Plasma: right-click the desktop, “Desktop and Wallpaper”."
+msgstr "Не удалось вернуть прежние типы обоев. Выберите тип в самой Plasma: правый щелчок по столу, «Настроить рабочий стол и обои»."
+
+msgid "The desktop icons are above the wallpaper."
+msgstr "Значки рабочего стола видны поверх обоев."
+
+msgid "The wallpaper type “Wallarium” is on {} of {} Plasma desktops."
+msgstr "Тип обоев «Wallarium» стоит на рабочих столах Plasma: {} из {}."
+
+msgid "Plasma is changing its desktops; this can take up to 15 seconds."
+msgstr "Plasma меняет рабочие столы; это может занять до 15 секунд."
+
+msgid "Waiting for the wallpaper service."
+msgstr "Ждёт службу обоев."
+
+msgid "Plasma shows its own wallpapers."
+msgstr "Plasma показывает свои обои."
+
+msgid "The wallpaper service did not put the wallpaper under the icons, so the previous types are back."
+msgstr "Служба обоев не поставила обои под значки, поэтому прежние типы возвращены."
+
+msgid "The wallpaper covers the desktop icons."
+msgstr "Обои закрывают значки рабочего стола."
+
+msgid "Switching on changes a Plasma setting: every desktop, on all monitors and in all activities, gets the wallpaper type “Wallarium”. Plasma's own picture is then not drawn: a monitor without a Wallarium wallpaper is black. Wallpapers no longer react to the mouse. Switching back returns each desktop the type it had."
+msgstr "Включение меняет настройку Plasma: каждый рабочий стол, на всех мониторах и во всех комнатах, получает тип обоев «Wallarium». Картинку самой Plasma он не рисует: монитор без обоев Wallarium станет чёрным. На мышь обои реагировать перестанут. Возврат отдаёт каждому столу его прежний тип."
+
+msgid "Switching on…"
+msgstr "Включается…"
+
+msgid "Show desktop icons above the wallpaper"
+msgstr "Показывать значки поверх обоев"
+
+msgid "Switching back…"
+msgstr "Возвращается…"
+
+msgid "Return Plasma's previous wallpapers"
+msgstr "Вернуть прежние обои Plasma"
+
+msgid "The wallpaper service is not running: start it first."
+msgstr "Служба обоев не запущена: сначала запустите её."
+
+msgid "No Plasma desktop has a wallpaper behind it yet: put one on a monitor first, or the desktop would be black."
+msgstr "Ни за одним рабочим столом Plasma ещё нет обоев: сначала поставьте их на монитор, иначе стол станет чёрным."
+
+msgid "The desktop icons were not switched"
+msgstr "Значки рабочего стола не переключены"

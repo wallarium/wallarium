@@ -169,6 +169,8 @@ pub struct SceneScriptPlan {
     project: crate::Project,
     sources: Vec<ProgramSource>,
     setup: SceneSetup,
+    /// Per scene object: a sound object that is not hidden, itself or with an ancestor.
+    shown_sounds: Vec<bool>,
 }
 
 impl SceneScriptPlan {
@@ -301,6 +303,12 @@ impl SceneScriptPlan {
                 layer.texture_animation = albedo_animation(&assets, object, props);
             }
         }
+        let shown_sounds = shown_sounds(objects, props, name)?;
+        for (layer, shown) in layers.iter_mut().zip(&shown_sounds) {
+            if let Some(sound) = layer.sound.as_mut().filter(|_| !shown) {
+                *sound = SoundState::authored(sound.volume, true);
+            }
+        }
         let ortho = &data["general"]["orthogonalprojection"];
         let canvas = [
             ortho["width"]
@@ -332,6 +340,7 @@ impl SceneScriptPlan {
             data,
             project: project.clone(),
             sources,
+            shown_sounds,
         }))
     }
 
@@ -572,15 +581,9 @@ impl SceneScriptPlan {
         self.objects()
             .iter()
             .enumerate()
-            .filter(|(_, object)| crate::sound_layer::is_sound_object(object))
+            .filter(|&(index, _)| self.shown_sounds[index])
             .filter(|(_, object)| {
-                let flag = |key: &str, default: bool| {
-                    authored(object.get(key), props)
-                        .and_then(Value::as_bool)
-                        .unwrap_or(default)
-                };
-                flag("visible", true)
-                    && !flag("startsilent", false)
+                authored(object.get("startsilent"), props).and_then(Value::as_bool) != Some(true)
                     && !crate::sound_layer::gated_off_by_condition(object, props)
             })
             .filter_map(|(index, object)| {
@@ -1376,7 +1379,6 @@ fn read_layer(object: &Value, props: &Value) -> LayerInit {
                 .unwrap_or(1.0)
                 .clamp(0.0, MAX_SOUND_VOLUME);
             let silent = field("startsilent").and_then(Value::as_bool) == Some(true)
-                || field("visible").and_then(Value::as_bool) == Some(false)
                 || crate::sound_layer::gated_off_by_condition(object, props);
             SoundState::authored(volume, silent)
         }),
@@ -1384,6 +1386,23 @@ fn read_layer(object: &Value, props: &Value) -> LayerInit {
             .then(|| field("solid").and_then(Value::as_bool))
             .flatten(),
     }
+}
+
+/// Per scene object: whether it is a sound object that the sound loader takes. One whose own
+/// visibility a script drives is not: that loader refuses it.
+fn shown_sounds(objects: &[Value], props: &Value, name: &str) -> Result<Vec<bool>, ContentError> {
+    if !objects.iter().any(crate::sound_layer::is_sound_object) {
+        return Ok(vec![false; objects.len()]);
+    }
+    let shown = crate::scene::ShownAtLoad::plan(objects, props, name)?;
+    Ok(objects
+        .iter()
+        .enumerate()
+        .map(|(index, object)| {
+            crate::sound_layer::is_sound_object(object)
+                && shown.shows(index, props, name).unwrap_or(false)
+        })
+        .collect())
 }
 
 fn truncate(text: &str, limit: usize) -> &str {

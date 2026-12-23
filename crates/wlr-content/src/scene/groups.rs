@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::{ContentError, boolean, invalid, unsupported};
+use super::{ContentError, invalid, unsupported};
 
 /// Longest `parent` chain followed; deeper hierarchies are refused.
 const MAX_PARENT_DEPTH: usize = 64;
@@ -17,8 +17,6 @@ const MAX_PARENT_DEPTH: usize = 64;
 #[derive(Debug, Default)]
 pub(super) struct CompositionGroups {
     member_of: BTreeMap<usize, usize>,
-    /// Group object index → whether the group itself is drawn (visible).
-    visible: BTreeMap<usize, bool>,
 }
 
 impl CompositionGroups {
@@ -26,7 +24,6 @@ impl CompositionGroups {
     /// its parent, so scenes without hierarchy evaluate nothing.
     pub(super) fn plan(
         objects: &[Value],
-        props: &Value,
         asset: &str,
         mut is_group: impl FnMut(&Value) -> bool,
     ) -> Result<Self, ContentError> {
@@ -79,11 +76,6 @@ impl CompositionGroups {
             }
             if let Some(owner) = owner {
                 result.member_of.insert(index, owner);
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    result.visible.entry(owner)
-                {
-                    entry.insert(boolean(objects[owner].get("visible"), true, props, asset)?);
-                }
             }
         }
         Ok(result)
@@ -92,12 +84,6 @@ impl CompositionGroups {
     /// The group object that draws this object, if any.
     pub(super) fn group_of(&self, object_index: usize) -> Option<usize> {
         self.member_of.get(&object_index).copied()
-    }
-
-    /// A member of a group that is not drawn is not drawn either.
-    pub(super) fn hidden_with_group(&self, object_index: usize) -> bool {
-        self.group_of(object_index)
-            .is_some_and(|group| !self.visible.get(&group).copied().unwrap_or(true))
     }
 
     /// Moves every member draw directly before its group's own draw, keeping
@@ -157,18 +143,14 @@ mod tests {
     use serde_json::json;
 
     fn groups(objects: &[Value]) -> Result<CompositionGroups, ContentError> {
-        CompositionGroups::plan(objects, &Value::Null, "scene", |object| {
-            object.get("group").is_some()
-        })
+        CompositionGroups::plan(objects, "scene", |object| object.get("group").is_some())
     }
 
     #[test]
     fn scenes_without_parents_ask_nothing() {
         let objects = vec![json!({"id": 1, "group": true}), json!({"id": 2})];
-        let plan = CompositionGroups::plan(&objects, &Value::Null, "scene", |_| {
-            panic!("no parent, no question")
-        })
-        .unwrap();
+        let plan = CompositionGroups::plan(&objects, "scene", |_| panic!("no parent, no question"))
+            .unwrap();
         assert_eq!(plan.group_of(1), None);
     }
 
@@ -188,16 +170,10 @@ mod tests {
         assert_eq!(plan.group_of(0), None);
         assert_eq!(plan.group_of(4), None);
         assert_eq!(plan.group_of(5), None);
-        assert!(!plan.hidden_with_group(1));
     }
 
     #[test]
-    fn hidden_groups_hide_members_and_bad_chains_fail() {
-        let objects = vec![
-            json!({"id": 1, "group": true, "visible": false}),
-            json!({"id": 2, "parent": 1}),
-        ];
-        assert!(groups(&objects).unwrap().hidden_with_group(1));
+    fn bad_chains_fail() {
         let cycle = vec![json!({"id": 1, "parent": 2}), json!({"id": 2, "parent": 1})];
         assert!(matches!(groups(&cycle), Err(ContentError::Invalid { .. })));
         let nested = vec![

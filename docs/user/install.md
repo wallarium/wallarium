@@ -335,8 +335,11 @@ package). With the release archive, do not add the tray from the application lis
 that copies the path of the installed version, which an update removes.
 
 Plasma draws its own picture, icons and widgets on the desktop. To see the icons on top of your
-wallpaper, right-click the desktop, open **Desktop and Wallpaper** and choose the wallpaper type
-**Wallarium** (the installer and the packages add it; do this once per monitor and activity). The first time, the
+wallpaper, open Wallarium's settings and press **Show desktop icons above the wallpaper**: every
+desktop, on all monitors and in all activities, gets the Plasma wallpaper type **Wallarium**, which the
+installer and the packages add. **Return Plasma's previous wallpapers** gives each desktop back what it
+had. For one monitor or activity only, right-click its desktop, open **Desktop and Wallpaper** and choose
+the type there. The first time, the
 settings window closes by itself when you apply the type; your choice is saved. With any other type
 the wallpaper covers the icons, and the picker says so on the Monitors page. If the wallpaper reacts to
 the mouse, it then also takes the right click, and the desktop menu does not open. Choose the type in

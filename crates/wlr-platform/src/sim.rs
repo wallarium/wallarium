@@ -148,8 +148,16 @@ pub struct SimStats {
     pub attempts: u64,
     /// Loop iterations (dispatches).
     pub loop_iterations: u64,
-    /// Post-start iterations with no callback receipt, callback request, or present attempt.
+    /// Post-start iterations with no callback receipt, callback request, or present
+    /// attempt, except the [`Self::rate_tick_iterations`].
     pub non_frame_iterations: u64,
+    /// Those [`Self::non_frame_iterations`] whose wait ended at the presenter's
+    /// source service deadline.
+    pub service_iterations: u64,
+    /// Iterations without frame work whose wait ended with a second of the
+    /// frame-rate meter: one per second of a presenting output, whatever its
+    /// frames and its source do.
+    pub rate_tick_iterations: u64,
     /// Dispatches ended by the presenter wake source.
     pub wake_dispatches: u64,
     /// Dispatches ended by a due frame callback.
@@ -180,6 +188,8 @@ impl SimStats {
             attempts: self.attempts - earlier.attempts,
             loop_iterations: self.loop_iterations - earlier.loop_iterations,
             non_frame_iterations: self.non_frame_iterations - earlier.non_frame_iterations,
+            service_iterations: self.service_iterations - earlier.service_iterations,
+            rate_tick_iterations: self.rate_tick_iterations - earlier.rate_tick_iterations,
             wake_dispatches: self.wake_dispatches - earlier.wake_dispatches,
             callback_dispatches: self.callback_dispatches - earlier.callback_dispatches,
             timeout_dispatches: self.timeout_dispatches - earlier.timeout_dispatches,
@@ -413,6 +423,13 @@ enum Woken {
     Timeout,
 }
 
+/// A deadline other than the frame's that ended a wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timer {
+    Service,
+    RateTick,
+}
+
 /// Runs one synthetic output with `run`'s frame policy until deadline or stop.
 ///
 /// The factory is called with the display's size (preview mode uses its
@@ -463,6 +480,7 @@ where
         apply_rate(&mut schedule, &options, refresh_mhz, None);
         let mut callback_at: Option<Instant> = None;
         let mut woken = Woken::Start;
+        let mut timer: Option<Timer> = None;
         // The synthetic display gives no presentation feedback.
         let mut meter = crate::frame_stats::FrameMeter::new(crate::FrameSource::Commit);
         let reason = loop {
@@ -569,12 +587,27 @@ where
                 }
                 if woken != Woken::Start && !(callback_received || callback_requested || attempted)
                 {
-                    stats.non_frame_iterations += 1;
+                    match timer {
+                        Some(Timer::RateTick) => stats.rate_tick_iterations += 1,
+                        Some(Timer::Service) => {
+                            stats.service_iterations += 1;
+                            stats.non_frame_iterations += 1;
+                        }
+                        None => stats.non_frame_iterations += 1,
+                    }
                 }
                 stats.attempts += u64::from(attempted);
                 stats.loop_iterations += 1;
             });
-            let LoopWait { wait, .. } = loop_wait(
+            // Another output may move the shared deadline meanwhile: the wait
+            // took it either as it was before or as it is after.
+            let service_at = |renderer: &Option<R>| {
+                renderer
+                    .as_ref()
+                    .and_then(Presenter::source_service_deadline)
+            };
+            let service_before = service_at(&renderer);
+            let LoopWait { wait, at, .. } = loop_wait(
                 renderer.as_ref(),
                 &schedule,
                 deadline,
@@ -585,6 +618,19 @@ where
                     renderer.as_ref().and(meter.next_tick()),
                 ],
             );
+            // The wait is no longer than the time left to any deadline, so it
+            // ends at those it reaches.
+            let reached = |deadline: Option<Instant>| {
+                wait.zip(deadline)
+                    .is_some_and(|(wait, deadline)| deadline <= at + wait)
+            };
+            let ends_at = if reached(service_before) || reached(service_at(&renderer)) {
+                Some(Timer::Service)
+            } else if reached(renderer.as_ref().and(meter.next_tick())) {
+                Some(Timer::RateTick)
+            } else {
+                None
+            };
             count(Counter::LoopIterations);
             events
                 .dispatch(wait, &mut state)
@@ -597,6 +643,7 @@ where
             } else {
                 Woken::Timeout
             };
+            timer = ends_at.filter(|_| woken == Woken::Timeout);
             display.record(|stats| match woken {
                 Woken::Wake => stats.wake_dispatches += 1,
                 Woken::Callback => stats.callback_dispatches += 1,

@@ -35,7 +35,7 @@ pub use scene_spectrum::{SceneSpectrumAnalyzer, SceneSpectrumSnapshot};
 #[cfg(feature = "sim")]
 pub use sim::SimulatedOutput;
 
-pub use spectrum::{SpectrumAnalyzer, SpectrumSnapshot, SpectrumState, band_edges};
+pub use spectrum::{SpectrumAnalyzer, SpectrumSnapshot, SpectrumState, band_of};
 
 /// Shared PCM sample rate for video decode, browser PCM and Web monitor analysis.
 pub const SAMPLE_RATE: u32 = 48_000;

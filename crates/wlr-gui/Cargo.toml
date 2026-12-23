@@ -53,6 +53,10 @@ sys-locale.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }
 
+# Keyboard tests run the window without a display (keyboard_tests.rs).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+slint = { workspace = true, features = ["renderer-software"] }
+
 [build-dependencies]
 slint-build.workspace = true
 

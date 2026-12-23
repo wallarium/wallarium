@@ -21,9 +21,13 @@ use wlr_gui::{
     tray::{
         Action as TrayAction, Mood, Summary, Text,
         menu::{self, Click, Effect, Line, Menu},
+        repeat::Repeats,
     },
-    tray_host::{self, MAX_WAIT, NO_HOST_EXIT},
+    tray_host::{self, MAX_WAIT, NO_HOST_EXIT, Registration},
 };
+
+/// How long the first answer of the manager may hold the icon back.
+const FIRST_STATE_WAIT: Duration = Duration::from_secs(2);
 
 /// Menu openings closer than this reuse the last `is-active` answer.
 const QUERY_INTERVAL: Duration = Duration::from_secs(2);
@@ -61,6 +65,8 @@ enum Message {
     MenuOpened,
     Service(Action),
     ServiceDone(Action, Result<Outcome, ServiceError>),
+    /// A panel has just become able to show items.
+    HostRegistered,
     /// The session's display closed: the user logged out.
     SessionEnded,
 }
@@ -69,6 +75,8 @@ struct Tray {
     summary: Summary,
     /// Spinner frame of the "reconfiguring" badge.
     spin: u8,
+    /// How often an unchanged state was announced again ([`Repeats`]).
+    repeats: usize,
     /// Present only when the service capability is available.
     service: Option<ServiceView>,
     icons: Icons,
@@ -76,6 +84,25 @@ struct Tray {
 }
 
 impl Tray {
+    /// `icons` as the panel gets them. ksni signals a property only when its
+    /// value changes, so a repeated announcement lists the same sizes from
+    /// another one on: the order of an icon's sizes means nothing to a panel.
+    fn announced(&self, icons: &[Icon]) -> Vec<Icon> {
+        let mut icons = icons.to_vec();
+        if !icons.is_empty() {
+            let first = self.repeats % icons.len();
+            icons.rotate_left(first);
+        }
+        icons
+    }
+
+    fn icon(&self) -> &[Icon] {
+        if self.summary.mood != Mood::Error && self.summary.is_reconfiguring() {
+            return &self.icons.busy[usize::from(self.spin % SPINNER_FRAMES)];
+        }
+        self.icons.for_mood(self.summary.mood)
+    }
+
     fn send(&self, message: Message) {
         let _ = self.tx.send(message);
     }
@@ -105,14 +132,11 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        if self.summary.mood != Mood::Error && self.summary.is_reconfiguring() {
-            return self.icons.busy[usize::from(self.spin % SPINNER_FRAMES)].clone();
-        }
-        self.icons.for_mood(self.summary.mood)
+        self.announced(self.icon())
     }
 
     fn attention_icon_pixmap(&self) -> Vec<Icon> {
-        self.icons.for_mood(Mood::Error)
+        self.announced(self.icons.for_mood(Mood::Error))
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -120,7 +144,8 @@ impl ksni::Tray for Tray {
             title: Text::Title.get().into(),
             description: self.summary.description(),
             icon_name: String::new(),
-            icon_pixmap: Vec::new(),
+            // Without the spinner: every frame of it would be a new tooltip.
+            icon_pixmap: self.announced(self.icons.for_mood(self.summary.mood)),
         }
     }
 
@@ -312,12 +337,39 @@ pub fn run() -> anyhow::Result<ExitCode> {
     let mut last_query: Option<Instant> = None;
 
     let (tx, rx) = mpsc::channel::<Message>();
+    let link_tx = tx.clone();
+    let link = ManagerLink::start(
+        socket,
+        concat!("wallarium-tray/", env!("CARGO_PKG_VERSION")),
+        move |event| {
+            let _ = link_tx.send(Message::Link(Box::new(event)));
+        },
+    )?;
+    // The panel reads a new item once and can miss a change right after that.
+    let mut summary = first_summary(&rx, FIRST_STATE_WAIT);
+    if let Some(view) = &mut view {
+        view.connection(summary.mood != Mood::Offline);
+    }
     let tray = Tray {
-        summary: Summary::offline(),
+        summary: summary.clone(),
         spin: 0,
+        repeats: 0,
         service: view.clone(),
         icons: Icons::load(),
         tx: tx.clone(),
+    };
+    // The name ksni gives the only item of this process.
+    let item = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+    let host_tx = tx.clone();
+    let registration = Registration::watch(item, move || {
+        let _ = host_tx.send(Message::HostRegistered);
+    })
+    .inspect_err(|error| eprintln!("wallarium-tray: watching for panels: {error}"))
+    .ok();
+    let register_again = || {
+        if let Some(Err(error)) = registration.as_ref().map(Registration::again) {
+            eprintln!("wallarium-tray: registering the icon again: {error}");
+        }
     };
     // A tray told to wait has just seen the watcher's name appear: the panel's host may
     // register a moment later and is not "no host". The panel may also restart right now.
@@ -332,14 +384,6 @@ pub fn run() -> anyhow::Result<ExitCode> {
             return Err(anyhow::Error::new(error).context("registering the tray icon"));
         }
     };
-    let link_tx = tx.clone();
-    let link = ManagerLink::start(
-        socket,
-        concat!("wallarium-tray/", env!("CARGO_PKG_VERSION")),
-        move |event| {
-            let _ = link_tx.send(Message::Link(Box::new(event)));
-        },
-    )?;
 
     // The session bus and a tray on it outlive a logout from compositors without
     // graphical-session.target; the next login starts a tray of its own.
@@ -357,47 +401,55 @@ pub fn run() -> anyhow::Result<ExitCode> {
         })
         .context("starting the session watcher")?;
 
-    let mut summary = Summary::offline();
+    let mut repeats = Repeats::default();
     loop {
-        // While the manager restarts a wallpaper, the badge spins; otherwise wait for news.
-        let message = if summary.is_reconfiguring() {
-            match rx.recv_timeout(SPINNER_STEP) {
+        // While the manager restarts a wallpaper, the badge spins; a change the panel may
+        // have missed is repeated; otherwise wait for news.
+        let spins = summary.is_reconfiguring();
+        let now = Instant::now();
+        let wake = spins
+            .then(|| now + SPINNER_STEP)
+            .into_iter()
+            .chain(repeats.due())
+            .min();
+        let message = match wake {
+            Some(wake) => match rx.recv_timeout(wake.saturating_duration_since(now)) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    handle.update(|tray| tray.spin = tray.spin.wrapping_add(1));
+                    let again = repeats.take(Instant::now());
+                    handle.update(|tray| {
+                        tray.spin = tray.spin.wrapping_add(u8::from(spins));
+                        tray.repeats = tray.repeats.wrapping_add(usize::from(again));
+                    });
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match rx.recv() {
+            },
+            None => match rx.recv() {
                 Ok(message) => message,
                 Err(_) => break,
-            }
+            },
         };
         match message {
-            Message::Link(event) => match *event {
-                LinkEvent::Status(current) => {
-                    summary = Summary::of(&current);
-                    if let Some(view) = &mut view {
-                        view.connection(true);
+            Message::Link(event) => {
+                let Some(current) = summary_of(&event) else {
+                    if let LinkEvent::Done {
+                        result: Err(failure),
+                        ..
+                    } = *event
+                    {
+                        eprintln!("wallarium-tray: {}", failure.message);
                     }
-                }
-                LinkEvent::Offline(failure) => {
-                    summary = Summary::offline_of(wlr_gui::link::Offline::of(&failure));
-                    if let Some(view) = &mut view {
-                        view.connection(false);
-                    }
-                }
-                LinkEvent::Done {
-                    result: Err(failure),
-                    ..
-                } => {
-                    eprintln!("wallarium-tray: {}", failure.message);
                     continue;
+                };
+                if let Some(view) = &mut view {
+                    view.connection(current.mood != Mood::Offline);
                 }
-                _ => continue,
-            },
+                if current != summary {
+                    summary = current;
+                    repeats.changed(Instant::now());
+                }
+            }
             Message::Menu(action, token) => {
                 match menu::effect(action) {
                     Effect::OpenPicker(page) => open_gui(page, token.as_deref()),
@@ -406,6 +458,10 @@ pub fn run() -> anyhow::Result<ExitCode> {
                     }
                     Effect::Quit => break,
                 }
+                continue;
+            }
+            Message::HostRegistered => {
+                register_again();
                 continue;
             }
             Message::SessionEnded => break,
@@ -450,6 +506,34 @@ pub fn run() -> anyhow::Result<ExitCode> {
     drop(link);
     handle.shutdown().wait();
     Ok(ExitCode::SUCCESS)
+}
+
+/// What a link event says about the wallpapers, if anything.
+fn summary_of(event: &LinkEvent) -> Option<Summary> {
+    match event {
+        LinkEvent::Status(status) => Some(Summary::of(status)),
+        LinkEvent::Offline(failure) => {
+            Some(Summary::offline_of(wlr_gui::link::Offline::of(failure)))
+        }
+        _ => None,
+    }
+}
+
+/// The state the icon appears with: the link's first answer, or offline when
+/// it takes longer than `limit`. Only the link sends messages this early.
+fn first_summary(rx: &mpsc::Receiver<Message>, limit: Duration) -> Summary {
+    let deadline = Instant::now() + limit;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Message::Link(event)) => {
+                if let Some(summary) = summary_of(&event) {
+                    return summary;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return Summary::offline(),
+        }
+    }
 }
 
 /// Opens the picker on `page` and passes the panel's activation token to it.
@@ -500,12 +584,12 @@ impl Icons {
         }
     }
 
-    fn for_mood(&self, mood: Mood) -> Vec<Icon> {
+    fn for_mood(&self, mood: Mood) -> &[Icon] {
         match mood {
-            Mood::Running | Mood::Idle => self.base.clone(),
-            Mood::Paused => self.paused.clone(),
-            Mood::Error => self.error.clone(),
-            Mood::Offline => self.offline.clone(),
+            Mood::Running | Mood::Idle => &self.base,
+            Mood::Paused => &self.paused,
+            Mood::Error => &self.error,
+            Mood::Offline => &self.offline,
         }
     }
 }
@@ -642,6 +726,95 @@ mod tests {
         assert_eq!(classify(&failed), SpawnFailure::Other);
         let bus = ksni::Error::Dbus(zbus::Error::Failure("no session bus".into()));
         assert_eq!(classify(&bus), SpawnFailure::Other);
+    }
+
+    #[test]
+    fn a_repeated_announcement_changes_the_order_of_the_sizes_only() {
+        use ksni::Tray as _;
+
+        let (tx, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            summary: Summary::offline(),
+            spin: 0,
+            repeats: 0,
+            service: None,
+            icons: Icons::load(),
+            tx,
+        };
+        let shown = |tray: &Tray| {
+            [
+                tray.icon_pixmap(),
+                tray.attention_icon_pixmap(),
+                tray.tool_tip().icon_pixmap,
+            ]
+            .map(|icons| {
+                let sizes = icons.into_iter().map(|icon| (icon.width, icon.data));
+                sizes.collect::<Vec<_>>()
+            })
+        };
+        let mut before = shown(&tray);
+        for _ in 0..2 * ICONS.len() {
+            tray.repeats += 1;
+            let after = shown(&tray);
+            for (before, after) in before.iter().zip(&after) {
+                assert_eq!(after.len(), ICONS.len());
+                assert_ne!(before, after, "ksni would not signal it");
+                assert!(before.iter().all(|size| after.contains(size)));
+            }
+            before = after;
+        }
+    }
+
+    #[test]
+    fn the_spinner_turns_in_the_icon_but_not_in_the_tooltip() {
+        use ksni::Tray as _;
+
+        let (tx, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            summary: Summary {
+                mood: Mood::Running,
+                reconfiguring: vec!["DP-1".into()],
+                ..Summary::offline()
+            },
+            spin: 0,
+            repeats: 0,
+            service: None,
+            icons: Icons::load(),
+            tx,
+        };
+        let data = |icons: Vec<Icon>| icons.into_iter().map(|icon| icon.data).collect::<Vec<_>>();
+        let (icon, tooltip) = (data(tray.icon_pixmap()), data(tray.tool_tip().icon_pixmap));
+        assert_ne!(icon, tooltip);
+        tray.spin += 1;
+        assert_ne!(data(tray.icon_pixmap()), icon);
+        assert_eq!(data(tray.tool_tip().icon_pixmap), tooltip);
+    }
+
+    #[test]
+    fn the_icon_waits_for_the_first_answer_of_the_link() {
+        let (tx, rx) = mpsc::channel();
+        let link = |event| Message::Link(Box::new(event));
+        tx.send(link(LinkEvent::Connecting)).unwrap();
+        let status = wlr_control::protocol::Status {
+            revision: 1,
+            durability_unknown: false,
+            previous_owner_unconfirmed: false,
+            last_error: None,
+            desktop_policy: wlr_control::protocol::DesktopPolicyStatus {
+                mode: wlr_control::protocol::DesktopMode::Off,
+            },
+            outputs: Vec::new(),
+            wallpapers: Vec::new(),
+            settings: Default::default(),
+            installation: Default::default(),
+            diagnostics: None,
+        };
+        tx.send(link(LinkEvent::Status(status))).unwrap();
+        let first = first_summary(&rx, Duration::from_secs(10));
+        assert_eq!(first.mood, Mood::Idle);
+        tx.send(link(LinkEvent::Connecting)).unwrap();
+        let silent = first_summary(&rx, Duration::from_millis(20));
+        assert_eq!(silent.mood, Mood::Offline);
     }
 
     #[test]

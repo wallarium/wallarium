@@ -350,6 +350,29 @@ fn exact_cap_is_an_upper_bound_on_an_idle_compositor() {
     }
 }
 
+/// Without presentation feedback the loop wakes twice a frame: for the callback
+/// and for the frame, which also requests the next callback or falls on its
+/// answer. Only a late loop takes a third wakeup.
+#[test]
+fn a_cap_without_feedback_takes_few_wakeups_a_frame() {
+    for refresh_mhz in [120_000, 144_000] {
+        for work in [300, 1_000, 3_000].map(Duration::from_micros) {
+            let timer = Callbacks::Timer {
+                delay: Duration::from_micros(1600),
+                extra: Duration::ZERO,
+                work,
+            };
+            let run = simulate(refresh_mhz, 60, FpsMode::Cap, None, timer, 10);
+            let per_frame = run.wakeups as f64 / run.shown.len() as f64;
+            eprintln!("{refresh_mhz} mHz cap 60, work {work:?}: {per_frame:.3} wakeups a frame");
+            assert!(
+                per_frame <= 2.05,
+                "{refresh_mhz} mHz cap 60, work {work:?}: {per_frame:.3} wakeups a frame"
+            );
+        }
+    }
+}
+
 /// Without presentation feedback the cap still limits the average and is reached,
 /// with callback jitter and variable work. On a timer-only divisor, a change in
 /// commit phase can shift the scanout by one refresh in either direction. An exact

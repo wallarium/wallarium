@@ -15,7 +15,7 @@ use ash::vk;
 use wgpu::hal::{api::Vulkan, vulkan};
 use wlr_content::Yuv420Format;
 
-use crate::{Gpu, RenderError};
+use crate::{Gpu, GpuQueue, RenderError};
 
 mod web_image;
 mod web_slots;
@@ -25,7 +25,7 @@ pub use web_slots::{CopyOutcome, DmabufBgra, WEB_GPU_SLOTS, WebGpuSlots};
 pub(super) fn open_with_foreign_queue(
     adapter: &wgpu::Adapter,
     desc: &wgpu::DeviceDescriptor<'_>,
-) -> Result<Option<(wgpu::Device, wgpu::Queue)>, RenderError> {
+) -> Result<Option<(wgpu::Device, GpuQueue)>, RenderError> {
     // Let the normal request path handle limit errors and strict WebGPU limits.
     if !desc.required_limits.check_limits(&adapter.limits()) {
         return Ok(None);
@@ -65,7 +65,7 @@ pub(super) fn open_with_foreign_queue(
     };
     // SAFETY: The HAL device was opened from this adapter with the same descriptor.
     unsafe { adapter.create_device_from_hal::<Vulkan>(opened, desc) }
-        .map(Some)
+        .map(|(device, queue)| Some((device, GpuQueue::new(queue))))
         .map_err(|error| RenderError::Initialization(error.to_string()))
 }
 
@@ -335,7 +335,7 @@ impl SurfaceLease {
     /// Holds the surface until the work submitted so far has finished. The
     /// queue owns the callback, so dropping the renderer cannot return the
     /// surface while the GPU still samples it.
-    pub(super) fn release_after_submitted(self, queue: &crate::GpuQueue) {
+    pub(super) fn release_after_submitted(self, queue: &GpuQueue) {
         queue.on_submitted_work_done(move || drop(self));
     }
 }

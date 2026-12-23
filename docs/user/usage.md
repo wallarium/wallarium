@@ -37,7 +37,8 @@ the mouse and the selected wallpaper, so the open window stays light.
 - **Compatibility** is checked by the engine: the selected wallpaper at once, the rest of the library
   in the background (Settings, Library, "Check all wallpapers in advance").
 - **Keyboard:** arrows move between cards, Home and End jump to the first and last card, PageUp and
-  PageDown scroll, Enter applies, Esc clears the search, Ctrl+F or `/` jumps to the search field.
+  PageDown scroll, Enter applies, Ctrl+Enter applies from anywhere on the page, Esc clears the
+  search, Ctrl+F or `/` jumps to the search field.
 
 ### Details and applying
 
@@ -83,6 +84,7 @@ switch for every monitor that shows it. Wallpaper sound is off (volume 0) by def
   apply a wallpaper; it then starts at that volume.
 - **React to sound** lets audio-reactive wallpapers (visualizers) follow the music the computer is
   playing. Only the system sound output is analysed, never the microphone, and nothing is recorded.
+  In silence such a wallpaper can be empty or black: that is how its author made it.
   Your mixer may still show a recording stream; that is how desktop sound is captured.
 - By default the wallpaper is muted automatically while another application plays sound, and
   comes back 3 seconds after it stops.

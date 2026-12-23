@@ -148,7 +148,7 @@ pub(crate) fn set_assignment(
 /// Runs `edit` over every assignment in a `set-assignment` request.
 /// `edit` must not change `output` (the map key):
 /// an edit that does is dropped.
-pub(crate) fn edit_assignments(request: &mut Request, mut edit: impl FnMut(&mut Assignment)) {
+pub fn edit_assignments(request: &mut Request, mut edit: impl FnMut(&mut Assignment)) {
     if let Request::SetAssignment { assignments, .. } = request {
         let mut map: BTreeMap<String, Assignment> = assignments.clone().into();
         map.values_mut().for_each(&mut edit);
