@@ -244,7 +244,9 @@ impl Switch {
                 };
                 vec![Step::Enable { attempt }]
             }
-            Happened::RestorePressed if self.phase == Phase::Idle => {
+            // Without the service an open attempt waits for as long as it takes:
+            // the way back stays open.
+            Happened::RestorePressed if self.phase == Phase::Idle || self.waits_for_service() => {
                 self.refusal = None;
                 self.phase = Phase::Restoring;
                 vec![Step::Restore { attempt: None }]
@@ -330,9 +332,17 @@ impl Switch {
         steps
     }
 
+    /// Plasma has done its part and only the service could confirm it.
+    fn is_open(&self) -> bool {
+        matches!(self.phase, Phase::Loading { .. } | Phase::Ordering { .. })
+    }
+
+    fn waits_for_service(&self) -> bool {
+        self.is_open() && self.icons.is_none()
+    }
+
     fn run_clock(&mut self) -> Vec<Step> {
-        let waits = matches!(self.phase, Phase::Loading { .. } | Phase::Ordering { .. });
-        let runs = waits && self.icons.is_some();
+        let runs = self.is_open() && self.icons.is_some();
         if runs == self.clock {
             return Vec::new();
         }
@@ -367,9 +377,11 @@ impl Switch {
         steps
     }
 
-    /// 0 idle, 1 switching on, 2 going back (`PlasmaBackend.busy`).
+    /// 0 idle, 1 switching on, 2 going back, 3 switched on but waiting for the
+    /// service (`PlasmaBackend.busy`).
     pub fn busy(&self) -> i32 {
         match self.phase {
+            _ if self.waits_for_service() => 3,
             Phase::Idle => 0,
             Phase::Enabling { .. }
             | Phase::Loading { .. }
@@ -861,11 +873,38 @@ mod tests {
         world.service = false;
         world.status();
         assert!(!world.clock, "nobody could confirm it");
-        assert_eq!(world.switch.busy(), 1);
+        assert_eq!(world.switch.busy(), 3);
         world.service = true;
         world.status();
+        assert_eq!(world.switch.busy(), 1);
         world.time_is_up();
         assert!(!world.ours());
+    }
+
+    #[test]
+    fn without_the_service_the_way_back_stays_open() {
+        for reopened in [false, true] {
+            let mut world = World::new(true);
+            world.service = false;
+            world.status();
+            world.on(Happened::EnablePressed);
+            if reopened {
+                world.reopen();
+            }
+            assert_eq!(world.switch.busy(), 3);
+            world.on(Happened::EnablePressed);
+            assert_eq!(world.switch.busy(), 3, "it is switched on already");
+
+            world.on(Happened::RestorePressed);
+            assert_eq!(world.desktops, [("image", None), ("color", None)]);
+            assert_eq!((world.switch.busy(), world.switch.refusal()), (0, None));
+            // What the open attempt still waited for comes too late.
+            world.on(Happened::LookAgain);
+            world.service = true;
+            world.status();
+            assert_eq!(world.switch.busy(), 0);
+            assert!(!world.clock && !world.ours());
+        }
     }
 
     #[test]

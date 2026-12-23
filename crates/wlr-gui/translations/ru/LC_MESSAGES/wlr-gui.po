@@ -2027,6 +2027,9 @@ msgstr "Тип обоев «Wallarium» стоит на рабочих стол�
 msgid "Plasma is changing its desktops; this can take up to 15 seconds."
 msgstr "Plasma меняет рабочие столы; это может занять до 15 секунд."
 
+msgid "Waiting for the wallpaper service."
+msgstr "Ждёт службу обоев."
+
 msgid "Plasma shows its own wallpapers."
 msgstr "Plasma показывает свои обои."
 
