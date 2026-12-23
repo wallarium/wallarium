@@ -194,24 +194,20 @@ mod tests {
         metrics.values[key]
     }
 
-    fn output_cadence(value: &serde_json::Value, hz: u32) -> f64 {
-        let display = value["displays"]
+    /// The facts of the output of `hz` in a cell.
+    fn display(cell: &serde_json::Value, hz: u32) -> &serde_json::Value {
+        cell["displays"]
             .as_array()
             .expect("bench cell displays")
             .iter()
-            .find(|display| {
-                display["hz"].as_u64() == Some(u64::from(hz))
-                    && display["delay_ms"].as_u64() == Some(0)
-            })
-            .expect("undelayed output in bench cell");
-        let interval = display["interval_mean_ms"]
+            .find(|display| display["hz"].as_u64() == Some(u64::from(hz)))
+            .expect("the output in the bench cell")
+    }
+
+    fn fact(facts: &serde_json::Value, key: &str) -> f64 {
+        facts[key]
             .as_f64()
-            .expect("mean present interval for output");
-        assert!(
-            interval > 0.0,
-            "{hz} Hz: mean present interval {interval} ms"
-        );
-        1000.0 / interval
+            .unwrap_or_else(|| panic!("{key} in {facts}"))
     }
 
     fn print_output_metrics(metrics: &super::matrix::Metrics, hz: u32, cap: u32) {
@@ -346,42 +342,44 @@ mod tests {
         );
     }
 
-    /// Two equally fast outputs (2×cap60, 120+144 Hz): the service wakeup
-    /// stays with the output whose frames service. Callback requests and
-    /// receipts may wake either output before it can present.
+    /// Two equally fast outputs (2×cap60, 120+144 Hz) on the real loops: apart
+    /// from frames and the rate meter they wake only for the source's service,
+    /// and one of them for each. On a loaded machine a late frame leaves its
+    /// service to a wake; `service_wakeups` shows on model time that punctual
+    /// frames do not. The iterations a frame itself takes depend on when the
+    /// machine runs them; `a_cap_without_feedback_takes_few_wakeups_a_frame` of
+    /// the schedule bounds them on model time.
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
-    fn equally_fast_outputs_add_no_service_wakeups() {
-        let two = cell_with(
+    fn equally_fast_outputs_wake_once_for_a_service() {
+        let cell = run_cell(
             vec![output(120, 60, 0), output(144, 60, 0)],
             Duration::from_secs(3),
             None,
         );
+        let mut service_wakes = 0.0;
         for hz in [120, 144] {
-            print_output_metrics(&two, hz, 60);
-        }
-        // Five exclusive SwiftShader sim runs peaked at 2.867 and 2.617
-        // iterations per frame. The bounds include window edges and jitter.
-        // At 120 Hz the whole divisor now requests with present. At 144 Hz
-        // the exact cap still allows a separate callback-request iteration.
-        for (hz, third_phase_slack) in [(120, 0.92), (144, 0.67)] {
-            let label = format!("out{hz}");
-            let iterations = get(&two, &format!("iter_per_frame_{label}"));
-            let max_iterations = 2.0 + third_phase_slack;
-            assert!(
-                iterations <= max_iterations,
-                "{hz} Hz cap60: {iterations:.3} iterations per frame, expected at most {max_iterations:.2}"
+            let facts = display(&cell, hz);
+            let non_frame = fact(facts, "non_frame_iterations");
+            let service = fact(facts, "service_iterations");
+            let ticks = fact(facts, "rate_tick_iterations");
+            let iterations = (fact(facts, "loop_iterations") - non_frame - ticks)
+                / fact(facts, "presents").max(1.0);
+            eprintln!(
+                "{hz} Hz cap60: {iterations:.3} frame iterations/frame, \
+                 {non_frame} without frame work, {service} of them for a service, {ticks} rate ticks"
             );
-            let non_frame = get(&two, &format!("non_frame_iter_per_frame_{label}"));
-            assert!(
-                non_frame <= super::matrix::EXPECT_ITERATION_SLACK / 2.0,
-                "{label}: {non_frame} iterations without frame work per frame"
+            assert_eq!(
+                non_frame, service,
+                "{hz} Hz cap60: only a service wakes the loop outside frames"
             );
+            service_wakes += service;
         }
-        let non_frame = get(&two, "non_frame_iter_per_frame");
+        let services = fact(&cell["counters"], "source_services");
+        // The window's edges may part a wake from its service on each output.
         assert!(
-            non_frame <= NON_FRAME_ITERATIONS_PER_FRAME,
-            "{non_frame} iterations without frame work per frame across both outputs"
+            service_wakes <= services + 2.0,
+            "{service_wakes} wakes for {services} services"
         );
     }
 
@@ -390,25 +388,27 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
     fn a_slow_output_does_not_slow_the_fast_one() {
-        let window = Duration::from_millis(1500);
-        let two = run_cell(vec![output(120, 60, 0), output(144, 60, 50)], window, None);
-        let one = run_cell(vec![output(120, 60, 0)], window, None);
-        // Mean intervals compare cadence without quantizing each window to
-        // whole frames. Retain the original tolerance of one frame per window.
-        let fast_cadence = output_cadence(&two, 120);
-        let alone_cadence = output_cadence(&one, 120);
-        let two = super::matrix::metrics(&[two]);
-        let one = super::matrix::metrics(&[one]);
-        let fast = get(&two, "fps_out120");
-        let alone = get(&one, "fps_out120");
-        assert!(
-            fast_cadence >= alone_cadence - 1.0 / 1.5,
-            "the fast output keeps its rate: {fast_cadence:.2} vs {alone_cadence:.2} FPS alone \
-             (window counts: {fast:.2} vs {alone:.2} FPS)"
+        let cell = run_cell(
+            vec![output(120, 60, 0), output(144, 60, 50)],
+            Duration::from_millis(1500),
+            None,
         );
+        // Waiting for the slow output would stretch an interval of the fast one
+        // for each of its frames, a quarter of them. A busy machine delays a
+        // few frames, which moves a mean or a count but neither quantile.
+        let fast = display(&cell, 120);
+        let frame = 1000.0 / 60.0;
+        let (median, p90) = (fact(fast, "interval_p50_ms"), fact(fast, "interval_p90_ms"));
+        eprintln!("the fast output: interval p50 {median:.1} ms, p90 {p90:.1} ms");
+        assert!(
+            median <= frame * 1.1 && p90 <= frame * 1.5,
+            "the fast output keeps its rate: interval p50 {median:.1} ms, p90 {p90:.1} ms"
+        );
+        let two = super::matrix::metrics(&[cell]);
         let slow = get(&two, "fps_out144d50");
         assert!((10.0..=25.0).contains(&slow), "the slow output: {slow}");
         let productions = get(&two, "productions_per_s");
+        let fast = get(&two, "fps_out120");
         assert!(
             productions <= fast * super::matrix::EXPECT_PRODUCTION_FACTOR,
             "{productions} productions/s for the fast {fast} FPS"

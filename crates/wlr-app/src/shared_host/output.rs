@@ -625,7 +625,7 @@ fn service_wait_interval(
 /// `deadline`; the others one own frame (`own_interval`) later, as a backstop
 /// if the owner is blocked. Any participant that finds the deadline passed
 /// services it. `None` while the source sleeps.
-fn member_service_deadline(
+pub(super) fn member_service_deadline(
     index: usize,
     owner: usize,
     deadline: Option<Instant>,
