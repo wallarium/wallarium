@@ -240,6 +240,10 @@ impl CameraState {
         }
     }
 
+    pub(crate) fn config(&self) -> CameraConfig {
+        self.config
+    }
+
     /// Smoothed pointer for `g_ParallaxPosition`: scene UV with X right and
     /// Y up, `(0.5, 0.5)` when neutral. Follows the camera's delay law.
     pub fn parallax_position(&self) -> [f32; 2] {

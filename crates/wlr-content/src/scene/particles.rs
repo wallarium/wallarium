@@ -1195,7 +1195,7 @@ pub(super) fn control_points(
 pub(super) struct Context<'a, 'options> {
     pub props: &'a Value,
     pub general: &'a Value,
-    pub parallax_enabled: bool,
+    pub parallax: super::LayerParallax,
     pub budget: &'a mut usize,
     pub atlases: &'a mut crate::particle_atlas::AtlasRegistry,
     pub options: Option<&'a SceneLoadOptions<'options>>,
@@ -1221,15 +1221,9 @@ pub(super) fn load<'a, 'options>(
     }
     let instance = &object["instanceoverride"];
     let modifiers = instance_modifiers(instance, context.props, name)?;
-    let parallax_depth = if context.parallax_enabled {
-        super::parallax_depth(object, context.props, name)?
-    } else {
-        [0.; 2]
-    };
     let mut loader = Loader {
         assets,
         modifiers,
-        parallax_depth,
         context,
         traversal,
         systems: Vec::new(),
@@ -1287,7 +1281,6 @@ fn validate_event_capacity(
 struct Loader<'a, 'options> {
     assets: &'a Assets,
     modifiers: LayerModifiers,
-    parallax_depth: [f32; 2],
     context: Context<'a, 'options>,
     traversal: &'a mut Traversal,
     systems: Vec<ParticleSystem>,
@@ -1302,9 +1295,6 @@ impl Loader<'_, '_> {
         event: Option<crate::ParticleEventTrigger>,
     ) -> Result<(), ContentError> {
         check_preparation(self.context.options, name)?;
-        if parent.is_some() {
-            self.check_parallax(object, name)?;
-        }
         validate_name(name)?;
         if self.traversal.active_assets.len() > MAX_CHILD_DEPTH {
             return Err(invalid(name, "particle child depth exceeds 8 edges"));
@@ -1368,7 +1358,8 @@ impl Loader<'_, '_> {
             integer(&general["orthogonalprojection"], "height", name)?,
         ];
         let mut model = placement::compose(object, parent, size, self.context.props, name)?;
-        model.parallax_depth = self.parallax_depth;
+        model.parallax_depth = self.context.parallax.depth;
+        model.pivot = self.context.parallax.pivot;
         let system = parse_node(
             self.assets,
             self.modifiers,
@@ -1382,9 +1373,6 @@ impl Loader<'_, '_> {
         self.systems.push(system);
         for child in children {
             check_preparation(self.context.options, name)?;
-            // Refuse moving descendants before their asset lookup. A zero-valued
-            // extra child field still follows the existing strict schema below.
-            self.check_parallax(child, name)?;
             let (child_asset, record) = child_reference(child, self.context.props, name)?;
             if let Some((trigger, probability, max_count)) = record {
                 if self.systems[parent_index].audio_emission.is_some() {
@@ -1420,18 +1408,6 @@ impl Loader<'_, '_> {
             }
         }
         check_preparation(self.context.options, name)
-    }
-
-    fn check_parallax(&self, object: &Value, name: &str) -> Result<(), ContentError> {
-        if self.context.parallax_enabled
-            && super::parallax_depth(object, self.context.props, name)? != [0.; 2]
-        {
-            return Err(unsupported(
-                name,
-                "nonzero camera parallax on particle layer",
-            ));
-        }
-        Ok(())
     }
 }
 

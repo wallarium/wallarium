@@ -199,6 +199,8 @@ impl std::fmt::Debug for LiveLayers {
 #[derive(Clone, Debug, PartialEq)]
 struct Effective {
     origin: [f32; 3],
+    /// As in [`SceneImage::pivot`]: its own origin until placed under a parent.
+    pivot: [f32; 2],
     scale: [f32; 3],
     angles: [f32; 3],
     color: [f32; 3],
@@ -211,8 +213,10 @@ impl Effective {
     /// Colour and alpha are clamped like the capture snapshot always did.
     fn with(&self, changes: &LayerChanges) -> Self {
         let f3 = |v: [f64; 3]| v.map(|n| n as f32);
+        let origin = changes.origin.map_or(self.origin, f3);
         Self {
-            origin: changes.origin.map_or(self.origin, f3),
+            origin,
+            pivot: [origin[0], origin[1]],
             scale: changes.scale.map_or(self.scale, f3),
             angles: changes.angles.map_or(self.angles, f3),
             color: changes
@@ -261,10 +265,13 @@ impl Tree {
         self.base[position].map(|placement| (position, placement))
     }
 
-    /// World placement of a layer that is part of a hierarchy.
-    fn world(&self, layer: usize) -> Option<Placement> {
+    /// World placement of a layer that is part of a hierarchy, and the origin
+    /// of its topmost parent, from which the camera measures it.
+    fn world(&self, layer: usize) -> Option<(Placement, [f32; 2])> {
         let (position, _) = self.linked(layer)?;
-        self.links.world(position, |i| self.now[i].ok_or(())).ok()
+        let root = self.now[self.links.root(position)]?.origin;
+        let world = self.links.world(position, |i| self.now[i].ok_or(())).ok()?;
+        Some((world, [root[0], root[1]]))
     }
 
     /// Records a layer's script values; true when its placement changed.
@@ -388,8 +395,9 @@ impl TextCanvas {
 }
 
 impl Effective {
-    fn placed(mut self, world: Option<Placement>) -> Self {
-        if let Some(world) = world {
+    fn placed(mut self, world: Option<(Placement, [f32; 2])>) -> Self {
+        if let Some((world, root)) = world {
+            self.pivot = root;
             self.origin = world.origin;
             self.scale = world.scale;
             self.angles = world.angles;
@@ -409,13 +417,12 @@ impl Target {
             effective
         };
         let mut origin = placement.origin;
-        let pivot = [origin[0], origin[1]];
         // Same expression as the loader's alignment shift.
         origin[0] += self.anchor[0] * self.size[0] * placement.scale[0] * 0.5;
         origin[1] += self.anchor[1] * self.size[1] * placement.scale[1] * 0.5;
         ImageLayerState {
             origin,
-            pivot,
+            pivot: placement.pivot,
             size: self.size,
             scale: placement.scale,
             angles: placement.angles,
@@ -766,6 +773,7 @@ impl SceneScriptPlan {
             };
             let base = Effective {
                 origin,
+                pivot: [origin[0], origin[1]],
                 scale,
                 angles,
                 color: [image.color[0], image.color[1], image.color[2]],
@@ -1426,7 +1434,7 @@ impl LiveLayers {
                     target.size = image.size;
                     ImageLayerState {
                         origin: image.origin,
-                        pivot: image.pivot,
+                        pivot: effective.pivot,
                         size: image.size,
                         scale: image.scale,
                         angles: image.angles,

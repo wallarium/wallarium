@@ -1,6 +1,11 @@
 use super::*;
 use serde_json::json;
 
+const STILL: super::super::LayerParallax = super::super::LayerParallax {
+    depth: [0.; 2],
+    pivot: [0.; 2],
+};
+
 #[path = "../../../tests/support/particle.rs"]
 pub(super) mod fixture;
 
@@ -57,7 +62,7 @@ fn children_share_remaining_texture_budget_with_an_already_decoded_image() {
         Context {
             props: &props,
             general: &general,
-            parallax_enabled: false,
+            parallax: STILL,
             budget: &mut budget,
             atlases: &mut atlases,
             options: None,
@@ -151,7 +156,7 @@ fn appended_compound_preserves_an_existing_tint_slot_source_and_original_identit
             Context {
                 props: &props,
                 general: &general,
-                parallax_enabled: false,
+                parallax: STILL,
                 budget: &mut budget,
                 atlases: &mut atlases,
                 options: None,
@@ -1230,7 +1235,7 @@ fn static_particle_pixels_share_one_retained_charge_but_resolved_identity_stays_
         Context {
             props: &props,
             general: &general,
-            parallax_enabled: false,
+            parallax: STILL,
             budget: &mut budget,
             atlases: &mut registry,
             options: None,
@@ -1291,7 +1296,7 @@ fn disabled_instance_omits_missing_assets_without_resources_but_keeps_typed_pref
             Context {
                 props: &props,
                 general: &general,
-                parallax_enabled: false,
+                parallax: STILL,
                 budget: &mut budget,
                 atlases: &mut atlases,
                 options: None,
@@ -1320,7 +1325,7 @@ fn disabled_instance_omits_missing_assets_without_resources_but_keeps_typed_pref
             Context {
                 props: &props,
                 general: &general,
-                parallax_enabled: false,
+                parallax: STILL,
                 budget: &mut budget,
                 atlases: &mut atlases,
                 options: None,
@@ -1343,7 +1348,7 @@ fn disabled_instance_omits_missing_assets_without_resources_but_keeps_typed_pref
     };
     assert!(
         matches!(load(&assets,&json!({"instanceoverride":{"enabled":false}}),name,
-        Context { props:&props,general:&general,parallax_enabled:false,budget:&mut budget,atlases:&mut atlases,options:Some(&options) },&mut traversal),Err(ContentError::Invalid{reason,..}) if reason=="scene preparation cancelled")
+        Context { props:&props,general:&general,parallax: STILL,budget:&mut budget,atlases:&mut atlases,options:Some(&options) },&mut traversal),Err(ContentError::Invalid{reason,..}) if reason=="scene preparation cancelled")
     );
     assert_eq!(budget, 7);
     for instance in [json!(null), json!({}), json!({"enabled":true})] {
@@ -1354,7 +1359,7 @@ fn disabled_instance_omits_missing_assets_without_resources_but_keeps_typed_pref
             Context {
                 props: &props,
                 general: &general,
-                parallax_enabled: false,
+                parallax: STILL,
                 budget: &mut budget,
                 atlases: &mut atlases,
                 options: None,

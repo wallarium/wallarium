@@ -198,6 +198,32 @@ fn pivot_is_the_authored_origin_of_aligned_images_and_text() {
     }
 }
 
+/// Attached layers move with their topmost parent, whatever they author.
+#[test]
+fn attached_layers_take_depth_and_position_from_their_topmost_parent() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "font.ttf",
+        include_bytes!("../../../fixtures/fonts/dejavu-sans/DejaVuSans.ttf"),
+    );
+    scene(
+        &fixture,
+        json!({"cameraparallax":true}),
+        json!([
+            {"id":1,"image":"models/base.json","origin":"40 50 0","size":"20 10","parallaxDepth":"0.5 2"},
+            {"id":2,"parent":1,"image":"models/base.json","origin":"30 10 0","size":"4 4","parallaxDepth":"1 1"},
+            {"id":3,"parent":2,"text":"AB","font":"font.ttf","pointsize":24,"origin":"5 5 0"}
+        ]),
+    );
+    let loaded = load_scene(&fixture.0, None).unwrap();
+    assert_eq!(loaded.images.len(), 3);
+    for image in &loaded.images {
+        assert_eq!(image.parallax_depth, [0.5, 2.]);
+        assert_eq!(image.pivot, [40., 50.]);
+    }
+    assert_eq!(loaded.images[1].origin, [70., 60., 0.]);
+}
+
 #[test]
 fn active_camera_and_depth_scripts_types_and_budgets_refuse_precisely() {
     let fixture = Fixture::new();
@@ -365,20 +391,14 @@ fn particle_layer_depth_is_retained_for_templates_but_child_metadata_stays_stric
                 || matches!(error,ContentError::Unsupported{feature,..} if feature=="vector script outside supported tint color")
         );
     }
+    // A child system has no depth of its own: the field is unknown there.
     let mut root = fixture::node();
     root["children"] = json!([{"name":"particles/missing.json","parallaxDepth":[0,1]}]);
-    fixture.node("root", &root);
     scene(
         &fixture,
         json!({"cameraparallax":true}),
         json!([{"particle":"particles/root.json"}]),
     );
-    assert!(
-        matches!(load_scene(&fixture.0,None),Err(ContentError::Unsupported{feature,..})if feature=="nonzero camera parallax on particle layer")
-    );
-    // Keep strict child admission: adding this slice does not silently accept
-    // previously unsupported child fields, even when their depth is zero.
-    root["children"] = json!([{"name":"particles/missing.json","parallaxDepth":[0,0]}]);
     fixture.node("root", &root);
     assert!(
         matches!(load_scene(&fixture.0,None),Err(ContentError::Unsupported{feature,..})if feature=="particle child field parallaxDepth")

@@ -333,10 +333,11 @@ pub struct SceneImage {
     pub initially_visible: bool,
     /// Center position in scene coordinates.
     pub origin: [f32; 3],
-    /// The layer's own origin, from which its alignment or text offset places
-    /// the center. Camera parallax measures the layer's position here.
+    /// Origin of the layer's topmost parent, or its own before its alignment or
+    /// text offset. Camera parallax measures the layer's position here.
     pub pivot: [f32; 2],
-    /// Per-axis camera depth in `[-64, 64]`; zero keeps that world axis stationary.
+    /// Per-axis camera depth of the topmost parent in `[-64, 64]`; zero keeps
+    /// that world axis stationary.
     pub parallax_depth: [f32; 2],
     /// Drawn by the perspective camera in the z = 0 plane. It projects as
     /// orthographic and stays fixed under camera shake (decision `scene/perspective-planar-as-ortho`).
@@ -1392,8 +1393,8 @@ pub struct ParticlePlacement {
     /// Top-level layer camera depth, inherited unchanged by its templates.
     /// Camera translation applies only to rendering, never particle simulation.
     pub parallax_depth: [f32; 2],
-    /// Top-level layer origin relative to the scene centre, Y up, inherited
-    /// unchanged by its templates: camera parallax moves the layer as a whole.
+    /// Top-level layer origin, as in [`SceneImage::pivot`], inherited unchanged
+    /// by its templates: camera parallax moves the layer as a whole.
     pub pivot: [f32; 2],
     /// Affine model matrix; its fourth row is `[0, 0, 0, 1]`.
     pub model: [[f32; 4]; 4],

@@ -1581,7 +1581,7 @@ pub(crate) struct ParallaxLayer {
 }
 
 impl ParallaxLayer {
-    fn new(depth: [f32; 2], pivot: [f32; 2], scene_size: [u32; 2]) -> Self {
+    pub(crate) fn new(depth: [f32; 2], pivot: [f32; 2], scene_size: [u32; 2]) -> Self {
         Self {
             depth,
             from_centre: std::array::from_fn(|axis| pivot[axis] - scene_size[axis] as f32 * 0.5),
@@ -3738,21 +3738,29 @@ impl SceneRenderer {
     }
 
     /// Resets displacement after backward seek/new scene generation, preserving base origins.
-    pub fn reset_camera(&mut self, active_time: Duration) {
-        self.camera.reset(active_time);
+    ///
+    /// # Errors
+    /// A layer whose resting displacement leaves the camera's range; nothing is
+    /// reset then.
+    pub fn reset_camera(&mut self, active_time: Duration) -> Result<(), RenderError> {
+        let mut camera = CameraState::new(self.camera.config());
+        camera.reset(active_time);
+        let origins = self
+            .images
+            .iter()
+            .map(|image| {
+                camera_origin(
+                    camera.offset(),
+                    self.scene_size[0],
+                    image.base_origin,
+                    image.parallax,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.camera = camera;
         self.camera_sample = None;
-        let offset = self.camera.offset();
         let mut moved = false;
-        for image in &mut self.images {
-            // The next production reports a layer out of the camera's range.
-            let Ok(origin) = camera_origin(
-                offset,
-                self.scene_size[0],
-                image.base_origin,
-                image.parallax,
-            ) else {
-                continue;
-            };
+        for (image, origin) in self.images.iter_mut().zip(origins) {
             let centre = &mut image.composite.params_mut().v[7][..2];
             moved |= *centre != origin[..];
             centre.copy_from_slice(&origin);
@@ -3760,6 +3768,7 @@ impl SceneRenderer {
         if moved {
             self.hit_revision = self.hit_revision.wrapping_add(1);
         }
+        Ok(())
     }
     /// Writes a SceneScript constant value (`constant_script`) into every
     /// uniform of `image` driven by `(owner, key)`. Takes effect on the next
@@ -5724,7 +5733,7 @@ mod tests {
         renderer.advance_camera(time).unwrap();
         let parallax = renderer.hit_geometry_revision();
         assert_ne!(parallax, placed);
-        renderer.reset_camera(time);
+        renderer.reset_camera(time).unwrap();
         let neutral = renderer.hit_geometry_revision();
         assert_ne!(neutral, parallax);
 

@@ -515,6 +515,7 @@ fn instance_alpha_above_one_saturates_before_the_sprite_alpha() {
 fn parallax_scene(image_depth: f32, particle_depth: f32, shift: [f32; 2]) -> Scene {
     let mut system = refractive([128, 128, 7, 255]);
     system.placement.parallax_depth = [particle_depth; 2];
+    system.placement.pivot = [2., 0.5];
     system.emitter_origin[0] += shift[1];
     let mut scene = scene(vec![system], [4, 1]);
     scene.images.push(wlr_content::SceneImage {

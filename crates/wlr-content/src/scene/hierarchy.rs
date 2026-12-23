@@ -195,6 +195,12 @@ impl Links {
         std::iter::successors(self.parent(index), |&current| self.parent(current)).take(MAX_DEPTH)
     }
 
+    /// Topmost ancestor of an object, or the object itself.
+    #[must_use]
+    pub(crate) fn root(&self, index: usize) -> usize {
+        self.ancestors(index).last().unwrap_or(index)
+    }
+
     /// Descendants of an object, every one after its parent.
     #[must_use]
     pub(crate) fn descendants(&self, index: usize) -> Vec<usize> {
@@ -507,6 +513,10 @@ impl WorldObjects {
         // Linked roots also use resolved values so their loaders do not report
         // the same placement bindings again when they draw the root itself.
         Ok(Cow::Owned(with_placement(&objects[index], world?, asset)?))
+    }
+
+    pub(super) fn root(&self, index: usize) -> usize {
+        self.links.root(index)
     }
 
     pub(super) fn linked(&self, index: usize) -> bool {

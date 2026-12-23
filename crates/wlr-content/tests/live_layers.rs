@@ -1050,8 +1050,10 @@ fn a_moved_hidden_or_scaled_parent_cascades_to_its_descendants() {
         text.origin
     );
     assert!(
-        cascade.iter().all(|u| u.texture.is_none()),
-        "no rasterization"
+        cascade
+            .iter()
+            .all(|u| u.state.pivot == [20.0, 5.0] && u.texture.is_none()),
+        "the camera follows the moved root; no rasterization"
     );
     // Same changes again: nothing moves.
     cascade.clear();
@@ -1067,6 +1069,7 @@ fn a_moved_hidden_or_scaled_parent_cascades_to_its_descendants() {
     };
     let child = render(live.layers.update(1, &scaled, &mut cascade).unwrap());
     assert_eq!(child.state.origin, [30.0, 5.0, 0.0]);
+    assert_eq!(child.state.pivot, [20.0, 5.0]);
     assert_eq!(child.state.scale, [2.0, 2.0, 1.0]);
     assert_eq!(cascade.len(), 1);
     assert_eq!(cascade[0].state.scale, [2.0, 2.0, 1.0]);

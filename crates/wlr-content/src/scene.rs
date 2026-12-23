@@ -890,10 +890,12 @@ fn load_scene_objects(
             Cow::Borrowed(object)
         };
         let object = placed.as_ref();
+        let parallax = layer_parallax(&context, &scene, objects, world, object_index)?;
         if model_name.is_some() || is_shape {
             let image = ImageObject {
                 object_index,
                 object,
+                parallax,
                 authored,
                 linked: world.linked(object_index),
                 group_member: groups.group_of(object_index).is_some(),
@@ -921,11 +923,6 @@ fn load_scene_objects(
                 image.load_shape(&context, &mut state)?;
             }
         } else if object.get("text").is_some() {
-            let parallax_depth = if scene.parallax.is_some() {
-                parallax_depth(object, props, name)?
-            } else {
-                [0.; 2]
-            };
             let has_effects = text_object::has_effects(object);
             let keep_binding = image_objects.is_some();
             let load_text = |object: &Value| -> Result<_, ContentError> {
@@ -1000,7 +997,8 @@ fn load_scene_objects(
                 }
             };
             budget = charged;
-            image.parallax_depth = parallax_depth;
+            image.parallax_depth = parallax.depth;
+            image.pivot = parallax.pivot;
             if has_effects {
                 // The glyph raster is the layer's decoded source: one clamped,
                 // linearly filtered level whose logical extent is the raster itself.
@@ -1072,7 +1070,7 @@ fn load_scene_objects(
                 particles::Context {
                     props,
                     general,
-                    parallax_enabled: scene.parallax.is_some(),
+                    parallax,
                     budget: &mut budget,
                     atlases: &mut particle_atlases,
                     options,
@@ -1371,6 +1369,7 @@ impl ImageLoad<'_, '_> {
                 let image = ImageObject {
                     object_index,
                     object: placed.as_ref(),
+                    parallax: layer_parallax(context, self.scene, objects, world, object_index)?,
                     authored,
                     linked: world.linked(object_index),
                     group_member: groups.group_of(object_index).is_some(),
@@ -1446,6 +1445,7 @@ impl ImageLoad<'_, '_> {
 struct ImageObject<'a> {
     object_index: usize,
     object: &'a Value,
+    parallax: LayerParallax,
     authored: &'a Value,
     linked: bool,
     group_member: bool,
@@ -1489,6 +1489,7 @@ impl ImageObject<'_> {
         let Self {
             object_index,
             object,
+            parallax,
             offscreen,
             draw,
             initially_visible,
@@ -1498,11 +1499,6 @@ impl ImageObject<'_> {
         let own_id = object.get("id").and_then(Value::as_u64);
         let (width, height) = (scene.width, scene.height);
         let color_blend_mode = color_blend_mode(object, props, name)?;
-        let parallax_depth = if scene.parallax.is_some() {
-            parallax_depth(object, props, name)?
-        } else {
-            [0.; 2]
-        };
         // A planar perspective layer projects exactly like the orthographic
         // one and takes its path (decision `scene/perspective-planar-as-ortho`).
         let perspective = boolean(object.get("perspective"), false, props, name)?;
@@ -1895,31 +1891,18 @@ impl ImageObject<'_> {
                 copy_background: false,
             },
         )?;
-        // A fullscreen layer is the frame itself; it never moves with the camera.
-        let parallax_depth = if fullscreen_snapshot {
-            [0.; 2]
-        } else {
-            parallax_depth
-        };
-        let (origin, pivot, size, scale, angles) = if fullscreen_snapshot {
+        let (origin, size, scale, angles) = if fullscreen_snapshot {
             if scale != [1.0, 1.0, 1.0] || angles != [0.0, 0.0, 0.0] {
                 return Err(unsupported(name, "transformed fullscreen scene snapshot"));
             }
             (
                 [width as f32 * 0.5, height as f32 * 0.5, 0.0],
-                [width as f32 * 0.5, height as f32 * 0.5],
                 [width as f32, height as f32],
                 scale,
                 angles,
             )
         } else {
-            (
-                origin,
-                [authored_origin[0], authored_origin[1]],
-                size,
-                scale,
-                angles,
-            )
+            (origin, size, scale, angles)
         };
         let puppet = puppet_models.load(
             assets,
@@ -1989,8 +1972,8 @@ impl ImageObject<'_> {
             source,
             initially_visible,
             origin,
-            pivot,
-            parallax_depth,
+            pivot: parallax.pivot,
+            parallax_depth: parallax.depth,
             perspective,
             size,
             scale,
@@ -2047,6 +2030,7 @@ impl ImageObject<'_> {
         let Self {
             object_index,
             object,
+            parallax,
             draw,
             initially_visible,
             publish_output,
@@ -2066,9 +2050,8 @@ impl ImageObject<'_> {
         image.initially_visible = initially_visible;
         let options =
             options.ok_or_else(|| unsupported(name, "shape quad requires authored effects"))?;
-        if scene.parallax.is_some() {
-            image.parallax_depth = parallax_depth(object, props, name)?;
-        }
+        image.parallax_depth = parallax.depth;
+        image.pivot = parallax.pivot;
         let image_index = scene.images.len();
         image.effects = load_effect_chain(
             assets,
@@ -3789,6 +3772,60 @@ fn scene_parallax(
         ));
     }
     Ok(Some(settings))
+}
+
+/// What camera parallax reads from a layer: its topmost parent's depth and
+/// origin, so that attached layers move with it as one (decision
+/// `scene/parallax-layer-position`).
+#[derive(Clone, Copy, Debug)]
+struct LayerParallax {
+    depth: [f32; 2],
+    pivot: [f32; 2],
+}
+
+fn layer_parallax(
+    context: &ImageLoadContext<'_>,
+    scene: &Scene,
+    objects: &[Value],
+    world: &hierarchy::WorldObjects,
+    index: usize,
+) -> Result<LayerParallax, ContentError> {
+    let (props, name) = (context.props, context.name);
+    let size = [scene.width, scene.height];
+    let centre = size.map(|side| side as f32 * 0.5);
+    let root_index = world.root(index);
+    let root = world.place_live(objects, root_index, size, props, name)?;
+    let depth = if scene.parallax.is_some() {
+        parallax_depth(&root, props, name)?
+    } else {
+        [0.; 2]
+    };
+    // A fullscreen layer is the frame itself; neither it nor what is attached
+    // to it moves with the camera. An unreadable model is reported by its own load.
+    let fullscreen = |object: &Value| {
+        let model = object.get("image").and_then(Value::as_str)?;
+        let model = context.assets.json(model).ok()?;
+        boolean(model.get("fullscreen"), false, props, name).ok()
+    };
+    if [index, root_index]
+        .into_iter()
+        .any(|index| fullscreen(&objects[index]) == Some(true))
+    {
+        return Ok(LayerParallax {
+            depth: [0.; 2],
+            pivot: centre,
+        });
+    }
+    let default = if root.get("particle").is_some() {
+        [0.; 3]
+    } else {
+        [centre[0], centre[1], 0.]
+    };
+    let origin = vector(root.get("origin"), default, props, name)?;
+    Ok(LayerParallax {
+        depth,
+        pivot: [origin[0], origin[1]],
+    })
 }
 
 fn parallax_depth(object: &Value, props: &Value, asset: &str) -> Result<[f32; 2], ContentError> {

@@ -637,8 +637,7 @@ struct Simulation {
 
 impl Simulation {
     /// One draw picks a point between both colours for all channels: a range of
-    /// greys stays grey (decision `particles/colorrandom-one-draw`). Callers
-    /// still draw once per axis, so the motion drawn between them stays put.
+    /// greys stays grey (decision `particles/colorrandom-one-draw`).
     fn birth_color(&self, axis: usize, tint: f32) -> f32 {
         let (min, max) = (self.color_min[axis], self.color_max[axis]);
         (min + (max - min) * tint) * self.color_multiplier[axis]
@@ -2875,7 +2874,7 @@ impl ParticleRenderer {
                 mapped_at_creation: false,
             });
             systems.push(ParticleDraw {
-                parallax: parallax_layer(&system.placement),
+                parallax: parallax_layer(&system.placement, [scene.width, scene.height]),
                 normal,
                 refractive: system.refraction.is_some(),
                 blend: system.blend,
@@ -3582,11 +3581,11 @@ fn model_rotation(model: &[[f32; 4]; 4], require_full_rank: bool) -> Option<[[f3
     Some([x, y, z])
 }
 
-fn parallax_layer(placement: &wlr_content::ParticlePlacement) -> crate::ParallaxLayer {
-    crate::ParallaxLayer {
-        depth: placement.parallax_depth,
-        from_centre: placement.pivot,
-    }
+fn parallax_layer(
+    placement: &wlr_content::ParticlePlacement,
+    scene_size: [u32; 2],
+) -> crate::ParallaxLayer {
+    crate::ParallaxLayer::new(placement.parallax_depth, placement.pivot, scene_size)
 }
 
 // Translate only the final visible copy, in scene axes after static/event placement.
@@ -4714,6 +4713,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         .unwrap();
     let mut system = tests::system();
     system.placement.parallax_depth = [0.5, -0.25];
+    system.placement.pivot = [100., 50.];
     system.placement.model = [
         [0., 2., 0., 0.],
         [3., 0., 0., 0.],
@@ -4730,7 +4730,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
     let visible = rendered_uniform(
         frozen,
         200,
-        parallax_layer(&system.placement),
+        parallax_layer(&system.placement, [200, 100]),
         Some(camera.offset()),
     )
     .unwrap();
@@ -4747,7 +4747,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         rendered_uniform(
             frozen,
             200,
-            parallax_layer(&system.placement),
+            parallax_layer(&system.placement, [200, 100]),
             Some(camera.offset())
         )
         .unwrap()
@@ -4768,12 +4768,12 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         [10., -5., 7., 1.]
     );
     // An off-centre layer is displaced by amount * depth * position as well.
-    system.placement.pivot = [10., 20.];
+    system.placement.pivot = [110., 70.];
     assert_eq!(
         rendered_uniform(
             frozen,
             200,
-            parallax_layer(&system.placement),
+            parallax_layer(&system.placement, [200, 100]),
             Some(camera.offset())
         )
         .unwrap()

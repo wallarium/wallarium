@@ -507,6 +507,7 @@ fn particle_camera_is_output_local_without_resimulation_and_invalid_output_keeps
     source.images.clear();
     source.clear_color = [0., 0., 0., 1.];
     source.particles[0].placement.parallax_depth = [64., 0.];
+    source.particles[0].placement.pivot = [500., 8.];
     let mut renderer = SceneRenderer::new(&gpu, &source, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let neutral = renderer.camera.offset();
     let first = target(&gpu, [64, 16]);
