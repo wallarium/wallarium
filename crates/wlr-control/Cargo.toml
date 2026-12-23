@@ -11,7 +11,7 @@ description = "Manager control protocol: wire types, framing, socket discovery a
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-rustix = { workspace = true, features = ["net", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "process"] }
 
 # `getpeereid` for the client's peer-UID check: rustix has no wrapper on Apple.
 # Same pinned version as wlr-app, already in Cargo.lock.

@@ -26,24 +26,29 @@ mod imp {
 
     pub(crate) type Stream = UnixStream;
 
-    /// Connects without blocking on a full backlog. A missing socket, a socket
-    /// without a listener and a full backlog are retryable: nothing was sent.
-    pub(crate) fn connect(path: &Path) -> Result<Attempt<Stream>, ClientError> {
+    /// Connects without blocking on a full backlog. A missing socket and a
+    /// socket without a listener ([`ClientError::NotRunning`]) and a full
+    /// backlog are retryable: nothing was sent. Errors name `socket`, which
+    /// `path` leads to.
+    pub(crate) fn connect(path: &Path, socket: &Path) -> Result<Attempt<Stream>, ClientError> {
         let failed = |source: io::Error| ClientError::Connect {
-            path: path.to_owned(),
+            path: socket.to_owned(),
             source,
         };
         let address =
             rustix::net::SocketAddrUnix::new(path).map_err(|errno| failed(errno.into()))?;
-        let fd = socket().map_err(|errno| failed(errno.into()))?;
+        let fd = stream_socket().map_err(|errno| failed(errno.into()))?;
         match rustix::net::connect(&fd, &address) {
             Ok(()) => {}
-            Err(
-                errno @ (rustix::io::Errno::NOENT
-                | rustix::io::Errno::CONNREFUSED
-                | rustix::io::Errno::AGAIN
-                | rustix::io::Errno::INTR),
-            ) => return Ok(Attempt::Retry(failed(errno.into()))),
+            Err(errno @ (rustix::io::Errno::NOENT | rustix::io::Errno::CONNREFUSED)) => {
+                return Ok(Attempt::Retry(ClientError::NotRunning {
+                    path: socket.to_owned(),
+                    source: errno.into(),
+                }));
+            }
+            Err(errno @ (rustix::io::Errno::AGAIN | rustix::io::Errno::INTR)) => {
+                return Ok(Attempt::Retry(failed(errno.into())));
+            }
             Err(errno) => return Err(failed(errno.into())),
         }
         let stream = UnixStream::from(fd);
@@ -53,7 +58,7 @@ mod imp {
 
     /// A non-blocking, close-on-exec stream socket, created atomically.
     #[cfg(not(target_vendor = "apple"))]
-    fn socket() -> rustix::io::Result<rustix::fd::OwnedFd> {
+    fn stream_socket() -> rustix::io::Result<rustix::fd::OwnedFd> {
         rustix::net::socket_with(
             rustix::net::AddressFamily::UNIX,
             rustix::net::SocketType::STREAM,
@@ -66,7 +71,7 @@ mod imp {
     /// so they are set right after creation; `SO_NOSIGPIPE` turns a write to a
     /// closed peer into `EPIPE` instead of a signal, as std does.
     #[cfg(target_vendor = "apple")]
-    fn socket() -> rustix::io::Result<rustix::fd::OwnedFd> {
+    fn stream_socket() -> rustix::io::Result<rustix::fd::OwnedFd> {
         let fd = rustix::net::socket(
             rustix::net::AddressFamily::UNIX,
             rustix::net::SocketType::STREAM,
@@ -240,7 +245,7 @@ mod imp {
         }
     }
 
-    pub(crate) fn connect(_path: &Path) -> Result<Attempt<Stream>, ClientError> {
+    pub(crate) fn connect(_path: &Path, _socket: &Path) -> Result<Attempt<Stream>, ClientError> {
         Err(ClientError::Unsupported {
             os: std::env::consts::OS,
         })

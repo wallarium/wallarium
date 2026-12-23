@@ -104,8 +104,7 @@ cat > settings.json <<'EOF'
 {"power": {"idle": {"mode": "pause", "after_s": 900},
            "battery": {"mode": "reduce", "fps": 20}}}
 EOF
-S="$XDG_RUNTIME_DIR/wallarium/store"
-wallarium manager set-settings --state-dir "$S" --config settings.json
+wallarium manager set-settings --config settings.json
 ```
 
 ## Недавние обои
@@ -118,8 +117,8 @@ Wallarium держит 8 последних обоев, на всех монит
 же можно изменить время:
 
 ```sh
-wallarium manager set-settings --state-dir "$S" --keep-recent 16
-wallarium manager set-settings --state-dir "$S" --keep-recent-for 7200
+wallarium manager set-settings --keep-recent 16
+wallarium manager set-settings --keep-recent-for 7200
 ```
 
 Число — от 0 (не держать) до 32, время — от 60 до 86400 секунд. Для своих обоев на каждом рабочем столе
@@ -138,7 +137,7 @@ wallarium manager set-settings --state-dir "$S" --keep-recent-for 7200
 сторона — падение убирает обои сразу со всех этих мониторов (они перезапускаются автоматически).
 Отключается это в «Настройки» → «Производительность» → **Рисовать одинаковые обои один раз на все
 мониторы** или командой
-`wallarium manager set-settings --state-dir "$S" --shared-processes false`.
+`wallarium manager set-settings --shared-processes false`.
 
 Одинаковые веб-обои тоже делят один браузер. Мониторы одного размера и масштаба показывают одну
 страницу, поэтому курсор и эффекты наведения над одним из них видны и на другом. Если это мешает,
@@ -202,7 +201,7 @@ wallarium manager set-settings --state-dir "$S" --keep-recent-for 7200
 ```
 
 ```sh
-wallarium manager apply --state-dir "$S" --config desired.json
+wallarium manager apply --config desired.json
 ```
 
 Пути — абсолютные. Неизвестные поля и значения вне допустимого диапазона отклоняют весь файл ещё до

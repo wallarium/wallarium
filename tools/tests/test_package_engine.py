@@ -370,7 +370,7 @@ class EngineInstall(InstallFixture):
 
     def report(self, value):
         self.assertIsNone(engine.status_problem(value))
-        return engine.wallpaper_report(value, "/run/store")
+        return engine.wallpaper_report(value)
 
     def test_a_wallpaper_that_failed_for_good_is_a_warning_without_waiting(self):
         value = status_reply(output_status("DP-1", "active"),
@@ -421,7 +421,7 @@ class EngineInstall(InstallFixture):
             output_status("DP-3", "recovery-required", **blocked)))
         self.assertEqual(warnings, ["DP-1: /p/1: restart-blocked", "DP-3: /p/1: restart-blocked"])
         self.assertIn('press "Recover" on the Monitors page', advice[0])
-        self.assertIn("wallarium manager recover --state-dir /run/store --output DP-1 --output DP-3", advice[0])
+        self.assertIn("or run: wallarium manager recover --output DP-1 --output DP-3", advice[0])
 
     def test_a_starting_wallpaper_is_waited_for(self):
         restarting = output_status("DP-1", "stopped", transition="reconfiguring", last_failure={"code": "process-exited"})

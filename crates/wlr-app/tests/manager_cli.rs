@@ -1248,3 +1248,237 @@ fn cli_refuses_malformed_protocol_2_forms_before_sending() {
     assert_eq!(fixture.status()["revision"], 0, "nothing was sent");
     fixture.stop_controller();
 }
+
+/// `wallarium manager ARGS…` as a user types it: no state directory, the
+/// session's runtime directory in the environment.
+fn typed(fixture: &Fixture, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+    fixture.isolate(&mut command).arg("manager").args(args);
+    command
+}
+
+/// The failure of a command that reached no service: exit code 1, nothing on
+/// stdout; returns stderr.
+fn reaches_no_service(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// `settings.recent.keep` from the manager a `status` command reaches.
+fn reached_keep_recent(command: &mut Command) -> serde_json::Value {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    status["settings"]["recent"]["keep"].clone()
+}
+
+/// Every client command reaches the running service without being told where
+/// it keeps its state: the manager's own answer, a result or a refusal, is on
+/// stdout.
+#[test]
+fn every_client_command_finds_the_running_service() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let assignment = serde_json::json!({"output":"CPU-1","project":project(&fixture)});
+    let config = |name: &str, value: serde_json::Value| {
+        write_json(&fixture, name, &value)
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    };
+    let apply = config(
+        "apply.json",
+        serde_json::json!({"version":DESIRED_VERSION,"assignments":[assignment]}),
+    );
+    let policy = config(
+        "policy.json",
+        serde_json::json!({"version":2,"mode":"auto"}),
+    );
+    let set_assignment = config(
+        "set-assignment.json",
+        serde_json::json!({"assignments":{"CPU-1":assignment}}),
+    );
+    let sound = config(
+        "sound.json",
+        serde_json::json!({"wallpaper":"/no/such","audio":{}}),
+    );
+    let settings = config("settings.json", serde_json::json!({}));
+    let commands: [&[&str]; 13] = [
+        &["status"],
+        &["start"],
+        &["stop"],
+        &["pause"],
+        &["resume"],
+        &["recover"],
+        &["desktop-policy", "--config", &policy],
+        &["set-settings", "--config", &settings],
+        &["set-settings", "--keep-recent", "4"],
+        &["set-wallpaper-audio", "--config", &sound],
+        &["forget-output", "--output", "CPU-9"],
+        &["apply", "--config", &apply],
+        &["set-assignment", "--config", &set_assignment],
+    ];
+    for args in commands {
+        let output = typed(&fixture, args).output().unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {output:?}"));
+        assert!(
+            output.status.success() || answer["code"].is_string(),
+            "{args:?}: {output:?}"
+        );
+    }
+    fixture.stop_controller();
+}
+
+/// Nothing is installed as a service: the error says so with the guide, and
+/// never advises a manager by hand, which would have no scenes, no web pages
+/// and no memory. A broken installation file is named with its reason.
+#[test]
+fn without_a_known_service_the_error_says_why() {
+    let fixture = Fixture::new();
+    let install = fixture.data_home().join("wallarium/install.json");
+    let not_installed = reaches_no_service(&mut typed(&fixture, &["status"]));
+    assert!(
+        !fixture.runtime().join("wallarium").exists(),
+        "the command created nothing"
+    );
+    fs::write(&install, b"{\"version\":").unwrap();
+    let broken = reaches_no_service(&mut typed(&fixture, &["status"]));
+    for (stderr, said) in [
+        (&not_installed, "docs/user/install.md"),
+        (&broken, &*install.to_string_lossy()),
+        (&broken, "not JSON"),
+    ] {
+        assert!(
+            stderr.contains("the wallpaper service is not running") && stderr.contains(said),
+            "{said}: {stderr}"
+        );
+        assert!(!stderr.contains("manager serve"), "{stderr}");
+    }
+}
+
+/// After a crash that left the link, the advice is the installed service.
+#[test]
+fn an_installed_service_is_started_by_its_own_command() {
+    let fixture = Fixture::new();
+    let directory = fixture.runtime().join("wallarium");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    std::os::unix::fs::symlink(
+        fixture.state().join("manager.sock"),
+        directory.join("manager.sock"),
+    )
+    .unwrap();
+    // The launcher's path is not one word to a shell unless quoted.
+    let launcher = fixture.root.join("it's a launcher");
+    fs::write(&launcher, "#!/bin/sh\nprintf '%s' \"$*\" > \"$0.ran\"\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fixture.data_home().join("wallarium/install.json"),
+        serde_json::to_vec(&serde_json::json!({"version":wlr_host_env::INSTALL_SCHEMA,
+            "service_unit":"wallpaper.service","launcher":launcher}))
+        .unwrap(),
+    )
+    .unwrap();
+    let stderr = reaches_no_service(&mut typed(&fixture, &["pause"]));
+    let (_, start) = stderr
+        .split_once("the wallpaper service is not running. Start it with: ")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let start = start.lines().next().unwrap();
+    if cfg!(target_os = "macos") {
+        // Never run here: it would address the user's own launchd.
+        assert!(start.starts_with("launchctl bootstrap gui/"), "{start}");
+        return;
+    }
+    let shell = Command::new("sh").args(["-c", start]).status().unwrap();
+    assert!(shell.success(), "{start}");
+    let ran = fs::read_to_string(fixture.root.join("it's a launcher.ran")).unwrap();
+    assert_eq!(ran, "start", "{start}");
+}
+
+/// `--state-dir`, then `$WLR_CONTROL_SOCKET`, then the link. The first one set
+/// decides: when nobody answers there, the error names it and no other
+/// manager gets the command.
+#[test]
+fn the_first_configured_source_decides_and_is_named() {
+    let mut first = Fixture::new();
+    first.serve();
+    // Another manager of the same session, with a state directory of its own.
+    let mut second = Fixture::new();
+    std::os::unix::fs::symlink(first.runtime(), second.root.join("runtime")).unwrap();
+    second.serve();
+    for (fixture, keep) in [(&first, "1"), (&second, "2")] {
+        let set = cli(
+            fixture,
+            "set-settings",
+            &["--keep-recent".as_ref(), keep.as_ref()],
+        );
+        assert!(set.status.success(), "{set:?}");
+    }
+    let socket = second.state().join("manager.sock");
+    let status = || typed(&second, &["status"]);
+
+    // The link belongs to the first manager, also for the second's own user.
+    assert_eq!(reached_keep_recent(&mut status()), 1);
+    assert_eq!(
+        reached_keep_recent(status().env("WLR_CONTROL_SOCKET", &socket)),
+        2
+    );
+    assert_eq!(
+        reached_keep_recent(
+            status()
+                .env("WLR_CONTROL_SOCKET", &socket)
+                .arg("--state-dir")
+                .arg(first.state())
+        ),
+        1
+    );
+
+    let nowhere = first.root.join("nowhere");
+    let stderr = reaches_no_service(status().arg("--state-dir").arg(&nowhere));
+    assert!(
+        stderr.contains(&format!("--state-dir {}", nowhere.display())),
+        "{stderr}"
+    );
+    let stderr = reaches_no_service(status().env("WLR_CONTROL_SOCKET", &nowhere));
+    assert!(
+        stderr.contains(&format!("$WLR_CONTROL_SOCKET ({})", nowhere.display())),
+        "{stderr}"
+    );
+
+    // The first one leaves with its link. The second does not take the link
+    // over, so the error must not deny that it runs.
+    first.stop_controller();
+    let stderr = reaches_no_service(&mut status());
+    assert!(
+        stderr.contains("If a service still runs with a state directory of its own")
+            && stderr.contains("--state-dir"),
+        "{stderr}"
+    );
+    assert_eq!(
+        reached_keep_recent(status().arg("--state-dir").arg(second.state())),
+        2
+    );
+    second.stop_controller();
+}
+
+/// The service's own commands never look for a manager: `quiesce` from a
+/// shell must not stop whichever one the link names.
+#[test]
+fn serve_and_quiesce_require_their_state_directory() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    for action in ["serve", "quiesce"] {
+        let stderr = reaches_no_service(&mut typed(&fixture, &[action]));
+        assert!(
+            stderr.contains(&format!("manager {action} requires --state-dir")),
+            "{stderr}"
+        );
+    }
+    assert_eq!(fixture.status()["revision"], 0);
+    fixture.stop_controller();
+}

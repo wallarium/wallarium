@@ -231,7 +231,10 @@ fn command_failure_toast<'a>(
                 error: ErrorKey::CommandTimedOut,
             };
         }
-        FailureKind::NotFound | FailureKind::Unavailable | FailureKind::TimedOut => 13,
+        FailureKind::NotRunning
+        | FailureKind::NoAddress
+        | FailureKind::Unavailable
+        | FailureKind::TimedOut => 13,
         FailureKind::Other => 15,
     };
     CommandToast::Error {
@@ -399,7 +402,11 @@ impl PendingRequest {
     fn failure_toast(&self, failure: &Failure, online: bool) -> Option<CommandToast<'_>> {
         if matches!(self.action, Pending::Forget { .. })
             || sound_ui::quiet_failure(&self.action, failure)
-            || (self.disconnected.is_some() && failure.kind != FailureKind::Unavailable)
+            || (self.disconnected.is_some()
+                && !matches!(
+                    failure.kind,
+                    FailureKind::NotRunning | FailureKind::NoAddress | FailureKind::Unavailable
+                ))
         {
             return None;
         }

@@ -168,7 +168,7 @@ export global Backend {
 
     // Connection: 0 connecting, 1 online, 2 offline.
     in property <int> link-state: 0;
-    // 0 not found, 1 unavailable, 2 other.
+    // wlr_gui::link::Offline::code: 0 not running, 1 and 2 lost, 3 another version, 4 no address.
     in property <int> offline-kind: 0;
     in property <string> offline-detail;
     in property <string> server-name;

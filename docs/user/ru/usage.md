@@ -199,16 +199,18 @@ wallarium preview "$P" --assets "$A" $WORKERS \
 о сбоях и временный переключатель `desktop-policy` сбрасываются.
 
 ```sh
-S="$XDG_RUNTIME_DIR/wallarium/store"
-
-wallarium manager status --state-dir "$S"                    # мониторы, обои, состояние, проблемы
-wallarium manager pause  --state-dir "$S" --output eDP-1     # пауза на одном мониторе (--output можно повторять)
-wallarium manager resume --state-dir "$S" --output eDP-1
-wallarium manager stop   --state-dir "$S"                    # остановить обои (назначения сохраняются)
-wallarium manager start  --state-dir "$S"                    # снова запустить сохранённые назначения
-wallarium manager recover --state-dir "$S"                   # перезапустить мониторы со сбоем
-wallarium manager apply  --state-dir "$S" --config desired.json   # применить назначения из файла
+wallarium manager status                    # мониторы, обои, состояние, проблемы
+wallarium manager pause  --output eDP-1     # пауза на одном мониторе (--output можно повторять)
+wallarium manager resume --output eDP-1
+wallarium manager stop                      # остановить обои (назначения сохраняются)
+wallarium manager start                     # снова запустить сохранённые назначения
+wallarium manager recover                   # перезапустить мониторы со сбоем
+wallarium manager apply  --config desired.json   # применить назначения из файла
 ```
+
+Команды сами находят работающую службу. Если она не запущена, они сообщают об этом и называют
+команду запуска. Чтобы обратиться не к службе своего сеанса, а к другой, укажите её каталог
+состояния в `--state-dir` или её сокет в `WLR_CONTROL_SOCKET`.
 
 `wallarium manager --help` описывает все команды и формат `desired.json`. Журнал службы:
 `journalctl --user -u wallarium.service`.

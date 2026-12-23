@@ -13,6 +13,14 @@ export global ServiceBackend {
     in property <string> unit;
     // The installation file the unit came from: its path and whose it is (user's or the package's).
     in property <string> install-source;
+    // How to start the service when the window cannot (wlr_host_env::ServiceStart):
+    // 0 with the shell command in the detail, 1 it is not installed, 2 unknown, the
+    // detail names the installation file and what is wrong with it.
+    in property <int> start-kind: 1;
+    in property <string> start-detail;
+    out property <string> start-help: start-kind == 0 ? @tr("Start it with “{}”.", start-detail)
+        : start-kind == 1 ? @tr("Install Wallarium with its service: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md")
+        : @tr("How to start it is unknown, the installation file cannot be used: {}", start-detail);
     // Why the capability is unavailable (shown as a muted line in settings).
     in property <string> reason;
     // ErrorKey of an installation file error (wlr_gui::errors::install_key): when

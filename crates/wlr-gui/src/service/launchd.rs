@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use wlr_host_env::{InstallCandidates, ServiceNaming};
+use wlr_host_env::{InstallCandidates, LaunchAgent, ServiceNaming};
 
 use super::{
     Action, LAUNCHCTL_SETTING, Outcome, ServiceCapability, ServiceError, UnitState,
@@ -81,12 +81,7 @@ fn capability_at(
 pub(super) struct Launchd {
     launchctl: PathBuf,
     label: String,
-    /// `gui/<uid>`.
-    domain: String,
-    /// `gui/<uid>/<label>`.
-    target: String,
-    /// `<home>/Library/LaunchAgents/<label>.plist`, UTF-8 for the argument.
-    plist: String,
+    agent: LaunchAgent,
 }
 
 impl Launchd {
@@ -117,12 +112,7 @@ impl Launchd {
                 )
             })?;
         Ok(Self {
-            plist: format!(
-                "{}/Library/LaunchAgents/{label}.plist",
-                home.trim_end_matches('/')
-            ),
-            domain: format!("gui/{uid}"),
-            target: format!("gui/{uid}/{label}"),
+            agent: LaunchAgent::new(&label, uid, home),
             launchctl,
             label,
         })
@@ -146,13 +136,13 @@ impl Launchd {
             })),
             Action::Start => {
                 if self.print(call)?.is_none() {
-                    let loaded = self.tool(call, "bootstrap", &[&self.domain, &self.plist])?;
+                    let loaded = self.tool(call, "bootstrap", &self.agent.bootstrap())?;
                     // A failed bootstrap may only mean someone loaded it meanwhile.
                     if !loaded.status.success() && self.print(call)?.is_none() {
                         return Err(loaded.failure("bootstrap", &self.label));
                     }
                 }
-                let kicked = self.tool(call, "kickstart", &[&self.target])?;
+                let kicked = self.tool(call, "kickstart", &self.agent.kickstart())?;
                 if kicked.status.success() {
                     Ok(Outcome::Done)
                 } else {
@@ -160,7 +150,7 @@ impl Launchd {
                 }
             }
             Action::Stop => {
-                let removed = self.tool(call, "bootout", &[&self.target])?;
+                let removed = self.tool(call, "bootout", &["bootout", self.agent.target()])?;
                 // Not loaded at all is stopped too, whatever bootout said about it.
                 if removed.status.success() || self.print(call)?.is_none() {
                     Ok(Outcome::Done)
@@ -173,7 +163,7 @@ impl Launchd {
 
     /// `launchctl print` of the job: `None` when the domain has no such job.
     fn print(&self, call: Call) -> Result<Option<JobInfo>, ServiceError> {
-        let printed = self.tool(call, "print", &[&self.target])?;
+        let printed = self.tool(call, "print", &["print", self.agent.target()])?;
         if printed.status.success() {
             Ok(Some(JobInfo::parse(&printed.stdout)))
         } else if no_such_service(&printed) {
@@ -183,15 +173,14 @@ impl Launchd {
         }
     }
 
+    /// One call; `verb` names it in an error.
     fn tool(
         &self,
         call: Call,
         verb: &'static str,
         args: &[&str],
     ) -> Result<Finished, ServiceError> {
-        let mut argv = vec![verb];
-        argv.extend_from_slice(args);
-        common::run_tool(&self.launchctl, &argv, verb, call.deadline, call.timeout)
+        common::run_tool(&self.launchctl, args, verb, call.deadline, call.timeout)
     }
 }
 
@@ -562,7 +551,14 @@ gui/501/local.wallarium.manager = {
             assert!(reason.contains("HOME"), "{reason}");
         }
         let job = Launchd::new(launchctl, "a.b".into(), 501, home).expect("valid");
-        assert_eq!(job.plist, "/Users/u/Library/LaunchAgents/a.b.plist");
+        assert_eq!(
+            job.agent.bootstrap(),
+            [
+                "bootstrap",
+                "gui/501",
+                "/Users/u/Library/LaunchAgents/a.b.plist"
+            ]
+        );
         let slash = Launchd::new(
             "/bin/launchctl".into(),
             "a.b".into(),
@@ -570,8 +566,8 @@ gui/501/local.wallarium.manager = {
             Some(Path::new("/Users/u/")),
         )
         .expect("valid");
-        assert_eq!(slash.plist, job.plist, "a trailing slash of HOME");
-        assert_eq!(job.target, "gui/501/a.b");
+        assert_eq!(slash.agent, job.agent, "a trailing slash of HOME");
+        assert_eq!(job.agent.target(), "gui/501/a.b");
         assert_eq!(job.unit(), "a.b");
     }
 
@@ -590,7 +586,7 @@ gui/501/local.wallarium.manager = {
             capability_at(&candidates, launchctl, 501, Some(Path::new("/Users/u"))).expect("found");
         assert_eq!(job.unit(), "wallarium.service");
         assert_eq!(
-            job.plist,
+            job.agent.bootstrap()[2],
             "/Users/u/Library/LaunchAgents/wallarium.service.plist"
         );
         assert_eq!(install.path, user);

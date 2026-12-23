@@ -69,6 +69,11 @@ pub struct ClientOptions {
     pub client: String,
     /// Total time spent retrying before a command is committed (2 s).
     pub retry_budget: Duration,
+    /// Whether a missing socket is retried, which covers a restart of the
+    /// manager (yes). A caller that waits for the socket itself turns it off to
+    /// learn of the absence from the first attempt. A socket nobody listens on
+    /// is always retried: its manager may be just about to.
+    pub retry_missing: bool,
     /// First pause between attempts; each later pause doubles (10 ms).
     pub first_retry_pause: Duration,
     /// Wait for the handshake reply and the first reply to a request (10 s).
@@ -101,6 +106,7 @@ impl Default for ClientOptions {
         Self {
             client: concat!("wlr-control/", env!("CARGO_PKG_VERSION")).to_owned(),
             retry_budget: Duration::from_secs(2),
+            retry_missing: true,
             first_retry_pause: Duration::from_millis(10),
             reply_wait: Duration::from_secs(10),
             inspect_reply_wait: Duration::from_secs(15),
@@ -117,6 +123,17 @@ pub enum ClientError {
     /// The socket could not be located.
     #[error(transparent)]
     Discovery(#[from] DiscoveryError),
+    /// No manager runs at this address: the socket is missing or nobody listens
+    /// on it, also after the retries ([`ClientOptions::retry_missing`]). Nothing
+    /// was sent.
+    #[error("no wallpaper service answers at {path:?}")]
+    NotRunning {
+        /// Socket path.
+        path: PathBuf,
+        /// What connecting reported.
+        #[source]
+        source: io::Error,
+    },
     /// Connecting failed for a reason that retrying does not fix.
     #[error("connecting to manager socket {path:?}")]
     Connect {
@@ -192,7 +209,8 @@ pub enum ClientError {
         "manager closed the connection before replying; the request may have been applied, check status"
     )]
     ClosedBeforeReply,
-    /// Retries before commit were exhausted.
+    /// Retries before commit were exhausted and a manager is there: its
+    /// absence is [`ClientError::NotRunning`].
     #[error("manager is busy or not responding ({attempts} attempts in {budget:?})")]
     Unavailable {
         /// Attempts made.
@@ -318,6 +336,8 @@ impl PendingOffer {
 #[derive(Debug)]
 pub struct Client {
     socket: PathBuf,
+    /// Another path to the same socket to connect through.
+    through: Option<PathBuf>,
     options: ClientOptions,
     next_id: AtomicU64,
 }
@@ -327,9 +347,18 @@ impl Client {
     pub fn new(socket: impl Into<PathBuf>, options: ClientOptions) -> Self {
         Self {
             socket: socket.into(),
+            through: None,
             options,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// Connects through `path`, which leads to the same socket, such as a
+    /// descriptor that pins it. Errors still name the socket itself.
+    #[must_use]
+    pub fn through(mut self, path: impl Into<PathBuf>) -> Self {
+        self.through = Some(path.into());
+        self
     }
 
     /// A client for the socket found by [`discovery::discover`]
@@ -337,7 +366,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`ClientError::Discovery`] when no usable source is configured.
+    /// [`ClientError::Discovery`] when no usable source is configured. A
+    /// manager that is not running is not an error here.
     pub fn discover(state_dir: Option<&Path>, options: ClientOptions) -> Result<Self, ClientError> {
         let endpoint = discovery::discover(state_dir)?;
         Ok(Self::new(endpoint.into_path(), options))
@@ -383,7 +413,8 @@ impl Client {
     /// [`ClientError::UnsupportedProtocol`] when the handshake reveals an
     /// incompatible manager,
     /// [`ClientError::MissingCapability`] when the handshake lacks the request's
-    /// capability, [`ClientError::Unavailable`] when retries are exhausted,
+    /// capability, [`ClientError::NotRunning`] or [`ClientError::Unavailable`]
+    /// when retries are exhausted,
     /// [`ClientError::Timeout`], [`ClientError::Protocol`],
     /// [`ClientError::UseSubscribe`] for `subscribe`, and connection errors.
     pub fn begin(&self, request: Request) -> Result<Exchange, ClientError> {
@@ -495,12 +526,23 @@ impl Client {
             match attempt()? {
                 Attempt::Done(value) => return Ok(value),
                 Attempt::Retry(cause) => {
-                    if Instant::now() + pause > deadline {
-                        return Err(ClientError::Unavailable {
-                            attempts,
-                            budget,
-                            last: Box::new(cause),
-                        });
+                    let spent = Instant::now() + pause > deadline;
+                    match cause {
+                        ClientError::NotRunning { ref source, .. }
+                            if spent
+                                || !self.options.retry_missing
+                                    && source.kind() == io::ErrorKind::NotFound =>
+                        {
+                            return Err(cause);
+                        }
+                        cause if spent => {
+                            return Err(ClientError::Unavailable {
+                                attempts,
+                                budget,
+                                last: Box::new(cause),
+                            });
+                        }
+                        _ => {}
                     }
                     thread::sleep(pause);
                     pause = pause.saturating_mul(2);
@@ -517,7 +559,10 @@ impl Client {
         deadline: Option<Instant>,
         pin: impl FnOnce(&Stream) -> Result<P, ClientError>,
     ) -> Result<Attempt<(Connection, ServerHello, P)>, ClientError> {
-        let stream = match transport::connect(&self.socket)? {
+        let stream = match transport::connect(
+            self.through.as_ref().unwrap_or(&self.socket),
+            &self.socket,
+        )? {
             Attempt::Done(stream) => stream,
             Attempt::Retry(cause) => return Ok(Attempt::Retry(cause)),
         };

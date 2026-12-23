@@ -251,7 +251,7 @@ def failure_text(problem):
     return lines[0] if lines else str(problem.get("code"))
 
 
-def wallpaper_report(value, store):
+def wallpaper_report(value):
     """(warnings, advice, starting) of a valid status: what the user reads about wallpapers that are not shown.
 
     Only enabled wallpapers of connected monitors count. `starting` tells that one may still appear by
@@ -291,7 +291,7 @@ def wallpaper_report(value, store):
     if recover:
         outputs = "".join(f" --output {name}" for name in recover)
         advice.append('Once the cause is gone, press "Recover" on the Monitors page of Wallarium or run: '
-                      f"wallarium manager recover --state-dir {store}{outputs}")
+                      f"wallarium manager recover{outputs}")
     if common:
         advice.append("Choose the wallpapers again on the Monitors page of Wallarium.")
     works = starting or any(output["stage"] == "active" for output in wanted)
@@ -368,7 +368,7 @@ def wait_for_manager(systemd, engine, store, protocol, seconds, sleep, proc, sta
             current_pid = systemd.show("MainPID", timeout())
             require(current_pid == pid and os.path.samefile(exe, engine),
                     f"main process changed during readiness checks (MainPID {current_pid!r})")
-            warnings, advice, starting = wallpaper_report(value, store)
+            warnings, advice, starting = wallpaper_report(value)
             ready = int(pid), value["outputs"], (warnings, advice), None
             if not starting:
                 return ready

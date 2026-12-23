@@ -5,7 +5,7 @@
 
 use wlr_control::protocol::Request;
 
-use super::{Action, MenuEntry, Mood, Summary};
+use super::{Action, MenuEntry, Summary};
 use crate::service::{Action as ServiceAction, ServiceText, ServiceView};
 
 /// What a click on a menu line asks for.
@@ -77,10 +77,7 @@ impl Menu {
                 .iter()
                 .rposition(|line| *line == Line::Separator)
                 .unwrap_or(lines.len());
-            drop(lines.splice(
-                tail..tail,
-                service_lines(view, summary.mood != Mood::Offline),
-            ));
+            drop(lines.splice(tail..tail, service_lines(view, !summary.mood.is_offline())));
         }
         Self { lines }
     }
@@ -152,7 +149,12 @@ pub fn effect(action: Action) -> Effect {
 
 #[cfg(test)]
 mod tests {
-    use crate::{link::Offline, model::Activity, service::UnitState, tray::Text};
+    use crate::{
+        link::Offline,
+        model::Activity,
+        service::UnitState,
+        tray::{Mood, Text},
+    };
 
     use super::*;
 

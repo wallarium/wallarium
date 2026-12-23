@@ -101,8 +101,7 @@ cat > settings.json <<'EOF'
 {"power": {"idle": {"mode": "pause", "after_s": 900},
            "battery": {"mode": "reduce", "fps": 20}}}
 EOF
-S="$XDG_RUNTIME_DIR/wallarium/store"
-wallarium manager set-settings --state-dir "$S" --config settings.json
+wallarium manager set-settings --config settings.json
 ```
 
 ## Recent wallpapers
@@ -115,8 +114,8 @@ last change. Change the number in Settings, Performance, **Recent wallpapers kep
 the command line, where you can also change the time:
 
 ```sh
-wallarium manager set-settings --state-dir "$S" --keep-recent 16
-wallarium manager set-settings --state-dir "$S" --keep-recent-for 7200
+wallarium manager set-settings --keep-recent 16
+wallarium manager set-settings --keep-recent-for 7200
 ```
 
 The number goes from 0 (keep none) to 32 and the time from 60 to 86400 seconds. For one wallpaper
@@ -134,7 +133,7 @@ When several monitors show the same wallpaper with the same settings, the servic
 shows it on all of them. This is lighter and keeps the monitors in sync; the trade-off is that a
 crash takes the wallpaper off all those monitors at once (it restarts automatically). Switch it off
 in Settings, Performance, **Draw identical wallpapers once for all monitors**, or with
-`wallarium manager set-settings --state-dir "$S" --shared-processes false`.
+`wallarium manager set-settings --shared-processes false`.
 
 Identical web wallpapers share one browser too. Monitors of the same size and scale show one page,
 so the cursor and hover effects over one of them also appear on the other. If that bothers you,
@@ -195,7 +194,7 @@ The service saves your assignments itself; you do not have to write files. For s
 ```
 
 ```sh
-wallarium manager apply --state-dir "$S" --config desired.json
+wallarium manager apply --config desired.json
 ```
 
 Paths are absolute. Unknown fields and out-of-range values reject the whole file before anything

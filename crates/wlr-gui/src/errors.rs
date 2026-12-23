@@ -285,9 +285,10 @@ pub fn failure_key(failure: &Failure) -> ErrorKey {
         return code_key(code);
     }
     match failure.kind {
-        FailureKind::NotFound | FailureKind::Unavailable | FailureKind::TimedOut => {
-            ErrorKey::ManagerUnavailable
-        }
+        FailureKind::NotRunning
+        | FailureKind::NoAddress
+        | FailureKind::Unavailable
+        | FailureKind::TimedOut => ErrorKey::ManagerUnavailable,
         FailureKind::Lost => ErrorKey::ResultLost,
         FailureKind::Pending { .. } => ErrorKey::None,
         FailureKind::Refused | FailureKind::Failed | FailureKind::Other => ErrorKey::Other,

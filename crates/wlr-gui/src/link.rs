@@ -3,7 +3,8 @@
 //! The UI thread never touches a socket. [`ManagerLink`] owns three threads:
 //!
 //! * **watcher** — handshake, outputs and a verified event subscription; on loss it
-//!   reports [`LinkEvent::Offline`] and reconnects with a growing pause
+//!   reports [`LinkEvent::Offline`] and reconnects: to a manager that is not
+//!   running as soon as its socket appears, otherwise also with a growing pause
 //!   (0.5 s … 5 s).
 //! * **commands** — mutating requests, strictly one after another in the order
 //!   the user made them; offers are accepted once (the user already confirmed
@@ -27,13 +28,17 @@ use std::{
 
 use wlr_control::{
     client::{Client, ClientError, ClientOptions, Exchange, SubscriptionCloser},
+    discovery::{DiscoveryError, RUNTIME_DIR_ENV, SOCKET_ENV},
     protocol::{
         Capability, Dependency, ErrorCode, Event, Inspect, OutputInfo, RejectionCode, Reply,
         Request, ServerHello, Status, WallpaperAudio,
     },
+    socket_watch::{SocketWatch, Waker},
 };
 
-/// First pause before reconnecting; doubles up to [`MAX_RECONNECT_PAUSE`].
+use crate::tr;
+
+/// First pause before trying a failing manager again; doubles up to [`MAX_RECONNECT_PAUSE`].
 const FIRST_RECONNECT_PAUSE: Duration = Duration::from_millis(500);
 /// Longest pause between reconnection attempts.
 const MAX_RECONNECT_PAUSE: Duration = Duration::from_secs(5);
@@ -259,8 +264,11 @@ pub struct Failure {
 /// Category of a [`Failure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureKind {
-    /// No manager socket was found.
-    NotFound,
+    /// No manager runs; nothing changed.
+    NotRunning,
+    /// Where the manager's socket is cannot be determined: a setting or a
+    /// directory must be corrected; nothing changed.
+    NoAddress,
     /// The manager is unreachable or busy; nothing changed.
     Unavailable,
     /// The client did not receive a reply in time; the outcome may be unknown.
@@ -281,10 +289,13 @@ pub enum FailureKind {
 }
 
 /// Why the window is offline, for the banner over it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Offline {
     /// No manager runs (no socket, nobody listening).
     NotRunning,
+    /// The socket's address cannot be determined: whether a manager runs is
+    /// unknown, and trying again alone does not help.
+    NoAddress,
     /// The connection was lost or refused; reconnecting.
     Lost,
     /// The manager speaks another protocol version (decision
@@ -298,40 +309,34 @@ impl Offline {
         if failure.code == Some(wlr_control::protocol::ErrorCode::UnsupportedProtocol) {
             return Self::OtherVersion;
         }
-        let not_running = [
-            "os error 2)",
-            "os error 111)",
-            "No such file",
-            "Connection refused",
-        ];
         match failure.kind {
-            FailureKind::NotFound => Self::NotRunning,
-            FailureKind::Unavailable | FailureKind::TimedOut
-                if not_running
-                    .iter()
-                    .any(|needle| failure.message.contains(needle)) =>
-            {
-                Self::NotRunning
-            }
+            FailureKind::NotRunning => Self::NotRunning,
+            FailureKind::NoAddress => Self::NoAddress,
             _ => Self::Lost,
         }
     }
 
-    /// `Backend.offline-kind`: 0 not running, 1 and 2 lost, 3 another version.
+    /// `Backend.offline-kind`: 0 not running, 1 and 2 lost, 3 another version,
+    /// 4 no address.
     pub fn code(self) -> i32 {
         match self {
             Self::NotRunning => 0,
             Self::Lost => 2,
             Self::OtherVersion => 3,
+            Self::NoAddress => 4,
         }
     }
 }
 
 impl From<ClientError> for Failure {
     fn from(error: ClientError) -> Self {
-        let message = error_chain(&error);
+        let message = match &error {
+            ClientError::Discovery(error) => no_address(error),
+            error => error_chain(error),
+        };
         let (kind, code) = match &error {
-            ClientError::Discovery(_) => (FailureKind::NotFound, None),
+            ClientError::NotRunning { .. } => (FailureKind::NotRunning, None),
+            ClientError::Discovery(_) => (FailureKind::NoAddress, None),
             ClientError::Connect { .. } | ClientError::Unavailable { .. } => {
                 (FailureKind::Unavailable, None)
             }
@@ -380,6 +385,30 @@ impl From<ClientError> for Failure {
             message,
             current: None,
             audio: None,
+        }
+    }
+}
+
+/// Why the address is unknown and what to correct, in the interface language.
+fn no_address(error: &DiscoveryError) -> String {
+    match error {
+        DiscoveryError::NotConfigured => tr!(
+            "{} is not set in the environment. Open the app from your desktop session, or set {} to the path of the service socket.",
+            RUNTIME_DIR_ENV,
+            SOCKET_ENV
+        ),
+        DiscoveryError::NotAbsolute { what, path } => {
+            tr!("{} must be an absolute path: {}", what, path.display())
+        }
+        DiscoveryError::NotPrivate { path } => tr!(
+            "The folder {} must belong to you and be closed to other users (mode 0700).",
+            path.display()
+        ),
+        DiscoveryError::Io { path, source, .. } => {
+            tr!("Could not check the folder {}: {}", path.display(), source)
+        }
+        DiscoveryError::Unsupported { os } => {
+            tr!("The wallpaper service is not supported on {} yet.", os)
         }
     }
 }
@@ -470,8 +499,9 @@ struct Shared {
     queues: Mutex<Queues>,
     commands_ready: Condvar,
     reads_ready: Condvar,
-    /// Wakes the watcher early (stop or reconnect request).
-    nudge: (Mutex<bool>, Condvar),
+    /// Ends the watcher's wait: a stop, a reconnect request or a command that
+    /// found nobody.
+    waker: Waker,
     closer: Mutex<Option<SubscriptionCloser>>,
     next_ticket: AtomicU64,
 }
@@ -497,7 +527,7 @@ impl ManagerLink {
     ///
     /// # Errors
     ///
-    /// If a thread cannot be spawned.
+    /// If a thread cannot be spawned or no descriptors are left.
     pub fn start(
         socket: Option<PathBuf>,
         client_name: &str,
@@ -514,7 +544,7 @@ impl ManagerLink {
             queues: Mutex::new(Queues::default()),
             commands_ready: Condvar::new(),
             reads_ready: Condvar::new(),
-            nudge: (Mutex::new(false), Condvar::new()),
+            waker: Waker::new()?,
             closer: Mutex::new(None),
             next_ticket: AtomicU64::new(1),
         });
@@ -690,7 +720,7 @@ impl ManagerLink {
 
     /// Asks the watcher to reconnect now instead of waiting out its pause.
     pub fn reconnect_now(&self) {
-        self.shared.nudge();
+        self.shared.waker.wake();
     }
 }
 
@@ -708,7 +738,7 @@ impl Drop for ManagerLink {
         }
         self.shared.commands_ready.notify_all();
         self.shared.reads_ready.notify_all();
-        self.shared.nudge();
+        self.shared.waker.wake();
     }
 }
 
@@ -738,24 +768,16 @@ impl Shared {
         Client::new(socket, ClientOptions::new(self.client_name.as_str()))
     }
 
+    /// The watcher's client. [`watcher`] itself waits for a missing socket, so
+    /// the window hears of the absence at once.
+    fn watching_client_at(&self, socket: PathBuf) -> Client {
+        let mut options = ClientOptions::new(self.client_name.as_str());
+        options.retry_missing = false;
+        Client::new(socket, options)
+    }
+
     fn client(&self) -> Result<Client, ClientError> {
         Ok(self.client_at(self.discover_socket()?))
-    }
-
-    fn nudge(&self) {
-        let (flag, wake) = &self.nudge;
-        *flag.lock().expect("nudge lock poisoned") = true;
-        wake.notify_all();
-    }
-
-    /// Sleeps up to `pause`; returns early on [`Shared::nudge`].
-    fn pause(&self, pause: Duration) {
-        let (flag, wake) = &self.nudge;
-        let guard = flag.lock().expect("nudge lock poisoned");
-        let (mut guard, _) = wake
-            .wait_timeout_while(guard, pause, |nudged| !*nudged && !self.stopped())
-            .expect("nudge lock poisoned");
-        *guard = false;
     }
 }
 
@@ -769,7 +791,7 @@ fn pin_failure(socket: &Path, reason: &str) -> Failure {
         kind: FailureKind::Unavailable,
         code: None,
         rejection: None,
-        message: crate::tr!("could not pin the wallpaper service socket: {}", reason),
+        message: tr!("could not pin the wallpaper service socket: {}", reason),
         current: None,
         audio: None,
     }
@@ -780,7 +802,7 @@ fn connection_closed() -> Failure {
         kind: FailureKind::Unavailable,
         code: None,
         rejection: None,
-        message: crate::tr!("the wallpaper service closed the connection").into(),
+        message: tr!("the wallpaper service closed the connection").into(),
         current: None,
         audio: None,
     }
@@ -790,7 +812,12 @@ fn watcher(shared: &Shared) {
     let mut pause = FIRST_RECONNECT_PAUSE;
     while !shared.stopped() {
         shared.emit(LinkEvent::Connecting);
-        let failure = watch_once(shared, &mut pause)
+        let socket = shared.discover_socket();
+        // Before the attempt: a socket that appears during it is not missed.
+        let watch = socket.as_deref().ok().map(SocketWatch::new);
+        let failure = socket
+            .map_err(Failure::from)
+            .and_then(|socket| watch_once(shared, &socket, &mut pause))
             .err()
             .unwrap_or_else(connection_closed);
         shared.generation.fetch_add(1, Ordering::AcqRel);
@@ -810,21 +837,29 @@ fn watcher(shared: &Shared) {
         if shared.stopped() {
             break;
         }
+        let absent = failure.kind == FailureKind::NotRunning;
         shared.emit(LinkEvent::Offline(failure));
-        shared.pause(pause);
-        pause = (pause * 2).min(MAX_RECONNECT_PAUSE);
+        match watch {
+            // Only a new socket ends the absence.
+            Some(watch) if absent => watch.wait(None, &shared.waker),
+            Some(watch) => watch.wait(Some(pause), &shared.waker),
+            None => shared.waker.wait(pause),
+        };
+        pause = if absent {
+            FIRST_RECONNECT_PAUSE
+        } else {
+            (pause * 2).min(MAX_RECONNECT_PAUSE)
+        };
     }
 }
 
 /// One connected period: returns when the subscription ends.
-fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), Failure> {
-    let socket = shared.discover_socket()?;
-    let endpoint = Endpoint::open(&socket);
-    let client = shared.client_at(
-        endpoint
-            .as_ref()
-            .map_or_else(|_| socket.clone(), |endpoint| endpoint.connect_to.clone()),
-    );
+fn watch_once(shared: &Shared, socket: &Path, pause: &mut Duration) -> Result<(), Failure> {
+    let endpoint = Endpoint::open(socket);
+    let mut client = shared.watching_client_at(socket.to_owned());
+    if let Ok(endpoint) = &endpoint {
+        client = client.through(&endpoint.connect_to);
+    }
     let hello = client.hello()?;
     if !REQUIRED_CAPABILITIES
         .iter()
@@ -832,13 +867,13 @@ fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), Failure> {
     {
         return Err(ClientError::UnsupportedProtocol { supported: None }.into());
     }
-    let endpoint = endpoint.map_err(|reason| pin_failure(&socket, &reason))?;
-    if !endpoint.is_at(&socket) {
+    let endpoint = endpoint.map_err(|reason| pin_failure(socket, &reason))?;
+    if !endpoint.is_at(socket) {
         return Err(connection_closed());
     }
     let outputs = client.request(Request::ListOutputs {});
     let subscription = client.subscribe()?;
-    if !endpoint.is_at(&socket) {
+    if !endpoint.is_at(socket) {
         return Err(connection_closed());
     }
     {
@@ -921,10 +956,13 @@ fn command_worker(shared: &Shared) {
         if let Err(failure) = &result
             && matches!(
                 failure.kind,
-                FailureKind::NotFound | FailureKind::Unavailable | FailureKind::TimedOut
+                FailureKind::NotRunning
+                    | FailureKind::NoAddress
+                    | FailureKind::Unavailable
+                    | FailureKind::TimedOut
             )
         {
-            shared.nudge();
+            shared.waker.wake();
         }
         shared.emit(LinkEvent::Done {
             ticket,
@@ -962,7 +1000,10 @@ fn execute_command(
         }
     };
     check_endpoint()?;
-    let exchange = shared.client_at(endpoint.connect_to.clone()).begin(request);
+    let exchange = shared
+        .client_at(socket.clone())
+        .through(&endpoint.connect_to)
+        .begin(request);
     match exchange.map_err(Failure::from)? {
         // A reply or refusal before any offer changed nothing; report it as is.
         Exchange::Done(reply) => Ok(reply),
@@ -1680,6 +1721,155 @@ mod tests {
         );
     }
 
+    /// The kind comes from the typed error alone: the same words in the
+    /// message of another failure do not make a service absent.
+    #[test]
+    fn the_window_tells_an_absent_service_from_a_lost_one() {
+        let absent = Failure::from(ClientError::NotRunning {
+            path: PathBuf::from("manager.sock"),
+            source: io::Error::from_raw_os_error(2),
+        });
+        assert_eq!(Offline::of(&absent), Offline::NotRunning);
+        let lost = Failure::from(ClientError::Unavailable {
+            attempts: 3,
+            budget: Duration::from_secs(2),
+            last: Box::new(ClientError::Frame(wlr_control::framing::FrameError::Io(
+                io::Error::from_raw_os_error(2),
+            ))),
+        });
+        assert_eq!(Offline::of(&lost), Offline::Lost);
+    }
+
+    /// Without an address nothing was lost and nothing is being reconnected:
+    /// the window names what to correct, in the interface language.
+    #[test]
+    fn an_unknown_address_is_neither_absent_nor_lost() {
+        use crate::i18n::{Language, translate_in};
+
+        let folder = PathBuf::from("/run/user/1/wallarium");
+        let errors = [
+            (DiscoveryError::NotConfigured, RUNTIME_DIR_ENV),
+            (
+                DiscoveryError::NotAbsolute {
+                    what: SOCKET_ENV,
+                    path: "manager.sock".into(),
+                },
+                SOCKET_ENV,
+            ),
+            (
+                DiscoveryError::NotPrivate {
+                    path: folder.clone(),
+                },
+                "/run/user/1/wallarium",
+            ),
+            (
+                DiscoveryError::Io {
+                    action: "checking",
+                    path: folder,
+                    source: io::Error::from(io::ErrorKind::PermissionDenied),
+                },
+                "/run/user/1/wallarium",
+            ),
+            (DiscoveryError::Unsupported { os: "plan9" }, "plan9"),
+        ];
+        for (error, named) in errors {
+            let failure = Failure::from(ClientError::Discovery(error));
+            assert_eq!(Offline::of(&failure), Offline::NoAddress, "{failure:?}");
+            assert_eq!(Offline::of(&failure).code(), 4);
+            assert!(failure.message.contains(named), "{failure:?}");
+        }
+        let banner = "Cannot determine the address of the wallpaper service.";
+        assert!(
+            include_str!("../ui/app.slint")
+                .contains(&format!("Backend.offline-kind == 4 ? @tr(\"{banner}\")"))
+        );
+        assert_eq!(
+            translate_in(Language::Russian, banner),
+            "Не удаётся определить адрес службы обоев."
+        );
+    }
+
+    /// The first attempt already tells that nobody is there; only the
+    /// watcher's own loop waits for the service.
+    #[test]
+    fn an_absent_service_is_reported_from_the_first_attempt() {
+        let dir = TempDir::new();
+        let (tx, events) = mpsc::channel();
+        let _link = ManagerLink::start(
+            Some(dir.path().join("manager.sock")),
+            "test/1",
+            move |event| {
+                let _ = tx.send((Instant::now(), event));
+            },
+        )
+        .unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (began, connecting) = next();
+        assert!(matches!(connecting, LinkEvent::Connecting));
+        let (reported, offline) = next();
+        assert!(
+            matches!(&offline, LinkEvent::Offline(failure)
+                if Offline::of(failure) == Offline::NotRunning),
+            "{offline:?}"
+        );
+        // The client's own retries take 1.27 s.
+        let waited = reported - began;
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+    }
+
+    /// While no service runs nothing is tried again and again; once it starts,
+    /// however late, the link connects at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_service_started_late_is_reached_without_a_pause() {
+        let dir = TempDir::new();
+        let directory = dir.path().join("wallarium");
+        let socket = directory.join("manager.sock");
+        let (tx, events) = mpsc::channel();
+        let _link = ManagerLink::start(Some(socket.clone()), "test/1", move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        let next = || events.recv_timeout(WAIT).unwrap();
+        assert!(matches!(next(), LinkEvent::Connecting));
+        assert!(matches!(next(), LinkEvent::Offline(_)));
+        let quiet = events.recv_timeout(Duration::from_millis(1500));
+        assert!(quiet.is_err(), "tried again without a reason: {quiet:?}");
+
+        std::fs::create_dir(&directory).unwrap();
+        let began = Instant::now();
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _peer = handshake(&listener);
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// What a crashed service left is named by its path, not by the descriptor
+    /// that pins it.
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_socket_is_named_by_its_path() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        drop(UnixListener::bind(&socket).unwrap());
+        let (tx, events) = mpsc::channel();
+        let _link = ManagerLink::start(Some(socket.clone()), "test/1", move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            LinkEvent::Connecting
+        ));
+        let LinkEvent::Offline(failure) = events.recv_timeout(WAIT).unwrap() else {
+            panic!("nobody listens");
+        };
+        assert_eq!(failure.kind, FailureKind::NotRunning);
+        let path = format!("{socket:?}");
+        assert!(failure.message.contains(&path), "{}", failure.message);
+    }
+
     #[test]
     fn only_a_client_timeout_maps_to_timed_out() {
         let wait = Duration::from_secs(10);
@@ -1689,7 +1879,7 @@ mod tests {
 
         let connect = Failure::from(ClientError::Connect {
             path: PathBuf::from("manager.sock"),
-            source: io::Error::from(io::ErrorKind::ConnectionRefused),
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
         });
         assert_eq!(connect.kind, FailureKind::Unavailable);
 

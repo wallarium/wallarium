@@ -71,12 +71,41 @@ fn relative_and_non_private_locations_are_refused() {
         discover_from(Some(open.path()), None, None),
         Err(DiscoveryError::NotPrivate { .. })
     ));
-    // Runtime directory without the link directory: a clear I/O error, no fallback.
     let runtime = TempDir::new();
+    let directory = runtime.path().join(RUNTIME_DIR_NAME);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(
         discover_from(None, None, os(runtime.path())),
-        Err(DiscoveryError::Io { .. })
+        Err(DiscoveryError::NotPrivate { .. })
     ));
+}
+
+/// The address is known before the manager's first start and stays the same
+/// after it, so a client can wait for the socket there.
+#[test]
+fn the_address_is_known_before_the_first_start() {
+    let root = TempDir::new();
+    let state = root.path().join("store");
+    let before_link = discover_from(None, None, os(root.path())).unwrap();
+    let before_state = discover_from(Some(&state), None, None).unwrap();
+    assert_eq!(before_link.source(), Source::RuntimeLink);
+    assert_eq!(before_link.path(), runtime_link(root.path()));
+    assert_eq!(before_state.path(), state.join("manager.sock"));
+
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let _listener = UnixListener::bind(before_state.path()).unwrap();
+    publish_runtime_link(root.path(), before_state.path()).unwrap();
+    assert_eq!(
+        discover_from(None, None, os(root.path())).unwrap(),
+        before_link
+    );
+    assert_eq!(
+        discover_from(Some(&state), None, None).unwrap(),
+        before_state
+    );
+    assert!(std::os::unix::net::UnixStream::connect(before_link.path()).is_ok());
 }
 
 #[test]

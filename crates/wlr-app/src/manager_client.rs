@@ -1,6 +1,10 @@
 //! The manager CLI speaks the control protocol through `wlr_control::client`.
 //! A successful hello is required before any command. `quiesce` pins the
 //! manager before hello and succeeds only after that process exits.
+//!
+//! Commands find the manager through [`wlr_control::discovery`], like every
+//! other client; only `quiesce`, which the service calls on itself, is always
+//! given its state directory.
 
 use std::{
     path::Path,
@@ -11,25 +15,28 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use wlr_control::{
     client::{Client, ClientError, ClientOptions},
+    discovery::{self, Endpoint, SOCKET_ENV, Source},
     protocol::{
         DesiredConfig, DesktopMode, ErrorBody, OutputSet, Reply, Request, parse_manager_settings,
     },
 };
 
-use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET, check_directory};
+use wlr_host_env::ServiceStart;
+
+use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET};
 
 const CLIENT_NAME: &str = concat!("wallarium-cli/", env!("CARGO_PKG_VERSION"));
+const INSTALL_GUIDE: &str = "https://github.com/wallarium/wallarium/blob/main/docs/user/install.md";
 const PROTOCOL_MISMATCH: &str = "manager is running a different control protocol version. Restart the service with the matching version";
 
 /// Sends the CLI request `cli` (`command`, `outputs`, `config`, validated by
 /// `manager_runtime::cli`) as a control command, printing the result as JSON on
 /// stdout. A refusal is printed as `{"ok":false,"code":…,"error":…}` and
-/// fails the command.
-pub(super) fn run(directory: &Path, cli: &Value) -> Result<()> {
-    let client = Client::new(
-        directory.join("manager.sock"),
-        ClientOptions::new(CLIENT_NAME),
-    );
+/// fails the command. `state_dir` names one manager; without it the command
+/// goes to the one [`discovery::discover`] finds.
+pub(super) fn run(state_dir: Option<&Path>, cli: &Value) -> Result<()> {
+    let endpoint = discovery::discover(state_dir)?;
+    let client = Client::new(endpoint.path(), ClientOptions::new(CLIENT_NAME));
     let request = match request_from_cli(cli)? {
         Some(request) => request,
         // `set-settings` with single settings: the others as status reports
@@ -38,7 +45,7 @@ pub(super) fn run(directory: &Path, cli: &Value) -> Result<()> {
             let manager = match client.request(Request::Status {}) {
                 Ok(Reply::Status(status)) => status.settings,
                 Ok(other) => bail!("status answered {other:?}"),
-                Err(error) => return answer(Err(error)),
+                Err(error) => return answer(Err(error), &endpoint),
             };
             let mut section = serde_json::to_value(manager)?;
             merge(&mut section, &cli["change"]);
@@ -47,7 +54,7 @@ pub(super) fn run(directory: &Path, cli: &Value) -> Result<()> {
             }
         }
     };
-    answer(client.request(request))
+    answer(client.request(request), &endpoint)
 }
 
 /// Writes the keys of `change` into `section`, section by section.
@@ -62,8 +69,8 @@ fn merge(section: &mut Value, change: &Value) {
     }
 }
 
-/// Prints the reply to a CLI request or reports the failure.
-fn answer(reply: Result<Reply, ClientError>) -> Result<()> {
+/// Prints the reply to a CLI request to `endpoint` or reports the failure.
+fn answer(reply: Result<Reply, ClientError>, endpoint: &Endpoint) -> Result<()> {
     match reply {
         Ok(reply) => {
             println!("{}", serde_json::to_string_pretty(&reply)?);
@@ -71,10 +78,47 @@ fn answer(reply: Result<Reply, ClientError>) -> Result<()> {
         }
         Err(ClientError::Refused(error)) => refused(&error, false),
         Err(ClientError::FailedAfterAccept(error)) => refused(&error, true),
+        Err(error @ ClientError::NotRunning { .. }) => Err(error).context(not_running(endpoint)),
         Err(error) => {
             let context = request_error_context(&error, "manager request failed");
             Err(error).context(context)
         }
+    }
+}
+
+/// What to do when no manager answers at `endpoint`. Only the runtime link
+/// speaks for the service of this session; an explicit address is named, since
+/// it is what may be wrong. The link belongs to the first live manager and
+/// another one does not take it over (decision
+/// `protocol/no-hijack-live-manager`), so a missing link does not prove that
+/// no manager runs.
+fn not_running(endpoint: &Endpoint) -> String {
+    let socket = endpoint.path().display();
+    match endpoint.source() {
+        Source::RuntimeLink => format!(
+            "the wallpaper service is not running{}\n\
+             If a service still runs with a state directory of its own, name it with --state-dir",
+            match ServiceStart::of_this_host() {
+                ServiceStart::Command(command) => format!(". Start it with: {command}"),
+                ServiceStart::NotInstalled => format!(
+                    ": Wallarium is not installed as a service here. How to install it: {INSTALL_GUIDE}"
+                ),
+                ServiceStart::Unknown(error) => format!(
+                    ". How to start it is unknown, the installation file cannot be used: {error}"
+                ),
+            }
+        ),
+        Source::StateDir => format!(
+            "no wallpaper service runs with --state-dir {}",
+            endpoint
+                .path()
+                .parent()
+                .unwrap_or(endpoint.path())
+                .display()
+        ),
+        Source::Environment => format!(
+            "no wallpaper service answers at ${SOCKET_ENV} ({socket}); unset it to reach the service of this session"
+        ),
     }
 }
 
@@ -106,11 +150,10 @@ pub(super) fn quiesce_with_deadline(
     deadline: Instant,
     hello_wait: Duration,
 ) -> Result<()> {
-    check_directory(directory)?;
     let mut options = ClientOptions::new(CLIENT_NAME);
     options.retry_budget = CLIENT_RETRY_BUDGET;
     options.reply_wait = hello_wait;
-    let client = Client::new(directory.join("manager.sock"), options);
+    let client = Client::discover(Some(directory), options)?;
     match client.quiesce(deadline) {
         Ok(done) => {
             println!(
@@ -292,14 +335,8 @@ mod tests {
     /// failure without repeating the command.
     #[test]
     fn undecodable_reply_after_the_request_fails_without_retry() {
-        let directory = std::env::temp_dir().join(format!(
-            "wlr-app-manager-client-{}-{:?}",
-            std::process::id(),
-            thread::current().id()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = directory("undecodable");
         let socket = directory.join("manager.sock");
-        let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
@@ -342,7 +379,7 @@ mod tests {
                     .unwrap();
             }
         });
-        let result = run(&directory, &json!({"command":"pause"}));
+        let result = run(Some(&directory), &json!({"command":"pause"}));
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&directory);
         assert!(result.is_err(), "an undecodable reply is a failure");
@@ -609,7 +646,7 @@ mod tests {
         for (index, (cli, expected)) in cases.into_iter().enumerate() {
             let directory = directory(&format!("forms-{index}"));
             let manager = fake_manager(&directory, vec![refused]);
-            let result = run(&directory, &cli);
+            let result = run(Some(&directory), &cli);
             let requests = manager.join().unwrap();
             let _ = std::fs::remove_dir_all(&directory);
             assert!(result.is_err(), "the fake manager refuses: {cli}");
@@ -632,7 +669,7 @@ mod tests {
         let directory = directory("shared-processes");
         let manager = fake_manager(&directory, vec![status, refused]);
         let result = run(
-            &directory,
+            Some(&directory),
             &json!({"command":"set-settings","outputs":null,
                 "change":{"shared_processes":false,"recent":{"keep":12}}}),
         );

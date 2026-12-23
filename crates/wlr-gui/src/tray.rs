@@ -13,6 +13,7 @@ use crate::{
         compat::needs_browser_package,
         project::{ProjectType, read_project},
     },
+    link::Offline,
     model::Activity,
     problem, tr,
 };
@@ -21,8 +22,8 @@ use std::path::Path;
 /// Overall state behind the tray icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mood {
-    /// The manager is not reachable.
-    Offline,
+    /// The manager is not reachable, and why.
+    Offline(Offline),
     /// Connected; no wallpaper is showing.
     Idle,
     /// At least one wallpaper is showing.
@@ -31,6 +32,13 @@ pub enum Mood {
     Paused,
     /// Some output failed or needs recovery.
     Error,
+}
+
+impl Mood {
+    /// Whether the manager is not reachable, whatever the reason.
+    pub fn is_offline(self) -> bool {
+        matches!(self, Self::Offline(_))
+    }
 }
 
 /// Tray summary derived from the manager status.
@@ -44,9 +52,6 @@ pub struct Summary {
     pub failures: Vec<(String, String)>,
     /// Monitors whose wallpaper the manager is restarting (`transition`).
     pub reconfiguring: Vec<String>,
-    /// Offline because the manager speaks another protocol version: it runs,
-    /// the app must be restarted after the update.
-    pub other_version: bool,
 }
 
 /// What a tray menu item does.
@@ -110,32 +115,18 @@ pub enum MenuEntry {
 }
 
 impl Summary {
-    /// The summary while the manager cannot be reached.
+    /// The summary while no manager runs, also until the first answer.
     pub fn offline() -> Self {
+        Self::offline_of(Offline::NotRunning)
+    }
+
+    /// The summary of a connection failure.
+    pub fn offline_of(offline: Offline) -> Self {
         Self {
-            mood: Mood::Offline,
+            mood: Mood::Offline(offline),
             activity: Activity::default(),
             failures: Vec::new(),
             reconfiguring: Vec::new(),
-            other_version: false,
-        }
-    }
-
-    /// The summary of a connection failure: «not running», or for a manager
-    /// of another protocol version «another version», like the window.
-    pub fn offline_of(offline: crate::link::Offline) -> Self {
-        Self {
-            other_version: offline == crate::link::Offline::OtherVersion,
-            ..Self::offline()
-        }
-    }
-
-    /// What the tray says while offline.
-    fn offline_text(&self) -> &'static str {
-        if self.other_version {
-            Text::OtherVersion.get()
-        } else {
-            Text::Offline.get()
         }
     }
 
@@ -207,13 +198,12 @@ impl Summary {
             activity,
             failures,
             reconfiguring,
-            other_version: false,
         }
     }
 
     /// Whether the manager is restarting a wallpaper: the icon shows it.
     pub fn is_reconfiguring(&self) -> bool {
-        self.mood != Mood::Offline && !self.reconfiguring.is_empty()
+        !self.mood.is_offline() && !self.reconfiguring.is_empty()
     }
 
     /// Whether every output that could show is paused manually.
@@ -225,9 +215,9 @@ impl Summary {
     pub fn description(&self) -> String {
         let mut lines = vec![self.mood_description()];
         let waiting = &self.activity.waiting;
-        if self.mood != Mood::Offline && !waiting.is_empty() && !lines[0].is_empty() {
+        if !self.mood.is_offline() && !waiting.is_empty() && !lines[0].is_empty() {
             lines.push(tr!("Waiting for monitor: {}", waiting.join(", ")));
-        } else if self.mood != Mood::Offline && !waiting.is_empty() {
+        } else if !self.mood.is_offline() && !waiting.is_empty() {
             lines[0] = tr!("Waiting for monitor: {}", waiting.join(", "));
         }
         if self.is_reconfiguring() {
@@ -240,7 +230,7 @@ impl Summary {
     fn mood_description(&self) -> String {
         let activity = &self.activity;
         match self.mood {
-            Mood::Offline => self.offline_text().to_owned(),
+            Mood::Offline(offline) => Text::of_offline(offline).get().to_owned(),
             Mood::Idle if activity.assigned == 0 => Text::NoWallpaper.get().to_owned(),
             Mood::Idle if activity.starting > 0 => Text::Starting.get().to_owned(),
             Mood::Idle if activity.live() > 0 && !activity.can_pause() => String::new(),
@@ -274,8 +264,8 @@ impl Summary {
         if self.is_reconfiguring() {
             menu.push(MenuEntry::Note(Text::ReconfiguringNote.get()));
         }
-        if self.mood == Mood::Offline {
-            menu.push(MenuEntry::Note(self.offline_text()));
+        if let Mood::Offline(offline) = self.mood {
+            menu.push(MenuEntry::Note(Text::of_offline(offline).get()));
         } else if activity.assigned == 0 {
             menu.push(MenuEntry::Note(Text::NoWallpaper.get()));
         } else {
@@ -307,8 +297,9 @@ impl Summary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs, reason = "each variant is named after its text")]
 pub enum Text {
-    /// Offline: the manager speaks another protocol version.
+    Lost,
     OtherVersion,
+    NoAddress,
     Title,
     OpenPicker,
     Settings,
@@ -328,6 +319,16 @@ pub enum Text {
 }
 
 impl Text {
+    /// Why there is nothing to control, like the window's banner.
+    pub fn of_offline(offline: Offline) -> Self {
+        match offline {
+            Offline::NotRunning => Self::Offline,
+            Offline::Lost => Self::Lost,
+            Offline::OtherVersion => Self::OtherVersion,
+            Offline::NoAddress => Self::NoAddress,
+        }
+    }
+
     /// The text in the current language.
     pub fn get(self) -> &'static str {
         match self {
@@ -341,11 +342,13 @@ impl Text {
             Self::Stop => tr!("Stop wallpapers"),
             Self::Quit => tr!("Remove the tray icon"),
             Self::Offline => tr!("Wallpaper service not running"),
+            Self::Lost => tr!("No connection to the wallpaper service"),
             Self::OtherVersion => {
                 tr!(
                     "The app and wallpaper service versions do not match. Restart the app after updating."
                 )
             }
+            Self::NoAddress => tr!("Cannot determine the address of the wallpaper service."),
             Self::NoWallpaper => tr!("No wallpaper chosen"),
             Self::Stopped => tr!("Wallpapers stopped"),
             Self::Starting => tr!("Wallpapers starting"),
@@ -366,12 +369,20 @@ mod tests {
     /// version», like the window, not «not running».
     #[test]
     fn another_protocol_version_is_not_called_not_running() {
-        let summary = Summary::offline_of(crate::link::Offline::OtherVersion);
+        let summary = Summary::offline_of(Offline::OtherVersion);
         let tip = summary.description();
         assert!(tip.contains("versions do not match"), "{tip}");
         assert!(!tip.contains("not running"), "{tip}");
-        let plain = Summary::offline_of(crate::link::Offline::NotRunning);
+        let plain = Summary::offline_of(Offline::NotRunning);
         assert!(plain.description().contains("not running"));
+        // A busy service runs.
+        let lost = Summary::offline_of(Offline::Lost).description();
+        assert_eq!(lost, "No connection to the wallpaper service");
+        let unknown = Summary::offline_of(Offline::NoAddress).description();
+        assert!(
+            unknown.contains("Cannot determine the address"),
+            "{unknown}"
+        );
     }
 
     fn output(name: &str, stage: Stage, manual: bool, assigned: bool) -> OutputStatus {

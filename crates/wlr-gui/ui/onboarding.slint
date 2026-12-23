@@ -93,17 +93,20 @@ export global LibraryText {
 }
 
 // The manager is not running: start the service when it is known, else how to start it.
+// Its address is unknown (offline-kind 4): what to correct; starting would not help.
 export component ManagerHelp inherits Callout {
     tone: 2;
-    title: @tr("Wallpaper service not running");
-    text: ServiceBackend.available
+    property <bool> no-address: Backend.offline-kind == 4;
+    title: no-address ? @tr("Cannot determine the address of the wallpaper service.") : @tr("Wallpaper service not running");
+    text: no-address ? Backend.offline-detail
+        : ServiceBackend.available
         ? @tr("Start the wallpaper service to show wallpapers. The window connects automatically.")
-        : @tr("The wallpaper service shows your wallpapers. Start it in a terminal with “wallarium manager serve” or install the engine with its service. The window connects automatically.");
+        : @tr("The wallpaper service shows your wallpapers. {} The window connects automatically.", ServiceBackend.start-help);
     HorizontalLayout {
         alignment: start;
         spacing: 8px;
         padding-top: 4px;
-        if ServiceBackend.available && ServiceBackend.state != 1 && ServiceBackend.state != 4: Button {
+        if !no-address && ServiceBackend.available && ServiceBackend.state != 1 && ServiceBackend.state != 4: Button {
             text: ServiceBackend.busy == 1 ? @tr("Starting the service…") : @tr("Start the service");
             variant: 0;
             compact: true;

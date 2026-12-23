@@ -497,20 +497,89 @@ fn subscription_closer_ends_iteration_from_another_thread() {
 }
 
 #[test]
-fn subscribe_through_begin_is_refused_and_missing_socket_is_unavailable() {
-    let dir = common::TempDir::new();
-    let mut options = options();
-    options.retry_budget = Duration::from_millis(50);
-    let client = Client::new(dir.path().join("manager.sock"), options);
+fn subscribe_through_begin_is_refused() {
+    let client = Client::new("/nonexistent/manager.sock", options());
     assert!(matches!(
         client.begin(Request::Subscribe {}),
         Err(ClientError::UseSubscribe)
     ));
-    match client.request(Request::Status {}).unwrap_err() {
-        ClientError::Unavailable { last, .. } => {
-            assert!(matches!(*last, ClientError::Connect { .. }), "{last:?}");
+}
+
+/// An absent manager has one typed error, whatever is left of its socket; a
+/// full backlog of a live one is not that.
+#[test]
+fn only_an_absent_manager_is_not_running() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = common::TempDir::new();
+    let mut options = options();
+    options.retry_budget = Duration::from_millis(50);
+    let missing = dir.path().join("missing/manager.sock");
+    let dead = dir.path().join("dead.sock");
+    drop(UnixListener::bind(&dead).unwrap());
+    let link = dir.path().join("link.sock");
+    std::os::unix::fs::symlink(dir.path().join("gone.sock"), &link).unwrap();
+    for socket in [missing, dead, link] {
+        let client = Client::new(&socket, options.clone());
+        for error in [
+            client.request(Request::Status {}).unwrap_err(),
+            client.subscribe().unwrap_err(),
+            client
+                .quiesce(std::time::Instant::now() + Duration::from_secs(5))
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, ClientError::NotRunning { path, .. } if *path == socket),
+                "{error:?}"
+            );
         }
-        other => panic!("{other:?}"),
+    }
+
+    // Told not to wait for it, the client answers from the first attempt.
+    let mut at_once = options.clone();
+    at_once.retry_missing = false;
+    at_once.first_retry_pause = Duration::from_secs(3600);
+    at_once.retry_budget = Duration::from_secs(7200);
+    assert!(matches!(
+        Client::new(dir.path().join("gone.sock"), at_once).hello(),
+        Err(ClientError::NotRunning { .. })
+    ));
+
+    // A socket that refuses may be about to listen: that is waited for.
+    {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, listen, socket};
+        let path = dir.path().join("starting.sock");
+        let starting = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        bind(&starting, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        let mut patient = options.clone();
+        patient.retry_missing = false;
+        patient.retry_budget = Duration::from_secs(10);
+        let client = Client::new(&path, patient);
+        let attempt = std::thread::spawn(move || client.hello());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!attempt.is_finished(), "refused, not absent");
+        listen(&starting, 1).unwrap();
+        let (peer, _) = UnixListener::from(starting).accept().unwrap();
+        // Connected; it goes away without an answer.
+        std::fs::remove_file(&path).unwrap();
+        drop(peer);
+        assert!(attempt.join().unwrap().is_err());
+    }
+
+    // Linux refuses a connection over the backlog with EAGAIN.
+    if cfg!(target_os = "linux") {
+        let busy = dir.path().join("busy.sock");
+        let listener = UnixListener::bind(&busy).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        let _waiting = UnixStream::connect(&busy).unwrap();
+        let error = Client::new(&busy, options)
+            .request(Request::Status {})
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::Unavailable { last, .. }
+                if matches!(**last, ClientError::Connect { .. })),
+            "{error:?}"
+        );
     }
 }
 

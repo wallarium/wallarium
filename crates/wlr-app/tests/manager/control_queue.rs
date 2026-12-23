@@ -392,22 +392,16 @@ fn cli_retries_until_the_socket_appears() {
 }
 
 #[test]
-fn missing_socket_ends_with_unavailable_error_and_original_cause() {
+fn missing_socket_ends_with_not_running_and_original_cause() {
     let dir = Dir::new();
     let error = client(&dir.socket(), Duration::from_millis(50))
         .request(pause(1))
         .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("manager is busy or not responding"),
+        matches!(&error, ClientError::NotRunning { path, source }
+            if *path == dir.socket() && source.kind() == std::io::ErrorKind::NotFound),
         "{error:?}"
     );
-    let ClientError::Unavailable { last, .. } = error else {
-        panic!("expected exhausted connection retries, got {error:?}");
-    };
-    assert!(matches!(*last, ClientError::Connect { path, source }
-        if path == dir.socket() && source.kind() == std::io::ErrorKind::NotFound));
 }
 
 /// Accept a connection through hello and read the request for a scripted reply.

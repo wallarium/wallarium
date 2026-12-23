@@ -11,6 +11,10 @@
 //! On Windows the private-directory check and the link are not implemented and
 //! fail with [`DiscoveryError::Unsupported`].
 //!
+//! The address does not depend on a manager having run: a client may take it
+//! before the first start and wait for the socket there. Whether a manager
+//! answers is learned by connecting ([`crate::client::ClientError::NotRunning`]).
+//!
 //! The link does not weaken access control: both sides check the peer UID on
 //! every connection.
 
@@ -82,7 +86,7 @@ impl Endpoint {
 pub enum DiscoveryError {
     /// No source is configured.
     #[error(
-        "manager socket not found: no --state-dir, ${SOCKET_ENV} or ${RUNTIME_DIR_ENV} is set; start 'manager serve' or pass --state-dir"
+        "cannot tell where the manager socket is: ${RUNTIME_DIR_ENV} is not set. Set it, or name the manager with --state-dir or ${SOCKET_ENV}"
     )]
     NotConfigured,
     /// A configured path is relative.
@@ -134,14 +138,15 @@ pub fn discover(state_dir: Option<&Path>) -> Result<Endpoint, DiscoveryError> {
 /// Locates the socket from explicit inputs; empty environment values count as unset.
 ///
 /// The state directory and the link directory must be private and owned by
-/// this user. The socket itself is not opened.
+/// this user once they exist; before the manager's first start they need not.
+/// The socket itself is not opened.
 ///
 /// # Errors
 ///
 /// [`DiscoveryError::NotConfigured`] when no source is set,
 /// [`DiscoveryError::NotAbsolute`] for a relative path, and
-/// [`DiscoveryError::NotPrivate`] or [`DiscoveryError::Io`] when a directory
-/// check fails.
+/// [`DiscoveryError::NotPrivate`] or [`DiscoveryError::Io`] when the check of
+/// an existing directory fails.
 pub fn discover_from(
     state_dir: Option<&Path>,
     socket_env: Option<OsString>,
@@ -149,7 +154,7 @@ pub fn discover_from(
 ) -> Result<Endpoint, DiscoveryError> {
     if let Some(directory) = state_dir {
         absolute("--state-dir", directory)?;
-        check_private_dir(directory)?;
+        check_private_dir_if_present(directory)?;
         return Ok(Endpoint {
             path: directory.join(SOCKET_FILE_NAME),
             source: Source::StateDir,
@@ -167,7 +172,7 @@ pub fn discover_from(
         let runtime = PathBuf::from(runtime);
         absolute(RUNTIME_DIR_ENV, &runtime)?;
         let directory = runtime.join(RUNTIME_DIR_NAME);
-        check_private_dir(&directory)?;
+        check_private_dir_if_present(&directory)?;
         return Ok(Endpoint {
             path: directory.join(SOCKET_FILE_NAME),
             source: Source::RuntimeLink,
@@ -296,6 +301,17 @@ fn absolute(what: &'static str, path: &Path) -> Result<(), DiscoveryError> {
             what,
             path: path.to_owned(),
         })
+    }
+}
+
+/// [`check_private_dir`] for a client: the manager creates the directory, so a
+/// missing one only means that none has started yet.
+fn check_private_dir_if_present(path: &Path) -> Result<(), DiscoveryError> {
+    match check_private_dir(path) {
+        Err(DiscoveryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(())
+        }
+        checked => checked,
     }
 }
 
