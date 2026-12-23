@@ -20,7 +20,7 @@ fn near(actual: [f64; 2], expected: [f64; 2], tolerance: f64) {
 fn pixels(state: &CameraState, width: u32, depth: [f32; 2]) -> [f64; 2] {
     state
         .offset()
-        .origin_delta(width, depth)
+        .origin_delta(width, [0.0; 2], depth)
         .expect("bounded first-party upload")
         .map(f64::from)
 }
@@ -138,8 +138,6 @@ fn neutral_pause_reanchor_seek_and_retained_resize_state_have_explicit_lifetimes
     near(state.offset().components(), [0.04, 0.02], 1e-15);
     let backwards = state.advanced(Duration::from_secs(5), None).unwrap();
     assert_eq!(backwards.offset().components(), [0.0; 2]);
-    state.reset(Duration::from_secs(9));
-    assert_eq!(state.offset().components(), [0.0; 2]);
     assert_eq!(
         CameraState::new(state.config).offset().components(),
         [0.0; 2]
@@ -184,23 +182,33 @@ fn validation_and_layer_failure_cannot_commit_a_proposed_state() {
         .advanced(Duration::from_secs(1), sample([1.0, 0.0]))
         .unwrap();
     assert_eq!(
-        candidate.offset().origin_delta(0, [1.0; 2]),
+        candidate.offset().origin_delta(0, [0.0; 2], [1.0; 2]),
         Err(CameraError::SceneWidth)
     );
     assert_eq!(
-        candidate.offset().origin_delta(100, [f32::NAN, 0.0]),
+        candidate
+            .offset()
+            .origin_delta(100, [0.0; 2], [f32::NAN, 0.0]),
         Err(CameraError::Depth)
     );
     assert_eq!(
-        candidate.offset().origin_delta(100, [65.0, 0.0]),
+        candidate.offset().origin_delta(100, [0.0; 2], [65.0, 0.0]),
         Err(CameraError::Depth)
     );
     assert_eq!(
-        CameraOffset([f64::MAX, 0.0]).origin_delta(100, [1.0; 2]),
+        CameraOffset {
+            pointer: [f64::MAX, 0.0],
+            amount: 1.0,
+        }
+        .origin_delta(100, [0.0; 2], [1.0; 2]),
         Err(CameraError::Offset)
     );
     assert_eq!(
-        CameraOffset([1e38, 0.0]).origin_delta(100, [1.0; 2]),
+        CameraOffset {
+            pointer: [1e38, 0.0],
+            amount: 1.0,
+        }
+        .origin_delta(100, [0.0; 2], [1.0; 2]),
         Err(CameraError::Offset)
     );
     // A caller rejected one layer, so it does not install candidate. Both the
@@ -301,9 +309,6 @@ fn parallax_position_follows_the_unscaled_pointer_with_the_camera_delay() {
     near(back.parallax_position().map(f64::from), [0.75, 0.75], 1e-6);
     let seek = back.advanced(Duration::from_secs(1), point).unwrap();
     assert_eq!(seek.parallax_position(), [0.5, 0.5]);
-    let mut reset = settled;
-    reset.reset(Duration::from_secs(70));
-    assert_eq!(reset.parallax_position(), [0.5, 0.5]);
     // Delay zero reaches the pointer on the first positive interval.
     let immediate = CameraState::new(CameraConfig::new(0.0, 0.0, 0.0).unwrap())
         .advanced(Duration::ZERO, sample([0.25, 1.0]))
@@ -315,4 +320,30 @@ fn parallax_position_follows_the_unscaled_pointer_with_the_camera_delay() {
         [0.25, 0.0],
         1e-6,
     );
+}
+
+/// The clock of 2866203962: depth 1, amount 0.5, 590 right of and 140 below the
+/// centre of a 3840x2160 scene. The original engine shows it further out by
+/// half that distance while the pointer rests in the middle.
+#[test]
+fn an_off_centre_layer_is_displaced_by_its_position_while_the_pointer_rests() {
+    let resting = CameraState::new(CameraConfig::new(0.5, 0.0, 0.1).unwrap());
+    let delta = |state: &CameraState, from_centre, depth| {
+        state
+            .offset()
+            .origin_delta(3840, from_centre, depth)
+            .unwrap()
+    };
+    assert_eq!(delta(&resting, [590.0, -140.0], [1.0; 2]), [295.0, -70.0]);
+    assert_eq!(delta(&resting, [590.0, -140.0], [-0.5, 0.0]), [-147.5, 0.0]);
+    assert_eq!(delta(&resting, [0.0; 2], [1.0; 2]), [0.0; 2]);
+    // The pointer part is added on top of the position.
+    let moved = resting
+        .advanced(Duration::ZERO, None)
+        .unwrap()
+        .advanced(Duration::from_secs(1), sample([1.0, 0.5]))
+        .unwrap();
+    assert_eq!(delta(&moved, [590.0, -140.0], [1.0; 2]), [391.0, -70.0]);
+    let off = CameraState::new(CameraConfig::new(0.0, 0.0, 0.0).unwrap());
+    assert_eq!(delta(&off, [590.0, -140.0], [1.0; 2]), [0.0; 2]);
 }

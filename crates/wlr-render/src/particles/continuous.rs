@@ -1,7 +1,7 @@
 //! Deterministic numerical port policy: rational 120Hz source grid, never output frames.
 use super::*;
 use std::{collections::BTreeMap, sync::Mutex};
-use wlr_content::{ParticlePlacement, ParticleTurbulence};
+use wlr_content::{ParticleAudioResponse, ParticlePlacement, ParticleTurbulence, ParticleVortex};
 use wlr_cpu::frame_pool::{
     self, FramePool, PoolTiming, broadcast_chunks, chunk_ranges, take_chunk,
 };
@@ -309,6 +309,8 @@ struct Turbulence {
     // Deliberate f32 coefficient policy, reduced AFTER scale is included.
     spatial_coefficient: f32,
     time_coefficient: f32,
+    /// Audio response of the current frame, one without audio processing.
+    gain: f64,
 }
 impl Turbulence {
     fn new(settings: ParticleTurbulence, seed: u64) -> Self {
@@ -323,6 +325,7 @@ impl Turbulence {
             strength: 0.,
             spatial_coefficient,
             time_coefficient,
+            gain: silent_gain(settings.audio),
         };
         field.reseed(seed);
         field
@@ -335,6 +338,9 @@ impl Turbulence {
         self.strength = random.range(self.settings.speed);
     }
     fn acceleration(&self, position: [f64; 3], time: f64) -> [f64; 3] {
+        if self.gain == 0. {
+            return [0.; 3];
+        }
         // Port-local positions already include the established emitter Y flip.
         // The authored continuous recipe shifts X only; phase zero is NOT a line.
         let point: [f64; 3] = std::array::from_fn(|axis| {
@@ -353,9 +359,101 @@ impl Turbulence {
             return [0.; 3];
         }
         std::array::from_fn(|axis| {
-            curl[axis] / magnitude * f64::from(self.strength) * f64::from(self.settings.mask[axis])
+            curl[axis] / magnitude
+                * f64::from(self.strength)
+                * f64::from(self.settings.mask[axis])
+                * self.gain
         })
     }
+}
+
+/// Strength before the first spectrum: silence stops an audio-driven operator.
+fn silent_gain(audio: Option<ParticleAudioResponse>) -> f64 {
+    if audio.is_some() { 0. } else { 1. }
+}
+
+/// One `vortex` operator in simulation axes.
+#[derive(Debug)]
+struct Vortex {
+    settings: ParticleVortex,
+    center: [f64; 3],
+    axis: [f64; 3],
+    /// Turning sense of the simulation axes against the authored Y-up ones.
+    sense: f64,
+    gain: f64,
+}
+
+impl Vortex {
+    fn new(settings: ParticleVortex, placement: &ParticlePlacement) -> Self {
+        let mut vortex = Self {
+            settings,
+            center: [0.; 3],
+            axis: [0.; 3],
+            sense: 1.,
+            gain: silent_gain(settings.audio),
+        };
+        vortex.place(placement);
+        vortex
+    }
+
+    fn place(&mut self, placement: &ParticlePlacement) {
+        // Simulation positions mirror the authored Y.
+        let mirrored = |[x, y, z]: [f32; 3]| [f64::from(x), -f64::from(y), f64::from(z)];
+        self.center = mirrored(self.settings.center);
+        self.axis = mirrored(self.settings.axis);
+        self.sense = -1.;
+        if placement.worldspace {
+            let model = placement.model;
+            self.center = worldspace::point(model, self.center);
+            let axis = worldspace::vector(model, self.axis);
+            let length = dot(axis, axis).sqrt();
+            // A flattened basis has no axis left to turn about.
+            self.axis = axis.map(|v| if length > 0. { v / length } else { 0. });
+            let [x, y, z] = [0, 1, 2].map(|i| std::array::from_fn(|k| f64::from(model[i][k])));
+            self.sense = -dot(cross(x, y), z).signum();
+        }
+    }
+
+    fn add_acceleration(&self, position: [f64; 3], acceleration: &mut [f64; 3]) {
+        if self.gain == 0. {
+            return;
+        }
+        let mut radial: [f64; 3] = std::array::from_fn(|i| position[i] - self.center[i]);
+        if self.settings.infinite_axis {
+            let along = dot(radial, self.axis);
+            radial = std::array::from_fn(|i| radial[i] - self.axis[i] * along);
+        }
+        let tangent = cross(self.axis, radial);
+        let length = dot(tangent, tangent).sqrt();
+        if length <= 0.001 {
+            return;
+        }
+        let [inner, outer] = self.settings.distance.map(f64::from);
+        let [near, far] = self.settings.speed.map(f64::from);
+        let distance = dot(radial, radial).sqrt();
+        let speed = if distance <= inner {
+            near
+        } else if distance >= outer {
+            far
+        } else {
+            near + (far - near) * (distance - inner) / (outer - inner)
+        };
+        for (value, tangent) in acceleration.iter_mut().zip(tangent) {
+            *value += tangent / length * speed * self.sense * self.gain;
+        }
+    }
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 #[derive(Debug)]
@@ -370,7 +468,6 @@ struct Attraction {
 #[derive(Debug)]
 struct PointerForces {
     placement: ParticlePlacement,
-    perspective: bool,
     sample: Option<([f32; 2], [u32; 2])>,
     attractions: Vec<Attraction>,
     /// Length of the prefix applied before movement. Both groups keep file order.
@@ -414,7 +511,6 @@ impl PointerForces {
         }
         Ok(Self {
             placement: system.placement,
-            perspective: system.perspective,
             sample: None,
             attractions,
             before_movement_count,
@@ -446,12 +542,7 @@ impl PointerForces {
                 let [u, v] = pointer.map(f64::from);
                 let [x, y, z] = attraction.offset.map(f64::from);
                 let scene_point = [u * f64::from(size[0]) + x, v * f64::from(size[1]) + y, z];
-                let point = scene_point_to_simulation(
-                    &self.placement,
-                    self.perspective,
-                    scene_point,
-                    size,
-                )?;
+                let point = scene_point_to_simulation(&self.placement, scene_point, size)?;
                 let origin = attraction.origin.map(f64::from);
                 let origin = if self.placement.worldspace {
                     // The operator offset is local to the current emitter.
@@ -468,20 +559,13 @@ impl PointerForces {
 
 fn scene_point_to_simulation(
     placement: &ParticlePlacement,
-    perspective: bool,
     [x, y, z]: [f64; 3],
     size: [u32; 2],
 ) -> Option<[f64; 3]> {
     let [half_width, half_height] = size.map(|side| f64::from(side) * 0.5);
-    // The orthographic shader mirrors Y after applying the visible model, so
-    // undo the mirror before the inverse affine transform. The perspective
-    // shader uses the placed centre directly and keeps the established Y axis.
-    let y = if perspective {
-        half_height - y
-    } else {
-        y - half_height
-    };
-    let centered = [x - half_width, y, z];
+    // The shader mirrors Y after applying the visible model, so undo the
+    // mirror before the inverse affine transform.
+    let centered = [x - half_width, y - half_height, z];
     if placement.worldspace {
         // Worldspace births already store scene axes and draw with identity.
         Some(centered)
@@ -493,9 +577,12 @@ fn scene_point_to_simulation(
 /// Reservation for the continuous tracks and per-system pointer force state.
 pub(super) fn reservation(system: &ParticleSystem) -> Option<u64> {
     let attractions = system.control_points.attractions.len() as u64;
-    if system.turbulence.is_some() || attractions != 0 {
+    let vortices = system.control_points.vortices.len() as u64;
+    if system.turbulence.is_some() || attractions != 0 || vortices != 0 {
         let tracks = u64::from(system.max_count) * 256 + 1024;
-        tracks.checked_add(attractions.checked_mul(std::mem::size_of::<Attraction>() as u64)?)
+        tracks
+            .checked_add(attractions.checked_mul(std::mem::size_of::<Attraction>() as u64)?)?
+            .checked_add(vortices.checked_mul(std::mem::size_of::<Vortex>() as u64)?)
     } else {
         Some(0)
     }
@@ -505,6 +592,8 @@ pub(super) fn reservation(system: &ParticleSystem) -> Option<u64> {
 pub(super) struct Field {
     turbulence: Option<Turbulence>,
     pointer: Option<PointerForces>,
+    placement: ParticlePlacement,
+    vortices: Vec<Vortex>,
     cache: BTreeMap<u64, Track>,
     /// Snapshot counter that ages tracks for eviction.
     frame: u64,
@@ -528,6 +617,11 @@ impl Field {
         if system
             .turbulence
             .is_some_and(|settings| !settings.is_valid() || system.linear_drag < 0.)
+            || system
+                .control_points
+                .vortices
+                .iter()
+                .any(|vortex| !vortex.is_valid())
         {
             return Err(RenderError::Input(
                 "invalid bounded particle parameters".into(),
@@ -536,18 +630,30 @@ impl Field {
         let pointer = (!system.control_points.attractions.is_empty())
             .then(|| PointerForces::new(system))
             .transpose()?;
-        Ok((system.turbulence.is_some() || pointer.is_some())
-            .then(|| Self::new(system.turbulence, seed, pointer)))
+        let vortices: Vec<_> = system
+            .control_points
+            .vortices
+            .iter()
+            .map(|&settings| Vortex::new(settings, &system.placement))
+            .collect();
+        Ok(
+            (system.turbulence.is_some() || pointer.is_some() || !vortices.is_empty())
+                .then(|| Self::new(system.turbulence, seed, pointer, system.placement, vortices)),
+        )
     }
 
     fn new(
         settings: Option<ParticleTurbulence>,
         seed: u64,
         pointer: Option<PointerForces>,
+        placement: ParticlePlacement,
+        vortices: Vec<Vortex>,
     ) -> Self {
         Self {
             turbulence: settings.map(|settings| Turbulence::new(settings, seed)),
             pointer,
+            placement,
+            vortices,
             cache: BTreeMap::new(),
             frame: 0,
             parallelism: Parallelism::default(),
@@ -591,7 +697,7 @@ impl Field {
     /// Until the first pointer sample, retain the existing analytic path for
     /// systems that have no turbulence.
     pub fn is_active(&self) -> bool {
-        self.turbulence.is_some() || self.observed_pointer().is_some()
+        self.turbulence.is_some() || !self.vortices.is_empty() || self.observed_pointer().is_some()
     }
 
     fn observed_pointer(&self) -> Option<&PointerForces> {
@@ -600,7 +706,26 @@ impl Field {
             .filter(|pointer| pointer.sample.is_some())
     }
 
+    /// Samples audio-driven operators; their strength holds for the frame.
+    pub fn set_audio_spectrum(&mut self, spectrum: &[[f32; 16]; 2]) {
+        let gain = |audio: Option<ParticleAudioResponse>| {
+            audio.map_or(1., |audio| f64::from(audio.response(spectrum)))
+        };
+        if let Some(turbulence) = &mut self.turbulence {
+            turbulence.gain = gain(turbulence.settings.audio);
+        }
+        for vortex in &mut self.vortices {
+            vortex.gain = gain(vortex.settings.audio);
+        }
+    }
+
     pub fn set_model(&mut self, model: [[f32; 4]; 4]) {
+        if self.placement.model != model {
+            self.placement.model = model;
+            for vortex in &mut self.vortices {
+                vortex.place(&self.placement);
+            }
+        }
         if let Some(pointer) = &mut self.pointer
             && pointer.placement.model != model
         {
@@ -647,6 +772,9 @@ impl Field {
                 &mut acceleration,
             );
         }
+        for vortex in &self.vortices {
+            vortex.add_acceleration(position, &mut acceleration);
+        }
         acceleration
     }
 
@@ -683,9 +811,10 @@ impl Field {
     }
 
     fn step_work(&self) -> usize {
-        1 + self
-            .observed_pointer()
-            .map_or(0, |pointer| pointer.attractions.len())
+        1 + self.vortices.len()
+            + self
+                .observed_pointer()
+                .map_or(0, |pointer| pointer.attractions.len())
     }
 
     pub fn integrate_batch(
@@ -913,6 +1042,7 @@ impl Field {
             return Ok(0);
         }
         let step_work = self.step_work();
+        let keeps_latest = self.follows_input();
         let committed = {
             let first_birth = PendingSample::admitted(&pending[0]).request.query.birth;
             let mut cache = self.cache.range_mut(first_birth..).peekable();
@@ -927,7 +1057,7 @@ impl Field {
                     let (track, page) = integrated.charge(work, step_work).map_err(at_birth)?;
                     while cache.next_if(|(key, _)| **key < birth).is_some() {}
                     if let Some((_, cached)) = cache.next_if(|(key, _)| **key == birth) {
-                        Self::update_track(cached, track, step_work > 1);
+                        Self::update_track(cached, track, keeps_latest);
                     } else {
                         new_tracks.push((birth, track));
                     }
@@ -954,9 +1084,10 @@ impl Field {
         integrated: Integrated<Initial>,
     ) -> Result<Initial, RenderError> {
         let step_work = self.step_work();
+        let keeps_latest = self.follows_input();
         let (track, output) = integrated.charge(work, step_work)?;
         if let Some(cached) = self.cache.get_mut(&birth) {
-            Self::update_track(cached, track, step_work > 1);
+            Self::update_track(cached, track, keeps_latest);
         } else {
             if self.cache.len() >= capacity as usize {
                 // Expired tracks can have higher IDs than living ones.
@@ -971,9 +1102,22 @@ impl Field {
         Ok(output)
     }
 
-    fn update_track(cached: &mut Track, track: Track, has_pointer: bool) {
-        // A historical pointer sample must keep the latest grid state.
-        if has_pointer
+    /// Whether the pointer or the sound acts here: their past is not replayed.
+    fn follows_input(&self) -> bool {
+        self.observed_pointer().is_some()
+            || self
+                .turbulence
+                .as_ref()
+                .is_some_and(|field| field.settings.audio.is_some())
+            || self
+                .vortices
+                .iter()
+                .any(|vortex| vortex.settings.audio.is_some())
+    }
+
+    fn update_track(cached: &mut Track, track: Track, keeps_latest: bool) {
+        // A historical sample must keep the latest grid state.
+        if keeps_latest
             && cached.born == track.born
             && cached.source_origin == track.source_origin
             && cached.grid > track.grid
@@ -1048,6 +1192,12 @@ mod pointer_attract_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn turbulent(settings: ParticleTurbulence) -> Field {
+        let mut system = crate::particles::tests::system();
+        system.turbulence = Some(settings);
+        Field::for_system(&system, SEED).unwrap().unwrap()
+    }
     fn settings() -> wlr_content::ParticleTurbulence {
         wlr_content::ParticleTurbulence {
             speed: [1.; 2],
@@ -1055,6 +1205,7 @@ mod tests {
             scale: 0.5,
             time_scale: 0.,
             mask: [1.; 3],
+            audio: None,
         }
     }
     fn zero() -> Initial {
@@ -1148,8 +1299,8 @@ mod tests {
                 work,
             )
         };
-        let mut direct = Field::new(Some(config), SEED, None);
-        let mut partitioned = Field::new(Some(config), SEED, None);
+        let mut direct = turbulent(config);
+        let mut partitioned = turbulent(config);
         let expected = sample(&mut direct, Duration::from_secs(1), &mut 0).unwrap();
         for millis in [1, 8, 9, 17, 31, 333, 501, 999] {
             sample(&mut partitioned, Duration::from_millis(millis), &mut 0).unwrap();
@@ -1162,12 +1313,12 @@ mod tests {
         assert_eq!(replay.position, expected.position);
         assert_eq!(replay.velocity, expected.velocity);
         let mut work = super::super::MAX_FRAME_WORK;
-        let mut empty = Field::new(Some(config), SEED, None);
+        let mut empty = turbulent(config);
         assert!(
             matches!(sample(&mut empty,Duration::from_millis(10),&mut work),Err(RenderError::Input(message)) if message.starts_with("particle frame work exceeds"))
         );
         assert!(empty.cache.is_empty());
-        let mut shifted = Field::new(Some(config), SEED, None);
+        let mut shifted = turbulent(config);
         let wrong = shifted
             .sample(
                 Query {
@@ -1247,3 +1398,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "vortex_tests.rs"]
+mod vortex_tests;

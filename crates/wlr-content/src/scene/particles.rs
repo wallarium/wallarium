@@ -61,17 +61,21 @@ fn alpha_multiplier(instance: &Value, props: &Value, asset: &str) -> Result<f32,
     Ok(value as f32)
 }
 
-/// Static layer overrides: declared compatibility policy; WE propagation unverified.
-/// One immutable layer value is applied independently at every static graph node.
+/// The layer's Particle Instance settings (documented `IParticleSystemInstance`),
+/// applied once at every node of the static graph.
 #[derive(Clone, Copy, Debug)]
 struct LayerModifiers {
     alpha: f32,
     lifetime: f32,
+    /// Factor of every emitter's `rate`; bursts and `maxcount` ignore it.
     count: f32,
+    /// Playback rate: the clock of the whole system.
     rate: f32,
     speed: f32,
     size: f32,
-    colorn: [f32; 3],
+    /// Instance colour, which replaces the colour the system would draw.
+    color: Option<[f32; 3]>,
+    brightness: f32,
     /// Layer `controlpointN` offsets replacing the definition's authored offsets.
     control_points: [Option<[f32; 3]>; MAX_CONTROL_POINTS],
 }
@@ -113,11 +117,14 @@ fn instance_modifiers(
         }
     }
     // `colorn` is the normalized override; the legacy `color` key stores the
-    // same multiplier in 0..255 units (port policy: colorn wins when both exist).
-    let colorn = if instance.get("colorn").is_some_and(|value| !value.is_null()) {
-        vector(instance.get("colorn"), [1.; 3], props, asset)?
+    // same colour in 0..255 units (port policy: colorn wins when both exist).
+    let authored = |key| instance.get(key).filter(|value| !value.is_null());
+    let color = if let Some(colorn) = authored("colorn") {
+        Some(vector(Some(colorn), [1.; 3], props, asset)?)
+    } else if let Some(color) = authored("color") {
+        Some(vector(Some(color), [255.; 3], props, asset)?.map(|value| value / 255.))
     } else {
-        vector(instance.get("color"), [255.; 3], props, asset)?.map(|value| value / 255.)
+        None
     };
     let brightness = number(instance.get("brightness"), 1., props, asset)?;
     if !brightness.is_finite() || !(0. ..=MAX_LAYER_MULTIPLIER as f32).contains(&brightness) {
@@ -133,14 +140,30 @@ fn instance_modifiers(
         rate: number(instance.get("rate"), 1., props, asset)?,
         speed: number(instance.get("speed"), 1., props, asset)?,
         size: number(instance.get("size"), 1., props, asset)?,
-        // Brightness scales RGB like the material overbright constant.
-        colorn: colorn.map(|value| value * brightness),
+        color,
+        brightness,
         control_points: control_point_overrides(instance, props, asset)?,
     };
     if modifiers.lifetime <= 0. {
         return Err(invalid(
             asset,
             "particle instance lifetime must be positive",
+        ));
+    }
+    if modifiers.rate < 0. {
+        return Err(invalid(
+            asset,
+            "particle instance playback rate must be nonnegative",
+        ));
+    }
+    if modifiers.rate > crate::PARTICLE_MAX_PLAYBACK_RATE {
+        return Err(unsupported(
+            asset,
+            format!(
+                "particle instance playback rate {} above {}",
+                modifiers.rate,
+                crate::PARTICLE_MAX_PLAYBACK_RATE
+            ),
         ));
     }
     Ok(modifiers)
@@ -254,6 +277,11 @@ pub(super) fn child_reference<'a>(
     ))
 }
 
+/// Emission of an emitter without `rate` and `distancemax`, as upstream: the
+/// engine's own presets omit them (`dust_motes_0`, `ember_small`).
+const DEFAULT_RATE: f32 = 10.;
+const DEFAULT_DISTANCE: f32 = 256.;
+
 fn box_shape(
     emitter: &Value,
     props: &Value,
@@ -279,12 +307,8 @@ fn box_shape(
                 | "delay"
                 | "duration"
                 | "instantaneous"
-                | "audioprocessingmode"
-                | "audioprocessingbounds"
-                | "audioprocessingexponent"
-                | "audioprocessingfrequencystart"
-                | "audioprocessingfrequencyend"
-        ) {
+        ) && !AUDIO_RESPONSE_KEYS.contains(&key.as_str())
+        {
             return Err(unsupported(asset, format!("particle box emitter {key}")));
         }
     }
@@ -292,7 +316,12 @@ fn box_shape(
         return Err(unsupported(asset, "particle box emitter hemisphere sign"));
     }
     let distance_min = vector(emitter.get("distancemin"), [0.; 3], props, asset)?;
-    let distance_max = vector(emitter.get("distancemax"), [0.; 3], props, asset)?;
+    let distance_max = vector(
+        emitter.get("distancemax"),
+        [DEFAULT_DISTANCE, DEFAULT_DISTANCE, 0.],
+        props,
+        asset,
+    )?;
     if distance_min
         .iter()
         .chain(&distance_max)
@@ -344,15 +373,16 @@ fn native_request(
 ) -> Result<NativeRequest, ContentError> {
     let textures = crate::shader::input::texture_names(pass, props)
         .map_err(|error| invalid(asset, error.to_string()))?;
-    let format = match textures.get(&0) {
+    let format = |slot| match textures.get(&slot) {
         Some(name) => {
             let path = crate::texture::asset_path(name);
             let head = assets.read_head(&path)?;
-            crate::texture::read_texture_storage(&head, &path, assets.limits)?.format
+            crate::texture::read_texture_storage(&head, &path, assets.limits)
+                .map(|storage| Value::from(storage.format))
         }
-        None => 0,
+        None => Ok(Value::from(0)),
     };
-    let (format, set) = (Value::from(format), Value::from(1));
+    let (sprite_format, normal_format, set) = (format(0)?, format(1)?, Value::from(1));
     let mut combos = crate::shader::input::layered_combos(pass.get("combos"), None);
     for (name, selected) in [
         ("SPRITESHEET", system.atlas),
@@ -365,7 +395,10 @@ fn native_request(
             combos.insert(name.to_owned(), &set);
         }
     }
-    combos.insert("TEX0FORMAT".to_owned(), &format);
+    combos.insert("TEX0FORMAT".to_owned(), &sprite_format);
+    if system.refraction && textures.contains_key(&1) {
+        combos.insert("TEX1FORMAT".to_owned(), &normal_format);
+    }
     let shader = NativeShader::Particle;
     shader.request(assets, shader.name(), &combos, &textures, options)
 }
@@ -607,11 +640,9 @@ fn parse_renderer(renderer: &Value, props: &Value, name: &str) -> Result<Rendere
                 Ok(axis)
             };
             Renderer::Sprite(match orientation {
-                "screen" => crate::ParticleOrientation::Screen,
-                "upright" => crate::ParticleOrientation::Upright {
-                    axis: axis()?,
-                    world,
-                },
+                "screen" => crate::ParticleOrientation::Screen { world },
+                "upright" if world => crate::ParticleOrientation::UprightInScene,
+                "upright" => crate::ParticleOrientation::Upright { axis: axis()? },
                 "fixed" => crate::ParticleOrientation::Fixed {
                     axis: axis()?,
                     world,
@@ -667,39 +698,50 @@ fn tex_is_spritesheet(assets: &Assets, texture_name: &str) -> Result<bool, Conte
     is_spritesheet(&assets.read_head(&path)?, &path)
 }
 
+/// The normal map of a refractive material as RGBA8 with X in alpha, Y in green
+/// and the displacement mask in red, whatever the TEX stores.
 fn refraction_normal(
     assets: &Assets,
     texture_name: &str,
     budget: &mut usize,
     options: Option<&SceneLoadOptions<'_>>,
-) -> Result<crate::MaterialTexture, ContentError> {
+) -> Result<crate::ParticleNormalMap, ContentError> {
+    const TEX_RG88: u32 = 8;
     let path = format!("materials/{texture_name}.tex");
     check_preparation(options, &path)?;
     let bytes = assets.read(&path)?;
-    let format = bytes
-        .get(18..22)
-        .map(|raw| u32::from_le_bytes(raw.try_into().expect("four byte header")));
-    if format.is_none() {
-        return Err(invalid(&path, "truncated particle normal header"));
-    }
-    if format != Some(0) {
-        return Err(unsupported(
-            &path,
-            "particle refraction normal requires plain RGBA8888",
-        ));
-    }
+    let format = crate::texture::read_texture_storage(&bytes, &path, assets.limits)?.format;
+    let encoding = match format {
+        0 | TEX_RG88 => crate::NormalEncoding::Uncompressed,
+        // BC3, BC2 and BC1.
+        4 | 6 | 7 => crate::NormalEncoding::BlockCompressed,
+        other => {
+            return Err(unsupported(
+                &path,
+                format!("particle refraction normal in TEX format {other}"),
+            ));
+        }
+    };
     let mut limits = assets.limits;
     limits.decoded_bytes = limits
         .decoded_bytes
         .min(limits.scene_decoded_bytes.saturating_sub(*budget));
-    let normal = crate::texture::decode_material_texture(&bytes, &path, limits)?;
-    if normal.info.flags != 2 || normal.info.logical != normal.info.storage {
-        return Err(unsupported(
-            &path,
-            "particle refraction normal requires exact linear-clamp unpadded static profile",
-        ));
+    let mut texture = crate::texture::decode_material_texture(&bytes, &path, limits)?;
+    if texture.info.logical != texture.info.storage {
+        return Err(unsupported(&path, "padded particle refraction normal"));
     }
-    let size = normal
+    if format == TEX_RG88 {
+        // The engine reads X from green, Y from red and the mask from the
+        // absent alpha, which samples as one.
+        for texel in texture
+            .mips
+            .iter_mut()
+            .flat_map(|mip| mip.bytes.as_chunks_mut::<4>().0)
+        {
+            *texel = [255, texel[0], 0, texel[1]];
+        }
+    }
+    let size = texture
         .mips
         .iter()
         .try_fold(0usize, |sum, mip| sum.checked_add(mip.bytes.len()))
@@ -709,18 +751,18 @@ fn refraction_normal(
         .filter(|n| *n <= assets.limits.scene_decoded_bytes)
         .ok_or_else(|| invalid(&path, "scene decoded particle normal budget exceeded"))?;
     check_preparation(options, &path)?;
-    Ok(normal)
+    Ok(crate::ParticleNormalMap { texture, encoding })
 }
 
-/// Audio-driven emission (decision `particles/sound-emitter-pulse-law`). Mode 0 (the combo default) leaves the
+/// Audio response of an emitter or operator (decision `particles/sound-emitter-pulse-law`). Mode 0 (the combo default) leaves the
 /// other fields inert. Absent fields take the `effects/pulse` editor defaults
 /// (bands 0..1, bounds 0.5..1, exponent 1), not upstream's unimplemented ones.
-fn audio_emission(
-    emitter: &Value,
+fn audio_response(
+    component: &Value,
     props: &Value,
     asset: &str,
-) -> Result<Option<crate::ParticleAudioEmission>, ContentError> {
-    let mode = number(emitter.get("audioprocessingmode"), 0., props, asset)?;
+) -> Result<Option<crate::ParticleAudioResponse>, ContentError> {
+    let mode = number(component.get("audioprocessingmode"), 0., props, asset)?;
     let channels = match mode {
         0. => return Ok(None),
         1. => crate::ParticleAudioChannels::Left,
@@ -729,25 +771,25 @@ fn audio_emission(
         _ => return Err(invalid(asset, "particle audioprocessingmode outside 0..3")),
     };
     let band = |key, default| -> Result<u32, ContentError> {
-        let value = number(emitter.get(key), default, props, asset)?;
+        let value = number(component.get(key), default, props, asset)?;
         if value.fract() != 0. || !(0. ..=15.).contains(&value) {
             return Err(invalid(asset, format!("particle {key} outside 0..15")));
         }
         Ok(value as u32)
     };
-    let audio = crate::ParticleAudioEmission {
+    let audio = crate::ParticleAudioResponse {
         channels,
         bands: [
             band("audioprocessingfrequencystart", 0.)?,
             band("audioprocessingfrequencyend", 1.)?,
         ],
         bounds: vector::<2>(
-            emitter.get("audioprocessingbounds"),
+            component.get("audioprocessingbounds"),
             [0.5, 1.],
             props,
             asset,
         )?,
-        exponent: number(emitter.get("audioprocessingexponent"), 1., props, asset)?,
+        exponent: number(component.get("audioprocessingexponent"), 1., props, asset)?,
     };
     if !audio.is_valid() {
         return Err(invalid(
@@ -758,10 +800,97 @@ fn audio_emission(
     Ok(Some(audio))
 }
 
+const AUDIO_RESPONSE_KEYS: [&str; 5] = [
+    "audioprocessingmode",
+    "audioprocessingbounds",
+    "audioprocessingexponent",
+    "audioprocessingfrequencystart",
+    "audioprocessingfrequencyend",
+];
+
+/// The standard `vortex` with upstream's defaults for absent fields. The ring
+/// shape and the kept distance are separate laws and stay refused.
+fn vortex(
+    op: &Value,
+    points: &[crate::ParticleControlPoint; MAX_CONTROL_POINTS],
+    placement: &ParticlePlacement,
+    size: [u32; 2],
+    props: &Value,
+    asset: &str,
+) -> Result<crate::ParticleVortex, ContentError> {
+    const INFINITE_AXIS: f32 = 1.;
+    let flags = number(op.get("flags"), 0., props, asset)?;
+    if flags != 0. && flags != INFINITE_AXIS {
+        return Err(unsupported(asset, format!("particle vortex flags {flags}")));
+    }
+    for key in op.as_object().into_iter().flat_map(|value| value.keys()) {
+        let known = matches!(
+            key.as_str(),
+            "name"
+                | "id"
+                | "flags"
+                | "controlpoint"
+                | "axis"
+                | "offset"
+                | "distanceinner"
+                | "distanceouter"
+                | "speedinner"
+                | "speedouter"
+                // Inert without the ring shape and the kept distance.
+                | "centerforce"
+                | "ringradius"
+                | "ringwidth"
+                | "ringpulldistance"
+                | "ringpullforce"
+        );
+        if !known && !AUDIO_RESPONSE_KEYS.contains(&key.as_str()) {
+            return Err(unsupported(asset, format!("particle vortex {key}")));
+        }
+    }
+    let index = number(op.get("controlpoint"), 0., props, asset)?;
+    let point = points
+        .get(index as usize)
+        .filter(|_| index.fract() == 0. && index >= 0.)
+        .ok_or_else(|| invalid(asset, "particle vortex control point outside 0..7"))?;
+    if point.follows_pointer {
+        return Err(unsupported(
+            asset,
+            "particle vortex on a pointer control point",
+        ));
+    }
+    let center = resolve_point(*point, placement, size, asset)?;
+    let offset = bounded_point(op.get("offset"), props, asset)?;
+    let axis = vector(op.get("axis"), [0., 0., 1.], props, asset)?;
+    let length = axis.iter().map(|value| value * value).sum::<f32>().sqrt();
+    let vortex = crate::ParticleVortex {
+        center: std::array::from_fn(|i| center[i] + offset[i]),
+        // Upstream turns about Z when the axis has no direction.
+        axis: if length > 0. {
+            axis.map(|value| value / length)
+        } else {
+            [0., 0., 1.]
+        },
+        infinite_axis: flags == INFINITE_AXIS,
+        distance: [
+            number(op.get("distanceinner"), 500., props, asset)?,
+            number(op.get("distanceouter"), 650., props, asset)?,
+        ],
+        speed: [
+            number(op.get("speedinner"), 2500., props, asset)?,
+            number(op.get("speedouter"), 0., props, asset)?,
+        ],
+        audio: audio_response(op, props, asset)?,
+    };
+    if !vortex.is_valid() {
+        return Err(invalid(asset, "particle vortex outside bounded profile"));
+    }
+    Ok(vortex)
+}
+
 /// 1x1 normal whose zero red mask displaces nothing: refraction without a
 /// normal slot only multiplies the sprite by the scene behind it.
-fn flat_normal() -> crate::MaterialTexture {
-    crate::MaterialTexture {
+fn flat_normal() -> crate::ParticleNormalMap {
+    let texture = crate::MaterialTexture {
         texels: crate::TexelLayout::Rgba8,
         info: crate::TextureInfo {
             storage: [1, 1],
@@ -780,6 +909,10 @@ fn flat_normal() -> crate::MaterialTexture {
             height: 1,
             bytes: vec![0, 128, 128, 128],
         }],
+    };
+    crate::ParticleNormalMap {
+        texture,
+        encoding: crate::NormalEncoding::Uncompressed,
     }
 }
 
@@ -789,7 +922,7 @@ fn effective_rate(
     props: &Value,
     asset: &str,
 ) -> Result<f32, ContentError> {
-    let authored = number(emitter.get("rate"), 0., props, asset)?;
+    let authored = number(emitter.get("rate"), DEFAULT_RATE, props, asset)?;
     let effective = authored * multiplier;
     if authored < 0. || multiplier < 0. || !effective.is_finite() {
         return Err(invalid(
@@ -1080,7 +1213,7 @@ pub(super) fn control_points(
 pub(super) struct Context<'a, 'options> {
     pub props: &'a Value,
     pub general: &'a Value,
-    pub parallax_enabled: bool,
+    pub parallax: super::LayerParallax,
     pub budget: &'a mut usize,
     pub atlases: &'a mut crate::particle_atlas::AtlasRegistry,
     pub options: Option<&'a SceneLoadOptions<'options>>,
@@ -1106,15 +1239,9 @@ pub(super) fn load<'a, 'options>(
     }
     let instance = &object["instanceoverride"];
     let modifiers = instance_modifiers(instance, context.props, name)?;
-    let parallax_depth = if context.parallax_enabled {
-        super::parallax_depth(object, context.props, name)?
-    } else {
-        [0.; 2]
-    };
     let mut loader = Loader {
         assets,
         modifiers,
-        parallax_depth,
         context,
         traversal,
         systems: Vec::new(),
@@ -1172,7 +1299,6 @@ fn validate_event_capacity(
 struct Loader<'a, 'options> {
     assets: &'a Assets,
     modifiers: LayerModifiers,
-    parallax_depth: [f32; 2],
     context: Context<'a, 'options>,
     traversal: &'a mut Traversal,
     systems: Vec<ParticleSystem>,
@@ -1187,9 +1313,6 @@ impl Loader<'_, '_> {
         event: Option<crate::ParticleEventTrigger>,
     ) -> Result<(), ContentError> {
         check_preparation(self.context.options, name)?;
-        if parent.is_some() {
-            self.check_parallax(object, name)?;
-        }
         validate_name(name)?;
         if self.traversal.active_assets.len() > MAX_CHILD_DEPTH {
             return Err(invalid(name, "particle child depth exceeds 8 edges"));
@@ -1253,7 +1376,8 @@ impl Loader<'_, '_> {
             integer(&general["orthogonalprojection"], "height", name)?,
         ];
         let mut model = placement::compose(object, parent, size, self.context.props, name)?;
-        model.parallax_depth = self.parallax_depth;
+        model.parallax_depth = self.context.parallax.depth;
+        model.pivot = self.context.parallax.pivot;
         let system = parse_node(
             self.assets,
             self.modifiers,
@@ -1267,9 +1391,6 @@ impl Loader<'_, '_> {
         self.systems.push(system);
         for child in children {
             check_preparation(self.context.options, name)?;
-            // Refuse moving descendants before their asset lookup. A zero-valued
-            // extra child field still follows the existing strict schema below.
-            self.check_parallax(child, name)?;
             let (child_asset, record) = child_reference(child, self.context.props, name)?;
             if let Some((trigger, probability, max_count)) = record {
                 if self.systems[parent_index].audio_emission.is_some() {
@@ -1305,18 +1426,6 @@ impl Loader<'_, '_> {
             }
         }
         check_preparation(self.context.options, name)
-    }
-
-    fn check_parallax(&self, object: &Value, name: &str) -> Result<(), ContentError> {
-        if self.context.parallax_enabled
-            && super::parallax_depth(object, self.context.props, name)? != [0.; 2]
-        {
-            return Err(unsupported(
-                name,
-                "nonzero camera parallax on particle layer",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -1531,7 +1640,7 @@ fn parse_node(
         "sphererandom" => ParticleEmitterShape::Sphere {
             distance: [
                 number(emitter.get("distancemin"), 0., props, name)?,
-                number(emitter.get("distancemax"), 0., props, name)?,
+                number(emitter.get("distancemax"), DEFAULT_DISTANCE, props, name)?,
             ],
         },
         "boxrandom" => box_shape(emitter, props, name)?,
@@ -1555,7 +1664,7 @@ fn parse_node(
         ));
     }
     let instantaneous = number(emitter.get("instantaneous"), 0., props, name)?;
-    let rate = number(emitter.get("rate"), 0., props, name)?;
+    let rate = number(emitter.get("rate"), DEFAULT_RATE, props, name)?;
     let emission_burst = if event == Some(crate::ParticleEventTrigger::Follow)
         && instantaneous == 0.
         && rate > 0.
@@ -1611,8 +1720,16 @@ fn parse_node(
     }
     let (trail, rope, orientation) = match renderer(data, props, name)? {
         Renderer::Sprite(orientation) => (None, None, orientation),
-        Renderer::Trail(trail) => (Some(trail), None, crate::ParticleOrientation::Screen),
-        Renderer::Rope(rope) => (None, Some(rope), crate::ParticleOrientation::Screen),
+        Renderer::Trail(trail) => (
+            Some(trail),
+            None,
+            crate::ParticleOrientation::Screen { world: false },
+        ),
+        Renderer::Rope(rope) => (
+            None,
+            Some(rope),
+            crate::ParticleOrientation::Screen { world: false },
+        ),
     };
     let material_name = text(data, "material", name)?;
     check_preparation(options, material_name)?;
@@ -1686,18 +1803,15 @@ fn parse_node(
         }
     }
     let authored = integer(data, "maxcount", name)?;
-    let scaled = f64::from(authored) * f64::from(modifiers.count);
-    // trunc(maxcount * count); a positive product below one keeps one slot
-    // (port policy: upstream falls back to 1000, which is not an authored value).
-    let capacity = if authored >= 1 && scaled > 0. && scaled < 1. {
-        1.
-    } else {
-        scaled.trunc()
-    };
-    // The authored product is only an upper bound; the live slot count is
+    // The authored count is only an upper bound; the live slot count is
     // resolved after rate and lifetime (`live_capacity`).
-    if !capacity.is_finite() || capacity < 1. {
+    if authored < 1 {
         return Err(invalid(name, "particle capacity below 1"));
+    }
+    let capacity = f64::from(authored);
+    let prewarm = number(data.get("starttime"), 0., props, name)?;
+    if !(0. ..=crate::PARTICLE_MAX_PREWARM).contains(&prewarm) {
+        return Err(invalid(name, "particle prewarm outside 0..120 seconds"));
     }
     let overbright = number(
         passes[0]
@@ -1812,26 +1926,33 @@ fn parse_node(
         // Resolved by `live_capacity` once lifetimes are known.
         max_count: 0,
         rate: {
-            let rate = effective_rate(emitter, modifiers.rate, props, name)?;
-            bounded_rate(
-                control
-                    .rate_ceiling
-                    .map_or(rate, |ceiling| rate.min(ceiling)),
-                name,
-            )?
+            // Emissions per second of the system's own clock. The per-frame
+            // ceiling and the capability limit belong to the scene clock.
+            let rate = effective_rate(emitter, modifiers.count, props, name)?;
+            let rate = control
+                .rate_ceiling
+                .map_or(rate, |ceiling| rate.min(ceiling / modifiers.rate));
+            bounded_rate(rate * modifiers.rate.max(1.), name)?;
+            rate
         },
+        playback_rate: modifiers.rate,
         emission_burst,
-        audio_emission: match audio_emission(emitter, props, name)? {
+        audio_emission: match audio_response(emitter, props, name)? {
             Some(_) if event.is_some() => {
                 return Err(unsupported(name, "audio-driven emitter in an event child"));
             }
             audio => audio,
         },
         event_children: Vec::new(),
-        start_time: number(data.get("starttime"), 0.0, props, name)?,
+        // As if the system had already run that long, at its playback rate.
+        start_time: prewarm * modifiers.rate,
         speed: modifiers.speed,
         size_multiplier: modifiers.size,
-        color_multiplier: modifiers.colorn.map(|value| value * overbright),
+        // Brightness scales RGB like the material overbright constant.
+        color_multiplier: modifiers
+            .color
+            .unwrap_or([1.; 3])
+            .map(|value| value * modifiers.brightness * overbright),
         emitter_origin: {
             let origin = vector(emitter.get("origin"), [0.0; 3], props, name)?;
             std::array::from_fn(|axis| origin[axis] + control.spawn_offset[axis])
@@ -1841,6 +1962,7 @@ fn parse_node(
         control_points: ParticleControlPoints {
             points: control.points,
             attractions: Vec::new(),
+            vortices: Vec::new(),
         },
         sequence: None,
         alpha: None,
@@ -2099,6 +2221,9 @@ fn parse_node(
                     mirror,
                 });
             }
+            // The instance colour replaces the drawn one (decision
+            // `particles/instance-color-replaces-colorrandom`).
+            "colorrandom" if modifiers.color.is_some() => {}
             "colorrandom" => {
                 system.color_min =
                     vector(init.get("min"), [255.0; 3], props, name)?.map(|v| v / 255.0);
@@ -2130,9 +2255,12 @@ fn parse_node(
     )?;
     let mut movement_seen = false;
     let operators = array(data, "operator", name)?;
-    let has_continuous = operators
-        .iter()
-        .any(|op| op.get("name").and_then(Value::as_str) == Some("turbulence"));
+    let has_continuous = operators.iter().any(|op| {
+        matches!(
+            op.get("name").and_then(Value::as_str),
+            Some("turbulence" | "vortex")
+        )
+    });
     let movement_count = operators
         .iter()
         .filter(|op| op.get("name").and_then(Value::as_str) == Some("movement"))
@@ -2152,7 +2280,7 @@ fn parse_node(
     if has_continuous && movement_count != 1 {
         return Err(unsupported(
             name,
-            "continuous turbulence requires one movement",
+            "continuous turbulence or vortex requires one movement",
         ));
     }
     let (fade_count, osc_count) =
@@ -2243,7 +2371,8 @@ fn parse_node(
                             | "phasemin"
                             | "phasemax"
                             | "mask"
-                    ) {
+                    ) && !AUDIO_RESPONSE_KEYS.contains(&key.as_str())
+                    {
                         return Err(unsupported(
                             name,
                             format!("particle continuous turbulence {key}"),
@@ -2256,6 +2385,7 @@ fn parse_node(
                     scale: number(op.get("scale"), 0.005, props, name)?,
                     time_scale: number(op.get("timescale"), 0.01, props, name)?,
                     mask: vector(op.get("mask"), [1., 1., 0.], props, name)?,
+                    audio: audio_response(op, props, name)?,
                 };
                 if !field.is_valid() || system.linear_drag < 0. {
                     return Err(invalid(
@@ -2405,6 +2535,13 @@ fn parse_node(
                 if system.alpha_change.is_some() {
                     system.alpha_composition = ParticleAlphaComposition::ChangeThenOscillation;
                 }
+            }
+            "vortex" => {
+                if !movement_seen {
+                    return Err(unsupported(name, "vortex before movement"));
+                }
+                let vortex = vortex(op, &control.points, &model, general_size, props, name)?;
+                system.control_points.vortices.push(vortex);
             }
             "controlpointattract" => {
                 for key in op.as_object().into_iter().flat_map(|value| value.keys()) {
@@ -2635,7 +2772,8 @@ fn parse_node(
         ));
     }
     if system.lifetime.iter().any(|v| *v <= 0.0 || *v > 3600.0)
-        || !(0.0..=120.0).contains(&system.start_time)
+        || !(0. ..=crate::PARTICLE_MAX_PREWARM * crate::PARTICLE_MAX_PLAYBACK_RATE)
+            .contains(&system.start_time)
         || !(0.0..=crate::PARTICLE_MAX_RATE).contains(&system.rate)
         || system.near_z <= 0.0
         || system.far_z <= system.near_z
@@ -2688,6 +2826,9 @@ fn parse_node(
         }
     }
     check_preparation(options, name)?;
+    if event.is_some() && system.operators_read_audio() {
+        return Err(unsupported(name, "audio-driven operator in an event child"));
+    }
     Ok(system)
 }
 

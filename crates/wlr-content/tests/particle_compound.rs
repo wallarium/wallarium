@@ -144,8 +144,8 @@ fn static_layer_modifiers_apply_once_and_unsupported_fields_remain_explicit() {
     for particle in &scene.particles {
         assert_eq!(particle.alpha_multiplier, 0.5);
         assert_eq!(particle.lifetime, [20.; 2]);
-        assert_eq!(particle.max_count, 32);
-        assert_eq!(particle.rate, 0.43);
+        assert_eq!(particle.max_count, 16);
+        assert_eq!((particle.rate, particle.playback_rate), (2., 0.43));
         assert_eq!(particle.speed, 0.5);
         assert_eq!(particle.size_multiplier, 2.);
         assert_eq!(particle.color_multiplier, [0., 1., 1.]);
@@ -170,11 +170,11 @@ fn box_alpha_and_leaf_rate_preserve_authored_data_and_limits() {
     root["initializer"] = json!([{"name":"alpharandom","min":0.2,"max":0.1,"exponent":2}]);
     fixture.node("root", &root);
     for (multiplier, rate) in [(0., 0.), (0.43, 4.3), (2., 20.)] {
-        fixture.scene(json!([{"particle":"particles/root.json","instanceoverride":{"rate":multiplier,"count":2,"speed":0.5}}]));
+        fixture.scene(json!([{"particle":"particles/root.json","instanceoverride":{"count":multiplier,"speed":0.5}}]));
         let scene = fixture.load().unwrap();
         let particle = &scene.particles[0];
         assert!((particle.rate - rate).abs() < 1e-5);
-        assert_eq!(particle.max_count, 32);
+        assert_eq!(particle.max_count, 16);
         assert_eq!(
             particle.emitter_shape,
             ParticleEmitterShape::Box {

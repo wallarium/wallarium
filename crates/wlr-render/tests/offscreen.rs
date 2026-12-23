@@ -21,6 +21,7 @@ fn asymmetric_rgba_pixels_survive_gpu() {
         height: 2,
         clear_color: [0.; 4],
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -89,6 +90,7 @@ fn typed_tint_commits_preserve_rgb_across_epoch_changes() {
         height: 1,
         clear_color: [0.; 4],
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -211,6 +213,7 @@ fn fill_crops_center_and_preserves_square_shape_in_both_aspects() {
         property_modules: Vec::new(),
         bloom: None,
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -402,6 +405,7 @@ fn single_image_scene(
         property_modules: Vec::new(),
         bloom: None,
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -560,6 +564,7 @@ fn authored_audio_pulse_uses_channel_band_mask_and_clears_to_silence() {
         property_modules: Vec::new(),
         bloom: None,
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -668,6 +673,7 @@ fn water_ripple_displaces_only_authored_mask_region() {
         property_modules: Vec::new(),
         bloom: None,
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,

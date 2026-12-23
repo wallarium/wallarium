@@ -35,6 +35,7 @@ pub(super) fn heavy_turbulence() -> ParticleSystem {
         scale: 0.01,
         time_scale: 0.1,
         mask: [1., 1., 0.],
+        audio: None,
     });
     system
 }
@@ -58,6 +59,7 @@ pub(super) fn snow_946001349() -> ParticleSystem {
         scale: 0.0053,
         time_scale: -50.,
         mask: [1.; 3],
+        audio: None,
     });
     system
 }

@@ -10,6 +10,7 @@ struct Params { v: array<vec4<f32>,16> }
 // Source/current-image sampling is independent of auxiliary mask/base sampling.
 @group(0) @binding(6) var source_sampling: sampler;
 const COLOR_BLEND_COMPOSITE = 10u;
+const OVER_SCENE = 11u;
 struct Varying { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
 @vertex fn vertex(@builtin(vertex_index) id:u32)->Varying {
     let points=array<vec2<f32>,6>(vec2(0.,0.),vec2(1.,0.),vec2(0.,1.),vec2(0.,1.),vec2(1.,0.),vec2(1.,1.));
@@ -266,6 +267,14 @@ fn direct_source_uv(uv: vec2<f32>, extents: vec4<f32>) -> vec2<f32> {
         let blend=u32(p.v[0].z);
         if blend==0u {return vec4(mix(albedo.rgb,color,amount),1.);}
         return vec4(apply_blending(blend,albedo.rgb,color,amount),albedo.a);
+    }
+    if mode==OVER_SCENE {
+        // Text over the scene behind its quad: the engine clears the alpha of
+        // that copy and blends the coloured glyphs into it, so transparent
+        // texels carry the background and alpha is the glyph coverage.
+        let s=vec2(dot(p.v[1].xyz,vec3(uv,1.)),dot(p.v[2].xyz,vec3(uv,1.)));
+        let glyph=albedo*p.v[5];
+        return vec4(mix(textureSampleLevel(base,linear,s,0.).rgb,glyph.rgb,glyph.a),glyph.a);
     }
     if mode==9u {
         // Lit reflection read: the scene prefix under the layer's quad,

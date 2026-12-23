@@ -224,6 +224,8 @@ fn mask(profile: Profile, output: [u32; 2], seconds: f64, wrong: Wrong) -> Bitma
 fn scene(profile: Profile) -> Scene {
     let images = quads(profile)
         .map(|q| SceneImage {
+            // At the scene centre: only the pointer moves the layer.
+            pivot: profile.extent.map(|side| side as f32 / 2.),
             initially_visible: true,
             source: wlr_content::ImageSource::Texture(DecodedImage {
                 width: 1,
@@ -646,18 +648,6 @@ mod offscreen {
                         capture_time: Duration::from_secs(50),
                         expected: &frames[2],
                         repeat: Some(&two),
-                    },
-                )?;
-                renderer.reset_camera(Duration::from_secs(51));
-                capture(
-                    &gpu,
-                    &mut renderer,
-                    p,
-                    Step {
-                        label: "reset51",
-                        capture_time: Duration::from_secs(51),
-                        expected: &frames[0],
-                        repeat: None,
                     },
                 )?;
             }

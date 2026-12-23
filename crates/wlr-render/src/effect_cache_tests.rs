@@ -23,6 +23,7 @@ fn tint(color: [f32; 3]) -> ImageEffect {
 }
 fn image() -> SceneImage {
     SceneImage {
+        pivot: [0.; 2],
         initially_visible: true,
         source: ImageSource::Texture(DecodedImage {
             width: 1,
@@ -868,6 +869,7 @@ fn capture_production(
 
 fn visibility_state(image: &SceneImage, visible: bool) -> ImageLayerState {
     ImageLayerState {
+        pivot: image.pivot,
         origin: image.origin,
         size: image.size,
         scale: image.scale,
@@ -1371,6 +1373,7 @@ fn grown_text_canvas_rebuilds_and_warms_its_cache_prefix() {
 
 fn layer_state(image: &SceneImage) -> ImageLayerState {
     ImageLayerState {
+        pivot: image.pivot,
         origin: image.origin,
         size: image.size,
         scale: image.scale,

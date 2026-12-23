@@ -42,6 +42,7 @@ fn base() -> AuthoredPass {
 
 fn image(base: AuthoredPass) -> SceneImage {
     SceneImage {
+        pivot: [0.; 2],
         initially_visible: true,
         source: ImageSource::AuthoredBase(Box::new(base)),
         origin: [8.5, 6.5, 0.],

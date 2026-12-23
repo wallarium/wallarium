@@ -45,6 +45,7 @@ fn quad(x: f32, kind: MediaThumbnailKind) -> SceneImage {
     ];
     pass.geometry.bytes = bytemuck::cast_slice(&vertices).to_vec();
     SceneImage {
+        pivot: [0.; 2],
         initially_visible: true,
         source: ImageSource::AuthoredBase(Box::new(pass)),
         origin: [x, 1., 0.],

@@ -329,6 +329,7 @@ mod static_mesh_tests {
 
     fn image() -> SceneImage {
         SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::Texture(DecodedImage {
                 width: 1,

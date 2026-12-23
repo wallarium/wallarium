@@ -311,7 +311,9 @@ impl Runtime {
         let result = (|| {
             for root in 0..self.roots.len() {
                 let node = self.roots[root].start;
-                let target = time
+                let target = draws[node]
+                    .simulation
+                    .clock(time)
                     .checked_add(Duration::from_secs_f32(draws[node].simulation.start_time))
                     .ok_or_else(|| input("event prewarm clock overflow"))?;
                 self.advance_node(node, target, draws, atlases)?;

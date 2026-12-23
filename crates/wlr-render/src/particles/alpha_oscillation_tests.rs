@@ -95,12 +95,12 @@ fn normalized_alpha_envelope_uses_effective_lifetime_phase_and_initialized_alpha
 
 #[test]
 fn alpha_operator_preserves_rng_physics_and_reconstructs_per_birth_samples_on_pause_replay() {
-    // Independent SplitMix64 integer words for SEED/birth1: existing21
-    // lifetime/spawn/size/axis/birthalpha draws, then word22=13234824 and
-    // word23=33947 (each /2^24). Ranges yield f=1.6304997205734253,
-    // phase=-.9939298033714294; age1/life4/base.5 gives alpha .30070862.
-    // An UNUSED scale draw would instead select word24=1467950 for phase
-    // and yield .24996199, decisively different from this unchanged literal.
+    // Independent SplitMix64 integer words for SEED/birth1: 19
+    // lifetime/spawn/size/colour/axis/birthalpha draws, then word20=16733661 and
+    // word21=795020 (each /2^24). Ranges yield f=1.99545686,
+    // phase=-0.857839346; age1/life4/base.5 gives alpha 0.17026828.
+    // An UNUSED scale draw would instead select word22=13234824 for phase
+    // and yield 0.2580417, decisively different from this literal.
     let mut fixed = config();
     fixed.alpha_oscillation = Some(ParticleAlphaOscillation {
         frequency: [0.25, 2.],
@@ -113,7 +113,7 @@ fn alpha_operator_preserves_rng_physics_and_reconstructs_per_birth_samples_on_pa
             .particle(1, 1.)
             .unwrap()
             .color[3],
-        0.30070862,
+        0.17026828,
     );
     for capacity in [4, 64] {
         let mut system = config();

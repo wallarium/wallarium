@@ -240,9 +240,9 @@ fn a_volume_program_shares_its_value_with_this_layer_volume() {
 #[test]
 fn sound_api_on_other_layers_is_an_explicit_refusal() {
     for source in [
-        "export function update(v) { thisLayer.play(); return v; }",
-        "export function update(v) { thisLayer.isPlaying(); return v; }",
-        "export function update(v) { thisLayer.volume = 1; return v; }",
+        "export function init(v) { thisLayer.play(); return v; }",
+        "export function init(v) { thisLayer.isPlaying(); return v; }",
+        "export function init(v) { thisLayer.volume = 1; return v; }",
     ] {
         let error = run(
             &setup(

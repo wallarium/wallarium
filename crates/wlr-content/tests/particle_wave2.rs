@@ -67,10 +67,10 @@ fn authored_capacity_reduces_to_the_steady_state_emission_bound() {
     assert_eq!(capacity(&data), 300);
     data["maxcount"] = json!(PARTICLE_MAX_CAPACITY);
     assert_eq!(capacity(&data), PARTICLE_MAX_CAPACITY);
-    // Instance lifetime/rate multipliers are part of the bound.
+    // Instance lifetime/count multipliers are part of the bound.
     data["maxcount"] = json!(100_000);
     fixture.scene(json!([{"particle":"particles/root.json",
-        "instanceoverride":{"rate":2,"lifetime":0.5}}]));
+        "instanceoverride":{"count":2,"lifetime":0.5}}]));
     assert_eq!(capacity(&data), 503);
     fixture.scene(json!([{"particle":"particles/root.json"}]));
     // A silent emitter keeps one slot.
@@ -102,7 +102,7 @@ fn finite_burst_child_capacity_is_its_burst() {
     fixture.node("root", &root);
     let mut hit = node();
     hit["maxcount"] = json!(100_000);
-    hit["emitter"] = json!([{"name":"sphererandom","instantaneous":40}]);
+    hit["emitter"] = json!([{"name":"sphererandom","rate":0,"instantaneous":40}]);
     hit["starttime"] = json!(0);
     fixture.node("hit", &hit);
     let scene = load_scene(&fixture.0, None).unwrap();

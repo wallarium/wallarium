@@ -300,6 +300,7 @@ mod tests {
         let mut system = trail_system();
         system.placement.model = rotated_model(0.);
         system.placement.parallax_depth = [0.5, -0.25];
+        system.placement.pivot = [100., 50.];
         system.perspective = false;
         let camera = crate::CameraState::new(crate::CameraConfig::new(0.5, 0., 1.).unwrap());
         let sample = Some(crate::SceneUv::new([0.75, 0.25]).unwrap());
@@ -312,7 +313,7 @@ mod tests {
         let visible = rendered_uniform(
             params,
             200,
-            system.placement.parallax_depth,
+            parallax_layer(&system.placement, [200, 100]),
             Some(camera.offset()),
         )
         .unwrap();
@@ -349,6 +350,7 @@ mod tests {
             scale: 0.5,
             time_scale: 0.,
             mask: [0., 1., 1.],
+            audio: None,
         });
         let mut simulation = Simulation::new(&system, SEED).unwrap();
         let sample = simulation

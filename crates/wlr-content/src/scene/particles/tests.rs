@@ -1,6 +1,11 @@
 use super::*;
 use serde_json::json;
 
+const STILL: super::super::LayerParallax = super::super::LayerParallax {
+    depth: [0.; 2],
+    pivot: [0.; 2],
+};
+
 #[path = "../../../tests/support/particle.rs"]
 pub(super) mod fixture;
 
@@ -57,7 +62,7 @@ fn children_share_remaining_texture_budget_with_an_already_decoded_image() {
         Context {
             props: &props,
             general: &general,
-            parallax_enabled: false,
+            parallax: STILL,
             budget: &mut budget,
             atlases: &mut atlases,
             options: None,
@@ -108,6 +113,7 @@ fn appended_compound_preserves_an_existing_tint_slot_source_and_original_identit
         height: 200,
         clear_color: [0., 0., 0., 1.],
         images: vec![crate::SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -150,7 +156,7 @@ fn appended_compound_preserves_an_existing_tint_slot_source_and_original_identit
             Context {
                 props: &props,
                 general: &general,
-                parallax_enabled: false,
+                parallax: STILL,
                 budget: &mut budget,
                 atlases: &mut atlases,
                 options: None,
@@ -578,10 +584,10 @@ fn eventdeath_fireworks_own_properties_finite_bursts_graph_bounds_and_refusals()
     let scene = crate::load_scene(&fixture.0, None).unwrap();
     assert_eq!(scene.particles.len(), 1);
     let root = &scene.particles[0];
-    assert_eq!(root.max_count, 32);
+    assert_eq!(root.max_count, 16);
     assert_eq!(root.lifetime, [20.; 2]);
     assert_eq!(root.speed, 2.);
-    assert_eq!(root.rate, 3.);
+    assert_eq!((root.rate, root.playback_rate), (2., 3.));
     assert_eq!(root.event_children.len(), 4);
     for (record, count) in root.event_children.iter().zip([1, 1, 150, 50]) {
         assert_eq!((record.max_count, record.probability), (20, 1.));
@@ -831,7 +837,8 @@ fn continuous_fireworks_defaults_order_and_unknown_fields_use_public_loader() {
             phase: [0.; 2],
             scale: 0.01,
             time_scale: 0.01,
-            mask: [1., 1., 0.]
+            mask: [1., 1., 0.],
+            audio: None,
         })
     );
     node["operator"] = json!([{"name":"movement"},{"name":"turbulence"}]);
@@ -1086,7 +1093,7 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
     ] {
         assert!(parse_renderer(&renderer, &props, "renderer").is_err());
     }
-    // Decision `particles/upright-fixed-orientation-basis`: upright/fixed with the renderer Worldspace bit (3047405322).
+    // Decision `particles/sprite-orientation`: upright with the renderer Worldspace bit has no axis (3047405322).
     assert!(matches!(
         parse_renderer(
             &json!({"name":"sprite","orientation":"upright","axis":"0 0 1","flags":1}),
@@ -1094,10 +1101,7 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
             "renderer"
         )
         .unwrap(),
-        Renderer::Sprite(crate::ParticleOrientation::Upright {
-            axis: [0., 0., 1.],
-            world: true
-        })
+        Renderer::Sprite(crate::ParticleOrientation::UprightInScene)
     ));
     assert!(matches!(
         parse_renderer(
@@ -1113,7 +1117,7 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
     ));
     assert!(matches!(
         parse_renderer(&json!({"name":"sprite","axis":"0 0 0"}), &props, "renderer").unwrap(),
-        Renderer::Sprite(crate::ParticleOrientation::Screen)
+        Renderer::Sprite(crate::ParticleOrientation::Screen { world: false })
     ));
     let pass = json!({"shader":"genericparticle","blending":"translucent","textures":["original","normal"],"cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","combos":{"REFRACT":1},"constantshadervalues":{"ui_editor_properties_refract_amount":0.05}});
     particle_material_state(&pass, "material", true).unwrap();
@@ -1121,7 +1125,7 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
     let mut unmapped = pass.clone();
     unmapped["textures"] = json!(["original"]);
     particle_material_state(&unmapped, "material", true).unwrap();
-    let flat = flat_normal();
+    let flat = flat_normal().texture;
     assert_eq!(flat.mips[0].bytes[0], 0, "zero displacement mask");
     assert_eq!((flat.info.flags, flat.info.logical), (2, [1, 1]));
     for (key, value) in [
@@ -1154,19 +1158,14 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
     fixture.write("materials/normal.tex", &chain);
     let assets = Assets::open(&fixture.0, None, crate::Limits::default()).unwrap();
     let mut charge = 0;
-    let normal = refraction_normal(&assets, "normal", &mut charge, None).unwrap();
+    let normal = refraction_normal(&assets, "normal", &mut charge, None)
+        .unwrap()
+        .texture;
     assert_eq!(normal.mips.len(), 2);
     assert_eq!(normal.mips[0].bytes, [64, 128, 7, 255].repeat(4));
     assert_eq!(normal.mips[1].bytes, [32, 64, 8, 128]);
     assert_eq!(normal.info.flags, 2);
     assert_eq!(charge, 20);
-    let mut wrong = fixture::texture([64, 128, 7, 255]);
-    wrong[22..26].copy_from_slice(&0u32.to_le_bytes());
-    fixture.write("materials/wrong.tex", &wrong);
-    assert!(matches!(
-        refraction_normal(&assets, "wrong", &mut charge, None),
-        Err(ContentError::Unsupported { .. })
-    ));
     fixture.write("materials/original.json",br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["original"],"cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","combos":{},"constantshadervalues":{}}]}"#);
     let mut node = fixture::node();
     node["renderer"] = json!([{"name":"spritetrail"}]);
@@ -1236,7 +1235,7 @@ fn static_particle_pixels_share_one_retained_charge_but_resolved_identity_stays_
         Context {
             props: &props,
             general: &general,
-            parallax_enabled: false,
+            parallax: STILL,
             budget: &mut budget,
             atlases: &mut registry,
             options: None,
@@ -1297,7 +1296,7 @@ fn disabled_instance_omits_missing_assets_without_resources_but_keeps_typed_pref
             Context {
                 props: &props,
                 general: &general,
-                parallax_enabled: false,
+                parallax: STILL,
                 budget: &mut budget,
                 atlases: &mut atlases,
                 options: None,
@@ -1326,7 +1325,7 @@ fn disabled_instance_omits_missing_assets_without_resources_but_keeps_typed_pref
             Context {
                 props: &props,
                 general: &general,
-                parallax_enabled: false,
+                parallax: STILL,
                 budget: &mut budget,
                 atlases: &mut atlases,
                 options: None,
@@ -1349,7 +1348,7 @@ fn disabled_instance_omits_missing_assets_without_resources_but_keeps_typed_pref
     };
     assert!(
         matches!(load(&assets,&json!({"instanceoverride":{"enabled":false}}),name,
-        Context { props:&props,general:&general,parallax_enabled:false,budget:&mut budget,atlases:&mut atlases,options:Some(&options) },&mut traversal),Err(ContentError::Invalid{reason,..}) if reason=="scene preparation cancelled")
+        Context { props:&props,general:&general,parallax: STILL,budget:&mut budget,atlases:&mut atlases,options:Some(&options) },&mut traversal),Err(ContentError::Invalid{reason,..}) if reason=="scene preparation cancelled")
     );
     assert_eq!(budget, 7);
     for instance in [json!(null), json!({}), json!({"enabled":true})] {
@@ -1360,7 +1359,7 @@ fn disabled_instance_omits_missing_assets_without_resources_but_keeps_typed_pref
             Context {
                 props: &props,
                 general: &general,
-                parallax_enabled: false,
+                parallax: STILL,
                 budget: &mut budget,
                 atlases: &mut atlases,
                 options: None,
@@ -1431,40 +1430,31 @@ fn worldspace_system_bit_is_typed_separately_from_perspective_and_child_modes() 
 fn orientation_bases_are_right_handed_and_reduce_to_screen_on_the_view_axes() {
     use crate::ParticleOrientation as O;
     let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
-    assert_eq!(O::Screen.basis(), None);
+    assert_eq!(O::Screen { world: false }.basis(), None);
     // Upright about Y and fixed along Z are the screen basis in a 2D scene.
-    let up_y = O::Upright {
-        axis: [0., 2., 0.],
-        world: false,
-    };
-    assert_eq!(up_y.basis(), Some(identity));
+    let up_y = O::Upright { axis: [0., 2., 0.] };
+    assert_eq!(up_y.basis(), Some((identity, false)));
+    assert_eq!(O::UprightInScene.basis(), Some((identity, true)));
     let fixed_z = O::Fixed {
         axis: [0., 0., 1.],
         world: true,
     };
-    assert_eq!(fixed_z.basis(), Some(identity));
-    assert!(fixed_z.world() && !up_y.world());
-    // 3047405322 Rain_Splash: upright about Z stands the quad on the view axis.
-    let upright_z = O::Upright {
-        axis: [0., 0., 1.],
-        world: true,
-    };
+    assert_eq!(fixed_z.basis(), Some((identity, true)));
+    // Upright about Z stands the quad on the view axis.
+    let upright_z = O::Upright { axis: [0., 0., 1.] };
     assert_eq!(
         upright_z.basis(),
-        Some([[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]])
+        Some(([[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]], false))
     );
     // Degenerate projections fall back to another view axis, never NaN.
     for orientation in [
-        O::Upright {
-            axis: [1., 0., 0.],
-            world: false,
-        },
+        O::Upright { axis: [1., 0., 0.] },
         O::Fixed {
             axis: [0., 1., 0.],
             world: false,
         },
     ] {
-        let basis = orientation.basis().unwrap();
+        let (basis, _) = orientation.basis().unwrap();
         assert!(basis.iter().flatten().all(|v| v.is_finite()));
         let [r, u, f] = basis;
         let cross = [
@@ -1491,5 +1481,130 @@ fn refract_amount_beyond_the_slider_is_bounded_by_eight() {
     }
     for amount in [8.5, -9.] {
         assert!(particle_material_state(&pass(amount), "material", true).is_err());
+    }
+}
+
+/// One-level static TEX of `format` with 4x4 storage.
+fn normal_tex(format: u32, flags: u32, logical: u32, payload: &[u8]) -> Vec<u8> {
+    let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
+    for value in [format, flags, 4, 4, logical, logical, 0] {
+        tex.extend_from_slice(&value.to_le_bytes());
+    }
+    tex.extend_from_slice(b"TEXB0001\0");
+    for value in [1, 1, 4, 4, u32::try_from(payload.len()).unwrap()] {
+        tex.extend_from_slice(&value.to_le_bytes());
+    }
+    tex.extend_from_slice(payload);
+    tex
+}
+
+/// `util/flatnormal` is BC3 with repeat sampling; the engine takes a normal map
+/// in any TEX format and decodes X by it (`DecompressNormalWithMask`).
+#[test]
+fn refraction_normal_follows_the_tex_format() {
+    let fixture = fixture::Fixture::new();
+    // Alpha 127 everywhere, colour (255, 130, 0): the first block of flatnormal.
+    let flat = [
+        0x7f, 0x84, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x00, 0xfa, 0xff, 0xff, 0xff, 0xff,
+    ];
+    fixture.write("materials/bc3.tex", &normal_tex(4, 0, 4, &flat));
+    fixture.write(
+        "materials/rg.tex",
+        &normal_tex(8, 0, 4, &[10, 200].repeat(16)),
+    );
+    fixture.write("materials/padded.tex", &normal_tex(4, 0, 3, &flat));
+    fixture.write("materials/r8.tex", &normal_tex(9, 0, 4, &[9; 16]));
+    let assets = Assets::open(&fixture.0, None, crate::Limits::default()).unwrap();
+    let load = |name| refraction_normal(&assets, name, &mut 0, None);
+
+    let bc3 = load("bc3").unwrap();
+    assert_eq!(bc3.encoding, crate::NormalEncoding::BlockCompressed);
+    assert_eq!(
+        bc3.texture.info.sampling.address,
+        crate::TextureAddress::Repeat
+    );
+    let [mask, y, _, x] = bc3.texture.mips[0].bytes[..4] else {
+        unreachable!("RGBA8 texel")
+    };
+    assert_eq!((mask, x), (255, 127));
+    assert!((126..=131).contains(&y), "flat Y is {y}");
+
+    let rg = load("rg").unwrap();
+    assert_eq!(rg.encoding, crate::NormalEncoding::Uncompressed);
+    assert_eq!(rg.texture.mips[0].bytes, [255, 10, 0, 200].repeat(16));
+
+    for refused in ["padded", "r8"] {
+        assert!(matches!(
+            load(refused),
+            Err(ContentError::Unsupported { .. })
+        ));
+    }
+}
+
+#[test]
+fn vortex_loads_with_defaults_audio_and_its_control_point() {
+    let load = |operator: serde_json::Value| {
+        let fixture = fixture::Fixture::new();
+        let mut node = fixture::node();
+        node["controlpoint"] = json!([{"id": 1, "offset": "10 20 0"}]);
+        node["operator"] = json!([{"name": "movement", "drag": 1}, operator]);
+        fixture.node("root", &node);
+        crate::load_scene(&fixture.0, None).map(|scene| {
+            let system = &scene.particles[0];
+            assert_eq!(scene.reads_audio_spectrum(), system.operators_read_audio());
+            system.control_points.vortices[0]
+        })
+    };
+    let vortex = load(
+        json!({"name": "vortex", "speedinner": 7500, "audioprocessingmode": 3,
+        "audioprocessingbounds": "0.9 1"}),
+    )
+    .unwrap();
+    assert_eq!((vortex.distance, vortex.speed), ([500., 650.], [7500., 0.]));
+    assert_eq!((vortex.center, vortex.axis), ([0.; 3], [0., 0., 1.]));
+    assert_eq!(vortex.audio.unwrap().bounds, [0.9, 1.]);
+    let vortex = load(
+        json!({"name": "vortex", "flags": 1, "controlpoint": 1, "axis": "0 2 0",
+        "offset": "1 2 3"}),
+    )
+    .unwrap();
+    assert!(vortex.infinite_axis && vortex.audio.is_none());
+    assert_eq!((vortex.center, vortex.axis), ([11., 22., 3.], [0., 1., 0.]));
+    for refused in [
+        json!({"name": "vortex", "flags": 2}),
+        json!({"name": "vortex", "unknown": 1}),
+    ] {
+        assert!(matches!(
+            load(refused),
+            Err(ContentError::Unsupported { .. })
+        ));
+    }
+}
+
+/// `dust_motes_0` of the engine has no `rate`, its spheres no `distancemax`.
+#[test]
+fn an_emitter_without_rate_and_distance_uses_the_engine_defaults() {
+    for (name, shape) in [
+        (
+            "sphererandom",
+            ParticleEmitterShape::Sphere {
+                distance: [0., 256.],
+            },
+        ),
+        (
+            "boxrandom",
+            ParticleEmitterShape::Box {
+                distance_min: [0.; 3],
+                distance_max: [256., 256., 0.],
+            },
+        ),
+    ] {
+        let fixture = fixture::Fixture::new();
+        let mut node = fixture::node();
+        node["emitter"] = json!([{"name": name}]);
+        fixture.node("root", &node);
+        let scene = crate::load_scene(&fixture.0, None).unwrap();
+        assert_eq!(scene.particles[0].rate, 10.);
+        assert_eq!(scene.particles[0].emitter_shape, shape);
     }
 }

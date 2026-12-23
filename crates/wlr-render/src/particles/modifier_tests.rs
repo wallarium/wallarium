@@ -18,7 +18,7 @@ impl Fixture {
             "project.json",
             br#"{"type":"scene","file":"scene.json","title":"Leaf modifiers"}"#,
         );
-        fixture.write("particles/root.json", br#"{"maxcount":1,"material":"materials/root.json","emitter":[{"name":"sphererandom","rate":1}],"initializer":[{"name":"lifetimerandom","min":4,"max":4},{"name":"alpharandom","min":0.2,"max":0.2},{"name":"sizerandom","min":80,"max":80}],"operator":[{"name":"alphafade","fadeintime":0.25,"fadeouttime":0.75}]}"#);
+        fixture.write("particles/root.json", br#"{"maxcount":1,"material":"materials/root.json","emitter":[{"name":"sphererandom","distancemax":0,"rate":1}],"initializer":[{"name":"lifetimerandom","min":4,"max":4},{"name":"alpharandom","min":0.2,"max":0.2},{"name":"sizerandom","min":80,"max":80}],"operator":[{"name":"alphafade","fadeintime":0.25,"fadeouttime":0.75}]}"#);
         fixture.write("materials/root.json", br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["root"]}]}"#);
         fixture.write(
             "shaders/genericparticle.vert",

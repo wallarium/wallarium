@@ -85,6 +85,7 @@ fn endpoint_birth_between_frames_freezes_composed_placement_and_own_child_motion
     spark.velocity_min = [1., 2., 0.];
     spark.velocity_max = spark.velocity_min;
     spark.placement = ParticlePlacement {
+        pivot: [0.; 2],
         worldspace: false,
         parallax_depth: [0.; 2],
         model: [
@@ -99,6 +100,7 @@ fn endpoint_birth_between_frames_freezes_composed_placement_and_own_child_motion
     firework.velocity_min = [4., 5., 6.];
     firework.velocity_max = firework.velocity_min;
     firework.placement = ParticlePlacement {
+        pivot: [0.; 2],
         worldspace: false,
         parallax_depth: [0.; 2],
         model: [

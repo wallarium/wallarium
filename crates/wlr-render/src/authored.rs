@@ -2981,6 +2981,7 @@ pub(super) mod tests {
         let mut metadata = info();
         metadata.mip_extents = vec![[8, 4]];
         let mut image = SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::TextureWithInfo {
                 image: MaterialLevel {
@@ -3051,6 +3052,7 @@ pub(super) mod tests {
             additional_mips: Vec::new(),
         });
         let mut image = SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::Raw(wlr_content::RawImageSource::new(
                 wlr_content::RawImage::Static(DecodedImage {
@@ -3106,6 +3108,7 @@ pub(super) mod tests {
             additional_mips: Vec::new(),
         });
         let mut image = SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -3205,6 +3208,7 @@ pub(super) mod tests {
             },
         );
         SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::TextureWithInfo {
                 image: MaterialLevel {

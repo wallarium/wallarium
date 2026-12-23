@@ -26,13 +26,13 @@ A scene can still fail when you apply it if the check is still running, reaches 
 deadline or could not run because the service was busy or stopped. The same can happen if the
 project changes after the check or if a problem arises while preparing to render on the GPU. Your
 previous wallpaper stays in place and the picker shows **Wallpaper “…” was not applied**. Open
-**Details** under that message to see the engine's reason (for example, `particle operator vortex`).
+**Details** under that message to see the engine's reason (for example, `particle operator capvelocity`).
 The same reason appears in the service log (`journalctl --user -u wallarium.service -b`), and
 `wallarium preview` prints it in the terminal.
 
-In the latest check of the developer's library, 68 of its 70 scenes loaded and drew; the other two
-stopped on a refraction normal map format and on a video texture inside the scene (video textures
-are supported since that check). Loading proves that nothing is refused, not that every frame
+In the latest check of the developer's library, 69 of its 70 scenes loaded and drew; the remaining
+one is refused because the pages of its animated textures are larger than the memory limit for one
+texture. Loading proves that nothing is refused, not that every frame
 matches Wallpaper Engine.
 
 ## Scene
@@ -54,9 +54,8 @@ Supported, in short (details and limits: [supported features](features.md)):
 
 Refused (the reason names the feature):
 
-- some particle setups: `vortex` and other uncommon operators and initializers, more than one
-  emitter in a system, emitter delay and duration, refraction on perspective sprites or with an
-  unusual normal map, certain atlas combinations, child systems that inherit control points;
+- some particle setups: uncommon operators and initializers, more than one
+  emitter in a system, emitter delay and duration, refraction on perspective sprites, certain atlas combinations, child systems that inherit control points;
 - some shader features of individual wallpapers, and modified copies of a few built-in effects;
 - perspective layers with depth or tilted in 3D, layers rotated about the X or Y axis, shapes other
   than `quad`;
@@ -76,7 +75,9 @@ Shown as partially supported (the picker names what is not played):
 Ignored without a refusal (the scene plays, but differs from Wallpaper Engine):
 
 - the HDR bloom settings (the standard bloom is used);
-- a particle emitter placed on a control point that follows the mouse emits from its own origin.
+- a particle emitter placed on a control point that follows the mouse emits from its own origin;
+- a script that changes a particle system's instance settings while the scene plays, for example its
+  playback rate with the music: the system keeps the value the scene starts with.
 
 Very large scenes can exceed the engine's memory budget for decoded textures and are refused with
 `BudgetExceeded`; a hidden layer over the budget is skipped with a warning instead.

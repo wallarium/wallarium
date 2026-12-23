@@ -423,6 +423,7 @@ mod offscreen {
     }
     fn layer(extent: [u32; 2], color: [u8; 4], origin: [f32; 3], size: [f32; 2]) -> SceneImage {
         SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -472,7 +473,7 @@ mod offscreen {
             refraction: None,
             trail: None,
             rope: None,
-            orientation: wlr_content::ParticleOrientation::Screen,
+            orientation: wlr_content::ParticleOrientation::Screen { world: false },
             angular_motion: None,
             perspective: false,
             rotation_min: [0.0; 3],
@@ -483,6 +484,7 @@ mod offscreen {
                 rgba: vec![180, 120, 40, 255],
             }),
             placement: ParticlePlacement {
+                pivot: [0.; 2],
                 worldspace: false,
                 parallax_depth: [0.; 2],
                 model: [
@@ -505,6 +507,7 @@ mod offscreen {
             sequence_multiplier: 1.0,
             frame_blend: true,
             random_frame: false,
+            playback_rate: 1.,
             start_time: 0.0,
             speed: 1.0,
             size_multiplier: 1.0,

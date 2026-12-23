@@ -119,7 +119,9 @@ impl Plan {
                 // uploaded auxiliaries. Godrays also keeps current as its base
                 // throughout all five internal draws. Treat that whole execution
                 // as one read boundary with persistent native targets.
-                ImageEffect::Godrays(_) | ImageEffect::WaterRipple(_) => {
+                ImageEffect::CopyBackground
+                | ImageEffect::Godrays(_)
+                | ImageEffect::WaterRipple(_) => {
                     graph.read(graph.current, step);
                     graph.current = None;
                     outputs.push(None);

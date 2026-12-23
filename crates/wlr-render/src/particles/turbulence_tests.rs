@@ -220,9 +220,9 @@ fn turbulence_adds_birth_velocity_once_preserving_old_rng_alpha_and_replay() {
     assert_eq!(once, simulation.snapshot(Duration::from_secs(1)).unwrap());
     simulation.snapshot(Duration::from_secs(3)).unwrap();
     assert_eq!(once, simulation.snapshot(Duration::from_secs(1)).unwrap());
-    // Independent SplitMix words24/25 =1467950/7338483 out of2^24,
-    // AFTER old21 draws and optional alpha-envelope22/23 give speed10.8749666214
-    // and phase.462444603443; the position follows from the analytic curl kernel.
+    // Independent SplitMix words22/23 =13234824/33947 out of2^24,
+    // AFTER 19 draws and the alpha-envelope 20/21, give the speed and phase;
+    // the birth is at the origin and speed 2 for half a second adds it once.
     config.turbulent_velocity = Some(ParticleTurbulentVelocity {
         speed: [10., 20.],
         phase: [0.2, 0.8],
@@ -234,10 +234,21 @@ fn turbulence_adds_birth_velocity_once_preserving_old_rng_alpha_and_replay() {
         .unwrap()
         .particle_at(1, Duration::from_millis(250), 0.5)
         .unwrap();
-    near(
-        std::array::from_fn(|i| f64::from(seeded.position_size[i])),
-        [5.68612003326416, -9.898937225341797, -2.823399066925049],
+    let expected = turbulence::Field::new(config.turbulent_velocity.unwrap()).velocity(
+        [0.; 3],
+        Duration::from_millis(250),
+        0.201_214_04,
+        17.888_57,
+        config.perspective,
     );
+    let ballistic = [1., -2., 3.];
+    for axis in 0..3 {
+        let actual = seeded.position_size[axis] - ballistic[axis];
+        assert!(
+            (actual - expected[axis]).abs() < 1e-4,
+            "{actual} != {expected:?}"
+        );
+    }
     config.turbulent_velocity = Some(ParticleTurbulentVelocity {
         phase: [0.; 2],
         ..settings()
@@ -406,7 +417,7 @@ fn turbulence_uses_stored_tick_birth_after_capacity_drops_not_admission_id_or_fr
 #[test]
 fn authored_forward_enters_the_y_mirrored_simulation_space() {
     // smoke1: forward +Y, narrow cone. A zero curl yields the flipped forward,
-    // which the orthographic vertex mirror draws rising (decision `particles/ortho-center-mirror-once`).
+    // which the orthographic vertex mirror draws rising (decision `particles/center-mirror-both-cameras`).
     let field = turbulence::Field::new(ParticleTurbulentVelocity {
         forward: [0., 1., 0.],
         ..settings()

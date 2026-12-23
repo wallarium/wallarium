@@ -536,6 +536,7 @@ fn clamp_scene(row: &Scene) -> Result<Scene, String> {
         height: 1,
         clear_color: [0.; 4],
         images: vec![wlr_content::SceneImage {
+            pivot: row.images[0].pivot,
             initially_visible: true,
             source: ImageSource::Raw(source),
             origin: row.images[0].origin,

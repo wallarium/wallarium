@@ -61,7 +61,7 @@ fn layer_factors_apply_once_at_all_depths_without_changing_placement_or_other_la
     let scene = load(&fixture, json!({"alpha":{"value":0.5},"lifetime":1.5,"count":1.5,"rate":0.5,"size":2,"speed":0.5,"colorn":"0.25 0.5 0.75"})).unwrap();
     assert_eq!(scene.particles.len(), 4);
     for (index, (capacity, rate, lifetime, prewarm)) in
-        [(3, 2., 3., 0.), (4, 1., 6., 1.), (6, 0.5, 9., 3.)]
+        [(2, 6., 3., 0.), (3, 3., 6., 0.5), (4, 1.5, 9., 1.5)]
             .into_iter()
             .enumerate()
     {
@@ -69,7 +69,11 @@ fn layer_factors_apply_once_at_all_depths_without_changing_placement_or_other_la
         assert_eq!(particle.max_count, capacity);
         assert_eq!(particle.rate, rate);
         assert_eq!(particle.lifetime, [lifetime; 2]);
-        assert_eq!(particle.start_time, prewarm);
+        assert_eq!(
+            particle.start_time, prewarm,
+            "prewarmed at the playback rate"
+        );
+        assert_eq!(particle.playback_rate, 0.5);
         assert_eq!(particle.alpha_multiplier, 0.5);
         assert_eq!(particle.size_multiplier, 2.);
         assert_eq!(particle.speed, 0.5);
@@ -84,6 +88,7 @@ fn layer_factors_apply_once_at_all_depths_without_changing_placement_or_other_la
     let untreated = &scene.particles[3];
     assert_eq!(untreated.max_count, 2);
     assert_eq!(untreated.rate, 4.);
+    assert_eq!(untreated.playback_rate, 1.);
     assert_eq!(untreated.lifetime, [2.; 2]);
     assert_eq!(untreated.alpha_multiplier, 1.);
     assert_eq!(untreated.size_multiplier, 1.);
@@ -92,9 +97,9 @@ fn layer_factors_apply_once_at_all_depths_without_changing_placement_or_other_la
 }
 
 #[test]
-fn zero_opacity_and_zero_rate_remain_distinct_and_descendant_limits_are_atomic() {
+fn zero_opacity_and_zero_count_remain_distinct_and_descendant_limits_are_atomic() {
     let fixture = graph();
-    for modifiers in [json!({"alpha":0}), json!({"rate":0})] {
+    for modifiers in [json!({"alpha":0}), json!({"count":0})] {
         let scene = load(&fixture, modifiers.clone()).unwrap();
         for (index, particle) in scene.particles[..3].iter().enumerate() {
             assert_eq!(particle.max_count, [2, 3, 4][index]);
@@ -106,7 +111,7 @@ fn zero_opacity_and_zero_rate_remain_distinct_and_descendant_limits_are_atomic()
                     1.
                 }
             );
-            assert_eq!(particle.rate == 0., modifiers.get("rate").is_some());
+            assert_eq!(particle.rate == 0., modifiers.get("count").is_some());
         }
         assert_eq!(scene.particles[3].rate, 4.);
         assert_eq!(scene.particles[3].alpha_multiplier, 1.);
@@ -203,7 +208,7 @@ fn sibling_asset_reuse_and_a_second_layer_keep_independent_modifier_values() {
     fixture.node("root", &root);
     fixture.node("leaf", &node());
     fixture.scene(json!([
-        {"particle":"particles/root.json","origin":"100 100 0","instanceoverride":{"alpha":0.5,"lifetime":0.5,"rate":2}},
+        {"particle":"particles/root.json","origin":"100 100 0","instanceoverride":{"alpha":0.5,"lifetime":0.5,"count":2}},
         {"particle":"particles/leaf.json","origin":"100 100 0"}
     ]));
     let scene = load_scene(&fixture.0, None).unwrap();

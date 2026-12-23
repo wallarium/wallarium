@@ -50,6 +50,7 @@ impl SceneTargets {
                     index,
                     ImageLayerState {
                         origin: image.origin,
+                        pivot: image.pivot,
                         size: image.size,
                         scale: image.scale,
                         angles: image.angles,

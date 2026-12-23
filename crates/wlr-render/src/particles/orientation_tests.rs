@@ -1,119 +1,200 @@
-//! Upright/fixed sprite bases in the instance's coordinate frame.
+//! Sprite orientation read off real frames of a turned system: where the quad's
+//! authored corner lands, for every orientation and coordinate space.
 use super::*;
 use wlr_content::ParticleOrientation as O;
 
-fn rotation_z(angle: f32, scale: f32) -> [[f32; 4]; 4] {
-    let (s, c) = angle.sin_cos();
+const SIDE: u32 = 200;
+
+/// The placement of a layer in the scene centre with these authored radians,
+/// as the loader composes it: Z · Y · X in the mirrored simulation space.
+fn turned(angles: [f32; 3], scale: [f32; 2]) -> [[f32; 4]; 4] {
+    let (sx, cx) = (-angles[0]).sin_cos();
+    let (sy, cy) = angles[1].sin_cos();
+    let (sz, cz) = (-angles[2]).sin_cos();
+    let rotate = |v: [f32; 3]| {
+        let v = [v[0], cx * v[1] - sx * v[2], sx * v[1] + cx * v[2]];
+        let v = [cy * v[0] + sy * v[2], v[1], -sy * v[0] + cy * v[2]];
+        [cz * v[0] - sz * v[1], sz * v[0] + cz * v[1], v[2], 0.]
+    };
     [
-        [c * scale, s * scale, 0., 0.],
-        [-s * scale, c * scale, 0., 0.],
-        [0., 0., scale, 0.],
-        [10., 20., 0., 1.],
+        rotate([scale[0], 0., 0.]),
+        rotate([0., scale[1], 0.]),
+        rotate([0., 0., 1.]),
+        [0., 0., 0., 1.],
     ]
 }
 
-fn close(a: [f32; 4], b: [f32; 4]) -> bool {
-    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+/// One 80-pixel quad: its right half red, its upper half green.
+fn sprite(orientation: O, model: [[f32; 4]; 4], worldspace: bool) -> ParticleSystem {
+    let mut system = super::tests::system();
+    system.perspective = false;
+    system.orientation = orientation;
+    system.placement.model = model;
+    system.placement.worldspace = worldspace;
+    system.texture = wlr_content::ParticleTexture::Static(wlr_content::DecodedImage {
+        width: 2,
+        height: 2,
+        rgba: [
+            [0, 255, 0, 255],
+            [255, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 0, 0, 255],
+        ]
+        .concat(),
+    });
+    system.rate = 1.;
+    system.max_count = 1;
+    system.start_time = 1.;
+    system.lifetime = [100.; 2];
+    system.velocity_min = [0.; 3];
+    system.velocity_max = [0.; 3];
+    system.size = [80.; 2];
+    system.color_min = [1.; 3];
+    system.color_max = [1.; 3];
+    system.fade_in = 0.;
+    system
 }
 
-fn placement(model: [[f32; 4]; 4], worldspace: bool) -> wlr_content::ParticlePlacement {
-    wlr_content::ParticlePlacement {
-        model,
-        worldspace,
-        parallax_depth: [0.; 2],
-    }
+/// Directions (Y up, scene pixels) from the quad's centre to the middle of
+/// its right (red) half and of its upper (green) half.
+fn axes(gpu: &Gpu, system: ParticleSystem) -> [[f64; 2]; 2] {
+    let scene = Scene {
+        width: SIDE,
+        height: SIDE,
+        clear_color: [0., 0., 0., 1.],
+        draw_order: None,
+        particles: vec![system],
+        images: Vec::new(),
+        particle_atlases: Vec::new(),
+        sounds: Vec::new(),
+        property_animations: Vec::new(),
+        property_modules: Vec::new(),
+        bloom: None,
+        parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
+        shake: None,
+    };
+    let mut renderer =
+        crate::SceneRenderer::new(gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let pixels = renderer.capture(gpu, [SIDE; 2], Duration::ZERO, 0).unwrap();
+    [0, 1].map(|channel| {
+        let (mut sum, mut weight) = ([0.; 2], 0.);
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let value = f64::from(pixel[channel]);
+            sum[0] += value * ((index as u32 % SIDE) as f64 + 0.5 - 100.);
+            sum[1] += value * (100. - (index as u32 / SIDE) as f64 - 0.5);
+            weight += value;
+        }
+        assert!(weight > 0., "the quad is visible");
+        sum.map(|v| v / weight)
+    })
 }
 
-#[test]
-fn screen_keeps_the_disabled_zero_basis() {
-    assert_eq!(
-        orientation_basis(O::Screen, &placement(rotation_z(1.0, 2.0), false)).unwrap(),
-        [[0.; 4]; 3]
-    );
+/// Distance of those points on an unturned quad facing the viewer.
+fn reach(gpu: &Gpu) -> f64 {
+    let model = turned([0.; 3], [1., 1.]);
+    let [right, up] = axes(gpu, sprite(O::Screen { world: false }, model, false));
+    assert!((right[0] - up[1]).abs() < 0.1 && right[1].abs() < 0.1 && up[0].abs() < 0.1);
+    right[0]
 }
 
-#[test]
-fn local_basis_rotates_with_the_system_and_world_basis_does_not() {
-    // 3047405322 Rain_Splash: upright about Z with renderer Worldspace on a
-    // system rotated by 3.126 rad and scaled 2.5.
-    let model = rotation_z(3.126, 2.5);
-    let local_placement = placement(model, false);
-    let local = orientation_basis(
-        O::Upright {
-            axis: [0., 0., 1.],
-            world: false,
-        },
-        &local_placement,
-    )
-    .unwrap();
-    assert!(close(local[0], [1., 0., 0., 1.]));
-    assert!(close(local[1], [0., 0., 1., 0.]));
-    assert!(close(local[2], [0., -1., 0., 0.]));
-    let world = orientation_basis(
-        O::Upright {
-            axis: [0., 0., 1.],
-            world: true,
-        },
-        &local_placement,
-    )
-    .unwrap();
-    // model · local-basis = scale · world-basis: the rotation is undone,
-    // the system scale still sizes the sprite.
-    for (column, expected) in world
-        .iter()
-        .zip([[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]])
-    {
-        let mapped: [f32; 3] =
-            std::array::from_fn(|row| (0..3).map(|k| model[k][row] * column[k]).sum::<f32>());
-        for (value, want) in mapped.iter().zip(expected) {
-            assert!((value - 2.5 * want).abs() < 1e-4, "{mapped:?}");
+#[track_caller]
+fn assert_axes(actual: [[f64; 2]; 2], reach: f64, right: [f64; 2], up: [f64; 2]) {
+    for (actual, expected) in actual.into_iter().zip([right, up]) {
+        for (a, e) in actual.into_iter().zip(expected) {
+            assert!(
+                (a / reach - e).abs() < 0.05,
+                "{:?}, expected right {right:?} up {up:?}",
+                actual.map(|v| v / reach)
+            );
         }
     }
-    assert_eq!(world[0][3], 1., "enabled");
-    assert!(
-        orientation_basis(
-            O::Fixed {
-                axis: [0., 0., 1.],
-                world: true
-            },
-            &placement([[0.; 4]; 4], false),
-        )
-        .is_err()
-    );
+}
+
+const TURN: f32 = 0.7;
+
+#[test]
+#[ignore = "requires Vulkan; sprite orientation of a turned system"]
+fn sprites_turn_with_the_system_unless_their_renderer_is_worldspace() {
+    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
+    let reach = reach(&gpu);
+    let (sin, cos) = f64::from(TURN).sin_cos();
+    let fixed = |world| O::Fixed {
+        axis: [0., 0., 1.],
+        world,
+    };
+    let up = O::Upright { axis: [0., 1., 0.] };
+    let model = turned([0., 0., TURN], [1., 1.]);
+    for worldspace in [false, true] {
+        for orientation in [O::Screen { world: false }, fixed(false), up] {
+            assert_axes(
+                axes(&gpu, sprite(orientation, model, worldspace)),
+                reach,
+                [cos, sin],
+                [-sin, cos],
+            );
+        }
+        for orientation in [O::Screen { world: true }, fixed(true), O::UprightInScene] {
+            assert_axes(
+                axes(&gpu, sprite(orientation, model, worldspace)),
+                reach,
+                [1., 0.],
+                [0., 1.],
+            );
+        }
+    }
+}
+
+/// The leaves of 2104051061: a layer turned by 120 degrees about X.
+#[test]
+#[ignore = "requires Vulkan; screen sprites of a tilted system"]
+fn screen_sprites_of_a_tilted_system_face_the_viewer() {
+    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
+    let reach = reach(&gpu);
+    let tilt = 120_f32.to_radians();
+    let (sin, cos) = f64::from(TURN).sin_cos();
+    for worldspace in [false, true] {
+        let screen = |angles| {
+            let system = sprite(
+                O::Screen { world: false },
+                turned(angles, [1., 1.]),
+                worldspace,
+            );
+            axes(&gpu, system)
+        };
+        assert_axes(screen([tilt, 0., 0.]), reach, [1., 0.], [0., 1.]);
+        assert_axes(screen([0., tilt, 0.]), reach, [1., 0.], [0., 1.]);
+        assert_axes(screen([tilt, 0., TURN]), reach, [cos, sin], [-sin, cos]);
+    }
+    // A mirrored layer mirrors its sprites, tilted or not.
+    for angles in [[0.; 3], [0.5, 0., 0.]] {
+        let model = turned(angles, [-1., 1.]);
+        assert_axes(
+            axes(&gpu, sprite(O::Screen { world: false }, model, false)),
+            reach,
+            [-1., 0.],
+            [0., 1.],
+        );
+    }
 }
 
 #[test]
-fn worldspace_sprite_uses_scene_orientation_or_rotates_local_orientation() {
-    let mut model = rotation_z(std::f32::consts::FRAC_PI_2, 2.);
-    model[1] = model[1].map(|v| v * 1.5);
-    let mut world_placement = placement(model, true);
-    let fixed_local = O::Fixed {
-        axis: [0., 0., 1.],
-        world: false,
+fn a_collapsed_system_has_no_orientation_to_convert() {
+    let placement = |worldspace| wlr_content::ParticlePlacement {
+        pivot: [0.; 2],
+        model: turned([0., 0., TURN], [0., 1.]),
+        worldspace,
+        parallax_depth: [0.; 2],
     };
-    let fixed_scene = O::Fixed {
+    let fixed = |world| O::Fixed {
         axis: [0., 0., 1.],
-        world: true,
+        world,
     };
-    let local = orientation_basis(fixed_local, &world_placement).unwrap();
-    assert!(close(local[0], [0., 1., 0., 1.]));
-    assert!(close(local[1], [-1., 0., 0., 0.]));
-    assert!(close(local[2], [0., 0., 1., 0.]));
-    let scene = [[1., 0., 0., 1.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
-    assert_eq!(
-        orientation_basis(fixed_scene, &world_placement).unwrap(),
-        scene
-    );
-    for axis in [0, 2] {
-        world_placement.model = model;
-        world_placement.model[axis] = [0.; 4];
-        assert!(orientation_basis(fixed_local, &world_placement).is_err());
+    for worldspace in [false, true] {
+        assert!(orientation_basis(fixed(!worldspace), &placement(worldspace)).is_err());
+        assert!(orientation_basis(fixed(worldspace), &placement(worldspace)).is_ok());
         assert_eq!(
-            orientation_basis(fixed_scene, &world_placement).unwrap(),
-            scene
-        );
-        assert_eq!(
-            orientation_basis(O::Screen, &world_placement).unwrap(),
+            orientation_basis(O::Screen { world: false }, &placement(worldspace)).unwrap(),
             [[0.; 4]; 3]
         );
     }

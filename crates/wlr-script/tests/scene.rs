@@ -393,18 +393,18 @@ fn clock_text_nul_hiding_timers_and_random_are_deterministic() {
 }
 
 #[test]
-fn unsupported_api_is_refused_by_name_even_when_caught() {
+fn unsupported_api_refuses_the_scene_by_name_while_it_is_prepared() {
     for (source, api) in [
         (
-            "export function update(v){ thisLayer.getVideoTexture(); }",
+            "export function init(v){ thisLayer.getVideoTexture(); }",
             "layer.getVideoTexture",
         ),
         (
-            "export function update(v){ try { engine.openUserShortcut('x'); } catch (e) {} return v; }",
+            "export function init(v){ try { engine.openUserShortcut('x'); } catch (e) {} return v; }",
             "engine.openUserShortcut",
         ),
         (
-            "export function update(v){ thisScene.bloom = true; }",
+            "export function init(v){ thisScene.bloom = true; }",
             "thisScene.bloom (write)",
         ),
         (
@@ -412,7 +412,7 @@ fn unsupported_api_is_refused_by_name_even_when_caught() {
             "module WEMedia",
         ),
         (
-            "export function update(v){ thisLayer.alignment = 'diagonal'; }",
+            "export function init(v){ thisLayer.alignment = 'diagonal'; }",
             "layer.alignment diagonal",
         ),
         (
@@ -434,6 +434,78 @@ fn unsupported_api_is_refused_by_name_even_when_caught() {
         )
         .unwrap_err();
         assert_eq!(error, SceneError::Unsupported(api.into()), "{source}");
+    }
+}
+
+#[test]
+fn a_failing_timer_disables_the_module_that_set_it() {
+    let outcome = run(
+        &setup(
+            vec![layer("a", LayerKind::Image)],
+            vec![
+                program(
+                    0,
+                    Binding::Alpha,
+                    ScriptValue::Number(0.0),
+                    "export function update(v){ return v + 1; }",
+                ),
+                program(
+                    0,
+                    Binding::Detached,
+                    ScriptValue::Number(0.0),
+                    "setTimeout(() => { throw new Error('late'); }, 40);
+                     export function update(v){ return v + 1; }",
+                ),
+            ],
+        ),
+        5,
+    )
+    .unwrap();
+    assert!(outcome.programs[0].live);
+    // The layer starts opaque: five updates over 1.
+    assert_eq!(outcome.layers[0].changes.alpha, Some(6.0));
+    assert!(!outcome.programs[1].live);
+    // Ticks at 0 and 33 ms updated it before the timer came due at 40 ms.
+    assert_eq!(outcome.programs[1].value, Some(ScriptValue::Number(2.0)));
+}
+
+/// One event handler with an unknown API must not stop the clock of the scene.
+#[test]
+fn unsupported_api_of_a_shown_scene_disables_only_its_module() {
+    for call in [
+        "thisLayer.getVideoTexture();",
+        "try { thisLayer.getVideoTexture(); } catch (e) {}",
+    ] {
+        let source = format!("export function update(v){{ {call} return false; }}");
+        let outcome = run(
+            &setup(
+                vec![layer("a", LayerKind::Image)],
+                vec![
+                    program(0, Binding::Visible, ScriptValue::Bool(true), &source),
+                    program(
+                        0,
+                        Binding::Alpha,
+                        ScriptValue::Number(1.0),
+                        "export function update(v){ return v / 2; }",
+                    ),
+                ],
+            ),
+            2,
+        )
+        .unwrap();
+        assert!(!outcome.programs[0].live, "{call}");
+        assert_eq!(outcome.layers[0].changes.visible, None);
+        assert_eq!(outcome.layers[0].changes.alpha, Some(0.25));
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("of layer \"a\"")
+                    && line.contains("disabled")
+                    && line.contains("layer.getVideoTexture")),
+            "{:?}",
+            outcome.diagnostics
+        );
     }
 }
 
@@ -768,7 +840,7 @@ fn supervised_child_returns_outcome_refusal_or_timeout() {
             0,
             Binding::Text,
             ScriptValue::Text("".into()),
-            "export function update(){ thisLayer.play(); }",
+            "export function init(){ thisLayer.play(); }",
         )],
     );
     assert_eq!(

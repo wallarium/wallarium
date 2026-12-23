@@ -116,6 +116,7 @@ fn fixtures() -> Vec<(&'static str, ParticleSystem, bool)> {
         scale: 0.5,
         time_scale: 0.1,
         mask: [1.; 3],
+        audio: None,
     });
     list.push(("pool_turbulence", turbulent, false));
     let mut worldspace = pooled();
@@ -223,16 +224,18 @@ fn run(system: &ParticleSystem, atlas: bool, recycle: bool) -> u64 {
 /// Digests recorded on main ab6f6cc, before per-frame storage was reused; re-pinned
 /// when `Instance` gained `uv_next` and then `uv_next_basis` (the first 160 bytes of
 /// every instance still hash to the ab6f6cc values; the first 176 to dae98b42's).
+/// Re-pinned again when `colorrandom` came to draw one number per birth instead of
+/// three (decision `particles/colorrandom-one-draw`).
 const GOLDEN: &[(&str, u64)] = &[
-    ("pool", 0xba031b517cbad969),
-    ("pool_atlas", 0xed9a913a07ce4b39),
-    ("pool_turbulence", 0xc4da5d7b07b1863e),
-    ("pool_worldspace", 0xa69f0bd62503ab80),
-    ("pool_rope_chain", 0x134c40117590475a),
-    ("pool_rope_trail", 0x57f7d0ecfa523fcd),
-    ("rate_cached", 0x59699a373f76fd7c),
+    ("pool", 0x6319a335a71e26df),
+    ("pool_atlas", 0x64e48e510254ad8f),
+    ("pool_turbulence", 0x62cc64cadf611228),
+    ("pool_worldspace", 0x2fb1367f2e2c7e14),
+    ("pool_rope_chain", 0x6ee902fbc4a34ae6),
+    ("pool_rope_trail", 0x835b7ec672ccb966),
+    ("rate_cached", 0x5282a88d7c6829ce),
     ("rate_atlas", 0x9ac93c4e7f805825),
-    ("burst", 0xd513fb43d1af296c),
+    ("burst", 0x927b701f4c18e11d),
     ("rate_zero", 0x52014397078ac885),
 ];
 
@@ -378,7 +381,7 @@ fn event_runtime_snapshots_match_digest_pinned_before_storage_reuse() {
     assert_eq!(hash, EVENT_GOLDEN);
 }
 
-const EVENT_GOLDEN: u64 = 0xab959f0c28f8d522;
+const EVENT_GOLDEN: u64 = 0xc0d5754a5d0fe7fe;
 
 /// Before storage reuse the event runtime allocated 5.4 times per frame.
 #[test]

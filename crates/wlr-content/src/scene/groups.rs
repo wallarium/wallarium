@@ -4,28 +4,30 @@
 //!
 //! This is the minimal parent interface the render path needs: which group,
 //! if any, owns an object. Parent transforms are not resolved here.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{ContentError, invalid, unsupported};
+use super::{ContentError, PrefixRead, invalid, unsupported};
 
 /// Longest `parent` chain followed; deeper hierarchies are refused.
 const MAX_PARENT_DEPTH: usize = 64;
 
-/// Object index → owning group object index, for every object inside a group.
 #[derive(Debug, Default)]
 pub(super) struct CompositionGroups {
+    /// Object index → owning group object index, for every object inside a group.
     member_of: BTreeMap<usize, usize>,
+    /// Parents that are the frame itself.
+    frames: BTreeSet<usize>,
 }
 
 impl CompositionGroups {
-    /// `is_group` is asked only about objects that some other object names as
+    /// `prefix_read` is asked only about objects that some other object names as
     /// its parent, so scenes without hierarchy evaluate nothing.
     pub(super) fn plan(
         objects: &[Value],
         asset: &str,
-        mut is_group: impl FnMut(&Value) -> bool,
+        mut prefix_read: impl FnMut(&Value) -> Option<PrefixRead>,
     ) -> Result<Self, ContentError> {
         let parent_of = |object: &Value| object.get("parent").and_then(Value::as_u64);
         if !objects.iter().any(|object| parent_of(object).is_some()) {
@@ -45,7 +47,7 @@ impl CompositionGroups {
                 .and_then(|id| ids.get(&id).copied().flatten())
                 .filter(|&parent| parent != index)
         };
-        let mut groups: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut parents = BTreeMap::new();
         let mut result = Self::default();
         for index in 0..objects.len() {
             let mut cursor = index;
@@ -63,10 +65,13 @@ impl CompositionGroups {
                         "object parent chain deeper than 64 or cyclic",
                     ));
                 }
-                let group = *groups
+                let read = *parents
                     .entry(parent)
-                    .or_insert_with(|| is_group(&objects[parent]));
-                if group {
+                    .or_insert_with(|| prefix_read(&objects[parent]));
+                if read == Some(PrefixRead::Frame) {
+                    result.frames.insert(parent);
+                }
+                if read == Some(PrefixRead::Group) {
                     if owner.is_some() {
                         return Err(unsupported(asset, "nested composition groups"));
                     }
@@ -79,6 +84,11 @@ impl CompositionGroups {
             }
         }
         Ok(result)
+    }
+
+    /// Whether a parent of some object is a fullscreen layer.
+    pub(super) fn is_frame(&self, object_index: usize) -> bool {
+        self.frames.contains(&object_index)
     }
 
     /// The group object that draws this object, if any.
@@ -143,7 +153,9 @@ mod tests {
     use serde_json::json;
 
     fn groups(objects: &[Value]) -> Result<CompositionGroups, ContentError> {
-        CompositionGroups::plan(objects, "scene", |object| object.get("group").is_some())
+        CompositionGroups::plan(objects, "scene", |object| {
+            object.get("group").map(|_| PrefixRead::Group)
+        })
     }
 
     #[test]

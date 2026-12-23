@@ -10,8 +10,8 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use wlr_content::{
     ParticleAlpha, ParticleAlphaComposition, ParticleAlphaOscillation, ParticleAngularMotion,
-    ParticleBlend, ParticleColorChange, ParticleControlPointAttract, ParticleEmitterShape,
-    ParticleSizeChange, ParticleSizeOscillation, ParticleSystem, Scene,
+    ParticleBlend, ParticleColorChange, ParticleEmitterShape, ParticleSizeChange,
+    ParticleSizeOscillation, ParticleSystem, Scene,
 };
 use wlr_cpu::{
     budget::FrameBudget,
@@ -571,7 +571,7 @@ struct Simulation {
     emission_burst: Option<u32>,
     /// Audio-driven rate (decision `particles/sound-emitter-pulse-law`) and the response of the frame being
     /// prepared (set by [`ParticleRenderer::set_audio_spectrum`]).
-    audio: Option<wlr_content::ParticleAudioEmission>,
+    audio: Option<wlr_content::ParticleAudioResponse>,
     audio_response: f32,
     burst_finished: bool,
     track_deaths: bool,
@@ -579,6 +579,8 @@ struct Simulation {
     event_clock: Option<Duration>,
     pending_deaths: Vec<NaturalDeath>,
     pending_births: Vec<NaturalDeath>,
+    /// Speed of this system's clock against the scene clock.
+    playback_rate: f64,
     start_time: f32,
     sequence_multiplier: f32,
     random_frame: bool,
@@ -636,6 +638,13 @@ struct Simulation {
 }
 
 impl Simulation {
+    /// One draw picks a point between both colours for all channels: a range of
+    /// greys stays grey (decision `particles/colorrandom-one-draw`).
+    fn birth_color(&self, axis: usize, tint: f32) -> f32 {
+        let (min, max) = (self.color_min[axis], self.color_max[axis]);
+        (min + (max - min) * tint) * self.color_multiplier[axis]
+    }
+
     const SNAPSHOT_SLOT_BYTES: u64 = (std::mem::size_of::<SnapshotParticle>()
         + std::mem::size_of::<PreparedSample>()) as u64
         + continuous::Batch::SLOT_BYTES;
@@ -730,6 +739,7 @@ impl Simulation {
             event_clock: None,
             pending_deaths: Vec::new(),
             pending_births: Vec::new(),
+            playback_rate: f64::from(system.playback_rate),
             start_time: system.start_time,
             sequence_multiplier: system.sequence_multiplier,
             random_frame: system.random_frame,
@@ -791,11 +801,16 @@ impl Simulation {
             #[cfg(test)]
             unbatched_continuous: false,
         };
-        result.validate(&system.control_points.attractions)?;
+        result.validate(&system.control_points)?;
         Ok(result)
     }
 
-    fn validate(&self, attractions: &[ParticleControlPointAttract]) -> Result<(), RenderError> {
+    fn validate(&self, control: &wlr_content::ParticleControlPoints) -> Result<(), RenderError> {
+        let wlr_content::ParticleControlPoints {
+            attractions,
+            vortices,
+            ..
+        } = control;
         let values = [
             self.rate,
             self.start_time,
@@ -893,7 +908,10 @@ impl Simulation {
             || !(0.0..=wlr_content::PARTICLE_MAX_RATE).contains(&self.rate)
             || !self.sequence_multiplier.is_finite()
             || !(0.0..=1024.0).contains(&self.sequence_multiplier)
-            || !(0.0..=120.0).contains(&self.start_time)
+            || !(0. ..=wlr_content::PARTICLE_MAX_PREWARM * wlr_content::PARTICLE_MAX_PLAYBACK_RATE)
+                .contains(&self.start_time)
+            || !(0. ..=f64::from(wlr_content::PARTICLE_MAX_PLAYBACK_RATE))
+                .contains(&self.playback_rate)
             || self.lifetime.iter().any(|v| *v <= 0.0 || *v > 3600.0)
             || match self.emitter_shape {
                 ParticleEmitterShape::Sphere { distance } => distance
@@ -955,9 +973,14 @@ impl Simulation {
             ));
         }
         let max_life = self.lifetime[0].max(self.lifetime[1]);
-        let pointer_acceleration_bound: f64 = attractions
+        let operator_acceleration_bound: f64 = attractions
             .iter()
             .map(|attraction| f64::from(attraction.scale.abs()))
+            .chain(
+                vortices
+                    .iter()
+                    .map(|vortex| f64::from(vortex.speed[0].abs().max(vortex.speed[1].abs()))),
+            )
             .sum();
         if !drag_fits_f32(
             self.linear_drag,
@@ -978,8 +1001,8 @@ impl Simulation {
                     + self.emitter_speed[0].abs().max(self.emitter_speed[1].abs())
             }),
             self.gravity
-                .map(|axis| f64::from(axis.abs()) + pointer_acceleration_bound),
-            !attractions.is_empty(),
+                .map(|axis| f64::from(axis.abs()) + operator_acceleration_bound),
+            !attractions.is_empty() || !vortices.is_empty(),
         ) || self.angular_motion.is_some_and(|motion| {
             !drag_fits_f32(
                 motion.drag,
@@ -1025,6 +1048,12 @@ impl Simulation {
         work: &mut usize,
     ) -> Result<Snapshot, RenderError> {
         self.snapshot_reusing(time, atlas, work, None)
+    }
+
+    /// The system's own clock at a scene time: birth, life, motion and
+    /// operators run on it (decision `particles/instance-rate-is-playback`).
+    fn clock(&self, scene: Duration) -> Duration {
+        scene.mul_f64(self.playback_rate)
     }
 
     fn has_continuous_motion(&self) -> bool {
@@ -1685,6 +1714,7 @@ impl Simulation {
         let mut initial_velocity = [0.; 3];
         let mut current_velocity = [0.; 3];
         let mut oscillation = [[0f32; 3]; 3];
+        let tint = rng.unit();
         for axis in 0..3 {
             let direction = if axis == 1 { -1.0 } else { 1.0 };
             let velocity = rng.range([self.velocity_min[axis], self.velocity_max[axis]]);
@@ -1716,8 +1746,7 @@ impl Simulation {
                 current_velocity[axis] = f64::from(self.speed)
                     * (initial_velocity[axis] * (-drag * t).exp() + gravity * first);
             }
-            color[axis] = rng.range([self.color_min[axis], self.color_max[axis]])
-                * self.color_multiplier[axis];
+            color[axis] = self.birth_color(axis, tint);
             let frequency = rng.range(self.frequency);
             let amplitude = rng.range(self.amplitude);
             let phase = rng.range([self.phase[0], self.phase[1] + TAU]);
@@ -2341,7 +2370,7 @@ enum DrawSource {
 
 #[derive(Debug)]
 struct ParticleDraw {
-    parallax_depth: [f32; 2],
+    parallax: crate::ParallaxLayer,
     /// Uploaded static normal map; an atlas normal lives in the atlas arena.
     normal: Option<ImageTarget>,
     /// Drawn by the refraction pipeline over a snapshot of the scene before it.
@@ -2755,7 +2784,7 @@ impl ParticleRenderer {
                 wlr_content::ParticleTexture::Atlas(id) => DrawSource::Atlas(id.index()),
             };
             let normal_texture = match system.refraction.as_ref().map(|profile| &profile.normal) {
-                Some(wlr_content::ParticleNormal::Texture(texture)) => Some(texture),
+                Some(wlr_content::ParticleNormal::Texture(map)) => Some(&map.texture),
                 Some(wlr_content::ParticleNormal::Atlas(_)) | None => None,
             };
             let normal = normal_texture
@@ -2857,7 +2886,7 @@ impl ParticleRenderer {
                 mapped_at_creation: false,
             });
             systems.push(ParticleDraw {
-                parallax_depth: system.placement.parallax_depth,
+                parallax: parallax_layer(&system.placement, [scene.width, scene.height]),
                 normal,
                 refractive: system.refraction.is_some(),
                 blend: system.blend,
@@ -2918,6 +2947,9 @@ impl ParticleRenderer {
         for draw in &mut self.systems {
             if let Some(audio) = draw.state.simulation.audio {
                 draw.state.simulation.audio_response = audio.response(bands16);
+            }
+            if let Some(field) = &mut draw.state.simulation.turbulence {
+                field.set_audio_spectrum(bands16);
             }
         }
     }
@@ -3000,10 +3032,9 @@ impl ParticleRenderer {
                     DrawSource::Static(_) => None,
                     DrawSource::Atlas(index) => Some(&self.atlases[*index].playback),
                 };
-                let snapshot = system
-                    .state
-                    .simulation
-                    .snapshot_with_atlas_budget(time, playback, &mut work)?;
+                let simulation = &mut system.state.simulation;
+                let clock = simulation.clock(time);
+                let snapshot = simulation.snapshot_with_atlas_budget(clock, playback, &mut work)?;
                 if let Some(started) = started {
                     cost += started.elapsed();
                 }
@@ -3024,14 +3055,10 @@ impl ParticleRenderer {
                 DrawSource::Static(_) => None,
                 DrawSource::Atlas(index) => Some(&self.atlases[*index].playback),
             };
-            system
-                .state
-                .simulation
-                .set_model(system.state.params.model)?;
-            let frame = system
-                .state
-                .simulation
-                .snapshot_with_atlas_budget(time, playback, &mut work);
+            let simulation = &mut system.state.simulation;
+            simulation.set_model(system.state.params.model)?;
+            let clock = simulation.clock(time);
+            let frame = simulation.snapshot_with_atlas_budget(clock, playback, &mut work);
             match frame {
                 Ok(frame) => frames.push(frame),
                 Err(error) => {
@@ -3065,12 +3092,12 @@ impl ParticleRenderer {
             for system in self
                 .systems
                 .iter()
-                .filter(|system| system.parallax_depth != [0.; 2])
+                .filter(|system| system.parallax.depth != [0.; 2])
             {
                 rendered_uniform(
                     system.state.params,
                     self.scene_size[0],
-                    system.parallax_depth,
+                    system.parallax,
                     Some(camera),
                 )?;
             }
@@ -3210,7 +3237,7 @@ impl ParticleRenderer {
         let mut params = rendered_uniform(
             system.state.params,
             self.scene_size[0],
-            system.parallax_depth,
+            system.parallax,
             pose.camera,
         )?;
         // The placement offset is a raster shift too; zero for a centered fit.
@@ -3411,7 +3438,14 @@ fn make_uniform_with_atlases(
                 profile.amount,
                 scene_size[0] as f32,
                 scene_size[1] as f32,
-                1.,
+                match &profile.normal {
+                    wlr_content::ParticleNormal::Texture(map) => map.encoding,
+                    // Normal atlases are admitted only as plain RGBA.
+                    wlr_content::ParticleNormal::Atlas(_) => {
+                        wlr_content::NormalEncoding::Uncompressed
+                    }
+                }
+                .x_bias(),
             ]
         }),
         trail: match (system.trail, system.rope) {
@@ -3431,18 +3465,46 @@ fn make_uniform_with_atlases(
     })
 }
 
-/// Sprite basis in the instance's axes, using only rotation to change frames.
+/// Sprite basis in the axes the vertex stage hands to the instance's model,
+/// both Y up; zero when the quad needs none (decision `particles/sprite-orientation`).
 fn orientation_basis(
     orientation: wlr_content::ParticleOrientation,
     placement: &wlr_content::ParticlePlacement,
 ) -> Result<[[f32; 4]; 3], RenderError> {
-    let Some(basis) = orientation.basis() else {
-        return Ok([[0.; 4]; 3]);
+    use wlr_content::ParticleOrientation as O;
+    // The placement maps the mirrored simulation space; sprites are turned in
+    // the scene the mirror shows.
+    let model: [[f32; 4]; 4] = std::array::from_fn(|column| {
+        std::array::from_fn(|row| {
+            let value = placement.model[column][row];
+            if (column == 1) == (row == 1) {
+                value
+            } else {
+                -value
+            }
+        })
+    });
+    let rotation = |require_full_rank| model_rotation(&model, require_full_rank);
+    let (basis, in_scene) = match (orientation, orientation.basis()) {
+        (_, Some(basis)) => basis,
+        (O::Screen { world: true }, None) => (IDENTITY_BASIS, true),
+        (_, None) => {
+            let in_plane =
+                model[2][0] == 0. && model[2][1] == 0. && model[0][2] == 0. && model[1][2] == 0.;
+            // A system turned only in the screen plane already faces the
+            // viewer in its own axes; a collapsed one has no turn to follow.
+            match rotation(placement.worldspace) {
+                Some(_) if in_plane && !placement.worldspace => return Ok([[0.; 4]; 3]),
+                Some(_) if in_plane => (IDENTITY_BASIS, false),
+                Some(rotation) => (facing_viewer(&rotation), true),
+                None => return Ok([[0.; 4]; 3]),
+            }
+        }
     };
-    let basis = if orientation.world() == placement.worldspace {
+    let basis = if in_scene == placement.worldspace {
         basis
     } else {
-        let rotation = model_rotation(&placement.model, placement.worldspace).ok_or_else(|| {
+        let rotation = rotation(placement.worldspace).ok_or_else(|| {
             RenderError::Input(if placement.worldspace {
                 "particle local orientation on a singular worldspace system basis".into()
             } else {
@@ -3464,6 +3526,31 @@ fn orientation_basis(
     let mut out = basis.map(|v| [v[0], v[1], v[2], 0.]);
     out[0][3] = 1.;
     Ok(out)
+}
+
+const IDENTITY_BASIS: wlr_content::SpriteBasis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+
+/// The part of a rotation that turns about the view axis; its tilt is dropped.
+/// A mirrored system keeps its mirror.
+fn facing_viewer(rotation: &[[f32; 3]; 3]) -> wlr_content::SpriteBasis {
+    let [x, y, z] = *rotation;
+    let determinant = x[0] * (y[1] * z[2] - y[2] * z[1])
+        + x[1] * (y[2] * z[0] - y[0] * z[2])
+        + x[2] * (y[0] * z[1] - y[1] * z[0]);
+    let mirror = if determinant < 0. { -1. } else { 1. };
+    let (cos, sin) = (x[0] * mirror + y[1], x[1] * mirror - y[0]);
+    let length = cos.hypot(sin);
+    // Seen from behind there is no preferred turn.
+    let (cos, sin) = if length > 1e-6 {
+        (cos / length, sin / length)
+    } else {
+        (1., 0.)
+    };
+    [
+        [cos * mirror, sin * mirror, 0.],
+        [-sin, cos, 0.],
+        [0., 0., 1.],
+    ]
 }
 
 /// Orthonormal rotation (columns) of a model's linear part by Gram-Schmidt.
@@ -3501,33 +3588,35 @@ fn model_rotation(model: &[[f32; 4]; 4], require_full_rank: bool) -> Option<[[f3
     Some([x, y, z])
 }
 
+fn parallax_layer(
+    placement: &wlr_content::ParticlePlacement,
+    scene_size: [u32; 2],
+) -> crate::ParallaxLayer {
+    crate::ParallaxLayer::new(placement.parallax_depth, placement.pivot, scene_size)
+}
+
 // Translate only the final visible copy, in scene axes after static/event placement.
 // This never feeds camera motion back into birth positions, frozen models or noise.
 fn rendered_uniform(
     mut params: Uniform,
     scene_width: u32,
-    depth: [f32; 2],
+    layer: crate::ParallaxLayer,
     camera: Option<crate::CameraOffset>,
 ) -> Result<Uniform, RenderError> {
-    if depth != [0.; 2]
+    if layer.depth != [0.; 2]
         && let Some(camera) = camera
     {
         let origin = crate::camera_origin(
             camera,
             scene_width,
             [params.model[3][0], params.model[3][1]],
-            depth,
+            layer,
         )?;
-        // The camera delta is a Y-up scene displacement; an orthographic model
-        // lives in the Y-mirrored simulation space the vertex stage mirrors back.
-        let mirror = if params.texture_ratio[1] > 0. {
-            -1.
-        } else {
-            1.
-        };
+        // The camera delta is a Y-up scene displacement; the model lives in the
+        // Y-mirrored simulation space the vertex stage mirrors back.
         let delta = [
             origin[0] - params.model[3][0],
-            mirror * (origin[1] - params.model[3][1]),
+            -(origin[1] - params.model[3][1]),
         ];
         params.worldspace_camera[0] = delta[0];
         params.worldspace_camera[1] = delta[1];
@@ -3655,16 +3744,8 @@ pub(crate) fn reservation(scene: &Scene) -> Result<u64, RenderError> {
         if let Some(profile) = &system.refraction {
             let normal_fits = match (&profile.normal, &system.texture) {
                 // A static map serves every atlas page too (decision `particles/refraction-wider-support`).
-                (wlr_content::ParticleNormal::Texture(normal), _) => {
-                    normal.info.flags == 2
-                        && normal.info.logical == normal.info.storage
-                        && normal.info.sampling
-                            == (wlr_content::TextureSampling {
-                                address: wlr_content::TextureAddress::ClampToEdge,
-                                mag: wlr_content::TextureFilter::Linear,
-                                min: wlr_content::TextureFilter::Linear,
-                                mip: wlr_content::TextureFilter::Linear,
-                            })
+                (wlr_content::ParticleNormal::Texture(map), _) => {
+                    map.texture.info.logical == map.texture.info.storage
                 }
                 // Sampled at the sprite's frame UVs: page for page, plain RGBA
                 // sprite and normal channels (decision `particles/refraction-atlas-no-normal`).
@@ -3694,9 +3775,9 @@ pub(crate) fn reservation(scene: &Scene) -> Result<u64, RenderError> {
                     "invalid bounded particle refraction profile".into(),
                 ));
             }
-            if let wlr_content::ParticleNormal::Texture(normal) = &profile.normal {
+            if let wlr_content::ParticleNormal::Texture(map) = &profile.normal {
                 bytes = bytes
-                    .checked_add(crate::authored::rgba_material_bytes(normal)?)
+                    .checked_add(crate::authored::rgba_material_bytes(&map.texture)?)
                     .ok_or_else(|| {
                         RenderError::Input("particle normal reservation overflow".into())
                     })?;
@@ -3747,7 +3828,7 @@ mod tests {
             refraction: None,
             trail: None,
             rope: None,
-            orientation: wlr_content::ParticleOrientation::Screen,
+            orientation: wlr_content::ParticleOrientation::Screen { world: false },
             angular_motion: None,
             perspective: true,
             rotation_min: [0.; 3],
@@ -3758,6 +3839,7 @@ mod tests {
                 rgba: vec![255; 4],
             }),
             placement: wlr_content::ParticlePlacement {
+                pivot: [0.; 2],
                 worldspace: false,
                 parallax_depth: [0.; 2],
                 model: [
@@ -3778,6 +3860,7 @@ mod tests {
             sequence_multiplier: 1.0,
             frame_blend: true,
             random_frame: false,
+            playback_rate: 1.,
             start_time: 0.0,
             speed: 1.0,
             size_multiplier: 1.0,
@@ -4593,9 +4676,42 @@ mod wave2_bench_tests;
 #[path = "particles/wave2_motion_tests.rs"]
 mod wave2_motion_tests;
 
+/// `smoke1` of the engine draws greys from 114 to 146: puffs never get a hue.
+#[cfg(test)]
+#[test]
+fn a_random_colour_lies_on_the_line_between_both_authored_colours() {
+    let mut system = tests::system();
+    system.color_min = [146. / 255.; 3];
+    system.color_max = [114. / 255.; 3];
+    let greys = Simulation::new(&system, 7).unwrap();
+    system.color_min = [0., 1., 0.5];
+    system.color_max = [1., 0., 0.5];
+    let mixed = Simulation::new(&system, 7).unwrap();
+    let mut distinct = std::collections::BTreeSet::new();
+    for birth in 0..16 {
+        let time = Duration::from_millis(1);
+        let [r, g, b, _] = greys
+            .particle_state(birth, time, 0.001, true)
+            .unwrap()
+            .color;
+        assert!(r == g && g == b, "{r} {g} {b}");
+        distinct.insert(r.to_bits());
+        let [r, g, b, _] = mixed
+            .particle_state(birth, time, 0.001, true)
+            .unwrap()
+            .color;
+        assert!((r + g - 1.).abs() < 1e-6 && (b - 0.5).abs() < 1e-6);
+    }
+    assert!(distinct.len() > 8);
+}
+
 #[cfg(test)]
 #[test]
 fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_trail_eye() {
+    let centred = |depth| crate::ParallaxLayer {
+        depth,
+        from_centre: [0.; 2],
+    };
     let camera = crate::CameraState::new(crate::CameraConfig::new(0.5, 0., 1.).unwrap());
     let sample = Some(crate::SceneUv::new([0.75, 0.25]).unwrap());
     let camera = camera
@@ -4605,6 +4721,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         .unwrap();
     let mut system = tests::system();
     system.placement.parallax_depth = [0.5, -0.25];
+    system.placement.pivot = [100., 50.];
     system.placement.model = [
         [0., 2., 0., 0.],
         [3., 0., 0., 0.],
@@ -4621,14 +4738,15 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
     let visible = rendered_uniform(
         frozen,
         200,
-        system.placement.parallax_depth,
+        parallax_layer(&system.placement, [200, 100]),
         Some(camera.offset()),
     )
     .unwrap();
-    // A perspective system is not mirrored: the camera delta enters as is.
-    assert_eq!(visible.model[3], [22.5, 13.75, 7., 1.]);
+    // The model lives in the mirrored simulation space: a Y-up delta is
+    // subtracted there, for either camera.
+    assert_eq!(visible.model[3], [22.5, 26.25, 7., 1.]);
     assert_eq!(visible.model[..3], original[..3]);
-    assert_eq!(visible.eye_local, [-6.875, -7.5, 993., 1.]);
+    assert_eq!(visible.eye_local, [-13.125, -7.5, 993., 1.]);
     assert_eq!(
         frozen.model, original,
         "rendering never mutates simulation/event placement"
@@ -4637,7 +4755,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         rendered_uniform(
             frozen,
             200,
-            system.placement.parallax_depth,
+            parallax_layer(&system.placement, [200, 100]),
             Some(camera.offset())
         )
         .unwrap()
@@ -4646,20 +4764,33 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         "no accumulated camera translation"
     );
     assert_eq!(
-        rendered_uniform(frozen, 200, [0.; 2], Some(camera.offset()))
+        rendered_uniform(frozen, 200, centred([0.; 2]), Some(camera.offset()))
             .unwrap()
             .model,
         original
     );
     assert_eq!(
-        rendered_uniform(frozen, 200, [0., 1.], Some(camera.offset()))
+        rendered_uniform(frozen, 200, centred([0., 1.]), Some(camera.offset()))
             .unwrap()
             .model[3],
-        [10., 45., 7., 1.]
+        [10., -5., 7., 1.]
+    );
+    // An off-centre layer is displaced by amount * depth * position as well.
+    system.placement.pivot = [110., 70.];
+    assert_eq!(
+        rendered_uniform(
+            frozen,
+            200,
+            parallax_layer(&system.placement, [200, 100]),
+            Some(camera.offset())
+        )
+        .unwrap()
+        .model[3],
+        [25., 28.75, 7., 1.]
     );
     let mut invalid = frozen;
     invalid.model[3][0] = 100_000_000.;
-    assert!(rendered_uniform(invalid, 200, [1.; 2], Some(camera.offset())).is_err());
+    assert!(rendered_uniform(invalid, 200, centred([1.; 2]), Some(camera.offset())).is_err());
     assert_eq!(invalid.model[3][0], 100_000_000.);
     for depth in [[f32::NAN, 0.], [65., 0.]] {
         system.placement.parallax_depth = depth;

@@ -234,6 +234,7 @@ fn fullscreen_snapshots_keep_the_loaded_placement_through_live_updates() {
         assert_eq!(image.scale, [1.; 3]);
         assert_eq!(image.angles, [0.; 3]);
         let expected = ImageLayerState {
+            pivot: image.pivot,
             origin: image.origin,
             size: image.size,
             scale: image.scale,
@@ -984,6 +985,49 @@ fn children_load_with_world_placement_and_inherited_visibility() {
     assert_eq!(grandchild.scale, [1.0, 2.0, 1.0]);
 }
 
+/// The frame itself never moves, and what is attached to it moves with it.
+#[test]
+fn a_fullscreen_layer_and_its_children_stay_under_parallax() {
+    let fixture = Fixture::new(json!([]));
+    fixture.write(
+        "scene.json",
+        &serde_json::to_vec(&json!({
+            "general": {"orthogonalprojection": {"width": 100, "height": 50}, "cameraparallax": true},
+            "objects": [
+                {"id":1,"image":"models/fullscreen.json","parallaxDepth":"1 1"},
+                {"id":2,"parent":1,"image":"models/sq.json","size":"4 4","origin":"30 10 0","parallaxDepth":"1 1"},
+                {"id":3,"image":"models/sq.json","size":"4 4","origin":"30 10 0","parallaxDepth":"1 1"}
+            ]
+        }))
+        .unwrap(),
+    );
+    fixture.write(
+        "models/fullscreen.json",
+        br#"{"material":"materials/fullscreen.json","fullscreen":true,"passthrough":true}"#,
+    );
+    fixture.write(
+        "materials/fullscreen.json",
+        br#"{"passes":[{"shader":"fullscreen","blending":"translucent","textures":["_rt_FullFrameBuffer"]}]}"#,
+    );
+    fixture.write("shaders/fullscreen.vert", b"attribute vec3 a_Position;attribute vec2 a_TexCoord;varying vec2 uv;void main(){gl_Position=vec4(a_Position,1.0);uv=a_TexCoord;}");
+    fixture.write("shaders/fullscreen.frag", b"uniform sampler2D g_Texture0;varying vec2 uv;void main(){gl_FragColor=texSample2D(g_Texture0,uv);}");
+    let resolved = wlr_content::resolve_project(fixture.path(), &Default::default()).unwrap();
+    let options = SceneLoadOptions {
+        shader_host: &shader_host::InProcess,
+        deadline: Instant::now() + Duration::from_secs(30),
+        cancel: &|| false,
+    };
+    let scene =
+        wlr_content::load_scene_from_resolved_with_options(&resolved, None, &options).unwrap();
+    let camera: Vec<_> = scene
+        .images
+        .iter()
+        .map(|image| (image.parallax_depth, image.pivot))
+        .collect();
+    let frame = ([0.0; 2], [50.0, 25.0]);
+    assert_eq!(camera, [frame, frame, ([1.0; 2], [30.0, 10.0])]);
+}
+
 #[test]
 fn broken_parent_links_refuse_the_scene() {
     for (objects, reason) in [
@@ -1049,8 +1093,10 @@ fn a_moved_hidden_or_scaled_parent_cascades_to_its_descendants() {
         text.origin
     );
     assert!(
-        cascade.iter().all(|u| u.texture.is_none()),
-        "no rasterization"
+        cascade
+            .iter()
+            .all(|u| u.state.pivot == [20.0, 5.0] && u.texture.is_none()),
+        "the camera follows the moved root; no rasterization"
     );
     // Same changes again: nothing moves.
     cascade.clear();
@@ -1066,6 +1112,7 @@ fn a_moved_hidden_or_scaled_parent_cascades_to_its_descendants() {
     };
     let child = render(live.layers.update(1, &scaled, &mut cascade).unwrap());
     assert_eq!(child.state.origin, [30.0, 5.0, 0.0]);
+    assert_eq!(child.state.pivot, [20.0, 5.0]);
     assert_eq!(child.state.scale, [2.0, 2.0, 1.0]);
     assert_eq!(cascade.len(), 1);
     assert_eq!(cascade[0].state.scale, [2.0, 2.0, 1.0]);

@@ -103,7 +103,8 @@ impl PreparedSource {
                     // composed from it (decision `shared/history-localcopy-allowed`). The other typed built-ins
                     // consume owned image-local resources, group time/audio or
                     // the supported global tint slot only.
-                    wlr_content::ImageEffect::LocalCopy(_)
+                    wlr_content::ImageEffect::CopyBackground
+                    | wlr_content::ImageEffect::LocalCopy(_)
                     | wlr_content::ImageEffect::Godrays(_)
                     | wlr_content::ImageEffect::Tint(_)
                     | wlr_content::ImageEffect::AudioPulse(_)

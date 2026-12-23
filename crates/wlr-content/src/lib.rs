@@ -333,7 +333,11 @@ pub struct SceneImage {
     pub initially_visible: bool,
     /// Center position in scene coordinates.
     pub origin: [f32; 3],
-    /// Per-axis camera depth in `[-64, 64]`; zero keeps that world axis stationary.
+    /// Origin of the layer's topmost parent, or its own before its alignment or
+    /// text offset. Camera parallax measures the layer's position here.
+    pub pivot: [f32; 2],
+    /// Per-axis camera depth of the topmost parent in `[-64, 64]`; zero keeps
+    /// that world axis stationary.
     pub parallax_depth: [f32; 2],
     /// Drawn by the perspective camera in the z = 0 plane. It projects as
     /// orthographic and stays fixed under camera shake (decision `scene/perspective-planar-as-ortho`).
@@ -421,6 +425,11 @@ impl ImageSource {
 /// Ordered native or explicitly worker-prepared authored image passes.
 #[derive(Debug, Clone)]
 pub enum ImageEffect {
+    /// First effect of a text layer with `copybackground`: the glyphs drawn in
+    /// the layer's colour over the scene behind the layer, keeping only the
+    /// glyph coverage in alpha (decision `text/copy-background-before-effects`).
+    /// The colour is spent here; the final composite does not tint again.
+    CopyBackground,
     /// Ordered typed history copy; does not consume a material override.
     LocalCopy(LocalTargetCopy),
     /// Owned linked authored program, boxed to keep every native effect small.
@@ -441,7 +450,11 @@ impl ImageEffect {
         match self {
             Self::AudioPulse(_) => true,
             Self::AuthoredPass(pass) => pass_reads_audio(pass),
-            Self::LocalCopy(_) | Self::Godrays(_) | Self::Tint(_) | Self::WaterRipple(_) => false,
+            Self::CopyBackground
+            | Self::LocalCopy(_)
+            | Self::Godrays(_)
+            | Self::Tint(_)
+            | Self::WaterRipple(_) => false,
         }
     }
 }
@@ -537,6 +550,7 @@ impl Scene {
     pub fn reads_audio_spectrum(&self) -> bool {
         fn particle(system: &ParticleSystem) -> bool {
             system.audio_emission.is_some()
+                || system.operators_read_audio()
                 || system
                     .event_children
                     .iter()
@@ -639,26 +653,32 @@ impl Tint {
     ];
 }
 
-/// Basis a sprite renderer places each rotated quad in (`renderer.orientation`,
-/// decision `particles/upright-fixed-orientation-basis`). `world` (`renderer.flags` bit 0) keeps the axis in scene
-/// space instead of the system's own rotated frame.
+/// How a sprite renderer turns each quad (`renderer.orientation`, decision
+/// `particles/sprite-orientation`). `world` is the renderer's Worldspace
+/// (`renderer.flags` bit 0): the sprites no longer turn with the system.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ParticleOrientation {
-    /// `screen` (default): facing the viewer.
-    Screen,
-    /// `upright`: the sprite's up is `axis`; its right is the view right made
-    /// orthogonal to it.
-    Upright { axis: [f32; 3], world: bool },
+    /// `screen` (default): facing the viewer, turned in the screen plane as
+    /// the system is.
+    Screen { world: bool },
+    /// `upright` about this axis of the system: the sprite's up is the axis,
+    /// its right is the view right made orthogonal to it.
+    Upright { axis: [f32; 3] },
+    /// `upright` with Worldspace, which has no axis: the scene's up.
+    UprightInScene,
     /// `fixed`: the sprite's normal is `axis`; its up is the view up made
     /// orthogonal to it.
     Fixed { axis: [f32; 3], world: bool },
 }
 
+/// Right, up and forward (towards the viewer) unit vectors of a sprite.
+pub type SpriteBasis = [[f32; 3]; 3];
+
 impl ParticleOrientation {
-    /// Right, up and forward (towards the viewer) unit vectors in the
-    /// orientation's frame; `None` for `Screen`, which keeps the identity.
+    /// The basis `upright` and `fixed` define, in the scene (`true`) or in the
+    /// system's own frame; `None` for `screen`, which depends on the system.
     #[must_use]
-    pub fn basis(self) -> Option<[[f32; 3]; 3]> {
+    pub fn basis(self) -> Option<(SpriteBasis, bool)> {
         fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
             let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             (length.is_finite() && length > 1e-6).then(|| v.map(|c| c / length))
@@ -677,32 +697,25 @@ impl ParticleOrientation {
         const RIGHT: [f32; 3] = [1., 0., 0.];
         const UP: [f32; 3] = [0., 1., 0.];
         const FORWARD: [f32; 3] = [0., 0., 1.];
+        let upright = |axis| {
+            let up = unit(axis).unwrap_or(UP);
+            let right = unit(reject(RIGHT, up))
+                .or_else(|| unit(cross(up, FORWARD)))
+                .unwrap_or(RIGHT);
+            [right, up, cross(right, up)]
+        };
         match self {
-            Self::Screen => None,
-            Self::Upright { axis, .. } => {
-                let up = unit(axis).unwrap_or(UP);
-                let right = unit(reject(RIGHT, up))
-                    .or_else(|| unit(cross(up, FORWARD)))
-                    .unwrap_or(RIGHT);
-                Some([right, up, cross(right, up)])
-            }
-            Self::Fixed { axis, .. } => {
+            Self::Screen { .. } => None,
+            Self::Upright { axis } => Some((upright(axis), false)),
+            Self::UprightInScene => Some((upright(UP), true)),
+            Self::Fixed { axis, world } => {
                 let forward = unit(axis).unwrap_or(FORWARD);
                 let up = unit(reject(UP, forward))
                     .or_else(|| unit(cross(forward, RIGHT)))
                     .unwrap_or(UP);
-                Some([cross(up, forward), up, forward])
+                Some(([cross(up, forward), up, forward], world))
             }
         }
-    }
-
-    /// Whether the basis is in scene space rather than the system's frame.
-    #[must_use]
-    pub fn world(self) -> bool {
-        matches!(
-            self,
-            Self::Upright { world: true, .. } | Self::Fixed { world: true, .. }
-        )
     }
 }
 
@@ -717,7 +730,7 @@ pub struct ParticleSystem {
     pub trail: Option<ParticleTrail>,
     /// Optional rope/ropetrail ribbon instead of one sprite per particle.
     pub rope: Option<ParticleRope>,
-    /// Sprite renderer orientation basis (decision `particles/upright-fixed-orientation-basis`).
+    /// Sprite renderer orientation basis (decision `particles/sprite-orientation`).
     pub orientation: ParticleOrientation,
     /// Optional angular dynamics; absence leaves initial rotation fixed.
     pub angular_motion: Option<ParticleAngularMotion>,
@@ -737,16 +750,19 @@ pub struct ParticleSystem {
     pub near_z: f32,
     /// Far clipping plane greater than the near plane.
     pub far_z: f32,
-    /// Live slots: `trunc(maxcount * count)`; above [`PARTICLE_MAX_CAPACITY`] it is
+    /// Live slots: `maxcount`; above [`PARTICLE_MAX_CAPACITY`] it is
     /// reduced to the steady-state bound of the emission (`ceil(rate * max
     /// lifetime) + 2`, or the burst) and must then fit the limit.
     pub max_count: u32,
-    /// Effective emissions per second after the supported instance rate multiplier.
+    /// Emissions per second of the system's own clock, after the instance count.
     pub rate: f32,
+    /// Speed of the clock of the system and its event children: birth, life,
+    /// motion and operators (decision `particles/instance-rate-is-playback`).
+    pub playback_rate: f32,
     /// Finite instantaneous emission at event-child system creation; otherwise continuous.
     pub emission_burst: Option<u32>,
     /// Continuous rate scaled by the live audio response; silence emits nothing.
-    pub audio_emission: Option<ParticleAudioEmission>,
+    pub audio_emission: Option<ParticleAudioResponse>,
     /// Authored-order natural-death children with independently owned finite lifetimes.
     pub event_children: Vec<ParticleEventChild>,
     /// Atlas playback speed only; zero freezes frame zero, default one.
@@ -755,7 +771,7 @@ pub struct ParticleSystem {
     pub random_frame: bool,
     /// Smooth sequence frame transitions unless the system disables them.
     pub frame_blend: bool,
-    /// Initial simulation age in seconds.
+    /// Initial simulation age in seconds of the system's own clock.
     pub start_time: f32,
     /// Initial velocity multiplier.
     pub speed: f32,
@@ -899,7 +915,7 @@ impl ParticleAlphaChange {
     }
 }
 
-/// Plain RGBA normal-map profile: XY from AG, displacement mask from R.
+/// Refraction of `genericparticle`: XY from the normal's AG, displacement mask from R.
 #[derive(Debug)]
 pub struct ParticleRefraction {
     pub normal: ParticleNormal,
@@ -916,11 +932,11 @@ pub enum ParticleAudioChannels {
     Stereo,
 }
 
-/// Emitter rate scaled by the audio response of `effects/pulse` (decision `particles/sound-emitter-pulse-law`):
+/// Emitter rate or operator strength scaled by the audio response of `effects/pulse` (decision `particles/sound-emitter-pulse-law`):
 /// the mean of the selected 16-band spectrum bands (inclusive), then
 /// `smoothstep(bounds)`, then `saturate(pow(·, exponent))`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ParticleAudioEmission {
+pub struct ParticleAudioResponse {
     pub channels: ParticleAudioChannels,
     /// First and last band, `0 <= first <= last <= 15`.
     pub bands: [u32; 2],
@@ -928,7 +944,7 @@ pub struct ParticleAudioEmission {
     pub bounds: [f32; 2],
     pub exponent: f32,
 }
-impl ParticleAudioEmission {
+impl ParticleAudioResponse {
     /// Shared loader/renderer admission for directly constructed DTOs.
     pub fn is_valid(self) -> bool {
         self.bands[0] <= self.bands[1]
@@ -964,12 +980,40 @@ impl ParticleAudioEmission {
     }
 }
 
+/// A static normal map expanded to RGBA8 with X in alpha, Y in green and the
+/// displacement mask in red.
+#[derive(Debug)]
+pub struct ParticleNormalMap {
+    pub texture: MaterialTexture,
+    pub encoding: NormalEncoding,
+}
+
+/// How the engine's `DecompressNormalWithMask` centres the stored X, which
+/// depends on the TEX format of the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormalEncoding {
+    Uncompressed,
+    /// ETC, BC1-BC3: X is biased so that the block-compressed grey decodes near zero.
+    BlockCompressed,
+}
+
+impl NormalEncoding {
+    /// Subtracted from twice the stored X.
+    #[must_use]
+    pub fn x_bias(self) -> f32 {
+        match self {
+            Self::Uncompressed => 1.,
+            Self::BlockCompressed => 0.965,
+        }
+    }
+}
+
 /// Refraction normal source, sampled at the sprite's own texture coordinates.
 #[derive(Debug)]
 pub enum ParticleNormal {
-    /// Static plain-RGBA map over a static sprite. A material without a normal
-    /// slot gets a 1x1 map with a zero displacement mask (decision `particles/refraction-atlas-no-normal`).
-    Texture(MaterialTexture),
+    /// Static map. A material without a normal slot gets a 1x1 map with a zero
+    /// displacement mask (decision `particles/refraction-atlas-no-normal`).
+    Texture(ParticleNormalMap),
     /// Atlas with the albedo atlas's exact pages and frame grid, so every frame
     /// UV addresses the matching normal frame (decision `particles/refraction-atlas-no-normal`).
     Atlas(AtlasId),
@@ -1046,6 +1090,13 @@ pub const PARTICLE_MAX_CAPACITY: u32 = 32_768;
 /// a larger finite rate is unsupported, a negative or non-finite one invalid.
 pub const PARTICLE_MAX_RATE: f32 = 100_000.;
 
+/// Upper bound of [`ParticleSystem::playback_rate`]: the fixed simulation steps
+/// of one frame grow with it.
+pub const PARTICLE_MAX_PLAYBACK_RATE: f32 = 64.;
+
+/// Upper bound of the authored prewarm in seconds of the scene clock.
+pub const PARTICLE_MAX_PREWARM: f32 = 120.;
+
 /// Upper bound of the summed [`ParticleSystem::max_count`] of a scene's
 /// top-level systems (layers and their static children): with
 /// [`PARTICLE_MAX_CAPACITY`] raised, this keeps a scene's live slots, instance
@@ -1063,6 +1114,58 @@ pub struct ParticleControlPoints {
     pub points: [ParticleControlPoint; PARTICLE_CONTROL_POINTS],
     /// Attraction operators in authored order.
     pub attractions: Vec<ParticleControlPointAttract>,
+    /// Vortex operators in authored order.
+    pub vortices: Vec<ParticleVortex>,
+}
+
+/// `vortex` operator: spins particles about an axis through a control point.
+/// Within `distance[0]` the tangential acceleration is `speed[0]`, beyond
+/// `distance[1]` it is `speed[1]`, and it blends linearly in between.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParticleVortex {
+    /// Centre in emitter-origin units (Y up).
+    pub center: [f32; 3],
+    /// Unit axis (Y up); a positive speed turns counterclockwise about it.
+    pub axis: [f32; 3],
+    /// Measure the distance from the axis instead of from the centre.
+    pub infinite_axis: bool,
+    pub distance: [f32; 2],
+    pub speed: [f32; 2],
+    /// Strength follows the sound; without sound the vortex does not turn.
+    pub audio: Option<ParticleAudioResponse>,
+}
+
+impl ParticleVortex {
+    /// Checks the numeric bounds of the operator.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        let bounded = |values: &[f32]| {
+            values
+                .iter()
+                .all(|value| value.is_finite() && value.abs() <= 1_000_000.)
+        };
+        let length: f32 = self.axis.iter().map(|value| value * value).sum();
+        bounded(&self.center)
+            && bounded(&self.speed)
+            && bounded(&self.distance)
+            && self.distance[0] >= 0.
+            && self.distance[1] >= 0.
+            && (length - 1.).abs() < 1e-3
+            && self.audio.is_none_or(ParticleAudioResponse::is_valid)
+    }
+}
+
+impl ParticleSystem {
+    /// Whether an operator of this system follows the sound.
+    #[must_use]
+    pub fn operators_read_audio(&self) -> bool {
+        self.turbulence.is_some_and(|field| field.audio.is_some())
+            || self
+                .control_points
+                .vortices
+                .iter()
+                .any(|vortex| vortex.audio.is_some())
+    }
 }
 
 /// One authored control point, resolved once per layer (offsets, flags, overrides).
@@ -1133,6 +1236,8 @@ pub struct ParticleTurbulence {
     pub scale: f32,
     pub time_scale: f32,
     pub mask: [f32; 3],
+    /// Strength follows the sound; without sound the field does not act.
+    pub audio: Option<ParticleAudioResponse>,
 }
 impl ParticleTurbulence {
     pub fn is_valid(self) -> bool {
@@ -1153,6 +1258,7 @@ impl ParticleTurbulence {
                 .mask
                 .into_iter()
                 .all(|v| v.is_finite() && (0. ..=1.).contains(&v))
+            && self.audio.is_none_or(ParticleAudioResponse::is_valid)
     }
 }
 
@@ -1297,6 +1403,9 @@ pub struct ParticlePlacement {
     /// Top-level layer camera depth, inherited unchanged by its templates.
     /// Camera translation applies only to rendering, never particle simulation.
     pub parallax_depth: [f32; 2],
+    /// Top-level layer origin, as in [`SceneImage::pivot`], inherited unchanged
+    /// by its templates: camera parallax moves the layer as a whole.
+    pub pivot: [f32; 2],
     /// Affine model matrix; its fourth row is `[0, 0, 0, 1]`.
     pub model: [[f32; 4]; 4],
 }

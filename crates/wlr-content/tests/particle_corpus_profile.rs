@@ -32,6 +32,22 @@ fn layer_color_brightness_and_overbright_fold_into_one_rgb_multiplier() {
             assert!((actual - expected).abs() < 1e-6, "{rgb:?} vs {expected:?}");
         }
     }
+    // An instance colour replaces the drawn range; brightness alone keeps it.
+    let mut data = node();
+    data["initializer"] = json!([{"name":"colorrandom","min":"110 92 20","max":"170 110 40"}]);
+    fixture.node("root", &data);
+    for (overrides, replaced) in [
+        (json!({"colorn":"0 1 1"}), true),
+        (json!({"color":"0 221 255"}), true),
+        (json!({"brightness":2}), false),
+        (json!({"colorn":null}), false),
+    ] {
+        fixture.scene(json!([{"particle":"particles/root.json","instanceoverride":overrides}]));
+        let scene = load_scene(&fixture.0, None).unwrap();
+        let system = &scene.particles[0];
+        assert_eq!(system.color_min == [1.; 3], replaced, "{overrides}");
+        assert_eq!(system.color_max == [1.; 3], replaced, "{overrides}");
+    }
     for overrides in [json!({"brightness":-1}), json!({"brightness":1e9})] {
         fixture.scene(json!([{"particle":"particles/root.json","instanceoverride":overrides}]));
         assert!(matches!(
@@ -194,7 +210,8 @@ fn omitted_alphafade_times_are_half_of_life() {
     ] {
         data["operator"] = json!([operator]);
         fixture.node("root", &data);
-        let system = &load_scene(&fixture.0, None).unwrap().particles[0];
+        let scene = load_scene(&fixture.0, None).unwrap();
+        let system = &scene.particles[0];
         assert_eq!([system.fade_in, system.fade_out], expected);
     }
 }

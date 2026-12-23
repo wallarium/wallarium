@@ -80,6 +80,7 @@ fn scene(color: [u8; 4]) -> Scene {
         height: 8,
         clear_color: [0.25, 0.5, 0.75, 1.0],
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,

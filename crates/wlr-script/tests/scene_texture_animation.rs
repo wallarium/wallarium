@@ -176,8 +176,8 @@ fn set_frame_clamps_and_unknown_members_are_refused_by_name() {
         0.0
     ));
     let refused = run(
-        &setup("export function update(v){ thisLayer.getTextureAnimation().reverse(); }"),
-        1,
+        &setup("export function init(v){ thisLayer.getTextureAnimation().reverse(); }"),
+        0,
     )
     .unwrap_err();
     assert!(

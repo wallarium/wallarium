@@ -55,6 +55,15 @@ fn local_point(model: mat4x4<f32>, point: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(dot(value,cross(b,c)),dot(value,cross(c,a)),dot(value,cross(a,b)))/determinant;
 }
 
+// A sprite direction in the Y-up scene. Sprite quads are authored Y-up; a
+// trail is built from the velocity, which already lives in the mirrored
+// simulation space the model maps.
+fn scene_direction(model: mat4x4<f32>, direction: vec3<f32>) -> vec3<f32> {
+    let mirror = vec3<f32>(1.0, -1.0, 1.0);
+    let local = select(direction * mirror, direction, params.trail.w > 0.0);
+    return (model * vec4<f32>(local, 0.0)).xyz * mirror;
+}
+
 @vertex
 fn vertex(@builtin(vertex_index) vertex_id: u32,
           @location(0) position_size: vec4<f32>,
@@ -112,27 +121,16 @@ fn vertex(@builtin(vertex_index) vertex_id: u32,
         tangent_up=up;
         offset=position_size.w*(right*(uv.x-0.5)-up*(uv.y-0.5)*stretch*params.texture_ratio.x);
     }
-    let placed = visible_model * vec4<f32>(position_size.xyz+offset, 1.0);
     // Simulation space follows CParticle: scene origins, emitter origins and
-    // velocities are Y-flipped (upstream reads origins as top-down). For
-    // orthographic systems that is the vertical mirror of Wallpaper Engine's
-    // Y-up scene (Winter Comfy 2282120494: snow with velocity -Y rose), so the
-    // particle centre is mirrored once here. Perspective systems (flags & 4)
-    // already match: authored content rotates them by pi to fall (Abstract
-    // Landscape 1888636115, Atomic Heart 2492993431). The sprite extent (quad,
-    // rotation) keeps its raster form; a trail follows the mirrored velocity.
-    let ortho = params.texture_ratio.y > 0.0;
-    var world = placed;
-    var tangent_mirror = 1.0;
-    if ortho {
-        let centre = (visible_model * vec4<f32>(position_size.xyz, 1.0)).xyz;
-        var extent = placed.xyz - centre;
-        if params.trail.w > 0.0 {
-            extent.y = -extent.y;
-            tangent_mirror = -1.0;
-        }
-        world = vec4<f32>(centre.x + extent.x, -centre.y + extent.y, centre.z + extent.z, placed.w);
-    }
+    // velocities are Y-flipped (upstream reads origins as top-down). That is
+    // the vertical mirror of Wallpaper Engine's Y-up scene (snow with velocity
+    // -Y rose), so the particle centre is mirrored once here, for both cameras
+    // (decision `particles/center-mirror-both-cameras`). The layer's rotation
+    // and scale turn the sprite extent in the same mirrored space, so the
+    // Y-up quad enters and leaves it through the mirror.
+    let mirror = vec3<f32>(1.0, -1.0, 1.0);
+    let centre = visible_model * vec4<f32>(position_size.xyz, 1.0);
+    let world = vec4<f32>(centre.xyz * mirror + scene_direction(visible_model, offset), centre.w);
     // Right-handed perspective with the same fixed z=1000 camera as CParticle.
     let distance = 1000.0 - world.z;
     let near = params.projection.z;
@@ -158,10 +156,10 @@ fn vertex(@builtin(vertex_index) vertex_id: u32,
     // above one saturates before it scales the sprite's own alpha. RGB keeps
     // brightness/overbright above one.
     out.color = vec4<f32>(color.rgb, clamp(color.a, 0.0, 1.0));
-    let right_world=finite_unit((visible_model*vec4<f32>(tangent_right,0.0)).xyz,vec3<f32>(1.0,0.0,0.0));
-    let up_world=finite_unit((visible_model*vec4<f32>(tangent_up,0.0)).xyz,vec3<f32>(0.0,1.0,0.0));
+    let right_world=finite_unit(scene_direction(visible_model,tangent_right),vec3<f32>(1.0,0.0,0.0));
+    let up_world=finite_unit(scene_direction(visible_model,tangent_up),vec3<f32>(0.0,1.0,0.0));
     // Raster UV has downward Y: exactly one conversion from world/view up.
-    out.tangent=vec4<f32>(right_world.x,-right_world.y*tangent_mirror,up_world.x,-up_world.y*tangent_mirror)*params.refraction.x;
+    out.tangent=vec4<f32>(right_world.x,-right_world.y,up_world.x,-up_world.y)*params.refraction.x;
     return out;
 }
 
@@ -197,8 +195,8 @@ fn fragment(input: Output) -> @location(0) vec4<f32> {
 fn fragment_refract(input: Output) -> @location(0) vec4<f32> {
     let albedo=sample_albedo(input)*input.color;
     let raw=textureSample(normal_map,normal_sampler,input.uv);
-    // Fixed plain-RGBA profile: common_fragment swaps X/W before XY decode.
-    let normal=raw.ag*2.0-vec2<f32>(1.0);
+    // common_fragment swaps X/W before XY decode; the X bias follows the map's format.
+    let normal=raw.ag*2.0-vec2<f32>(params.refraction.w,1.0);
     let displacement=(input.tangent.xy*normal.x+input.tangent.zw*normal.y)*raw.r*input.color.a;
     let uv=input.position.xy/params.refraction.yz+displacement;
     let background=textureSample(scene_before_system,scene_sampler,uv);

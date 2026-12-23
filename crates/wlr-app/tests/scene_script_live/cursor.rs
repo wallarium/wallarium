@@ -138,6 +138,7 @@ fn refill_cursor_geometry_reuses_layer_and_clip_buffers() {
     assert_eq!(scene.images.len(), 2, "the group and its cursor layer");
     let layer = &scene.images[1];
     let mut moved = wlr_content::ImageLayerState {
+        pivot: layer.pivot,
         origin: layer.origin,
         size: layer.size,
         scale: layer.scale,
@@ -241,6 +242,7 @@ fn group_clip_limits_hover_but_preserves_capture_coordinates() {
     );
     let group = &scene.images[0];
     let hidden = wlr_content::ImageLayerState {
+        pivot: group.pivot,
         origin: group.origin,
         size: group.size,
         scale: group.scale,

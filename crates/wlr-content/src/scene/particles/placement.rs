@@ -58,8 +58,10 @@ pub(super) fn compose(
     validate(model, asset)?;
     Ok(ParticlePlacement {
         worldspace: false,
+        // The loader sets what the whole layer shares.
+        parallax_depth: [0.; 2],
+        pivot: [0.; 2],
         model,
-        parallax_depth: parent.map_or([0.; 2], |parent| parent.parallax_depth),
     })
 }
 
