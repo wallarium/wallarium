@@ -886,6 +886,7 @@
   let nextTimer = 1;
   function addTimer(fn, delay, repeat) {
     if (typeof fn !== 'function') throw new TypeErrorC('timer callback must be a function');
+    if (current === null) throw new TypeErrorC('timer outside a module');
     if (timers.length >= MAX_TIMERS) throw new RangeErrorC('timer limit');
     const ms = delay === undefined ? 0 : maxF(0, finite(+delay, 'timer delay'));
     const id = nextTimer++;
@@ -911,9 +912,8 @@
       if (next === null) return;
       if (++calls > MAX_TIMER_CALLS) throw new RangeErrorC('timer call limit per tick');
       if (next.interval > 0) next.due = now + next.interval; else clearTimer(next.id);
-      const owner = next.owner;
-      if (owner !== null && !owner.live) { clearTimer(next.id); continue; }
-      invoke(owner === null ? programs[0] : owner, next.fn, []);
+      if (!next.owner.live) { clearTimer(next.id); continue; }
+      invoke(next.owner, next.fn, []);
     }
   }
 
