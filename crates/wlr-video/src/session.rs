@@ -1401,18 +1401,13 @@ impl VideoAudioSession {
                             self.block_used = 0;
                         }
                     }
-                    self.start_when_filled();
                 }
             }
         }
-        // A helper waiting for staged surfaces cannot extend the prefill until
-        // the audio clock advances and presentation starts releasing them.
-        if self.running
-            && !self.started
-            && self.playback.has_submitted()
-            && self.video.waiting_for_surface_release()
-        {
-            self.start_playback();
+        // Every tick, not only with a submission: a pause can leave the queue full, and
+        // then nothing more is accepted until the stream runs.
+        if self.playback.has_submitted() {
+            self.start_when_filled();
         }
         Ok(due)
     }
@@ -1470,31 +1465,26 @@ impl VideoAudioSession {
                 if let Some(played) = self.playback.snapshot().played {
                     self.tempo.forget_before(saturating_frames(played));
                 }
-                self.start_when_filled();
                 Ok(true)
             }
         }
     }
 
-    /// Starts the stream once enough is queued.
+    /// Starts the stream once enough is queued. A helper waiting for staged surfaces cannot
+    /// extend the prefill until the audio clock advances and presentation releases them.
     fn start_when_filled(&mut self) {
         if self.running
             && (self.started
                 || self.cursor >= 4800
+                || self.video.waiting_for_surface_release()
                 || self.frames.len() >= 64
                 || self.frame_bytes
                     + self.video.info().width as usize * self.video.info().height as usize * 4
                     > 64 << 20)
         {
-            self.start_playback();
-        }
-    }
-
-    fn start_playback(&mut self) {
-        if !self.started {
             self.started = true;
+            self.playback.start();
         }
-        self.playback.start();
     }
 
     /// Start the standby by the lead before the end of the audio cycle and,
@@ -2272,6 +2262,39 @@ mod tests {
             session.stop().unwrap();
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A second pause while the sound is still returning from a long one: the queue of the
+    /// new stream fills up, and the resume has to start it all the same.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_pause_during_the_return_of_the_sound_does_not_silence_it() {
+        let (dir, mut session, output, length) = looping_session("second-pause");
+        let clock = std::sync::atomic::AtomicU64::new(0);
+        play_loops(&mut session, &output, &clock, 1, Duration::ZERO);
+        // The new stream opens before its decoder delivers anything.
+        session
+            .inject_next_resync_audio_delay(Duration::from_millis(300))
+            .unwrap();
+        session.seek_to_media(frame_time(length / 4)).unwrap();
+        let tick_until = |session: &mut VideoAudioSession, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                session.tick_output().unwrap();
+                assert!(Instant::now() < deadline, "no progress");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        tick_until(&mut session, &|| output.opened() == 2);
+        session.pause();
+        tick_until(&mut session, &|| output.queued() + 480 > output.capacity());
+        assert!(!output.running(), "paused");
+        session.start();
+        session.tick_output().unwrap();
+        assert!(output.running(), "resumed with a full queue");
+        play_loops(&mut session, &output, &clock, 1, Duration::ZERO);
+        session.stop().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The server ran dry for a moment: sound and picture wait and go on from the same
