@@ -1088,7 +1088,7 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
     ] {
         assert!(parse_renderer(&renderer, &props, "renderer").is_err());
     }
-    // Decision `particles/upright-fixed-orientation-basis`: upright/fixed with the renderer Worldspace bit (3047405322).
+    // Decision `particles/sprite-orientation`: upright with the renderer Worldspace bit has no axis (3047405322).
     assert!(matches!(
         parse_renderer(
             &json!({"name":"sprite","orientation":"upright","axis":"0 0 1","flags":1}),
@@ -1096,10 +1096,7 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
             "renderer"
         )
         .unwrap(),
-        Renderer::Sprite(crate::ParticleOrientation::Upright {
-            axis: [0., 0., 1.],
-            world: true
-        })
+        Renderer::Sprite(crate::ParticleOrientation::UprightInScene)
     ));
     assert!(matches!(
         parse_renderer(
@@ -1115,7 +1112,7 @@ fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_stri
     ));
     assert!(matches!(
         parse_renderer(&json!({"name":"sprite","axis":"0 0 0"}), &props, "renderer").unwrap(),
-        Renderer::Sprite(crate::ParticleOrientation::Screen)
+        Renderer::Sprite(crate::ParticleOrientation::Screen { world: false })
     ));
     let pass = json!({"shader":"genericparticle","blending":"translucent","textures":["original","normal"],"cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","combos":{"REFRACT":1},"constantshadervalues":{"ui_editor_properties_refract_amount":0.05}});
     particle_material_state(&pass, "material", true).unwrap();
@@ -1428,40 +1425,31 @@ fn worldspace_system_bit_is_typed_separately_from_perspective_and_child_modes() 
 fn orientation_bases_are_right_handed_and_reduce_to_screen_on_the_view_axes() {
     use crate::ParticleOrientation as O;
     let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
-    assert_eq!(O::Screen.basis(), None);
+    assert_eq!(O::Screen { world: false }.basis(), None);
     // Upright about Y and fixed along Z are the screen basis in a 2D scene.
-    let up_y = O::Upright {
-        axis: [0., 2., 0.],
-        world: false,
-    };
-    assert_eq!(up_y.basis(), Some(identity));
+    let up_y = O::Upright { axis: [0., 2., 0.] };
+    assert_eq!(up_y.basis(), Some((identity, false)));
+    assert_eq!(O::UprightInScene.basis(), Some((identity, true)));
     let fixed_z = O::Fixed {
         axis: [0., 0., 1.],
         world: true,
     };
-    assert_eq!(fixed_z.basis(), Some(identity));
-    assert!(fixed_z.world() && !up_y.world());
-    // 3047405322 Rain_Splash: upright about Z stands the quad on the view axis.
-    let upright_z = O::Upright {
-        axis: [0., 0., 1.],
-        world: true,
-    };
+    assert_eq!(fixed_z.basis(), Some((identity, true)));
+    // Upright about Z stands the quad on the view axis.
+    let upright_z = O::Upright { axis: [0., 0., 1.] };
     assert_eq!(
         upright_z.basis(),
-        Some([[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]])
+        Some(([[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]], false))
     );
     // Degenerate projections fall back to another view axis, never NaN.
     for orientation in [
-        O::Upright {
-            axis: [1., 0., 0.],
-            world: false,
-        },
+        O::Upright { axis: [1., 0., 0.] },
         O::Fixed {
             axis: [0., 1., 0.],
             world: false,
         },
     ] {
-        let basis = orientation.basis().unwrap();
+        let (basis, _) = orientation.basis().unwrap();
         assert!(basis.iter().flatten().all(|v| v.is_finite()));
         let [r, u, f] = basis;
         let cross = [

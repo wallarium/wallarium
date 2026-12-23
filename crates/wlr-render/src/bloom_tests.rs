@@ -473,7 +473,7 @@ mod offscreen {
             refraction: None,
             trail: None,
             rope: None,
-            orientation: wlr_content::ParticleOrientation::Screen,
+            orientation: wlr_content::ParticleOrientation::Screen { world: false },
             angular_motion: None,
             perspective: false,
             rotation_min: [0.0; 3],

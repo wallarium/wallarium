@@ -652,26 +652,32 @@ impl Tint {
     ];
 }
 
-/// Basis a sprite renderer places each rotated quad in (`renderer.orientation`,
-/// decision `particles/upright-fixed-orientation-basis`). `world` (`renderer.flags` bit 0) keeps the axis in scene
-/// space instead of the system's own rotated frame.
+/// How a sprite renderer turns each quad (`renderer.orientation`, decision
+/// `particles/sprite-orientation`). `world` is the renderer's Worldspace
+/// (`renderer.flags` bit 0): the sprites no longer turn with the system.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ParticleOrientation {
-    /// `screen` (default): facing the viewer.
-    Screen,
-    /// `upright`: the sprite's up is `axis`; its right is the view right made
-    /// orthogonal to it.
-    Upright { axis: [f32; 3], world: bool },
+    /// `screen` (default): facing the viewer, turned in the screen plane as
+    /// the system is.
+    Screen { world: bool },
+    /// `upright` about this axis of the system: the sprite's up is the axis,
+    /// its right is the view right made orthogonal to it.
+    Upright { axis: [f32; 3] },
+    /// `upright` with Worldspace, which has no axis: the scene's up.
+    UprightInScene,
     /// `fixed`: the sprite's normal is `axis`; its up is the view up made
     /// orthogonal to it.
     Fixed { axis: [f32; 3], world: bool },
 }
 
+/// Right, up and forward (towards the viewer) unit vectors of a sprite.
+pub type SpriteBasis = [[f32; 3]; 3];
+
 impl ParticleOrientation {
-    /// Right, up and forward (towards the viewer) unit vectors in the
-    /// orientation's frame; `None` for `Screen`, which keeps the identity.
+    /// The basis `upright` and `fixed` define, in the scene (`true`) or in the
+    /// system's own frame; `None` for `screen`, which depends on the system.
     #[must_use]
-    pub fn basis(self) -> Option<[[f32; 3]; 3]> {
+    pub fn basis(self) -> Option<(SpriteBasis, bool)> {
         fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
             let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             (length.is_finite() && length > 1e-6).then(|| v.map(|c| c / length))
@@ -690,32 +696,25 @@ impl ParticleOrientation {
         const RIGHT: [f32; 3] = [1., 0., 0.];
         const UP: [f32; 3] = [0., 1., 0.];
         const FORWARD: [f32; 3] = [0., 0., 1.];
+        let upright = |axis| {
+            let up = unit(axis).unwrap_or(UP);
+            let right = unit(reject(RIGHT, up))
+                .or_else(|| unit(cross(up, FORWARD)))
+                .unwrap_or(RIGHT);
+            [right, up, cross(right, up)]
+        };
         match self {
-            Self::Screen => None,
-            Self::Upright { axis, .. } => {
-                let up = unit(axis).unwrap_or(UP);
-                let right = unit(reject(RIGHT, up))
-                    .or_else(|| unit(cross(up, FORWARD)))
-                    .unwrap_or(RIGHT);
-                Some([right, up, cross(right, up)])
-            }
-            Self::Fixed { axis, .. } => {
+            Self::Screen { .. } => None,
+            Self::Upright { axis } => Some((upright(axis), false)),
+            Self::UprightInScene => Some((upright(UP), true)),
+            Self::Fixed { axis, world } => {
                 let forward = unit(axis).unwrap_or(FORWARD);
                 let up = unit(reject(UP, forward))
                     .or_else(|| unit(cross(forward, RIGHT)))
                     .unwrap_or(UP);
-                Some([cross(up, forward), up, forward])
+                Some(([cross(up, forward), up, forward], world))
             }
         }
-    }
-
-    /// Whether the basis is in scene space rather than the system's frame.
-    #[must_use]
-    pub fn world(self) -> bool {
-        matches!(
-            self,
-            Self::Upright { world: true, .. } | Self::Fixed { world: true, .. }
-        )
     }
 }
 
@@ -730,7 +729,7 @@ pub struct ParticleSystem {
     pub trail: Option<ParticleTrail>,
     /// Optional rope/ropetrail ribbon instead of one sprite per particle.
     pub rope: Option<ParticleRope>,
-    /// Sprite renderer orientation basis (decision `particles/upright-fixed-orientation-basis`).
+    /// Sprite renderer orientation basis (decision `particles/sprite-orientation`).
     pub orientation: ParticleOrientation,
     /// Optional angular dynamics; absence leaves initial rotation fixed.
     pub angular_motion: Option<ParticleAngularMotion>,

@@ -119,6 +119,30 @@ fn perspective_system_falls_and_sits_at_its_origin_like_an_orthographic_one() {
     assert!(late[1] > early[1] + 20., "falls: {early:?} -> {late:?}");
 }
 
+/// Instance `rate` is the playback rate of the whole system, prewarm included.
+#[test]
+#[ignore = "requires Vulkan; the instance playback rate runs the system's clock"]
+fn playback_rate_shows_the_system_at_its_own_time() {
+    let gpu = Gpu::new(Gpu::instance(), None).expect("explicit offscreen gate");
+    let frame = |rate: f32, millis| {
+        let fixture = Fixture::new("100 150 0", "0 -40 0", 0);
+        let mut scene: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.0.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["instanceoverride"] = serde_json::json!({ "rate": rate });
+        fixture.write("scene.json", &serde_json::to_vec(&scene).unwrap());
+        let scene = wlr_content::load_scene(&fixture.0, None).unwrap();
+        crate::SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm)
+            .unwrap()
+            .capture(&gpu, [200, 200], Duration::from_millis(millis), 0)
+            .unwrap()
+    };
+    // Prewarmed by 5 s: 2 · (0.5 + 5) = 6 + 5 and 0.5 · (7 + 5) = 1 + 5.
+    let normal = frame(1., 1000);
+    assert!(frame(1., 6000) == frame(2., 500), "twice as fast");
+    assert!(normal == frame(0.5, 7000), "half speed");
+    assert!(red_centroid(&normal, 200) != red_centroid(&frame(1., 1500), 200));
+}
+
 /// The laser of 2096386795: narrow sprites on rotated layers that converge on
 /// one point only when the layer turns them counterclockwise.
 #[test]

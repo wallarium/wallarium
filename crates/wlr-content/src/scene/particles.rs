@@ -622,11 +622,9 @@ fn parse_renderer(renderer: &Value, props: &Value, name: &str) -> Result<Rendere
                 Ok(axis)
             };
             Renderer::Sprite(match orientation {
-                "screen" => crate::ParticleOrientation::Screen,
-                "upright" => crate::ParticleOrientation::Upright {
-                    axis: axis()?,
-                    world,
-                },
+                "screen" => crate::ParticleOrientation::Screen { world },
+                "upright" if world => crate::ParticleOrientation::UprightInScene,
+                "upright" => crate::ParticleOrientation::Upright { axis: axis()? },
                 "fixed" => crate::ParticleOrientation::Fixed {
                     axis: axis()?,
                     world,
@@ -1728,8 +1726,16 @@ fn parse_node(
     }
     let (trail, rope, orientation) = match renderer(data, props, name)? {
         Renderer::Sprite(orientation) => (None, None, orientation),
-        Renderer::Trail(trail) => (Some(trail), None, crate::ParticleOrientation::Screen),
-        Renderer::Rope(rope) => (None, Some(rope), crate::ParticleOrientation::Screen),
+        Renderer::Trail(trail) => (
+            Some(trail),
+            None,
+            crate::ParticleOrientation::Screen { world: false },
+        ),
+        Renderer::Rope(rope) => (
+            None,
+            Some(rope),
+            crate::ParticleOrientation::Screen { world: false },
+        ),
     };
     let material_name = text(data, "material", name)?;
     check_preparation(options, material_name)?;

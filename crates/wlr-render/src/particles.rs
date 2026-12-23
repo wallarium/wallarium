@@ -3459,15 +3459,43 @@ fn make_uniform_with_atlases(
     })
 }
 
-/// Sprite basis in the instance's axes, using only rotation to change frames.
+/// Sprite basis in the axes the vertex stage hands to the instance's model,
+/// both Y up; zero when the quad needs none (decision `particles/sprite-orientation`).
 fn orientation_basis(
     orientation: wlr_content::ParticleOrientation,
     placement: &wlr_content::ParticlePlacement,
 ) -> Result<[[f32; 4]; 3], RenderError> {
-    let Some(basis) = orientation.basis() else {
-        return Ok([[0.; 4]; 3]);
+    use wlr_content::ParticleOrientation as O;
+    // The placement maps the mirrored simulation space; sprites are turned in
+    // the scene the mirror shows.
+    let model: [[f32; 4]; 4] = std::array::from_fn(|column| {
+        std::array::from_fn(|row| {
+            let value = placement.model[column][row];
+            if (column == 1) == (row == 1) {
+                value
+            } else {
+                -value
+            }
+        })
+    });
+    let rotation = |require_full_rank| model_rotation(&model, require_full_rank);
+    let (basis, in_scene) = match (orientation, orientation.basis()) {
+        (_, Some(basis)) => basis,
+        (O::Screen { world: true }, None) => (IDENTITY_BASIS, true),
+        (_, None) => {
+            let in_plane =
+                model[2][0] == 0. && model[2][1] == 0. && model[0][2] == 0. && model[1][2] == 0.;
+            // A system turned only in the screen plane already faces the
+            // viewer in its own axes; a collapsed one has no turn to follow.
+            match rotation(placement.worldspace) {
+                Some(_) if in_plane && !placement.worldspace => return Ok([[0.; 4]; 3]),
+                Some(_) if in_plane => (IDENTITY_BASIS, false),
+                Some(rotation) => (facing_viewer(&rotation), true),
+                None => return Ok([[0.; 4]; 3]),
+            }
+        }
     };
-    let basis = if orientation.world() == placement.worldspace {
+    let basis = if in_scene == placement.worldspace {
         basis
     } else {
         let rotation = model_rotation(&placement.model, placement.worldspace).ok_or_else(|| {
@@ -3492,6 +3520,31 @@ fn orientation_basis(
     let mut out = basis.map(|v| [v[0], v[1], v[2], 0.]);
     out[0][3] = 1.;
     Ok(out)
+}
+
+const IDENTITY_BASIS: wlr_content::SpriteBasis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+
+/// The part of a rotation that turns about the view axis; its tilt is dropped.
+/// A mirrored system keeps its mirror.
+fn facing_viewer(rotation: &[[f32; 3]; 3]) -> wlr_content::SpriteBasis {
+    let [x, y, z] = *rotation;
+    let determinant = x[0] * (y[1] * z[2] - y[2] * z[1])
+        + x[1] * (y[2] * z[0] - y[0] * z[2])
+        + x[2] * (y[0] * z[1] - y[1] * z[0]);
+    let mirror = if determinant < 0. { -1. } else { 1. };
+    let (cos, sin) = (x[0] * mirror + y[1], x[1] * mirror - y[0]);
+    let length = cos.hypot(sin);
+    // Seen from behind there is no preferred turn.
+    let (cos, sin) = if length > 1e-6 {
+        (cos / length, sin / length)
+    } else {
+        (1., 0.)
+    };
+    [
+        [cos * mirror, sin * mirror, 0.],
+        [-sin, cos, 0.],
+        [0., 0., 1.],
+    ]
 }
 
 /// Orthonormal rotation (columns) of a model's linear part by Gram-Schmidt.
@@ -3769,7 +3822,7 @@ mod tests {
             refraction: None,
             trail: None,
             rope: None,
-            orientation: wlr_content::ParticleOrientation::Screen,
+            orientation: wlr_content::ParticleOrientation::Screen { world: false },
             angular_motion: None,
             perspective: true,
             rotation_min: [0.; 3],
