@@ -242,6 +242,10 @@ impl WebPlayback {
         let _ = control;
         match self.0 {}
     }
+    pub(crate) fn set_frame_interval(&mut self, interval: Duration) {
+        let _ = interval;
+        match self.0 {}
+    }
     pub(crate) fn update_interval(&self) -> Duration {
         match self.0 {}
     }

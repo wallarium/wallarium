@@ -281,6 +281,7 @@ impl RuntimeFixture {
     /// A start with a changed desired document while the member's monitor is
     /// gone: the member's transaction carries the new intent, the confirmed
     /// assignment stays the old one (e.g. worker paths after an install).
+    #[cfg(target_os = "linux")]
     fn change_waiting_member(&mut self, index: usize, fps: u32) -> Assignment {
         let (server, group) = self.parts();
         let member = &mut group.members[index];
