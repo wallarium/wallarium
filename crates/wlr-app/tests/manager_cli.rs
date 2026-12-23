@@ -12,6 +12,9 @@ use std::{
 use wlr_control::protocol::DESIRED_VERSION;
 use wlr_process::exit_watch::ExitWatch;
 
+#[path = "support/memory_dir.rs"]
+mod memory_dir;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 /// Hang guard for controller startup/exit; waits end on the event itself.
 const CHILD_DEADLINE: Duration = Duration::from_secs(60);
@@ -83,7 +86,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = memory_dir::root().join(format!(
             "wlr-manager-cli-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

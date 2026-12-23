@@ -1413,7 +1413,7 @@ mod boot_store_tests {
             }
         }
 
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::memory_dir::root().join(format!(
             "wlr-oversized-boot-store-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)

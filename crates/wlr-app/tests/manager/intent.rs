@@ -109,7 +109,7 @@ struct Dirs {
 }
 impl Dirs {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::memory_dir::root().join(format!(
             "wlr-intent-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -318,6 +318,10 @@ fn wallpaper_recency_round_trips_and_seeds_the_boot_store() {
     {
         let mut intent = IntentStore::open(&dirs.intent()).unwrap();
         intent.record(saved.clone()).unwrap();
+        // The file is complete once the writer is done, however long that takes.
+        let far = Instant::now() + Duration::from_secs(120);
+        let flush = intent.close(far, &wlr_platform::StopToken::default());
+        assert_eq!(flush, Flush::Settled);
     }
     let file: Value =
         serde_json::from_slice(&std::fs::read(dirs.intent().join("intent.json")).unwrap()).unwrap();
