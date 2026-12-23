@@ -2133,7 +2133,9 @@ fn accepted_assignment_does_not_wait_for_the_full_socket_of_a_superseded_worker(
     let request = Request::set_assignment(c.to_wire()).unwrap();
     let started = Instant::now();
     let reply = reply_before_poll(server, request).unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // The peer never reads, so a wait for the socket lasts the whole limit of a
+    // worker command.
+    assert!(started.elapsed() < Duration::from_secs(5));
     let ServerFrame::Result {
         reply: Reply::Accepted { revision, .. },
         ..

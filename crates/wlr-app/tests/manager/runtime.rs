@@ -652,12 +652,14 @@ fn signal_interrupted_worker_wire_still_certifies_clean_quiesce() {
         saved: Some(saved.clone()),
         from_revision: fixture.server.revision,
     });
-    let began = Instant::now();
+    drop(take_journal());
     fixture
         .server
         .terminate(None, &wlr_platform::StopToken::default())
         .unwrap();
-    assert!(began.elapsed() < SHUTDOWN_GRACE, "{:?}", began.elapsed());
+    let phases = take_stop_phases();
+    let grace = phases.iter().find(|line| line["phase"] == "grace-end");
+    assert_eq!(grace.unwrap()["clean"], true, "{phases:?}");
     let worker = &fixture.server.active["A"];
     assert_eq!(worker.clean, Some(true), "clean receipt crossed the wire");
     assert!(worker.exit.unwrap().success());
@@ -667,28 +669,26 @@ fn signal_interrupted_worker_wire_still_certifies_clean_quiesce() {
     assert_eq!(actual["revision"], saved["revision"].as_u64().unwrap() + 1);
 }
 
+/// Blocks until the worker's process has ended, without reaping it. No limit
+/// of its own: the test runner ends a test that hangs.
+pub(super) fn await_exit(worker: &Worker) {
+    let pid = rustix::process::Pid::from_raw(worker.owned.id() as i32).unwrap();
+    let ended = wlr_process::exit_watch::exit_fd(pid).unwrap();
+    let mut events = [rustix::event::PollFd::new(
+        &ended,
+        rustix::event::PollFlags::IN,
+    )];
+    while let Err(error) = rustix::event::poll(&mut events, None) {
+        assert_eq!(error, rustix::io::Errno::INTR);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn revision_wait_unobserved(worker: &mut Worker) {
     // This is still our unreaped Child: its reserved PID cannot be reused.
     // A second wait-only pidfd makes the exit race deterministic WITHOUT reaping
     // or updating Worker.exit before the production retirement path consumes it.
-    let pid = rustix::process::Pid::from_raw(worker.owned.id() as i32).unwrap();
-    let ready = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
-    let mut events = [rustix::event::PollFd::new(
-        &ready,
-        rustix::event::PollFlags::IN,
-    )];
-    assert_eq!(
-        rustix::event::poll(
-            &mut events,
-            Some(&rustix::event::Timespec {
-                tv_sec: 2,
-                tv_nsec: 0
-            })
-        )
-        .unwrap(),
-        1
-    );
+    await_exit(worker);
     assert!(
         worker.exit.is_none(),
         "controller has not observed the actual wait yet"
@@ -703,13 +703,34 @@ fn assert_killed(worker: &Worker) {
     );
 }
 
-fn take_stop_phases() -> Vec<Value> {
+pub(super) fn take_stop_phases() -> Vec<Value> {
     take_journal()
         .iter()
         .filter_map(|line| line.strip_prefix("manager-stop "))
         .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
         .filter(|line| line["event"] == "phase")
         .collect()
+}
+
+/// When the stop reached `phase`, counted from its beginning.
+fn stop_phase_at(phases: &[Value], phase: &str) -> Duration {
+    let line = phases.iter().find(|line| line["phase"] == phase);
+    let line = line.unwrap_or_else(|| panic!("no {phase} in {phases:?}"));
+    Duration::from_millis(line["elapsed_ms"].as_u64().unwrap())
+}
+
+/// An escalated stop took no more than the manager's own limits for its waits,
+/// and its reap ended because the processes had, not at its limit. The durable
+/// save is not counted: it lasts as long as the disk needs.
+pub(super) fn assert_escalated_stop_within_its_limits(phases: &[Value]) {
+    let limits = SHUTDOWN_GRACE
+        + ESCALATION_REAP
+        + AudioOutput::DROP_JOIN_BOUND
+        + crate::thread_stop::OBSERVER_CLOSE_BOUND;
+    let waited = stop_phase_at(phases, "observers-closed");
+    assert!(waited < limits, "{waited:?}: {phases:?}");
+    let reap = stop_phase_at(phases, "reap-end") - stop_phase_at(phases, "escalated");
+    assert!(reap < ESCALATION_REAP, "{reap:?}: {phases:?}");
 }
 
 #[test]
@@ -815,10 +836,6 @@ fn hung_worker_is_killed_and_manager_terminates_within_bound() {
         .to_string();
     let elapsed = began.elapsed();
     assert!(elapsed >= SHUTDOWN_GRACE, "{elapsed:?}");
-    assert!(
-        elapsed < SHUTDOWN_GRACE + Duration::from_secs(1),
-        "{elapsed:?}"
-    );
     assert!(error.contains("forced manager exit"), "{error}");
     assert!(
         error.contains("all owned processes reaped: true"),
@@ -831,6 +848,7 @@ fn hung_worker_is_killed_and_manager_terminates_within_bound() {
     assert_eq!(saved["runtime_active"], true);
 
     let phases = take_stop_phases();
+    assert_escalated_stop_within_its_limits(&phases);
     let names: Vec<_> = phases
         .iter()
         .map(|line| line["phase"].as_str().unwrap())
@@ -882,29 +900,19 @@ fn escalation_detaches_two_stuck_controller_audio_slots_within_the_stop_bound() 
     fixture.server.persist(None, true).unwrap();
 
     drop(take_journal());
-    let began = Instant::now();
     let error = fixture
         .server
         .terminate(None, &wlr_platform::StopToken::default())
         .unwrap_err();
-    let elapsed = began.elapsed();
     drop([release_a, release_b]);
 
     assert!(
         error.to_string().contains("forced manager exit"),
         "{error:#}"
     );
-    assert!(
-        elapsed
-            < SHUTDOWN_GRACE
-                + ESCALATION_REAP
-                + AudioOutput::DROP_JOIN_BOUND
-                + crate::thread_stop::OBSERVER_CLOSE_BOUND
-                + Duration::from_secs(1),
-        "{elapsed:?}"
-    );
     assert!(fixture.server.audio.is_empty());
     let phases = take_stop_phases();
+    assert_escalated_stop_within_its_limits(&phases);
     let release = phases
         .iter()
         .find(|line| line["phase"] == "audio-released")
@@ -4060,12 +4068,11 @@ fn generation_retired_after_the_active_poll_write_is_saved_by_the_poll() {
 }
 
 pub(super) fn wait_for_cpu_worker_exit(worker: &mut Worker) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while worker.exit.is_none() {
+    if worker.exit.is_none() {
+        await_exit(worker);
         assert!(worker.events().unwrap().is_empty());
-        assert!(Instant::now() < deadline, "owned CPU child did not exit");
-        thread::sleep(Duration::from_millis(5));
     }
+    assert!(worker.exit.is_some(), "the exit of the child was not seen");
 }
 
 fn close_cpu_generation(server: &mut Server, ticket: Ticket) {

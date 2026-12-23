@@ -2,6 +2,8 @@
 //! synthetic; only the existing owned CPU child exit is an actual process barrier.
 use super::*;
 use crate::manager_runtime::group_runtime::{Launch, transitions::seam};
+#[cfg(target_os = "linux")]
+use crate::manager_runtime::tests::await_exit;
 use crate::manager_runtime::tests::{Fixture, dispatch_request};
 
 #[test]
@@ -1525,12 +1527,12 @@ fn a_crashed_owner_hands_over_sound_and_its_restart_is_silent() {
         .owned
         .force_kill()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.active.contains_key("A") {
-        server.poll().unwrap();
-        assert!(Instant::now() < deadline, "owner did not exit");
-        thread::yield_now();
-    }
+    await_exit(&server.active["A"]);
+    server.poll().unwrap();
+    assert!(
+        !server.active.contains_key("A"),
+        "the owner's exit was missed"
+    );
     assert!(!server.audio.contains_key("A"));
     assert_eq!(server.audio["B"].actor_epoch, 100);
     let successor = server.candidates["B"].ticket;
@@ -2060,12 +2062,9 @@ fn a_failed_handover_tries_the_next_output_and_stops_after_the_last_refusal() {
         &json!({"event":"retired","request":b.request,"clean":true,"ok":true}),
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.candidates.contains_key("B") {
-        server.poll().unwrap();
-        assert!(Instant::now() < deadline, "B's candidate did not retire");
-        thread::yield_now();
-    }
+    await_exit(&server.candidates["B"]);
+    server.poll().unwrap();
+    assert!(!server.candidates.contains_key("B"), "B did not retire");
     let request = nonzero(c.request).unwrap();
     server.candidates.get_mut("C").unwrap().stage = Stage::Prepared;
     handover
