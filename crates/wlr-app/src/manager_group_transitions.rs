@@ -349,7 +349,7 @@ pub(crate) mod seam {
         static ASSUMED: Cell<bool> = const { Cell::new(false) };
         static OUTPUT_CANDIDATES: RefCell<Vec<super::Worker>> = const { RefCell::new(Vec::new()) };
         #[cfg(target_os = "linux")]
-        static GROUP_ROOT: RefCell<Option<TestGroupRoot>> = const { RefCell::new(None) };
+        static GROUP_ROOTS: RefCell<Vec<TestGroupRoot>> = const { RefCell::new(Vec::new()) };
         static SEPARATE: RefCell<Option<Vec<(String, crate::manager::Ticket)>>> =
             const { RefCell::new(None) };
         #[cfg(target_os = "linux")]
@@ -361,6 +361,14 @@ pub(crate) mod seam {
     /// launched process: the CPU fixture cannot launch one.
     pub(in crate::manager_runtime) fn hand_in_output_candidate(worker: super::Worker) {
         OUTPUT_CANDIDATES.with(|cell| cell.borrow_mut().push(worker));
+    }
+
+    /// Drops every process handed in and not started: a new simulated
+    /// desktop on this thread begins without the previous one's.
+    #[cfg(target_os = "linux")]
+    pub(in crate::manager_runtime) fn drop_handed_in() {
+        OUTPUT_CANDIDATES.with(|cell| cell.borrow_mut().clear());
+        GROUP_ROOTS.with(|cell| cell.borrow_mut().clear());
     }
 
     pub(super) fn take_output_candidate(output: &str) -> Option<super::Worker> {
@@ -383,8 +391,8 @@ pub(crate) mod seam {
         scopes: PathBuf,
         hello_deadline: Option<std::time::Instant>,
     ) {
-        GROUP_ROOT.with(|cell| {
-            *cell.borrow_mut() = Some(TestGroupRoot {
+        GROUP_ROOTS.with(|cell| {
+            cell.borrow_mut().push(TestGroupRoot {
                 worker,
                 scopes,
                 hello_deadline,
@@ -394,13 +402,10 @@ pub(crate) mod seam {
 
     #[cfg(target_os = "linux")]
     pub(in crate::manager_runtime) fn take_group_root(key: &str) -> Option<TestGroupRoot> {
-        GROUP_ROOT.with(|cell| {
-            let mut root = cell.borrow_mut();
-            if root.as_ref().is_some_and(|root| root.worker.output == key) {
-                root.take()
-            } else {
-                None
-            }
+        GROUP_ROOTS.with(|cell| {
+            let mut roots = cell.borrow_mut();
+            let index = roots.iter().position(|root| root.worker.output == key)?;
+            Some(roots.remove(index))
         })
     }
 
@@ -1898,6 +1903,59 @@ impl Server {
         })
     }
 
+    /// How the next generation of group `id` replaces what its outputs show.
+    /// `None`: the launch waits for a monitor. A candidate prepares on the
+    /// connected member outputs; a member without its output waits for it
+    /// there as in the running generation (decision
+    /// `shared/group-candidate-absent-output`). Without any connected output
+    /// there is no candidate (decision `shared/no-candidate-without-output`):
+    /// when every output went away the launch waits for one to come back
+    /// (decision `shared/group-candidate-output-lost`); a generation whose
+    /// members never bound shows nothing to keep and is replaced
+    /// break-before-make.
+    fn switch_beside(&self, id: &str, specification: &GroupSpecification) -> Option<GroupSwitch> {
+        let connected = specification
+            .members
+            .iter()
+            .any(|member| self.group_output_present(id, &member.output));
+        if connected {
+            Some(if self.groups.contains_key(id) {
+                self.group_switch(id)
+            } else {
+                self.merge_switch(id, &member_names(specification))
+            })
+        } else if self.outputs_went_away(specification) {
+            None
+        } else {
+            Some(GroupSwitch::BreakBeforeMake)
+        }
+    }
+
+    /// Counts one owed process start for `outputs`, or refuses it: the last
+    /// line of defence against a rule that keeps owing the same launch
+    /// (decision `shared/no-candidate-without-output`). Every such start is a
+    /// new restart episode, so the restart limits never see it.
+    pub(crate) fn admit_launch(&mut self, outputs: &[String]) -> Result<()> {
+        let now = Instant::now();
+        for name in outputs {
+            let shows = self.owners(name).showing.is_some();
+            let budget = self.launch_budgets.entry(name.clone()).or_default();
+            if !budget.admit(now, shows) {
+                let reason = format!(
+                    "launches stopped: output {name} was given {} processes in a row and none settled; apply a wallpaper or run `manager start` to try again",
+                    crate::restart_policy::MAX_OWED_LAUNCHES
+                );
+                self.state.failed(
+                    name,
+                    wlr_control::protocol::ProblemCode::LaunchFailed,
+                    &reason,
+                )?;
+                bail!(reason);
+            }
+        }
+        Ok(())
+    }
+
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.
     /// A make-before-break candidate keeps the launch owed until it becomes
     /// the group's generation (or is refused, and the rollback makes the
@@ -2008,24 +2066,9 @@ impl Server {
                     && matches!(self.owners(name).showing, Some(Owner::Member { .. }))
             });
         if running.is_some() {
-            // A candidate prepares on the connected member outputs; a member
-            // without its output waits for it there as in the running
-            // generation (decision `shared/group-candidate-absent-output`).
-            // Without any connected output there is no candidate: when every
-            // output went away the launch waits for one to come back
-            // (decision `shared/group-candidate-output-lost`); a generation
-            // whose members never bound shows nothing to keep and is
-            // replaced break-before-make.
-            let connected = specification
-                .members
-                .iter()
-                .any(|member| self.group_output_present(id, &member.output));
-            let switch = if connected {
-                self.group_switch(id)
-            } else if self.outputs_went_away(&specification) {
-                return Ok(false);
-            } else {
-                GroupSwitch::BreakBeforeMake
+            let switch = match self.switch_beside(id, &specification) {
+                Some(switch) => switch,
+                None => return Ok(false),
             };
             match switch {
                 GroupSwitch::MakeBeforeBreak if waiting_for_separate_retirement => {}
@@ -2053,7 +2096,11 @@ impl Server {
             // new Shared process still show their previous processes. A
             // candidate prepares next to them and takes them off after its
             // first frames; without room for it they go first.
-            match self.merge_switch(id, &names) {
+            let switch = match self.switch_beside(id, &specification) {
+                Some(switch) => switch,
+                None => return Ok(false),
+            };
+            match switch {
                 GroupSwitch::MakeBeforeBreak if waiting_for_separate_retirement => {}
                 GroupSwitch::MakeBeforeBreak => {
                     #[cfg(test)]
@@ -2095,6 +2142,7 @@ impl Server {
         if !self.group_launch_ready(id, &specification.members) {
             return Ok(false);
         }
+        self.admit_launch(&names)?;
         let key = format!("@shared:{id}");
         // A launch is a fresh user intent: a new restart episode, with sound.
         self.recovery.change_intent(&key)?;
@@ -2271,6 +2319,7 @@ impl Server {
             !self.output_requires_recovery(name),
             crate::manager::OutputRecoveryRequired
         );
+        self.admit_launch(&[name.to_owned()])?;
         self.recovery.change_intent(name)?;
         self.ensure_launch_marker()?;
         let ticket = self.state.begin(assignment.clone(), Instant::now())?;
@@ -2481,6 +2530,7 @@ impl Server {
             !self.output_requires_recovery(name),
             crate::manager::OutputRecoveryRequired
         );
+        self.admit_launch(&[name.to_owned()])?;
         self.recovery.change_intent(name)?;
         self.ensure_launch_marker()?;
         let ticket = self

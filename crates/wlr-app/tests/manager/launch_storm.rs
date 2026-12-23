@@ -1,0 +1,1032 @@
+//! The manager never starts processes without end: a simulated desktop whose
+//! processes answer like real ones (they show, refuse their content, leave,
+//! crash or lose their monitor) while the user changes wallpapers. Whatever
+//! the order, the launches stop and the state settles.
+//!
+//! The manager, its poll, its plans and the restart rules are the real ones;
+//! the processes are idle CPU children whose wire the test speaks.
+use super::*;
+use crate::manager_runtime::group_runtime::transitions::seam;
+use crate::manager_runtime::tests::Fixture;
+use crate::manager_runtime::{Stage, WorkerStop};
+use wlr_control::protocol::{OutputAssignments, OutputSet, ProblemCode};
+
+const OUTPUTS: [&str; 3] = ["A", "B", "C"];
+const GROUPS: [&str; 3] = ["auto-1", "auto-2", "auto-3"];
+
+/// What the test already said for one process.
+struct Process {
+    peer: UnixStream,
+    launched: bool,
+    receipt: bool,
+    /// Passes until it speaks: a process takes longer to start than the
+    /// manager takes to look at it.
+    silent: usize,
+    /// Last frame sequence of an independent process.
+    sequence: u64,
+    submitted: Option<u64>,
+    /// Member tickets of a group root it already released.
+    released: std::collections::BTreeSet<u64>,
+}
+
+struct World {
+    fixture: Fixture,
+    scopes: std::path::PathBuf,
+    good: [Assignment; 2],
+    broken: Assignment,
+    /// Children the manager can take for a launch, by its key.
+    spare: std::collections::BTreeMap<String, Vec<u32>>,
+    /// [`Process::silent`] of a new process.
+    start_up: usize,
+    processes: std::collections::BTreeMap<u32, Process>,
+    /// Outputs whose monitor is unplugged.
+    unplugged: std::collections::BTreeSet<String>,
+    launches: usize,
+    /// Every Shared process fails to prepare, whatever its wallpaper.
+    sick_groups: bool,
+    /// A Shared process that refuses its wallpaper ends before its members
+    /// exist: only its receipt says why.
+    early_refusals: bool,
+}
+
+fn on(assignment: &Assignment, output: &str) -> Assignment {
+    Assignment {
+        output: output.into(),
+        ..assignment.clone()
+    }
+}
+
+impl World {
+    /// Nothing is assigned yet.
+    fn new() -> Self {
+        seam::drop_handed_in();
+        let mut fixture = Fixture::new();
+        let good = ["first", "second"].map(|name| fixture.scene_assignment(name));
+        let broken = fixture.scene_assignment("broken");
+        fixture.install(Vec::new());
+        let scopes = fixture.root.join("scopes");
+        std::fs::create_dir(&scopes).unwrap();
+        fixture.server.recovery.test_capability(&scopes);
+        Self {
+            fixture,
+            scopes,
+            good,
+            broken,
+            spare: Default::default(),
+            start_up: 3,
+            processes: Default::default(),
+            unplugged: Default::default(),
+            launches: 0,
+            sick_groups: false,
+            early_refusals: false,
+        }
+    }
+
+    fn server(&mut self) -> &mut Server {
+        &mut self.fixture.server
+    }
+
+    /// A child stands ready for every process the manager can start.
+    fn restock(&mut self) {
+        let keys = OUTPUTS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .chain(GROUPS.iter().map(|id| format!("@shared:{id}")));
+        for key in keys {
+            // One pass can start two: a crash and its successor.
+            while self.spare.get(&key).map_or(0, Vec::len) < 2 {
+                let (worker, peer) = self.fixture.cpu_worker(&key);
+                let pid = worker.owned.id();
+                peer.set_nonblocking(true).unwrap();
+                self.processes.insert(
+                    pid,
+                    Process {
+                        peer,
+                        launched: false,
+                        receipt: false,
+                        silent: self.start_up,
+                        sequence: 0,
+                        submitted: None,
+                        released: Default::default(),
+                    },
+                );
+                self.spare.entry(key.clone()).or_default().push(pid);
+                if key.starts_with("@shared:") {
+                    seam::hand_in_group_root(worker, self.scopes.clone());
+                } else {
+                    seam::hand_in_output_candidate(worker);
+                }
+            }
+        }
+    }
+
+    /// What another process did never takes the monitor away from an output
+    /// that shows its wallpaper, nor makes it wait for `recover`.
+    fn shown_outputs_are_present(&self) {
+        let server = &self.fixture.server;
+        for (name, worker) in &server.active {
+            if worker.stage != Stage::Active || self.unplugged.contains(name) {
+                continue;
+            }
+            assert_ne!(
+                server.state.outputs[name].connection,
+                crate::manager::Connection::Absent,
+                "{name} shows its wallpaper without a monitor"
+            );
+            assert!(server.group_member_fault(name).is_none(), "{name}");
+        }
+    }
+
+    /// Counts the children the manager took and restocks them.
+    fn note_launches(&mut self) {
+        let server = &self.fixture.server;
+        let workers = server
+            .candidates
+            .values()
+            .chain(server.active.values())
+            .chain(&server.quarantine)
+            .chain(server.groups.values().map(|group| &group.worker))
+            .chain(server.group_candidates.values().map(|group| &group.worker));
+        let mut taken = Vec::new();
+        for worker in workers {
+            let pid = worker.owned.id();
+            let process = self.processes.get_mut(&pid).unwrap_or_else(|| {
+                panic!(
+                    "no child of the test: {pid} on {} {:?} {:?}",
+                    worker.output, worker.ticket, worker.stage
+                )
+            });
+            if !process.launched {
+                process.launched = true;
+                taken.push((pid, worker.output.clone(), worker.ticket));
+            }
+        }
+        for (pid, output, ticket) in taken {
+            self.launches += 1;
+            for spare in self.spare.values_mut() {
+                spare.retain(|spare| *spare != pid);
+            }
+            if OUTPUTS.contains(&output.as_str()) {
+                self.fixture.server.recovery.test_hold_removable_generation(
+                    &output,
+                    ticket,
+                    &self.scopes,
+                );
+            }
+        }
+        self.restock();
+    }
+
+    /// One pass of the manager loop, then every process answers it.
+    fn step(&mut self) {
+        self.restock();
+        // A failed process is an error of the pass, as in the manager loop:
+        // logged, and the loop goes on.
+        if let Err(error) = self.server().poll() {
+            eprintln!("storm poll: {error:#}");
+        }
+        self.note_launches();
+        self.server().run_accepted_work();
+        self.note_launches();
+        self.server().output_owners_invariant().unwrap();
+        self.shown_outputs_are_present();
+        for process in self
+            .processes
+            .values_mut()
+            .filter(|process| process.launched)
+        {
+            process.silent = process.silent.saturating_sub(1);
+        }
+        self.answer_independent();
+        self.answer_groups();
+        std::thread::sleep(Duration::from_micros(300));
+    }
+
+    fn say(&mut self, pid: u32, event: &Value) {
+        // A process that already left cannot be spoken for.
+        let _ = send(&mut self.processes.get_mut(&pid).unwrap().peer, event);
+    }
+
+    /// The terminal receipt of `pid` and its exit. A group root whose outputs
+    /// failed cannot call its end clean.
+    fn leave(&mut self, pid: u32, request: u64, group: bool, error: Option<&str>) {
+        let process = self.processes.get_mut(&pid).unwrap();
+        if std::mem::replace(&mut process.receipt, true) {
+            return;
+        }
+        if group {
+            self.say(
+                pid,
+                &json!({"event":"shared-source-retired","request":request,"clean":true}),
+            );
+        }
+        self.say(
+            pid,
+            &json!({"event":"retired","request":request,"clean":!(group && error.is_some()),
+                "ok":error.is_none(),"error":error}),
+        );
+        signal(pid, rustix::process::Signal::TERM);
+    }
+
+    fn answer_independent(&mut self) {
+        let server = &self.fixture.server;
+        let workers: Vec<_> = server
+            .candidates
+            .iter()
+            .chain(&server.active)
+            .map(|(name, worker)| (name.clone(), worker))
+            .chain(
+                server
+                    .quarantine
+                    .iter()
+                    .map(|worker| (worker.output.clone(), worker)),
+            )
+            .map(|(name, worker)| {
+                let assignment = server
+                    .candidate_assignment(&name, worker.ticket)
+                    .or_else(|| server.state.outputs.get(&name)?.confirmed.as_ref())
+                    .map(|assignment| assignment.project.clone());
+                (
+                    name,
+                    worker.owned.id(),
+                    worker.ticket.request,
+                    worker.stage,
+                    worker.stop != WorkerStop::NotRequested || worker.stage == Stage::Retiring,
+                    worker.exit.is_some(),
+                    assignment,
+                )
+            })
+            .collect();
+        for (name, pid, request, stage, leaving, gone, project) in workers {
+            if gone {
+                continue;
+            }
+            if leaving {
+                self.leave(pid, request, false, None);
+                continue;
+            }
+            if self.processes[&pid].silent > 0 {
+                continue;
+            }
+            if project.as_ref() == Some(&self.broken.project)
+                && matches!(
+                    stage,
+                    Stage::Launched | Stage::Waiting | Stage::Content | Stage::Preparing
+                )
+            {
+                self.leave(pid, request, false, Some("the wallpaper cannot be read"));
+                continue;
+            }
+            let plugged = !self.unplugged.contains(&name);
+            let process = self.processes.get_mut(&pid).unwrap();
+            match stage {
+                Stage::Launched | Stage::Waiting if plugged => {
+                    process.sequence += 1;
+                    process.submitted = None;
+                    let sequence = process.sequence;
+                    self.say(
+                        pid,
+                        &json!({"event":"configuring","request":request,"sequence":sequence}),
+                    );
+                    self.say(
+                        pid,
+                        &json!({"event":"prepared","request":request,"sequence":sequence,"width":8,"height":4,"rgba_bytes":128}),
+                    );
+                }
+                Stage::Launched => self.say(
+                    pid,
+                    &json!({"event":"waiting-for-output","request":request,"preflight":"no output"}),
+                ),
+                Stage::Prepared | Stage::Submitted if process.submitted.is_none() && plugged => {
+                    process.submitted = Some(0);
+                    let sequence = process.sequence;
+                    self.say(
+                        pid,
+                        &json!({"event":"first-present-submitted","request":request,"sequence":sequence,"confirmation":0}),
+                    );
+                }
+                Stage::Confirming if process.submitted != Some(1) => {
+                    process.submitted = Some(1);
+                    let sequence = process.sequence;
+                    self.say(
+                        pid,
+                        &json!({"event":"first-present-submitted","request":request,"sequence":sequence,"confirmation":1}),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn answer_groups(&mut self) {
+        for candidate in [true, false] {
+            let ids: Vec<_> = {
+                let server = &self.fixture.server;
+                let map = if candidate {
+                    &server.group_candidates
+                } else {
+                    &server.groups
+                };
+                map.keys().cloned().collect()
+            };
+            for id in ids {
+                self.answer_group(&id, candidate);
+            }
+        }
+    }
+
+    fn answer_group(&mut self, id: &str, candidate: bool) {
+        let server = &mut self.fixture.server;
+        let take = |server: &mut Server| {
+            if candidate {
+                server.group_candidates.remove(id)
+            } else {
+                server.groups.remove(id)
+            }
+        };
+        let Some(mut group) = take(server) else {
+            return;
+        };
+        let pid = group.worker.owned.id();
+        let root = group.worker.ticket.request;
+        let gone =
+            group.worker.exit.is_some() || (self.processes[&pid].silent > 0 && !group.stopping);
+        let refuses =
+            self.sick_groups || group.specification.members[0].project == self.broken.project;
+        if !gone && !group.stopping && !refuses {
+            group.profile = true;
+            for index in 0..group.members.len() {
+                let member = &group.members[index];
+                let plugged = !self.unplugged.contains(&member.expected.address.output);
+                if member.stop_requested || !plugged {
+                    continue;
+                }
+                let address = member.expected.address.clone();
+                let event = match (member.stage, member.expected.current) {
+                    (MemberStage::Waiting, current) => {
+                        let binding = binding(u64::from(pid) * 8 + index as u64);
+                        let sequence = member
+                            .contexts
+                            .back()
+                            .copied()
+                            .or(current)
+                            .map_or(1, |context| context.sequence + 1);
+                        let physical = binding.size.physical;
+                        let shown = server.group_member_event(
+                            &mut group,
+                            Message::Member {
+                                address: address.clone(),
+                                event: MemberEvent::VisualState { binding, sequence },
+                            },
+                        );
+                        if shown.is_err() || group.members[index].stage != MemberStage::Preparing {
+                            continue;
+                        }
+                        MemberEvent::Prepared {
+                            binding,
+                            sequence,
+                            receipt: RenderReceipt {
+                                ticket: address.ticket,
+                                width: physical.width,
+                                height: physical.height,
+                                rgba_bytes: physical.width as usize * physical.height as usize * 4,
+                            },
+                        }
+                    }
+                    (MemberStage::Submitted | MemberStage::Confirming, Some(context))
+                        if !member.actual_confirmed =>
+                    {
+                        MemberEvent::FirstPresent(SentFrame {
+                            context,
+                            lane: LaneSample {
+                                lifetime: index as u64 + 11,
+                                generation: 1,
+                                demand: 0,
+                                publication: [1, context.confirmation + 1],
+                            },
+                        })
+                    }
+                    _ => continue,
+                };
+                // A member that lost its role answers for itself on the wire.
+                let _ = server.group_member_event(&mut group, Message::Member { address, event });
+            }
+        }
+        let leaving: Vec<_> = group
+            .members
+            .iter()
+            .filter(|member| {
+                matches!(
+                    member.stage,
+                    MemberStage::Detaching | MemberStage::DetachUnconfirmed
+                )
+            })
+            .map(|member| {
+                (
+                    member.expected.address.clone(),
+                    member.expected.current,
+                    member.stop_nonce,
+                    member.expected.withdrawal.is_some(),
+                )
+            })
+            .collect();
+        let stopping = group.stopping;
+        let first = group.members[0].expected.address.clone();
+        if candidate {
+            server.group_candidates.insert(id.to_owned(), group);
+        } else {
+            server.groups.insert(id.to_owned(), group);
+        }
+        if gone {
+            return;
+        }
+        if refuses && !stopping {
+            let failed = Message::Member {
+                address: first,
+                event: MemberEvent::MemberFailed("the wallpaper cannot be read".into()),
+            };
+            let message: Value = serde_json::from_slice(&failed.encode().unwrap()).unwrap();
+            if !self.processes[&pid].receipt {
+                if !self.early_refusals {
+                    self.say(
+                        pid,
+                        &json!({"event":"shared-member","request":root,"message":message}),
+                    );
+                }
+                self.leave(pid, root, true, Some("the wallpaper cannot be read"));
+            }
+            return;
+        }
+        if stopping {
+            self.leave(pid, root, true, None);
+            return;
+        }
+        for (address, current, nonce, targeted) in leaving {
+            let process = self.processes.get_mut(&pid).unwrap();
+            if !process.released.insert(address.ticket.request) {
+                continue;
+            }
+            let ids = json!({"output":address.output,"member_request":address.ticket.request,
+                "member_connection":address.ticket.connection,"request":root});
+            let with = |mut value: Value, event: &str| {
+                value["event"] = json!(event);
+                value
+            };
+            let (Some(current), Some(nonce)) = (current, nonce) else {
+                self.say(pid, &with(ids, "shared-member-unbound-cancelled"));
+                continue;
+            };
+            let request = wlr_platform::VisualWithdrawalRequest {
+                sequence: nonce,
+                expected: current.binding,
+            };
+            if !targeted {
+                let mut target = with(ids, "shared-member-stop-target");
+                target["withdrawal"] = crate::manager_visual::request_value(request);
+                self.say(pid, &target);
+            }
+            let detached = Message::Member {
+                address,
+                event: MemberEvent::Detached(wlr_platform::VisualWithdrawalReceipt {
+                    request,
+                    binding: current.binding,
+                }),
+            };
+            let message: Value = serde_json::from_slice(&detached.encode().unwrap()).unwrap();
+            self.say(
+                pid,
+                &json!({"event":"shared-member","request":root,"message":message}),
+            );
+        }
+    }
+
+    /// The user's command; a refusal is an answer too.
+    fn command(&mut self, request: Request) -> Result<()> {
+        self.restock();
+        let what = format!("{request:?}");
+        let result = run_accepted(self.server(), request).map(drop);
+        if let Err(error) = &result {
+            eprintln!("storm command refused: {error:#}: {what}");
+        }
+        self.note_launches();
+        // A stopped process says goodbye before the next pass sees it gone.
+        self.answer_independent();
+        self.answer_groups();
+        result
+    }
+
+    fn assign(&mut self, assignment: &Assignment, outputs: &[&str]) -> Result<()> {
+        let assignments: Vec<_> = outputs.iter().map(|name| on(assignment, name)).collect();
+        self.command(Request::SetAssignment {
+            assignments: OutputAssignments::new(
+                assignments.iter().map(Assignment::to_wire).collect(),
+            )
+            .unwrap(),
+            expected_assignment: None,
+            wallpapers: Default::default(),
+        })
+    }
+
+    fn stop(&mut self, outputs: &[&str]) -> Result<()> {
+        let outputs =
+            OutputSet::new(outputs.iter().map(|name| (*name).to_owned()).collect()).unwrap();
+        self.command(Request::Stop {
+            outputs: Some(outputs),
+        })
+    }
+
+    /// The plan puts A and B into one process of `assignment`, and no change
+    /// of the user can be rolled back any more.
+    fn owe_merge(&mut self, assignment: &Assignment) {
+        let server = self.server();
+        let mut desired = server.desired_edit();
+        for name in ["A", "B"] {
+            desired
+                .assignments
+                .insert(name.into(), on(assignment, name));
+        }
+        desired.groups = vec![crate::manager_runtime::group_edit::GroupEntry {
+            id: "auto-1".into(),
+            members: vec!["A".into(), "B".into()],
+        }];
+        server.set_desired(&desired).unwrap();
+        server.launches.insert(Launch::Group("auto-1".into()));
+    }
+
+    fn remove(&mut self, outputs: &[&str]) -> Result<()> {
+        let outputs = OutputSet::new(outputs.iter().map(|name| (*name).to_owned()).collect());
+        self.command(Request::RemoveAssignment {
+            outputs: outputs.unwrap(),
+        })
+    }
+
+    fn start(&mut self) -> Result<()> {
+        self.command(Request::Start { outputs: None })
+    }
+
+    /// The process that shows or prepares on some output dies.
+    fn crash(&mut self, pick: usize, killed: bool) {
+        let server = &self.fixture.server;
+        let mut live: Vec<u32> = server
+            .candidates
+            .values()
+            .chain(server.active.values())
+            .chain(server.groups.values().map(|group| &group.worker))
+            .chain(server.group_candidates.values().map(|group| &group.worker))
+            .filter(|worker| worker.exit.is_none())
+            .map(|worker| worker.owned.id())
+            .collect();
+        live.sort_unstable();
+        if let Some(pid) = live.get(pick % live.len().max(1)) {
+            signal(
+                *pid,
+                if killed {
+                    rustix::process::Signal::KILL
+                } else {
+                    rustix::process::Signal::TERM
+                },
+            );
+        }
+    }
+
+    /// The monitor of `output` goes away; every process on it says so.
+    fn unplug(&mut self, output: &str) {
+        if !self.unplugged.insert(output.to_owned()) {
+            return;
+        }
+        let server = &self.fixture.server;
+        let mut lost = Vec::new();
+        for worker in server
+            .candidates
+            .get(output)
+            .into_iter()
+            .chain(server.active.get(output))
+            .filter(|worker| worker.exit.is_none() && worker.stop == WorkerStop::NotRequested)
+        {
+            lost.push((
+                worker.owned.id(),
+                json!({"event":"waiting-for-output","request":worker.ticket.request,"preflight":"output disappeared"}),
+            ));
+        }
+        for group in server
+            .groups
+            .values()
+            .chain(server.group_candidates.values())
+        {
+            for member in group.members.iter().filter(|member| {
+                member.expected.address.output == output
+                    && member.expected.current.is_some()
+                    && !member.stop_requested
+            }) {
+                let address = &member.expected.address;
+                lost.push((
+                    group.worker.owned.id(),
+                    json!({"event":"shared-member-unbound","request":group.worker.ticket.request,
+                        "output":output,"member_request":address.ticket.request,
+                        "member_connection":address.ticket.connection}),
+                ));
+            }
+        }
+        for (pid, event) in lost {
+            self.say(pid, &event);
+        }
+    }
+
+    fn plug(&mut self, output: &str) {
+        self.unplugged.remove(output);
+    }
+
+    /// Lets the desktop run until nothing starts any more.
+    /// Returns the launches it took.
+    fn settle(&mut self, what: &str) -> usize {
+        const QUIET: usize = 60;
+        const LIMIT: usize = 24;
+        let before = self.launches;
+        let mut quiet = 0;
+        let mut last = self.launches;
+        while quiet < QUIET {
+            self.step();
+            if self.launches == last {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                last = self.launches;
+            }
+            assert!(
+                self.launches - before <= LIMIT,
+                "{what}: {} launches and no end; retired {:?}",
+                self.launches - before,
+                seam::retirements()
+            );
+        }
+        self.launches - before
+    }
+
+    fn shows(&self, output: &str) -> Option<&std::path::Path> {
+        let server = &self.fixture.server;
+        server.owners(output).showing?;
+        server.state.outputs[output]
+            .confirmed
+            .as_ref()
+            .map(|assignment| assignment.project.as_path())
+    }
+}
+
+/// Ends a child and waits until it is gone, unreaped: what the manager sees
+/// next does not depend on how fast the child dies. A child the manager
+/// already reaped is left alone: its number may be another process's.
+fn signal(pid: u32, signal: rustix::process::Signal) {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    let ended = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    if waitid(WaitId::Pid(pid), ended | WaitIdOptions::NOHANG).is_err() {
+        return;
+    }
+    rustix::process::kill_process(pid, signal).unwrap();
+    waitid(WaitId::Pid(pid), ended).unwrap();
+}
+
+/// Release blocker 0.1.0: B is stopped, a broken wallpaper goes to A and B.
+/// Its refusal gives A its own wallpaper back, which A never stopped
+/// showing: nothing has to start.
+#[test]
+fn a_refused_merge_with_a_stopped_output_starts_nothing_more() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A"]).unwrap();
+    world.assign(&second, &["B"]).unwrap();
+    world.settle("both show");
+    world.stop(&["B"]).unwrap();
+    world.settle("B stopped");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+
+    let broken = world.broken.clone();
+    let before = world.launches;
+    world.assign(&broken, &["A", "B"]).unwrap();
+    world.settle("the refused merge");
+
+    assert_eq!(world.launches - before, 1, "only the refused process");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+    let server = world.server();
+    assert_eq!(server.desired["A"].project, first.project);
+    assert!(!server.enabled.contains("B"));
+    assert!(server.launches.is_empty());
+    assert!(server.desired_group_of("A").is_none(), "A runs separately");
+    let status = server.wire_status(&mut Default::default());
+    let a = status
+        .outputs
+        .iter()
+        .find(|output| output.name == "A")
+        .unwrap();
+    assert_eq!(a.stage, wlr_control::protocol::Stage::Active);
+    assert!(a.recovery.is_none(), "{:?}", a.recovery);
+    let rejected = a.last_rejected.as_ref().expect("the refusal is told");
+    assert!(
+        rejected.message.contains("the wallpaper cannot be read"),
+        "{}",
+        rejected.message
+    );
+    assert_ne!(
+        a.last_failure.as_ref().map(|failure| failure.code.clone()),
+        Some(ProblemCode::ProcessExited)
+    );
+}
+
+/// The same after the service came back: `start` launched each output on its
+/// own, the next change was refused as pending, then B stopped.
+#[test]
+fn a_refused_merge_after_an_unfinished_start_starts_nothing_more() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A"]).unwrap();
+    world.assign(&second, &["B"]).unwrap();
+    world.settle("both show");
+    world.stop(&["A", "B"]).unwrap();
+    world.settle("both stopped");
+    world.start().unwrap();
+    world.step();
+    assert!(world.server().owners("A").preparing.is_some());
+    let again = world.assign(&first, &["A"]);
+    assert!(again.is_err(), "the start is still pending");
+    world.stop(&["B"]).unwrap();
+    world.settle("A shows");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+
+    let broken = world.broken.clone();
+    let before = world.launches;
+    world.assign(&broken, &["A", "B"]).unwrap();
+    world.settle("the refused merge");
+    assert_eq!(world.launches - before, 1, "only the refused process");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+}
+
+/// A merge of outputs whose monitors are gone waits for one of them: its
+/// candidate would have nothing to prepare on.
+#[test]
+fn a_merge_without_a_monitor_waits_for_one() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A"]).unwrap();
+    world.assign(&second, &["B"]).unwrap();
+    world.settle("both show");
+    world.owe_merge(&first);
+    let server = world.server();
+    for name in ["A", "B"] {
+        server.state.shown_connection(name, false);
+    }
+    let before = world.launches;
+    for _ in 0..3 {
+        world.server().launch_owed(false).unwrap();
+        world.note_launches();
+    }
+    assert_eq!(world.launches, before, "no candidate without a monitor");
+    assert_eq!(world.server().launches.len(), 1, "the launch stays owed");
+
+    for name in ["A", "B"] {
+        world.server().state.shown_connection(name, true);
+    }
+    world.settle("the monitors are back");
+    assert_eq!(world.launches - before, 1);
+    assert_eq!(world.shows("B"), Some(first.project.as_path()));
+}
+
+/// A merge that fails on its own, with nothing to roll back, ran its owed
+/// launch: the same launch would fail again. What the outputs show stays,
+/// and an output that shows its wallpaper does not wait for `recover`.
+#[test]
+fn a_merge_that_fails_on_its_own_is_not_launched_again() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A"]).unwrap();
+    world.assign(&second, &["B"]).unwrap();
+    world.settle("both show");
+    world.owe_merge(&first);
+    world.sick_groups = true;
+    let before = world.launches;
+    world.settle("the failed merge");
+    assert_eq!(world.launches - before, 1);
+    assert!(world.server().launches.is_empty());
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+    assert_eq!(world.shows("B"), Some(second.project.as_path()));
+}
+
+/// The last defence: a rule that keeps owing the same launch ends after a
+/// fixed number of processes, with a reason, and what shows stays. The next
+/// user command starts anew.
+#[test]
+fn a_launch_owed_again_and_again_ends_with_a_reason() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A"]).unwrap();
+    world.settle("A shows");
+    let limit = usize::from(crate::restart_policy::MAX_OWED_LAUNCHES);
+    let before = world.launches;
+    for _ in 0..2 * limit {
+        // The faulty rule: what A shows is never what is wanted.
+        let server = world.server();
+        let other = if server.desired["A"].project == first.project {
+            &second
+        } else {
+            &first
+        };
+        server.desired.insert("A".into(), on(other, "A"));
+        server.queue_output_launch("A");
+        for _ in 0..25 {
+            world.step();
+        }
+    }
+    let launched = world.launches - before;
+    assert_eq!(launched, limit);
+    assert!(world.server().launches.is_empty());
+    let shown = world.shows("A").expect("the last picture stays").to_owned();
+    let failure = world.server().state.outputs["A"].last_failure.clone();
+    let message = failure.and_then(|failure| failure.message).unwrap();
+    assert!(message.contains("launches stopped"), "{message}");
+
+    // The user's change starts anew.
+    let other = if shown == first.project {
+        &second
+    } else {
+        &first
+    };
+    world.assign(other, &["A"]).unwrap();
+    world.settle("the user's change");
+    assert_eq!(world.shows("A"), Some(other.project.as_path()));
+}
+
+/// A scene that cannot be loaded or a deleted file ends the root before it
+/// opens any output: with an old process on the outputs or with none, the
+/// user reads what its receipt said.
+#[test]
+fn a_root_that_ends_before_its_members_tells_why() {
+    for shown in [true, false] {
+        let mut world = World::new();
+        world.early_refusals = true;
+        let [first, _] = world.good.clone();
+        world.assign(&first, &["A", "B"]).unwrap();
+        world.settle("both show");
+        if !shown {
+            world.stop(&["A", "B"]).unwrap();
+            world.settle("both stopped");
+            // Both monitors are known: the plan shares one process again.
+            for name in ["A", "B"] {
+                world.server().state.shown_connection(name, true);
+            }
+        }
+        let broken = world.broken.clone();
+        let before = world.launches;
+        world.assign(&broken, &["A", "B"]).unwrap();
+        world.settle("the refused wallpaper");
+        assert_eq!(world.launches - before, 1);
+        assert_eq!(world.shows("A").is_some(), shown);
+        let status = world.server().wire_status(&mut Default::default());
+        for output in &status.outputs {
+            let rejected = output.last_rejected.as_ref().expect("the refusal is told");
+            assert_eq!(rejected.message, "the wallpaper cannot be read");
+        }
+    }
+}
+
+/// The same with two outputs that show the same wallpaper on their own.
+#[test]
+fn a_refused_merge_of_two_showing_outputs_settles() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    for shown in [[&first, &first], [&first, &second]] {
+        world.assign(shown[0], &["A"]).unwrap();
+        world.settle("A shows");
+        world.assign(shown[1], &["B"]).unwrap();
+        world.settle("B shows");
+        let broken = world.broken.clone();
+        world.assign(&broken, &["A", "B"]).unwrap();
+        world.settle("the refused merge");
+        assert_eq!(world.shows("A"), Some(shown[0].project.as_path()));
+        assert_eq!(world.shows("B"), Some(shown[1].project.as_path()));
+    }
+}
+
+/// Orders of user commands and process ends, chosen by a fixed generator.
+/// After each run the desktop settles: launches end, and every enabled
+/// output on a plugged monitor shows its wallpaper or says why not.
+#[test]
+fn no_order_of_events_starts_processes_without_end() {
+    let seeds = std::env::var("WLR_STORM_SEEDS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(24_u64);
+    let first = std::env::var("WLR_STORM_FIRST")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0_u64);
+    // The order that found an output left empty after its group was replaced.
+    let known = [22_u64];
+    for seed in known.into_iter().chain(first..first + seeds) {
+        run_order(seed);
+    }
+}
+
+fn run_order(seed: u64) {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut roll = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % bound
+    };
+    let mut world = World::new();
+    world.start_up = roll(5);
+    let count = 2 + roll(2);
+    let outputs = &OUTPUTS[..count];
+    let mut story = Vec::new();
+    let good = world.good.clone();
+    for name in outputs {
+        let _ = world.assign(&good[roll(2)], &[name]);
+    }
+    world.settle(&format!("seed {seed}: start"));
+    for _ in 0..6 {
+        let subset: Vec<&str> = loop {
+            let mask = roll(1 << count);
+            if mask != 0 {
+                break outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask & (1 << index) != 0)
+                    .map(|(_, name)| *name)
+                    .collect();
+            }
+        };
+        let step = match roll(11) {
+            0..=2 => {
+                let broken = world.broken.clone();
+                let _ = world.assign(&broken, &subset);
+                format!("broken {subset:?}")
+            }
+            3 | 4 => {
+                let which = roll(2);
+                let _ = world.assign(&good[which], &subset);
+                format!("good{which} {subset:?}")
+            }
+            5 => {
+                let _ = world.stop(&subset);
+                format!("stop {subset:?}")
+            }
+            6 => {
+                let _ = world.start();
+                "start".into()
+            }
+            7 => {
+                let killed = roll(2) == 0;
+                world.crash(roll(8), killed);
+                format!("crash killed={killed}")
+            }
+            8 => {
+                let _ = world.remove(&subset);
+                format!("remove {subset:?}")
+            }
+            9 => {
+                world.unplug(subset[0]);
+                format!("unplug {}", subset[0])
+            }
+            _ => {
+                for name in outputs {
+                    world.plug(name);
+                }
+                "plug".into()
+            }
+        };
+        eprintln!("storm seed {seed}: {step}");
+        story.push(step);
+        for _ in 0..roll(12) {
+            world.step();
+        }
+    }
+    for name in outputs {
+        world.plug(name);
+    }
+    let what = format!("seed {seed}: {story:?}");
+    world.settle(&what);
+    let server = world.server();
+    assert!(
+        server
+            .launch_budgets
+            .values()
+            .all(|budget| !budget.exhausted()),
+        "{what}: only the last defence ended the launches"
+    );
+    for name in outputs {
+        if !server.enabled.contains(*name) {
+            continue;
+        }
+        let output = &server.state.outputs[*name];
+        let explained = output.recovery_required.is_some()
+            || output.last_failure.is_some()
+            || server.recovery.retry_pending(name)
+            || server.group_member_fault(name).is_some()
+            || server.group_restart_pending(name);
+        assert!(
+            server.owners(name).showing.is_some() || explained,
+            "{what}: {name} shows nothing and says nothing: {:#}",
+            server.status().unwrap()
+        );
+    }
+}

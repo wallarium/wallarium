@@ -9,6 +9,7 @@ use wlr_render::{
 };
 
 use crate::{
+    cleanup::Cleanup,
     media::{Received, ThumbnailImage},
     scene_pointer::{PointerFrame, PointerPlacement, ScenePointer},
     scene_script_live::{CursorGeometry, FrameInputs, Inputs, TickSample},
@@ -130,7 +131,7 @@ impl SceneProducer {
         format: wgpu::TextureFormat,
         start: Start<'_>,
         reserved_bytes: u64,
-    ) -> Result<Self, RenderError> {
+    ) -> Result<Self, Cleanup> {
         let Start {
             scene,
             scripts,
@@ -144,10 +145,10 @@ impl SceneProducer {
         } = start;
         scripts
             .restore(scene)
-            .map_err(|error| RenderError::Input(error.to_string()))?;
+            .map_err(|error| Cleanup::confirmed(RenderError::Input(error.to_string())))?;
         let mut live = scripts
             .lease_live()
-            .map_err(|error| RenderError::Input(error.to_string()))?;
+            .map_err(|error| Cleanup::confirmed(RenderError::Input(error.to_string())))?;
         let script_reads_media = if let Some(lease) = &mut live {
             let live = lease.get();
             live.prepare_scene(scene);
@@ -155,7 +156,8 @@ impl SceneProducer {
         } else {
             false
         };
-        let mut renderer = SceneRenderer::new_with_reserved(gpu, scene, format, reserved_bytes)?;
+        let mut renderer = SceneRenderer::new_with_reserved(gpu, scene, format, reserved_bytes)
+            .map_err(Cleanup::confirmed)?;
         if let Some(lease) = &mut live {
             lease.get().attach_renderer(&renderer);
         }
@@ -183,15 +185,24 @@ impl SceneProducer {
             .filter(|_| held_monitor.is_none())
             .map(crate::scene_audio::SceneMonitor::new)
             .transpose()
-            .map_err(|error| RenderError::Initialization(error.to_string()))?;
-        let mut sounds = sound
+            .map_err(|error| Cleanup::of_preparation(&error))?;
+        let mut sounds = match sound
             .map(|(options, group)| {
                 let cancel = wlr_video::PrepareCancel::new();
                 crate::scene_audio::SceneSounds::new(scene, options, group, cancel)
             })
             .transpose()
-            .map_err(|error| RenderError::Initialization(error.to_string()))?
-            .flatten();
+        {
+            Ok(sounds) => sounds.flatten(),
+            Err(primary) => {
+                let cleanup = monitor
+                    .as_mut()
+                    .map_or(Ok(()), crate::scene_audio::SceneMonitor::stop);
+                return Err(Cleanup::of_preparation(&crate::cleanup::failed(
+                    primary, cleanup,
+                )));
+            }
+        };
         // Keep the existing transactional startup order: no script owner exists
         // until every fallible GPU/audio/video preparation has completed.
         let started = crate::scene_video::SceneVideos::open(
@@ -216,8 +227,8 @@ impl SceneProducer {
                 if let Some(sounds) = &mut sounds {
                     sounds.finish_shutdown(cleanup.is_err());
                 }
-                return Err(RenderError::Initialization(format!(
-                    "{primary:#}; audio cleanup: {cleanup:?}"
+                return Err(Cleanup::of_preparation(&crate::cleanup::failed(
+                    primary, cleanup,
                 )));
             }
         };

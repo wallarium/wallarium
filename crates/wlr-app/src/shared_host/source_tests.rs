@@ -112,7 +112,7 @@ fn recompose_after_resize_updates_pointer_fit() {
         .set_placement(Placement::new(Fit::Contain, Placement::CENTER).unwrap());
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut core = core(vec![60]);
-    core.install(format, Some(GroupProducer::Scene(Box::new(producer))), None)
+    core.install(format, GroupProducer::Scene(Box::new(producer)), None)
         .unwrap();
 
     // The point is in the top margin on the square output and on the layer
@@ -170,7 +170,7 @@ fn skipped_composition_keeps_presented_pointer_geometry() {
     let (producer, mut layers) = cursor_scene(&gpu, SIZE, &[[8, 16], [40, 16]]);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut core = core(vec![60]);
-    core.install(format, Some(GroupProducer::Scene(Box::new(producer))), None)
+    core.install(format, GroupProducer::Scene(Box::new(producer)), None)
         .unwrap();
     let geometry = cursor_geometry(1, SIZE);
     core.surface_input(0, Some(SurfaceInputEvent::Geometry(geometry)))
@@ -530,7 +530,7 @@ fn scene_core(
         0,
     )
     .unwrap();
-    core.install(format, Some(GroupProducer::Scene(Box::new(producer))), None)
+    core.install(format, GroupProducer::Scene(Box::new(producer)), None)
         .unwrap();
     core
 }
@@ -1238,6 +1238,49 @@ fn source_failure_reaches_every_participant_and_the_completion() {
     assert!(source.take_completion().expect("stored").result.is_err());
 }
 
+/// A source that was refused before it existed has nothing to retire: the
+/// worker's receipt is clean and carries the refusal itself. Only a
+/// preparation that left work running is a doubt.
+#[test]
+fn a_refused_source_is_retired_unless_its_preparation_left_work_running() {
+    use crate::{
+        cleanup::Cleanup,
+        manager::{Ticket, WorkerControl},
+    };
+    let unreadable = || invalid("the media file cannot be read: moov atom not found");
+    for (refusal, clean) in [
+        (Cleanup::confirmed(unreadable()), true),
+        (Cleanup::unconfirmed(unreadable()), false),
+    ] {
+        let mut core = core(vec![60]);
+        let error = core.refuse(refusal);
+        assert!(error.to_string().contains("moov atom not found"));
+        assert!(core.check().is_err(), "every participant hears it");
+        let source = SharedSource::new(core);
+        source.join(0).expect("joined");
+        source.leave(0).expect_err("the refusal ends the run");
+        let completion = source.take_completion().expect("retired");
+        assert_eq!(completion.cleanup_clean, clean);
+
+        let (control, events) = WorkerControl::for_test(Ticket {
+            request: 1,
+            connection: 0,
+        });
+        crate::shared_host::group::independent_source_retired(
+            &control,
+            completion.cleanup_clean,
+            completion.result.as_ref().err(),
+        );
+        let doubt = events.try_recv().ok();
+        assert_eq!(doubt.is_none(), clean, "{doubt:?}");
+        if let Some(doubt) = doubt {
+            assert_eq!(doubt["event"], "cleanup-unconfirmed");
+            let reason = doubt["error"].as_str().expect("a reason");
+            assert!(reason.contains("moov atom not found"), "{reason}");
+        }
+    }
+}
+
 /// The dispatch loop reads both values without the source lock. Publishing
 /// only the deadline would leave the owner using the initial interval.
 #[test]
@@ -1564,9 +1607,7 @@ mod gpu {
         let mut core = core(caps);
         core.install(
             FORMAT,
-            Some(crate::shared_host::producer::GroupProducer::Scene(
-                Box::new(producer),
-            )),
+            crate::shared_host::producer::GroupProducer::Scene(Box::new(producer)),
             None,
         )
         .expect("installed");
@@ -3428,10 +3469,10 @@ mod video_gpu {
         let mut core = core(vec![FPS]);
         core.install(
             FORMAT,
-            Some(GroupProducer::Video(Box::new(VideoProducer::new(
+            GroupProducer::Video(Box::new(VideoProducer::new(
                 wlr_render::FrameRenderer::new(&gpu, FORMAT).expect("renderer"),
                 playback(&path),
-            )))),
+            ))),
             None,
         )
         .expect("install video");
@@ -3443,6 +3484,214 @@ mod video_gpu {
             slot.attached = !paused;
             slot.active = !paused;
         });
+    }
+
+    /// A group of two monitors gets a video whose file is broken: the source
+    /// is refused before a presenter exists, so the root's receipt is clean
+    /// and each member names the file, not the step that met it.
+    #[cfg(feature = "bench")]
+    #[test]
+    #[ignore = "requires FFmpeg and Vulkan; refuses a broken file"]
+    fn a_broken_video_ends_a_group_of_two_with_a_clean_receipt() {
+        use crate::manager::{Ticket, WorkerControl};
+        use crate::output_sink::Backend;
+        use crate::shared_host::{GroupStart, Managed, OutputSpec, VideoStart, single};
+        use wlr_platform::sim::{SimConfig, SimDisplay};
+        use wlr_platform::{FpsMode, OutputMode, PhysicalSize, PointerPolicy};
+
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = dir.path().join("noise.mp4");
+        std::fs::write(&path, vec![0x5a; 200_000]).expect("broken file");
+        let (source, _source_events) = WorkerControl::for_test(Ticket {
+            request: 90,
+            connection: 1,
+        });
+        let (sender, events) = crate::manager::WorkerEvents::channel(64).expect("events");
+        let ticket = Ticket {
+            request: 90,
+            connection: 1,
+        };
+        let members = ["A", "B"]
+            .map(|output| {
+                let assignment = serde_json::json!({"version": crate::config::CURRENT_VERSION,
+                    "assignments": [{"output": output, "project": "/broken-video"}]});
+                let assignment = crate::config::Config::parse(assignment.to_string().as_bytes())
+                    .expect("assignment")
+                    .assignments
+                    .remove(0);
+                (assignment, ticket)
+            })
+            .into();
+        let control = crate::shared_host::output::GroupControl::new(
+            ticket,
+            members,
+            sender,
+            wlr_platform::StopToken::default(),
+        )
+        .expect("in-memory group");
+        let stop = source.stop_token();
+        let start = GroupStart::Video(VideoStart {
+            input: std::fs::File::open(&path).expect("file"),
+            output: wlr_video::VideoOutput::Yuv420 { p010: false },
+            sound: None,
+            management: Some(&source),
+            stop: &stop,
+            placement: wlr_render::Placement::default(),
+        });
+        let outputs = ["A", "B"]
+            .map(|name| OutputSpec {
+                mode: OutputMode::Background {
+                    output: name.into(),
+                },
+                max_fps: 60,
+                fps_mode: FpsMode::Cap,
+                backend: Backend::Sim(SimDisplay::new(SimConfig {
+                    refresh_hz: 60.0,
+                    jitter: Duration::ZERO,
+                    acquire_delay: Duration::ZERO,
+                    idle_callback: None,
+                    callback_jitter: Duration::ZERO,
+                    size: PhysicalSize {
+                        width: 64,
+                        height: 64,
+                    },
+                })),
+                stop: None,
+                gate: None,
+            })
+            .into();
+        let result = crate::shared_host::run_outputs_inner(
+            start,
+            single::EarlyGpu::inline(|| None),
+            outputs,
+            None,
+            crate::presentation::Mode::Source,
+            None,
+            Some(Managed {
+                control: Arc::clone(&control),
+                properties: super::video_properties(),
+                rate: wlr_control::protocol::PlaybackRate::NORMAL,
+                pointer_policy: PointerPolicy::Passthrough,
+            }),
+        );
+        let error = format!("{:#}", result.expect_err("a broken file"));
+        assert!(
+            error.starts_with("the media file cannot be read: "),
+            "{error}"
+        );
+        assert!(control.cleanup_confirmed(), "nothing was left running");
+        let reasons: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| {
+                let member = &event["message"];
+                serde_json::to_string(member)
+                    .ok()
+                    .filter(|text| text.contains("member-failed"))
+            })
+            .collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        for reason in reasons {
+            assert!(reason.contains("the media file cannot be read"), "{reason}");
+            assert!(!reason.contains("presenter"), "{reason}");
+            assert!(!reason.contains("invalid render input"), "{reason}");
+        }
+    }
+
+    /// A managed worker shows a video whose file is broken: random bytes, a
+    /// clip whose media data is zeroed, a GIF and a picture cut short. Each
+    /// run ends with a clean receipt that names the file, not a doubt about
+    /// the source.
+    #[cfg(feature = "bench")]
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and Vulkan; refuses broken files"]
+    fn a_broken_video_file_ends_with_a_clean_receipt_and_its_own_reason() {
+        use crate::manager::{Ticket, WorkerControl};
+        use crate::output_sink::Backend;
+        use crate::shared_host::{GroupStart, VideoStart, single};
+        use wlr_platform::sim::{SimConfig, SimDisplay};
+        use wlr_platform::{FpsMode, OutputMode, PhysicalSize, PointerPolicy};
+
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let clip = std::fs::read(clip(dir.path())).expect("clip");
+        let media = clip
+            .windows(4)
+            .position(|tag| tag == b"mdat")
+            .expect("media data")
+            + 4;
+        let size = u32::from_be_bytes(clip[media - 8..media - 4].try_into().unwrap()) as usize;
+        let mut zeroed = clip.clone();
+        zeroed[media..media - 8 + size].fill(0);
+        let noise: Vec<u8> = (0..200_000_u32)
+            .map(|index| (index.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for (name, bytes) in [
+            ("noise.mp4", noise),
+            ("zeroed.mp4", zeroed),
+            ("cut.gif", b"GIF89a\x40\x00\x40\x00".to_vec()),
+            ("cut.png", b"\x89PNG\r\n\x1a\n\x00\x00".to_vec()),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("broken file");
+            let (control, events) = WorkerControl::for_test(Ticket {
+                request: 7,
+                connection: 3,
+            });
+            let stop = control.stop_token();
+            let start = GroupStart::Video(VideoStart {
+                input: std::fs::File::open(&path).expect("file"),
+                output: wlr_video::VideoOutput::Yuv420 { p010: false },
+                sound: None,
+                management: Some(&control),
+                stop: &stop,
+                placement: wlr_render::Placement::default(),
+            });
+            let display = SimDisplay::new(SimConfig {
+                refresh_hz: 60.0,
+                jitter: Duration::ZERO,
+                acquire_delay: Duration::ZERO,
+                idle_callback: None,
+                callback_jitter: Duration::ZERO,
+                size: PhysicalSize {
+                    width: 64,
+                    height: 64,
+                },
+            });
+            let (output, setup) = single::setup(
+                &start,
+                OutputMode::Background {
+                    output: "sim-single".into(),
+                },
+                single::Options {
+                    duration: Some(Duration::from_secs(20)),
+                    member: single::MemberOptions {
+                        pointer_policy: PointerPolicy::Passthrough,
+                        fps_mode: FpsMode::Cap,
+                        max_fps: 60,
+                    },
+                    mode: crate::presentation::Mode::Source,
+                    properties: None,
+                    rate: wlr_control::protocol::PlaybackRate::NORMAL,
+                },
+                single::Adapter::process(|| None).expect("process GPU"),
+                Backend::Sim(Arc::clone(&display)),
+            );
+            let result = single::run_on(start, output, setup, None).map(drop);
+            let error = format!("{:#}", result.as_ref().expect_err("a broken file"));
+            control.finish(&result).expect("receipt");
+            let events: Vec<_> = events.try_iter().collect();
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["event"] != "cleanup-unconfirmed"),
+                "{name}: {error}: {events:?}"
+            );
+            let receipt = events.last().expect("a terminal receipt");
+            assert_eq!(receipt["event"], "retired", "{name}");
+            assert_eq!(receipt["clean"], true, "{name}: {error}: {events:?}");
+            assert_eq!(receipt["ok"], false, "{name}");
+            assert!(!error.contains("GPU"), "{name}: {error}");
+            eprintln!("{name}: {error}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3473,10 +3722,10 @@ mod video_gpu {
         });
         core.install(
             FORMAT,
-            Some(GroupProducer::Video(Box::new(VideoProducer::new(
+            GroupProducer::Video(Box::new(VideoProducer::new(
                 wlr_render::FrameRenderer::new(&gpu, FORMAT).expect("renderer"),
                 playback(&path),
-            )))),
+            ))),
             None,
         )
         .expect("install video");
@@ -3566,10 +3815,10 @@ mod video_gpu {
         let mut core = core(vec![1, 1]);
         core.install(
             FORMAT,
-            Some(GroupProducer::Video(Box::new(VideoProducer::new(
+            GroupProducer::Video(Box::new(VideoProducer::new(
                 wlr_render::FrameRenderer::new(&gpu, FORMAT).expect("renderer"),
                 playback(&path),
-            )))),
+            ))),
             None,
         )
         .expect("installed");

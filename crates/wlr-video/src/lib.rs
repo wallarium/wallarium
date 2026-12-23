@@ -109,6 +109,9 @@ pub enum VideoError {
     /// Decoder or teardown failed to make progress within its deadline.
     #[error("video timeout: {0}")]
     Timeout(&'static str),
+    /// ffprobe refused the file; what it said about it, in one line.
+    #[error("the media file cannot be read: {0}")]
+    Unreadable(Box<str>),
     /// FFmpeg tool or hardware decode helper exited unsuccessfully.
     #[error("video backend {0} failed (exit {1:?})")]
     Backend(&'static str, Option<i32>),

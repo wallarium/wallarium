@@ -62,7 +62,10 @@ fn audio_return_retryable(error: &VideoAudioError) -> bool {
     matches!(
         error,
         VideoAudioError::Decode(
-            VideoError::Timeout(_) | VideoError::Backend(..) | VideoError::Io(_)
+            VideoError::Timeout(_)
+                | VideoError::Backend(..)
+                | VideoError::Unreadable(_)
+                | VideoError::Io(_)
         ) | VideoAudioError::Audio(
             AudioError::Backend(_) | AudioError::Timeout(_) | AudioError::Io(_)
         )

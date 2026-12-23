@@ -7,6 +7,7 @@ static ALLOCATOR: bench::alloc::CountingAlloc = bench::alloc::CountingAlloc;
 mod cache_store;
 mod capture_script;
 mod capture_text;
+mod cleanup;
 mod config;
 mod control_transport;
 #[cfg_attr(

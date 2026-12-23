@@ -648,6 +648,7 @@ impl Server {
     /// debt before recording the new one.
     pub(super) fn owe_transactions(&mut self, touched: &BTreeSet<String>) {
         for name in touched {
+            self.launch_budgets.remove(name);
             self.supersede_transaction(name);
             self.rejections.owed.insert(
                 name.clone(),
@@ -1434,6 +1435,7 @@ impl Server {
             .flat_map(|group| group.shown_members().map(|(name, _)| name.to_owned()))
             .collect();
         let mut next = current;
+        let mut enabled = self.enabled.clone();
         for (name, fallback) in &mut restore {
             match &fallback.previous {
                 Some(assignment) => {
@@ -1444,9 +1446,9 @@ impl Server {
                 }
             }
             if fallback.enabled {
-                self.enabled.insert(name.clone());
+                enabled.insert(name.clone());
             } else {
-                self.enabled.remove(name);
+                enabled.remove(name);
             }
             if let Some(recovery) = &mut fallback.recovery {
                 recovery.swap_problems(
@@ -1472,14 +1474,18 @@ impl Server {
         // that keep their outputs follow the owed launches.
         // A blocked output keeps its enabled intent but is left out of
         // the rollback's launch plan until explicit recovery.
-        let mut launchable = self.enabled.clone();
+        let mut launchable = enabled.clone();
         for (name, fallback) in &restore {
             if fallback.recovery.is_some() {
                 launchable.remove(name);
                 self.launches.remove(&Launch::Output(name.clone()));
             }
         }
+        // The plan still sees the refused topology whole: its new process with
+        // a stopped member would pass for an old process of one output, which
+        // keeps its id (decision `shared/no-candidate-without-output`).
         let next = self.planned(&next.assignments, &launchable);
+        self.enabled = enabled;
         let saved = saved.and_then(|()| self.set_desired(&next));
         let saved = saved.and_then(|()| self.persist(None, self.runtime_active()));
         if let Err(error) = saved {

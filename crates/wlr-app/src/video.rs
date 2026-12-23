@@ -239,8 +239,16 @@ impl LiveVideoPlayback {
                 )?,
             )
         })?;
+        let silent = match VideoPlayback::new_with_output(input, output, policy) {
+            Ok(silent) => silent,
+            // The sound of a refused video has no owner: end its preparation.
+            Err(primary) => {
+                cancel.cancel();
+                return Err(crate::cleanup::failed(primary, retire_refused(prepare)));
+            }
+        };
         Ok(Self::Grouped(Box::new(GroupedVideoPlayback {
-            silent: VideoPlayback::new_with_output(input, output, policy)?,
+            silent,
             prepare: Some(prepare),
             prepared: None,
             missing_audio_track: false,
@@ -489,6 +497,17 @@ impl VideoHandoff {
         self.committed |= healthy && has_frame;
     }
 }
+/// Ends the cancelled sound preparation of a refused video and stops what it
+/// prepared.
+fn retire_refused(
+    prepare: crate::preparation::Preparation<Result<Option<wlr_video::PreparedVideoAudio>>>,
+) -> Result<()> {
+    match prepare.retire()?.flatten() {
+        Some(mut prepared) => Ok(prepared.stop()?),
+        None => Ok(()),
+    }
+}
+
 pub struct GroupedVideoPlayback {
     silent: VideoPlayback,
     prepare: Option<crate::preparation::Preparation<Result<Option<wlr_video::PreparedVideoAudio>>>>,
@@ -631,26 +650,8 @@ impl GroupedVideoPlayback {
         let active = self.active.as_mut().map_or(Ok(()), |active| active.stop());
         let silent = self.silent.stop();
         let worker = self.prepare.take().map_or(Ok(()), |worker| {
-            match worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("video audio preparation panicked"))?
-            {
-                Ok(prepared) => {
-                    self.prepared = prepared;
-                    Ok(())
-                }
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<wlr_video::VideoAudioError>(),
-                        Some(wlr_video::VideoAudioError::Decode(
-                            wlr_video::VideoError::Cancelled
-                        ))
-                    ) =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
+            self.prepared = worker.retire()?.flatten();
+            Ok(())
         });
         let prepared = self
             .prepared
@@ -1095,6 +1096,28 @@ pub fn view(frame: &VideoFrame) -> CpuFrameView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The sound preparation of a refused video ends with it. The same broken
+    /// file refuses the sound too; that is no failed cleanup.
+    #[test]
+    fn a_refused_video_ends_its_sound_preparation() {
+        use wlr_video::{VideoAudioError, VideoError};
+        let refused = |error: fn() -> VideoError| {
+            let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let work = std::sync::Arc::clone(&ended);
+            let prepare = crate::preparation::Preparation::spawn("prepare-test", move || {
+                std::thread::sleep(Duration::from_millis(20));
+                work.store(true, std::sync::atomic::Ordering::Release);
+                Err(VideoAudioError::Decode(error()).into())
+            })
+            .unwrap();
+            let result = retire_refused(prepare);
+            assert!(ended.load(std::sync::atomic::Ordering::Acquire), "joined");
+            result
+        };
+        refused(|| VideoError::Unreadable("moov atom not found".into())).unwrap();
+        refused(|| VideoError::Cancelled).unwrap();
+        refused(|| VideoError::Cleanup("still running".into())).unwrap_err();
+    }
     #[test]
     fn healthy_handoff_without_due_frame_stops_hints_before_visual_commit() {
         let mut handoff = VideoHandoff::default();

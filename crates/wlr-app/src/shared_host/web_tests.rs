@@ -462,7 +462,11 @@ pub(crate) fn retire_managed_browser(
 ) -> anyhow::Result<()> {
     retire_surface(control);
     let cleanup = retire_browser(playback, None);
-    super::super::group::independent_source_retired(control, Cleanup::retired(&cleanup));
+    super::super::group::independent_source_retired(
+        control,
+        Cleanup::retired(&cleanup),
+        cleanup.as_ref().err().map(|cleanup| &cleanup.error),
+    );
     cleanup.map_err(|cleanup| cleanup.error.into())
 }
 
@@ -525,7 +529,7 @@ fn source_core_retires_an_exhausted_browser_cleanly() {
     let producer = WebProducer::new(&gpu, FORMAT, playback, first, viewport, None);
     source
         .lock()
-        .install(FORMAT, Some(GroupProducer::Web(Box::new(producer))), None)
+        .install(FORMAT, GroupProducer::Web(Box::new(producer)), None)
         .expect("install the Web source");
     retire_surface(&control);
     let left = source.leave(0);
@@ -533,7 +537,11 @@ fn source_core_retires_an_exhausted_browser_cleanly() {
         .take_completion()
         .expect("the last participant retired");
     assert!(left.is_err() && completion.cleanup_clean);
-    group::independent_source_retired(&control, completion.cleanup_clean);
+    group::independent_source_retired(
+        &control,
+        completion.cleanup_clean,
+        completion.result.as_ref().err(),
+    );
     control
         .finish(&completion.result.map_err(Into::into))
         .expect("worker retired");
@@ -688,7 +696,7 @@ mod views {
         let (producer, _) = GroupProducer::prepare(gpu, FORMAT, start, 0, sizes[0], frame_rate)
             .expect("the browser launches");
         let mut core = source.lock();
-        core.install(FORMAT, Some(producer), None)
+        core.install(FORMAT, producer, None)
             .expect("install the Web source");
         for (slot, &size) in sizes.iter().enumerate() {
             source.join(slot).expect("a free slot");

@@ -88,6 +88,22 @@ impl<T: Send + 'static> Preparation<T> {
     }
 }
 
+impl<T: Send + 'static> Preparation<anyhow::Result<T>> {
+    /// Ends a preparation whose owner no longer wants the result: what it
+    /// prepared, for the owner to stop. A refusal of its own adds nothing to
+    /// a stop; only work it could not retire, or a panic, is a failure.
+    pub(crate) fn retire(self) -> anyhow::Result<Option<T>> {
+        match self
+            .join()
+            .map_err(|_| anyhow::anyhow!("a preparation thread panicked"))?
+        {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(error) if crate::cleanup::left_running(&error) => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +127,23 @@ mod tests {
     fn waker() -> (Waker, Receiver<()>) {
         let (sender, woken) = sync_channel(4);
         (Waker::from(Arc::new(Wakes(sender))), woken)
+    }
+
+    /// A stop reads a preparation nobody took: its refusal is not a doubt
+    /// about the cleanup, a decoder it could not retire is.
+    #[test]
+    fn a_retired_preparation_fails_only_for_what_it_left_running() {
+        let ended = |result: fn() -> anyhow::Result<u8>| {
+            Preparation::spawn("retired", result).unwrap().retire()
+        };
+        assert_eq!(ended(|| Ok(7)).unwrap(), Some(7));
+        let refused =
+            || Err(wlr_video::VideoError::Unreadable("moov atom not found".into()).into());
+        assert_eq!(ended(refused).unwrap(), None);
+        assert_eq!(ended(|| anyhow::bail!("no such sound")).unwrap(), None);
+        let stuck = || Err(wlr_video::VideoError::Cleanup("decoder deadline".into()).into());
+        assert!(ended(stuck).unwrap_err().to_string().contains("deadline"));
+        assert!(ended(|| panic!("test: a lost preparation")).is_err());
     }
 
     /// A paused owner does not poll its preparation: the thread wakes it once

@@ -197,6 +197,9 @@ pub enum RenderError {
     Initialization(String),
     #[error("invalid render input: {0}")]
     Input(String),
+    /// The wallpaper's source refused or failed; its own reason, as is.
+    #[error("{0}")]
+    Source(String),
     #[error("GPU {stage} preparation failed: {source}")]
     Preparation {
         stage: &'static str,
