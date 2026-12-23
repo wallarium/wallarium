@@ -1667,13 +1667,14 @@ fn first_ready_frame_starts_the_activity_ack_clock() {
         .instance
         .service_activity(
             owner.views.first_mut(),
-            anchor + Duration::from_secs(5) - Duration::from_nanos(1),
+            anchor + crate::cef_activity::ACK_BUDGET - Duration::from_nanos(1),
         )
         .unwrap();
     assert!(matches!(
-        owner
-            .instance
-            .service_activity(owner.views.first_mut(), anchor + Duration::from_secs(5)),
+        owner.instance.service_activity(
+            owner.views.first_mut(),
+            anchor + crate::cef_activity::ACK_BUDGET
+        ),
         Err(WebError::Limit(
             "browser activity applied acknowledgement timeout"
         ))
@@ -1702,7 +1703,7 @@ fn startup_budget_end_starts_the_activity_ack_clock_without_ready() {
         .instance
         .service_activity(
             owner.views.first_mut(),
-            Instant::now() + Duration::from_secs(60),
+            Instant::now() + crate::cef_activity::ACK_BUDGET * 2,
         )
         .expect("startup readiness bounds the pause before its budget ends");
 
@@ -1714,17 +1715,23 @@ fn startup_budget_end_starts_the_activity_ack_clock_without_ready() {
         .instance
         .service_activity(
             owner.views.first_mut(),
-            anchor + Duration::from_secs(5) - Duration::from_nanos(1),
+            anchor + crate::cef_activity::ACK_BUDGET - Duration::from_nanos(1),
         )
         .unwrap();
     assert!(matches!(
-        owner
-            .instance
-            .service_activity(owner.views.first_mut(), anchor + Duration::from_secs(5)),
+        owner.instance.service_activity(
+            owner.views.first_mut(),
+            anchor + crate::cef_activity::ACK_BUDGET
+        ),
         Err(WebError::Limit(
             "browser activity applied acknowledgement timeout"
         ))
     ));
+    assert_eq!(
+        owner.recovery_reason(),
+        Some(crate::CefRecoveryReason::HeartbeatTimeout),
+        "a helper without a verdict is replaced, and the wallpaper stays"
+    );
     owner.stop().unwrap();
 }
 

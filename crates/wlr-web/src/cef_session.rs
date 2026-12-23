@@ -535,8 +535,8 @@ pub enum CefRecoveryReason {
     TransportDisconnected,
     /// An attested accelerated session exceeded its budget without delivering a frame.
     AcceleratedStartupTimeout,
-    /// The renderer process of one of the views ended; the helper reported it and
-    /// stopped cleanly. The whole instance is recreated.
+    /// The renderer process of one of the views ended, or its page did not finish a
+    /// pause or a resume; the helper reported it and stopped cleanly. The whole instance is recreated.
     RendererTerminated,
 }
 
@@ -2860,10 +2860,17 @@ impl Instance {
         let elapsed = view
             .activity_clock_from
             .map_or(Duration::ZERO, |ready| now.saturating_duration_since(ready));
-        if let Some(control) = view
+        let control = view
             .activity
-            .pending_control(view.id, self.started + elapsed)?
-        {
+            .pending_control(view.id, self.started + elapsed)
+            .inspect_err(|_| {
+                // The helper lives and gives no verdict: it is stuck like one
+                // without heartbeats.
+                if self.caps_verified && self.host_within_limits() {
+                    self.recovery_reason = Some(CefRecoveryReason::HeartbeatTimeout);
+                }
+            })?;
+        if let Some(control) = control {
             self.priority.activity(view.id, control)?;
         }
         Ok(())
@@ -4361,6 +4368,99 @@ mod tests {
             "the recreated instance opens one view"
         );
         painted(&mut session, crate::CefViewId::FIRST, until);
+        session.stop().expect("clean stop");
+    }
+    /// Pauses the page `entry` once it paints and asks it to resume.
+    fn resuming(entry: &str) -> CefInstance {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/slow-resume");
+        let config = configuration()
+            .with_lifetime(CefLifetime::Continuous)
+            .expect("continuous");
+        let mut session = CefInstance::launch_project(
+            &config,
+            WebAssets::open(&root, entry).expect("first-party page"),
+            Viewport::new(128, 96).expect("viewport"),
+        )
+        .expect("launch");
+        painted(
+            &mut session,
+            crate::CefViewId::FIRST,
+            Instant::now() + CEF_FIRST_PAINT_BUDGET,
+        );
+        for (request, applied) in [
+            (
+                crate::CefBrowserActivity::Paused,
+                Some(crate::CefBrowserActivityStatus::Paused),
+            ),
+            (crate::CefBrowserActivity::Active, None),
+        ] {
+            let mut page = session.view_mut(crate::CefViewId::FIRST).unwrap();
+            page.request_browser_activity(request).expect("request");
+            if let Some(applied) = applied {
+                until_activity(&mut session, applied).expect("pause");
+            }
+        }
+        session
+    }
+    /// Services the page until its activity is `applied`; the error that ends it.
+    fn until_activity(
+        session: &mut CefInstance,
+        applied: crate::CefBrowserActivityStatus,
+    ) -> Result<(), WebError> {
+        let until = Instant::now() + crate::cef_activity::ACK_BUDGET;
+        loop {
+            let mut page = session.view_mut(crate::CefViewId::FIRST).unwrap();
+            if let CefPoll::Frame(frame) = page.poll_frame()? {
+                page.recycle_paint(frame)?;
+            }
+            let page = session.view(crate::CefViewId::FIRST).unwrap();
+            if page.browser_activity()? == applied {
+                return Ok(());
+            }
+            assert!(Instant::now() < until, "{}", session.diagnostics());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[test]
+    #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
+    fn a_page_that_resumes_late_goes_on_in_its_browser() {
+        let mut session = resuming("index.html");
+        let since = Instant::now();
+        until_activity(&mut session, crate::CefBrowserActivityStatus::Active)
+            .unwrap_or_else(|error| panic!("{:?}: {error}", session.recovery_reason()));
+        assert!(since.elapsed() >= Duration::from_secs(5), "it was late");
+        painted(
+            &mut session,
+            crate::CefViewId::FIRST,
+            Instant::now() + CEF_FIRST_PAINT_BUDGET,
+        );
+        session.stop().expect("clean stop");
+    }
+    #[test]
+    #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
+    fn a_page_that_never_resumes_gets_a_new_browser() {
+        let mut session = resuming("stuck.html");
+        let error = until_activity(&mut session, crate::CefBrowserActivityStatus::Active)
+            .expect_err("a stuck page is given up");
+        assert!(session.recovery_reason().is_some(), "{error}");
+        let mut owner = Some(session);
+        let mut recovery = CefRecovery::recreate(&mut owner).expect("recreate");
+        let until = Instant::now() + CEF_FIRST_PAINT_BUDGET;
+        let mut session = loop {
+            match recovery.poll().expect("recovery") {
+                CefRecoveryPoll::Pending => {
+                    assert!(Instant::now() < until, "bounded recreation");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                CefRecoveryPoll::Ready(session) => break *session,
+                other => panic!("unexpected {other:?}; {:?}", recovery.failure()),
+            }
+        };
+        painted(
+            &mut session,
+            crate::CefViewId::FIRST,
+            Instant::now() + CEF_FIRST_PAINT_BUDGET,
+        );
         session.stop().expect("clean stop");
     }
     #[test]
@@ -6263,13 +6363,14 @@ mod activity_pcm_tests {
             .instance
             .service_activity(
                 owner.views.first_mut(),
-                ready + Duration::from_secs(5) - Duration::from_nanos(1),
+                ready + crate::cef_activity::ACK_BUDGET - Duration::from_nanos(1),
             )
             .unwrap();
         assert!(matches!(
-            owner
-                .instance
-                .service_activity(owner.views.first_mut(), ready + Duration::from_secs(5)),
+            owner.instance.service_activity(
+                owner.views.first_mut(),
+                ready + crate::cef_activity::ACK_BUDGET
+            ),
             Err(WebError::Limit(
                 "browser activity applied acknowledgement timeout"
             ))
@@ -6320,13 +6421,14 @@ mod activity_pcm_tests {
             .instance
             .service_activity(
                 owner.views.first_mut(),
-                anchor + Duration::from_secs(5) - Duration::from_nanos(1),
+                anchor + crate::cef_activity::ACK_BUDGET - Duration::from_nanos(1),
             )
             .unwrap();
         assert!(matches!(
-            owner
-                .instance
-                .service_activity(owner.views.first_mut(), anchor + Duration::from_secs(5)),
+            owner.instance.service_activity(
+                owner.views.first_mut(),
+                anchor + crate::cef_activity::ACK_BUDGET
+            ),
             Err(WebError::Limit(
                 "browser activity applied acknowledgement timeout"
             ))
