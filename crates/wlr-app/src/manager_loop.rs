@@ -14,7 +14,8 @@
 //!   end of a pending hide delay, the end of a restart backoff or of the
 //!   stable run that resets restart failures, the diagnostics refresh, a
 //!   request latency deadline, the end of the spare's switching window or
-//!   of the parked set's activity window, or
+//!   of the parked set's activity window, a wallpaper settling for a
+//!   subscriber's picture, or
 //!   the poll tick while some state is still
 //!   observed by polling (transitions, quarantine, held recovery scopes and
 //!   retired spares, unsettled audio, errors).
@@ -261,6 +262,7 @@ impl Server {
         due = earliest(due, self.rejections.cleanup_deadline());
         due = earliest(due, self.recovery.spare_deadline());
         due = earliest(due, self.recovery.parked_deadline());
+        due = earliest(due, self.picture_deadline());
         for worker in self.active.values() {
             if !matches!(worker.stage, Stage::Active | Stage::Waiting) {
                 return tick;

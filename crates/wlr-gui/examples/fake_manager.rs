@@ -1176,10 +1176,10 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
     // Like the manager: only protocol 3; another version is refused with the
     // supported range and nothing runs.
     let version = wlr_control::protocol::PROTOCOL_VERSION;
-    if hello.protocol != version {
+    if hello.contract != wlr_control::protocol::Contract::PROTOCOL {
         let mut body = error(
             ErrorCode::UnsupportedProtocol,
-            &format!("protocol {} is not supported", hello.protocol),
+            &format!("{} is not supported", hello.contract),
         );
         body.supported = Some(wlr_control::protocol::ProtocolRange {
             min: version,
@@ -1197,7 +1197,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
     write_frame(
         &mut writer,
         &ServerFrame::Hello(ServerHello {
-            protocol: wlr_control::protocol::PROTOCOL_VERSION,
+            contract: wlr_control::protocol::Contract::PROTOCOL,
             server: "fake-manager/0.3 (wlr-gui example)".into(),
             capabilities: wlr_gui::link::REQUIRED_CAPABILITIES.to_vec(),
         }),
@@ -1258,7 +1258,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
                 result.map(with_audio_reactive).map(Reply::Inspect),
             )?;
         }
-        Request::Subscribe {} => {
+        Request::Subscribe { .. } => {
             let (snapshot, rx) = subscribe(&mut shared.lock().expect("state lock"));
             write_frame(&mut writer, &ServerFrame::Event(snapshot))?;
             for event in rx {

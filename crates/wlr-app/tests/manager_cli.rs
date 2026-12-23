@@ -848,7 +848,7 @@ fn quiesce_peer_process() {
         write_frame(
             peer.get_mut(),
             &ServerFrame::Hello(ServerHello {
-                protocol: wlr_control::protocol::PROTOCOL_VERSION,
+                contract: wlr_control::protocol::Contract::PROTOCOL,
                 server: "quiesce-peer/1".into(),
                 capabilities: Vec::new(),
             }),
@@ -1481,4 +1481,40 @@ fn serve_and_quiesce_require_their_state_directory() {
     }
     assert_eq!(fixture.status()["revision"], 0);
     fixture.stop_controller();
+}
+
+/// `manager watch` says that no service runs and waits; it ends with its
+/// reader although there is nothing to print.
+#[test]
+fn watch_reports_an_absent_service_and_ends_with_its_reader() {
+    use std::io::BufRead as _;
+    let runtime = tempfile::tempdir().unwrap();
+    let mut watch = std::process::Command::new(env!("CARGO_BIN_EXE_wallarium"))
+        .args(["manager", "watch", "--pictures"])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env_remove("WLR_CONTROL_SOCKET")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = std::io::BufReader::new(watch.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        line,
+        serde_json::json!({"type":"service","state":"stopped"})
+    );
+    drop(output);
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = watch.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= limit {
+            watch.kill().unwrap();
+            panic!("the command outlived its reader");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status}");
 }

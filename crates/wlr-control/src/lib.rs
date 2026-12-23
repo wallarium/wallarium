@@ -13,6 +13,7 @@
 //! * [`client`] — a synchronous client that retries only before a command is
 //!   committed and sends `accept` at most once.
 //! * `socket_watch` — waiting for a manager that is not running yet.
+//! * `follow` — a subscription that outlives the manager and waits for it.
 //!
 //! # Examples
 //!
@@ -35,6 +36,8 @@ pub mod client;
 #[cfg(unix)]
 pub mod dir_watch;
 pub mod discovery;
+#[cfg(unix)]
+pub mod follow;
 pub mod fps;
 pub mod framing;
 pub mod protocol;

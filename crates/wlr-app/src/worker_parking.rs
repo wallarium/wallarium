@@ -155,6 +155,8 @@ impl WorkerControl {
             return self.emit(json!({"event":"park-refused","nonce":nonce,"reason":reason}));
         }
         *phase = ProcessPhase::Parking { nonce };
+        // Nobody waits for a picture of a wallpaper that leaves the screen.
+        self.stills().abandon();
         // The receipt wakes the wire thread, which answers in `poll_park`.
         self.0.hold.hold(self.0.events.waker.task());
         Ok(())

@@ -244,6 +244,11 @@ impl VideoProducer {
             .ok_or_else(|| RenderError::Input("no video frame decoded yet".into()))
     }
 
+    /// The uploaded frame [`Self::compose`] takes, if there is one.
+    pub(crate) fn publication(&self) -> Option<Publication> {
+        self.renderer.publication()
+    }
+
     /// Composes the uploaded frame into `output` at its own extent.
     pub(crate) fn compose(
         &mut self,

@@ -109,6 +109,19 @@ fn only_a_scene_or_a_silent_software_video_may_park() {
     );
 }
 
+/// A wallpaper that leaves the screen owes no picture.
+#[test]
+fn a_parking_process_drops_its_picture_request() {
+    let (control, _events) = control();
+    bind(&control, ParkProfile::Scene);
+    let ask = json!({"command":"save-still",
+        "still":{"id":1,"output":"A","path":"/cache/still.jpg"}});
+    control.command_for_test(&ask).unwrap();
+    control.command_for_test(&park(5)).unwrap();
+    assert_eq!(control.stills().take(None), None);
+    assert!(control.command_for_test(&ask).is_err());
+}
+
 /// `park` names the request being shown; anything else is a defect of the
 /// manager, as is a show of a process that is not parked.
 #[test]

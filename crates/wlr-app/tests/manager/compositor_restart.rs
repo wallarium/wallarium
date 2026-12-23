@@ -22,6 +22,21 @@ fn compositor_back(server: &mut Server) {
     watch(server, WatchedOutputs::Connected(Vec::new()));
 }
 
+fn monitor_a() -> wlr_platform::OutputDescription {
+    wlr_platform::OutputDescription {
+        name: "A".into(),
+        description: None,
+        make: None,
+        model: None,
+        logical: None,
+        physical: None,
+        scale: 1.0,
+        scale_source: wlr_platform::ScaleSource::Integer,
+        refresh_mhz: None,
+        transform: wlr_platform::OutputTransform::Normal,
+    }
+}
+
 /// Output `A` assigned and enabled, on a manager that can prove retirement.
 fn desk() -> Fixture {
     desk_of(&["A"])
@@ -197,6 +212,7 @@ fn run_loop(server: &mut Server, request: Request) {
         }
     });
     let incoming = control::Incoming::Request {
+        contract: wlr_control::protocol::Contract::PROTOCOL,
         id: 1,
         request,
         real_since: Instant::now(),
@@ -293,24 +309,12 @@ fn the_first_snapshot_of_the_next_session_is_not_taken_for_the_last_one() {
     let mut fixture = desk();
     let server = &mut fixture.server;
     watch(server, WatchedOutputs::SessionOver);
-    let monitor = wlr_platform::OutputDescription {
-        name: "A".into(),
-        description: None,
-        make: None,
-        model: None,
-        logical: None,
-        physical: None,
-        scale: 1.0,
-        scale_source: wlr_platform::ScaleSource::Integer,
-        refresh_mhz: None,
-        transform: wlr_platform::OutputTransform::Normal,
-    };
     display_answers(
         server,
         OutputsSnapshot {
             // `desk` and the end of the session were one snapshot each.
             revision: 2,
-            outputs: WatchedOutputs::Connected(vec![monitor]),
+            outputs: WatchedOutputs::Connected(vec![monitor_a()]),
         },
     );
     start(server, "A").unwrap();
@@ -453,6 +457,32 @@ fn ordinary_restart_waits_for_the_compositor_too() {
     assert!(starts(server, due).is_empty());
     compositor_back(server);
     assert_eq!(starts(server, due), ["A"]);
+}
+
+/// A process that crashed and is started again by the manager: other programs
+/// see a change on its way, not a failure somebody has to deal with.
+#[test]
+fn a_crash_with_a_restart_ahead_is_no_failure_over_the_core() {
+    use wlr_control::protocol::core::{CoreStage, CoreState};
+    let mut fixture = desk();
+    let mut peer = show(&mut fixture);
+    let server = &mut fixture.server;
+    watch(server, WatchedOutputs::Connected(vec![monitor_a()]));
+    server.active.get_mut("A").unwrap().stage = Stage::Active;
+    let stage = |server: &Server| {
+        let status = server.wire_status(&mut control::WireCache::default());
+        assert_ne!(status.outputs[0].stage, WireStage::RecoveryRequired);
+        CoreState::from(&status).outputs[0].stage
+    };
+    assert_eq!(stage(server), CoreStage::Active);
+    end(server, &mut peer, None);
+    assert!(server.recovery.retry_pending("A"));
+    assert_eq!(stage(server), CoreStage::Pending);
+    let due = Instant::now() + PAST_BACKOFF;
+    assert!(starts(server, Instant::now()).is_empty(), "in the backoff");
+    assert_eq!(stage(server), CoreStage::Pending);
+    assert_eq!(starts(server, due), ["A"]);
+    assert_eq!(stage(server), CoreStage::Pending);
 }
 
 #[test]

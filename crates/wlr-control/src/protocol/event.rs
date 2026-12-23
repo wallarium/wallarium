@@ -1,5 +1,7 @@
 //! Subscription events.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use super::{LiveOutcome, OutputInfo, PropertyValue, RejectedCode, Status, Target};
@@ -71,8 +73,33 @@ pub enum Event {
         /// What the wallpaper did.
         outcome: LiveOutcome,
     },
+    /// A wallpaper is on an output and has settled, with a picture of it
+    /// (decision `manager/pictures-in-the-subscription`). Only for a
+    /// subscriber that asked for `pictures`. The current one of every output
+    /// follows each `snapshot`; whether the output still shows it is in the
+    /// status.
+    WallpaperShown {
+        /// The output.
+        output: String,
+        /// Project of the wallpaper.
+        project: PathBuf,
+        /// Preset applied over it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<PathBuf>,
+        /// JPEG of the wallpaper as this output shows it. Another wallpaper
+        /// has another path. The file stays while the output shows the
+        /// wallpaper and for a few changes after.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<PathBuf>,
+        /// Why there is no picture (English, free text).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// The subscriber fell behind and events were dropped; a snapshot follows.
     Lagged {},
+    /// An event of a newer manager. [`crate::client::Subscription`] skips it.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 /// Phase of a transaction event.

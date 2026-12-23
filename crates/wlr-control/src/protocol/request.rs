@@ -42,7 +42,12 @@ pub enum Request {
         assets: Option<PathBuf>,
     },
     /// Open an event stream on this connection.
-    Subscribe {},
+    Subscribe {
+        /// Also send `wallpaper-shown` with pictures (capability
+        /// `pictures`). Pictures are taken only while a subscriber asks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pictures: bool,
+    },
     /// Add or replace assignments from a whole desired state.
     Apply {
         /// Desired state in the `desired.json` format.
@@ -215,7 +220,7 @@ impl Request {
             Self::Status {} => "status",
             Self::ListOutputs {} => "list-outputs",
             Self::Inspect { .. } => "inspect",
-            Self::Subscribe {} => "subscribe",
+            Self::Subscribe { .. } => "subscribe",
             Self::Apply { .. } => "apply",
             Self::SetAssignment { .. } => "set-assignment",
             Self::SetWallpaperAudio { .. } => "set-wallpaper-audio",
@@ -239,9 +244,10 @@ impl Request {
     /// Whether the request is read-only, immediate or offer-based.
     pub fn execution(&self) -> Execution {
         match self {
-            Self::Status {} | Self::ListOutputs {} | Self::Inspect { .. } | Self::Subscribe {} => {
-                Execution::ReadOnly
-            }
+            Self::Status {}
+            | Self::ListOutputs {}
+            | Self::Inspect { .. }
+            | Self::Subscribe { .. } => Execution::ReadOnly,
             Self::Pause { .. }
             | Self::Resume { .. }
             | Self::DesktopPolicy { .. }
@@ -294,7 +300,8 @@ impl Request {
         match self {
             Self::ListOutputs {} => Some(Capability::ListOutputs),
             Self::Inspect { .. } => Some(Capability::Inspect),
-            Self::Subscribe {} => Some(Capability::Subscribe),
+            Self::Subscribe { pictures: true } => Some(Capability::Pictures),
+            Self::Subscribe { pictures: false } => Some(Capability::Subscribe),
             Self::SetAssignment { .. } => Some(Capability::SetAssignment),
             Self::SetWallpaperAudio { .. } => Some(Capability::WallpaperAudio),
             Self::RemoveAssignment { .. } => Some(Capability::RemoveAssignment),
@@ -329,7 +336,7 @@ impl Request {
             }
             Self::ListOutputs {} => matches!(reply, Reply::Outputs { .. }),
             Self::Inspect { .. } => matches!(reply, Reply::Inspect(_)),
-            Self::Subscribe {} => false,
+            Self::Subscribe { .. } => false,
             Self::SetWallpaperAudio { .. } => matches!(reply, Reply::WallpaperAudio { .. }),
             Self::Apply { .. }
             | Self::SetAssignment { .. }

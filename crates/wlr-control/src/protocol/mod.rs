@@ -52,6 +52,7 @@ macro_rules! closed_code_enum {
 
 mod assignment;
 mod capability;
+pub mod core;
 mod envelope;
 mod error_code;
 mod event;
@@ -76,7 +77,8 @@ pub use assignment::{
 pub use assignment::{FPS_RANGE, MAX_FPS};
 pub use capability::{Capability, CapabilityParseError};
 pub use envelope::{
-    ClientFrame, ClientHello, Offer, PROTOCOL_VERSION, ProtocolRange, ServerFrame, ServerHello,
+    CORE_VERSION, ClientFrame, ClientHello, Contract, Offer, PROTOCOL_VERSION, ProtocolRange,
+    ServerFrame, ServerHello,
 };
 pub use error_code::{ErrorBody, ErrorCode, MAX_ERROR_MESSAGE_BYTES};
 pub use event::{Applied, Event, TransactionPhase};

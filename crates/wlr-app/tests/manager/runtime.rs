@@ -5142,7 +5142,7 @@ pub(super) fn shutdown_subscription(
         reader.get_mut(),
         &ClientFrame::Request {
             id: 1,
-            request: Request::Subscribe {},
+            request: Request::Subscribe { pictures: false },
         },
     )
     .unwrap();

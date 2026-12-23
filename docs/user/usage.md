@@ -211,3 +211,27 @@ for key bindings:
 ```sh
 wallarium-picker --select "Winter Comfy" --apply --all-monitors
 ```
+
+### Following the wallpaper from a script
+
+`wallarium manager watch` prints what the service reports, one JSON object a line, and stays running.
+With `--pictures` it also gives a picture of each wallpaper once that wallpaper has settled on screen, so
+other programs can take their colors from it. It waits for the service when it is not running and reconnects
+after a restart; it does not poll.
+
+```sh
+# the whole system follows the colors of the live wallpaper (needs jq and matugen)
+wallarium manager watch --pictures |
+  jq --unbuffered -r 'select(.type == "wallpaper-shown" and .output == "DP-1") | .picture // empty' |
+  while IFS= read -r picture; do
+    [ "$picture" = "$last" ] || matugen image "$picture"
+    last=$picture
+  done
+```
+
+After a restart of the service the same picture comes again, so the script skips it. For pywal put
+`wal -n -i` in place of `matugen image`. Drop
+`and .output == "DP-1"` if you have one monitor. Start the script with your session, for example from
+`spawn-at-startup` in niri.
+
+Programs that can open a socket do not need the command, see [the control socket](control-socket.md).

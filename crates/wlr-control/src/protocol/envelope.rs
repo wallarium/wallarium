@@ -9,15 +9,58 @@ use super::{Capability, ErrorBody, Event, Reply, Request, ShapeError, valid_labe
 /// wallpaper (decision `audio/sound-belongs-to-wallpaper`).
 pub const PROTOCOL_VERSION: u32 = 3;
 
+/// Version of the core: the small part of the protocol that programs outside
+/// this repository rely on (`docs/user/control-socket.md`, decision
+/// `protocol/core-contract`). It grows by fields, events and capabilities
+/// without a new number, and does not follow [`PROTOCOL_VERSION`].
+pub const CORE_VERSION: u32 = 1;
+
+/// What the two ends of a connection agree on, with its version. On the wire a
+/// member of the hello: `"protocol":3` or `"core":1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Contract {
+    /// Everything, between the programs of one release.
+    Protocol(u32),
+    /// The core, for any program and any release.
+    Core(u32),
+}
+
+impl Contract {
+    /// The whole protocol as this crate speaks it.
+    pub const PROTOCOL: Self = Self::Protocol(PROTOCOL_VERSION);
+    /// The core as this crate speaks it.
+    pub const CORE: Self = Self::Core(CORE_VERSION);
+
+    fn of(protocol: Option<u32>, core: Option<u32>) -> Result<Self, ShapeError> {
+        match (protocol, core) {
+            (Some(version), None) => Ok(Self::Protocol(version)),
+            (None, Some(version)) => Ok(Self::Core(version)),
+            _ => Err(ShapeError("hello needs exactly one of protocol, core")),
+        }
+    }
+}
+
+impl std::fmt::Display for Contract {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Protocol(version) => write!(f, "protocol {version}"),
+            Self::Core(version) => write!(f, "core {version}"),
+        }
+    }
+}
+
 /// Upper bound on announced capabilities.
 const MAX_CAPABILITIES: usize = 64;
 
-/// Client handshake: `{"hello":{"protocol":3,"client":"name/version"}}`.
+/// Client handshake: `{"hello":{"protocol":3,"client":"name/version"}}`, or
+/// with `"core":1` in place of the protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawClientHello")]
 pub struct ClientHello {
-    /// Requested protocol version.
-    pub protocol: u32,
+    /// What the client speaks.
+    #[serde(flatten)]
+    pub contract: Contract,
     /// Client name and version for diagnostics, 1..=128 bytes.
     pub client: String,
 }
@@ -25,8 +68,13 @@ pub struct ClientHello {
 impl ClientHello {
     /// A hello for [`PROTOCOL_VERSION`].
     pub fn new(client: impl Into<String>) -> Self {
+        Self::speaking(Contract::PROTOCOL, client)
+    }
+
+    /// A hello for `contract`.
+    pub fn speaking(contract: Contract, client: impl Into<String>) -> Self {
         Self {
-            protocol: PROTOCOL_VERSION,
+            contract,
             client: client.into(),
         }
     }
@@ -35,7 +83,8 @@ impl ClientHello {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawClientHello {
-    protocol: u32,
+    protocol: Option<u32>,
+    core: Option<u32>,
     client: String,
 }
 
@@ -49,7 +98,7 @@ impl TryFrom<RawClientHello> for ClientHello {
             ));
         }
         Ok(Self {
-            protocol: raw.protocol,
+            contract: Contract::of(raw.protocol, raw.core)?,
             client: raw.client,
         })
     }
@@ -59,8 +108,9 @@ impl TryFrom<RawClientHello> for ClientHello {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawServerHello")]
 pub struct ServerHello {
-    /// Protocol version the connection uses.
-    pub protocol: u32,
+    /// What the connection speaks: what the client asked for.
+    #[serde(flatten)]
+    pub contract: Contract,
     /// Server name and version for diagnostics, 1..=128 bytes.
     pub server: String,
     /// Optional features the manager executes.
@@ -76,9 +126,10 @@ impl ServerHello {
 
 #[derive(Deserialize)]
 struct RawServerHello {
-    protocol: u32,
+    protocol: Option<u32>,
+    core: Option<u32>,
     server: String,
-    capabilities: Vec<Capability>,
+    capabilities: Vec<String>,
 }
 
 impl TryFrom<RawServerHello> for ServerHello {
@@ -94,9 +145,14 @@ impl TryFrom<RawServerHello> for ServerHello {
             return Err(ShapeError("too many capabilities"));
         }
         Ok(Self {
-            protocol: raw.protocol,
+            contract: Contract::of(raw.protocol, raw.core)?,
             server: raw.server,
-            capabilities: raw.capabilities,
+            // A newer manager may announce more: that takes nothing away.
+            capabilities: raw
+                .capabilities
+                .iter()
+                .filter_map(|name| name.parse().ok())
+                .collect(),
         })
     }
 }

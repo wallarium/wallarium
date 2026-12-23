@@ -923,7 +923,11 @@ fn watch_once(shared: &Shared, socket: &Path, pause: &mut Duration) -> Result<()
                 applied,
             }),
             Event::Lagged {} => shared.emit(LinkEvent::Lagged),
-            Event::OutputsChanged { .. } | Event::PropertyApplied { .. } => {}
+            // The window asks for no pictures.
+            Event::OutputsChanged { .. }
+            | Event::PropertyApplied { .. }
+            | Event::WallpaperShown { .. }
+            | Event::Unknown => {}
         }
     }
     Ok(())
@@ -1143,7 +1147,7 @@ mod tests {
     #[cfg(unix)]
     use wlr_control::{
         framing::{FrameReader, write_frame},
-        protocol::{ClientFrame, Offer, PROTOCOL_VERSION, ServerFrame},
+        protocol::{ClientFrame, Offer, ServerFrame},
     };
 
     #[cfg(unix)]
@@ -1173,7 +1177,7 @@ mod tests {
         write_frame(
             &mut writer,
             &ServerFrame::Hello(ServerHello {
-                protocol: PROTOCOL_VERSION,
+                contract: wlr_control::protocol::Contract::PROTOCOL,
                 server: "scripted/1".into(),
                 capabilities: REQUIRED_CAPABILITIES.to_vec(),
             }),
@@ -1208,7 +1212,7 @@ mod tests {
         assert!(matches!(
             reader.read::<ClientFrame>().unwrap(),
             Some(ClientFrame::Request {
-                request: Request::Subscribe {},
+                request: Request::Subscribe { .. },
                 ..
             })
         ));

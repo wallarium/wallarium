@@ -677,6 +677,7 @@ fn blocked_media_fanout_yields_to_control() {
                 stream,
                 since: started,
                 incoming: control::Incoming::Request {
+                    contract: wlr_control::protocol::Contract::PROTOCOL,
                     id: 1,
                     request: Request::Stop {
                         outputs: tests::outputs(Some(READY)),

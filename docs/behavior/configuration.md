@@ -27,6 +27,7 @@
 | `background PROJECT --monitor OUTPUT` | Обои на названном output на заданное время или до остановки (`--forever`) |
 | `mirror-preview` / `mirror-background` | Явный Shared без manager: `mirror-background` — одни обои Scene, Video или Web на 1–4 названных outputs, до часа; `mirror-preview` — Scene или Video в 2–4 окнах, до 20 с |
 | `manager serve` | Запуск сервиса manager. Автозапуск ставится отдельно. `--intent-dir` задаёт каталог долговременного намерения |
+| `manager watch` | Поток событий службы, строка JSON на событие ([описание](control.md#поток-строк-для-скриптов)) |
 | `manager status / apply / start / stop / pause / resume / recover` | Управление сохранёнными назначениями и сеансами manager (протокол — [control](control.md)). Работающий manager команда находит сама ([Discovery](control.md#discovery)) |
 
 Проект указывается явным путём к каталогу. Движок не ищет обои по Workshop ID

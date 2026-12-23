@@ -122,6 +122,71 @@ fn not_running(endpoint: &Endpoint) -> String {
     }
 }
 
+/// `manager watch`: the subscription as lines of JSON, for shell scripts. It
+/// adds nothing to the protocol but whether the service is there.
+pub(super) fn watch(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use std::io::Write as _;
+    use wlr_control::follow::{Followed, follow};
+
+    let (mut pictures, mut directory) = (false, None);
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--pictures" => pictures = true,
+            "--state-dir" => {
+                let value = args.next().context("--state-dir needs a directory")?;
+                directory = Some(std::path::PathBuf::from(value));
+            }
+            other => bail!("unknown watch option {other:?}"),
+        }
+    }
+    // Once: the address is right before the service's first start and stays.
+    let socket = discovery::discover(directory.as_deref())?.into_path();
+    end_with_the_reader()?;
+    let line = |followed: Followed| -> Result<()> {
+        let service = |state: &str| json!({"type":"service","state":state});
+        let line = match followed {
+            Followed::Running { server } => {
+                json!({"type":"service","state":"running","server":server})
+            }
+            Followed::Stopped => service("stopped"),
+            Followed::Incompatible => service("incompatible"),
+            Followed::Event(event) => event,
+        };
+        let mut out = std::io::stdout().lock();
+        serde_json::to_writer(&mut out, &line)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        Ok(())
+    };
+    let options = ClientOptions::new(CLIENT_NAME);
+    // The only failure is a reader that went away.
+    follow(&socket, &options, pictures, |followed| {
+        match line(followed) {
+            Ok(()) => std::ops::ControlFlow::Continue(()),
+            Err(_) => std::ops::ControlFlow::Break(()),
+        }
+    })
+    .context("waiting for the wallpaper service")
+}
+
+/// Ends the process once nobody reads its output any more, also while there is
+/// nothing to print.
+fn end_with_the_reader() -> Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let output = std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned()?;
+    std::thread::Builder::new()
+        .name("watch-reader".into())
+        .spawn(move || {
+            // Only a hangup or an error is reported without a requested event.
+            while matches!(
+                poll(&mut [PollFd::new(&output, PollFlags::empty())], None),
+                Err(rustix::io::Errno::INTR)
+            ) {}
+            std::process::exit(0);
+        })?;
+    Ok(())
+}
+
 /// Fail promptly if a connected manager does not answer the initial hello.
 const QUIESCE_HELLO_WAIT: Duration = Duration::from_secs(7);
 const _: () = assert!(
@@ -325,7 +390,7 @@ mod tests {
 
     use wlr_control::{
         framing::{FrameError, FrameReader, write_frame},
-        protocol::{Capability, ClientFrame, Offer, PROTOCOL_VERSION, ServerFrame, ServerHello},
+        protocol::{Capability, ClientFrame, Offer, ServerFrame, ServerHello},
     };
 
     use super::*;
@@ -433,7 +498,7 @@ mod tests {
         write_frame(
             peer.get_mut(),
             &ServerFrame::Hello(ServerHello {
-                protocol: PROTOCOL_VERSION,
+                contract: wlr_control::protocol::Contract::PROTOCOL,
                 server: "test/1".into(),
                 capabilities: vec![
                     Capability::SetAssignment,

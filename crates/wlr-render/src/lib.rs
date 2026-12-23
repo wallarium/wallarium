@@ -20,6 +20,7 @@ pub use dmabuf::{
 };
 mod effect_cache;
 mod frame;
+mod frame_readback;
 mod gpu_budget;
 mod gpu_queue;
 pub use gpu_queue::{GpuInstance, GpuQueue, GpuSurface};
@@ -170,6 +171,7 @@ mod yuv420;
 use bytemuck::{Pod, Zeroable};
 pub use camera::{CameraConfig, CameraError, CameraOffset, CameraState, SceneUv, map_surface_uv};
 pub use frame::FrameRenderer;
+pub use frame_readback::FrameReadback;
 pub use gpu_timing::ENV as GPU_PASS_TIMING_ENV;
 pub use placement::{Fit, Placement};
 use std::{
@@ -178,7 +180,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
     },
     time::Duration,
 };
@@ -5031,9 +5032,7 @@ impl SceneRenderer {
     }
     /// GPU bytes for a capture target and its aligned readback buffer.
     pub fn capture_gpu_bytes(size: [u32; 2]) -> u64 {
-        let row = u64::from(size[0]) * 4;
-        let readback_stride = row.div_ceil(256) * 256;
-        (row + readback_stride).saturating_mul(u64::from(size[1]))
+        FrameReadback::gpu_bytes(size)
     }
 
     /// Captures an exact requested timestamp. Stateless scenes permit backward replay;
@@ -5050,7 +5049,7 @@ impl SceneRenderer {
         time: Duration,
         epoch_millis: u64,
     ) -> Result<Vec<u8>, RenderError> {
-        let bgra = capture_is_bgra(self.output_format)?;
+        capture_is_bgra(self.output_format)?;
         let capture_bytes = Self::capture_gpu_bytes(size);
         if self.prepared_bytes.saturating_add(capture_bytes) > SCENE_GPU_PROFILE_BYTES {
             return Err(RenderError::Input(format!(
@@ -5062,16 +5061,10 @@ impl SceneRenderer {
         let pixels =
             shared_scene::SharedSceneTarget::new(gpu, self, size).and_then(|mut target| {
                 let frame = target.render(time, epoch_millis)?;
-                readback(gpu, &frame.target.image, size)
+                FrameReadback::submit(gpu, &frame.target.image.texture)?.rgba(gpu)
             });
         self.crop_outputs = outputs;
-        let mut pixels = pixels?;
-        if bgra {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-        }
-        Ok(pixels)
+        pixels
     }
     /// Reports whether incremental capacity-limited particles need an active live clock.
     ///
@@ -5179,61 +5172,10 @@ fn capture_is_bgra(format: wgpu::TextureFormat) -> Result<bool, RenderError> {
     }
 }
 
+/// The texels of `target` as they are, for tests that read intermediate targets.
+#[cfg(test)]
 fn readback(gpu: &Gpu, target: &ImageTarget, size: [u32; 2]) -> Result<Vec<u8>, RenderError> {
-    let stride = (size[0] * 4).div_ceil(256) * 256;
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("frame-readback"),
-        size: u64::from(stride) * u64::from(size[1]),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &target.texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: Some(size[1]),
-            },
-        },
-        wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
-            depth_or_array_layers: 1,
-        },
-    );
-    gpu.queue.submit([encoder.finish()]);
-    let (tx, rx) = mpsc::sync_channel(1);
-    gpu.queue.map_read(buffer.slice(..), move |r| {
-        let _ = tx.send(r);
-    });
-    gpu.device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(20)),
-        })
-        .map_err(|e| RenderError::Readback(e.to_string()))?;
-    rx.recv_timeout(Duration::from_secs(1))
-        .map_err(|e| RenderError::Readback(e.to_string()))?
-        .map_err(|e| RenderError::Readback(e.to_string()))?;
-    let bytes = buffer
-        .slice(..)
-        .get_mapped_range()
-        .map_err(|e| RenderError::Readback(e.to_string()))?;
-    let mut rgba = Vec::with_capacity((size[0] * size[1] * 4) as usize);
-    for row in bytes.chunks(stride as usize) {
-        rgba.extend_from_slice(&row[..size[0] as usize * 4]);
-    }
-    drop(bytes);
-    buffer.unmap();
-    Ok(rgba)
+    FrameReadback::copy(gpu, &target.texture, size).rgba(gpu)
 }
 
 /// Producer targets bound by this pass's cross-image reads; empty (and

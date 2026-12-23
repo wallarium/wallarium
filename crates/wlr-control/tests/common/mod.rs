@@ -17,7 +17,7 @@ use std::{
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
-        Capability, ClientFrame, DesktopMode, DesktopPolicyStatus, PROTOCOL_VERSION, ServerFrame,
+        Capability, ClientFrame, Contract, DesktopMode, DesktopPolicyStatus, ServerFrame,
         ServerHello, Status,
     },
 };
@@ -65,12 +65,17 @@ impl Peer {
 
     /// Reads the client hello and answers with `capabilities`.
     pub fn handshake(&mut self, capabilities: &[Capability]) {
+        self.handshake_over(Contract::PROTOCOL, capabilities);
+    }
+
+    /// [`Peer::handshake`] with a client that speaks `contract`.
+    pub fn handshake_over(&mut self, contract: Contract, capabilities: &[Capability]) {
         match self.read() {
-            Some(ClientFrame::Hello(hello)) => assert_eq!(hello.protocol, PROTOCOL_VERSION),
+            Some(ClientFrame::Hello(hello)) => assert_eq!(hello.contract, contract),
             other => panic!("expected hello, got {other:?}"),
         }
         self.send(&ServerFrame::Hello(ServerHello {
-            protocol: PROTOCOL_VERSION,
+            contract,
             server: "test-manager/1".into(),
             capabilities: capabilities.to_vec(),
         }));
@@ -87,7 +92,8 @@ impl Peer {
 
 /// A manager stand-in that serves connections sequentially with a script.
 pub struct TestServer {
-    pub dir: TempDir,
+    /// Owns the directory of a socket the server chose itself.
+    dir: Option<TempDir>,
     pub socket: PathBuf,
     connections: Arc<AtomicUsize>,
     handle: Option<thread::JoinHandle<()>>,
@@ -99,6 +105,18 @@ impl TestServer {
     pub fn spawn(serve: usize, script: impl Fn(usize, &mut Peer) + Send + 'static) -> Self {
         let dir = TempDir::new();
         let socket = dir.path().join("manager.sock");
+        let mut server = Self::spawn_at(&socket, serve, script);
+        server.dir = Some(dir);
+        server
+    }
+
+    /// [`TestServer::spawn`] at a socket path of the caller's.
+    pub fn spawn_at(
+        socket: &Path,
+        serve: usize,
+        script: impl Fn(usize, &mut Peer) + Send + 'static,
+    ) -> Self {
+        let socket = socket.to_owned();
         let listener = UnixListener::bind(&socket).unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&connections);
@@ -137,7 +155,7 @@ impl TestServer {
             }
         });
         Self {
-            dir,
+            dir: None,
             socket,
             connections,
             handle: Some(handle),

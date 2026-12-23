@@ -705,13 +705,7 @@ impl FrameRenderer {
             ImageTarget::new(gpu, size[0], size[1], self.output_format)
         })?;
         self.render(gpu, &target.view, size)?;
-        let mut pixels = crate::readback(gpu, &target, size)?;
-        if self.output_format == wgpu::TextureFormat::Bgra8Unorm {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-        }
-        Ok(pixels)
+        crate::FrameReadback::submit(gpu, &target.texture)?.rgba(gpu)
     }
 }
 
