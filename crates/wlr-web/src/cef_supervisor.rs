@@ -273,6 +273,13 @@ impl Reports {
             closing: None,
         }
     }
+    #[cfg(test)]
+    pub(super) fn over(pipe: File) -> Self {
+        Self {
+            pipe: Some(pipe),
+            closing: None,
+        }
+    }
     pub(super) fn closing(&mut self, cause: StopCause, since: Instant) {
         // Sample kernel clock first: preemption only shortens the reported grace.
         let kernel = crate::audio::monotonic_nanos();

@@ -602,10 +602,45 @@ pub(crate) fn bootstrap() -> Result<(), WebError> {
         rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)
             .map_err(std::io::Error::from)?;
     }
+    let code = supervise(
+        &mut child,
+        &mut source,
+        sink,
+        || {
+            let memory = std::fs::read_to_string(root.join("memory.events")).ok();
+            let pids = std::fs::read_to_string(root.join("pids.events")).ok();
+            ResourceCounts::from_text(memory.as_deref(), pids.as_deref())
+        },
+        supervisor::Reports::new(),
+        independent_report_pipe(),
+        systemd,
+    )?;
+    if code == 0 {
+        return Ok(());
+    }
+    // The typed Final above is the only terminal status record; the
+    // bounded first/final diagnostic JSON already contains status/caps.
+    // No blocking terminal stdout/stderr write can delay wrapper retirement.
+    std::process::exit(code)
+}
+
+/// Forwards the host's commands to the sandbox `child` until it ends, reports
+/// its Final and returns the wrapper's exit code.
+///
+/// `scope_ends_with_wrapper`: systemd removes the scope with its last process,
+/// this wrapper, and the host can no longer read its resource counters. The
+/// wrapper then stays until the host has settled the Final.
+fn supervise(
+    child: &mut std::process::Child,
+    source: &mut File,
+    sink: impl Write,
+    read_counts: impl Fn() -> ResourceCounts,
+    mut outcomes: supervisor::Reports,
+    mut report_pipe: Option<File>,
+    scope_ends_with_wrapper: bool,
+) -> Result<i32, WebError> {
     let mut sink = Some(sink);
     let mut forwarding = Forwarding::new(Instant::now());
-    let mut report_pipe = independent_report_pipe();
-    let mut outcomes = supervisor::Reports::new();
     let mut close_timed_out = false;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -615,9 +650,7 @@ pub(crate) fn bootstrap() -> Result<(), WebError> {
                     &stop_line(first, "first", None, ResourceCounts::default()),
                 );
             });
-            let memory = std::fs::read_to_string(root.join("memory.events")).ok();
-            let pids = std::fs::read_to_string(root.join("pids.events")).ok();
-            let counts = ResourceCounts::from_text(memory.as_deref(), pids.as_deref());
+            let counts = read_counts();
             if let Some(first) = forwarding.first {
                 outcomes.final_child(first.cause, status, counts, &mut report_pipe);
                 emit_stop(
@@ -626,22 +659,25 @@ pub(crate) fn bootstrap() -> Result<(), WebError> {
                 );
             }
             report_pipe.take(); // No diagnostic endpoint outlives final child observation.
+            if scope_ends_with_wrapper {
+                await_host_close(source, CLOSE_GRACE);
+            }
             if close_timed_out {
                 return Err(WebError::Limit(
                     "host EOF/lease expired; close grace exhausted; sandbox reaped",
                 ));
             }
             if status.success() {
-                return Ok(());
+                return Ok(0);
             }
-            let code = wrapper_exit_code(status, forwarding.first.map(|first| first.cause), counts);
-            // The typed Final above is the only terminal status record; the
-            // bounded first/final diagnostic JSON already contains status/caps.
-            // No blocking terminal stdout/stderr write can delay wrapper retirement.
-            std::process::exit(code);
+            return Ok(wrapper_exit_code(
+                status,
+                forwarding.first.map(|first| first.cause),
+                counts,
+            ));
         }
         if forwarding.step_observing_close(
-            &mut source,
+            source,
             &mut sink,
             Instant::now,
             &mut |first| {
@@ -657,6 +693,28 @@ pub(crate) fn bootstrap() -> Result<(), WebError> {
             close_timed_out = true;
         } else {
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Waits until the host closed its end of the command channel `source`, which
+/// it does once it has settled the Final, or `budget` passed. Commands still
+/// queued there are nobody's any more and are not read.
+fn await_host_close(source: &File, budget: Duration) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let deadline = Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(timeout) = Timespec::try_from(remaining) else {
+            return;
+        };
+        // A hang-up is reported without being asked for.
+        match poll(
+            &mut [PollFd::new(source, PollFlags::empty())],
+            Some(&timeout),
+        ) {
+            Err(rustix::io::Errno::INTR) if !remaining.is_zero() => {}
+            _ => return,
         }
     }
 }
