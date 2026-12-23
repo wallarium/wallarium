@@ -95,7 +95,7 @@ impl Cleanup {
     /// had started; `error` carries a stop that failed.
     pub(crate) fn of_preparation(error: &anyhow::Error) -> Self {
         Self {
-            error: RenderError::Input(format!("{error:#}")),
+            error: RenderError::Source(format!("{error:#}")),
             confirmed: !left_running(error),
         }
     }
@@ -152,7 +152,7 @@ mod tests {
             assert_eq!(left_running(&outer), running, "in context: {text}");
             let refusal = Cleanup::of_preparation(&outer);
             assert_eq!(refusal.confirmed, !running);
-            assert!(refusal.error.to_string().contains(&text), "{text}");
+            assert_eq!(refusal.error.to_string(), format!("scene video: {text}"));
         }
     }
 }

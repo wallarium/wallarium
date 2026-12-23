@@ -5561,7 +5561,12 @@ impl Server {
                 if candidate {
                     // The running member keeps its output; the candidate is
                     // refused as a whole (`advance_group_candidate`).
-                    bail!("candidate member {} failed: {reason}", address.output);
+                    // The rejection tells the user the reason alone.
+                    eprintln!(
+                        "manager shared group {}: candidate member {} failed",
+                        group.specification.id, address.output
+                    );
+                    bail!("{reason}");
                 }
                 self.state
                     .group_member_unbound_for(&address.output, address.ticket)?;

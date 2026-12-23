@@ -79,6 +79,9 @@ struct Group<'start> {
     deadline: Option<Instant>,
     /// Ends participant `i`'s Platform loop.
     stops: Vec<StopToken>,
+    /// Why participant `i`'s last surface was refused before a presenter
+    /// existed for it: such a surface owns nothing that has to retire.
+    refusals: Vec<Mutex<Option<String>>>,
     measurements: Vec<Option<measurement::Output>>,
     /// More than one configured output: failures name their output.
     several: bool,
@@ -239,7 +242,10 @@ impl<'start> Group<'start> {
     /// A failed report becomes the error if there was no output error.
     fn returned(&self, index: usize, mut error: Option<anyhow::Error>) -> Option<anyhow::Error> {
         if let Some(control) = self.control.group() {
-            let clean = error.as_ref().is_none_or(clean_compositor_loss);
+            let refusal = self.refusal(index);
+            let clean = error
+                .as_ref()
+                .is_none_or(|error| refusal.is_some() || clean_compositor_loss(error));
             if let Err(failure) = control.output_returned(index, clean) {
                 error.get_or_insert(failure);
             }
@@ -250,12 +256,22 @@ impl<'start> Group<'start> {
                     for stop in &self.stops {
                         stop.stop();
                     }
-                } else if control.member_failed(index, &error.to_string()).is_err() {
-                    self.stops[index].stop();
+                } else {
+                    let reason = refusal.unwrap_or_else(|| error.to_string());
+                    if control.member_failed(index, &reason).is_err() {
+                        self.stops[index].stop();
+                    }
                 }
             }
         }
         error
+    }
+
+    fn refusal(&self, index: usize) -> Option<String> {
+        self.refusals[index]
+            .lock()
+            .expect("surface refusal poisoned")
+            .clone()
     }
 
     fn run_output(
@@ -321,22 +337,21 @@ impl<'start> Group<'start> {
         } else {
             None
         };
-        let Some(control) = single_control else {
-            return SharedOutputPresenter::attach(self.joining(
-                index,
-                target,
-                size,
-                probe_clock,
-                None,
-            )?);
-        };
-        control
-            .factory_enter()
-            .map_err(|error| RenderError::Initialization(error.to_string()))?;
-        let join = self
-            .joining(index, target, size, probe_clock, Some(control))
-            .inspect_err(|_| control.factory_refused())?;
-        SharedOutputPresenter::attach(join)
+        if let Some(control) = single_control {
+            control
+                .factory_enter()
+                .map_err(|error| RenderError::Initialization(error.to_string()))?;
+        }
+        let join = self.joining(index, target, size, probe_clock, single_control);
+        *self.refusals[index]
+            .lock()
+            .expect("surface refusal poisoned") = join.as_ref().err().map(ToString::to_string);
+        if join.is_err()
+            && let Some(control) = single_control
+        {
+            control.factory_refused();
+        }
+        SharedOutputPresenter::attach(join?)
     }
 
     /// The surface of participant `index` admitted to the source, before any
@@ -689,6 +704,7 @@ pub(super) fn run(
         } else {
             duration.map(|duration| started + duration)
         },
+        refusals: stops.iter().map(|_| Mutex::default()).collect(),
         stops,
         measurements,
         several: outputs.len() > 1,
@@ -748,7 +764,7 @@ pub(super) fn run(
     let clean = source_clean
         && failures
             .iter()
-            .all(|(_, error)| clean_compositor_loss(error));
+            .all(|(index, error)| group.refusal(*index).is_some() || clean_compositor_loss(error));
     // A source failure is the primary error; output errors then only report
     // that their presenters returned it.
     let result = source_result.map_err(Into::into).and_then(|()| {

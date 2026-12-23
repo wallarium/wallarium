@@ -704,7 +704,7 @@ impl SourceCore {
     }
     pub(super) fn check(&self) -> Result<(), RenderError> {
         match &self.failure {
-            Some(error) => Err(invalid(&error.to_string())),
+            Some(error) => Err(RenderError::Source(error.to_string())),
             None => Ok(()),
         }
     }
@@ -714,7 +714,7 @@ impl SourceCore {
         let message = error.to_string();
         self.failure.get_or_insert(error);
         self.signals.notify(None);
-        invalid(&message)
+        RenderError::Source(message)
     }
 
     /// Fallback service cap when no output can present. It uses every attached

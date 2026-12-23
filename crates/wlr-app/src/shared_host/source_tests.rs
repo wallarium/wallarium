@@ -3486,6 +3486,117 @@ mod video_gpu {
         });
     }
 
+    /// A group of two monitors gets a video whose file is broken: the source
+    /// is refused before a presenter exists, so the root's receipt is clean
+    /// and each member names the file, not the step that met it.
+    #[cfg(feature = "bench")]
+    #[test]
+    #[ignore = "requires FFmpeg and Vulkan; refuses a broken file"]
+    fn a_broken_video_ends_a_group_of_two_with_a_clean_receipt() {
+        use crate::manager::{Ticket, WorkerControl};
+        use crate::output_sink::Backend;
+        use crate::shared_host::{GroupStart, Managed, OutputSpec, VideoStart, single};
+        use wlr_platform::sim::{SimConfig, SimDisplay};
+        use wlr_platform::{FpsMode, OutputMode, PhysicalSize, PointerPolicy};
+
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = dir.path().join("noise.mp4");
+        std::fs::write(&path, vec![0x5a; 200_000]).expect("broken file");
+        let (source, _source_events) = WorkerControl::for_test(Ticket {
+            request: 90,
+            connection: 1,
+        });
+        let (sender, events) = crate::manager::WorkerEvents::channel(64).expect("events");
+        let ticket = Ticket {
+            request: 90,
+            connection: 1,
+        };
+        let members = ["A", "B"]
+            .map(|output| {
+                let assignment = serde_json::json!({"version": crate::config::CURRENT_VERSION,
+                    "assignments": [{"output": output, "project": "/broken-video"}]});
+                let assignment = crate::config::Config::parse(assignment.to_string().as_bytes())
+                    .expect("assignment")
+                    .assignments
+                    .remove(0);
+                (assignment, ticket)
+            })
+            .into();
+        let control = crate::shared_host::output::GroupControl::new(
+            ticket,
+            members,
+            sender,
+            wlr_platform::StopToken::default(),
+        )
+        .expect("in-memory group");
+        let stop = source.stop_token();
+        let start = GroupStart::Video(VideoStart {
+            input: std::fs::File::open(&path).expect("file"),
+            output: wlr_video::VideoOutput::Yuv420 { p010: false },
+            sound: None,
+            management: Some(&source),
+            stop: &stop,
+            placement: wlr_render::Placement::default(),
+        });
+        let outputs = ["A", "B"]
+            .map(|name| OutputSpec {
+                mode: OutputMode::Background {
+                    output: name.into(),
+                },
+                max_fps: 60,
+                fps_mode: FpsMode::Cap,
+                backend: Backend::Sim(SimDisplay::new(SimConfig {
+                    refresh_hz: 60.0,
+                    jitter: Duration::ZERO,
+                    acquire_delay: Duration::ZERO,
+                    idle_callback: None,
+                    callback_jitter: Duration::ZERO,
+                    size: PhysicalSize {
+                        width: 64,
+                        height: 64,
+                    },
+                })),
+                stop: None,
+                gate: None,
+            })
+            .into();
+        let result = crate::shared_host::run_outputs_inner(
+            start,
+            single::EarlyGpu::inline(|| None),
+            outputs,
+            None,
+            crate::presentation::Mode::Source,
+            None,
+            Some(Managed {
+                control: Arc::clone(&control),
+                properties: super::video_properties(),
+                rate: wlr_control::protocol::PlaybackRate::NORMAL,
+                pointer_policy: PointerPolicy::Passthrough,
+            }),
+        );
+        let error = format!("{:#}", result.expect_err("a broken file"));
+        assert!(
+            error.starts_with("the media file cannot be read: "),
+            "{error}"
+        );
+        assert!(control.cleanup_confirmed(), "nothing was left running");
+        let reasons: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| {
+                let member = &event["message"];
+                serde_json::to_string(member)
+                    .ok()
+                    .filter(|text| text.contains("member-failed"))
+            })
+            .collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        for reason in reasons {
+            assert!(reason.contains("the media file cannot be read"), "{reason}");
+            assert!(!reason.contains("presenter"), "{reason}");
+            assert!(!reason.contains("invalid render input"), "{reason}");
+        }
+    }
+
     /// A managed worker shows a video whose file is broken: random bytes, a
     /// clip whose media data is zeroed, a GIF and a picture cut short. Each
     /// run ends with a clean receipt that names the file, not a doubt about
