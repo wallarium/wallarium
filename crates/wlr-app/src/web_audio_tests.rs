@@ -205,15 +205,17 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
                             at >= launched + phase_start + Duration::from_millis(500)
                                 && observed.duration_since(at) <= Duration::from_millis(250)
                         });
-                    // Independent logarithmic band oracle, not the analyzer's band_edges().
-                    let column = |hz: f64| ((hz / 20.).ln() / 1000_f64.ln() * 64.).floor() as usize;
+                    // Bands of the pink-noise table, by hand; a tone fills 1.24
+                    // bins of the first and 2 of the second.
+                    const LOW: usize = 25;
+                    const HIGH: usize = 42;
                     let height = |x: usize, rgb: [u8; 3]| {
                         (0..128)
                             .filter(|y| pixels[(y * 128 + x) * 4..][..3] == rgb)
                             .count()
                     };
-                    let left = height(column(750.), [255, 0, 0]);
-                    let right = height(64 + column(3000.), [0, 0, 255]);
+                    let left = height(LOW, [255, 0, 0]);
+                    let right = height(64 + HIGH, [0, 0, 255]);
                     let expected = if phase < 3 {
                         phase % 3
                     } else {
@@ -227,8 +229,8 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
                     let matched = in_window
                         && monitor_matches
                         && match expected {
-                            0 => (58..=70).contains(&left) && channel_black(&pixels, 64..128),
-                            1 => (58..=70).contains(&right) && channel_black(&pixels, 0..64),
+                            0 => (72..=86).contains(&left) && channel_black(&pixels, 64..128),
+                            1 => (118..=128).contains(&right) && channel_black(&pixels, 0..64),
                             _ => pixels
                                 .as_chunks::<4>()
                                 .0
@@ -371,7 +373,7 @@ fn actual_authored_web_pcm_to_native_playback_to_independent_monitor() -> Result
                     let expected = *pcm_generation.get_or_insert(generation);
                     anyhow::ensure!(generation == expected, "positive PCM generation changed");
                 }
-                let band = |hz: f64| ((hz / 20.).ln() / 1000_f64.ln() * 64.).floor() as usize;
+                let band = |hz: f32| wlr_audio::band_of(hz).expect("within the bands");
                 let peak = |values: &[f32; 64]| {
                     values
                         .iter()
@@ -511,7 +513,7 @@ fn prove_fault_isolated_from_paint(
         sink_inputs(sink)?.is_empty(),
         "retirement did not expose native0 before recovery"
     );
-    let band = |hz: f64| ((hz / 20.).ln() / 1000_f64.ln() * 64.).floor() as usize;
+    let band = |hz: f32| wlr_audio::band_of(hz).expect("within the bands");
     let peak = |values: &[f32; 64]| {
         values
             .iter()

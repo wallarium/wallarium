@@ -37,9 +37,9 @@ pub struct SpectrumSnapshot {
     pub sequence: u64,
     /// Monotonic capture timestamp of the final sample in the analysis window.
     pub captured_at: Option<Instant>,
-    /// Sixty-four logarithmic low-to-high-frequency bands for the left channel.
+    /// Sixty-four low-to-high-frequency bands for the left channel, each 0–1.
     pub left: [f32; 64],
-    /// Sixty-four logarithmic low-to-high-frequency bands for the right channel.
+    /// Sixty-four low-to-high-frequency bands for the right channel, each 0–1.
     pub right: [f32; 64],
     /// Linear RMS amplitude of each channel, before spectral windowing.
     pub rms: [f32; 2],
@@ -84,9 +84,40 @@ impl SpectrumSnapshot {
     }
 }
 
-/// Explicit 20 Hz–20 kHz logarithmic edges; not a claim of WE's undocumented FFT math.
-pub fn band_edges() -> [f32; 65] {
-    std::array::from_fn(|i| 20. * 1000_f32.powf(i as f32 / 64.))
+/// Edges of the 64 bands in FFT bins ([`BIN_HZ`] each): band `b` adds up the
+/// amplitudes between edges `b` and `b + 1`, where bin `k` fills `k - 1..k`, so
+/// neighbouring bands share a bin by parts and none is empty.
+///
+/// Wallpaper Engine publishes neither its bands nor its scale. These edges are
+/// what its pink-noise response, measured twice by wallpaper authors, implies
+/// for summed linear amplitudes (decision `audio/web-spectrum-bands-from-pink-noise`):
+/// one bin per band in the bass, about 55 bins at the top, 20 kHz in all.
+const BAND_EDGES: [f32; 65] = [
+    0., 0.98, 1.98, 2.96, 3.98, 4.98, 6., 7., 8.03, 9.08, 10.17, 11.28, 12.39, 13.56, 14.75, 15.99,
+    17.27, 18.6, 19.98, 21.44, 22.96, 24.51, 26.12, 27.78, 29.49, 31.26, 33.13, 35.07, 37.04,
+    39.09, 41.81, 45.41, 49.13, 53.51, 58.09, 63.49, 69.22, 75.97, 83.28, 91.54, 100.51, 110.63,
+    121.95, 134.44, 147.94, 163.22, 179.81, 198.21, 218.55, 240.5, 264.84, 291.19, 320.16, 351.26,
+    385.2, 421.6, 460.47, 502.19, 546.5, 593.41, 642.54, 694., 747.08, 801.74, 857.42,
+];
+/// Width of one FFT bin.
+const BIN_HZ: f32 = SAMPLE_RATE as f32 / WINDOW as f32;
+
+/// The band a steady tone of `hz` is loudest in, if the bands reach it.
+pub fn band_of(hz: f32) -> Option<usize> {
+    let centre = hz / BIN_HZ - 0.5;
+    let edge = BAND_EDGES.partition_point(|edge| *edge <= centre);
+    (1..BAND_EDGES.len()).contains(&edge).then(|| edge - 1)
+}
+
+/// Adds up `amplitude` of every bin over the band between two [`BAND_EDGES`].
+fn band_level(edges: [f32; 2], amplitude: impl Fn(usize) -> f32) -> f32 {
+    let [low, high] = edges;
+    (low as usize + 1..=high.ceil() as usize)
+        .map(|bin| {
+            let share = high.min(bin as f32) - low.max(bin as f32 - 1.);
+            amplitude(bin) * share
+        })
+        .sum()
 }
 
 /// Preallocated Hann-windowed stereo analyzer with coherent-amplitude normalization.
@@ -171,7 +202,6 @@ impl SpectrumAnalyzer {
         let mut result = SpectrumSnapshot::zero(SpectrumState::Fresh, self.generation);
         result.sequence = self.sequence;
         result.captured_at = Some(captured_at);
-        let edges = band_edges();
         for channel in 0..2 {
             let mut square = 0.;
             let mut peak = 0_f32;
@@ -191,15 +221,9 @@ impl SpectrumAnalyzer {
                 &mut result.right
             };
             // Hann coherent gain=1/2; a bin-centered unit sine therefore has amplitude1.
-            for (bin, value) in self.transform.iter().enumerate().take(WINDOW / 2).skip(1) {
-                let hz = bin as f32 * SAMPLE_RATE as f32 / WINDOW as f32;
-                if let Some(band) = edges
-                    .windows(2)
-                    .position(|edge| hz >= edge[0] && hz < edge[1])
-                {
-                    bands[band] =
-                        bands[band].max((value.norm() * 4. / WINDOW as f32).clamp(0., 1.));
-                }
+            let amplitude = |bin: usize| self.transform[bin].norm_sqr().sqrt() * 4. / WINDOW as f32;
+            for (band, edges) in bands.iter_mut().zip(BAND_EDGES.array_windows()) {
+                *band = band_level(*edges, amplitude).min(1.);
             }
         }
         result
@@ -209,31 +233,142 @@ impl SpectrumAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn silence_tone_stereo_normalization_and_freshness() {
-        let now = Instant::now();
-        let mut analyzer = SpectrumAnalyzer::new(7);
-        let silence = analyzer.push(&vec![0.; WINDOW * 2], now).unwrap().unwrap();
-        assert_eq!(silence.left, [0.; 64]);
-        assert_eq!(silence.right, [0.; 64]);
-        let mut samples = Vec::new();
-        for i in 0..WINDOW {
-            samples.push(0.5 * (2. * PI * 32. * i as f32 / WINDOW as f32).sin());
-            samples.push(0.25 * (2. * PI * 128. * i as f32 / WINDOW as f32).sin());
+    /// The response of Wallpaper Engine's 64 web bands to pink noise as measured
+    /// by the authors of 923576681 and of 865127070 (the same table is in
+    /// 1081733658), who divide the spectrum by it.
+    const MEASURED: [[f32; 64]; 2] = [
+        [
+            1.055, 0.761, 0.611, 0.522, 0.476, 0.443, 0.395, 0.382, 0.379, 0.359, 0.341, 0.314,
+            0.330, 0.326, 0.326, 0.330, 0.337, 0.328, 0.323, 0.334, 0.336, 0.328, 0.337, 0.332,
+            0.343, 0.340, 0.350, 0.341, 0.353, 0.454, 0.571, 0.562, 0.643, 0.643, 0.723, 0.737,
+            0.831, 0.861, 0.939, 0.972, 1.051, 1.125, 1.181, 1.206, 1.287, 1.347, 1.420, 1.493,
+            1.523, 1.629, 1.669, 1.752, 1.783, 1.864, 1.902, 1.945, 2.004, 2.043, 2.070, 2.090,
+            2.100, 2.103, 2.065, 2.036,
+        ],
+        [
+            1.176, 0.852, 0.688, 0.638, 0.545, 0.507, 0.468, 0.442, 0.420, 0.415, 0.413, 0.406,
+            0.399, 0.382, 0.383, 0.375, 0.366, 0.376, 0.398, 0.394, 0.379, 0.394, 0.385, 0.391,
+            0.381, 0.402, 0.402, 0.400, 0.398, 0.511, 0.662, 0.663, 0.742, 0.746, 0.848, 0.857,
+            0.964, 0.998, 1.063, 1.106, 1.182, 1.257, 1.323, 1.374, 1.495, 1.531, 1.619, 1.709,
+            1.771, 1.849, 1.924, 2.014, 2.079, 2.158, 2.220, 2.266, 2.321, 2.357, 2.399, 2.404,
+            2.428, 2.392, 2.403, 2.361,
+        ],
+    ];
+
+    fn window(sample: impl Fn(usize) -> [f32; 2]) -> SpectrumSnapshot {
+        let pcm: Vec<f32> = (0..WINDOW).flat_map(sample).collect();
+        SpectrumAnalyzer::new(1)
+            .push(&pcm, Instant::now())
+            .unwrap()
+            .unwrap()
+    }
+    /// A sine of `amplitude` centred on FFT bin `bin`.
+    fn sine(amplitude: f32, bin: usize, i: usize) -> f32 {
+        amplitude * (2. * PI * ((bin * i) % WINDOW) as f32 / WINDOW as f32).sin()
+    }
+    /// The mean response to deterministic pink noise (power density 1/f, RMS 0.1).
+    fn pink_response() -> [f32; 64] {
+        const WINDOWS: usize = 256;
+        let length = WINDOW * WINDOWS;
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut noise = vec![Complex::default(); length];
+        // From 10 Hz up, so that nothing below the first band leaks into it.
+        let audible = noise.iter_mut().enumerate().take(length / 2);
+        for (k, value) in audible.skip(WINDOWS / 2) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let phase = 2. * PI * (state >> 40) as f32 / (1_u64 << 24) as f32;
+            *value = Complex::from_polar((k as f32).sqrt().recip(), phase);
         }
-        let tone = analyzer.push(&samples, now).unwrap().unwrap();
-        let left = 33;
-        let right = 46;
-        let edges = band_edges();
-        assert!((edges[0] - 20.).abs() < 0.001);
-        assert!((edges[64] - 20_000.).abs() < 0.1);
-        assert!(edges[33] < 750. && edges[34] > 750.);
-        assert!(edges[46] < 3000. && edges[47] > 3000.);
-        assert!((tone.left[left] - 0.5).abs() < 0.001);
-        assert!((tone.right[right] - 0.25).abs() < 0.001);
-        assert!((tone.rms[0] - 0.5 / 2_f32.sqrt()).abs() < 0.001);
-        assert!(tone.left[right] < 0.001 && tone.right[left] < 0.001);
-        assert_eq!(tone.stereo_bands()[64 + right], tone.right[right]);
+        FftPlanner::new()
+            .plan_fft_inverse(length)
+            .process(&mut noise);
+        let rms = (noise.iter().map(|v| v.re * v.re).sum::<f32>() / length as f32).sqrt();
+        let mut analyzer = SpectrumAnalyzer::new(1);
+        let mut mean = [0.; 64];
+        for part in noise.chunks(WINDOW) {
+            let pcm: Vec<f32> = part.iter().flat_map(|v| [v.re * 0.1 / rms; 2]).collect();
+            let snapshot = analyzer.push(&pcm, Instant::now()).unwrap().unwrap();
+            for (mean, level) in mean.iter_mut().zip(snapshot.left) {
+                *mean += level / WINDOWS as f32;
+            }
+        }
+        mean
+    }
+
+    #[test]
+    fn pink_noise_response_has_the_shape_measured_on_wallpaper_engine() {
+        let response = pink_response();
+        for measured in MEASURED {
+            let scale = response.iter().sum::<f32>() / measured.iter().sum::<f32>();
+            for (band, (level, measured)) in response.iter().zip(measured).enumerate() {
+                let ratio = level / (measured * scale);
+                assert!((0.85..=1.15).contains(&ratio), "band {band}: {ratio}");
+            }
+        }
+    }
+    #[test]
+    fn every_frequency_reaches_exactly_the_bands_that_hold_it() {
+        assert!(
+            BAND_EDGES
+                .array_windows()
+                .all(|[low, high]| high - low > 0.9),
+            "every band is about a bin or wider"
+        );
+        for bin in 1..=857 {
+            let tone = window(|i| [sine(0.25, bin, i); 2]);
+            let expected = band_of(bin as f32 * BIN_HZ).expect("within the bands");
+            assert!(tone.left[expected] > 0.12, "bin {bin}: {:?}", tone.left);
+            // The Hann window spreads a centred tone over three bins.
+            for (band, level) in tone.left.iter().enumerate() {
+                let near =
+                    BAND_EDGES[band] < bin as f32 + 1. && BAND_EDGES[band + 1] > bin as f32 - 2.;
+                assert!(near || *level < 0.001, "bin {bin} in band {band}: {level}");
+            }
+        }
+        assert_eq!(band_of(5.), None);
+        assert_eq!(band_of(21_000.), None);
+        assert_eq!(band_of(60.), Some(2));
+        assert_eq!(band_of(1000.), Some(30));
+    }
+    #[test]
+    fn levels_are_linear_from_silence_to_one() {
+        assert_eq!(window(|_| [0.; 2]).stereo_bands(), [0.; 128]);
+        // Bin 3 fills almost a band alone, bin 750 lies inside a wide one with
+        // both halves that the Hann window gives its neighbours.
+        for (bin, factor) in [(3, 0.98 + 0.5 * 0.02), (770, 2.)] {
+            let band = band_of(bin as f32 * BIN_HZ).unwrap();
+            for amplitude in [0.01, 0.1, 0.4] {
+                let level = window(|i| [sine(amplitude, bin, i); 2]).left[band];
+                assert!(
+                    (level - amplitude * factor).abs() < 0.03 * amplitude,
+                    "bin {bin} at {amplitude}: {level}"
+                );
+            }
+        }
+        // As loud as samples go: a full-scale square wave.
+        let loud = window(|i| [if i % 64 < 32 { 1. } else { -1. }; 2]);
+        assert!(loud.left.iter().all(|level| (0. ..=1.).contains(level)));
+        assert_eq!(loud.left[band_of(750.).unwrap()], 1.);
+    }
+    #[test]
+    fn channels_are_separate_and_mono_fills_both() {
+        let stereo = window(|i| [sine(0.5, 32, i), sine(0.25, 128, i)]);
+        let (low, high) = (band_of(750.).unwrap(), band_of(3000.).unwrap());
+        assert!(stereo.left[low] > 0.5 && stereo.right[high] > 0.45);
+        assert!(stereo.left[high] < 0.001 && stereo.right[low] < 0.001);
+        assert_eq!(stereo.stereo_bands()[64 + high], stereo.right[high]);
+        assert!((stereo.rms[0] - 0.5 / 2_f32.sqrt()).abs() < 0.001);
+        let mono = window(|i| [sine(0.5, 32, i); 2]);
+        assert_eq!(mono.left, mono.right);
+        assert_eq!(mono.left, stereo.left);
+    }
+    #[test]
+    fn old_window_goes_stale() {
+        let now = Instant::now();
+        let pcm: Vec<f32> = (0..WINDOW).flat_map(|i| [sine(0.5, 32, i); 2]).collect();
+        let tone = SpectrumAnalyzer::new(7).push(&pcm, now).unwrap().unwrap();
         let stale = tone.at(now + Duration::from_millis(501));
         assert_eq!(stale.state, SpectrumState::Stale);
         assert_eq!(stale.left, [0.; 64]);
