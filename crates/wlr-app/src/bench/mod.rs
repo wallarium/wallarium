@@ -173,14 +173,6 @@ mod tests {
         .expect("bench cell")
     }
 
-    fn cell_with(
-        outputs: Vec<OutputArg>,
-        window: Duration,
-        hotplug: Option<usize>,
-    ) -> super::matrix::Metrics {
-        super::matrix::metrics(&[run_cell(outputs, window, hotplug)])
-    }
-
     fn output(hz: u32, cap: u32, delay_ms: u64) -> OutputArg {
         OutputArg { hz, cap, delay_ms }
     }
@@ -440,24 +432,22 @@ mod tests {
     fn an_output_joins_and_leaves_without_restarting_the_source() {
         // At 60:60 there is no multi-refresh floor to reduce the solo rate.
         // The joining 144 Hz output uses the exact-cap grid.
-        let hotplug = cell_with(
+        let cell = run_cell(
             vec![output(60, 60, 0), output(144, 60, 0)],
             Duration::from_secs(3),
             Some(1),
         );
-        let [before, during, after] =
-            ["seg0", "seg1", "seg2"].map(|segment| get(&hotplug, &format!("fps_out60_{segment}")));
-        assert!(before >= 58.0, "the first output runs alone: {before}");
-        assert!(
-            during >= before * 0.97 && after >= before * 0.97,
-            "the first output keeps its rate: {before} {during} {after}"
-        );
+        let paces = &cell["segment_paces"];
+        for (segment, label) in ["runs alone", "keeps its rate", "keeps it after"]
+            .into_iter()
+            .enumerate()
+        {
+            let label = format!("the first output {label}");
+            assert_paces(&paces[segment][0], 58.2, &label);
+        }
+        assert_paces(&paces[1][1], 40.0, "the joined output presents");
+        let hotplug = super::matrix::metrics(&[cell]);
         assert_eq!(get(&hotplug, "fps_out144_seg0"), 0.0, "not joined yet");
-        assert!(
-            get(&hotplug, "fps_out144_seg1") >= 40.0,
-            "the joined output presents: {}",
-            get(&hotplug, "fps_out144_seg1")
-        );
         assert!(
             get(&hotplug, "fps_out144_seg2") <= 2.0,
             "the output left: {}",

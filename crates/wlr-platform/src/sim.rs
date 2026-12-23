@@ -537,6 +537,7 @@ where
                     schedule = Schedule::new(now, options.max_fps).without_presentation_feedback();
                     apply_rate(&mut schedule, &options, refresh_mhz, None);
                     callback_at = None;
+                    latch = None;
                     meter = crate::frame_stats::FrameMeter::new(crate::FrameSource::Commit);
                 }
                 options.hold.confirm();
