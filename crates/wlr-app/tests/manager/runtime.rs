@@ -719,14 +719,12 @@ fn stop_phase_at(phases: &[Value], phase: &str) -> Duration {
     Duration::from_millis(line["elapsed_ms"].as_u64().unwrap())
 }
 
-/// An escalated stop took no more than the manager's own limits for its waits,
-/// and its reap ended because the processes had, not at its limit. The durable
-/// save is not counted: it lasts as long as the disk needs.
-pub(super) fn assert_escalated_stop_within_its_limits(phases: &[Value]) {
-    let limits = SHUTDOWN_GRACE
-        + ESCALATION_REAP
-        + AudioOutput::DROP_JOIN_BOUND
-        + crate::thread_stop::OBSERVER_CLOSE_BOUND;
+/// An escalated stop took no more than the grace, the reap and `releases`, the
+/// limits of the releases the test makes run out, and its reap ended because the
+/// processes had, not at its limit. The durable save is not counted: it lasts as
+/// long as the disk needs.
+pub(super) fn assert_escalated_stop_within_its_limits(phases: &[Value], releases: Duration) {
+    let limits = SHUTDOWN_GRACE + ESCALATION_REAP + releases;
     let waited = stop_phase_at(phases, "observers-closed");
     assert!(waited < limits, "{waited:?}: {phases:?}");
     let reap = stop_phase_at(phases, "reap-end") - stop_phase_at(phases, "escalated");
@@ -848,7 +846,7 @@ fn hung_worker_is_killed_and_manager_terminates_within_bound() {
     assert_eq!(saved["runtime_active"], true);
 
     let phases = take_stop_phases();
-    assert_escalated_stop_within_its_limits(&phases);
+    assert_escalated_stop_within_its_limits(&phases, Duration::ZERO);
     let names: Vec<_> = phases
         .iter()
         .map(|line| line["phase"].as_str().unwrap())
@@ -912,7 +910,7 @@ fn escalation_detaches_two_stuck_controller_audio_slots_within_the_stop_bound() 
     );
     assert!(fixture.server.audio.is_empty());
     let phases = take_stop_phases();
-    assert_escalated_stop_within_its_limits(&phases);
+    assert_escalated_stop_within_its_limits(&phases, AudioOutput::DROP_JOIN_BOUND);
     let release = phases
         .iter()
         .find(|line| line["phase"] == "audio-released")

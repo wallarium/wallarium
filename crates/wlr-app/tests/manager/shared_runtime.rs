@@ -2776,7 +2776,7 @@ fn shared_execstop_quiesce_hung_group_root_is_killed_within_bound() {
         .to_string();
     let elapsed = began.elapsed();
     assert!(elapsed >= SHUTDOWN_GRACE, "{elapsed:?}");
-    assert_escalated_stop_within_its_limits(&take_stop_phases());
+    assert_escalated_stop_within_its_limits(&take_stop_phases(), Duration::ZERO);
     assert!(error.contains("forced manager exit"), "{error}");
     assert!(
         error.contains("all owned processes reaped: true"),
@@ -2862,7 +2862,7 @@ fn shared_execstop_quiesce_three_hung_roots_with_full_sockets_are_killed_within_
     let elapsed = began.elapsed();
     drop(peers);
     assert!(elapsed >= SHUTDOWN_GRACE, "{elapsed:?}");
-    assert_escalated_stop_within_its_limits(&take_stop_phases());
+    assert_escalated_stop_within_its_limits(&take_stop_phases(), Duration::ZERO);
     assert!(error.contains("forced manager exit"), "{error}");
     assert!(
         error.contains("all owned processes reaped: true"),

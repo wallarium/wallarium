@@ -4693,12 +4693,21 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        let started = Instant::now();
+        // At least 500 ms of sound within 800 ms. A busy machine may render some of it
+        // slower than real time: it has to keep the pace once.
+        const WINDOW: Duration = Duration::from_millis(800);
+        let mut started = Instant::now();
         let mut frames = 0u64;
         let mut expected_sequence = None;
-        // A busy machine may render the sound slower than real time.
-        while started.elapsed() < Duration::from_millis(800) || frames < 24000 {
-            assert!(Instant::now() < until, "PCM stopped at {frames} frames");
+        loop {
+            if started.elapsed() >= WINDOW {
+                if frames >= 24000 {
+                    break;
+                }
+                assert!(Instant::now() < until, "PCM keeps no pace: {frames} frames");
+                started = Instant::now();
+                frames = 0;
+            }
             // Intentionally NO poll_audio/poll_inner/output.read: stdout remains unread.
             session.instance.drain_errors().expect("diagnostics");
             session
