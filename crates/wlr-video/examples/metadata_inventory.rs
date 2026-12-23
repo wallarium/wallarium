@@ -13,7 +13,9 @@ fn kind(error: &VideoError) -> &'static str {
         VideoError::Unsupported(_) => "unsupported",
         VideoError::Protocol(_) => "protocol",
         VideoError::Timeout(_) => "timeout",
-        VideoError::Unreadable(_) | VideoError::Backend(_, _) => "backend",
+        VideoError::Unreadable(_) | VideoError::Undecodable(_) | VideoError::Backend(_, _) => {
+            "backend"
+        }
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {

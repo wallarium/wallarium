@@ -188,7 +188,7 @@ impl SceneProducer {
             .map_err(|error| Cleanup::of_preparation(&error))?;
         let mut sounds = match sound
             .map(|(options, group)| {
-                let cancel = wlr_video::PrepareCancel::new();
+                let cancel = wlr_video::PrepareCancel::stopped_by(stop.shared_flag());
                 crate::scene_audio::SceneSounds::new(scene, options, group, cancel)
             })
             .transpose()
@@ -208,7 +208,7 @@ impl SceneProducer {
         let started = crate::scene_video::SceneVideos::open(
             scene,
             &renderer,
-            wlr_video::PrepareCancel::new(),
+            wlr_video::PrepareCancel::stopped_by(stop.shared_flag()),
         )
         .and_then(|mut videos| match scripts.launch(scene, management, stop) {
             Ok(scripts) => Ok((videos, scripts)),

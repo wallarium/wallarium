@@ -2,6 +2,7 @@
 use crate::{
     AudioDecoder, AudioPoll, AudioSource, VideoError,
     audio::LoopStandby,
+    prepare::PrepareStage,
     recovery::{RecoveringPlayback, RecoveryStep},
 };
 use std::{
@@ -371,10 +372,11 @@ impl Sound {
         self.decoder.seek_to_source(source)?;
         let mut end = None;
         loop {
-            control.check()?;
+            control.check(PrepareStage::Sound)?;
             match self.decoder.poll_block()? {
                 AudioPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
                 AudioPoll::Block(block) => {
+                    control.progress();
                     end = Some(
                         i128::from(block.source_pts_ns)
                             + (block.samples.len() as i128 / 2) * 1_000_000_000 / 48000,
@@ -1309,7 +1311,7 @@ impl SceneSoundSession {
         let validate = || -> Result<(), SceneSoundError> {
             control
                 .check_stage(
-                    "scene-validation",
+                    PrepareStage::Sound,
                     validation_started,
                     format_args!("owner=none"),
                 )
@@ -1325,7 +1327,7 @@ impl SceneSoundSession {
             for (index, input) in inputs.iter().enumerate() {
                 control
                     .check_stage(
-                        "scene-validation",
+                        PrepareStage::Sound,
                         validation_started,
                         format_args!("owner=none source_index={index}"),
                     )
@@ -1373,7 +1375,7 @@ impl SceneSoundSession {
         for (index, input) in inputs.into_iter().enumerate() {
             let source_started = Instant::now();
             if let Err(error) = control.check_stage(
-                "scene-source-admission",
+                PrepareStage::Sound,
                 source_started,
                 format_args!(
                     "owner=prepared source_index={index} decoders={}",
@@ -1432,7 +1434,7 @@ impl SceneSoundSession {
                 .last()
                 .expect("current source")
                 .decoder
-                .check_preparation(control, "scene-source-complete", source_started)
+                .check_preparation(control, PrepareStage::Sound, source_started)
             {
                 return Err(prepared.into_failure(promote_source_error(index, error)));
             }

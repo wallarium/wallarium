@@ -65,6 +65,7 @@ fn audio_return_retryable(error: &VideoAudioError) -> bool {
             VideoError::Timeout(_)
                 | VideoError::Backend(..)
                 | VideoError::Unreadable(_)
+                | VideoError::Undecodable(_)
                 | VideoError::Io(_)
         ) | VideoAudioError::Audio(
             AudioError::Backend(_) | AudioError::Timeout(_) | AudioError::Io(_)
@@ -392,7 +393,7 @@ impl VideoAudioSession {
     pub fn prepare(input: File) -> Result<Option<PreparedVideoAudio>, VideoAudioError> {
         Self::prepare_cancellable(input, &crate::PrepareCancel::new())
     }
-    /// Prepare using one shared five-second deadline and cancellation owner.
+    /// Prepare within one shared budget and cancellation owner.
     /// # Errors
     /// Cancellation/timeout/source failure; partial owners are explicitly retired first.
     pub fn prepare_cancellable(
@@ -428,7 +429,7 @@ impl VideoAudioSession {
         output: VideoOutput,
         policy: VideoDecodePolicy,
     ) -> Result<Option<PreparedVideoAudio>, VideoAudioError> {
-        control.check()?;
+        control.check(crate::PrepareStage::Probe)?;
         let AudioSource::Decoder(audio) =
             AudioDecoder::open_cancellable(input.try_clone().map_err(VideoError::from)?, control)
                 .map_err(promote_source_error)?
