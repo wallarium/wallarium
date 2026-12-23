@@ -2012,11 +2012,20 @@ msgstr "Plasma не показала тип обоев «Wallarium», поэто
 msgid "The previous wallpaper types could not be returned. Choose one in Plasma: right-click the desktop, “Desktop and Wallpaper”."
 msgstr "Не удалось вернуть прежние типы обоев. Выберите тип в самой Plasma: правый щелчок по столу, «Настроить рабочий стол и обои»."
 
-msgid "The icons are above the wallpaper on every Plasma desktop."
-msgstr "Значки видны поверх обоев на всех рабочих столах Plasma."
+msgid "The desktop icons are above the wallpaper."
+msgstr "Значки рабочего стола видны поверх обоев."
 
-msgid "The icons are above the wallpaper on {} of {} Plasma desktops."
-msgstr "Значки видны поверх обоев на рабочих столах Plasma: {} из {}."
+msgid "The wallpaper type “Wallarium” is on {} of {} Plasma desktops."
+msgstr "Тип обоев «Wallarium» стоит на рабочих столах Plasma: {} из {}."
+
+msgid "Plasma is changing its desktops; this can take up to 15 seconds."
+msgstr "Plasma меняет рабочие столы; это может занять до 15 секунд."
+
+msgid "Plasma shows its own wallpapers."
+msgstr "Plasma показывает свои обои."
+
+msgid "The wallpaper service did not put the wallpaper under the icons, so the previous types are back."
+msgstr "Служба обоев не поставила обои под значки, поэтому прежние типы возвращены."
 
 msgid "The wallpaper covers the desktop icons."
 msgstr "Обои закрывают значки рабочего стола."

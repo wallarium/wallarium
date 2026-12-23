@@ -8,14 +8,14 @@ import { Button, Callout } from "widgets.slint";
 export global PlasmaBackend {
     // plasmashell runs in this session (Wayland).
     in property <bool> available: false;
+    // What the service sees on the monitors with a wallpaper: 0 no service,
+    // 1 no wallpaper there, 2 it covers the icons, 3 the icons are above it.
+    in property <int> icons: 0;
     // Its desktops, one per monitor and activity, and those with our type.
     in property <int> desktops: 0;
     in property <int> ours: 0;
     // 0 idle, 1 switching on (until the service confirms), 2 going back.
     in property <int> busy: 0;
-    // Why it cannot be switched on now: 0 it can, 1 no service, 2 no wallpaper
-    // on any monitor.
-    in property <int> block: 1;
     // wlr_gui::plasma::Refusal::code of the last try; 0 none.
     in property <int> refusal: 0;
     in property <string> refusal-detail;
@@ -30,6 +30,7 @@ export global PlasmaBackend {
         if code == 2 { return @tr("Plasma did not answer. Nothing was changed."); }
         if code == 3 { return @tr("Plasma refused the change. Its desktop settings may be locked."); }
         if code == 4 { return @tr("Plasma did not show the wallpaper type “Wallarium”, so the previous types are back. Log out and in again, then try once more."); }
+        if code == 6 { return @tr("The wallpaper service did not put the wallpaper under the icons, so the previous types are back."); }
         if code == 5 { return @tr("The previous wallpaper types could not be returned. Choose one in Plasma: right-click the desktop, “Desktop and Wallpaper”."); }
         return "";
     }
@@ -41,9 +42,11 @@ export component PlasmaSection inherits VerticalLayout {
     spacing: 12px;
     init => { PlasmaBackend.query(); }
     Text {
-        text: root.all ? @tr("The icons are above the wallpaper on every Plasma desktop.")
-            : root.any ? @tr("The icons are above the wallpaper on {} of {} Plasma desktops.", PlasmaBackend.ours, PlasmaBackend.desktops)
-            : @tr("The wallpaper covers the desktop icons.");
+        text: PlasmaBackend.busy == 1 ? @tr("Plasma is changing its desktops; this can take up to 15 seconds.")
+            : PlasmaBackend.icons == 3 ? @tr("The desktop icons are above the wallpaper.")
+            : PlasmaBackend.icons == 2 ? @tr("The wallpaper covers the desktop icons.")
+            : root.any ? @tr("The wallpaper type “Wallarium” is on {} of {} Plasma desktops.", PlasmaBackend.ours, PlasmaBackend.desktops)
+            : @tr("Plasma shows its own wallpapers.");
         color: Theme.text;
         font-size: Theme.font-m;
         wrap: word-wrap;
@@ -57,14 +60,14 @@ export component PlasmaSection inherits VerticalLayout {
     HorizontalLayout {
         spacing: 8px;
         alignment: start;
-        if !root.all: Button {
+        if !root.all || PlasmaBackend.busy == 1: Button {
             text: PlasmaBackend.busy == 1 ? @tr("Switching on…") : @tr("Show desktop icons above the wallpaper");
             alt-text: PlasmaBackend.busy == 1 ? @tr("Show desktop icons above the wallpaper") : @tr("Switching on…");
             variant: 0;
             busy: PlasmaBackend.busy == 1;
             has-icon: true;
             icon: @image-url("icons/grid.svg");
-            enabled: PlasmaBackend.busy == 0 && PlasmaBackend.block == 0;
+            enabled: PlasmaBackend.busy == 0 && PlasmaBackend.icons >= 2;
             clicked => { PlasmaBackend.enable(); }
         }
         if root.any && PlasmaBackend.busy != 1: Button {
@@ -79,10 +82,10 @@ export component PlasmaSection inherits VerticalLayout {
     }
     VerticalLayout {
         Reveal {
-            shown: !root.all && PlasmaBackend.busy == 0 && PlasmaBackend.block != 0;
+            shown: !root.all && PlasmaBackend.icons < 2;
             slide: 0px;
             Text {
-                text: PlasmaBackend.block == 1
+                text: PlasmaBackend.icons == 0
                     ? @tr("The wallpaper service is not running: start it first.")
                     : @tr("No Plasma desktop has a wallpaper behind it yet: put one on a monitor first, or the desktop would be black.");
                 color: Theme.muted;
@@ -92,7 +95,7 @@ export component PlasmaSection inherits VerticalLayout {
         }
         Reveal {
             shown: PlasmaBackend.refusal != 0;
-            top-gap: PlasmaBackend.block != 0 ? 10px : 0px;
+            top-gap: PlasmaBackend.icons < 2 ? 10px : 0px;
             Callout {
                 tone: 2;
                 title: @tr("The desktop icons were not switched");

@@ -25,13 +25,25 @@ WallpaperItem {
     // nothing below, what that type leaves unpainted is black either way.
     onDesktopViewChanged: {
         const view = desktopView;
-        if (!view || view.color.a === 0) {
+        if (!view) {
             return;
         }
-        view.color = "transparent";
-        if (view.visible) {
-            view.close();
-            view.visible = true;
+        if (view.color.a !== 0) {
+            view.color = "transparent";
+            if (view.visible) {
+                view.close();
+                view.visible = true;
+            }
+        }
+        answer();
+    }
+
+    // Wallarium's settings switch desktops to this type and have to know that
+    // it really came: Plasma takes the name of a type it cannot load, too.
+    function answer() {
+        if (configuration.Attempt && configuration.Shown !== configuration.Attempt) {
+            configuration.Shown = configuration.Attempt;
+            configuration.writeConfig();
         }
     }
 

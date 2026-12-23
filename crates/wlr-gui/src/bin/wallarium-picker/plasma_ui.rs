@@ -1,258 +1,160 @@
-//! "Desktop icons in KDE Plasma" in settings (`ui/plasma.slint`,
-//! [`wlr_gui::plasma`]). Plasma is asked off the UI thread, one question at a
-//! time. A switch counts only once the service reports the icons above the
-//! wallpaper; if it does not in [`CONFIRM`], the desktops get their previous
-//! types back.
+//! "Desktop icons in KDE Plasma" in settings (`ui/plasma.slint`): carries out
+//! what [`wlr_gui::plasma::Switch`] decides. Plasma is asked on one thread, one
+//! step after another; the thread and the clocks end with the window.
 
-use std::{cell::RefCell, time::Duration};
+use std::{cell::RefCell, sync::mpsc};
 
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use wlr_control::protocol::Status;
-use wlr_gui::plasma::{self, Desktops, Icons, Refusal};
+use wlr_gui::plasma::{self, Happened, Icons, Step, Switch};
 
 use crate::{AppWindow, PlasmaBackend};
 
-/// Longest wait for the service to see the type on the desktops: Plasma loads
-/// it and maps its windows anew, then the service asks and orders them.
-const CONFIRM: Duration = Duration::from_secs(15);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    /// Plasma was told; the service has not seen the type yet.
-    Confirming {
-        attempt: String,
-    },
-    /// Plasma is working on it.
-    Asked {
-        busy: i32,
-    },
-}
-
-struct Switch {
+struct Runner {
     window: Weak<AppWindow>,
-    phase: Phase,
-    /// `None` without the service.
-    icons: Option<Icons>,
+    switch: Switch,
+    /// Attempts of this process, to name the next.
     attempts: u32,
-    deadline: Timer,
+    plasma: mpsc::Sender<Step>,
+    clock: Timer,
+    look: Timer,
 }
 
 thread_local! {
     // UI thread only; set when Plasma is in the session.
-    static SWITCH: RefCell<Option<Switch>> = const { RefCell::new(None) };
+    static RUNNER: RefCell<Option<Runner>> = const { RefCell::new(None) };
+    // The service can be known before Plasma answers that it is there.
     static ICONS: RefCell<Option<Icons>> = const { RefCell::new(None) };
 }
 
-/// Looks for Plasma once and wires the section.
+/// Looks for Plasma once and wires the section. An attempt that an earlier
+/// window left open is found by the first count and goes on.
 pub fn install(window: &AppWindow) {
     // The type and the order of the two windows are for Plasma on Wayland.
     if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|name| name.is_empty()) {
         return;
     }
     let weak = window.as_weak();
-    ask(
-        || plasma::is_present().unwrap_or(false),
-        move |present| {
-            if let Some(window) = weak.upgrade().filter(|_| present) {
-                attach(&window);
+    let (plasma, steps) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("plasma".into())
+        .spawn(move || {
+            if !plasma::is_present().unwrap_or(false) {
+                return;
             }
-        },
-    );
+            let _ = weak.upgrade_in_event_loop(move |window| attach(&window, plasma));
+            for step in steps {
+                if let Some(happened) = carry_out(step) {
+                    let _ = slint::invoke_from_event_loop(move || on(happened));
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("wallarium-picker: Plasma was not asked: {error}");
+    }
 }
 
-fn attach(window: &AppWindow) {
-    SWITCH.set(Some(Switch {
+fn attach(window: &AppWindow, plasma: mpsc::Sender<Step>) {
+    RUNNER.set(Some(Runner {
         window: window.as_weak(),
-        phase: Phase::Idle,
-        icons: ICONS.with_borrow(|icons| *icons),
+        switch: Switch::default(),
         attempts: 0,
-        deadline: Timer::default(),
+        plasma,
+        clock: Timer::default(),
+        look: Timer::default(),
     }));
     let ui = window.global::<PlasmaBackend>();
-    ui.on_enable(enable);
-    ui.on_restore(restore);
-    ui.on_query(query);
+    ui.on_enable(|| on(Happened::EnablePressed));
+    ui.on_restore(|| on(Happened::RestorePressed));
+    ui.on_query(|| {
+        with(|runner| runner.plasma.send(Step::Count));
+    });
     ui.set_available(true);
-    show();
-    query();
+    on(Happened::Status(ICONS.with_borrow(|icons| *icons)));
+    with(|runner| runner.plasma.send(Step::Count));
 }
 
 /// The service's status changed; `None`: it is not there.
 pub fn status(status: Option<&Status>) {
     let icons = status.map(Icons::of);
-    ICONS.set(icons);
-    let confirmed = with(|switch| {
-        switch.icons = icons;
-        let done = icons == Some(Icons::Shown) && matches!(switch.phase, Phase::Confirming { .. });
-        if done {
-            switch.deadline.stop();
-            switch.phase = Phase::Idle;
-        }
-        done
-    });
-    show();
-    if confirmed == Some(true) {
-        query();
+    if ICONS.replace(icons) != icons {
+        on(Happened::Status(icons));
     }
 }
 
-fn enable() {
-    let Some(attempt) = start(1, |switch| {
-        switch.attempts += 1;
-        format!("{}-{}", std::process::id(), switch.attempts)
-    }) else {
-        return;
+/// A step that goes to Plasma, on the thread for it.
+fn carry_out(step: Step) -> Option<Happened> {
+    let quiet = |what: &str, result: Result<(), plasma::Refusal>| {
+        if let Err(refusal) = result {
+            eprintln!("wallarium-picker: Plasma: {what}: {}", refusal.detail());
+        }
+        None
     };
-    let token = attempt.clone();
-    ask(
-        move || plasma::enable(&token),
-        move |result| match result {
-            Err(refusal) => finish(Some(refusal)),
-            Ok(()) => {
-                with(|switch| {
-                    switch.phase = Phase::Confirming { attempt };
-                    switch
-                        .deadline
-                        .start(TimerMode::SingleShot, CONFIRM, take_back);
-                });
-                // The service may have been quicker than Plasma's answer.
-                let icons = ICONS.with_borrow(|icons| *icons);
-                if icons == Some(Icons::Shown) {
-                    with(|switch| switch.deadline.stop());
-                    finish(None);
+    match step {
+        Step::Count => Some(Happened::Counted(plasma::count())),
+        Step::Enable { attempt } => Some(Happened::Enabled(plasma::enable(&attempt))),
+        Step::Look { attempt } => Some(Happened::Looked(plasma::look(&attempt))),
+        Step::Restore { attempt } => Some(Happened::Restored(plasma::restore(attempt.as_deref()))),
+        // Left open, it is found and confirmed again at the next start.
+        Step::Settle { attempt } => quiet("closing the switch", plasma::settle(&attempt)),
+        Step::AskService => quiet("telling the service", plasma::ask_service()),
+        Step::Wait | Step::StartClock | Step::StopClock => None,
+    }
+}
+
+fn on(happened: Happened) {
+    with(|runner| {
+        let attempts = &mut runner.attempts;
+        let steps = runner.switch.on(happened, || {
+            *attempts += 1;
+            format!("{}-{attempts}", std::process::id())
+        });
+        for step in steps {
+            match step {
+                Step::Wait => {
+                    runner
+                        .look
+                        .start(TimerMode::SingleShot, plasma::LOOK_AGAIN, || {
+                            on(Happened::LookAgain);
+                        });
+                }
+                Step::StartClock => {
+                    runner
+                        .clock
+                        .start(TimerMode::SingleShot, plasma::CONFIRM, || {
+                            on(Happened::TimeIsUp);
+                        });
+                }
+                Step::StopClock => runner.clock.stop(),
+                step => {
+                    let _ = runner.plasma.send(step);
                 }
             }
-        },
-    );
-}
-
-/// Nobody saw the type on the desktops in time.
-fn take_back() {
-    let Some(Some(attempt)) = with(|switch| {
-        let Phase::Confirming { attempt } = &switch.phase else {
-            return None;
-        };
-        let attempt = attempt.clone();
-        switch.phase = Phase::Asked { busy: 1 };
-        Some(attempt)
-    }) else {
-        return;
-    };
-    ask(
-        move || plasma::restore(Some(&attempt)),
-        |result| {
-            finish(Some(match result {
-                Ok(()) => Refusal::NotShown,
-                Err(failed) => Refusal::NotRestored(failed.detail().to_owned()),
-            }));
-        },
-    );
-}
-
-fn restore() {
-    if start(2, |_| ()).is_none() {
-        return;
-    }
-    ask(
-        || plasma::restore(None),
-        |result| {
-            finish(
-                result
-                    .err()
-                    .map(|failed| Refusal::NotRestored(failed.detail().to_owned())),
-            );
-        },
-    );
-}
-
-fn query() {
-    ask(plasma::count, |desktops| match desktops {
-        Ok(desktops) => count(desktops),
-        Err(refusal) => eprintln!("wallarium-picker: Plasma's desktops: {}", refusal.detail()),
+        }
+        if let Some(window) = runner.window.upgrade() {
+            show(&window.global::<PlasmaBackend>(), &runner.switch);
+        }
     });
 }
 
-fn count(desktops: Desktops) {
-    ui(|ui| {
-        ui.set_desktops(i32::try_from(desktops.total).unwrap_or(i32::MAX));
-        ui.set_ours(i32::try_from(desktops.ours).unwrap_or(i32::MAX));
+fn show(ui: &PlasmaBackend<'_>, switch: &Switch) {
+    let number = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
+    ui.set_icons(match switch.icons() {
+        None => 0,
+        Some(Icons::NoWallpaper) => 1,
+        Some(Icons::Covered) => 2,
+        Some(Icons::Shown) => 3,
     });
+    ui.set_desktops(number(switch.desktops().total));
+    ui.set_ours(number(switch.desktops().ours));
+    ui.set_busy(switch.busy());
+    let (code, detail) = switch
+        .refusal()
+        .map_or((0, ""), |refusal| (refusal.code(), refusal.detail()));
+    ui.set_refusal_detail(detail.into());
+    ui.set_refusal(code);
 }
 
-/// Leaves the idle phase for a request; `None` while another one runs.
-fn start<T>(busy: i32, prepare: impl FnOnce(&mut Switch) -> T) -> Option<T> {
-    let prepared = with(|switch| {
-        (switch.phase == Phase::Idle).then(|| {
-            switch.phase = Phase::Asked { busy };
-            prepare(switch)
-        })
-    })??;
-    ui(|ui| ui.set_refusal(0));
-    show();
-    Some(prepared)
-}
-
-fn finish(refusal: Option<Refusal>) {
-    with(|switch| switch.phase = Phase::Idle);
-    if let Some(refusal) = refusal {
-        eprintln!("wallarium-picker: Plasma's desktop icons: {refusal:?}");
-        ui(|ui| {
-            ui.set_refusal_detail(refusal.detail().into());
-            ui.set_refusal(refusal.code());
-        });
-    }
-    show();
-    query();
-}
-
-fn show() {
-    let Some((busy, block)) = with(|switch| {
-        let busy = match switch.phase {
-            Phase::Idle => 0,
-            Phase::Confirming { .. } => 1,
-            Phase::Asked { busy } => busy,
-        };
-        let block = match switch.icons {
-            None => 1,
-            Some(Icons::NoWallpaper) => 2,
-            Some(Icons::Covered | Icons::Shown) => 0,
-        };
-        (busy, block)
-    }) else {
-        return;
-    };
-    ui(|ui| {
-        ui.set_busy(busy);
-        ui.set_block(block);
-    });
-}
-
-fn with<T>(act: impl FnOnce(&mut Switch) -> T) -> Option<T> {
-    SWITCH.with_borrow_mut(|switch| switch.as_mut().map(act))
-}
-
-fn ui(act: impl FnOnce(&PlasmaBackend<'_>)) {
-    if let Some(window) = with(|switch| switch.window.upgrade()).flatten() {
-        act(&window.global::<PlasmaBackend>());
-    }
-}
-
-/// Runs `question` on its own thread and `answer` with its result on the UI
-/// thread.
-fn ask<T: Send + 'static>(
-    question: impl FnOnce() -> T + Send + 'static,
-    answer: impl FnOnce(T) + Send + 'static,
-) {
-    let spawned = std::thread::Builder::new()
-        .name("plasma".into())
-        .spawn(move || {
-            let result = question();
-            let _ = slint::invoke_from_event_loop(move || answer(result));
-        });
-    if let Err(error) = spawned {
-        eprintln!("wallarium-picker: Plasma was not asked: {error}");
-        with(|switch| switch.phase = Phase::Idle);
-        show();
-    }
+fn with<T>(act: impl FnOnce(&mut Runner) -> T) -> Option<T> {
+    RUNNER.with_borrow_mut(|runner| runner.as_mut().map(act))
 }
