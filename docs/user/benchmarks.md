@@ -1,7 +1,8 @@
 # Benchmarks, 2026-12-23
 
-A cell is the range over two runs, or the median and the range over more. "Over idle" is the increase over the nearest idle
-windows before and after. "n/s": black screen. An increase inside the spread of idle itself is noise.
+Cells with several values read Wallarium / Waywallen / linux-wallpaperengine; the interface table has the first two. A cell
+is the range over two runs, or the median and the range over more. "Over idle" is the increase over the nearest idle windows
+before and after. "n/s": black screen. An increase inside the spread of idle itself is noise.
 
 - **Less work:** linux-wallpaperengine draws both scenes incorrectly. Abstract Landscape keeps one colour, so about 1 % of its pixels
   change between two screenshots instead of nearly all; the Knight clock is tiny and at the bottom. Hexagon New is black.
@@ -16,27 +17,37 @@ windows before and after. "n/s": black screen. An increase inside the spread of 
 
 Idle, 18 windows: system CPU 2.1–8.9 %, compositor CPU 0.1–0.3 %, board 9.1–10.4 W, RAM 6128–6251 MiB, GPU memory 767–768 MiB.
 
+Wallarium: build 1e10f96, evening of 2026-12-23. Waywallen and linux-wallpaperengine: morning of the same day.
+
+The idle above belongs to the Waywallen and linux-wallpaperengine runs. Idle of the Wallarium runs, 19 windows: system CPU 4.3–7.6 %, compositor CPU 0.2–0.4 %, board 8.7–10.7 W, RAM 6098–6334 MiB, GPU memory 1168–1231 MiB.
+
+Compositor CPU of Wallarium in this section is from the morning series (build 605db64): the desktop had changed by the second one, and
+that same build then loaded niri as much as the final one did.
+
+**GPU memory: the idle shifted.** In the evening other open programs held about 400 MiB more of it than in the morning. Each increase is
+counted from its own idle, but treat the comparison of GPU memory as approximate.
+
 ### Abstract Landscape
 
 Runs: 2 / 2 / 2.
 
 | Measure | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
-| Start, empty caches, s | 0.48 | 2.89–2.90 | 0.60–0.84 |
-| Start, warm caches, s | 0.29 | 2.67 | 0.48–0.49 |
-| Board power over idle, W | 6.4–7.6 | 8.8–9.5 | 6.9–7.2 |
+| Start, empty caches, s | 0.49–0.50 | 2.89–2.90 | 0.60–0.84 |
+| Start, warm caches, s | 0.29–0.31 | 2.67 | 0.48–0.49 |
+| Board power over idle, W | 6.2–7.1 | 8.8–9.5 | 6.9–7.2 |
 | GPU load × clock over idle, %·GHz | 12 | 16–18 | 16 |
 | GPU memory over idle, MiB | 220 | 270–284 | 380 |
-| Player CPU, % of a core | 3.2–3.3 | 16.5–16.9 | 28.3–28.8 |
-| System CPU over idle, % | -2–0 | 6–9 | 22–27 |
-| Player memory (PSS), MiB | 142 | 274–275 | 232–233 |
-| System RAM over idle, MiB | 74–95 | 142–158 | 120–124 |
+| Player CPU, % of a core | 3.5–3.7 | 16.5–16.9 | 28.3–28.8 |
+| System CPU over idle, % | 4–38 | 6–9 | 22–27 |
+| Player memory (PSS), MiB | 140 | 274–275 | 232–233 |
+| System RAM over idle, MiB | 80–129 | 142–158 | 120–124 |
 | Compositor CPU, % | 4.2 | 3.5–3.9 | 6.2–6.3 |
 | Compositor CPU over idle, % | 4.0 | 3.3–3.7 | 6.0–6.1 |
-| Frames sent per second | 60.3–60.4 | 60.3 | 59.8 |
-| Frame interval, p99, ms | 19.6–19.7 | 17.9–18.5 | 18.6–18.7 |
-| Different frames per second | 60.0–60.3 | 60.1–60.2 | 59.1–59.3 |
-| Energy per different frame, J | 0.27–0.28 | 0.31 | 0.28 |
+| Frames sent per second | 60.3–60.5 | 60.3 | 59.8 |
+| Frame interval, p99, ms | 19.3–19.4 | 17.9–18.5 | 18.6–18.7 |
+| Different frames per second | 60.2–60.3 | 60.1–60.2 | 59.1–59.3 |
+| Energy per different frame, J | 0.27–0.29 | 0.31 | 0.28 |
 
 ### !!YessirSupra Knight
 
@@ -44,21 +55,21 @@ Runs: 2 / 2 / 2.
 
 | Measure | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
-| Start, empty caches, s | 0.48–0.49 | 2.81 | 0.54 |
-| Start, warm caches, s | 0.30 | 2.70 | 0.46–0.47 |
-| Board power over idle, W | 1.1–2.2 | 5.2–8.0 | 5.1–6.9 |
+| Start, empty caches, s | 0.50–0.52 | 2.81 | 0.54 |
+| Start, warm caches, s | 0.29–0.32 | 2.70 | 0.46–0.47 |
+| Board power over idle, W | 1.6–2.0 | 5.2–8.0 | 5.1–6.9 |
 | GPU load × clock over idle, %·GHz | 8 | 12 | 13 |
 | GPU memory over idle, MiB | 203 | 222 | 352 |
-| Player CPU, % of a core | 2.7–2.9 | 17.4–18.2 | 23.8–24.5 |
-| System CPU over idle, % | 4–5 | 13–14 | 25 |
-| Player memory (PSS), MiB | 145 | 293–294 | 227–228 |
-| System RAM over idle, MiB | 79–96 | 152–191 | 87–127 |
+| Player CPU, % of a core | 2.9–3.1 | 17.4–18.2 | 23.8–24.5 |
+| System CPU over idle, % | 5–7 | 13–14 | 25 |
+| Player memory (PSS), MiB | 144 | 293–294 | 227–228 |
+| System RAM over idle, MiB | 68–83 | 152–191 | 87–127 |
 | Compositor CPU, % | 4.2–4.3 | 3.7–3.9 | 6.3 |
 | Compositor CPU over idle, % | 4.0–4.1 | 3.5–3.7 | 6.1 |
-| Frames sent per second | 60.5 | 60.3 | 59.8–59.9 |
-| Frame interval, p99, ms | 17.5–17.6 | 19.2–19.7 | 18.9–20.3 |
-| Different frames per second | 60.2–60.5 | 60.3 | 59.3–59.4 |
-| Energy per different frame, J | 0.18–0.19 | 0.25–0.29 | 0.25–0.27 |
+| Frames sent per second | 60.6 | 60.3 | 59.8–59.9 |
+| Frame interval, p99, ms | 17.4–17.5 | 19.2–19.7 | 18.9–20.3 |
+| Different frames per second | 60.4–60.6 | 60.3 | 59.3–59.4 |
+| Energy per different frame, J | 0.19–0.20 | 0.25–0.29 | 0.25–0.27 |
 
 ### Animated Forest Snow 4k
 
@@ -66,21 +77,21 @@ Runs: 2 / 2 / 2.
 
 | Measure | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
-| Start, empty caches, s | 0.71–0.72 | 2.66–2.67 | 0.81–0.85 |
-| Start, warm caches, s | 0.62–0.64 | 2.61–2.62 | 0.75–0.76 |
-| Board power over idle, W | 0.6–0.9 | 1.8–1.9 | 10.8–11.6 |
+| Start, empty caches, s | 0.74–0.76 | 2.66–2.67 | 0.81–0.85 |
+| Start, warm caches, s | 0.65–0.66 | 2.61–2.62 | 0.75–0.76 |
+| Board power over idle, W | 1.1–1.4 | 1.8–1.9 | 10.8–11.6 |
 | GPU load × clock over idle, %·GHz | 4 | 5 | 23–24 |
 | GPU memory over idle, MiB | 269 | 286 | 1051 |
-| Player CPU, % of a core | 1.6–1.9 | 2.8–2.9 | 23.0–23.7 |
-| System CPU over idle, % | 1–3 | 2–4 | 23–24 |
-| Player memory (PSS), MiB | 236–242 | 309 | 429–431 |
-| System RAM over idle, MiB | 99–118 | 165–167 | 311–333 |
+| Player CPU, % of a core | 1.8 | 2.8–2.9 | 23.0–23.7 |
+| System CPU over idle, % | 3–4 | 2–4 | 23–24 |
+| Player memory (PSS), MiB | 235 | 309 | 429–431 |
+| System RAM over idle, MiB | 112–122 | 165–167 | 311–333 |
 | Compositor CPU, % | 2.1–2.3 | 2.0 | 6.0–6.5 |
 | Compositor CPU over idle, % | 2.0–2.1 | 1.8–1.9 | 5.8–6.4 |
 | Frames sent per second | 30.3 | 30.2 | 59.6–59.7 |
-| Frame interval, p99, ms | 33.8–34.2 | 34.9–40.5 | 20.5–20.6 |
-| Different frames per second | 29.8–29.9 | 29.7 | 30.6–30.7 |
-| Energy per different frame, J | 0.35–0.36 | 0.39 | 0.67–0.70 |
+| Frame interval, p99, ms | 33.5–34.2 | 34.9–40.5 | 20.5–20.6 |
+| Different frames per second | 29.7–30.1 | 29.7 | 30.6–30.7 |
+| Energy per different frame, J | 0.38–0.39 | 0.39 | 0.67–0.70 |
 
 ### black_clock
 
@@ -88,23 +99,23 @@ Runs: 8 / 8 / 2.
 
 | Measure | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
-| Start, empty caches, s | 1.01 (1.00–1.03) | 3.45 (3.43–3.47) | 0.78–0.84 |
-| Start, warm caches, s | 0.96 (0.94–0.98) | 3.14 (3.13–3.20) | 0.70–0.75 |
-| Board power over idle, W | 4.9 (3.1–12.2) | 10.0 (4.1–11.4) | 16.9–17.1 |
-| GPU load × clock over idle, %·GHz | 10 (8–16) | 11 (6–26) | 37–44 |
-| GPU memory over idle, MiB | 331 (330–394) | 322 (322–322) | 372–393 |
-| Player CPU, % of a core | 18.4 (17.9–18.8) | 21.5 (21.1–22.3) | 49.3–50.3 |
-| System CPU over idle, % | 15 (14–17) | 16 (14–17) | 45–47 |
-| Player memory (PSS), MiB | 634 (633–636) | 703 (676–721) | 733–736 |
-| System RAM over idle, MiB | 344 (326–354) | 420 (391–442) | 601–603 |
+| Start, empty caches, s | 0.88 (0.87–0.94) | 3.45 (3.43–3.47) | 0.78–0.84 |
+| Start, warm caches, s | 0.84 (0.81–0.92) | 3.14 (3.13–3.20) | 0.70–0.75 |
+| Board power over idle, W | 7.3 (4.6–9.0) | 10.0 (4.1–11.4) | 16.9–17.1 |
+| GPU load × clock over idle, %·GHz | 11 (7–15) | 11 (6–26) | 37–44 |
+| GPU memory over idle, MiB | 331 (331–333) | 322 (322–322) | 372–393 |
+| Player CPU, % of a core | 19.2 (18.6–20.7) | 21.5 (21.1–22.3) | 49.3–50.3 |
+| System CPU over idle, % | 18 (16–32) | 16 (14–17) | 45–47 |
+| Player memory (PSS), MiB | 628 (626–629) | 703 (676–721) | 733–736 |
+| System RAM over idle, MiB | 324 (269–335) | 420 (391–442) | 601–603 |
 | Compositor CPU, % | 3.6 (3.3–3.8) | 3.2 (3.1–3.9) | 8.0–8.2 |
 | Compositor CPU over idle, % | 3.4 (3.2–3.6) | 3.1 (2.9–3.6) | 7.8–8.0 |
-| Frames sent per second | 39.8 (39.6–40.1) | 50.1 (49.6–50.9) | 59.5–59.6 |
-| Frame interval, p99, ms | 325.2 (318.4–332.5) | 34.0 (33.8–50.0) | 30.5–31.0 |
-| Different frames per second | 39.0 (38.7–39.3) | 39.3 (36.9–40.1) | 33.9–34.5 |
-| Energy per different frame, J | 0.37 (0.34–0.57) | 0.50 (0.35–0.55) | 0.77–0.79 |
+| Frames sent per second | 39.8 (39.5–40.2) | 50.1 (49.6–50.9) | 59.5–59.6 |
+| Frame interval, p99, ms | 322.0 (311.2–333.2) | 34.0 (33.8–50.0) | 30.5–31.0 |
+| Different frames per second | 39.0 (38.8–39.6) | 39.3 (36.9–40.1) | 33.9–34.5 |
+| Energy per different frame, J | 0.44 (0.36–0.48) | 0.50 (0.35–0.55) | 0.77–0.79 |
 
-Runs without a jump of the card to its top state: wallarium 7/8, 13.9 (13.1–15.1) W board power; waywallen 2/8, 13.6–15.7 W board power; lwpe 0/2, – W board power.
+Runs without a jump of the card to its top state: wallarium 4/8, 15.6 (14.0–16.4) W board power; waywallen 2/8, 13.6–15.7 W board power; lwpe 0/2, – W board power.
 
 ### Hexagon New
 
@@ -112,25 +123,27 @@ Runs: 8 / 8 / 2.
 
 | Measure | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
-| Start, empty caches, s | 2.31 (2.26–2.48) | 4.96 (4.85–5.16) | n/s |
-| Start, warm caches, s | 2.23 (2.15–2.52) | 4.59 (4.25–5.43) | n/s |
-| Board power over idle, W | 44.1 (41.2–49.7) | 46.7 (43.8–50.3) | n/s |
+| Start, empty caches, s | 2.32 (2.11–2.50) | 4.96 (4.85–5.16) | n/s |
+| Start, warm caches, s | 2.29 (2.18–2.49) | 4.59 (4.25–5.43) | n/s |
+| Board power over idle, W | 46.0 (41.3–47.1) | 46.7 (43.8–50.3) | n/s |
 | GPU load × clock over idle, %·GHz | 102 (101–105) | 103 (101–105) | n/s |
-| GPU memory over idle, MiB | 392 (384–400) | 407 (391–407) | n/s |
-| Player CPU, % of a core | 122.3 (120.0–124.6) | 123.9 (123.1–125.6) | n/s |
-| System CPU over idle, % | 129 (122–131) | 123 (120–134) | n/s |
-| Player memory (PSS), MiB | 628 (626–630) | 691 (687–700) | n/s |
-| System RAM over idle, MiB | 308 (297–357) | 408 (377–434) | n/s |
+| GPU memory over idle, MiB | 400 (384–400) | 407 (391–407) | n/s |
+| Player CPU, % of a core | 122.6 (121.6–123.6) | 123.9 (123.1–125.6) | n/s |
+| System CPU over idle, % | 131 (125–136) | 123 (120–134) | n/s |
+| Player memory (PSS), MiB | 619 (618–622) | 691 (687–700) | n/s |
+| System RAM over idle, MiB | 301 (280–351) | 408 (377–434) | n/s |
 | Compositor CPU, % | 6.5 (5.8–7.9) | 6.6 (5.5–7.4) | n/s |
 | Compositor CPU over idle, % | 6.3 (5.5–7.6) | 6.3 (5.2–7.1) | n/s |
-| Frames sent per second | 29.6 (24.7–30.3) | 30.7 (25.4–31.8) | n/s |
-| Frame interval, p99, ms | 50.6 (46.6–70.5) | 50.4 (50.3–66.7) | n/s |
-| Different frames per second | 28.8 (23.6–29.4) | 29.8 (24.8–31.1) | n/s |
-| Energy per different frame, J | 1.99 (1.75–2.21) | 1.91 (1.77–2.27) | n/s |
+| Frames sent per second | 30.2 (24.5–31.1) | 30.7 (25.4–31.8) | n/s |
+| Frame interval, p99, ms | 46.6 (44.9–58.9) | 50.4 (50.3–66.7) | n/s |
+| Different frames per second | 29.5 (23.7–30.2) | 29.8 (24.8–31.1) | n/s |
+| Energy per different frame, J | 1.88 (1.78–2.31) | 1.91 (1.77–2.27) | n/s |
 
 ## One virtual output: KWin
 
 Idle, 15 windows: system CPU 2.3–10.0 %, compositor CPU 0.0–0.0 %, board 9.5–10.3 W, RAM 6673–7395 MiB, GPU memory 834–858 MiB.
+
+**All numbers here are from the morning series, with Wallarium build 605db64, not the final one.**
 
 ### Abstract Landscape
 
@@ -236,6 +249,8 @@ Runs: 2 / 2 / 2.
 
 Idle, 20 windows: system CPU 2.0–5.8 %, compositor CPU 0.0–0.1 %, board 9.2–10.5 W, RAM 6259–6767 MiB, GPU memory 850–882 MiB.
 
+**All numbers here are from the morning series, with Wallarium build 605db64, not the final one.**
+
 ### Abstract Landscape
 
 Runs: 2 / 2 / 2.
@@ -339,6 +354,8 @@ Runs: 8 / 8 / 2.
 ## Two virtual outputs, different wallpapers: KWin
 
 Idle, 21 windows: system CPU 2.8–8.7 %, compositor CPU 0.0–0.0 %, board 9.3–10.3 W, RAM 6457–6767 MiB, GPU memory 850–882 MiB.
+
+**All numbers here are from the morning series, with Wallarium build 605db64, not the final one.**
 
 ### Abstract Landscape + !!YessirSupra Knight
 
@@ -446,14 +463,14 @@ linux-wallpaperengine shows nothing on the Hexagon New monitor, so its column is
 
 ## No 60 fps limit: DP-1, 180 Hz
 
-The Wallarium build measured here and in the next table still held web pages to 60 fps; that limit is gone since.
-
 | Wallpaper | Frames sent per second | Board power, W |
 |---|---:|---:|
-| Abstract Landscape | 181 / 181 / 181 | 29 / 31–32 / 29–30 |
-| !!YessirSupra Knight | 181–182 / 181 / 181–182 | 23–24 / 26 / 26 |
-| black_clock | 40 / 162 / 63–64 | 17 / 24–25 / 47–49 |
-| Hexagon New | 30 / 29–31 / n/s | 53–58 / 71–72 / n/s |
+| Abstract Landscape | 182 / 181 / 181 | 28 / 31–32 / 29–30 |
+| !!YessirSupra Knight | 182 / 181 / 181–182 | 23–24 / 26 / 26 |
+| black_clock | 113–114 / 162 / 63–64 | 23–24 / 24–25 / 47–49 |
+| Hexagon New | 27–30 / 29–31 / n/s | 55 / 71–72 / n/s |
+
+Wallarium: the final build. The other two: morning series.
 
 ## No 60 fps limit: virtual output, 480 Hz
 
@@ -464,9 +481,24 @@ The Wallarium build measured here and in the next table still held web pages to 
 | black_clock | 39–40 / 194 / 164 | 14 / 24 / 48–49 |
 | Hexagon New | 24–27 / 29 / n/s | 56–57 / 73–74 / n/s |
 
+**Morning series, Wallarium build 605db64. That build still held web pages to 60 fps, so its black_clock number here is not what the final
+build does; the final one has no such limit.**
+
+## Pace of web pages in Wallarium: DP-1, 180 Hz
+
+Two passes, up and down. The counter page draws every animation frame; black_clock moves only for part of each second.
+
+| Limit, fps | Page frames per second (requestAnimationFrame) | Counter page, sent per second | Counter page, interval p50 / p99, ms | black_clock, sent per second | black_clock, interval p50, ms | black_clock, board power, W | black_clock, CPU, % |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 60 | 60.0 | 60.6 | 16.3–16.4 / 18.8–19.2 | 39.3–39.7 | 16.7 | 14.8–17.6 | 19–20 |
+| 90 | 90.0 | 90.7–91.0 | 11.1 / 13.2–13.5 | 57.6–57.8 | 11.1 | 21.1–24.2 | 26 |
+| 120 | 120.0 | 121.2–121.3 | 8.2–8.3 / 8.5–10.2 | 74.7–75.0 | 8.2–8.3 | 22.9–28.9 | 32–33 |
+| 144 | 144.0 | 145.5 | 6.9 / 7.0–8.2 | 88.4–89.4 | 6.9 | 21.8–24.6 | 38–39 |
+| 180 | 180.0 | 181.7 | 5.6 / 6.6 | 111.6 | 5.9–6.0 | 23.1–23.7 | 44–45 |
+
 ## Interfaces, measured on 2026-12-22
 
-The window's code has changed only in message texts since.
+Measured with build c85e06e. The window has been reworked since (catalog and wallpaper details, among others) and was not measured again.
 
 | State | CPU, % of a core | Memory (PSS), MiB | Board power, W | GPU memory, MiB |
 |---|---:|---:|---:|---:|
@@ -478,7 +510,14 @@ The window's code has changed only in message texts since.
 
 - **Computer:** Ryzen 5 2600, 16 GB RAM, GeForce RTX 4070 SUPER (driver 620.85.02), Linux 7.3.8; monitor 2560×1440 at 180 Hz
   under niri. Virtual outputs: KWin 6.8.4 `--virtual`, 2560×1440 at 180 Hz each.
-- **Versions:** Wallarium 0.1.0 with CEF 158.0.7; Waywallen 0.7.2 with open-wallpaper-engine 0.4.3, official release files;
+- **Two series:** all three programs were measured in turns in the morning of 2026-12-23, Wallarium as build 605db64. Its final build (1e10f96) was
+  measured alone that evening on the real monitor, with the same wallpapers, windows and number of runs; the other two had not changed.
+  Its runs do not alternate with theirs, so the idle of both series is given, and a shift of the idle is pointed out. The virtual outputs were
+  not measured again: their tables show 605db64.
+- **niri load:** in the evening build 605db64, too, loaded niri more than in the morning (Abstract Landscape: 4.9–5.1 % instead of 4.2 %), and
+  no less than the final build, in runs taken in turns. The desktop had changed, not Wallarium, so niri's load at 60 fps is compared within the
+  morning series.
+- **Versions:** Wallarium 0.1.0 (1e10f96) with CEF 158.0.7; Waywallen 0.7.2 with open-wallpaper-engine 0.4.3, official release files;
   linux-wallpaperengine a0ddce5, a Release build as its README advises, packaged for Arch.
 - **Settings:** 60 fps limit (the default is 30 in all three), sound and audio analysis off, transitions off in Waywallen, an empty
   profile for each player. linux-wallpaperengine runs both monitors from one process.
@@ -495,7 +534,7 @@ The window's code has changed only in message texts since.
 - **Pictures:** the video is compared with frames decoded by FFmpeg, black_clock with the same page in Firefox, scenes with their authored
   layout and colour cycle. Hexagon New is random and has no reference. The original Wallpaper Engine was not compared.
 - **Pointer:** on Hexagon New a virtual pointer drew the same square in every player.
-- **No limit:** Wallarium and Waywallen allow at most 240 fps, and Wallarium runs web pages at 60 at most; linux-wallpaperengine was given 1000. The 180 Hz monitor is the ceiling on
+- **No limit:** Wallarium and Waywallen allow at most 240 fps; linux-wallpaperengine was given 1000. The 180 Hz monitor is the ceiling on
   DP-1. Video is left out: its own frame rate is the limit.
 - **A tie** means the ranges overlap (with four runs or more, their middle halves), the medians differ by under 5 %, or an increase
   over idle differs by less than the spread of idle itself.
