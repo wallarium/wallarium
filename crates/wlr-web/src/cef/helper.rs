@@ -3455,6 +3455,9 @@ unsafe extern "C" fn renderer_message(
                         Ok(Report::Refusal { directive, address }) => {
                             problems.blocked(&directive, &address, Instant::now());
                         }
+                        Ok(Report::RejectedTypeError { message }) => {
+                            problems.rejected_type_error(&message, Instant::now());
+                        }
                         Ok(Report::Problem { kind, message, url }) => problems.seen(
                             &super::page_problems::Seen {
                                 kind,

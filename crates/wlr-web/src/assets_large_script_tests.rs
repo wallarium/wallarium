@@ -65,32 +65,30 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
     for (name, _, _) in cases {
         fixture.sparse(name, 11);
     }
-    fixture.sparse("x.exe.br", 11);
     let assets = fixture.assets();
     for (name, mime, encoding) in cases {
         let url = format!("{ORIGIN}{name}");
         assert!(
             matches!(
                 assets.request_http(&url, "HEAD", ByteRange::Absent).unwrap(),
-                Some((AssetBody::Metadata(11), actual_mime, actual_encoding))
+                Ok((AssetBody::Metadata(11), actual_mime, actual_encoding))
                     if actual_mime == mime && actual_encoding == encoding
             ),
             "wrong representation metadata for {name}"
         );
     }
-    assert!(
-        assets
-            .request_http(&format!("{ORIGIN}x.exe.br"), "GET", ByteRange::Absent)
-            .unwrap()
-            .is_none()
-    );
+    for name in ["x.exe.br", "x.exe"] {
+        fixture.sparse(name, 11);
+        let answer = assets.request_http(&format!("{ORIGIN}{name}"), "GET", ByteRange::Absent);
+        assert_eq!(answer.unwrap().err(), Some(NoFile::UnknownType), "{name}");
+    }
     for (name, mime, encoding) in cases {
         assert!(
             matches!(
                 assets
                     .request_http(&format!("{ORIGIN}{name}"), "GET", ByteRange::Absent)
                     .unwrap(),
-                Some((AssetBody::Stream { body, .. }, actual_mime, actual_encoding))
+                Ok((AssetBody::Stream { body, .. }, actual_mime, actual_encoding))
                     if body.length() == 11 && actual_mime == mime && actual_encoding == encoding
             ),
             "{name} is served with its declared encoding"
@@ -116,7 +114,7 @@ fn compressed_unityweb_assets_have_metadata_and_stream_body() {
         assert!(
             matches!(
                 assets.request_http(&url, "HEAD", ByteRange::Absent).unwrap(),
-                Some((AssetBody::Metadata(LENGTH), "application/octet-stream", Some(actual_encoding)))
+                Ok((AssetBody::Metadata(LENGTH), "application/octet-stream", Some(actual_encoding)))
                     if actual_encoding == encoding
             ),
             "wrong HEAD metadata for {name}"
@@ -124,7 +122,7 @@ fn compressed_unityweb_assets_have_metadata_and_stream_body() {
         assert!(
             matches!(
                 assets.request_http(&url, "GET", ByteRange::Absent).unwrap(),
-                Some((AssetBody::Stream { body, .. }, "application/octet-stream", Some(actual_encoding)))
+                Ok((AssetBody::Stream { body, .. }, "application/octet-stream", Some(actual_encoding)))
                     if body.length() == LENGTH && actual_encoding == encoding
             ),
             "wrong GET stream for {name}"
@@ -148,7 +146,7 @@ fn a_file_of_any_length_is_a_stream_and_asking_again_costs_nothing() {
                 .request_http(&format!("{ORIGIN}{name}"), "GET", ByteRange::Ignored)
                 .unwrap();
             assert!(
-                matches!(&answer, Some((AssetBody::Stream { body, range: None }, _, None)) if body.length() == length),
+                matches!(&answer, Ok((AssetBody::Stream { body, range: None }, _, None)) if body.length() == length),
                 "{name}: {answer:?}"
             );
         }
@@ -174,7 +172,7 @@ fn only_rooted_once_decoded_paths_are_served() {
             assets
                 .request_http(&format!("{ORIGIN}{path}"), "GET", ByteRange::Absent)
                 .unwrap()
-                .is_none(),
+                .is_err(),
             "{path}"
         );
     }
@@ -183,7 +181,7 @@ fn only_rooted_once_decoded_paths_are_served() {
             assets
                 .request_http(&format!("{ORIGIN}{path}"), "GET", ByteRange::Absent)
                 .unwrap()
-                .is_none(),
+                .is_err(),
             "{path} is not served and ends nothing"
         );
     }
@@ -191,12 +189,12 @@ fn only_rooted_once_decoded_paths_are_served() {
         assets
             .request_http("file:///big.js", "GET", ByteRange::Absent)
             .unwrap()
-            .is_none()
+            .is_err()
     );
     assert!(
         assets
             .request_http(&format!("{ORIGIN}big.js"), "POST", ByteRange::Absent)
             .unwrap()
-            .is_none()
+            .is_err()
     );
 }

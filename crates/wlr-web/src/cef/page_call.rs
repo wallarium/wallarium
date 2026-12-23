@@ -8,8 +8,11 @@ use crate::cef_page_problem::CefPageProblemKind as Kind;
 pub(super) const REPORT: &str = "wlrPageProblem";
 /// Renderer to browser: `[code, message, address]`.
 const MESSAGE: &str = "wlr.page-problem.v1";
-/// A refusal by the page's policy; the browser process tells which of its two kinds.
+/// The codes of `page_problems.js`.
+const EXCEPTION: i32 = 1;
 const REFUSAL: i32 = 2;
+const REJECTED_TYPE_ERROR: i32 = 3;
+const MEDIA: i32 = 4;
 /// UTF-16 units of a string that are read at all.
 const MAX_UNITS: usize = 1024;
 
@@ -30,10 +33,10 @@ pub(super) enum Report {
         message: String,
         url: String,
     },
-    Refusal {
-        directive: String,
-        address: String,
-    },
+    /// A refusal by the page's policy; the browser process tells which of its two kinds.
+    Refusal { directive: String, address: String },
+    /// An uncaught rejection that a refused request ends in, and a broken script too.
+    RejectedTypeError { message: String },
 }
 
 /// Calls `function` of the page with one argument.
@@ -202,17 +205,15 @@ pub(super) unsafe fn decode(
         let code = int(list.ptr(), 0);
         let message = taken(free, string(list.ptr(), 1));
         let url = taken(free, string(list.ptr(), 2));
-        if code == REFUSAL {
-            return Some(Ok(Report::Refusal {
+        let problem = |kind, message, url| Report::Problem { kind, message, url };
+        Some(match code {
+            EXCEPTION => Ok(problem(Kind::Exception, message, url)),
+            MEDIA => Ok(problem(Kind::Media, message, url)),
+            REFUSAL => Ok(Report::Refusal {
                 directive: message,
                 address: url,
-            }));
-        }
-        let kind = u64::try_from(code).ok().and_then(Kind::from_code);
-        Some(match kind {
-            Some(kind @ (Kind::Exception | Kind::Media)) => {
-                Ok(Report::Problem { kind, message, url })
-            }
+            }),
+            REJECTED_TYPE_ERROR => Ok(Report::RejectedTypeError { message }),
             _ => Err(INVALID),
         })
     }

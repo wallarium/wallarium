@@ -29,6 +29,7 @@ fn project(name: &str) -> root::TemporaryRoot {
         let page = page.unwrap();
         std::fs::copy(page.path(), root.path().join(page.file_name())).unwrap();
     }
+    std::fs::write(root.path().join("notes.xyz"), "notes").unwrap();
     std::fs::copy(
         root.path().join("sound.html"),
         root.path().join("index.html"),
@@ -70,6 +71,44 @@ fn launch(root: &root::TemporaryRoot, entry: &str) -> CefInstance {
     .unwrap()
 }
 
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn trouble_without_a_word_is_told_and_the_page_goes_on() {
+    let root = project("wlr-problems-wordless");
+    let mut session = launch(&root, "wordless.html");
+    let told = told(&mut session, 2);
+    assert!(of(&told, Kind::Exception).contains(&"uncaught exception"));
+    assert!(of(&told, Kind::Media).is_empty(), "no address is no file");
+    assert!(!of(&told, Kind::Console).is_empty());
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_page_that_calls_on_the_network_is_broken_only_by_what_it_throws() {
+    let root = project("wlr-problems-refused");
+    let mut session = launch(&root, "refused.html");
+    let told = told(&mut session, 3);
+    let mut network = of(&told, Kind::Network);
+    network.sort_unstable();
+    assert_eq!(
+        network,
+        [
+            "connect-src (https://api.example.org)",
+            "connect-src (https://weather.example.org)",
+            "connect-src (wss://live.example.org:8443)",
+            "script-src-elem (https://api.example.org)",
+        ]
+    );
+    let broken = of(&told, Kind::Exception);
+    assert_eq!(broken.len(), 1, "{told:?}");
+    assert!(broken[0].contains("weather"), "{told:?}");
+    for secret in ["SECRET", "37.8", "bob"] {
+        assert!(!format!("{told:?}").contains(secret), "{secret}: {told:?}");
+    }
+    session.stop().unwrap();
+}
+
 /// Shows the page for `seconds` after its first frame and returns what was told, with
 /// whether the journal gets it. The page must be drawing to the end.
 fn told(session: &mut CefInstance, seconds: u64) -> Vec<(Kind, String)> {
@@ -98,11 +137,11 @@ fn told(session: &mut CefInstance, seconds: u64) -> Vec<(Kind, String)> {
         .map(|problem| {
             println!(
                 "{:?} {} => {:?}",
-                problem.kind,
-                problem.text,
+                problem.kind(),
+                problem.text(),
                 problem.journal().map(|line| line.to_string())
             );
-            (problem.kind, problem.text)
+            (problem.kind(), problem.text().to_owned())
         })
         .collect()
 }
@@ -178,6 +217,8 @@ fn missing_files_and_unknown_formats_are_told_apart() {
     missing.sort_unstable();
     assert_eq!(missing, ["/lost-too.webm", "/lost.png", "/lost.webm"]);
     assert_eq!(of(&told, Kind::Media), ["/h264.mp4"]);
+    assert_eq!(of(&told, Kind::UnknownFile), ["/notes.xyz"]);
+    assert_eq!(of(&told, Kind::CutFile), ["/long.json"]);
     session.stop().unwrap();
 }
 
@@ -185,15 +226,12 @@ fn missing_files_and_unknown_formats_are_told_apart() {
 #[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
 fn a_page_that_fails_without_end_is_told_a_few_times() {
     let root = project("wlr-problems-many");
-    for entry in ["frames.html", "reload.html"] {
+    for (entry, most) in [("frames.html", 8), ("reload.html", 1)] {
         let mut session = launch(&root, entry);
         let told = told(&mut session, 10);
-        let lines = told
-            .iter()
-            .filter(|(kind, _)| !matches!(kind, Kind::Exception | Kind::Omitted))
-            .count();
-        assert!((1..=8).contains(&lines), "{entry}: {lines}");
-        assert!(of(&told, Kind::Omitted).len() <= 8);
+        let lines = of(&told, Kind::Console).len();
+        assert!((1..=most).contains(&lines), "{entry}: {told:?}");
+        assert_eq!(told.len(), lines + of(&told, Kind::Exception).len());
         session.stop().unwrap();
     }
 }

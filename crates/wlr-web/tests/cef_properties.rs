@@ -374,9 +374,9 @@ fn throws(entry: &str) {
     }
     use wlr_web::CefPageProblemKind as Kind;
     for kind in [Kind::Exception, Kind::Console] {
-        let same = |problem: &&wlr_web::CefPageProblem| problem.kind == kind;
+        let same = |problem: &&wlr_web::CefPageProblem| problem.kind() == kind;
         let problem = told.iter().find(same).expect("told");
-        assert!(problem.text.contains("first-party property"), "{told:?}");
+        assert!(problem.text().contains("first-party property"), "{told:?}");
     }
     assert!(matches!(
         session

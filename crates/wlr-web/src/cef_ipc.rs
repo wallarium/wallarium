@@ -11,7 +11,7 @@ use crate::{CefPageProblem, CefPageProblemKind, CefViewId, WebError};
 
 pub(crate) const HEADER_BYTES: usize = 64;
 /// Text of one page problem. With its header it is written to the status pipe at once.
-pub(crate) const MAX_PROBLEM_BYTES: usize = 512;
+pub(crate) const MAX_PROBLEM_BYTES: usize = crate::cef_page_problem::MAX_TEXT;
 /// A status is a header, and a page problem has its text after it.
 pub(crate) const MAX_STATUS_BYTES: usize = HEADER_BYTES + MAX_PROBLEM_BYTES;
 /// `WLHB`, `WLGR` and `WLST`: signature, version 1, zeros. They address the instance.
@@ -837,15 +837,15 @@ pub(crate) fn gpu_launched_status(number: u32) -> Header {
 /// The status record of a problem of a page.
 pub(crate) fn page_problem_status(problem: &CefPageProblem) -> Vec<u8> {
     let header = Header {
-        kind: Kind::PageProblem(problem.kind),
+        kind: Kind::PageProblem(problem.kind()),
         generation: 0,
         sequence: 0,
-        nanos: problem.kind.code(),
+        nanos: problem.kind().code(),
         width: 0,
         height: 0,
-        payload: problem.text.len() as u32,
+        payload: problem.text().len() as u32,
     };
-    [&header.encode(), problem.text.as_bytes()].concat()
+    [&header.encode(), problem.text().as_bytes()].concat()
 }
 
 /// The length of the status record that begins with `start`: of its header until that is
@@ -1563,7 +1563,7 @@ mod tests {
     fn page_problem_status_carries_its_kind_and_a_bounded_text() {
         for kind in CefPageProblemKind::ALL {
             let text = "ю".repeat(MAX_PROBLEM_BYTES / 2);
-            let record = page_problem_status(&CefPageProblem { kind, text });
+            let record = page_problem_status(&CefPageProblem::new(kind, &text));
             assert_eq!(record.len(), MAX_STATUS_BYTES);
             assert_eq!(status_length(&record[..63]).unwrap(), HEADER_BYTES);
             assert_eq!(status_length(&record[..64]).unwrap(), record.len());
@@ -1571,11 +1571,11 @@ mod tests {
             assert_eq!(header.kind, Kind::PageProblem(kind));
         }
         for length in [0, MAX_PROBLEM_BYTES + 1] {
-            let problem = CefPageProblem {
-                kind: CefPageProblemKind::Console,
-                text: "a".repeat(length),
-            };
-            assert!(status_length(&page_problem_status(&problem)).is_err());
+            let problem = CefPageProblem::new(CefPageProblemKind::Console, "a");
+            let record = page_problem_status(&problem);
+            let mut header = Header::decode(record.first_chunk().unwrap()).unwrap();
+            header.payload = length as u32;
+            assert!(status_length(&header.encode()).is_err());
         }
     }
     #[cfg(target_os = "linux")]

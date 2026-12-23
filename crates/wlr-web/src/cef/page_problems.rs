@@ -1,19 +1,20 @@
 //! The problems of the pages of one browser on their way to the host: which are told,
-//! which only counted. A broken page may fail in every frame.
+//! which only counted. A broken page may fail in every frame, or load itself for ever.
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::cef_page_problem::{CefPageProblem, CefPageProblemKind as Kind};
+use crate::cef_page_problem::{CefPageProblem, CefPageProblemKind as Kind, MAX_TEXT, one_line};
 use crate::cef_rate::FixedWindow;
 
-/// Bytes of one problem in its status record.
-pub(super) const MAX_TEXT: usize = crate::cef_ipc::MAX_PROBLEM_BYTES;
 const MAX_MESSAGE: usize = 300;
 /// Different problems of one document; the first of each kind is told beyond them.
 const PER_DOCUMENT: usize = 8;
 /// A page that loads itself again and again has a new document each time.
 const PER_MINUTE: u64 = 8;
 const MAX_REFUSED: usize = 64;
+/// Problems remembered as told, so that no document tells them again.
+const MAX_TOLD: usize = 256;
 
 /// A problem as its source saw it.
 pub(super) struct Seen<'a> {
@@ -29,12 +30,23 @@ pub(super) struct Seen<'a> {
 pub(super) struct PageProblems {
     /// `http://127.0.0.1:<port>` of the project.
     origin: String,
-    told: HashSet<(Kind, String)>,
-    omitted: u64,
+    /// The last problems told, of all documents.
+    told: VecDeque<CefPageProblem>,
+    document: Document,
     minutes: [FixedWindow; Kind::ALL.len()],
-    /// Paths of the files the server did not give to this document.
-    refused: HashSet<String>,
     waiting: VecDeque<CefPageProblem>,
+}
+
+/// What is known of the document shown now.
+#[derive(Debug, Default)]
+struct Document {
+    /// The kinds of its problems told.
+    told: Vec<Kind>,
+    omitted: u64,
+    /// Paths of the files the server did not give to it.
+    refused: HashSet<String>,
+    /// It has called on the network, which is closed.
+    called_network: bool,
 }
 
 impl PageProblems {
@@ -46,21 +58,18 @@ impl PageProblems {
             .map_or(page.len(), |(at, _)| at);
         Self {
             origin: page[..path].to_owned(),
-            told: HashSet::new(),
-            omitted: 0,
+            told: VecDeque::new(),
+            document: Document::default(),
             minutes: std::array::from_fn(|_| FixedWindow::new(PER_MINUTE, Duration::from_secs(60))),
-            refused: HashSet::new(),
             waiting: VecDeque::new(),
         }
     }
 
     /// Another document took the place of the last one.
     pub(super) fn new_document(&mut self, now: Instant) {
-        self.told.clear();
-        self.refused.clear();
-        let omitted = std::mem::take(&mut self.omitted);
+        let omitted = std::mem::take(&mut self.document).omitted;
         if omitted > 0 {
-            self.tell(Kind::Omitted, omitted.to_string(), now);
+            self.tell(Kind::Omitted, &omitted.to_string(), now);
         }
     }
 
@@ -70,29 +79,44 @@ impl PageProblems {
         if path == "/favicon.ico" {
             return;
         }
-        if self.refused.len() < MAX_REFUSED {
-            self.refused.insert(path.to_owned());
+        if self.document.refused.len() < MAX_REFUSED {
+            self.document.refused.insert(path.to_owned());
         }
-        self.tell(kind, bounded(path, MAX_MESSAGE), now);
+        self.tell(kind, &one_line(path, MAX_MESSAGE), now);
     }
 
     pub(super) fn seen(&mut self, seen: &Seen<'_>, now: Instant) {
         let place = self.place(seen.url);
         // For the browser a missing file and an unknown codec are one error; the server
         // has told the first.
-        if seen.kind == Kind::Media && self.refused.contains(place) {
+        if seen.kind == Kind::Media && self.document.refused.contains(place.as_ref()) {
             return;
         }
-        let mut text = bounded(&without_parameters(seen.message), MAX_MESSAGE);
+        let mut text = one_line(&self.cut_addresses(seen.message), MAX_MESSAGE);
         if !place.is_empty() {
-            let place = bounded(place, MAX_TEXT - MAX_MESSAGE - 16);
+            let place = one_line(&place, MAX_TEXT - MAX_MESSAGE - 16);
             text = match (text.is_empty(), seen.line) {
                 (true, _) => place,
                 (false, 1..) => format!("{text} ({place}:{})", seen.line),
                 (false, _) => format!("{text} ({place})"),
             };
         }
-        self.tell(seen.kind, text, now);
+        self.tell(seen.kind, &text, now);
+    }
+
+    /// The page left a rejected `TypeError` uncaught. A refused request ends in one, and
+    /// nothing in it tells so for certain; it is no exception once the page has called on
+    /// the network. The console has its words in any case.
+    pub(super) fn rejected_type_error(&mut self, message: &str, now: Instant) {
+        if !self.document.called_network {
+            let seen = Seen {
+                kind: Kind::Exception,
+                message,
+                url: "",
+                line: 0,
+            };
+            self.seen(&seen, now);
+        }
     }
 
     /// The page's policy refused `address` by `directive`.
@@ -101,6 +125,7 @@ impl PageProblems {
             .iter()
             .any(|scheme| address.starts_with(scheme))
             && !self.is_own(address);
+        self.document.called_network |= network;
         let seen = Seen {
             kind: if network { Kind::Network } else { Kind::Policy },
             message: directive,
@@ -115,40 +140,77 @@ impl PageProblems {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
-    /// The path of a file of the project, or no more than the origin of anything else:
-    /// the rest may hold a key or a city.
-    fn place<'a>(&self, url: &'a str) -> &'a str {
+    /// The path of a file of the project, or no more than the origin of anything else.
+    fn place<'a>(&self, url: &'a str) -> Cow<'a, str> {
         if self.is_own(url) {
             let path = &url[self.origin.len()..];
-            return path.split(['?', '#']).next().unwrap_or(path);
+            return path.split(['?', '#']).next().unwrap_or(path).into();
         }
-        let (scheme, rest) = url.split_once(':').unwrap_or((url, ""));
-        match rest.strip_prefix("//") {
-            Some(rest) => {
-                let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-                &url[..scheme.len() + 3 + host.len()]
-            }
+        match url.split_once("://") {
+            Some((scheme, rest)) if !scheme.contains(':') => origin(scheme, rest).into(),
             // blob:, data: and the words of the policy, as "eval".
-            None => scheme,
+            _ => url.split(':').next().unwrap_or(url).into(),
         }
     }
 
-    fn tell(&mut self, kind: Kind, text: String, now: Instant) {
-        let first = !self.told.iter().any(|(told, _)| *told == kind);
+    /// `text` with every address in it cut: one of the project at its `?`, any other to
+    /// its origin. A key, a password or a city may be anywhere in the rest.
+    fn cut_addresses(&self, text: &str) -> String {
+        const CLOSING: [char; 9] = ['\'', '"', '`', ')', '>', ']', ',', '.', ';'];
+        let mut result = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("://") {
+            let start = rest[..at]
+                .rfind(|character: char| {
+                    !character.is_ascii_alphanumeric() && !"+-".contains(character)
+                })
+                .map_or(0, |before| {
+                    before + rest[before..].chars().next().map_or(1, char::len_utf8)
+                });
+            // A quote may stand in an address as well as after it.
+            let end = rest[at..]
+                .find(char::is_whitespace)
+                .map_or(rest.len(), |length| at + length);
+            let address = rest[start..end].trim_end_matches(CLOSING);
+            result.push_str(&rest[..start]);
+            if self.is_own(address) {
+                result.push_str(address.split(['?', '#']).next().unwrap_or_default());
+            } else {
+                result.push_str(&origin(
+                    &rest[start..at],
+                    address.get(at + 3 - start..).unwrap_or_default(),
+                ));
+            }
+            result.push_str(&rest[start + address.len()..end]);
+            rest = &rest[end..];
+        }
+        result + rest
+    }
+
+    fn tell(&mut self, kind: Kind, text: &str, now: Instant) {
+        let problem = CefPageProblem::new(kind, text);
+        if self.told.contains(&problem) {
+            return;
+        }
+        let document = &mut self.document;
+        let first = !document.told.contains(&kind);
         // What the console says too does not take the lines of the journal.
-        let same = |(told, _): &&(Kind, String)| told.is_in_console() == kind.is_in_console();
-        let room = self.told.iter().filter(same).count() < PER_DOCUMENT;
-        if self.told.contains(&(kind, text.clone()))
-            || !(first || room)
+        let same = |told: &&Kind| told.is_in_console() == kind.is_in_console();
+        let room = document.told.iter().filter(same).count() < PER_DOCUMENT;
+        if !(first || room)
             || self.minutes[kind.code() as usize - 1]
                 .charge(now, 1)
                 .is_err()
         {
-            self.omitted += u64::from(!kind.is_in_console());
+            document.omitted += u64::from(!kind.is_in_console());
             return;
         }
-        self.told.insert((kind, text.clone()));
-        self.waiting.push_back(CefPageProblem { kind, text });
+        document.told.push(kind);
+        if self.told.len() == MAX_TOLD {
+            self.told.pop_front();
+        }
+        self.told.push_back(problem.clone());
+        self.waiting.push_back(problem);
     }
 
     pub(super) fn next(&self) -> Option<&CefPageProblem> {
@@ -159,38 +221,23 @@ impl PageProblems {
     }
 }
 
-/// `text` with the addresses in it cut at their `?`: a key or a city may follow.
-fn without_parameters(text: &str) -> String {
-    let mut result = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let (before, address) = rest.split_at(at + 3);
-        let end = address
-            .find(|character: char| character.is_whitespace() || "'\"`<>".contains(character))
-            .unwrap_or(address.len());
-        let shown = address[..end].split('?').next().unwrap_or_default();
-        result.push_str(before);
-        result.push_str(shown);
-        rest = &address[end..];
+/// The scheme, host and port of an address, without a name and a password. Of an address
+/// that has no such host only the scheme is left.
+fn origin(scheme: &str, rest: &str) -> String {
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !port.ends_with(']') => (name, port),
+        _ => (host, ""),
+    };
+    let known = !name.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && (name.starts_with('[') || !name.contains([':', '%', '\'', '"']));
+    if known {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}:")
     }
-    result + rest
-}
-
-/// `text` in one line of at most `budget` bytes.
-fn bounded(text: &str, budget: usize) -> String {
-    let mut result = String::new();
-    for character in text.trim().chars() {
-        let character = if character.is_control() {
-            ' '
-        } else {
-            character
-        };
-        if result.len() + character.len_utf8() > budget {
-            break;
-        }
-        result.push(character);
-    }
-    result
 }
 
 #[cfg(test)]
@@ -201,8 +248,8 @@ mod tests {
 
     fn told(problems: &mut PageProblems) -> Vec<(Kind, String)> {
         let mut told = Vec::new();
-        while let Some(CefPageProblem { kind, text }) = problems.next().cloned() {
-            told.push((kind, text));
+        while let Some(problem) = problems.next() {
+            told.push((problem.kind(), problem.text().to_owned()));
             problems.sent();
         }
         told
@@ -236,10 +283,7 @@ mod tests {
         problems.file(Kind::MissingFile, "/a.png", now);
         assert_eq!(told(&mut problems).len(), 1);
         problems.new_document(now);
-        assert_eq!(
-            told(&mut problems),
-            [(Kind::Omitted, (592 + 600).to_string())]
-        );
+        assert_eq!(told(&mut problems), [(Kind::Omitted, 592.to_string())]);
         problems.new_document(now);
         assert!(told(&mut problems).is_empty(), "nothing was left out");
     }
@@ -260,21 +304,75 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_loads_itself_again_is_told_eight_times_a_minute() {
+    fn a_page_that_loads_itself_again_is_told_once() {
+        let mut problems = PageProblems::new(PAGE);
+        let start = Instant::now();
+        let mut lines = Vec::new();
+        for second in 0..600 {
+            let now = start + Duration::from_secs(second);
+            problems.new_document(now);
+            console(&mut problems, "broken", now);
+            problems.file(Kind::MissingFile, "/a.png", now);
+            lines.append(&mut told(&mut problems));
+        }
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        problems.new_document(start + Duration::from_secs(601));
+        console(&mut problems, "later", start + Duration::from_secs(601));
+        assert_eq!(told(&mut problems).len(), 1);
+    }
+
+    #[test]
+    fn a_page_with_other_words_in_every_document_is_told_eight_times_a_minute() {
         let mut problems = PageProblems::new(PAGE);
         let start = Instant::now();
         let mut lines = Vec::new();
         for second in 0..60 {
             let now = start + Duration::from_secs(second);
             problems.new_document(now);
-            console(&mut problems, "broken", now);
-            console(&mut problems, "broken", now);
+            console(&mut problems, &format!("broken at {second}"), now);
             lines.append(&mut told(&mut problems));
         }
         let count = |kind| lines.iter().filter(|line| line.0 == kind).count();
-        assert_eq!((count(Kind::Console), count(Kind::Omitted)), (8, 8));
-        console(&mut problems, "later", start + Duration::from_secs(61));
-        assert_eq!(told(&mut problems).len(), 1);
+        assert_eq!((count(Kind::Console), count(Kind::Omitted)), (8, 1));
+        for number in 0..2 * MAX_TOLD as u64 {
+            console(
+                &mut problems,
+                &format!("new {number}"),
+                start + Duration::from_secs(60 * number + 61),
+            );
+            problems.new_document(start + Duration::from_secs(60 * number + 61));
+        }
+        assert_eq!(problems.told.len(), MAX_TOLD);
+    }
+
+    #[test]
+    fn a_rejected_type_error_is_an_exception_until_the_page_calls_on_the_network() {
+        let mut problems = PageProblems::new(PAGE);
+        let now = Instant::now();
+        let thrown = Seen {
+            kind: Kind::Exception,
+            message: "thrown",
+            url: "",
+            line: 0,
+        };
+        problems.blocked("worker-src", "blob", now);
+        problems.rejected_type_error("x is undefined", now);
+        problems.blocked("connect-src", "https://a.example/x", now);
+        told(&mut problems);
+        problems.rejected_type_error("Failed to fetch", now);
+        assert!(told(&mut problems).is_empty());
+        problems.seen(&thrown, now);
+        assert_eq!(told(&mut problems), [(Kind::Exception, "thrown".into())]);
+        problems.new_document(now);
+        problems.rejected_type_error("y is undefined", now);
+        problems.rejected_type_error("", now);
+        assert_eq!(
+            told(&mut problems),
+            [
+                (Kind::Exception, "y is undefined".into()),
+                (Kind::Exception, "uncaught exception".into())
+            ]
+        );
     }
 
     #[test]
@@ -284,6 +382,7 @@ mod tests {
         for address in [
             "https://api.example.org/weather?key=SECRET&city=X",
             "wss://live.example.org/feed",
+            "wss://bob:PASSW@live.example.org:8443/feed",
         ] {
             problems.blocked("connect-src", address, now);
             problems.new_document(now);
@@ -300,6 +399,10 @@ mod tests {
                     "connect-src (https://api.example.org)".into()
                 ),
                 (Kind::Network, "connect-src (wss://live.example.org)".into()),
+                (
+                    Kind::Network,
+                    "connect-src (wss://live.example.org:8443)".into()
+                ),
                 (Kind::Policy, "worker-src (/w.js)".into()),
                 (Kind::Policy, "worker-src (data)".into()),
                 (Kind::Policy, "worker-src (blob)".into()),
@@ -310,20 +413,38 @@ mod tests {
     }
 
     #[test]
-    fn the_words_of_the_console_keep_no_parameters_of_an_address() {
+    fn the_words_of_the_console_keep_only_the_origin_of_an_address() {
+        let problems = PageProblems::new(PAGE);
         for (text, expected) in [
             (
-                "Connecting to 'https://a.example/now?key=1&city=2' violates",
-                "Connecting to 'https://a.example/now' violates",
+                "Connecting to 'https://a.example/v1/forecast/KEY/37.8,-122.4?city=2' violates",
+                "Connecting to 'https://a.example' violates",
             ),
             (
-                "ws://b.example/x?1 and https://c.example/?2",
-                "ws://b.example/x and https://c.example/",
+                "ws://b.example/x?1 and https://c.example:81/?2, [http://[::1]:5/KEY]",
+                "ws://b.example and https://c.example:81, [http://[::1]:5]",
             ),
-            ("what? no address", "what? no address"),
+            (
+                "to 'wss://bob:PASSW@d.example/live'",
+                "to 'wss://d.example'",
+            ),
+            ("wss://bob:PA/SSW@d.example", "wss:"),
+            ("wss://bob:PA'SSW@d.example/it's/KEY.", "wss://d.example."),
+            (
+                "no host https:///KEY or https://?KEY",
+                "no host https: or https:",
+            ),
+            (
+                "at f (http://127.0.0.1:4000/a.js:3:4) http://127.0.0.1:4000/b?KEY",
+                "at f (http://127.0.0.1:4000/a.js:3:4) http://127.0.0.1:4000/b",
+            ),
+            ("http://127.0.0.1:40001/KEY", "http://127.0.0.1:40001"),
+            ("blob:https://e.example/KEY", "blob:https://e.example"),
+            ("адрес—https://e.example/KEY", "адрес—https://e.example"),
+            ("what? no address ://", "what? no address :"),
             ("", ""),
         ] {
-            assert_eq!(without_parameters(text), expected);
+            assert_eq!(problems.cut_addresses(text), expected);
         }
     }
 

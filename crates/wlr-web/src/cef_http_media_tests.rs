@@ -342,6 +342,37 @@ fn a_file_that_cannot_be_served_is_not_there_and_the_page_goes_on() {
 }
 
 #[test]
+fn a_file_of_an_unknown_type_and_a_request_too_long_are_told_apart_from_a_missing_file() {
+    let fixture = Fixture::new("told-apart");
+    let mut server = fixture.server();
+    std::fs::write(fixture.0.join("notes.xyz"), "notes").unwrap();
+    for name in ["notes.xyz", "lost.xyz"] {
+        assert_eq!(exchange(&mut server, "GET", name, "").status(), "404");
+    }
+    assert_eq!(
+        server.take_refusals(),
+        [
+            (CefPageProblemKind::UnknownFile, "/notes.xyz".into()),
+            (CefPageProblemKind::MissingFile, "/lost.xyz".into()),
+        ]
+    );
+    let long = format!("small.css?{}", "x".repeat(MAX_HEADER));
+    let _client = send(&server, "GET", &long, "");
+    let until = Instant::now() + Duration::from_secs(2);
+    while server.refusals.0.is_empty() {
+        assert!(Instant::now() < until);
+        server.tick().unwrap();
+    }
+    assert_eq!(
+        server.take_refusals(),
+        [(CefPageProblemKind::CutFile, "/small.css".into())]
+    );
+    assert!(server.connections.is_empty());
+    let answer = exchange(&mut server, "GET", "small.css", "");
+    assert_eq!(answer.body, b"html{color:red}");
+}
+
+#[test]
 fn a_file_cut_short_while_it_is_sent_ends_only_its_connection() {
     let fixture = Fixture::new("cut");
     let mut server = fixture.server();

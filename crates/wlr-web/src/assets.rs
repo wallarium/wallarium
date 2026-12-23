@@ -43,6 +43,15 @@ impl ContentEncoding {
     }
 }
 
+/// Why a request gets no file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoFile {
+    /// It is not there, or cannot be read.
+    Missing,
+    /// It is there, but its extension names no type the page may get.
+    UnknownType,
+}
+
 type AssetResponse = (AssetBody, &'static str, Option<ContentEncoding>);
 
 pub(crate) const ORIGIN: &str = "https://wallpaper.invalid/";
@@ -126,7 +135,7 @@ impl WebAssets {
         (self.root, self.entry)
     }
 
-    /// The file a request names, or `None` when there is none to serve.
+    /// The file a request names, or why there is none to serve.
     ///
     /// # Errors
     /// A changed preset image, or a helper that cannot open files any more.
@@ -135,10 +144,10 @@ impl WebAssets {
         url: &str,
         method: &str,
         range: ByteRange,
-    ) -> Result<Option<AssetResponse>, WebError> {
+    ) -> Result<Result<AssetResponse, NoFile>, WebError> {
         let head = method == "HEAD";
         let Some(name) = request_name(url, if head { "GET" } else { method }) else {
-            return Ok(None);
+            return Ok(Err(NoFile::Missing));
         };
         if let Some(imports) = self.imports.as_ref()
             && name.as_str().starts_with(crate::cef_imports::PREFIX)
@@ -150,25 +159,29 @@ impl WebAssets {
                 .and_then(|path| path.split(['?', '#']).next())
                 != Some(name.as_str())
             {
-                return Ok(None);
+                return Ok(Err(NoFile::Missing));
             }
             // Unknown/forged namespace paths never fall back to base assets. The
             // route has no user-supplied filesystem suffix and is decoded once.
             if head {
                 return imports.metadata_with_mime(name.as_str()).map(|asset| {
-                    asset.map(|(length, mime)| (AssetBody::Metadata(length), mime, None))
+                    asset
+                        .map(|(length, mime)| (AssetBody::Metadata(length), mime, None))
+                        .ok_or(NoFile::Missing)
                 });
             }
             let bytes = imports.read_with_mime(name.as_str())?;
-            return Ok(bytes.map(|(bytes, mime)| (AssetBody::Buffered(bytes), mime, None)));
+            return Ok(bytes
+                .map(|(bytes, mime)| (AssetBody::Buffered(bytes), mime, None))
+                .ok_or(NoFile::Missing));
         }
-        let Some((mime, encoding)) = asset_representation(Path::new(name.as_str())) else {
-            return Ok(None);
-        };
         // For the page a file that cannot be served is a file that is not there: one
         // damaged file of a project is no reason to lose the others.
         let Ok((file, length)) = self.open_regular(name.as_str())? else {
-            return Ok(None);
+            return Ok(Err(NoFile::Missing));
+        };
+        let Some((mime, encoding)) = asset_representation(Path::new(name.as_str())) else {
+            return Ok(Err(NoFile::UnknownType));
         };
         let body = if head {
             AssetBody::Metadata(length)
@@ -180,7 +193,7 @@ impl WebAssets {
                 range: None,
             }
         };
-        Ok(Some((body, mime, encoding)))
+        Ok(Ok((body, mime, encoding)))
     }
 
     /// Opens a file of the project, or says why it cannot be served.
@@ -392,14 +405,14 @@ pub(crate) mod tests {
         url: &str,
     ) -> Result<Option<(Vec<u8>, &'static str)>, WebError> {
         Ok(match assets.request_http(url, "GET", ByteRange::Absent)? {
-            None => None,
-            Some((AssetBody::Buffered(bytes), mime, None)) => Some((bytes, mime)),
-            Some((AssetBody::Stream { mut body, .. }, mime, None)) => {
+            Err(_) => None,
+            Ok((AssetBody::Buffered(bytes), mime, None)) => Some((bytes, mime)),
+            Ok((AssetBody::Stream { mut body, .. }, mime, None)) => {
                 let mut bytes = Vec::new();
                 while !body.write_next(&mut bytes)? {}
                 Some((bytes, mime))
             }
-            Some(other) => panic!("expected an unencoded file, got {other:?}"),
+            Ok(other) => panic!("expected an unencoded file, got {other:?}"),
         })
     }
 

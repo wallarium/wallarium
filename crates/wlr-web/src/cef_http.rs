@@ -3,6 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::assets::NoFile;
 use crate::assets::{AssetBody, stream_body::StreamBody};
 use crate::byte_range::ByteRange;
 use crate::{CefPageProblemKind, CefViewId, WebAssets, WebError};
@@ -357,8 +358,11 @@ fn process(
         match connection.socket.read(&mut chunk) {
             Ok(0) => return Ok(Step::Finished),
             Ok(count) => {
-                // No request of a page is this long; its own loading error is enough.
+                // A page can put anything into the address of a request. It gets an
+                // ordinary loading error, which does not say why.
                 if connection.request.len() + count > MAX_HEADER {
+                    connection.request.extend_from_slice(&chunk[..count]);
+                    refusals.push(CefPageProblemKind::CutFile, connection);
                     return Ok(Step::Finished);
                 }
                 connection.request.extend_from_slice(&chunk[..count]);
@@ -410,27 +414,25 @@ fn process(
                 ByteRange::parse(&request[..header_end]),
             )?
         } else {
-            None
+            Err(NoFile::Missing)
         };
-        let encoding = asset.as_ref().and_then(|(_, _, encoding)| *encoding);
-        let is_range = matches!(asset, Some((AssetBody::Stream { range: Some(_), .. }, ..)));
+        let encoding = asset.as_ref().ok().and_then(|(_, _, encoding)| *encoding);
+        let is_range = matches!(asset, Ok((AssetBody::Stream { range: Some(_), .. }, ..)));
         if !is_range {
             connection.deadline = None;
         }
         let mut content_range = String::new();
         let (status, status_code, bytes, mime, length) = match asset {
-            Some((AssetBody::Metadata(length), mime, _)) => {
-                ("200 OK", 200, Vec::new(), mime, length)
-            }
-            Some((AssetBody::Buffered(bytes), mime, _)) => {
+            Ok((AssetBody::Metadata(length), mime, _)) => ("200 OK", 200, Vec::new(), mime, length),
+            Ok((AssetBody::Buffered(bytes), mime, _)) => {
                 let length = bytes.len() as u64;
                 ("200 OK", 200, bytes, mime, length)
             }
-            Some((AssetBody::Unsatisfiable(total), mime, _)) => {
+            Ok((AssetBody::Unsatisfiable(total), mime, _)) => {
                 content_range = format!("Content-Range: bytes */{total}\r\n");
                 ("416 Range Not Satisfiable", 416, Vec::new(), mime, 0)
             }
-            Some((AssetBody::Stream { body, range }, mime, _)) => {
+            Ok((AssetBody::Stream { body, range }, mime, _)) => {
                 let length = body.length();
                 connection.stream = Some(body);
                 match range {
@@ -444,7 +446,14 @@ fn process(
                     }
                 }
             }
-            None => ("404 Not Found", 404, Vec::new(), "text/plain", 0),
+            Err(why) => {
+                let kind = match why {
+                    NoFile::Missing => CefPageProblemKind::MissingFile,
+                    NoFile::UnknownType => CefPageProblemKind::UnknownFile,
+                };
+                refusals.push(kind, connection);
+                ("404 Not Found", 404, Vec::new(), "text/plain", 0)
+            }
         };
         let content_encoding = match encoding {
             Some(encoding) if status_code == 200 => {
@@ -453,9 +462,6 @@ fn process(
             _ => String::new(),
         };
         let header = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nContent-Type: {mime}\r\n{content_range}{content_encoding}Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").into_bytes();
-        if status_code == 404 {
-            refusals.push(CefPageProblemKind::MissingFile, connection);
-        }
         connection.response_status = Some(status_code);
         connection.response = Some((header, bytes, 0));
     }
