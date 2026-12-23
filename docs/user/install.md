@@ -107,15 +107,18 @@ dnf shows the key before it accepts it: compare the fingerprint with the one in 
 `Include = /etc/pacman.d/wallarium.conf` at the end of `/etc/pacman.conf`, then install Wallarium:
 
 ```sh
-sudo pacman -U https://wallarium.github.io/wallarium/wallarium-repository.pkg.tar.zst
+curl -fLO https://wallarium.github.io/wallarium/wallarium-repository.pkg.tar.zst
+sudo pacman -U ./wallarium-repository.pkg.tar.zst
 sudo pacman -Syu wallarium wallarium-web
 ```
 
 The database of the repository is signed and holds the signature of every package, and pacman checks both.
 
 You may change the source file (`/etc/apt/sources.list.d/wallarium.sources`, `/etc/yum.repos.d/wallarium.repo`
-or `/etc/pacman.d/wallarium.conf`): updates keep your version and put the new one next to it. If
-updates of Wallarium stop, look there for a new address.
+or `/etc/pacman.d/wallarium.conf`): updates keep your version, ask nothing, and put a new one next to it when
+the address changes: `wallarium.sources.dpkg-dist`, `wallarium.repo.rpmnew` or `wallarium.conf.pacnew`. If
+updates of Wallarium stop, look there for the new address. To be rid of the repository, remove the package
+`wallarium-repository`, not this file.
 
 `wallarium-web` is for web wallpapers; leave it out if you do not want them. It brings the browser runtime
 that fits the installed version, also when a later version needs another one.

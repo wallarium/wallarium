@@ -19,12 +19,12 @@ if command -v apt-get >/dev/null; then
 	apt-get update -q >/dev/null
 	# A fresh Debian has wget and no curl.
 	if [ "$ID" = debian ]; then tool=wget; else tool=curl; fi
-	apt-get install -y -q ca-certificates sudo gpg $tool >/dev/null 2>&1
+	apt-get install -y -q ca-certificates sudo gpg wget $tool >/dev/null 2>&1
 	cp /check/ca.pem /usr/local/share/ca-certificates/check.crt && update-ca-certificates >/dev/null 2>&1
 	version() { dpkg-query -W -f '${db:Status-Status} ${Version}' "$1" 2>/dev/null | sed -n 's/^installed //p'; }
 	update() { apt-get update && apt-get upgrade -y; }
 	forget() { apt-get clean; rm -f /var/lib/apt/lists/wallarium*; }
-	config="/etc/apt/sources.list.d /etc/apt/keyrings"
+	config=/etc/apt/sources.list.d
 elif command -v dnf >/dev/null; then
 	# The mirror list of Fedora may be out of reach.
 	[ -z "${MIRROR:-}" ] || {
@@ -69,7 +69,7 @@ trusted() {
 		for key in $(rpm -qa --qf '%{VERSION}\n' 'gpg-pubkey*'); do [[ $fingerprint = *"${key^^}" ]] && return 0; done
 		return 1
 	else
-		gpg --batch --with-colons --show-keys /etc/apt/keyrings/wallarium.asc 2>/dev/null | grep -q ":$fingerprint:"
+		gpg --batch --with-colons --show-keys /usr/share/keyrings/wallarium.asc 2>/dev/null | grep -q ":$fingerprint:"
 	fi
 }
 # No package, no repository, no key.
@@ -213,10 +213,9 @@ case $config in
 	remove_by_hand() { dnf -y remove "$1"; }
 	;;
 *)
-	mkdir -p /etc/apt/keyrings
-	parts="/etc/apt/sources.list.d /etc/apt/keyrings"
+	parts=/etc/apt/sources.list.d
 	named() { [ -e /etc/apt/sources.list.d/wallarium.sources ]; }
-	complete() { grep -q '^Signed-By' /etc/apt/sources.list.d/wallarium.sources && grep -q 'END PGP' /etc/apt/keyrings/wallarium.asc; }
+	complete() { grep -q '^Signed-By' /etc/apt/sources.list.d/wallarium.sources && grep -q 'END PGP' /usr/share/keyrings/wallarium.asc; }
 	source=/etc/apt/sources.list.d/wallarium.sources
 	refresh() { apt-get update; }
 	remove_by_hand() { apt-get remove -y "$1"; }
@@ -337,7 +336,7 @@ done
 publication 1
 forget >/dev/null 2>&1
 check "installation before the change of the key" script --no-web
-step() { publication "$1"; forget >/dev/null 2>&1; update >/tmp/log 2>&1 </dev/null; }
+step() { publication "$1"; update >/tmp/log 2>&1 </dev/null; }
 is() { [[ $(version "$1") = *"$2" ]]; }
 step both && is wallarium-repository 2-1 && trusted && trusted "$next" && pass "update: both keys are trusted" || fail "update: both keys are trusted"
 step taken-over && is wallarium-repository 3-1 && is wallarium -2 && pass "update: the new key signs" || fail "update: the new key signs"
@@ -365,19 +364,86 @@ publication 1
 forget >/dev/null 2>&1
 check "installation before the user changes the source" script --no-web
 echo '# mine' >>$source
-[ -z "${tool:-}" ] || update() { apt-get update && apt-get upgrade -y -o Dpkg::Options::=--force-confold; }
 step both && step taken-over && step moved && is wallarium-repository 4-1 && tail -n 1 $source | grep -qx '# mine' && ls $source.* >/tmp/log 2>&1 &&
 	pass "update: the changed source stays, the new one lies next to it" || fail "update: the changed source stays, the new one lies next to it"
+check "  the package manager works" works
+[ -z "${tool:-}" ] || [ -z "$(dpkg --audit)" ] && pass "  no package waits for an answer" || fail "  no package waits for an answer"
 check "  the same command again" script
 tail -n 1 $source | grep -qx '# mine' && pass "  it stays" || fail "  it stays"
 rm $source
 check "the same command after the source was deleted" script
 [ -s $source ] && works >/tmp/log 2>&1 && pass "  it is back" || fail "  it is back"
 
+# An old copy of the script in a system that knows the new address and the new key.
+refused "an old copy of the script" sh /tmp/install.sh
+grep -q "Download it again" /tmp/log && pass "  it says what to do" || fail "  it says what to do"
+works >/tmp/log 2>&1 && pass "  the package manager works" || fail "  the package manager works"
+check "--remove with an old copy of the script" sh /tmp/install.sh --remove
+gone && pass "  nothing left" || fail "  nothing left"
+
+# Whatever is missing or was interrupted, the same command brings back.
+good() { is wallarium-repository "$1-1" && named && complete && works; }
+publication 2
+forget >/dev/null 2>&1
+check "installation before the damage" script --no-web
+if [ -d /etc/pacman.d/gnupg ]; then
+	# The usual way to repair the keyring of pacman.
+	rm -rf /etc/pacman.d/gnupg
+	{ pacman-key --init && pacman-key --populate archlinux; } >/dev/null 2>&1
+elif command -v rpm >/dev/null && command -v dnf >/dev/null; then
+	rm -f /etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium*
+else
+	rm -f /usr/share/keyrings/wallarium.asc
+fi
+check "the same command after the key was lost" script
+check "  repaired" good 1
+check "--remove after that" script --remove
+gone && pass "  nothing left" || fail "  nothing left"
+
+check "installation before the record of the package is lost" script --no-web
+if [ -d /etc/pacman.d/gnupg ]; then
+	rm -rf /var/lib/pacman/local/wallarium-*
+elif command -v dnf >/dev/null; then
+	rpm -e --justdb --nodeps --noscripts wallarium-repository wallarium
+else
+	# Unpacked and not configured, with a source that the user changed.
+	echo '# mine' >>$source
+	get https://github.com/wallarium/wallarium/releases/download/packages/wallarium_0.1.0-2_amd64.deb >/tmp/w.deb
+	publication moved
+	get https://wallarium.github.io/wallarium/wallarium-repository.deb >/tmp/r.deb
+	interrupt() { dpkg --unpack /tmp/r.deb /tmp/w.deb >/dev/null 2>&1; [ -n "$(dpkg --audit)" ]; }
+	check "  interrupted" interrupt
+fi
+publication moved
+check "the same command after an interrupted installation" script --no-web
+check "  repaired" good 4
+[ -z "${tool:-}" ] || check "  interrupted again" interrupt
+check "--remove after an interrupted installation" script --remove
+gone && pass "  nothing left" || fail "  nothing left"
+[ -z "${tool:-}" ] || [ -z "$(dpkg --audit)" ] && pass "  no package is left half-way" || fail "  no package is left half-way"
+publication 2
+forget >/dev/null 2>&1
+
+# As the guide says.
+by_hand() {
+	awk -v family="$1" '
+		/^## Adding the repository by hand/ { part = 1 }
+		/^## What the packages do/ { part = 0 }
+		part && /^\*\*/ { mine = index($0, family) }
+		/^```/ { code = !code && /sh/; next }
+		part && mine && code && /wallarium-repository/' /check/install.md >/tmp/by-hand
+	cat /tmp/by-hand
+	[ -s /tmp/by-hand ] && (cd /tmp && yes | sh -e /tmp/by-hand)
+}
+case $config in *pacman*) guide=Arch ;; *yum*) guide=Fedora ;; *) guide=Ubuntu ;; esac
+check "wallarium-repository by hand, as in the guide" by_hand $guide
+is wallarium-repository 1-1 && complete && pass "  it is there" || fail "  it is there"
+check "the same command after that" script --no-web
+check "  the package manager works" works
+
 # Without the script.
 check "wallarium-repository removed with the package manager" remove_by_hand wallarium-repository
 check "  the package manager works" works
-publication moved
 check "--remove" script --remove
 gone && pass "  nothing left" || fail "  nothing left"
 

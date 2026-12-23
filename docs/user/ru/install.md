@@ -109,15 +109,18 @@ sudo dnf install wallarium wallarium-web
 `Include = /etc/pacman.d/wallarium.conf` и установите Wallarium:
 
 ```sh
-sudo pacman -U https://wallarium.github.io/wallarium/wallarium-repository.pkg.tar.zst
+curl -fLO https://wallarium.github.io/wallarium/wallarium-repository.pkg.tar.zst
+sudo pacman -U ./wallarium-repository.pkg.tar.zst
 sudo pacman -Syu wallarium wallarium-web
 ```
 
 База репозитория подписана, в ней лежит подпись каждого пакета, и pacman проверяет обе.
 
 Файл источника (`/etc/apt/sources.list.d/wallarium.sources`, `/etc/yum.repos.d/wallarium.repo` или
-`/etc/pacman.d/wallarium.conf`) можно менять: обновления оставят ваш вариант и положат новый рядом. Если
-обновления Wallarium перестали приходить, поищите там новый адрес.
+`/etc/pacman.d/wallarium.conf`) можно менять: обновления оставят ваш вариант и ни о чём не спросят, а если
+сменится адрес, положат новый файл рядом: `wallarium.sources.dpkg-dist`, `wallarium.repo.rpmnew` или
+`wallarium.conf.pacnew`. Если обновления Wallarium перестали приходить, поищите новый адрес там. Чтобы убрать
+репозиторий, удалите пакет `wallarium-repository`, а не этот файл.
 
 `wallarium-web` нужен для веб-обоев; если они не нужны, не ставьте его. Он приносит браузерную среду,
 подходящую установленной версии, — и тогда, когда следующей версии понадобится другая.

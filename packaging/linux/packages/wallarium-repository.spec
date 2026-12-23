@@ -23,3 +23,4 @@ cp -a %{stage}/. %{buildroot}
 %files
 %config(noreplace) /etc/yum.repos.d/wallarium.repo
 /etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium*
+/usr/share/wallarium-repository

@@ -36,7 +36,9 @@ UNIT=wallarium.service
 GUIDE=$GITHUB/blob/main/docs/user/install.md
 
 REPOSITORY=wallarium-repository
-APT_KEY=/etc/apt/keyrings/wallarium.asc
+# The keys of the installed package; a later one may have keys that this script does not know.
+KEYS=/usr/share/wallarium-repository/keys
+APT_KEY=/usr/share/keyrings/wallarium.asc
 APT_SOURCE=/etc/apt/sources.list.d/wallarium.sources
 RPM_KEY=/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium
 RPM_SOURCE=/etc/yum.repos.d/wallarium.repo
@@ -96,7 +98,8 @@ check_machine() {
 # Prints the installed packages whose name matches the pattern $1.
 installed() {
 	case $family in
-	apt) dpkg-query -W -f '${db:Status-Status} ${Package}\n' "$1" 2>/dev/null | sed -n 's/^installed //p' ;;
+	# Also what an interrupted installation left.
+	apt) dpkg-query -W -f '${db:Status-Status} ${Package}\n' "$1" 2>/dev/null | sed -n '/^not-installed \|^config-files /!s/^[^ ]* //p' ;;
 	dnf) rpm -qa --qf '%{NAME}\n' "$1" ;;
 	pacman)
 		# Without the configuration, which may be readable by root only.
@@ -172,50 +175,66 @@ fetch_checked() {
 # The version of the installed package that adds the repository.
 repository_version() {
 	case $family in
-	apt) dpkg-query -W -f '${db:Status-Status} ${Version}\n' "$REPOSITORY" 2>/dev/null | sed -n 's/^installed //p' ;;
+	apt) dpkg-query -W -f '${db:Status-Status} ${Version}\n' "$REPOSITORY" 2>/dev/null | sed -n '/^not-installed \|^config-files /!s/^[^ ]* //p' ;;
 	dnf) rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$REPOSITORY" 2>/dev/null | grep -v ' ' ;;
 	pacman) pacman --config /dev/null -Q "$REPOSITORY" 2>/dev/null | cut -d' ' -f2 ;;
 	esac
 }
 
-add_repository() {
+# apt does nothing while a package is unpacked and not configured.
+finish_interrupted() {
+	[ "$family" = apt ] || return 0
+	[ -n "$(dpkg --audit 2>/dev/null)" ] || [ -n "$(ls /var/lib/dpkg/updates 2>/dev/null)" ] || return 0
+	say "Finishing an installation of packages that was interrupted."
+	as_root env DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a ||
+		warn "not all packages could be configured, see above"
+}
+
+# A copy of this script that is older than the system knows neither its keys nor its address.
+check_age() {
 	now=$(repository_version) || now=''
-	# An installed one stays when it is this one or, with an old copy of this script, a later one.
-	if [ -z "$now" ] || ! source_exists ||
-		{ [ "$now" != "$REPOSITORY_VERSION" ] &&
-			[ "$(printf '%s\n' "$now" "$REPOSITORY_VERSION" | sort -V | tail -n 1)" = "$REPOSITORY_VERSION" ]; }; then
-		case $family in
-		apt) file=$REPOSITORY_DEB ;;
-		dnf) file=$REPOSITORY_RPM ;;
-		pacman) file=$REPOSITORY_PACMAN ;;
-		esac
-		fetch_checked "$PACKAGES/${file% *}" "$work/${file% *}" "${file#* }" quiet
-		file=$work/${file% *}
-		# The package manager reads it as another user.
-		chmod 0755 "$work" && chmod 0644 "$file" || return 1
-		case $family in
-		apt)
-			# A source that the user changed stays; one that the user deleted comes back.
-			as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall \
-				-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-				-o Dpkg::Options::=--force-confmiss "$file" || return 1
-			;;
-		dnf)
-			# No other repository is needed for it, and the one it replaces may be the broken one.
-			action=install
-			[ "$now" != "$REPOSITORY_VERSION" ] || action=reinstall
-			as_root dnf -y --disablerepo='*' "$action" "$file" || return 1
-			;;
-		pacman)
+	[ -z "$now" ] || [ "$now" = "$REPOSITORY_VERSION" ] ||
+		[ "$(printf '%s\n' "$now" "$REPOSITORY_VERSION" | sort -V | tail -n 1)" = "$REPOSITORY_VERSION" ] ||
+		die "this copy of the script is older than the installed Wallarium repository. Download it again: curl -fsSL $SITE/install.sh | sh"
+}
+
+pacman_install() {
+	# Makes the key pacman signs trusted keys with, where there is none yet.
+	as_root pacman-key --init || return 1
+	# The files may be there without a record of them, after an installation that was killed.
+	as_root pacman -U --noconfirm --overwrite '*wallarium*' "$1"
+}
+
+# Installs the package also over itself: that brings back whatever is missing or damaged.
+add_repository() {
+	case $family in
+	apt) file=$REPOSITORY_DEB ;;
+	dnf) file=$REPOSITORY_RPM ;;
+	pacman) file=$REPOSITORY_PACMAN ;;
+	esac
+	fetch_checked "$PACKAGES/${file% *}" "$work/${file% *}" "${file#* }" quiet
+	file=$work/${file% *}
+	case $family in
+	# It needs no other package, and apt refuses to work on one that is half installed.
+	apt) as_root dpkg -i "$file" || return 1 ;;
+	dnf)
+		# No other repository is needed for it, and the one it replaces may be the broken one.
+		action=install
+		[ "$(repository_version)" != "$REPOSITORY_VERSION" ] || action=reinstall
+		as_root dnf -y --disablerepo='*' "$action" "$file" || return 1
+		# dnf stumbles once over what it kept from the time of another key.
+		as_root rm -rf /var/cache/libdnf5/wallarium-* || return 1
+		;;
+	pacman)
+		if ! pacman_install "$file"; then
 			# pacman installs nothing while the database of a repository is signed with an unknown key, and
 			# does not even start while the source is missing.
-			[ ! -x "$PACMAN_INCLUDE" ] || as_root "$PACMAN_INCLUDE" remove || return 1
-			# Makes the key pacman signs trusted keys with, where there is none yet.
-			as_root pacman-key --init || return 1
-			as_root pacman -U --noconfirm "$file" || return 1
-			;;
-		esac
-	fi
+			[ -x "$PACMAN_INCLUDE" ] || return 1
+			say "Trying again without the Wallarium repository in /etc/pacman.conf."
+			as_root "$PACMAN_INCLUDE" remove && pacman_install "$file" || return 1
+		fi
+		;;
+	esac
 	# pacman does not stop when the script of a package fails, and the script gives it the key. The repository is
 	# included after that.
 	source_exists && key_trusted "$FINGERPRINT" || return 1
@@ -230,7 +249,7 @@ rpm_keys() {
 		for key in $ALL_KEYS; do
 			case $key in *"$(printf '%s' "${name%-*}" | tr '[:lower:]' '[:upper:]')") echo "$name" ;; esac
 		done
-	done
+	done | sort -u
 }
 
 # The package manager trusts the key $1, or any key of the repository, as far as that can be seen without root: pacman.conf may be readable by
@@ -273,10 +292,12 @@ remove_keys() {
 
 remove_repository() {
 	now=$(repository_version) || now=''
+	[ ! -r "$KEYS" ] || ALL_KEYS="$ALL_KEYS $(cat "$KEYS")"
 	case $family in
 	apt)
-		# Also when only its configuration is left.
-		! dpkg-query -W "$REPOSITORY" >/dev/null 2>&1 || remove_packages "$REPOSITORY" || return 1
+		# In whatever state it is.
+		! dpkg-query -W "$REPOSITORY" >/dev/null 2>&1 ||
+			as_root dpkg --force-remove-reinstreq --purge "$REPOSITORY" || return 1
 		as_root rm -f /var/lib/apt/lists/*wallarium* || return 1
 		;;
 	dnf)
@@ -332,10 +353,10 @@ install_packages() {
 		# a choice, such as the Vulkan driver.
 		if can_ask; then
 			# shellcheck disable=SC2086
-			$root pacman -Syu --needed $packages </dev/tty
+			$root pacman -Syu --needed --overwrite '*wallarium*' $packages </dev/tty
 		else
 			# shellcheck disable=SC2086
-			as_root pacman -Syu --needed --noconfirm $packages
+			as_root pacman -Syu --needed --noconfirm --overwrite '*wallarium*' $packages
 		fi
 		;;
 	esac
@@ -497,6 +518,7 @@ main() {
 	fi
 
 	if [ "$where" = packages ]; then
+		check_age
 		case $have in *wallarium-git*) die "wallarium-git is installed. Remove it first to change to the packages: sudo pacman -R wallarium-git" ;; esac
 	fi
 	fresh=1
@@ -540,6 +562,7 @@ main() {
 	work=$(mktemp -d)
 	[ "$copy" = 0 ] || fetch_uninstaller
 	repository_installed || undo=1
+	finish_interrupted
 	add_repository || die "the repository could not be added, see above"
 	install_packages || die "the packages were not installed or updated, see above"
 	undo=0
@@ -608,6 +631,7 @@ remove_all() {
 	fi
 	if [ -n "$names" ] || [ "$repository" = 1 ]; then
 		find_root || die "removing the packages needs root"
+		finish_interrupted
 		[ -z "$names" ] || remove_packages "$names"
 		if [ "$repository" = 1 ]; then
 			remove_repository || die "the repository or its key could not be removed, see above"

@@ -129,6 +129,17 @@ class ReadFiles(Temporary):
                 build_site.check_successor(state, version)
 
 
+class RepositoryVersion(unittest.TestCase):
+    def test_lower_version_than_published(self):
+        state = {"packages": {name: {"name": "wallarium-repository"} for name in (
+            "wallarium-repository_10-1_amd64.deb", "wallarium-repository-10-1.x86_64.rpm")}}
+        for version in ("10", "11"):
+            build_site.check_repository_version({"REPOSITORY_VERSION": version}, state)
+        build_site.check_repository_version({"REPOSITORY_VERSION": "1"}, {})
+        with self.assertRaisesRegex(build_site.Refused, "lower than the published 10"):
+            build_site.check_repository_version({"REPOSITORY_VERSION": "9"}, state)
+
+
 class Push(Temporary):
     def setUp(self):
         super().setUp()

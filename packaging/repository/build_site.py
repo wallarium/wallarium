@@ -188,6 +188,20 @@ class Signer:
         subprocess.run(["gpgconf", "--homedir", self.home, "--kill", "all"], capture_output=True, check=False)
 
 
+def repository_number(name):
+    """REPOSITORY_VERSION in the name of a published file."""
+    matches = (pattern.fullmatch(name) for pattern in NAMES.values())
+    return next(int(match["version"]) for match in matches if match)
+
+
+def check_repository_version(config, state):
+    """Installed systems do not go back to a lower version of the package with the address and the keys."""
+    published = [name for name, row in state.get("packages", {}).items() if row["name"] == REPOSITORY]
+    before = max(map(repository_number, published), default=0)
+    if int(config["REPOSITORY_VERSION"]) < before:
+        raise Refused(f"REPOSITORY_VERSION {config['REPOSITORY_VERSION']} is lower than the published {before}")
+
+
 def build_repository_package(config, families, signer, folder):
     """Adds the package that brings the address and the keys to the users."""
     folder.mkdir()
@@ -401,6 +415,7 @@ def build(options):
         signer = Signer(pathlib.Path(options.keyring), options.gnupg_home, options.key, options.passphrase_file)
         try:
             check_successor(state, version)
+            check_repository_version(config, state)
             build_repository_package(options.config, families, signer, work / "repository")
             rows = collect(families, state, published, packages, signer, work)
             build_apt(rows, packages, current, site, signer, options.time, work, config)

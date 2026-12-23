@@ -110,7 +110,7 @@ hosts=(wallarium.github.io github.com release-assets.githubusercontent.com new.w
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=wallarium check" -keyout "$out/tls/key.pem" -out "$out/tls/ca.pem" \
 	-addext "subjectAltName=DNS:${hosts[0]},DNS:${hosts[1]},DNS:${hosts[2]},DNS:${hosts[3]}" 2>/dev/null
 mkdir "$out/client"
-cp "$out/tls/ca.pem" "$out/key.asc" "$out/next.asc" "$out/client/"
+cp "$out/tls/ca.pem" "$out/key.asc" "$out/next.asc" "$root/docs/user/install.md" "$out/client/"
 gpg --with-colons --show-keys "$out/next.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }' >"$out/client/next.fingerprint"
 podman network create "$network" >/dev/null
 snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' "$root/packaging/linux/build/Containerfile")

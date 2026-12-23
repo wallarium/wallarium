@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ "$1" = purge ]; then
+	rm -f /etc/apt/sources.list.d/wallarium.sources.save
+	rm -rf /var/lib/wallarium-repository
+fi

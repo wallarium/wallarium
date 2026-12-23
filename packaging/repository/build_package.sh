@@ -29,18 +29,21 @@ note='# Wallarium, live wallpapers: https://github.com/wallarium/wallarium
 # FILE: writes standard input there.
 file() { mkdir -p "$(dirname "$1")"; cat >"$1"; chmod 0644 "$1"; }
 
-# Both are configuration files for dpkg. They stay together until the package is purged, so there is no source
-# without its key, and a changed source is not overwritten.
-gpg --armor --export "${trusted[@]}" | file "$work/apt/etc/apt/keyrings/wallarium.asc"
-file "$work/apt/etc/apt/sources.list.d/wallarium.sources" <<EOF
+# STAGE: writes down all keys of the repository, for the one who removes it.
+all_keys() { printf '%s\n' "${trusted[@]}" $RETIRED_KEYS | file "$1/usr/share/wallarium-repository/keys"; }
+
+# The scripts of the package put the source into /etc/apt/sources.list.d.
+gpg --armor --export "${trusted[@]}" | file "$work/apt/usr/share/keyrings/wallarium.asc"
+file "$work/apt/usr/share/wallarium-repository/wallarium.sources" <<EOF
 $note
 Types: deb
 URIs: $APT_URI
 Suites: stable
 Components: main
 Architectures: amd64
-Signed-By: /etc/apt/keyrings/wallarium.asc
+Signed-By: /usr/share/keyrings/wallarium.asc
 EOF
+all_keys "$work/apt"
 make_deb wallarium-repository "$work/apt" "$REPOSITORY_VERSION"
 
 # A file for each key: from a file with two, of which it has one, dnf does not take the other. Always two files, the
@@ -61,6 +64,7 @@ gpgkey=file://$rpm_key file://$rpm_key-2
 metadata_expire=6h
 skip_if_unavailable=1
 EOF
+all_keys "$work/dnf"
 make_rpm wallarium-repository "$work/dnf" "$REPOSITORY_VERSION"
 
 {
@@ -80,6 +84,7 @@ When = PreTransaction
 Exec = /usr/share/libalpm/scripts/wallarium-repository remove
 AbortOnFail
 EOF
+all_keys "$work/pacman-stage"
 keys=$work/pacman-stage/usr/share/pacman/keyrings
 gpg --export "${trusted[@]}" | file "$keys/wallarium.gpg"
 for key in "${trusted[@]}"; do echo "$key:4:"; done | file "$keys/wallarium-trusted"
