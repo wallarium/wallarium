@@ -17,7 +17,17 @@ pub(crate) struct Ticket {
 pub(crate) enum Outcome {
     Applied,
     NoListener,
-    Exception,
+    /// The page's function was called with the value and threw: the page has it, and
+    /// the same value again would only throw again.
+    Threw,
+    /// The value could not be given to the page: a fault of the engine.
+    Failed,
+}
+impl Outcome {
+    /// The page has got the value.
+    pub fn delivered(self) -> bool {
+        matches!(self, Self::Applied | Self::Threw)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Acknowledgement {
@@ -136,7 +146,7 @@ impl General {
         }
         self.inflight = None;
         let acknowledgement = match outcome {
-            Outcome::Applied => {
+            Outcome::Applied | Outcome::Threw => {
                 self.applied = true;
                 self.retry = None;
                 Acknowledgement::Applied
@@ -146,11 +156,9 @@ impl General {
                 self.retry = Some(retry);
                 acknowledgement
             }
-            Outcome::Exception => {
+            Outcome::Failed => {
                 self.stopped = true;
-                return Err(WebError::Browser(
-                    "general property listener exception".into(),
-                ));
+                return Err(WebError::Browser("general properties not delivered".into()));
             }
         };
         Ok(Some(acknowledgement))
@@ -227,7 +235,15 @@ mod tests {
         assert!(state.request(ms(100_000), true).unwrap().is_none());
     }
     #[test]
-    fn context_replacement_release_stop_and_exception_are_exact() {
+    fn a_listener_that_threw_has_its_value_and_is_not_called_again() {
+        let mut state = General::new(60).unwrap();
+        state.context(Some(PAGE));
+        let ticket = state.request(ms(0), true).unwrap().unwrap();
+        assert!(state.acknowledge(ticket, Outcome::Threw, ms(1)).unwrap());
+        assert!(state.request(ms(100_000), true).unwrap().is_none());
+    }
+    #[test]
+    fn context_replacement_release_stop_and_failure_are_exact() {
         let mut state = General::new(60).unwrap();
         state.context(Some(PAGE));
         let old = state.request(ms(0), true).unwrap().unwrap();
@@ -235,7 +251,7 @@ mod tests {
         state.released(7, 23); // late old release cannot clear the new context.
         let new = state.request(ms(1), true).unwrap().unwrap();
         assert!(!state.acknowledge(old, Outcome::Applied, ms(1)).unwrap());
-        assert!(state.acknowledge(new, Outcome::Exception, ms(1)).is_err());
+        assert!(state.acknowledge(new, Outcome::Failed, ms(1)).is_err());
         state.context(Some(PAGE));
         assert!(state.request(ms(2), true).unwrap().is_none());
         let mut state = General::new(1).unwrap();

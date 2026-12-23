@@ -27,6 +27,8 @@ mod cef_activation;
 pub use cef_activation::{CefActivationReceipt, CefActivationState};
 mod audio;
 mod cef_control;
+mod cef_page_problem;
+pub use cef_page_problem::{CefPageProblem, CefPageProblemKind};
 mod cef_pointer;
 pub use cef_pointer::{CefPointerAdmission, CefPointerEvent, CefPointerTarget};
 mod cef_damage;

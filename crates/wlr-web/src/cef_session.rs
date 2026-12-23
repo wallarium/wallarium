@@ -613,6 +613,8 @@ struct Instance {
     wear: crate::cef_wear::Wear,
     /// The view whose renderer ended, as the helper reported it.
     renderer_terminated: Option<(crate::CefViewId, cef_ipc::RendererTermination)>,
+    /// What the pages had trouble with since the host last asked.
+    page_problems: Vec<crate::CefPageProblem>,
     epoch: u64,
     terminal: Option<String>,
     recovery_reason: Option<CefRecoveryReason>,
@@ -849,6 +851,9 @@ fn error_context(
 ) -> String {
     if trace { compact() } else { full() }
 }
+
+/// Problems kept for a host that does not ask; the helper sends few.
+const MAX_PAGE_PROBLEMS: usize = 64;
 
 /// How many ends of its GPU process one browser may report in the journal.
 const REPORTED_GPU_EXITS: u32 = 8;
@@ -1160,6 +1165,7 @@ impl CefInstance {
                 gpu_exits: 0,
                 gpu_ended: None,
                 gpu_restart_asked: false,
+                page_problems: Vec::new(),
                 wear: crate::cef_wear::Wear::default(),
                 renderer_terminated: None,
                 epoch,
@@ -1816,6 +1822,11 @@ impl CefInstance {
                 .iter()
                 .any(|view| view.graphics.broken_by(ended))
         })
+    }
+    /// Moves out what the pages had trouble with since the last call. None of it ends
+    /// the browser. The views show one project, so no view is named.
+    pub fn take_page_problems(&mut self) -> Vec<crate::CefPageProblem> {
+        std::mem::take(&mut self.instance.page_problems)
     }
     /// Native helper epoch, advanced only after confirmed retirement and recreation.
     pub fn epoch(&self) -> u64 {
@@ -3049,8 +3060,8 @@ impl Instance {
     ) -> Result<bool, WebError> {
         let mut status_drained = false;
         for _ in 0..limit {
-            let needed = HEADER_BYTES - self.header_bytes.len();
-            let mut bytes = [0; HEADER_BYTES];
+            let needed = cef_ipc::status_length(&self.header_bytes)? - self.header_bytes.len();
+            let mut bytes = [0; cef_ipc::MAX_STATUS_BYTES];
             match self.output.read(&mut bytes[..needed]) {
                 Ok(0) => {
                     self.capture_terminal_counts();
@@ -3068,12 +3079,16 @@ impl Instance {
                 }
                 Err(e) => return Err(e.into()),
             }
-            if self.header_bytes.len() != HEADER_BYTES {
+            if self.header_bytes.len() != cef_ipc::status_length(&self.header_bytes)? {
                 continue;
             }
-            bytes.copy_from_slice(&self.header_bytes);
+            let (record, text) = self
+                .header_bytes
+                .split_first_chunk::<HEADER_BYTES>()
+                .expect("a complete status begins with its header");
+            let header = Header::decode(record)?;
+            let text = String::from_utf8_lossy(text).into_owned();
             self.header_bytes.clear();
-            let header = Header::decode(&bytes)?;
             // Retirement reads only what decides it; a view closed by `WLVX`
             // whose browser went during the stop reports it here unread.
             if retiring && !matches!(header.kind, Kind::ScopeReady | Kind::Supervisor) {
@@ -3106,6 +3121,12 @@ impl Instance {
                 Kind::ScopeReady if !self.caps_verified => {
                     self.accept_scope_ready(header)?;
                     reaped |= !self.caps_verified;
+                }
+                Kind::PageProblem(kind) => {
+                    if self.page_problems.len() < MAX_PAGE_PROBLEMS {
+                        self.page_problems
+                            .push(crate::CefPageProblem { kind, text });
+                    }
                 }
                 Kind::Heartbeat
                 | Kind::Properties(_)
@@ -5508,6 +5529,7 @@ impl CefInstance {
                 gpu_exits: 0,
                 gpu_ended: None,
                 gpu_restart_asked: false,
+                page_problems: Vec::new(),
                 wear: crate::cef_wear::Wear::default(),
                 renderer_terminated: None,
                 epoch: 0,

@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use crate::assets::{AssetBody, stream_body::StreamBody};
 use crate::byte_range::ByteRange;
-use crate::{CefViewId, WebAssets, WebError};
+use crate::{CefPageProblemKind, CefViewId, WebAssets, WebError};
 
 const MAX_CONNECTIONS: usize = 8;
+/// Files not given to the page and not taken by the caller yet; more are not told.
+const MAX_REFUSALS: usize = 64;
 const MAX_HEADER: usize = 8192;
 /// For a request, and for a range of a sound or video that the browser leaves unread.
 const DEADLINE: Duration = Duration::from_secs(3);
@@ -111,6 +113,13 @@ struct Connection {
 }
 
 impl Connection {
+    /// The path the request names, without parameters.
+    fn path(&self) -> String {
+        let line = self.request.split(|byte| *byte == b'\r').next();
+        let target = line.and_then(|line| line.split(|byte| *byte == b' ').nth(1));
+        let path = target.and_then(|target| target.split(|byte| *byte == b'?').next());
+        String::from_utf8_lossy(path.unwrap_or_default()).into_owned()
+    }
     fn record_completed_header(&mut self, current: &mut [ViewDocument]) {
         let complete = self
             .response
@@ -142,6 +151,18 @@ pub(crate) struct AssetServer {
     connections: Vec<Connection>,
     /// One entry per view that watches a navigation, at most `MAX_VIEWS`.
     documents: Vec<ViewDocument>,
+    refusals: Refusals,
+}
+/// Paths of files a page asked for and did not get, and why. The browser tells the page
+/// of these, but nobody else.
+#[derive(Debug, Default)]
+struct Refusals(Vec<(CefPageProblemKind, String)>);
+impl Refusals {
+    fn push(&mut self, kind: CefPageProblemKind, connection: &Connection) {
+        if self.0.len() < MAX_REFUSALS {
+            self.0.push((kind, connection.path()));
+        }
+    }
 }
 impl AssetServer {
     pub fn open(entry: &str) -> Result<Self, WebError> {
@@ -162,6 +183,7 @@ impl AssetServer {
             url,
             connections: Vec::with_capacity(MAX_CONNECTIONS),
             documents: Vec::with_capacity(crate::cef_ipc::MAX_VIEWS),
+            refusals: Refusals::default(),
         })
     }
     pub fn install_imports(
@@ -238,6 +260,10 @@ impl AssetServer {
             .find(|document| document.view == view)
             .and_then(|document| document.response.take())
     }
+    /// Moves out what the page asked for and did not get since the last call.
+    pub fn take_refusals(&mut self) -> Vec<(CefPageProblemKind, String)> {
+        std::mem::take(&mut self.refusals.0)
+    }
     /// Drops the watch of a closed view.
     pub fn forget(&mut self, view: CefViewId) {
         self.documents.retain(|document| document.view != view);
@@ -282,7 +308,13 @@ impl AssetServer {
             let mut index = 0;
             while index < self.connections.len() {
                 let connection = &mut self.connections[index];
-                match process(connection, &self.assets, &mut self.documents, now)? {
+                match process(
+                    connection,
+                    &self.assets,
+                    &mut self.documents,
+                    &mut self.refusals,
+                    now,
+                )? {
                     Step::Finished => {
                         self.connections.swap_remove(index);
                         continue;
@@ -303,6 +335,7 @@ fn process(
     connection: &mut Connection,
     assets: &WebAssets,
     current_documents: &mut [ViewDocument],
+    refusals: &mut Refusals,
     now: Instant,
 ) -> Result<Step, WebError> {
     // A previous connection may have spent time in a regular-file syscall. The
@@ -412,6 +445,9 @@ fn process(
             _ => String::new(),
         };
         let header = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nContent-Type: {mime}\r\n{content_range}{content_encoding}Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").into_bytes();
+        if status_code == 404 {
+            refusals.push(CefPageProblemKind::MissingFile, connection);
+        }
         connection.response_status = Some(status_code);
         connection.response = Some((header, bytes, 0));
     }
@@ -425,7 +461,13 @@ fn process(
         // The socket or the file failed: the browser sees a body cut short, and the page
         // an ordinary loading error.
         return Ok(match stream.write_next(&mut connection.socket) {
-            Ok(true) | Err(_) => Step::Finished,
+            Ok(true) => Step::Finished,
+            // The browser needs it no more, as after a navigation.
+            Err(WebError::Io(_)) => Step::Finished,
+            Err(_) => {
+                refusals.push(CefPageProblemKind::CutFile, connection);
+                return Ok(Step::Finished);
+            }
             Ok(false) if stream.sent() > sent => Step::Moved,
             Ok(false) => Step::Waiting,
         });

@@ -1,0 +1,250 @@
+//! What a real browser tells of a page with something wrong, which goes on being shown.
+#[path = "support/ffmpeg.rs"]
+mod ffmpeg;
+#[path = "support/root.rs"]
+mod root;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use wlr_web::CefPageProblemKind as Kind;
+use wlr_web::{
+    AudioState, CefConfig, CefInstance, CefLifetime, CefMediaPlayback, CefMediaProperties,
+    CefMediaSnapshot, CefPoll, CefUserPropertyState, CefViewId, CefViewport, WebAssets,
+};
+
+const VIDEO: [&str; 6] = [
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=0x2060c0:s=64x48:r=30:d=2",
+    "-pix_fmt",
+    "yuv420p",
+];
+
+fn project(name: &str) -> root::TemporaryRoot {
+    let root = root::private_root(name);
+    let pages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/page-problems");
+    for page in std::fs::read_dir(pages).unwrap() {
+        let page = page.unwrap();
+        std::fs::copy(page.path(), root.path().join(page.file_name())).unwrap();
+    }
+    std::fs::copy(
+        root.path().join("sound.html"),
+        root.path().join("index.html"),
+    )
+    .unwrap();
+    for (file, codec) in [
+        ("vp8.webm", "libvpx"),
+        ("vp9.webm", "libvpx-vp9"),
+        ("h264.mp4", "libx264"),
+    ] {
+        let arguments = [&VIDEO[..], &["-c:v", codec]].concat();
+        ffmpeg::ffmpeg(&root.path().join(file), &arguments);
+    }
+    std::fs::copy(
+        root.path().join("h264.mp4"),
+        root.path().join("h264-too.mp4"),
+    )
+    .unwrap();
+    root
+}
+
+fn launch(root: &root::TemporaryRoot, entry: &str) -> CefInstance {
+    let runtime = PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME"));
+    let properties = wlr_content::load_project(root.path())
+        .unwrap()
+        .property_snapshot()
+        .unwrap();
+    let config = CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
+        .unwrap()
+        .with_lifetime(CefLifetime::Continuous)
+        .unwrap()
+        .with_user_properties(&properties)
+        .unwrap();
+    CefInstance::launch_project_scaled(
+        &config,
+        WebAssets::open(root.path(), entry).unwrap(),
+        CefViewport::new([128, 96], 120).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Shows the page for `seconds` after its first frame and returns what was told, with
+/// whether the journal gets it. The page must be drawing to the end.
+fn told(session: &mut CefInstance, seconds: u64) -> Vec<(Kind, String)> {
+    let mut problems = Vec::new();
+    let started = Instant::now();
+    let mut shown: Option<Instant> = None;
+    let mut last = started;
+    while shown.is_none_or(|shown| shown.elapsed() < Duration::from_secs(seconds)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{}",
+            session.diagnostics()
+        );
+        let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+        if let CefPoll::Frame(frame) = view.poll_frame().expect("the wallpaper goes on") {
+            view.recycle_paint(frame).unwrap();
+            shown.get_or_insert_with(Instant::now);
+            last = Instant::now();
+        }
+        problems.extend(session.take_page_problems());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(last.elapsed() < Duration::from_secs(2), "it still draws");
+    problems
+        .into_iter()
+        .map(|problem| {
+            println!(
+                "{:?} {} => {:?}",
+                problem.kind,
+                problem.text,
+                problem.journal().map(|line| line.to_string())
+            );
+            (problem.kind, problem.text)
+        })
+        .collect()
+}
+fn of(told: &[(Kind, String)], kind: Kind) -> Vec<&str> {
+    told.iter()
+        .filter(|problem| problem.0 == kind)
+        .map(|problem| problem.1.as_str())
+        .collect()
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn an_uncaught_exception_and_the_words_of_the_console_are_told() {
+    let root = project("wlr-problems-scripts");
+    let mut session = launch(&root, "scripts.html");
+    let told = told(&mut session, 2);
+    assert_eq!(of(&told, Kind::Exception).len(), 2);
+    let console = of(&told, Kind::Console);
+    assert_eq!(console.len(), 3, "{console:?}");
+    assert!(console[0].contains("at load") && console[0].ends_with("(/load.js:1)"));
+    assert!(console[1].contains("missingName"));
+    assert!(console[2].contains("said by the page"));
+    assert_eq!(told.len(), 5);
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_sound_page_with_interrupted_media_is_not_called_broken() {
+    let root = project("wlr-problems-sound");
+    let mut session = launch(&root, "sound.html");
+    let told = told(&mut session, 3);
+    assert!(
+        told.iter().all(|problem| problem.0 == Kind::Console),
+        "{told:?}"
+    );
+    assert!(
+        !of(&told, Kind::Console)
+            .iter()
+            .any(|line| line.contains("expected"))
+    );
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_refused_request_is_the_closed_network_and_not_a_broken_script() {
+    let root = project("wlr-problems-network");
+    for (entry, kind, text) in [
+        (
+            "network.html",
+            Kind::Network,
+            "connect-src (https://weather.example.org)",
+        ),
+        ("worker.html", Kind::Policy, "worker-src (/draw.js)"),
+    ] {
+        let mut session = launch(&root, entry);
+        let told = told(&mut session, 2);
+        assert_eq!(of(&told, kind), [text]);
+        assert!(of(&told, Kind::Exception).is_empty(), "{told:?}");
+        assert!(!format!("{told:?}").contains("SECRET"), "{told:?}");
+        session.stop().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn missing_files_and_unknown_formats_are_told_apart() {
+    let root = project("wlr-problems-files");
+    let mut session = launch(&root, "files.html");
+    let told = told(&mut session, 2);
+    let mut missing = of(&told, Kind::MissingFile);
+    missing.sort_unstable();
+    assert_eq!(missing, ["/lost-too.webm", "/lost.png", "/lost.webm"]);
+    assert_eq!(of(&told, Kind::Media), ["/h264.mp4"]);
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_page_that_fails_without_end_is_told_a_few_times() {
+    let root = project("wlr-problems-many");
+    for entry in ["frames.html", "reload.html"] {
+        let mut session = launch(&root, entry);
+        let told = told(&mut session, 10);
+        let lines = told
+            .iter()
+            .filter(|(kind, _)| !matches!(kind, Kind::Exception | Kind::Omitted))
+            .count();
+        assert!((1..=8).contains(&lines), "{entry}: {lines}");
+        assert!(of(&told, Kind::Omitted).len() <= 8);
+        session.stop().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn handlers_that_throw_are_told_and_get_the_next_value() {
+    let root = project("wlr-problems-handlers");
+    let mut session = launch(&root, "handlers.html");
+    session
+        .update_media_snapshot(CefMediaSnapshot {
+            enabled: true,
+            playback: CefMediaPlayback::Playing,
+            properties: CefMediaProperties::default(),
+            thumbnail: Default::default(),
+            position: 0.0,
+            duration: 0.0,
+        })
+        .unwrap();
+    session.set_spectrum_state(AudioState::Running, 1).unwrap();
+    let mut told = told(&mut session, 1);
+    session
+        .submit_spectrum(&[0.5; 128], 1, Instant::now())
+        .unwrap();
+    let mut project =
+        wlr_content::resolve_project(root.path(), &std::collections::BTreeMap::new()).unwrap();
+    project
+        .apply_user_values(&std::collections::BTreeMap::from([(
+            "level".to_owned(),
+            wlr_content::PropertyValue::Number(2.0),
+        )]))
+        .unwrap();
+    session
+        .update_user_properties(project.properties())
+        .unwrap();
+    told.extend(self::told(&mut session, 2));
+    let handlers = of(&told, Kind::Console);
+    for name in [
+        "user properties",
+        "general properties",
+        "spectrum",
+        "player status",
+    ] {
+        let lines = handlers.iter().filter(|line| line.contains(name)).count();
+        assert_eq!(lines, 1, "{name}: {told:?}");
+    }
+    assert!(handlers.iter().all(|line| line.contains("(/handlers.js:")));
+    assert_eq!(of(&told, Kind::Exception).len(), 4);
+    assert!(matches!(
+        session.view(CefViewId::FIRST).unwrap().user_property_state(),
+        CefUserPropertyState::Applied { revision, .. } if revision.get() == 2
+    ));
+    session.stop().unwrap();
+}

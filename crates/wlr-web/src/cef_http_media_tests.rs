@@ -282,7 +282,8 @@ fn one_turn_is_short_however_much_is_asked_for() {
 fn a_request_that_is_no_request_ends_only_its_connection() {
     let fixture = Fixture::new("header");
     let mut server = fixture.server();
-    for headers in [format!("X: {}\r\n", "a".repeat(9000))] {
+    {
+        let headers = format!("X: {}\r\n", "a".repeat(9000));
         let mut client = send(&server, "GET", "small.css", &headers);
         let until = Instant::now() + Duration::from_secs(2);
         // The rest of the request is never read, which the client sees as a reset.
@@ -326,7 +327,15 @@ fn a_file_that_cannot_be_served_is_not_there_and_the_page_goes_on() {
             }
         }
     }
-    let below = exchange(&mut server, "GET", "small.css/below.js", "");
+    server.take_refusals();
+    let below = exchange(&mut server, "GET", "small.css/below.js?v=1", "");
+    assert_eq!(
+        server.take_refusals(),
+        [(
+            CefPageProblemKind::MissingFile,
+            "/small.css/below.js".into()
+        )]
+    );
     assert_eq!(below.status(), "404");
     let answer = exchange(&mut server, "GET", "small.css", "");
     assert_eq!(answer.body, b"html{color:red}");
@@ -359,6 +368,10 @@ fn a_file_cut_short_while_it_is_sent_ends_only_its_connection() {
             assert!(Instant::now() < until, "{name} {range}");
             server.tick().expect("the browser stays");
         }
+        assert_eq!(
+            server.take_refusals(),
+            [(CefPageProblemKind::CutFile, format!("/{name}"))]
+        );
         let response = Response::new(&response);
         let promised: usize = response.header("Content-Length").unwrap().parse().unwrap();
         assert!(response.body.len() < promised, "the browser sees the cut");
@@ -393,6 +406,7 @@ fn a_reader_that_stops_is_dropped_and_goes_on_from_the_same_place() {
         .tick_at(deadline)
         .expect("a held video is no fault of the browser");
     assert!(server.connections.is_empty());
+    assert!(server.take_refusals().is_empty(), "nothing is wrong");
 
     rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4 << 20).unwrap();
     let mut response = Vec::new();

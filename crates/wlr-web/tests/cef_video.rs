@@ -1,9 +1,10 @@
 //! `<video>` and `<audio>` files of a project in the real browser, without a sound device.
+#[path = "support/ffmpeg.rs"]
+mod ffmpeg;
 #[path = "support/root.rs"]
 mod root;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use root::TemporaryRoot;
@@ -20,13 +21,7 @@ fn project(name: &str, media: &[(&str, &[&str])]) -> TemporaryRoot {
         std::fs::copy(page.path(), root.path().join(page.file_name())).unwrap();
     }
     for (file, arguments) in media {
-        let status = Command::new("ffmpeg")
-            .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
-            .args(*arguments)
-            .arg(root.path().join(file))
-            .status()
-            .expect("FFmpeg makes the media files");
-        assert!(status.success(), "{file}");
+        ffmpeg::ffmpeg(&root.path().join(file), arguments);
     }
     root
 }

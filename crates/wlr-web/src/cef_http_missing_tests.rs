@@ -54,6 +54,7 @@ fn missing_asset_and_intermediate_are_404_but_entry_is_required_and_sibling_surv
         assets,
         connections: Vec::with_capacity(MAX_CONNECTIONS),
         documents: Vec::new(),
+        refusals: Refusals::default(),
     };
     for target in ["/missing-page.html", "/missing-directory/page.html"] {
         let response = exchange(&mut server, target);

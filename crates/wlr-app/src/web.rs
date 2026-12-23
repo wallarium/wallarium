@@ -11,8 +11,9 @@ use std::{
 use wlr_audio::{MonitorCapture, SpectrumSnapshot, SpectrumState};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_web::{
-    AudioState, CEF_FIRST_PAINT_BUDGET, CefInstance, CefLifetime, CefPoll, CefRecovery,
-    CefRecoveryPoll, CefView, CefViewId, CefViewMut, CefViewport, OwnedPaint, Viewport, WebError,
+    AudioState, CEF_FIRST_PAINT_BUDGET, CefInstance, CefLifetime, CefPageProblem, CefPoll,
+    CefRecovery, CefRecoveryPoll, CefView, CefViewId, CefViewMut, CefViewport, OwnedPaint,
+    Viewport, WebError,
 };
 pub(crate) use wlr_web::{CefConfig, WebAssets};
 
@@ -1523,6 +1524,7 @@ impl WebPlayback {
         if let Some(failure) = &self.cleanup_failure {
             bail!("CEF cleanup: {failure}");
         }
+        self.journal_page_problems();
         if !self.recovery_requested
             && self
                 .session
@@ -1530,7 +1532,6 @@ impl WebPlayback {
                 .is_some_and(CefInstance::page_graphics_lost)
         {
             let reason = "the page lost WebGL with the browser's GPU process";
-            eprintln!("web: {reason}; starting the browser again");
             self.recreate_browser(reason)?;
         }
         if !self.recovery_requested
@@ -1538,7 +1539,6 @@ impl WebPlayback {
             && session.relieve(self.desktop.paused, Instant::now())?
         {
             let reason = "the browser gathered too much memory over a long run";
-            eprintln!("web: {reason}; starting it again");
             self.recreate_browser(reason)?;
         }
         if self.recovery_requested && self.service_recovery(RelaunchPolicy::RetryWithBackoff)? {
@@ -1600,10 +1600,12 @@ impl WebPlayback {
             let snapshot = monitor.snapshot(Instant::now());
             let reading = self.monitor_health.observe(snapshot.state, failure);
             if let Some(failure) = reading.new_failure {
-                self.diagnostics.warning(format!(
+                let warning = format!(
                     "output MONITOR unavailable; web spectrum is zero: {}",
                     failure.reason
-                ));
+                );
+                eprintln!("web: {warning}");
+                self.diagnostics.warning(warning);
             }
             if let Some(report) = reading.report {
                 self.analysis.report(report);
@@ -1741,6 +1743,17 @@ impl WebPlayback {
         }
         self.recreate_browser(&format!("web browser unavailable: {error}"))
     }
+    /// Tells what the page has trouble with. The wallpaper goes on.
+    fn journal_page_problems(&mut self) {
+        let problems = self
+            .session
+            .as_mut()
+            .map(CefInstance::take_page_problems)
+            .unwrap_or_default();
+        for line in problems.iter().filter_map(CefPageProblem::journal) {
+            eprintln!("web: {line}");
+        }
+    }
     /// Retires the browser, whether it runs or not, and starts another within the
     /// restart policy; the last picture stays on screen meanwhile.
     fn recreate_browser(&mut self, reason: &str) -> Result<()> {
@@ -1756,6 +1769,16 @@ impl WebPlayback {
                 trace.recoveries = trace.recoveries.saturating_add(1);
             }
         }
+        self.journal_page_problems();
+        // The reason may end with all the browser said.
+        let line: String = reason
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect();
+        eprintln!("web: {line}; starting the browser again");
         self.diagnostics
             .warning(format!("{reason}; retiring before recreation"));
         self.recovery_requested = true;

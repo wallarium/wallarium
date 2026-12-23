@@ -302,7 +302,23 @@ unsafe extern "C" fn context_created(
             let import_bridge_ready = super::import_image::install(api, &context_ref).is_ok();
             let activity_witness = super::activity_v8::install(&context_ref).ok();
             retain::<cef_v8_handler_t>(root.other);
-            let _ = super::graphics_v8::install(api, &context_ref, root.other.cast());
+            let _ = super::trusted_listener::install(
+                api,
+                &context_ref,
+                root.other.cast(),
+                super::graphics_v8::REPORT,
+                super::graphics_v8::SOURCE,
+                "wlr-internal:graphics-lost-v1",
+            );
+            retain::<cef_v8_handler_t>(root.other);
+            let _ = super::trusted_listener::install(
+                api,
+                &context_ref,
+                root.other.cast(),
+                super::page_call::REPORT,
+                include_str!("page_problems.js"),
+                "wlr-internal:page-problems-v1",
+            );
             register_context(
                 browser,
                 Registration {
@@ -443,6 +459,16 @@ unsafe extern "C" fn register(
             let _object_owner = Ref::owned(object);
             if is_named(name, super::graphics_v8::REPORT) {
                 super::graphics_v8::report(&*(*this.cast::<Root<cef_v8_handler_t>>()).api);
+                return 1;
+            }
+            if is_named(name, super::page_call::REPORT) {
+                let arguments: Vec<_> = (0..if values.is_null() { 0 } else { count })
+                    .map(|index| Ref::owned(*values.add(index)))
+                    .collect();
+                super::page_call::report(
+                    &*(*this.cast::<Root<cef_v8_handler_t>>()).api,
+                    &arguments,
+                );
                 return 1;
             }
             // CEF transfers every argument element independently; the pointer array
@@ -920,7 +946,7 @@ unsafe extern "C" fn message_received(
                             return false;
                         }
                         current.general_document = ticket.document;
-                        if outcome == crate::cef_general::Outcome::Applied {
+                        if outcome.delivered() {
                             current.general_applied = Some((ticket.document, ticket.fps));
                         }
                         true
@@ -964,11 +990,11 @@ unsafe extern "C" fn message_received(
                         return 1;
                     };
                     let outcome = if !import_bridge_ready {
-                        // Existing exact context/ticket Exception ACK keeps the
-                        // initial property/capture gate closed on installation error.
-                        crate::cef_property_state::Outcome::Exception
+                        // The exact context/ticket reply keeps the initial property
+                        // and capture gate closed on an installation error.
+                        crate::cef_general::Outcome::Failed
                     } else if already_applied {
-                        crate::cef_property_state::Outcome::Applied
+                        crate::cef_general::Outcome::Applied
                     } else {
                         super::property_v8::apply(api, &context, &property.bytes)
                     };
@@ -982,7 +1008,7 @@ unsafe extern "C" fn message_received(
                             return false;
                         }
                         current.property_document = property.ticket.document;
-                        if outcome == crate::cef_property_state::Outcome::Applied {
+                        if outcome.delivered() {
                             current.property_applied = property.ticket.revision;
                         }
                         true
@@ -1183,19 +1209,10 @@ unsafe extern "C" fn message_received(
                             }
                         }
                     }
-                    if let Some(call) = listener.execute_function_with_context {
-                        let argument = array.retained().transfer();
-                        stage(5, SendOutcome::Called);
-                        let result = call(
-                            listener.ptr(),
-                            context.retained().transfer(),
-                            ptr::null_mut(),
-                            1,
-                            &argument,
-                        );
-                        drop(Ref::owned(result));
-                        stage(6, SendOutcome::Called);
-                    }
+                    stage(5, SendOutcome::Called);
+                    // The page goes on without this block of the spectrum.
+                    let _ = super::page_call::call(&context, &listener, None, array);
+                    stage(6, SendOutcome::Called);
                 }
                 if let Some(exit) = context.exit {
                     exit(context.ptr());

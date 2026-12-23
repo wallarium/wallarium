@@ -354,61 +354,48 @@ fn no_listener_then_causal_authored_install_retries_full_before_applied_paint() 
     );
 }
 
-fn exception(entry: &str) {
+fn throws(entry: &str) {
     let mut session = launch(entry);
     let deadline = Instant::now() + Duration::from_secs(10);
-    let original = loop {
-        assert!(
-            Instant::now() < deadline,
-            "explicit property exception: {}",
-            session.diagnostics()
-        );
-        match session
-            .view_mut(wlr_web::CefViewId::FIRST)
-            .unwrap()
-            .poll_frame()
-        {
-            Err(error) => break error,
-            Ok(CefPoll::Pending) => std::thread::sleep(Duration::from_millis(1)),
-            Ok(CefPoll::Frame(frame)) => {
-                session
-                    .view_mut(wlr_web::CefViewId::FIRST)
-                    .unwrap()
-                    .recycle_paint(frame)
-                    .unwrap();
-                panic!("failed listener must not publish initial property Ready");
+    let mut told = Vec::new();
+    let mut shown = false;
+    while !shown || told.len() < 2 {
+        assert!(Instant::now() < deadline, "{}", session.diagnostics());
+        let mut view = session.view_mut(wlr_web::CefViewId::FIRST).unwrap();
+        match view.poll_frame().expect("the page stays") {
+            CefPoll::Frame(frame) => {
+                view.recycle_paint(frame).unwrap();
+                shown = true;
             }
-            Ok(CefPoll::Stopped) => panic!("silent stop is not property exception evidence"),
+            CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            CefPoll::Stopped => panic!("an exception stops nothing"),
         }
-    };
-    // Helper stderr must be fully drained/reaped before reading the concrete
-    // callback diagnostic. Only the expected operational exit may be returned;
-    // graceful-close timeout, OS/scope errors remain test failures.
-    if let Err(error) = session.stop() {
-        assert!(
-            matches!(&error,wlr_web::WebError::Browser(message) if message.starts_with("CEF helper exited ") && !message.contains("graceful close timed out")),
-            "unexpected retirement error: {error}"
-        );
+        told.extend(session.take_page_problems());
     }
-    assert!(
-        original.to_string().contains("property listener exception")
-            || session
-                .diagnostics()
-                .contains("property listener exception"),
-        "concrete callback/getter exception, not generic IPC closure: {original}; {}",
-        session.diagnostics()
-    );
-    session.stop().expect("idempotent exact owned retirement");
+    use wlr_web::CefPageProblemKind as Kind;
+    for kind in [Kind::Exception, Kind::Console] {
+        let same = |problem: &&wlr_web::CefPageProblem| problem.kind == kind;
+        let problem = told.iter().find(same).expect("told");
+        assert!(problem.text.contains("first-party property"), "{told:?}");
+    }
+    assert!(matches!(
+        session
+            .view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .user_property_state(),
+        CefUserPropertyState::Applied { .. }
+    ));
+    session.stop().unwrap();
 }
 #[test]
 #[ignore = "requires coordinated native CEF slot and WLR_CEF_RUNTIME"]
-fn throwing_global_listener_getter_is_exception_not_no_listener() {
-    exception("getter-throws.html");
+fn a_listener_getter_that_throws_is_told_and_the_page_stays() {
+    throws("getter-throws.html");
 }
 #[test]
 #[ignore = "requires coordinated native CEF slot and WLR_CEF_RUNTIME"]
-fn throwing_user_callback_is_exception_not_applied() {
-    exception("callback-throws.html");
+fn a_user_callback_that_throws_is_told_and_the_page_stays() {
+    throws("callback-throws.html");
 }
 
 #[test]

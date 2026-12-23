@@ -92,6 +92,9 @@ the picker, the tray and the service must come from the same release.
   animates for part of every second shows fewer frames than the limit; that is expected. Pages with
   heavy canvas or WebGL effects can be far slower. See [Known limitations](../../README.md#known-limitations).
 - **A weather or news wallpaper shows nothing.** Network access is off for web wallpapers.
+- **Part of the page is missing or does not move.** The [service log](#troubleshooting) has lines that
+  start with `web:` and name what went wrong in the page: an error of its script, a file that is not in
+  the project, or a video the browser cannot play.
 
 ## Video problems
 

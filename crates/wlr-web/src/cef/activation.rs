@@ -73,7 +73,7 @@ impl ActivationCapture {
     pub fn outcome(&mut self, ticket: GeneralTicket, outcome: Outcome, now: Duration) {
         if self.phase == Phase::Stopped
             || self.context != Some((ticket.context, ticket.process, ticket.document))
-            || outcome == Outcome::Exception
+            || outcome == Outcome::Failed
             || self.outcome == Some(outcome)
         {
             return;
@@ -110,9 +110,9 @@ impl ActivationCapture {
             return None;
         }
         let kind = match self.outcome? {
-            Outcome::Applied => 1,
+            Outcome::Applied | Outcome::Threw => 1,
             Outcome::NoListener => 2,
-            Outcome::Exception => return None,
+            Outcome::Failed => return None,
         };
         let request = Request {
             id,
