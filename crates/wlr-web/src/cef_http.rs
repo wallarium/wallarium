@@ -17,10 +17,11 @@ const STREAM_CHUNKS_PER_PASS: usize = STREAM_BYTES_PER_PASS / STREAM_CHUNK;
 const STREAM_DEADLINE_BASE_SECS: u64 = 15;
 const STREAM_DEADLINE_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 
-// Unity uses blob scripts and compiles WebAssembly. The helper boundary isolates
-// the project, and CSP grants Wasm compilation while keeping JavaScript eval blocked
-// (decision `web/unity-webgl-supported`).
-const CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
+// A page runs any script of its own project, also one built from a string: eval,
+// Function, setTimeout("tick()", 1000), blob scripts and WebAssembly. The browser's
+// sandbox isolates the project; CSP keeps out scripts from data: and other origins
+// (decision `web/code-from-strings-allowed`).
+const CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
 
 fn stream_deadline(length: u64) -> Duration {
     Duration::from_secs(STREAM_DEADLINE_BASE_SECS + length.div_ceil(STREAM_DEADLINE_BYTES_PER_SEC))

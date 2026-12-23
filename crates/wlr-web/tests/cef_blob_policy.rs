@@ -5,7 +5,7 @@ use wlr_web::{CefConfig, CefInstance, CefLifetime, CefPoll, Viewport, WebAssets}
 
 #[test]
 #[ignore = "requires exact CEF158, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
-fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_blocked() {
+fn blob_scripts_and_code_from_strings_run_while_data_and_remote_scripts_are_csp_blocked() {
     let runtime =
         PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit pinned runtime"));
     let config = CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
@@ -35,8 +35,9 @@ fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_block
             CefPoll::Frame(frame) => {
                 assert_eq!((frame.width, frame.height, frame.stride), (128, 96, 512));
                 assert_eq!(frame.pixels.len(), 128 * 96 * 4);
-                // Green is authored only after two Blob onload stages and four
-                // actual CSP violations; red startup pixels never qualify.
+                // Green is authored only after two Blob onload stages, eval,
+                // Function, a string timer and two actual CSP violations; red
+                // startup pixels never qualify.
                 let complete = frame
                     .pixels
                     .as_chunks::<4>()

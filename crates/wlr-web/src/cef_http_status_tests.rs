@@ -259,9 +259,9 @@ fn wrong_missing_or_duplicate_host_cannot_donate_same_path_document_response() {
 }
 
 #[test]
-fn http_script_policy_allows_blob_and_wasm_in_both_audio_modes() {
+fn http_script_policy_allows_blob_and_code_from_strings_in_both_audio_modes() {
     // Independent full expected policy makes changes to any other directive visible.
-    const EXPECTED: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
+    const EXPECTED: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/blob-script-policy");
     for audio in [false, true] {
         let mut server = AssetServer::at_root(&root, "index.html", audio).unwrap();
