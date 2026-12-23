@@ -158,8 +158,11 @@ impl Summary {
             .filter(|o| match o.stage {
                 Stage::Failed | Stage::RecoveryRequired => true,
                 // Wanted but not running, and the manager knows why: a wallpaper that
-                // was not restored, for one. Stopped by the user it is not `enabled`.
-                Stage::Stopped => o.enabled && o.desired.is_some() && o.last_failure.is_some(),
+                // was not restored, for one. Stopped by the user it is not `enabled`; an
+                // unplugged monitor has nothing to show, whatever its wallpaper met.
+                Stage::Stopped => {
+                    o.connected && o.enabled && o.desired.is_some() && o.last_failure.is_some()
+                }
                 _ => false,
             })
             .map(|o| {
@@ -376,6 +379,7 @@ mod tests {
             last_rejected: None,
             audio: None,
             name: name.into(),
+            connected: true,
             stage,
             enabled: true,
             paused: PauseState {
@@ -516,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wallpaper_the_user_stopped_is_not_a_failure() {
+    fn a_wallpaper_stopped_by_the_user_or_on_an_unplugged_monitor_is_not_a_failure() {
         let mut stopped = output("DP-1", Stage::Stopped, false, true);
         stopped.last_failure = Some(Problem::bare(ProblemCode::RestoreFailed));
         let failed = Summary::of(&status(vec![stopped.clone()]));
@@ -525,6 +529,14 @@ mod tests {
             actions(&failed).contains(&Text::Start.get()),
             "it can be tried again"
         );
+        let mut unplugged = stopped.clone();
+        unplugged.connected = false;
+        let summary = Summary::of(&status(vec![
+            output("eDP-1", Stage::Active, false, true),
+            unplugged,
+        ]));
+        assert_eq!(summary.mood, Mood::Running);
+        assert!(summary.failures.is_empty());
         stopped.enabled = false;
         let summary = Summary::of(&status(vec![stopped]));
         assert_eq!(summary.mood, Mood::Idle);
