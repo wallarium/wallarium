@@ -1238,6 +1238,31 @@ fn source_failure_reaches_every_participant_and_the_completion() {
     assert!(source.take_completion().expect("stored").result.is_err());
 }
 
+/// The worker's control hears that the source's preparation was cut short; a
+/// refusal of the wallpaper is told from it.
+#[test]
+fn a_source_cut_short_by_a_stop_is_no_failure_of_its_worker() {
+    use crate::{
+        cleanup::Cleanup,
+        manager::{Ticket, WorkerControl},
+    };
+    for (error, requested) in [
+        (wlr_video::VideoError::Cancelled, true),
+        (wlr_video::VideoError::Unsupported("codec"), false),
+    ] {
+        let (control, _events) = WorkerControl::for_test(Ticket {
+            request: 1,
+            connection: 0,
+        });
+        control.stop_token().stop();
+        let mut core = core(vec![60]);
+        core.management = Some(control.clone());
+        let refused = core.refuse(Cleanup::of_preparation(&error.into()));
+        let ended = control.as_requested(Err(refused.into()));
+        assert_eq!(ended.is_ok(), requested, "{ended:?}");
+    }
+}
+
 /// A source that was refused before it existed has nothing to retire: the
 /// worker's receipt is clean and carries the refusal itself. Only a
 /// preparation that left work running is a doubt.

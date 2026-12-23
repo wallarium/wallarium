@@ -4,6 +4,12 @@ use crate::manager::DescriptorError;
 use std::os::unix::net::UnixDatagram;
 
 fn exercise(run: impl FnOnce(&WorkerControl) -> Result<()>) -> (Result<()>, Value) {
+    let (result, event) = exercise_receipt(run);
+    assert_eq!(event["clean"], true);
+    (result, event)
+}
+
+fn exercise_receipt(run: impl FnOnce(&WorkerControl) -> Result<()>) -> (Result<()>, Value) {
     let (stream, peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let result = run_worker(
@@ -22,11 +28,13 @@ fn exercise(run: impl FnOnce(&WorkerControl) -> Result<()>) -> (Result<()>, Valu
     let mut bytes = Vec::new();
     peer.take(4097).read_to_end(&mut bytes).unwrap();
     assert!(bytes.len() <= 4096 && bytes.ends_with(b"\n"));
-    let event: Value = serde_json::from_slice(&bytes).unwrap();
+    let last = bytes[..bytes.len() - 1]
+        .split(|byte| *byte == b'\n')
+        .next_back();
+    let event: Value = serde_json::from_slice(last.unwrap()).unwrap();
     assert_eq!(event["event"], "retired");
     assert_eq!(event["request"], 7);
     assert_eq!(event["connection"], 8);
-    assert_eq!(event["clean"], true);
     (result, event)
 }
 
@@ -51,6 +59,63 @@ fn bootstrap_failure_is_bounded_and_reported_before_control_owner_joins() {
     let error = event["error"].as_str().unwrap();
     assert!(error.starts_with("injected bootstrap: "));
     assert_eq!(error.len(), 1024);
+}
+
+/// A worker asked to stop while it prepares ends as asked, with exit code 0:
+/// a stop of the service counts any other code against the cleanup. A refusal
+/// of the wallpaper, an interruption nobody asked for and a cleanup in doubt
+/// stay failures.
+#[test]
+fn a_preparation_cut_short_by_a_stop_request_ends_as_asked() {
+    use wlr_video::VideoError;
+
+    let cancelled = || Err(VideoError::Cancelled.into());
+    // As a source that keeps its failure only as text.
+    let told = |control: &WorkerControl| {
+        control.preparation_interrupted();
+        Err(anyhow::anyhow!("media preparation cancelled"))
+    };
+    type Run = Box<dyn FnOnce(&WorkerControl) -> Result<()>>;
+    let cases: [(&str, bool, Run, bool); 5] = [
+        ("cancelled", true, Box::new(move |_| cancelled()), true),
+        ("told by the source", true, Box::new(told), true),
+        ("nobody asked", false, Box::new(move |_| cancelled()), false),
+        (
+            "refused",
+            true,
+            Box::new(|_| Err(VideoError::Unreadable("moov atom not found".into()).into())),
+            false,
+        ),
+        (
+            "left running",
+            true,
+            Box::new(|_| {
+                crate::cleanup::finish(
+                    Err(VideoError::Cancelled.into()),
+                    Err(VideoError::Cleanup("decoder deadline".into()).into()),
+                )
+            }),
+            false,
+        ),
+    ];
+    for (what, asked, run, requested) in cases {
+        let (result, event) = exercise(|control| {
+            if asked {
+                control.stop_token().stop();
+            }
+            run(control)
+        });
+        assert_eq!(result.is_ok(), requested, "{what}: {result:?}");
+        assert_eq!(event["ok"], requested, "{what}");
+    }
+    let (result, event) = exercise_receipt(|control| {
+        control.stop_token().stop();
+        control.native_retiring();
+        control.factory_enter()?;
+        Err(VideoError::Cancelled.into())
+    });
+    assert!(result.is_err(), "its surface did not say goodbye");
+    assert_eq!(event["clean"], false);
 }
 
 #[test]

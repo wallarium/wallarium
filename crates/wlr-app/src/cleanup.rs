@@ -2,6 +2,7 @@
 //! the result of cleaning up after it.
 use anyhow::Result;
 use wlr_render::RenderError;
+use wlr_video::{SceneSoundError, VideoAudioError, VideoError};
 
 /// Work and the cleanup after it both failed.
 #[derive(Debug)]
@@ -42,28 +43,49 @@ pub(crate) fn failed(primary: anyhow::Error, cleanup: Result<()>) -> anyhow::Err
     }
 }
 
+/// The media failure `cause` carries, whichever step wrapped it.
+fn media_error<'error>(
+    cause: &'error (dyn std::error::Error + 'static),
+) -> Option<&'error VideoError> {
+    cause.downcast_ref::<VideoError>().or_else(|| {
+        if let Some(VideoAudioError::Decode(error)) = cause.downcast_ref::<VideoAudioError>() {
+            return Some(error);
+        }
+        match cause.downcast_ref::<SceneSoundError>()? {
+            SceneSoundError::Source { error, .. } => Some(error),
+            _ => None,
+        }
+    })
+}
+
 /// Whether `error` says that something the failed work owned may still run:
 /// a cleanup recorded by [`finish`], or a decoder that did not retire.
 pub(crate) fn left_running(error: &anyhow::Error) -> bool {
-    use wlr_video::{SceneSoundError, VideoAudioError, VideoError};
-    let unretired = |error: &VideoError| matches!(error, VideoError::Cleanup(_));
     error.chain().any(|cause| {
         cause.is::<CleanupFailure>()
-            || cause.downcast_ref::<VideoError>().is_some_and(unretired)
-            || cause
-                .downcast_ref::<VideoAudioError>()
-                .is_some_and(|error| match error {
-                    VideoAudioError::Cleanup(_) => true,
-                    VideoAudioError::Decode(error) => unretired(error),
-                    VideoAudioError::Audio(_) => false,
-                })
-            || cause
-                .downcast_ref::<SceneSoundError>()
-                .is_some_and(|error| match error {
-                    SceneSoundError::Cleanup(_) => true,
-                    SceneSoundError::Source { error, .. } => unretired(error),
-                    _ => false,
-                })
+            || matches!(media_error(cause), Some(VideoError::Cleanup(_)))
+            || matches!(
+                cause.downcast_ref::<VideoAudioError>(),
+                Some(VideoAudioError::Cleanup(_))
+            )
+            || matches!(
+                cause.downcast_ref::<SceneSoundError>(),
+                Some(SceneSoundError::Cleanup(_))
+            )
+    })
+}
+
+/// Whether `error` is no verdict about the wallpaper: its preparation was
+/// cancelled, or ran out of the time it had.
+pub(crate) fn interrupted(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            media_error(cause),
+            Some(VideoError::Cancelled | VideoError::Timeout(_))
+        ) || matches!(
+            cause.downcast_ref::<wlr_content::ContentError>(),
+            Some(wlr_content::ContentError::Cancelled { .. })
+        )
     })
 }
 
@@ -74,6 +96,8 @@ pub(crate) fn left_running(error: &anyhow::Error) -> bool {
 pub(crate) struct Cleanup {
     pub(crate) error: RenderError,
     pub(crate) confirmed: bool,
+    /// [`interrupted`], kept because `error` is only a text by now.
+    pub(crate) interrupted: bool,
 }
 
 impl Cleanup {
@@ -81,6 +105,7 @@ impl Cleanup {
         Self {
             error,
             confirmed: true,
+            interrupted: false,
         }
     }
 
@@ -88,6 +113,7 @@ impl Cleanup {
         Self {
             error,
             confirmed: false,
+            interrupted: false,
         }
     }
 
@@ -97,6 +123,7 @@ impl Cleanup {
         Self {
             error: RenderError::Source(format!("{error:#}")),
             confirmed: !left_running(error),
+            interrupted: interrupted(error),
         }
     }
 
@@ -112,7 +139,6 @@ impl Cleanup {
 mod tests {
     use super::*;
     use anyhow::Context as _;
-    use wlr_video::{SceneSoundError, VideoAudioError, VideoError};
 
     /// A refusal is told from a doubt by what its error owns, not by its text.
     #[test]
@@ -153,6 +179,40 @@ mod tests {
             let refusal = Cleanup::of_preparation(&outer);
             assert_eq!(refusal.confirmed, !running);
             assert_eq!(refusal.error.to_string(), format!("scene video: {text}"));
+        }
+    }
+
+    /// Only a preparation that was cut short is no verdict.
+    #[test]
+    fn an_interrupted_preparation_is_told_from_a_refusal() {
+        for (error, expected) in [
+            (anyhow::Error::new(VideoError::Cancelled), true),
+            (VideoError::Timeout("preparing audio").into(), true),
+            (VideoAudioError::Decode(VideoError::Cancelled).into(), true),
+            (
+                SceneSoundError::Source {
+                    index: 0,
+                    error: VideoError::Cancelled,
+                }
+                .into(),
+                true,
+            ),
+            (
+                wlr_content::ContentError::Cancelled {
+                    asset: "scene.json".into(),
+                }
+                .into(),
+                true,
+            ),
+            (
+                VideoError::Unreadable("moov atom not found".into()).into(),
+                false,
+            ),
+            (VideoError::Unsupported("codec").into(), false),
+        ] {
+            let outer = Err::<(), _>(error).context("scene video").unwrap_err();
+            assert_eq!(interrupted(&outer), expected, "{outer:#}");
+            assert_eq!(Cleanup::of_preparation(&outer).interrupted, expected);
         }
     }
 }

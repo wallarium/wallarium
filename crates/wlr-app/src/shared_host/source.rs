@@ -542,6 +542,11 @@ impl SourceCore {
     pub(super) fn refuse(&mut self, refusal: Cleanup) -> RenderError {
         wlr_platform::bench::count(wlr_platform::bench::Counter::SourcePreparations);
         self.preparation_unretired = !refusal.confirmed;
+        if refusal.interrupted
+            && let Some(control) = &self.management
+        {
+            control.preparation_interrupted();
+        }
         self.fail(refusal.error)
     }
 

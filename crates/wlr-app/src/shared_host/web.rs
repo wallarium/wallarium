@@ -687,6 +687,7 @@ impl WebProducer {
             return crate::web::finish(Err(error), cleanup).map_err(|error| Cleanup {
                 error: initialization(error),
                 confirmed,
+                interrupted: false,
             });
         }
         if completion.is_some() {
@@ -1173,6 +1174,7 @@ fn retire_browser(
     result.map_err(|error| Cleanup {
         error: RenderError::Initialization(format!("web shutdown: {error:#}")),
         confirmed,
+        interrupted: false,
     })
 }
 
