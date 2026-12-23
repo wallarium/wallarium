@@ -88,7 +88,8 @@ installed() {
 	apt) dpkg-query -W -f '${db:Status-Status} ${Package}\n' "$1" 2>/dev/null | sed -n 's/^installed //p' ;;
 	dnf) rpm -qa --qf '%{NAME}\n' "$1" ;;
 	pacman)
-		pacman -Qq 2>/dev/null | while read -r name; do
+		# Without the configuration, which may be readable by root only.
+		pacman --config /dev/null -Qq 2>/dev/null | while read -r name; do
 			# shellcheck disable=SC2254 # a pattern on purpose
 			case $name in $1) echo "$name" ;; esac
 		done
@@ -124,6 +125,7 @@ as_root() { $root "$@" </dev/null; }
 # Writes standard input to the system file $1.
 write() {
 	cat >"$work/file"
+	[ -s "$work/file" ] || die "nothing to write to $1"
 	as_root mkdir -p "$(dirname "$1")"
 	as_root install -m 0644 "$work/file" "$1"
 }
@@ -146,6 +148,40 @@ fetch_checked() {
 }
 
 # ------------------------------------------------------------------ the repositories
+
+# add or remove: the line of pacman.conf that includes the repository. All of it as root: the file may be
+# readable by root only. It may also be a link, and its owner and mode are the administrator's.
+edit_pacman_config() {
+	cat >"$work/edit.sh" <<'EOF'
+set -eu
+file=$(readlink -f "$2") line=$3
+[ -s "$file" ] || { echo "$file is empty or missing" >&2; exit 1; }
+if [ "$1" = add ]; then
+	! grep -qxF "$line" "$file" || exit 0
+	size=$(stat -c %s "$file")
+	end=$(tail -c 1 "$file")
+	{ { [ -z "$end" ] || echo; } && printf '\n%s\n' "$line"; } >>"$file" || { truncate -s "$size" "$file"; exit 1; }
+	exit 0
+fi
+grep -qxF "$line" "$file" || exit 0
+new=$(mktemp "$file.XXXXXX")
+trap 'rm -f "$new"' EXIT
+cp --attributes-only --preserve=all "$file" "$new"
+# Without the line and the empty one that was added before it.
+awk -v line="$line" '
+	$0 == line { blank = 0; next }
+	blank { print "" }
+	{ blank = ($0 == ""); if (!blank) print }
+	END { if (blank) print "" }' "$file" >"$new"
+# Everything else has to be there still.
+if [ ! -s "$new" ] || [ "$(grep -vxF "$line" "$file" | grep . | cksum)" != "$(grep . "$new" | cksum)" ]; then
+	echo "$file was not changed: the new file is not complete" >&2
+	exit 1
+fi
+mv -f "$new" "$file"
+EOF
+	as_root sh "$work/edit.sh" "$1" "$PACMAN_CONFIG" "Include = $PACMAN_SOURCE"
+}
 
 add_repository() {
 	case $family in
@@ -185,34 +221,52 @@ EOF
 		write "$PACMAN_SOURCE" <<EOF
 # Wallarium, live wallpapers: $GITHUB
 [wallarium]
-# The database has to be signed, and it holds the signature and the SHA-256 of each package, which are
-# checked too. "PackageOptional" is about a separate .sig file, which pacman cannot get from GitHub.
+# The database has to be signed, and it holds the signature of each package, which pacman checks too.
+# "PackageOptional" is about a separate .sig file, which pacman cannot get from GitHub.
 SigLevel = Required PackageOptional
 Server = $SITE/pacman/\$arch
 CacheServer = $GITHUB/releases/download/packages
 EOF
-		if ! grep -qxF "Include = $PACMAN_SOURCE" "$PACMAN_CONFIG"; then
-			{ cat "$PACMAN_CONFIG"; printf '\n%s\n' "Include = $PACMAN_SOURCE"; } | write "$PACMAN_CONFIG"
-		fi
+		edit_pacman_config add
+		;;
+	esac
+}
+
+# Ends the trust in the key; nothing to do where it is not trusted.
+remove_key() {
+	case $family in
+	dnf)
+		rpm -qa --qf '%{NAME} %{VERSION} %{RELEASE}\n' 'gpg-pubkey*' | tr '[:lower:]' '[:upper:]' >"$work/keys"
+		while read -r _ version release; do
+			# The version is the end of the fingerprint, or all of it.
+			case $FINGERPRINT in *"$version") ;; *) continue ;; esac
+			as_root rpmkeys --delete "$FINGERPRINT" >/dev/null 2>&1 ||
+				as_root rpm -e "gpg-pubkey-$(echo "$version-$release" | tr '[:upper:]' '[:lower:]')" || return 1
+		done <"$work/keys"
+		;;
+	pacman)
+		! as_root pacman-key --list-keys "$FINGERPRINT" >/dev/null 2>&1 ||
+			as_root pacman-key --delete "$FINGERPRINT" >/dev/null 2>&1
 		;;
 	esac
 }
 
 remove_repository() {
+	removed=0
 	case $family in
-	apt) as_root rm -f "$APT_SOURCE" "$APT_KEY" /var/lib/apt/lists/wallarium.github.io_* ;;
-	dnf) as_root rm -f "$RPM_SOURCE" "$RPM_KEY" ;;
+	apt) as_root rm -f "$APT_SOURCE" "$APT_KEY" /var/lib/apt/lists/wallarium.github.io_* || removed=1 ;;
+	dnf) as_root rm -rf "$RPM_SOURCE" "$RPM_KEY" /var/cache/libdnf5/wallarium-* || removed=1 ;;
 	pacman)
-		if grep -qxF "Include = $PACMAN_SOURCE" "$PACMAN_CONFIG"; then
-			awk -v line="Include = $PACMAN_SOURCE" '
-				$0 == line { blank = 0; next }
-				blank { print "" }
-				{ blank = ($0 == ""); if (!blank) print }
-				END { if (blank) print "" }' "$PACMAN_CONFIG" | write "$PACMAN_CONFIG"
+		# The file goes only when nothing includes it: pacman does not start without it.
+		if edit_pacman_config remove; then
+			as_root rm -f "$PACMAN_SOURCE" /var/lib/pacman/sync/wallarium.* || removed=1
+		else
+			removed=1
 		fi
-		as_root rm -f "$PACMAN_SOURCE" /var/lib/pacman/sync/wallarium.*
 		;;
 	esac
+	remove_key || removed=1
+	return "$removed"
 }
 
 repository_exists() {
@@ -345,6 +399,20 @@ finish_packages() {
 
 # ------------------------------------------------------------------ what to do
 
+# Also after an error or Ctrl-C.
+clean_up() {
+	# A repository added for an installation that failed would stand in the way of the system's own updates,
+	# and its key would stay trusted.
+	if [ "$undo" = 1 ] && { [ -n "$have" ] || [ -z "$(installed wallarium)" ]; }; then
+		if remove_repository; then
+			say "The repository and its key were removed again." >&2
+		else
+			warn "the repository or its key could not be removed, see above; run this command with --remove"
+		fi
+	fi
+	[ -z "$work" ] || rm -rf "$work"
+}
+
 main() {
 	web='' home=0 remove=0 yes=0 dry_run=0
 	while [ $# -gt 0 ]; do
@@ -372,7 +440,8 @@ main() {
 	fi
 
 	work=''
-	trap '[ -z "$work" ] || rm -rf "$work"' EXIT
+	undo=0
+	trap clean_up EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 
@@ -435,17 +504,12 @@ main() {
 
 	work=$(mktemp -d)
 	[ "$copy" = 0 ] || fetch_uninstaller
-	had_repository=0
-	! repository_exists || had_repository=1
+	repository_exists || undo=1
 	add_repository
-	if ! install_packages; then
-		# A repository that does not work would stand in the way of the system's own updates.
-		if [ "$had_repository" = 0 ] && [ -z "$(installed wallarium)" ]; then
-			remove_repository
-			die "the packages were not installed, see above; the repository was removed again"
-		fi
-		die "the packages were not installed or updated, see above"
-	fi
+	install_packages || die "the packages were not installed or updated, see above"
+	undo=0
+	# Packages of another origin may have been replaced under new names.
+	have_web=$(installed wallarium-web; installed 'wallarium-cef*')
 	if [ "$web" = 0 ] && [ -n "$have_web" ]; then remove_packages "$have_web"; fi
 	[ "$copy" = 0 ] || replace_home_copy
 	finish_packages
@@ -515,11 +579,7 @@ remove_all() {
 		find_root || die "removing the packages needs root"
 		[ -z "$names" ] || remove_packages "$names"
 		if [ "$repository" = 1 ]; then
-			remove_repository
-			case $family in
-			dnf) as_root rpmkeys --delete "$FINGERPRINT" >/dev/null 2>&1 || true ;;
-			pacman) as_root pacman-key --delete "$FINGERPRINT" >/dev/null 2>&1 || true ;;
-			esac
+			remove_repository || die "the repository or its key could not be removed, see above"
 		fi
 	fi
 	[ "$copy" = 0 ] || sh "$work/uninstall/uninstall.sh" </dev/null

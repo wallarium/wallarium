@@ -123,8 +123,9 @@ sudo dnf install wallarium wallarium-web
 ```
 
 **Arch, CachyOS и другие с pacman 6.1 или новее:** добавьте ключ командами
-`sudo pacman-key --add wallarium.asc` и `sudo pacman-key --lsign-key ОТПЕЧАТОК` (отпечаток назван в скрипте),
-а в конец `/etc/pacman.conf` допишите:
+`sudo pacman-key --add wallarium.asc` и `sudo pacman-key --lsign-key ОТПЕЧАТОК` (отпечаток назван в
+[README](../../../README.ru.md#быстрый-старт)). В `/etc/pacman.d/wallarium.conf` запишите текст ниже, а в конец
+`/etc/pacman.conf` — строку `Include = /etc/pacman.d/wallarium.conf`:
 
 ```ini
 [wallarium]
@@ -137,7 +138,7 @@ CacheServer = https://github.com/wallarium/wallarium/releases/download/packages
 sudo pacman -Syu wallarium wallarium-web
 ```
 
-База данных подписана, в ней лежат подпись и SHA-256 каждого пакета, и pacman их проверяет.
+База данных подписана, в ней лежит подпись каждого пакета, и pacman проверяет обе.
 `PackageOptional` относится только к отдельным файлам `.sig`: с GitHub pacman их скачать не может.
 
 `wallarium-web` нужен для веб-обоев; если они не нужны, не ставьте его. Он приносит браузерную среду,
@@ -503,6 +504,11 @@ NoDisplay=true
 - **Пакеты из репозитория** приходят с обновлениями системы (`apt upgrade`, `dnf upgrade`, `pacman -Syu` или
   центр приложений). Служба обоев, если она работает, перезапускается сама. Значок в трее и открытое окно
   выбора остаются прежней версии, пока вы не запустите их заново или не войдёте в сеанс снова.
+  В Arch вскоре после выхода новой версии Wallarium `pacman -Syu` может остановиться с сообщением
+  `wallarium: signature from … is invalid`. База и её подпись — два файла, и до десяти минут серверы GitHub могут
+  отдавать один новый, а другой старый. Тогда pacman останавливает **всё** обновление, а не только Wallarium, и
+  ничего не меняет. Повторите через несколько минут. Если ждать нельзя, на время обновления поставьте `#` перед
+  строкой `Include = /etc/pacman.d/wallarium.conf` в `/etc/pacman.conf`.
 - **Домашний каталог:** выполните [ту же команду](#одна-команда), что и при установке. Установщик остановит
   работающую службу, переключится на новую версию, оставит предыдущую рядом и снова запустит службу, если она
   работала. Вручную: скачайте новый архив и запустите его `install.sh`; чтобы вернуться, запустите
@@ -526,7 +532,8 @@ NoDisplay=true
    `/etc/apt/sources.list.d/wallarium.sources` и `/etc/apt/keyrings/wallarium.asc`.
    **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158`, затем удалите
    `/etc/yum.repos.d/wallarium.repo` и `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium`.
-   **Arch:** удалите репозиторий из `/etc/pacman.conf`, затем
+   **Arch:** удалите строку `Include` из `/etc/pacman.conf`, потом `/etc/pacman.d/wallarium.conf` и ключ
+   (`sudo pacman-key --delete ОТПЕЧАТОК`), затем
    `sudo pacman -R wallarium wallarium-web wallarium-cef158` (по рецепту: `wallarium-bin` или `wallarium-git`).
    **Архив релиза:** запустите `./uninstall.sh` из архива. Он остановит службу и удалит выпуски,
    запускатель, юнит, runtime-хранилище, пункты меню, значки и среду CEF. `./uninstall.sh --purge` удалит

@@ -70,8 +70,17 @@ before=$(unit MainPID)
 publication 2
 check "update with the service running" update
 sed -n '/allarium/p' /tmp/log | tail -n 4 | sed 's/^/     > /' | cut -c1-160
-after=$(unit MainPID)
+# The restart does not hold up the update.
+for _ in $(seq 20); do after=$(unit MainPID); [ "$after" != "$before" ] && [ "$after" != 0 ] && break; sleep 1; done
 [ "$(unit ActiveState)" = active ] && [ "$before" != "$after" ] && pass "  it was restarted" || fail "  it was restarted"
+# A user whose systemd accepts calls and never answers them: the update of the system does not wait for it, the
+# others are served, and the program that runs as that user has no way to the terminal of root.
+useradd -m silent
+before=$after
+check "restart with a user who does not answer" timeout 100 python3 /scripts/silent.py "$(id -u silent)"
+sed 's/^/     > /' /tmp/log
+for _ in $(seq 20); do after=$(unit MainPID); [ "$after" != "$before" ] && [ "$after" != 0 ] && break; sleep 1; done
+[ "$(unit ActiveState)" = active ] && [ "$before" != "$after" ] && pass "  the service of the other user was restarted" || fail "  the service of the other user was restarted"
 check "removal with the service running" script --remove
 [ "$(unit ActiveState)" = inactive ] && pass "  it was stopped" || fail "  it was stopped"
 exit $failed

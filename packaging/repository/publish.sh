@@ -6,6 +6,9 @@
 #   publish.sh push [--out DIR]
 #       puts the prepared files on GitHub and checks what users get
 #
+#   publish.sh fingerprint
+#       writes the fingerprint of wallarium.asc into README.md and README.ru.md
+#
 #   --files DIR            the release archive, the deb, rpm and pacman packages and their .sha256 files,
 #                          as packaging/linux/build-packages.sh made them
 #   --gnupg-home DIR       GnuPG home with the private key; it is only read
@@ -13,7 +16,7 @@
 #   --key FILE             public key (default: wallarium.asc next to this script)
 #   --remote URL           git repository whose gh-pages branch is the site (default: origin of this checkout)
 #   --published DIR        already published package files are taken from here instead of the network
-# Needs podman and git; push also needs gh (logged in) and curl.
+# Needs podman, git and gpg; push also needs gh (logged in) and curl.
 set -eu
 umask 022
 
@@ -62,28 +65,55 @@ for name in sys.argv[2:]: value = value[name]
 print(value)' "$@"
 }
 
+# The commit of the site on GitHub; nothing before the first publication. The branch is absent only then: any
+# other failure must not look like that.
+site_commit() {
+	status=0
+	heads=$(git ls-remote --exit-code --heads "$1" refs/heads/gh-pages) || status=$?
+	case $status in 0) printf '%s\n' "${heads%%[!0-9a-f]*}" ;; 2) ;; *) die "cannot read $1" ;; esac
+}
+
+key_fingerprint() {
+	[ -f "$key" ] || die "$key is missing: the public key belongs into this repository"
+	gpg --batch --with-colons --show-keys "$key" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }'
+}
+
+# The place in both README files where the fingerprint is.
+MARK='<!-- key fingerprint -->'
+fingerprint() {
+	value=$(key_fingerprint)
+	[ -n "$value" ] || die "$key is not a public key"
+	for readme in "$root/README.md" "$root/README.ru.md"; do
+		[ "$(grep -c "\`[^\`]*\`$MARK" "$readme")" = 1 ] || die "$readme has no single place for the fingerprint: \`…\`$MARK"
+		sed -i "s/\`[^\`]*\`$MARK/\`$value\`$MARK/" "$readme"
+	done
+	say "$value"
+}
+
 prepare() {
 	[ -n "$files" ] || die "--files is required"
 	[ -n "$gnupg" ] || die "--gnupg-home is required"
 	[ -n "$remote" ] || die "this checkout has no remote named origin: give --remote"
-	[ -f "$key" ] || die "$key is missing: the public key belongs into this repository"
+	value=$(key_fingerprint)
+	if [ "$key" = "$here/wallarium.asc" ]; then
+		for readme in "$root/README.md" "$root/README.ru.md"; do
+			grep -qF "\`$value\`$MARK" "$readme" || die "$readme does not name the key $value: run 'publish.sh fingerprint' and commit"
+		done
+	fi
 	case $gnupg/ in "$root"/*) die "the private key must not lie in the source tree" ;; esac
 
 	mkdir -p "$out"
-	rm -rf "$out/current" "$out/published" "$out/site" "$out/packages"
+	rm -rf "$out/current" "$out/published" "$out/site" "$out/packages" "$out"/work.*
 	mkdir "$out/published" "$out/site" "$out/packages"
-	# The branch is absent only before the first publication; any other failure must not look like that.
-	status=0
-	git ls-remote --exit-code --heads "$remote" refs/heads/gh-pages >/dev/null || status=$?
-	case $status in
-	0) git clone --quiet --depth 1 --branch gh-pages "$remote" "$out/current" ;;
-	2)
+	site_commit "$remote" >"$out/base"
+	if [ -s "$out/base" ]; then
+		git clone --quiet --depth 1 --branch gh-pages "$remote" "$out/current"
+		git -C "$out/current" rev-parse HEAD >"$out/base"
+	else
 		say "no gh-pages branch yet: this is the first publication"
 		git init --quiet --initial-branch gh-pages "$out/current"
 		git -C "$out/current" remote add origin "$remote"
-		;;
-	*) die "cannot read $remote" ;;
-	esac
+	fi
 	if [ -f "$out/current/published.json" ]; then
 		listed "$out/current/published.json" packages >"$out/published.list"
 		while read -r name sum; do
@@ -104,11 +134,12 @@ prepare() {
 	podman build -q --build-arg "BASE=$base" --build-arg "SNAPSHOT=$snapshot" -t "$image" \
 		"$root/packaging/linux/packages" >/dev/null
 	set -- "$image" python3 -I -B /src/build_site.py --files /files --current /out/current --published /out/published \
-		--key /key.asc --gnupg-home /gnupg --time "$(date +%s)" --site /out/site --packages /out/packages
+		--key /key.asc --gnupg-home /gnupg --keyring /keyring --time "$(date +%s)" --site /out/site --packages /out/packages
 	if [ -n "$passphrase" ]; then
 		set -- -v "$passphrase:/passphrase:ro" "$@" --passphrase-file /passphrase
 	fi
-	podman run --rm --init --network none --security-opt label=disable -v "$here:/src:ro" -v "$files:/files:ro" \
+	# The copy of the private key is in the memory of the container and goes with it, however it ends.
+	podman run --rm --init --network none --security-opt label=disable --tmpfs /keyring:rw,mode=0700 -v "$here:/src:ro" -v "$files:/files:ro" \
 		-v "$gnupg:/gnupg:ro" -v "$key:/key.asc:ro" -v "$out:/out" "$@"
 	say "prepared: $out/site and $out/packages; publish them with: publish.sh push --out $out"
 }
@@ -118,15 +149,30 @@ assets() {
 	gh api --paginate "repos/$REPOSITORY/releases/tags/$1" --jq '.assets[] | "\(.name) \(.state) \(.digest)"'
 }
 
+# The site has the prepared files $1.
+served() {
+	same=0
+	for path in $1; do
+		{ curl -fsSL -o "$out/served" "$SITE_URL/$path" && cmp -s "$out/served" "$out/site/$path"; } || same=1
+	done
+	return "$same"
+}
+
 push() {
 	state=$out/site/published.json
 	[ -f "$state" ] || die "nothing is prepared in $out"
 	version=$(field "$state" version)
 	archive=$(field "$state" archive name)
-	git -C "$out/current" fetch --quiet origin gh-pages 2>/dev/null || true
-	if git -C "$out/current" rev-parse -q --verify origin/gh-pages >/dev/null; then
-		[ "$(git -C "$out/current" rev-parse HEAD)" = "$(git -C "$out/current" rev-parse origin/gh-pages)" ] ||
-			die "the site changed after 'prepare': run it again"
+	# The site is the one that 'prepare' saw, or already the new one: an earlier push broke off after it.
+	live=$(site_commit "$(git -C "$out/current" remote get-url origin)")
+	if [ "$live" != "$(cat "$out/base")" ] &&
+		[ "$live" != "$(git -C "$out/current" rev-parse -q --verify HEAD || true)" ]; then
+		die "the site changed after 'prepare': run it again"
+	fi
+	: >"$out/live.list"
+	if [ -n "$live" ]; then
+		git -C "$out/current" show "$live:published.json" >"$out/live.json"
+		{ listed "$out/live.json" packages; listed "$out/live.json" previous; } >"$out/live.list"
 	fi
 
 	# install.sh names the archive of the release for systems without a repository.
@@ -142,10 +188,11 @@ push() {
 	assets "$RELEASE" >"$out/assets.list"
 	while read -r name sum; do
 		grep -qxF "$name uploaded sha256:$sum" "$out/assets.list" && continue
-		if grep -q "^$name uploaded " "$out/assets.list"; then
+		if grep -q "^$name " "$out/live.list"; then
 			die "the release has another $name: a published file is never replaced; raise the --release number of the packages"
 		fi
-		# An upload that broke off leaves an entry without a file.
+		# Left by an upload that broke off, or by a publication whose site was never published: nobody has
+		# lists that name it.
 		! grep -q "^$name " "$out/assets.list" || gh release delete-asset "$RELEASE" "$name" -R "$REPOSITORY" --yes </dev/null
 		say "uploading $name"
 		gh release upload "$RELEASE" "$out/packages/$name" -R "$REPOSITORY" </dev/null
@@ -163,8 +210,9 @@ push() {
 	if ! git -C "$out/current" diff --cached --quiet; then
 		git -C "$out/current" -c user.name="$(git -C "$root" config user.name)" \
 			-c user.email="$(git -C "$root" config user.email)" commit --quiet -m "Wallarium $version"
-		git -C "$out/current" push --quiet origin HEAD:refs/heads/gh-pages
 	fi
+	[ "$live" = "$(git -C "$out/current" rev-parse HEAD)" ] ||
+		git -C "$out/current" push --quiet origin HEAD:refs/heads/gh-pages
 
 	gh api "repos/$REPOSITORY/pages" >/dev/null 2>&1 ||
 		gh api -X POST "repos/$REPOSITORY/pages" -f "source[branch]=gh-pages" -f "source[path]=/" >/dev/null
@@ -172,13 +220,14 @@ push() {
 	# 3. What users get.
 	say "waiting for $SITE_URL"
 	serial=$(field "$state" time)
-	for path in install.sh published.json apt/mirrors.txt apt/dists/stable/InRelease rpm/mirrorlist \
+	for paths in install.sh published.json apt/mirrors.txt apt/dists/stable/InRelease rpm/mirrorlist \
 		"rpm/$serial/repodata/repomd.xml" "rpm/$serial/repodata/repomd.xml.asc" \
-		pacman/x86_64/wallarium.db pacman/x86_64/wallarium.db.sig; do
+		"pacman/x86_64/wallarium.db pacman/x86_64/wallarium.db.sig"; do
 		attempt=0
-		until curl -fsSL -o "$out/served" "$SITE_URL/$path" && cmp -s "$out/served" "$out/site/$path"; do
+		# The database and its signature always together, as pacman asks for them: a cache then drops them together.
+		until served "$paths"; do
 			attempt=$((attempt + 1))
-			[ "$attempt" -lt 60 ] || die "$SITE_URL/$path is not the published file after 15 minutes; run push again later, and see Settings, Pages in the repository"
+			[ "$attempt" -lt 60 ] || die "$SITE_URL does not have the published $paths after 15 minutes; run push again later, and see Settings, Pages in the repository"
 			sleep 15
 		done
 	done
@@ -194,6 +243,7 @@ push() {
 case $command in
 prepare) prepare ;;
 push) push ;;
+fingerprint) fingerprint ;;
 -h | --help | help) usage ;;
 *) usage >&2; exit 2 ;;
 esac

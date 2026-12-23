@@ -171,9 +171,12 @@ class Push(Temporary):
             "packages": rows, "previous": {name: {"sha256": digest(name.encode())} for name in previous}}))
         if self.git("-C", self.remote, "branch", "--list", "gh-pages"):
             self.git("clone", "-q", "-b", "gh-pages", self.remote, self.out / "current")
+            base = self.git("-C", self.out / "current", "rev-parse", "HEAD")
         else:
             self.git("init", "-q", "-b", "gh-pages", self.out / "current")
             self.git("-C", self.out / "current", "remote", "add", "origin", self.remote)
+            base = ""
+        (self.out / "base").write_text(base)
 
     def push(self):
         return subprocess.run(["sh", str(FOLDER / "publish.sh"), "push", "--out", str(self.out)], env=self.env,
@@ -207,12 +210,49 @@ class Push(Temporary):
         self.assertEqual(self.calls(), [])
 
     def test_a_published_file_is_never_replaced(self):
-        self.releases({**self.releases(), "packages": {"a": digest(b"other")}})
         self.prepare(["a"])
+        self.assertEqual(self.push().returncode, 0)
+        site = self.published()
+        self.calls()
+        self.releases({**self.releases(), "packages": {"a": digest(b"other")}})
+        self.prepare(["a", "b"], previous=["a"])
         done = self.push()
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("never replaced", done.stderr)
-        self.assertEqual((self.calls(), self.published()), ([], ""))
+        self.assertEqual((self.calls(), self.published()), ([], site))
+
+    def reject_pushes(self, reject):
+        hook = self.remote / "hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\nexit {int(reject)}\n")
+        hook.chmod(0o755)
+
+    def test_push_again_after_git_refused(self):
+        for packages, previous in ((["a"], []), (["b"], ["a"])):
+            with self.subTest(packages):
+                self.prepare(packages, previous)
+                self.reject_pushes(True)
+                self.assertNotEqual(self.push().returncode, 0)
+                self.assertNotIn(f"'{packages[0]}'", self.published())
+                self.reject_pushes(False)
+                self.calls()
+                done = self.push()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.calls(), [], "the files are there already")
+                self.assertIn(f"'{packages[0]}'", self.published())
+
+    def test_prepare_again_after_git_refused(self):
+        """A new signature makes another file of the same name, and no published list names the first one."""
+        self.reject_pushes(True)
+        self.prepare(["a"])
+        self.assertNotEqual(self.push().returncode, 0)
+        self.reject_pushes(False)
+        self.releases({**self.releases(), "packages": {"a": digest(b"first signature")}})
+        self.calls()
+        self.prepare(["a"])
+        done = self.push()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.calls(), ["delete-asset a", "upload a"])
 
     def test_broken_upload_is_made_again(self):
         self.releases({**self.releases(), "packages": {"a": None}})
@@ -240,6 +280,68 @@ class Push(Temporary):
         self.assertEqual((done.returncode, self.calls()), (1, []))
 
 
+class Prepare(Temporary):
+    """publish.sh in a copy of the tree, with a podman that only writes down how it was called."""
+
+    def setUp(self):
+        super().setUp()
+        self.tree = self.dir / "tree"
+        for name in ("packaging/repository/publish.sh", "packaging/linux/build/Containerfile", "README.md",
+                     "README.ru.md"):
+            (self.tree / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.tree / name).write_bytes((REPO / name).read_bytes())
+        self.program("podman", f'#!/bin/sh\nprintf "%s\\n" "$@" >{self.dir}/podman.$1\n')
+        self.home, self.files = self.dir / "gnupg", self.dir / "files"
+        self.home.mkdir(mode=0o700)
+        self.files.mkdir()
+        gpg = ["gpg", "--homedir", str(self.home), "--batch", "--quiet"]
+        subprocess.run([*gpg, "--passphrase", "", "--quick-generate-key", "test", "ed25519", "sign", "never"],
+                       check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ["gpgconf", "--homedir", str(self.home), "--kill", "all"], check=False)
+        key = subprocess.run([*gpg, "--armor", "--export"], check=True, capture_output=True).stdout
+        (self.tree / "packaging/repository/wallarium.asc").write_bytes(key)
+        listing = subprocess.run([*gpg, "--with-colons", "--list-keys"], check=True, capture_output=True, text=True)
+        self.fingerprint = next(row.split(":")[9] for row in listing.stdout.splitlines() if row.startswith("fpr"))
+        subprocess.run(["git", "init", "-q", "--bare", str(self.dir / "remote.git")], check=True)
+
+    def publish(self, *arguments):
+        return subprocess.run(["sh", str(self.tree / "packaging/repository/publish.sh"), *map(str, arguments)],
+                              env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"}, capture_output=True,
+                              text=True, timeout=60, check=False)
+
+    def prepare(self):
+        return self.publish("prepare", "--files", self.files, "--gnupg-home", self.home, "--out", self.dir / "out",
+                            "--remote", self.dir / "remote.git")
+
+    def test_both_readme_files_name_the_key(self):
+        done = self.prepare()
+        self.assertIn("publish.sh fingerprint", done.stderr)
+        self.assertEqual((done.returncode, (self.dir / "podman.run").exists()), (1, False))
+        for _ in range(2):
+            self.assertEqual(self.publish("fingerprint").stdout.strip(), self.fingerprint)
+        for name in ("README.md", "README.ru.md"):
+            self.assertEqual((self.tree / name).read_text().count(f"`{self.fingerprint}`"), 1, name)
+        done = self.prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_private_key_is_copied_into_memory_only(self):
+        self.publish("fingerprint")
+        done = self.prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        arguments = (self.dir / "podman.run").read_text().splitlines()
+        keyring = arguments[arguments.index("--keyring") + 1]
+        self.assertIn(keyring, [value.partition(":")[0] for option, value in zip(arguments, arguments[1:])
+                                if option == "--tmpfs"])
+        self.assertIn(f"{self.home}:/gnupg:ro", arguments)
+
+        inside = self.dir / "keyring"
+        inside.mkdir()
+        signer = build_site.Signer(inside, self.home, self.tree / "packaging/repository/wallarium.asc", None)
+        signer.close()
+        self.assertEqual((signer.fingerprint, signer.home.parent), (self.fingerprint, inside))
+        self.assertTrue(list(signer.home.glob("private-keys-v1.d/*.key")))
+
+
 class InstallScript(Temporary):
     def setUp(self):
         super().setUp()
@@ -263,7 +365,7 @@ class InstallScript(Temporary):
     def marks(self):
         path = self.dir / "marks"
         lines = path.read_text().splitlines() if path.exists() else []
-        return [line for line in lines if not line.startswith("pacman -Qq")]
+        return [line for line in lines if line != "pacman --config /dev/null -Qq"]
 
     def test_a_part_of_the_script_does_nothing(self):
         end = len(self.text.rstrip()) - 1

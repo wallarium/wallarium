@@ -107,6 +107,8 @@ script first shows what it is going to do, and asks whether you want web wallpap
 120 MB more to download).
 
 Without `curl`, as on a fresh Debian: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`.
+The repository is signed with the key `not created yet`<!-- key fingerprint -->; the script shows the same
+fingerprint before it adds the key.
 To read the script first, or to install the files by hand, see
 [the installation guide](docs/user/install.md#one-command).
 

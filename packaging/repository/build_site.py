@@ -3,11 +3,12 @@
 publish.sh runs it in the packaging container, without network:
 
     build_site.py --files DIR --current DIR --published DIR --key FILE --gnupg-home DIR
-                  [--passphrase-file FILE] --time SECONDS --site DIR --packages DIR
+                  [--passphrase-file FILE] --keyring DIR --time SECONDS --site DIR --packages DIR
 
 --current is the site as it is now (empty before the first publication) and --published the package files
 it names. --site gets the complete new site, for GitHub Pages; --packages every package file the new
-metadata names, for the "packages" release. Nothing is written elsewhere.
+metadata names, for the "packages" release. --keyring is an empty directory in memory for the copy of the
+private key. Nothing is written elsewhere.
 
 How the files stay consistent while GitHub's caches still serve some old ones:
   apt     InRelease holds its own signature, and the lists it names are fetched by hash; the lists of the
@@ -120,8 +121,8 @@ def check_successor(state, version):
 class Signer:
     """The private key in a temporary keyring, and a second one that has only the public key."""
 
-    def __init__(self, work, gnupg_home, key, passphrase_file):
-        self.home, self.public = work / "gnupg", work / "public"
+    def __init__(self, keyring, gnupg_home, key, passphrase_file):
+        self.home, self.public = keyring / "private", keyring / "public"
         shutil.copytree(gnupg_home, self.home, ignore=lambda folder, names: [
             name for name in names if name.startswith(("S.", ".#")) or name.endswith(".lock")])
         self.public.mkdir()
@@ -350,9 +351,9 @@ def build(options):
     current, published = pathlib.Path(options.current), pathlib.Path(options.published)
     families, archive, version = read_files(options.files)
     state = json.loads((current / STATE).read_text()) if (current / STATE).is_file() else {}
-    with tempfile.TemporaryDirectory(dir=packages.parent) as name:
+    with tempfile.TemporaryDirectory(prefix="work.", dir=packages.parent) as name:
         work = pathlib.Path(name)
-        signer = Signer(work, options.gnupg_home, options.key, options.passphrase_file)
+        signer = Signer(pathlib.Path(options.keyring), options.gnupg_home, options.key, options.passphrase_file)
         try:
             check_successor(state, version)
             rows = collect(families, state, published, packages, signer)
@@ -376,7 +377,7 @@ def build(options):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("files", "current", "published", "key", "gnupg-home", "site", "packages"):
+    for name in ("files", "current", "published", "key", "gnupg-home", "keyring", "site", "packages"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--passphrase-file")
     parser.add_argument("--time", type=int, required=True)
