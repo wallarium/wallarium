@@ -512,3 +512,74 @@ fn verified_pid_reconciles_provisional_records_without_mixing_supervisors() {
         "wrong PID cannot occupy latch"
     );
 }
+
+/// Supervises a child that ends at once, up to the wrapper's own exit.
+/// Returns the host's command channel, its status pipe and the wrapper.
+fn ended_wrapper(
+    scope_ends_with_wrapper: bool,
+) -> (
+    io::PipeWriter,
+    io::PipeReader,
+    std::thread::JoinHandle<Result<i32, WebError>>,
+) {
+    let (source, host) = io::pipe().unwrap();
+    let (status, reports) = io::pipe().unwrap();
+    rustix::io::ioctl_fionbio(&source, true).unwrap();
+    let wrapper = std::thread::spawn(move || {
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        supervise(
+            &mut child,
+            &mut File::from(std::os::fd::OwnedFd::from(source)),
+            io::sink(),
+            || ResourceCounts::from_text(Some("oom 0\noom_kill 0\n"), Some("max 0\n")),
+            supervisor::Reports::over(File::from(std::os::fd::OwnedFd::from(reports))),
+            None,
+            scope_ends_with_wrapper,
+        )
+    });
+    (host, status, wrapper)
+}
+
+/// systemd removes a scope with its last process, and its counters with it.
+/// The host decides about recovery by reading them after the Final, so the
+/// wrapper stays in the scope until the host closes the command channel.
+#[test]
+fn a_systemd_scope_outlives_the_final_until_the_host_settled_it() {
+    let (mut host, mut status, wrapper) = ended_wrapper(true);
+    host.write_all(b"unread command").unwrap();
+    let mut record = [0; crate::cef_ipc::HEADER_BYTES];
+    status.read_exact(&mut record).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !wrapper.is_finished(),
+        "the wrapper left the scope before the host read its counters"
+    );
+    let closed = Instant::now();
+    drop(host);
+    assert_eq!(wrapper.join().unwrap().unwrap(), 0);
+    assert!(closed.elapsed() < CLOSE_GRACE / 2, "{:?}", closed.elapsed());
+}
+
+/// The host removes a contained group itself, after reading it.
+#[test]
+fn a_contained_wrapper_ends_with_its_final() {
+    let (host, _status, wrapper) = ended_wrapper(false);
+    let until = Instant::now() + CLOSE_GRACE;
+    while !wrapper.is_finished() {
+        assert!(Instant::now() < until, "nothing to wait for");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(host);
+    assert_eq!(wrapper.join().unwrap().unwrap(), 0);
+}
+
+/// A host that never settles the Final delays the wrapper by a fixed budget.
+#[test]
+fn a_silent_host_holds_the_scope_only_for_the_budget() {
+    let (source, _host) = io::pipe().unwrap();
+    let source = File::from(std::os::fd::OwnedFd::from(source));
+    let budget = Duration::from_millis(50);
+    let began = Instant::now();
+    await_host_close(&source, budget);
+    assert!(began.elapsed() >= budget);
+}
