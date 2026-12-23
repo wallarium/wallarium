@@ -5,3 +5,7 @@ if [ "$1" = configure ] && aa-enabled --quiet 2>/dev/null; then
 	apparmor_parser -r -T /etc/apparmor.d/wallarium ||
 		echo "wallarium: the AppArmor profile was not loaded; web wallpapers may not start" >&2
 fi
+# "triggered": another package changed files in /usr/lib/wallarium (wallarium.triggers).
+case $1 in
+configure | triggered) /usr/lib/wallarium/running-services restart || true ;;
+esac

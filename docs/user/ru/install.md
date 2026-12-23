@@ -6,9 +6,11 @@
 вместе с сеансом и как удалить. Что нужно заранее, см. в разделе
 [Требования](../../../README.ru.md#требования).
 
+- [Одна команда](#одна-команда)
 - [Перед началом](#перед-началом)
-- [Arch Linux (AUR)](#arch-linux-aur)
-- [Пакеты для Ubuntu, Debian и Fedora](#пакеты-для-ubuntu-debian-и-fedora)
+- [Подключение репозитория вручную](#подключение-репозитория-вручную)
+- [Что делают пакеты](#что-делают-пакеты)
+- [Arch Linux: сборка по рецепту](#arch-linux-сборка-по-рецепту)
 - [Архив релиза (Ubuntu, Debian, Fedora, Arch)](#архив-релиза-ubuntu-debian-fedora-arch)
 - [Веб-обои: среда CEF](#веб-обои-среда-cef)
 - [Первый запуск](#первый-запуск)
@@ -16,6 +18,46 @@
 - [Обновление](#обновление)
 - [Удаление](#удаление)
 - [Установка собственной сборки](#установка-собственной-сборки)
+
+## Одна команда
+
+```sh
+curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
+```
+
+Если нет `curl`: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`. Запускайте от своего имени,
+без `sudo`: права root скрипт попросит сам, когда они понадобятся. Чтобы сначала его прочитать, скачайте,
+посмотрите и запустите `sh install.sh`.
+
+| Система (x86-64) | Что делает команда | Обновления |
+|---|---|---|
+| Ubuntu 24.04 и новее, Debian 13 и новее, Fedora 44, Arch и системы на их основе | подключает подписанный репозиторий Wallarium и ставит пакеты | вместе с обновлениями системы |
+| другие дистрибутивы с glibc 2.39 или новее; системы, где `/usr` только для чтения, например Fedora Silverblue и SteamOS; пользователи без прав root | скачивает [архив релиза](#архив-релиза-ubuntu-debian-fedora-arch), сверяет SHA-256 и ставит в домашний каталог | та же команда ещё раз |
+
+Скрипт показывает свои шаги и спрашивает, прежде чем что-то менять. Повторный запуск безопасен: он обновляет
+Wallarium и сохраняет ваш выбор. Без терминала (в вашем собственном скрипте) он не спрашивает и берёт
+значения по умолчанию. В Arch установка идёт через `pacman -Syu`, то есть обновляется и остальная система:
+частичных обновлений Arch не поддерживает.
+
+**Веб-обоям** нужна браузерная среда: ещё 120 МБ загрузки пакетом или 340 МБ с архивом. Скрипт спросит о ней;
+по умолчанию — да.
+
+Параметры пишутся после `sh -s --`, например
+`curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --no-web`:
+
+| Параметр | Значение |
+|---|---|
+| `--web`, `--no-web` | с веб-обоями или без них, вместо вопроса; так же их можно добавить или убрать позже |
+| `--home` | архив в домашний каталог, даже если есть пакеты |
+| `--remove` | удалить Wallarium и его репозиторий; настройки и выбранные обои останутся |
+| `--yes` | ничего не спрашивать |
+| `--dry-run` | только показать шаги |
+
+**Если раньше вы ставили архив,** команда заменит его пакетами: поставит их, удалит копию из домашнего
+каталога и сохранит настройки и выбранные обои. С `--home` она вместо этого обновит копию. Пакеты,
+поставленные вручную со страницы выпусков, просто обновятся.
+
+Дальше — [Первый запуск](#первый-запуск).
 
 ## Перед началом
 
@@ -27,67 +69,95 @@
 2. **Подпишитесь на обои** в [Мастерской Steam](https://steamcommunity.com/app/431960/workshop/).
    Steam скачивает их в `steamapps/workshop/content/431960`. Wallarium сам находит обычную
    установку Steam, установки из Flatpak и Snap и все каталоги библиотеки Steam.
-3. **Системные пакеты.** Движку нужны драйвер Vulkan, FFmpeg, bubblewrap и клиентская библиотека
+3. **Системные пакеты** — только для архива релиза: пакеты приносят своё сами, кроме драйвера видеокарты
+   NVIDIA. Движку нужны драйвер Vulkan, FFmpeg, bubblewrap и клиентская библиотека
    PulseAudio (сервер PulseAudio из PipeWire тоже подходит). Например:
 
    | Дистрибутив | Пакеты |
    |---|---|
-   | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, драйвер Vulkan (`vulkan-intel`, `vulkan-radeon` или `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (пакет из AUR подтягивает их сам) |
+   | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, драйвер Vulkan (`vulkan-intel`, `vulkan-radeon` или `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` |
    | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2`, `binutils` |
    | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs`, `bzip2`, `binutils` |
 
    Wallarium ищет `ffmpeg`, `ffprobe` и `bwrap` только в системных каталогах (`/usr/bin` и
    подобных), и владельцем файлов должен быть root. Копия в домашнем каталоге не используется.
 
-## Arch Linux (AUR)
+## Подключение репозитория вручную
 
-В AUR пакеты пока не опубликованы. Их рецепты лежат в этом репозитории в `packaging/aur/`, и
-`makepkg` собирает их так же:
+То же самое делает команда. Ключ лежит в скрипте между строками `BEGIN PGP` и `END PGP`; сохраните его как
+`wallarium.asc`.
 
-- **`wallarium-bin`** — готовая сборка выпуска.
-- **`wallarium-git`** — собирает свежий `main` из исходников (это небыстро; нужен `cargo`).
-- **`wallarium-cef158-bin`** — среда CEF для веб-обоев.
+**Ubuntu, Debian:** положите ключ в `/etc/apt/keyrings/wallarium.asc`, а в
+`/etc/apt/sources.list.d/wallarium.sources` запишите:
 
-```sh
-git clone https://github.com/wallarium/wallarium.git
-cd wallarium/packaging/aur/wallarium-bin && makepkg -si
+```
+Types: deb
+URIs: mirror+https://wallarium.github.io/wallarium/apt/mirrors.txt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/wallarium.asc
 ```
 
-Пакет ставит всё в `/usr`: движок и вспомогательные программы — в `/usr/lib/wallarium`, команды
-`wallarium`, `wallarium-picker`, `wallarium-tray` и `wallarium-session` — в `/usr/bin`,
-пользовательский юнит systemd `wallarium.service` (не включён), пункты меню для окна выбора и
-трея, расширение GNOME Shell и тип обоев для KDE Plasma. Среда CEF для веб-обоев — отдельный пакет, pacman показывает его как необязательную
-зависимость; установите его, если нужны веб-обои.
-
-Дальше — [Первый запуск](#первый-запуск).
-
-## Пакеты для Ubuntu, Debian и Fedora
-
-На [странице выпусков](https://github.com/wallarium/wallarium/releases/latest) для каждого семейства
-лежат два пакета, только для x86-64:
-
-- `wallarium` — движок, окно выбора и трей;
-- `wallarium-cef158` — браузерная среда, нужна только веб-обоям (скачать около 125 МБ).
-
-Файлы deb — для Ubuntu 24.04, Ubuntu 26.04 и Debian 13, файлы rpm — для Fedora 44. Положите нужные
-файлы в пустой каталог и установите их оттуда; FFmpeg, загрузчик Vulkan и остальные
-зависимости добавит менеджер пакетов:
-
 ```sh
-sudo apt install ./wallarium*.deb     # Ubuntu, Debian
-sudo dnf install ./wallarium*.rpm     # Fedora
+sudo apt update && sudo apt install wallarium wallarium-web
 ```
 
-Файлы ставятся в `/usr`, как [описано для Arch](#arch-linux-aur); при установке ничего
-не запускается. Позже само запускается одно: при следующем входе в Cinnamon, MATE или XFCE на X11
-службу запускает `/etc/xdg/autostart/wallarium.desktop`. В других сеансах запуск
-[настраиваете вы](#запуск-вместе-с-сеансом).
+**Fedora:** положите ключ в `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium`, а в
+`/etc/yum.repos.d/wallarium.repo` запишите:
 
-Пакеты берутся со страницы выпусков, а не из репозитория, поэтому сама система их не
-обновляет.
+```ini
+[wallarium]
+name=Wallarium
+mirrorlist=https://wallarium.github.io/wallarium/rpm/mirrorlist
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium
+metadata_expire=6h
+skip_if_unavailable=1
+```
 
-- **Если раньше вы ставили архив,** сначала запустите его `./uninstall.sh`. Копия в домашнем
-  каталоге важнее пакета.
+```sh
+sudo dnf install wallarium wallarium-web
+```
+
+**Arch, CachyOS и другие с pacman 6.1 или новее:** добавьте ключ командами
+`sudo pacman-key --add wallarium.asc` и `sudo pacman-key --lsign-key ОТПЕЧАТОК` (отпечаток назван в скрипте),
+а в конец `/etc/pacman.conf` допишите:
+
+```ini
+[wallarium]
+SigLevel = Required PackageOptional
+Server = https://wallarium.github.io/wallarium/pacman/$arch
+CacheServer = https://github.com/wallarium/wallarium/releases/download/packages
+```
+
+```sh
+sudo pacman -Syu wallarium wallarium-web
+```
+
+База данных подписана, в ней лежат подпись и SHA-256 каждого пакета, и pacman их проверяет.
+`PackageOptional` относится только к отдельным файлам `.sig`: с GitHub pacman их скачать не может.
+
+`wallarium-web` нужен для веб-обоев; если они не нужны, не ставьте его. Он приносит браузерную среду,
+подходящую установленной версии, — и тогда, когда следующей версии понадобится другая.
+
+Файлы deb и rpm лежат и на [странице выпусков](https://github.com/wallarium/wallarium/releases/latest).
+Поставленные оттуда, они сами не обновляются.
+
+## Что делают пакеты
+
+Всё ставится в `/usr`: движок и вспомогательные программы — в `/usr/lib/wallarium`, команды `wallarium`,
+`wallarium-picker`, `wallarium-tray` и `wallarium-session` — в `/usr/bin`, пользовательский юнит systemd
+`wallarium.service` (не включён), пункты меню для окна выбора и трея, расширение GNOME Shell и тип обоев для
+KDE Plasma. FFmpeg, загрузчик Vulkan и остальные зависимости добавит менеджер пакетов.
+
+Сами пакеты ничего не запускают. Позже само запускается одно: при следующем входе в Cinnamon, MATE или XFCE
+на X11 службу запускает `/etc/xdg/autostart/wallarium.desktop`. В других сеансах запуск
+[настраиваете вы](#запуск-вместе-с-сеансом). При обновлении работающая служба обоев перезапускается, и обои
+на мгновение пропадают.
+
 - **Ubuntu и веб-обои:** пакет deb приносит профиль AppArmor `/etc/apparmor.d/wallarium`, который
   разрешает движку запускать песочницу браузера. Шаг, [описанный ниже](#веб-обои-в-ubuntu), не нужен,
   а собственные правила Ubuntu для bubblewrap остаются как есть.
@@ -105,7 +175,28 @@ sudo dnf install ./wallarium*.rpm     # Fedora
 
 Дальше — [Первый запуск](#первый-запуск).
 
+## Arch Linux: сборка по рецепту
+
+В AUR пакеты пока не опубликованы. Их рецепты лежат в этом репозитории в `packaging/aur/` — для тех, кому
+`makepkg` удобнее репозитория:
+
+- **`wallarium-bin`** — готовая сборка выпуска.
+- **`wallarium-git`** — собирает свежий `main` из исходников (это небыстро; нужен `cargo`).
+- **`wallarium-cef158-bin`** — среда CEF для веб-обоев.
+
+```sh
+git clone https://github.com/wallarium/wallarium.git
+cd wallarium/packaging/aur/wallarium-bin && makepkg -si
+```
+
+Если позже подключить репозиторий, его пакет заменит `wallarium-bin`.
+
+Дальше — [Первый запуск](#первый-запуск).
+
 ## Архив релиза (Ubuntu, Debian, Fedora, Arch)
+
+[Одна команда](#одна-команда) с `--home` сама скачает, проверит и поставит архив;
+ниже — то же самое вручную.
 
 Архив работает на дистрибутивах x86-64 с **glibc 2.39 или новее**: Ubuntu 24.04 и новее, Debian 13
 и новее, актуальные Fedora и Arch и основанные на них. Веб-обоям в Ubuntu нужен
@@ -162,10 +253,10 @@ cd wallarium-0.1.0-x86_64-linux
 подойдёт). Если среды нет, окно выбора помечает веб-обои
 как недоступные и пишет, какой пакет установить; после установки перезапустите службу обоев.
 
-- **AUR:** установите необязательный пакет со средой CEF, который pacman предлагает для
-  `wallarium-bin` или `wallarium-git`.
-- **deb и rpm:** установите пакет `wallarium-cef158`, он лежит на той же
-  [странице выпусков](https://github.com/wallarium/wallarium/releases), что и `wallarium`.
+- **Пакеты:** выполните [команду установки](#одна-команда) с `--web` или установите пакет `wallarium-web`.
+- **Файлы со [страницы выпусков](https://github.com/wallarium/wallarium/releases):** установите
+  `wallarium-cef158` из того же выпуска, что и `wallarium`.
+- **Рецепт:** соберите `wallarium-cef158-bin`, необязательную зависимость `wallarium-bin` и `wallarium-git`.
 - **Архив релиза:** `install.sh` ставит её, если вы не передали `--no-cef`; чтобы добавить её
   позже, запустите его ещё раз без этого флага (`--cef-archive FILE` берёт уже скачанный архив).
   Вручную её стоит ставить, только если нужно своё расположение:
@@ -409,16 +500,18 @@ NoDisplay=true
 
 ## Обновление
 
-- **AUR:** обновляйте как обычно (пересоберите пакет из нового рецепта: `makepkg -si`). Wallarium 0.1.0
-  работает с более новой браузерной средой: для веб-обоев установите `wallarium-cef158-bin`. Старый
-  `wallarium-cef135-bin` остаётся в системе, но больше не нужен; удалите его командой
+- **Пакеты из репозитория** приходят с обновлениями системы (`apt upgrade`, `dnf upgrade`, `pacman -Syu` или
+  центр приложений). Служба обоев, если она работает, перезапускается сама. Значок в трее и открытое окно
+  выбора остаются прежней версии, пока вы не запустите их заново или не войдёте в сеанс снова.
+- **Домашний каталог:** выполните [ту же команду](#одна-команда), что и при установке. Установщик остановит
+  работающую службу, переключится на новую версию, оставит предыдущую рядом и снова запустит службу, если она
+  работала. Вручную: скачайте новый архив и запустите его `install.sh`; чтобы вернуться, запустите
+  `install.sh` предыдущего архива. Браузерная среда прежней версии удаляется, когда ею не пользуется ни одна
+  из двух оставленных версий.
+- **Рецепт:** пересоберите пакет из нового рецепта (`makepkg -si`): до этого остановите службу
+  (`systemctl --user stop wallarium.service`), после — запустите (`wallarium-session start`). Веб-обоям в
+  Wallarium 0.1.0 нужен `wallarium-cef158-bin`; старую среду удалите командой
   `sudo pacman -R wallarium-cef135-bin`.
-- **deb и rpm:** остановите службу (`systemctl --user stop wallarium.service`), установите новые файлы
-  той же командой, что и в первый раз, и снова запустите службу: `wallarium-session start`.
-- **Архив релиза:** скачайте новый архив и запустите его `install.sh`. Он остановит работающую
-  службу, переключится на новую версию, оставит предыдущую рядом и снова запустит службу, если
-  она работала. Чтобы вернуться, запустите `install.sh` предыдущего архива. Браузерная среда прежней
-  версии удаляется, когда ею не пользуется ни одна из двух оставленных версий.
 
 Миграций между версиями нет: если формат сохранённого состояния изменился, старый файл
 откладывается как `<name>.old-v<N>`, служба стартует с чистого листа, и обои нужно выбрать заново.
@@ -426,15 +519,19 @@ NoDisplay=true
 
 ## Удаление
 
-1. Остановите службу: `systemctl --user stop wallarium.service` — и уберите добавленные строки
-   автозапуска.
-2. **AUR:** `sudo pacman -R wallarium-bin` (или `wallarium-git`).
-   **deb:** `sudo apt purge wallarium wallarium-cef158`.
-   **rpm:** `sudo dnf remove wallarium wallarium-cef158`.
+1. Уберите добавленные строки автозапуска.
+2. `curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --remove` остановит службу и удалит
+   пакеты, репозиторий с его ключом и копию в домашнем каталоге. Настройки и выбранные обои останутся. Вручную:
+   **Ubuntu, Debian:** `sudo apt purge wallarium wallarium-web wallarium-cef158`, затем удалите
+   `/etc/apt/sources.list.d/wallarium.sources` и `/etc/apt/keyrings/wallarium.asc`.
+   **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158`, затем удалите
+   `/etc/yum.repos.d/wallarium.repo` и `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium`.
+   **Arch:** удалите репозиторий из `/etc/pacman.conf`, затем
+   `sudo pacman -R wallarium wallarium-web wallarium-cef158` (по рецепту: `wallarium-bin` или `wallarium-git`).
    **Архив релиза:** запустите `./uninstall.sh` из архива. Он остановит службу и удалит выпуски,
-   запускатель, юнит, runtime-хранилище, пункты меню, значки и среду CEF. Ваши настройки
-   и сохранённые обои останутся. `./uninstall.sh --purge` удалит и их.
-3. Только для пакетов: по желанию удалите настройки и сохранённое состояние: `~/.config/wallarium`,
+   запускатель, юнит, runtime-хранилище, пункты меню, значки и среду CEF. `./uninstall.sh --purge` удалит
+   также настройки и сохранённые обои.
+3. По желанию удалите настройки и сохранённое состояние: `~/.config/wallarium`,
    `~/.cache/wallarium`, `~/.local/share/wallarium` и `~/.local/state/wallarium`.
    После остановки службы можно также удалить её runtime-хранилище
    `$XDG_RUNTIME_DIR/wallarium/store` и хранилище прежних версий `~/.local/state/wallarium-store`,

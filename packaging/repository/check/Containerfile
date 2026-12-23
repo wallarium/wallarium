@@ -1,0 +1,7 @@
+# A distribution with systemd as the first process and what the release archive needs; run.sh gives BASE.
+ARG BASE
+FROM $BASE
+ARG MIRROR
+COPY prepare.sh /prepare.sh
+RUN bash /prepare.sh "$MIRROR"
+CMD ["/usr/lib/systemd/systemd"]

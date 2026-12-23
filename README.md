@@ -63,12 +63,12 @@ GNOME, or the Wallarium wallpaper type is chosen on Plasma, the wallpaper does n
 
 | Distribution | How to install | Notes |
 |---|---|---|
-| **Ubuntu 26.04** | deb package or archive | |
-| **Ubuntu 24.04** | deb package or archive | Its GNOME 46 is too old for the extension; use another desktop |
-| **Debian 13** | deb package or archive | Its GNOME 48 is too old for the extension; use another desktop |
-| **Fedora 44** | rpm package or archive | HEVC video needs FFmpeg from RPM Fusion |
-| **Arch, CachyOS, EndeavourOS, Manjaro** | [Package recipe](docs/user/install.md#arch-linux-aur) or archive | |
-| Others with glibc 2.39 or newer and systemd | Archive | Not tested |
+| **Ubuntu 26.04** | [One command](#quick-start) | |
+| **Ubuntu 24.04** | [One command](#quick-start) | Its GNOME 46 is too old for the extension; use another desktop |
+| **Debian 13** | [One command](#quick-start) | Its GNOME 48 is too old for the extension; use another desktop |
+| **Fedora 44** | [One command](#quick-start) | HEVC video needs FFmpeg from RPM Fusion |
+| **Arch, CachyOS, EndeavourOS, Manjaro** | [One command](#quick-start) | Checked on Arch |
+| Others with glibc 2.39 or newer and systemd | [One command](#quick-start), installs into the home directory | Not tested |
 
 **Graphics:** NVIDIA (the developer's daily machine) and Intel (Arc: 70 of 73 Workshop scenes drew, hardware
 video decoding works) are checked on real hardware. AMD should work through Mesa and has not been tested.
@@ -96,39 +96,25 @@ belong to their authors; click a name to open its Steam Workshop page.
 You need Wallpaper Engine in your Steam library (it is a Windows app, but Steam downloads it and your
 Workshop subscriptions on Linux too) and one of the [supported desktops](#supported-systems).
 
-**Ubuntu, Debian, Fedora.** Download the `wallarium` package for your distribution from the
-[latest release](https://github.com/wallarium/wallarium/releases/latest) into an empty folder, together
-with `wallarium-cef158` if you want web wallpapers, and install them from there:
-
 ```sh
-sudo apt install ./wallarium*.deb     # Ubuntu 24.04, 26.04, Debian 13
-sudo dnf install ./wallarium*.rpm     # Fedora 44
+curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
 ```
 
-**Arch Linux and derivatives.** The packages are not in the AUR yet; until they are, build the
-prebuilt-binary package from its recipe in this repository:
+On Ubuntu, Debian, Fedora, Arch and systems based on them this adds the signed Wallarium repository and
+installs the packages, so **new versions arrive with the updates of your system**. On other distributions,
+or without root, it installs the release archive into your home directory; the same command updates it. The
+script first shows what it is going to do, and asks whether you want web wallpapers (a browser runtime,
+120 MB more to download).
 
-```sh
-git clone https://github.com/wallarium/wallarium.git
-cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # prebuilt release
-```
-
-`packaging/aur/wallarium-git` builds the latest `main` from source instead. Web wallpapers additionally need
-`wallarium-cef158-bin` (the CEF browser runtime).
-
-**Any of them, without root.** The archive from the same release installs into your home directory. On
-Ubuntu, web wallpapers then need [one more step](docs/user/install.md#web-wallpapers-on-ubuntu).
-
-```sh
-tar --zstd -xf wallarium-0.1.0-x86_64-linux.tar.zst
-cd wallarium-0.1.0-x86_64-linux
-./install.sh
-```
+Without `curl`, as on a fresh Debian: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`.
+To read the script first, or to install the files by hand, see
+[the installation guide](docs/user/install.md#one-command).
 
 **Then:**
 
-1. Start the service from your graphical session: `wallarium-session start` (`install.sh` does it for you
-   on Wayland). On GNOME, first log out and in, then [switch on the extension](docs/user/install.md#gnome).
+1. On Wayland the wallpaper service is running already; elsewhere start it from your graphical session:
+   `wallarium-session start`. On GNOME, first log out and in, then
+   [switch on the extension](docs/user/install.md#gnome).
 2. Open **Wallarium** from your application menu (or run `wallarium-picker`). A short setup
    wizard finds your Steam library and the Wallpaper Engine assets, and offers a few wallpapers
    that are known to work.
@@ -267,7 +253,7 @@ More symptoms and fixes: [docs/user/troubleshooting.md](docs/user/troubleshootin
 
 ## Documentation
 
-- [Installation](docs/user/install.md): release archive, AUR, deb and rpm, web runtime, autostart, uninstall.
+- [Installation](docs/user/install.md): one command, packages, release archive, web runtime, autostart, updates, uninstall.
 - [Usage](docs/user/usage.md): the picker, the tray and the command line.
 - [The control socket](docs/user/control-socket.md): for programs that follow or control the wallpaper.
 - [Configuration](docs/user/configuration.md): frame rate, power policies, sound, where files live.

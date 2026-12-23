@@ -1,0 +1,11 @@
+# pacman: after the whole transaction, so that an update of the browser runtime restarts the service too.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/wallarium/*
+
+[Action]
+Description = Restarting the Wallarium service where it is running...
+When = PostTransaction
+Exec = /usr/lib/wallarium/running-services restart

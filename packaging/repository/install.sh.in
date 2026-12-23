@@ -1,0 +1,531 @@
+#!/bin/sh
+# Installs and updates Wallarium, live wallpapers for Linux: https://github.com/wallarium/wallarium
+#
+#   curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
+#   wget -qO- https://wallarium.github.io/wallarium/install.sh | sh
+#
+# On Ubuntu, Debian, Fedora, Arch and systems based on them it adds the signed Wallarium repository and
+# installs the packages, so later versions arrive with the updates of the system. Elsewhere, and
+# without root, it installs the release archive into the home directory. It shows what it is going to do
+# first. Options go after "sh -s --": see --help.
+
+# The shell reads this block to its end before it runs anything: a download that broke off does nothing.
+{
+set -eu
+umask 022
+
+VERSION='@VERSION@'
+SITE=https://wallarium.github.io/wallarium
+GITHUB=https://github.com/wallarium/wallarium
+FINGERPRINT='@FINGERPRINT@'
+KEY='@KEY@'
+ARCHIVE_SHA256='@ARCHIVE_SHA256@'
+UNINSTALL_SHA256='@UNINSTALL_SHA256@'
+LEFTOVERS_SHA256='@LEFTOVERS_SHA256@'
+GLIBC=2.39
+UNIT=wallarium.service
+GUIDE=$GITHUB/blob/main/docs/user/install.md
+
+APT_KEY=/etc/apt/keyrings/wallarium.asc
+APT_SOURCE=/etc/apt/sources.list.d/wallarium.sources
+RPM_KEY=/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium
+RPM_SOURCE=/etc/yum.repos.d/wallarium.repo
+PACMAN_CONFIG=/etc/pacman.conf
+PACMAN_SOURCE=/etc/pacman.d/wallarium.conf
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+	cat <<'EOF'
+Installs Wallarium, or updates it if it is installed.
+
+  curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
+  curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- OPTIONS
+
+  --web, --no-web   with or without web wallpapers, which need a browser runtime. Without either, a
+                    new installation asks, or takes it when there is no terminal to ask on; an update
+                    keeps what is there
+  --home            install the release archive into the home directory, without root and without a
+                    repository; to update it, run the same command again
+  --remove          remove Wallarium and its repository; settings and chosen wallpapers stay
+  --yes             ask nothing
+  --dry-run         only show what would be done
+EOF
+}
+
+# ------------------------------------------------------------------ the system
+
+# Prints apt, dnf or pacman: what the Wallarium packages of this system come with. Nothing for others.
+find_family() {
+	[ -r /etc/os-release ] || return 0
+	names=$(. /etc/os-release && printf ' %s %s ' "${ID:-}" "${ID_LIKE:-}")
+	# Systems whose /usr belongs to an image: packages do not last there or cannot be installed at all.
+	[ ! -e /run/ostree-booted ] || return 0
+	if awk '($2 == "/" || $2 == "/usr") && $4 ~ /(^|,)ro(,|$)/ { found = 1 } END { exit !found }' /proc/mounts; then
+		return 0
+	fi
+	case $names in
+	*' steamos '* | *' rhel '* | *' centos '* | *' suse '* | *' opensuse '*) ;;
+	*' debian '* | *' ubuntu '*) ! command -v apt-get >/dev/null || echo apt ;;
+	*' fedora '*) ! command -v dnf >/dev/null || echo dnf ;;
+	*' arch '*) ! command -v pacman >/dev/null || echo pacman ;;
+	esac
+}
+
+check_machine() {
+	[ "$(uname -s)" = Linux ] || die "this script is for Linux; for other systems see $GITHUB#readme"
+	[ "$(uname -m)" = x86_64 ] || die "Wallarium is built for x86_64, and this is $(uname -m)"
+	glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
+	[ "$(printf '%s\n' "$GLIBC" "${glibc:-0}" | sort -V | head -n1)" = "$GLIBC" ] ||
+		die "Wallarium needs glibc $GLIBC or newer, and this system has ${glibc:-another C library}. It runs on Ubuntu 24.04, Debian 13, Fedora 44, Arch and newer. On an older system build it from source: $GITHUB#building-from-source"
+}
+
+# Prints the installed packages whose name matches the pattern $1.
+installed() {
+	case $family in
+	apt) dpkg-query -W -f '${db:Status-Status} ${Package}\n' "$1" 2>/dev/null | sed -n 's/^installed //p' ;;
+	dnf) rpm -qa --qf '%{NAME}\n' "$1" ;;
+	pacman)
+		pacman -Qq 2>/dev/null | while read -r name; do
+			# shellcheck disable=SC2254 # a pattern on purpose
+			case $name in $1) echo "$name" ;; esac
+		done
+		;;
+	esac
+}
+
+can_ask() { [ "$yes" = 0 ] && (: </dev/tty) 2>/dev/null; }
+
+# The question $1; Enter and no terminal mean yes.
+confirm() {
+	can_ask || return 0
+	printf '%s [Y/n] ' "$1" >/dev/tty
+	read -r answer </dev/tty || return 1
+	case $answer in '' | [Yy]*) return 0 ;; *) return 1 ;; esac
+}
+
+# How to become root: nothing for root itself, or a program that is allowed to do it now.
+find_root() {
+	root=''
+	[ "$(id -u)" != 0 ] || return 0
+	for root in sudo doas; do
+		command -v "$root" >/dev/null 2>&1 || continue
+		if "$root" -n true 2>/dev/null; then return 0; fi
+		if (: </dev/tty) 2>/dev/null && "$root" true </dev/tty; then return 0; fi
+	done
+	return 1
+}
+
+# The package manager must not read the rest of this script from standard input.
+as_root() { $root "$@" </dev/null; }
+
+# Writes standard input to the system file $1.
+write() {
+	cat >"$work/file"
+	as_root mkdir -p "$(dirname "$1")"
+	as_root install -m 0644 "$work/file" "$1"
+}
+
+fetch() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 30 ${3:+-sS} -o "$2" "$1"
+	elif command -v wget >/dev/null 2>&1; then
+		wget --tries=3 --timeout=30 ${3:+-q} -O "$2" "$1"
+	else
+		die "curl or wget is needed to download $1"
+	fi || die "cannot download $1"
+}
+
+# URL FILE SHA256 [quiet]
+fetch_checked() {
+	fetch "$1" "$2" "${4:-}"
+	sum=$(sha256sum "$2" | cut -d' ' -f1)
+	[ "$sum" = "$3" ] || die "$1 has SHA-256 $sum instead of $3; it was not used"
+}
+
+# ------------------------------------------------------------------ the repositories
+
+add_repository() {
+	case $family in
+	apt)
+		printf '%s\n' "$KEY" | write "$APT_KEY"
+		write "$APT_SOURCE" <<EOF
+# Wallarium, live wallpapers: $GITHUB
+Types: deb
+URIs: mirror+$SITE/apt/mirrors.txt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: $APT_KEY
+EOF
+		;;
+	dnf)
+		printf '%s\n' "$KEY" | write "$RPM_KEY"
+		write "$RPM_SOURCE" <<EOF
+# Wallarium, live wallpapers: $GITHUB
+[wallarium]
+name=Wallarium
+mirrorlist=$SITE/rpm/mirrorlist
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file://$RPM_KEY
+metadata_expire=6h
+skip_if_unavailable=1
+EOF
+		;;
+	pacman)
+		# Makes the key pacman signs trusted keys with, where there is none yet.
+		as_root pacman-key --init
+		printf '%s\n' "$KEY" >"$work/key.asc"
+		as_root pacman-key --add "$work/key.asc"
+		as_root pacman-key --lsign-key "$FINGERPRINT"
+		write "$PACMAN_SOURCE" <<EOF
+# Wallarium, live wallpapers: $GITHUB
+[wallarium]
+# The database has to be signed, and it holds the signature and the SHA-256 of each package, which are
+# checked too. "PackageOptional" is about a separate .sig file, which pacman cannot get from GitHub.
+SigLevel = Required PackageOptional
+Server = $SITE/pacman/\$arch
+CacheServer = $GITHUB/releases/download/packages
+EOF
+		if ! grep -qxF "Include = $PACMAN_SOURCE" "$PACMAN_CONFIG"; then
+			{ cat "$PACMAN_CONFIG"; printf '\n%s\n' "Include = $PACMAN_SOURCE"; } | write "$PACMAN_CONFIG"
+		fi
+		;;
+	esac
+}
+
+remove_repository() {
+	case $family in
+	apt) as_root rm -f "$APT_SOURCE" "$APT_KEY" /var/lib/apt/lists/wallarium.github.io_* ;;
+	dnf) as_root rm -f "$RPM_SOURCE" "$RPM_KEY" ;;
+	pacman)
+		if grep -qxF "Include = $PACMAN_SOURCE" "$PACMAN_CONFIG"; then
+			awk -v line="Include = $PACMAN_SOURCE" '
+				$0 == line { blank = 0; next }
+				blank { print "" }
+				{ blank = ($0 == ""); if (!blank) print }
+				END { if (blank) print "" }' "$PACMAN_CONFIG" | write "$PACMAN_CONFIG"
+		fi
+		as_root rm -f "$PACMAN_SOURCE" /var/lib/pacman/sync/wallarium.*
+		;;
+	esac
+}
+
+repository_exists() {
+	case $family in
+	apt) [ -f "$APT_SOURCE" ] ;;
+	dnf) [ -f "$RPM_SOURCE" ] ;;
+	pacman) [ -f "$PACMAN_SOURCE" ] ;;
+	esac
+}
+
+install_packages() {
+	case $family in
+	apt)
+		as_root env DEBIAN_FRONTEND=noninteractive apt-get update ||
+			# Another source of this system may be the broken one.
+			as_root apt-get update -o Dir::Etc::sourcelist="$APT_SOURCE" -o Dir::Etc::sourceparts=- \
+				-o APT::Get::List-Cleanup=0 || return 1
+		# shellcheck disable=SC2086 # package names
+		as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y $packages
+		;;
+	dnf)
+		# "install" leaves an installed package at its version.
+		# shellcheck disable=SC2086
+		as_root dnf -y --refresh --setopt=wallarium.skip_if_unavailable=False install $packages &&
+			as_root dnf -y --setopt=wallarium.skip_if_unavailable=False upgrade $packages
+		;;
+	pacman)
+		# Arch supports only complete updates. On a terminal pacman asks about them itself: it may offer
+		# a choice, such as the Vulkan driver.
+		if can_ask; then
+			# shellcheck disable=SC2086
+			$root pacman -Syu --needed $packages </dev/tty
+		else
+			# shellcheck disable=SC2086
+			as_root pacman -Syu --needed --noconfirm $packages
+		fi
+		;;
+	esac
+}
+
+# $1: package names
+remove_packages() {
+	# shellcheck disable=SC2086
+	case $family in
+	apt) as_root env DEBIAN_FRONTEND=noninteractive apt-get purge -y $1 ;;
+	dnf) as_root dnf -y remove $1 ;;
+	pacman) as_root pacman -R --noconfirm $1 ;;
+	esac
+}
+
+# ------------------------------------------------------------------ the copy in the home directory
+
+fetch_uninstaller() {
+	mkdir -p "$work/uninstall/share/installer"
+	fetch_checked "$SITE/home/$VERSION/uninstall.sh" "$work/uninstall/uninstall.sh" "$UNINSTALL_SHA256" quiet
+	fetch_checked "$SITE/home/$VERSION/leftovers.sh" "$work/uninstall/share/installer/leftovers.sh" "$LEFTOVERS_SHA256" quiet
+}
+
+# Settings and chosen wallpapers are not in the copy, and the packages use the same ones.
+replace_home_copy() {
+	was_running=0
+	! systemctl --user is-active --quiet "$UNIT" 2>/dev/null || was_running=1
+	niri=${XDG_CONFIG_HOME:-$HOME/.config}/niri/config.kdl
+	tray=0
+	! grep -qsF '// BEGIN wallarium tray' "$niri" || tray=1
+	sh "$work/uninstall/uninstall.sh" </dev/null ||
+		die "the packages are installed, but the copy in $HOME/.local/opt/wallarium could not be removed and is still the one in use. Run this command again."
+	# An autostart entry may name a program of the copy by its path.
+	for name in wallarium-session wallarium-tray wallarium-picker; do
+		link=$HOME/.local/bin/$name
+		{ [ ! -e "$link" ] && [ ! -L "$link" ]; } || continue
+		if grep -rqsF "/.local/bin/$name" "${XDG_CONFIG_HOME:-$HOME/.config}"/niri \
+			"${XDG_CONFIG_HOME:-$HOME/.config}"/hypr "${XDG_CONFIG_HOME:-$HOME/.config}"/sway \
+			"${XDG_CONFIG_HOME:-$HOME/.config}"/labwc "${XDG_CONFIG_HOME:-$HOME/.config}"/autostart; then
+			ln -s "/usr/bin/$name" "$link"
+			say "$link now leads to /usr/bin/$name: your autostart uses that path"
+		fi
+	done
+	if [ "$tray" = 1 ]; then
+		say "The tray started from $niri with the copy. To start the packaged one at login, add this line there:"
+		say '  spawn-at-startup "wallarium-tray" "--wait-for-host" "30"'
+	fi
+}
+
+install_home() {
+	for tool in tar zstd sha256sum python3; do
+		command -v "$tool" >/dev/null 2>&1 || die "$tool is needed to install the archive; install it and run this command again"
+	done
+	# Links that replace_home_copy left for the packages.
+	for name in wallarium-session wallarium-tray wallarium-picker; do
+		if [ "$(readlink "$HOME/.local/bin/$name" 2>/dev/null)" = "/usr/bin/$name" ]; then rm "$HOME/.local/bin/$name"; fi
+	done
+	name=wallarium-$VERSION-x86_64-linux
+	say "Downloading Wallarium $VERSION"
+	fetch_checked "$GITHUB/releases/download/v$VERSION/$name.tar.zst" "$work/$name.tar.zst" "$ARCHIVE_SHA256"
+	tar --zstd -xf "$work/$name.tar.zst" -C "$work"
+	set --
+	[ "$web" = 1 ] || set -- --no-cef
+	(cd "$work/$name" && ./install.sh "$@" </dev/null) || die "the installer of the archive stopped, see above"
+	say ""
+	say "Update: run the same command again. Remove: the same command with --remove."
+}
+
+# ------------------------------------------------------------------ the end of the installation
+
+in_wayland() { [ "$(id -u)" != 0 ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; }
+
+finish_packages() {
+	say ""
+	say "Wallarium is installed. New versions come with the updates of your system."
+	gnome=0
+	case ":${XDG_CURRENT_DESKTOP:-}:" in *:GNOME:*) gnome=1 ;; esac
+	if [ "$fresh" = 1 ] && [ "$gnome" = 1 ]; then
+		say "GNOME shows wallpapers through an extension. Log out and in, then switch it on:"
+		say "  gnome-extensions enable wallarium@wallarium.github.io"
+		say "and start the wallpaper service: wallarium-session start"
+	elif in_wayland && { [ "$fresh" = 1 ] || [ "${was_running:-0}" = 1 ]; }; then
+		/usr/bin/wallarium-session start </dev/null ||
+			warn "the wallpaper service did not start; see: systemctl --user status $UNIT"
+	elif [ "${was_running:-0}" = 1 ]; then
+		say "Start the wallpaper service again from your graphical session: wallarium-session start"
+	elif [ "$fresh" = 1 ]; then
+		say "Start the wallpaper service from your graphical session: wallarium-session start"
+	fi
+	if [ "$fresh" = 1 ]; then
+		say "Choose wallpapers in Wallarium from the applications menu."
+		say "To start it at login: $GUIDE#start-with-your-session"
+	fi
+}
+
+# ------------------------------------------------------------------ what to do
+
+main() {
+	web='' home=0 remove=0 yes=0 dry_run=0
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--web) web=1 ;;
+		--no-web) web=0 ;;
+		--home) home=1 ;;
+		--remove) remove=1 ;;
+		--yes | -y) yes=1 ;;
+		--dry-run) dry_run=1 ;;
+		-h | --help) usage; exit 0 ;;
+		*) usage >&2; die "unknown option: $1" ;;
+		esac
+		shift
+	done
+
+	case ${HOME:-} in /?*) ;; *) die "HOME must be an absolute path" ;; esac
+	data=${XDG_DATA_HOME:-$HOME/.local/share}
+	copy=0
+	[ ! -d "$HOME/.local/opt/wallarium/releases" ] || copy=1
+	if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+		owner_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+		[ ! -d "$owner_home/.local/opt/wallarium/releases" ] ||
+			die "$SUDO_USER has a copy of Wallarium in the home directory. Run this command as $SUDO_USER, without sudo: it asks for root itself"
+	fi
+
+	work=''
+	trap '[ -z "$work" ] || rm -rf "$work"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+
+	family=$(find_family)
+	have='' have_web=''
+	if [ -n "$family" ]; then
+		have=$(installed wallarium; installed wallarium-bin; installed wallarium-git)
+		have_web=$(installed wallarium-web; installed 'wallarium-cef*')
+	fi
+
+	if [ "$remove" = 1 ]; then remove_all; return; fi
+	check_machine
+
+	where=packages reason=''
+	if [ "$home" = 1 ]; then
+		where=home
+	elif [ -z "$family" ]; then
+		where=home reason="There are no Wallarium packages for this system."
+	fi
+
+	if [ "$where" = packages ]; then
+		case $have in *wallarium-git*) die "wallarium-git is installed. Remove it first to change to the packages: sudo pacman -R wallarium-git" ;; esac
+	fi
+	fresh=1
+	if [ -n "$have" ] || [ "$copy" = 1 ]; then fresh=0; fi
+	if [ -z "$web" ]; then
+		if [ -n "$have_web" ]; then
+			web=1
+		elif [ "$copy" = 1 ]; then
+			web=0
+			for runtime in "$data"/wallarium/runtime/cef[0-9]*; do [ ! -d "$runtime" ] || web=1; done
+		elif [ -n "$have" ]; then
+			web=0
+		else
+			size=120
+			[ "$where" = packages ] || size=340
+			web=1
+			[ "$dry_run" = 1 ] || confirm "Web wallpapers need a browser runtime, $size MB more to download. Install it?" || web=0
+		fi
+	fi
+
+	[ "$where" = packages ] || check_home
+	show_plan
+	[ "$dry_run" = 0 ] || return 0
+	confirm "Continue?" || die "nothing was changed"
+	if [ "$where" = packages ] && ! find_root; then
+		where=home reason="The packages need root, and neither sudo nor doas gave it."
+		check_home
+		show_plan
+		confirm "Continue?" || die "nothing was changed"
+	fi
+
+	if [ "$where" = home ]; then
+		# On the disk of the home directory: /tmp may be too small.
+		mkdir -p "$HOME/.cache"
+		work=$(mktemp -d "$HOME/.cache/wallarium-install.XXXXXX")
+		install_home
+		return
+	fi
+
+	work=$(mktemp -d)
+	[ "$copy" = 0 ] || fetch_uninstaller
+	had_repository=0
+	! repository_exists || had_repository=1
+	add_repository
+	if ! install_packages; then
+		# A repository that does not work would stand in the way of the system's own updates.
+		if [ "$had_repository" = 0 ] && [ -z "$(installed wallarium)" ]; then
+			remove_repository
+			die "the packages were not installed, see above; the repository was removed again"
+		fi
+		die "the packages were not installed or updated, see above"
+	fi
+	if [ "$web" = 0 ] && [ -n "$have_web" ]; then remove_packages "$have_web"; fi
+	[ "$copy" = 0 ] || replace_home_copy
+	finish_packages
+}
+
+# The archive belongs to one user, and its copy would take the place of installed packages.
+check_home() {
+	[ -z "$have" ] ||
+		die "${reason:+$reason }The package $(echo "$have" | head -n1) is installed. Update it with the package manager, or remove it before installing into the home directory"
+	[ "$(id -u)" != 0 ] ||
+		die "${reason:+$reason }Run this command as the user who will see the wallpapers: the archive is installed into the home directory"
+}
+
+show_plan() {
+	[ -z "$reason" ] || say "$reason"
+	runtime="with web wallpapers"
+	[ "$web" = 1 ] || runtime="without web wallpapers"
+	if [ "$where" = home ]; then
+		say "Wallarium $VERSION will be installed into your home directory, $runtime:"
+		say "  - download the release archive from GitHub and check its SHA-256"
+		say "  - run its installer: ~/.local/opt/wallarium, ~/.local/bin, a systemd user service; no root"
+		say "  - updates do not come by themselves: run the same command again"
+		return
+	fi
+	packages=wallarium
+	[ "$web" = 0 ] || packages="wallarium wallarium-web"
+	say "Wallarium will be installed from its package repository, $runtime. As root:"
+	case $family in
+	apt)
+		say "  - add the repository: $APT_SOURCE"
+		say "    and its key $FINGERPRINT: $APT_KEY"
+		say "  - apt-get update, then apt-get install $packages"
+		;;
+	dnf)
+		say "  - add the repository: $RPM_SOURCE"
+		say "    and its key $FINGERPRINT: $RPM_KEY"
+		say "  - dnf install $packages"
+		;;
+	pacman)
+		say "  - add the repository: $PACMAN_SOURCE, included at the end of $PACMAN_CONFIG"
+		say "    and its key $FINGERPRINT, to the keyring of pacman"
+		say "  - pacman -Syu $packages: this also updates the rest of the system"
+		;;
+	esac
+	if [ "$web" = 0 ] && [ -n "$have_web" ]; then say "  - remove $(echo "$have_web" | tr '\n' ' ')"; fi
+	if [ "$copy" = 1 ]; then
+		say "Then, without root:"
+		say "  - remove the copy of Wallarium from your home directory (~/.local/opt/wallarium); settings and"
+		say "    chosen wallpapers stay. To keep using that copy instead, run this command with --home"
+	fi
+}
+
+remove_all() {
+	names=$(printf '%s\n%s\n' "$have_web" "$have" | sed '/^$/d' | sort -u | tr '\n' ' ')
+	repository=0
+	! { [ -n "$family" ] && repository_exists; } || repository=1
+	if [ -z "$names" ] && [ "$repository$copy" = 00 ]; then say "Wallarium is not installed."; return; fi
+	say "Wallarium will be removed; settings and chosen wallpapers stay:"
+	[ -z "$names" ] || say "  - as root: remove the packages $names"
+	[ "$repository" = 0 ] || say "  - as root: remove the repository and its key"
+	[ "$copy" = 0 ] || say "  - remove the copy in the home directory (~/.local/opt/wallarium)"
+	[ "$dry_run" = 0 ] || return 0
+	confirm "Continue?" || die "nothing was changed"
+	work=$(mktemp -d)
+	[ "$copy" = 0 ] || fetch_uninstaller
+	if [ -n "$names" ] || [ "$repository" = 1 ]; then
+		find_root || die "removing the packages needs root"
+		[ -z "$names" ] || remove_packages "$names"
+		if [ "$repository" = 1 ]; then
+			remove_repository
+			case $family in
+			dnf) as_root rpmkeys --delete "$FINGERPRINT" >/dev/null 2>&1 || true ;;
+			pacman) as_root pacman-key --delete "$FINGERPRINT" >/dev/null 2>&1 || true ;;
+			esac
+		fi
+	fi
+	[ "$copy" = 0 ] || sh "$work/uninstall/uninstall.sh" </dev/null
+	say "Wallarium is removed. To remove its settings too: rm -r ~/.config/wallarium ~/.local/state/wallarium"
+}
+
+main "$@"
+exit 0
+}

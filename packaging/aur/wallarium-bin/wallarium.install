@@ -13,7 +13,7 @@ EOF
 }
 
 # post_upgrade NEW OLD follows decision
-# `packaging/no-pacman-hook-post-upgrade-advice` for every version change.
+# `packaging/package-update-restarts-service` (the recipes only advise) for every version change.
 post_upgrade() {
   cat <<'EOF'
 ==> wallarium

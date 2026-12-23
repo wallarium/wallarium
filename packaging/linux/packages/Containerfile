@@ -1,5 +1,5 @@
-# Tools that turn the release archive into packages; packaging/linux/build-packages.sh uses it and
-# passes BASE and SNAPSHOT of ../build/Containerfile. dpkg-shlibdeps reads the libraries of this
+# Tools that turn the release archive into packages and the packages into signed repositories;
+# packaging/linux/build-packages.sh and packaging/repository/publish.sh use it and pass BASE and SNAPSHOT of ../build/Containerfile. dpkg-shlibdeps reads the libraries of this
 # image, so the versions it asks for exist in every later Debian and Ubuntu.
 ARG BASE
 FROM $BASE
@@ -9,6 +9,7 @@ RUN apt-get update -q \
  && apt-get update -q --snapshot "$SNAPSHOT" \
  && apt-get install -y -q --no-install-recommends --snapshot "$SNAPSHOT" \
       binutils bzip2 curl dpkg-dev file python3 rpm zstd \
+      apt-utils createrepo-c fakeroot gnupg libarchive-tools makepkg pacman-package-manager \
       libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
       libdbus-1-3 libexpat1 libfontconfig1 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
       libpango-1.0-0 libpulse0 libudev1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \

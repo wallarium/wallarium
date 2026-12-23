@@ -6,9 +6,11 @@ This page covers installing Wallarium, the optional runtime for web wallpapers, 
 your session and removing it. For what you need first, see
 [Requirements](../../README.md#requirements).
 
+- [One command](#one-command)
 - [Before you start](#before-you-start)
-- [Arch Linux (AUR)](#arch-linux-aur)
-- [Packages for Ubuntu, Debian and Fedora](#packages-for-ubuntu-debian-and-fedora)
+- [Adding the repository by hand](#adding-the-repository-by-hand)
+- [What the packages do](#what-the-packages-do)
+- [Arch Linux: building from a recipe](#arch-linux-building-from-a-recipe)
 - [Release archive (Ubuntu, Debian, Fedora, Arch)](#release-archive-ubuntu-debian-fedora-arch)
 - [Web wallpapers: the CEF runtime](#web-wallpapers-the-cef-runtime)
 - [First run](#first-run)
@@ -16,6 +18,45 @@ your session and removing it. For what you need first, see
 - [Updating](#updating)
 - [Uninstalling](#uninstalling)
 - [Installing a source build](#installing-a-source-build)
+
+## One command
+
+```sh
+curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
+```
+
+Without `curl`: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`. Run it as your own user,
+without `sudo`: it asks for root itself when it needs it. To read it first, download it, look at it and run
+`sh install.sh`.
+
+| System (x86-64) | What it does | Updates |
+|---|---|---|
+| Ubuntu 24.04 and later, Debian 13 and later, Fedora 44, Arch, and systems based on them | adds the signed Wallarium repository and installs the packages | with the updates of the system |
+| other distributions with glibc 2.39 or newer; systems with a read-only `/usr`, such as Fedora Silverblue and SteamOS; users without root | downloads the [release archive](#release-archive-ubuntu-debian-fedora-arch), checks its SHA-256 and installs it into the home directory | run the same command again |
+
+The script shows its steps and asks before it changes anything. Running it again is safe: it updates
+Wallarium and keeps your choices. Without a terminal (in a script of your own) it does not ask and takes the
+defaults. On Arch it installs through `pacman -Syu`, which also updates the rest of the system, because Arch
+does not support partial updates.
+
+**Web wallpapers** need a browser runtime: 120 MB more to download as a package, 340 MB with the archive. The
+script asks; the default is yes.
+
+Options go after `sh -s --`, for example `curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --no-web`:
+
+| Option | Meaning |
+|---|---|
+| `--web`, `--no-web` | with or without web wallpapers, instead of the question; also adds or removes them later |
+| `--home` | the archive in the home directory, even where there are packages |
+| `--remove` | remove Wallarium and its repository; settings and chosen wallpapers stay |
+| `--yes` | ask nothing |
+| `--dry-run` | only show the steps |
+
+**If you installed the archive before,** the command replaces it with the packages: it installs them, removes
+the copy from your home directory and keeps your settings and chosen wallpapers. With `--home` it updates the
+copy instead. Packages installed by hand from the release page are simply updated.
+
+Continue with [First run](#first-run).
 
 ## Before you start
 
@@ -26,67 +67,95 @@ your session and removing it. For what you need first, see
 2. **Subscribe to wallpapers** on the [Steam Workshop](https://steamcommunity.com/app/431960/workshop/).
    Steam downloads them to `steamapps/workshop/content/431960`. Wallarium finds the regular,
    Flatpak and Snap Steam installs and every Steam library folder by itself.
-3. **System packages.** The engine needs a Vulkan driver, FFmpeg, bubblewrap and the PulseAudio
+3. **System packages**, only for the release archive: the packages bring theirs, except the driver of an
+   NVIDIA card. The engine needs a Vulkan driver, FFmpeg, bubblewrap and the PulseAudio
    client library (PipeWire's PulseAudio server works). For example:
 
    | Distribution | Packages |
    |---|---|
-   | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, a Vulkan driver (`vulkan-intel`, `vulkan-radeon` or `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (the AUR package pulls these in) |
+   | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, a Vulkan driver (`vulkan-intel`, `vulkan-radeon` or `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` |
    | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2`, `binutils` |
    | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free` with `openh264` for H.264, or `ffmpeg` from RPM Fusion for HEVC too, `bubblewrap`, `pulseaudio-libs`, `bzip2`, `binutils` |
 
    Wallarium looks for `ffmpeg`, `ffprobe` and `bwrap` only in system directories (`/usr/bin` and
    similar), owned by root. A copy in your home directory is not used.
 
-## Arch Linux (AUR)
+## Adding the repository by hand
 
-The packages are not published in the AUR yet. Their recipes live in this repository under
-`packaging/aur/`, and `makepkg` builds them the same way:
+This is what the command does. The key is in the script, between the lines `BEGIN PGP` and `END PGP`;
+save it as `wallarium.asc`.
 
-- **`wallarium-bin`**: the prebuilt release.
-- **`wallarium-git`**: builds the latest `main` from source (takes a while; needs `cargo`).
-- **`wallarium-cef158-bin`**: the CEF runtime for web wallpapers.
+**Ubuntu, Debian:** put the key into `/etc/apt/keyrings/wallarium.asc` and this into
+`/etc/apt/sources.list.d/wallarium.sources`:
 
-```sh
-git clone https://github.com/wallarium/wallarium.git
-cd wallarium/packaging/aur/wallarium-bin && makepkg -si
+```
+Types: deb
+URIs: mirror+https://wallarium.github.io/wallarium/apt/mirrors.txt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/wallarium.asc
 ```
 
-The package installs everything under `/usr`: the engine and helpers in `/usr/lib/wallarium`, the
-commands `wallarium`, `wallarium-picker`, `wallarium-tray` and `wallarium-session` in `/usr/bin`,
-the systemd user unit `wallarium.service` (not enabled), menu entries for the picker and the
-tray, the GNOME Shell extension and the KDE Plasma wallpaper type. The CEF runtime for web wallpapers is a separate package that pacman lists as an optional
-dependency; install it if you want web wallpapers.
-
-Continue with [First run](#first-run).
-
-## Packages for Ubuntu, Debian and Fedora
-
-The [releases page](https://github.com/wallarium/wallarium/releases/latest) has two packages for each
-family, for x86-64 only:
-
-- `wallarium`: the engine, the picker and the tray;
-- `wallarium-cef158`: the browser runtime, needed only for web wallpapers (about 125 MB to download).
-
-The deb files are for Ubuntu 24.04, Ubuntu 26.04 and Debian 13, the rpm files for Fedora 44. Put the
-files you want in an empty folder and install them from there; the package manager adds FFmpeg,
-the Vulkan loader and the other dependencies:
-
 ```sh
-sudo apt install ./wallarium*.deb     # Ubuntu, Debian
-sudo dnf install ./wallarium*.rpm     # Fedora
+sudo apt update && sudo apt install wallarium wallarium-web
 ```
 
-The files go under `/usr` as [described for Arch](#arch-linux-aur), and installing starts nothing.
-One thing starts by itself later: at the next login to Cinnamon, MATE or XFCE on X11 the service starts
-through `/etc/xdg/autostart/wallarium.desktop`. In other sessions you
-[set that up yourself](#start-with-your-session).
+**Fedora:** put the key into `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium` and this into
+`/etc/yum.repos.d/wallarium.repo`:
 
-The packages come from the release page and not from a package repository, so the system does not update
-them by itself.
+```ini
+[wallarium]
+name=Wallarium
+mirrorlist=https://wallarium.github.io/wallarium/rpm/mirrorlist
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium
+metadata_expire=6h
+skip_if_unavailable=1
+```
 
-- **If you installed the archive before,** run its `./uninstall.sh` first. The copy in your home
-  directory takes precedence over the package.
+```sh
+sudo dnf install wallarium wallarium-web
+```
+
+**Arch, CachyOS and others with pacman 6.1 or newer:** add the key with `sudo pacman-key --add wallarium.asc`
+and `sudo pacman-key --lsign-key FINGERPRINT` (the script names the fingerprint), and this to the end of
+`/etc/pacman.conf`:
+
+```ini
+[wallarium]
+SigLevel = Required PackageOptional
+Server = https://wallarium.github.io/wallarium/pacman/$arch
+CacheServer = https://github.com/wallarium/wallarium/releases/download/packages
+```
+
+```sh
+sudo pacman -Syu wallarium wallarium-web
+```
+
+The database is signed and holds the signature and the SHA-256 of every package, and pacman checks them.
+`PackageOptional` is only about separate `.sig` files, which pacman cannot download from GitHub.
+
+`wallarium-web` is for web wallpapers; leave it out if you do not want them. It brings the browser runtime
+that fits the installed version, also when a later version needs another one.
+
+The deb and rpm files are on the [releases page](https://github.com/wallarium/wallarium/releases/latest) too.
+Installed from there they are not updated by the system.
+
+## What the packages do
+
+Everything goes under `/usr`: the engine and helpers in `/usr/lib/wallarium`, the commands `wallarium`,
+`wallarium-picker`, `wallarium-tray` and `wallarium-session` in `/usr/bin`, the systemd user unit
+`wallarium.service` (not enabled), menu entries for the picker and the tray, the GNOME Shell extension and
+the KDE Plasma wallpaper type. The package manager adds FFmpeg, the Vulkan loader and the other dependencies.
+
+The packages start nothing. One thing starts by itself later: at the next login to Cinnamon, MATE or XFCE on
+X11 the service starts through `/etc/xdg/autostart/wallarium.desktop`. In other sessions you
+[set that up yourself](#start-with-your-session). An update restarts the wallpaper service where it is
+running, so the wallpaper disappears for a moment.
+
 - **Ubuntu and web wallpapers:** the deb package brings an AppArmor profile, `/etc/apparmor.d/wallarium`,
   that lets the engine start the browser sandbox. The step [described below](#web-wallpapers-on-ubuntu)
   is not needed, and Ubuntu's own rules for bubblewrap stay as they are.
@@ -104,7 +173,28 @@ the Wallarium extension, then switch it on with `gnome-extensions enable wallari
 
 Continue with [First run](#first-run).
 
+## Arch Linux: building from a recipe
+
+The packages are not published in the AUR yet. Their recipes live in this repository under
+`packaging/aur/`, for those who prefer `makepkg` to a repository:
+
+- **`wallarium-bin`**: the prebuilt release.
+- **`wallarium-git`**: builds the latest `main` from source (takes a while; needs `cargo`).
+- **`wallarium-cef158-bin`**: the CEF runtime for web wallpapers.
+
+```sh
+git clone https://github.com/wallarium/wallarium.git
+cd wallarium/packaging/aur/wallarium-bin && makepkg -si
+```
+
+The repository package replaces `wallarium-bin` when you add the repository later.
+
+Continue with [First run](#first-run).
+
 ## Release archive (Ubuntu, Debian, Fedora, Arch)
+
+The [one command](#one-command) with `--home` downloads, checks and installs the archive for you;
+the steps below do the same by hand.
 
 The archive runs on x86-64 distributions with **glibc 2.39 or newer**: Ubuntu 24.04 and later,
 Debian 13 and later, current Fedora and Arch, and what is based on them. On Ubuntu, web wallpapers need
@@ -159,10 +249,11 @@ version **CEF 158.0.7** (the system `cef` package of your distribution is a diff
 will not work). If it is missing, the picker marks web wallpapers
 as **Unavailable** and says which package to install; restart the wallpaper service after installing it.
 
-- **AUR:** install the optional CEF runtime package that pacman suggests for `wallarium-bin` or
-  `wallarium-git`.
-- **deb and rpm:** install the `wallarium-cef158` package from the same
-  [release page](https://github.com/wallarium/wallarium/releases) as `wallarium`.
+- **Packages:** run the [installation command](#one-command) with `--web`, or install the package
+  `wallarium-web`.
+- **Files from the [releases page](https://github.com/wallarium/wallarium/releases):** install
+  `wallarium-cef158` from the same release as `wallarium`.
+- **Recipe:** build `wallarium-cef158-bin`, the optional dependency of `wallarium-bin` and `wallarium-git`.
 - **Release archive:** `install.sh` installs it unless you passed `--no-cef`; run it again
   without that flag to add it later (`--cef-archive FILE` uses an archive you already
   downloaded). Only if you need a custom location, set it up by hand:
@@ -407,16 +498,18 @@ still in the application menu.
 
 ## Updating
 
-- **AUR:** update as usual (rebuild the package from the new recipe with `makepkg -si`). Wallarium 0.1.0
-  uses a newer browser runtime: for web wallpapers install `wallarium-cef158-bin`. The old
-  `wallarium-cef135-bin` stays installed but is no longer used; remove it with
+- **Packages from the repository:** they come with the updates of your system (`apt upgrade`, `dnf upgrade`,
+  `pacman -Syu` or the software center). The wallpaper service restarts by itself if it is running. The tray
+  icon and an open picker stay at the old version until you start them again or log in.
+- **Home directory:** run the [same command](#one-command) as for the installation. The installer stops the
+  running service, switches to the new version, keeps the previous one next to it and starts the service
+  again if it was running. By hand, download the new archive and run its `install.sh`; to go back, run
+  `install.sh` of the previous archive. The browser runtime of an earlier version is removed once neither of
+  the two kept versions uses it.
+- **Recipe:** rebuild the package from the new recipe with `makepkg -si`: stop the service before
+  (`systemctl --user stop wallarium.service`) and start it afterwards (`wallarium-session start`). For web
+  wallpapers Wallarium 0.1.0 needs `wallarium-cef158-bin`; remove the old runtime with
   `sudo pacman -R wallarium-cef135-bin`.
-- **deb and rpm:** stop the service (`systemctl --user stop wallarium.service`), install the new files
-  with the same command as the first time, and start it again with `wallarium-session start`.
-- **Release archive:** download the new archive and run its `install.sh`. It stops the running
-  service, switches to the new version, keeps the previous one next to it and starts the service
-  again if it was running. To go back, run `install.sh` of the previous archive. The browser runtime
-  of an earlier version is removed once neither of the two kept versions uses it.
 
 There are no migrations between versions: if the saved state format changed, the old file is moved
 aside as `<name>.old-v<N>`, the service starts clean and you choose your wallpapers again. Your
@@ -424,15 +517,20 @@ Steam library is never touched.
 
 ## Uninstalling
 
-1. Stop the service: `systemctl --user stop wallarium.service`, and remove the autostart lines you
-   added.
-2. **AUR:** `sudo pacman -R wallarium-bin` (or `wallarium-git`).
-   **deb:** `sudo apt purge wallarium wallarium-cef158`.
-   **rpm:** `sudo dnf remove wallarium wallarium-cef158`.
+1. Remove the autostart lines you added.
+2. `curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --remove` stops the service and
+   removes the packages, the repository with its key and a copy in the home directory. Your settings and
+   chosen wallpapers stay. By hand:
+   **Ubuntu, Debian:** `sudo apt purge wallarium wallarium-web wallarium-cef158`, then delete
+   `/etc/apt/sources.list.d/wallarium.sources` and `/etc/apt/keyrings/wallarium.asc`.
+   **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158`, then delete
+   `/etc/yum.repos.d/wallarium.repo` and `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium`.
+   **Arch:** delete the repository from `/etc/pacman.conf`, then
+   `sudo pacman -R wallarium wallarium-web wallarium-cef158` (from a recipe: `wallarium-bin` or `wallarium-git`).
    **Release archive:** run `./uninstall.sh` from the archive. It stops the service and removes the
-   releases, launcher, unit, runtime Store, menu entries, icons and the CEF runtime. Your settings
-   and saved wallpapers stay. `./uninstall.sh --purge` removes them too.
-3. Packages only: optionally remove your settings and saved state: `~/.config/wallarium`, `~/.cache/wallarium`,
+   releases, launcher, unit, runtime Store, menu entries, icons and the CEF runtime.
+   `./uninstall.sh --purge` removes settings and saved wallpapers too.
+3. Optionally remove your settings and saved state: `~/.config/wallarium`, `~/.cache/wallarium`,
    `~/.local/share/wallarium` and `~/.local/state/wallarium`. After stopping the service you can
    also remove its runtime Store at `$XDG_RUNTIME_DIR/wallarium/store` and the store of earlier
    versions at `~/.local/state/wallarium-store`, which is no longer used.

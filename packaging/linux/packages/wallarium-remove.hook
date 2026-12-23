@@ -1,0 +1,9 @@
+[Trigger]
+Operation = Remove
+Type = Path
+Target = usr/lib/wallarium/running-services
+
+[Action]
+Description = Stopping the Wallarium service...
+When = PreTransaction
+Exec = /usr/lib/wallarium/running-services stop

@@ -1,0 +1,297 @@
+"""packaging/repository: what publish.sh accepts and in which order it publishes, and install.sh.
+
+Signatures and real package managers are checked in containers by packaging/repository/check/run.sh.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+FOLDER = REPO / "packaging/repository"
+PAGES = "https://wallarium.github.io/wallarium/"
+
+spec = importlib.util.spec_from_file_location("build_site", FOLDER / "build_site.py")
+build_site = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(build_site)
+
+# Keeps the releases in $FAKE/releases.json as {tag: {file: digest}} and the calls in $FAKE/calls.
+GH = r"""
+import hashlib, json, os, pathlib, sys
+fake, arguments = pathlib.Path(os.environ["FAKE"]), sys.argv[1:]
+store = fake / "releases.json"
+releases = json.loads(store.read_text())
+if arguments[0] == "api" and arguments[-1].endswith("/pages"):
+    sys.exit(0 if (fake / "pages").exists() else "HTTP 404")
+if arguments[:3] == ["api", "-X", "POST"]:
+    sys.exit((fake / "pages").touch())
+if arguments[0] == "api":
+    release = releases.get(arguments[2].rsplit("/", 1)[1])
+    if release is None:
+        sys.exit("HTTP 404")
+    for name, digest in release.items():
+        print(name, "uploaded" if digest else "starter", f"sha256:{digest}" if digest else "null")
+    sys.exit()
+verb, tag = arguments[1], arguments[2]
+if verb == "view":
+    sys.exit(tag not in releases)
+with open(fake / "calls", "a") as calls:
+    flags = [a for a in arguments if a in ("--prerelease", "--latest=false")]
+    calls.write(" ".join([verb, *(flags if verb == "create" else [os.path.basename(arguments[3])])]) + "\n")
+if verb == "create":
+    releases[tag] = {}
+elif verb == "upload":
+    path = pathlib.Path(arguments[3])
+    if releases[tag].get(path.name, "") is not None and path.name in releases[tag]:
+        sys.exit("asset exists")
+    releases[tag][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+elif verb == "delete-asset":
+    del releases[tag][arguments[3]]
+store.write_text(json.dumps(releases))
+"""
+# The site is what the gh-pages branch of the remote has.
+CURL = r"""
+import os, subprocess, sys
+url, pages = sys.argv[-1], os.environ["PAGES"]
+if url.startswith(pages):
+    done = subprocess.run(["git", "-C", os.environ["REMOTE"], "show", "gh-pages:" + url[len(pages):]],
+                          capture_output=True)
+    open(sys.argv[sys.argv.index("-o") + 1], "wb").write(done.stdout)
+    sys.exit(22 if done.returncode else 0)
+"""
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Temporary(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = pathlib.Path(folder.name)
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+
+    def program(self, name, text):
+        path = self.bin / name
+        path.write_text(text)
+        path.chmod(0o755)
+
+
+class ReadFiles(Temporary):
+    NAMES = ["wallarium-1.2.0-x86_64-linux.tar.zst"] + [
+        name.format(*package) for package in (("wallarium", "1.2.0"), ("wallarium-web", "1.2.0"),
+                                              ("wallarium-cef158", "158.0.7"))
+        for name in ("{}_{}-1_amd64.deb", "{}-{}-1.x86_64.rpm", "{}-{}-1-x86_64.pkg.tar.zst")]
+
+    def files(self, names):
+        folder = self.dir / "files"
+        folder.mkdir()
+        for name in names:
+            (folder / name).write_text(name)
+            (folder / f"{name}.sha256").write_text(f"{digest(name.encode())}  {name}\n")
+        return folder
+
+    def refused(self, folder, message):
+        with self.assertRaisesRegex(build_site.Refused, message):
+            build_site.read_files(folder)
+
+    def test_complete_set(self):
+        families, archive, version = build_site.read_files(self.files(self.NAMES))
+        self.assertEqual((archive.name, version), (self.NAMES[0], ("1.2.0", 1)))
+        self.assertEqual({family: set(files) for family, files in families.items()},
+                         dict.fromkeys(("deb", "rpm", "pacman"), {"wallarium", "wallarium-web", "wallarium-cef158"}))
+
+    def test_changed_file(self):
+        folder = self.files(self.NAMES)
+        (folder / self.NAMES[1]).write_text("other")
+        self.refused(folder, "does not match")
+
+    def test_missing_package_of_one_family(self):
+        self.refused(self.files(self.NAMES[:-1]), "families differ")
+
+    def test_archive_of_another_version(self):
+        self.refused(self.files(["wallarium-1.1.0-x86_64-linux.tar.zst", *self.NAMES[1:]]), "is not version 1.2.0")
+
+    def test_older_version_than_published(self):
+        state = {"version": "1.10.0", "release": 1}
+        for version in (("1.10.0", 1), ("1.10.0", 2), ("1.11.0", 1)):
+            build_site.check_successor(state, version)
+        for version in (("1.9.0", 5), ("1.10.0", 0)):
+            with self.assertRaisesRegex(build_site.Refused, "older than the published"):
+                build_site.check_successor(state, version)
+
+
+class Push(Temporary):
+    def setUp(self):
+        super().setUp()
+        self.program("gh", f"#!{sys.executable}\n{GH}")
+        self.program("curl", f"#!{sys.executable}\n{CURL}")
+        self.program("sleep", "#!/bin/sh\nexit 0\n")
+        self.remote, self.out = self.dir / "remote.git", self.dir / "out"
+        self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE": str(self.dir), "PAGES": PAGES,
+                    "REMOTE": str(self.remote), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "2",
+                    "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "Test",
+                    "GIT_CONFIG_KEY_1": "user.email", "GIT_CONFIG_VALUE_1": "test@localhost"}
+        self.git("init", "-q", "--bare", self.remote)
+        self.releases({"v1.0.0": {"archive": digest(b"archive")}})
+
+    def git(self, *arguments):
+        return subprocess.run(["git", *map(str, arguments)], env=self.env, check=True, capture_output=True,
+                              text=True).stdout
+
+    def releases(self, value=None):
+        store = self.dir / "releases.json"
+        if value is not None:
+            store.write_text(json.dumps(value))
+        return json.loads(store.read_text())
+
+    def prepare(self, packages, previous=()):
+        """What `publish.sh prepare` leaves behind."""
+        subprocess.run(["rm", "-rf", self.out], check=True)
+        site, folder = self.out / "site", self.out / "packages"
+        folder.mkdir(parents=True)
+        for name in ("install.sh", "apt/mirrors.txt", "apt/dists/stable/InRelease", "rpm/mirrorlist",
+                     "rpm/7/repodata/repomd.xml", "rpm/7/repodata/repomd.xml.asc", "pacman/x86_64/wallarium.db",
+                     "pacman/x86_64/wallarium.db.sig"):
+            path = site / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{name} {packages}")
+        for name in packages:
+            (folder / name).write_text(name)
+        rows = {name: {"sha256": digest(name.encode())} for name in packages}
+        (site / "published.json").write_text(json.dumps({
+            "version": "1.0.0", "time": 7, "archive": {"name": "archive", "sha256": digest(b"archive")},
+            "packages": rows, "previous": {name: {"sha256": digest(name.encode())} for name in previous}}))
+        if self.git("-C", self.remote, "branch", "--list", "gh-pages"):
+            self.git("clone", "-q", "-b", "gh-pages", self.remote, self.out / "current")
+        else:
+            self.git("init", "-q", "-b", "gh-pages", self.out / "current")
+            self.git("-C", self.out / "current", "remote", "add", "origin", self.remote)
+
+    def push(self):
+        return subprocess.run(["sh", str(FOLDER / "publish.sh"), "push", "--out", str(self.out)], env=self.env,
+                              capture_output=True, text=True, timeout=60, check=False)
+
+    def published(self, name="install.sh"):
+        return subprocess.run(["git", "-C", self.remote, "show", f"gh-pages:{name}"], capture_output=True, text=True,
+                              check=False).stdout
+
+    def calls(self):
+        path = self.dir / "calls"
+        text = path.read_text().splitlines() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return text
+
+    def test_files_before_the_site_and_old_files_after_the_next_but_one(self):
+        self.prepare(["a", "runtime"])
+        done = self.push()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        # Never "latest": the link to the latest release belongs to the program.
+        self.assertEqual(self.calls(), ["create --prerelease --latest=false", "upload a", "upload runtime"])
+        self.assertIn("'a'", self.published())
+
+        self.prepare(["b", "runtime"], previous=["a", "runtime"])
+        self.assertEqual(self.push().returncode, 0)
+        self.assertEqual(self.calls(), ["upload b"])
+        self.prepare(["c", "runtime"], previous=["b", "runtime"])
+        self.assertEqual(self.push().returncode, 0)
+        self.assertEqual(self.calls(), ["upload c", "delete-asset a"])
+        self.assertEqual(self.push().returncode, 0, "a repeated push has nothing to do")
+        self.assertEqual(self.calls(), [])
+
+    def test_a_published_file_is_never_replaced(self):
+        self.releases({**self.releases(), "packages": {"a": digest(b"other")}})
+        self.prepare(["a"])
+        done = self.push()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("never replaced", done.stderr)
+        self.assertEqual((self.calls(), self.published()), ([], ""))
+
+    def test_broken_upload_is_made_again(self):
+        self.releases({**self.releases(), "packages": {"a": None}})
+        self.prepare(["a"])
+        self.assertEqual(self.push().returncode, 0)
+        self.assertEqual(self.calls(), ["delete-asset a", "upload a"])
+
+    def test_the_release_comes_first(self):
+        self.releases({"v1.0.0": {"archive": digest(b"another build")}})
+        self.prepare(["a"])
+        done = self.push()
+        self.assertIn("publish the release first", done.stderr)
+        self.assertEqual((done.returncode, self.calls(), self.published()), (1, [], ""))
+
+    def test_site_changed_since_prepare(self):
+        self.prepare(["a"])
+        self.assertEqual(self.push().returncode, 0)
+        self.prepare(["b"], previous=["a"])
+        self.git("-C", self.out / "current", "commit", "-q", "--allow-empty", "-m", "other")
+        self.git("-C", self.out / "current", "push", "-q", "origin", "HEAD:gh-pages")
+        self.git("-C", self.out / "current", "reset", "-q", "--hard", "HEAD^")
+        self.calls()
+        done = self.push()
+        self.assertIn("run it again", done.stderr)
+        self.assertEqual((done.returncode, self.calls()), (1, []))
+
+
+class InstallScript(Temporary):
+    def setUp(self):
+        super().setUp()
+        text = (FOLDER / "install.sh.in").read_text()
+        for name in ("VERSION", "FINGERPRINT", "KEY", "ARCHIVE_SHA256", "UNINSTALL_SHA256", "LEFTOVERS_SHA256"):
+            self.assertEqual(text.count(f"@{name}@"), 1, name)
+            text = text.replace(f"@{name}@", "1.0.0" if name == "VERSION" else name)
+        self.text = text
+        self.home = self.dir / "home"
+        self.home.mkdir()
+        # Whatever would change the system or use the network only leaves a mark.
+        for name in ("sudo", "doas", "curl", "wget", "systemctl", "apt-get", "dnf", "pacman", "pacman-key"):
+            self.program(name, f'#!/bin/sh\necho "{name} $*" >>{self.dir}/marks\nexit 1\n')
+        self.program("id", "#!/bin/sh\necho 1000\n")
+
+    def script(self, text, *arguments):
+        return subprocess.run(["setsid", "sh", "-s", "--", *arguments], input=text, text=True, capture_output=True,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home)}, timeout=60,
+                              check=False)
+
+    def marks(self):
+        path = self.dir / "marks"
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [line for line in lines if not line.startswith("pacman -Qq")]
+
+    def test_a_part_of_the_script_does_nothing(self):
+        end = len(self.text.rstrip()) - 1
+        self.assertEqual(self.text[end], "}")
+        begin = self.text.index("\n{\n") + 2
+        for length in (*range(begin, end, 997), end - 1, end):
+            done = self.script(self.text[:length], "--yes")
+            self.assertEqual((done.stdout, self.marks(), list(self.home.iterdir())), ("", [], []), length)
+            self.assertNotEqual(done.returncode, 0, length)
+
+    def test_dry_run_changes_nothing(self):
+        done = self.script(self.text, "--dry-run", "--home")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("into your home directory, with web wallpapers", done.stdout)
+        self.assertEqual((self.marks(), list(self.home.iterdir())), ([], []))
+
+    def test_archive_with_another_sum_is_not_unpacked(self):
+        self.program("curl", '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho other >"$2"\n')
+        done = self.script(self.text, "--home")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("it was not used", done.stderr)
+        self.assertEqual([str(path) for path in self.home.rglob("*") if path.is_file()], [])
+
+    def test_unknown_option(self):
+        done = self.script(self.text, "--hom")
+        self.assertIn("unknown option: --hom", done.stderr)
+        self.assertEqual((done.returncode, self.marks()), (1, []))
+
+
+if __name__ == "__main__":
+    unittest.main()
