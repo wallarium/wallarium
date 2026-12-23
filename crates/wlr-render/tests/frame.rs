@@ -234,10 +234,10 @@ fn straight_and_premultiplied_transparent_neighbors_filter_identically() {
             .unwrap();
         let expected = renderer.capture(&gpu, [1, 1]).unwrap();
         assert_eq!(actual, expected, "equivalent alpha inputs {format:?}");
-        assert_eq!(
-            actual,
-            [128, 0, 0, 255],
-            "transparent blue must not leak through filtering"
+        // Half of 255 lies between two codes and the GPU may round it either way.
+        assert!(
+            matches!(actual[..], [127 | 128, 0, 0, 255]),
+            "transparent blue must not leak through filtering: {actual:?}"
         );
     }
 }
