@@ -22,7 +22,7 @@ use rustix::{
 };
 use wlr_content::OwnedMediaRange;
 use wlr_host_env::user_dirs;
-use wlr_video::PrepareCancel;
+use wlr_video::{PrepareCancel, PrepareStage};
 
 const SOURCE_BYTES: u64 = 128 << 20;
 const BATCH_BYTES: u64 = 256 << 20;
@@ -46,7 +46,7 @@ impl MediaSnapshotBatch {
     /// Reserve the complete logical batch before any snapshot file is created.
     /// No available-space preflight substitutes for checked writes and cleanup.
     pub(crate) fn open(lengths: &[u64], control: &PrepareCancel) -> Result<Self> {
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         let reservation = reserve(lengths, getrlimit(Resource::Fsize).current)?;
         let base = user_dirs::base_dir(user_dirs::Os::CURRENT, user_dirs::Kind::Cache, &|name| {
             std::env::var_os(name)
@@ -56,7 +56,7 @@ impl MediaSnapshotBatch {
             &base,
             &Path::new(user_dirs::APP_DIR).join("media-snapshots"),
         )?;
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         Ok(Self {
             directory,
             lengths: reservation,
@@ -85,7 +85,7 @@ impl MediaSnapshotBatch {
             .next
             .take()
             .context("media snapshot batch already failed")?;
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         ensure!(
             next < self.count,
             "media snapshot batch reservation exhausted"
@@ -97,14 +97,14 @@ impl MediaSnapshotBatch {
         );
         check_fsize(length, getrlimit(Resource::Fsize).current)?;
         source.verify_unchanged()?;
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         let mut snapshot = anonymous_file(&self.directory)?;
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         copy_range(source, snapshot.writable_mut(), control, after_chunk)?;
         source.verify_unchanged()?;
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         let readonly = snapshot.into_readonly(length)?;
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         self.next = Some(next + 1);
         Ok(readonly)
     }
@@ -315,29 +315,32 @@ fn copy_range(
     let mut buffer = [0; CHUNK_BYTES];
     let mut offset = 0u64;
     while offset < source.len() {
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         let remaining = usize::try_from((source.len() - offset).min(CHUNK_BYTES as u64))?;
         let read = source.read_at(offset, &mut buffer[..remaining])?;
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
         ensure!(
             read > 0 && read <= remaining,
             "media snapshot source returned unexpected EOF or length"
         );
         let mut written = 0;
         while written < read {
-            control.check()?;
+            control.check(PrepareStage::Snapshot)?;
             let result = writable.write(&buffer[written..read]);
-            control.check()?;
+            control.check(PrepareStage::Snapshot)?;
             match result {
                 Ok(0) => bail!("media snapshot write returned zero"),
-                Ok(count) => written += count,
+                Ok(count) => {
+                    written += count;
+                    control.progress();
+                }
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error).context("writing media snapshot"),
             }
         }
         offset += u64::try_from(read)?;
         after_chunk(offset)?;
-        control.check()?;
+        control.check(PrepareStage::Snapshot)?;
     }
     Ok(())
 }

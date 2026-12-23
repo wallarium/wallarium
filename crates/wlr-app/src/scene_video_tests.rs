@@ -211,7 +211,7 @@ fn scene_video_first_frame_decoded_before_a_late_service_counts_after_the_deadli
     let control = wlr_video::PrepareCancel::new();
     let mut videos = SceneVideos::open(&scene, &renderer, control.clone()).expect("decoder opens");
     // The first service comes only after the preparation deadline.
-    while control.check().is_ok() {
+    while control.check(wlr_video::PrepareStage::FirstFrame).is_ok() {
         std::thread::sleep(Duration::from_millis(10));
     }
     videos

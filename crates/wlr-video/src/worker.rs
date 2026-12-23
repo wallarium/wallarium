@@ -14,7 +14,8 @@ use std::{
 
 use crate::{
     CpuReason, DecodePath, DecodePoll, Decoder, HwdecEnvironment, HwdecSetting, LoopPeriod,
-    VideoError, VideoInfo, VideoOutput, buffer::FramePool, frame::DecodeOutput, hw, probe, tools,
+    VideoError, VideoInfo, VideoOutput, buffer::FramePool, frame::DecodeOutput, hw,
+    prepare::PrepareStage, probe, tools,
 };
 
 /// Read-ahead is bounded by both frame count and bytes, even for 4K source frames.
@@ -468,7 +469,7 @@ impl VideoDecoder {
         policy: VideoDecodePolicy,
         requested: VideoOutput,
     ) -> Result<Self, VideoError> {
-        control.check()?;
+        control.check(PrepareStage::Probe)?;
         probe::local_file(&input)?;
         let (info, hardware_candidate, output, zero_copy_candidate) = match requested {
             VideoOutput::Yuv420 { p010 } => {
@@ -535,7 +536,7 @@ impl VideoDecoder {
                 hardware_failed: Arc::clone(&hardware_failed),
                 vaapi_retry: Arc::clone(&vaapi_retry),
                 retrying: false,
-                startup: hardware_requested.then(|| control.clone()),
+                startup: Some(control.clone()),
                 fallback: None,
             },
             Arc::clone(&queue),
@@ -1303,8 +1304,7 @@ fn spawn(
         })?)
 }
 
-// Bound every hardware attempt and leave time for CPU retry during preparation
-// (three of the five budget seconds). nvidia-vaapi-driver creates a CUDA context
+// Bound every hardware attempt and leave time for CPU retry during preparation. nvidia-vaapi-driver creates a CUDA context
 // on open: 0.25-0.5 s warm and up to 1.3 s on the first open after idle, which
 // one second did not cover (decision `video/vaapi-zero-copy-yuv420`).
 const HARDWARE_FIRST_FRAME: Duration = Duration::from_secs(2);
@@ -1503,7 +1503,7 @@ fn run_owned_decode(
         let (capacity, max_held) =
             queue_limits(info.width, info.height, hardware && zero_copy, limit);
         if let Some(control) = startup.as_ref().filter(|_| resume.is_none())
-            && let Err(error) = control.check()
+            && let Err(error) = control.check(PrepareStage::FirstFrame)
         {
             queue.deliver(Err(error), capacity, &mut None);
             return Ok(());
@@ -1578,6 +1578,10 @@ fn run_owned_decode(
                 check()
                     .and_then(|()| decoder.poll_frame())
                     .and_then(|frame| {
+                        if let Some(control) = startup.as_ref() {
+                            // Pending counts from the launch of this attempt; unset, a frame came out.
+                            control.progress_at(decoder.pending_since.unwrap_or_else(Instant::now));
+                        }
                         // Launch/poll may cross a deadline: never admit a late first frame.
                         check()?;
                         Ok(frame)
@@ -1748,7 +1752,7 @@ fn startup_check(
 ) -> Result<(), (VideoError, VideoFallbackReason)> {
     if let Some(control) = control {
         control
-            .check()
+            .check(PrepareStage::FirstFrame)
             .map_err(|error| (error, VideoFallbackReason::StartupBudgetExpired))?;
     }
     if hardware && Instant::now() >= deadline {

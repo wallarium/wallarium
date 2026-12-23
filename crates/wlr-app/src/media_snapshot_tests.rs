@@ -328,14 +328,15 @@ fn original_deadline_expires_midcopy_and_stays_expired() {
     let fixture = Fixture::new();
     let source = fixture.source(&vec![42; CHUNK_BYTES + 11]);
     let mut batch = fixture.batch(&[source.len()]);
-    let control = PrepareCancel::new();
+    let budget = std::time::Duration::from_millis(500);
+    let control = PrepareCancel::within(budget);
     let error = batch
         .snapshot_inner(&source, &control, |_| {
-            std::thread::sleep(std::time::Duration::from_millis(5025));
+            std::thread::sleep(budget);
             Ok(())
         })
         .unwrap_err();
-    assert!(error.to_string().contains("preparing audio"));
+    assert!(error.to_string().contains("copying the media file"));
     fixture.empty_spool();
     let mut batch = fixture.batch(&[source.len()]);
     assert!(batch.snapshot(&source, &control).is_err());

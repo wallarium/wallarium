@@ -48,7 +48,7 @@ pub use frame::{
 };
 use framecrc::FrameCrc;
 pub use hw::path::{CpuReason, DecodePath, HwdecEnvironment, HwdecSetting};
-pub use prepare::PrepareCancel;
+pub use prepare::{PrepareCancel, PrepareStage};
 pub use probe::{
     HdrYuvColor, ResolvedYuvColor, SdrYuvColor, VideoAlphaMode, VideoInfo, VideoMetadata,
     YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer, inspect_metadata,

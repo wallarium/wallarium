@@ -268,7 +268,10 @@ fn snapshot_profile_cancelled_original_control_refuses_before_metadata_admission
             error: VideoError::Cancelled
         }
     ));
-    assert!(matches!(shared.check(), Err(VideoError::Cancelled)));
+    assert!(matches!(
+        shared.check(crate::PrepareStage::Sound),
+        Err(VideoError::Cancelled)
+    ));
 }
 
 #[test]
@@ -358,9 +361,9 @@ fn snapshot_tiny_wav_exact_pcm_seek_restart_and_owned_cleanup() {
         .map(|sample| f32::from(*sample) / 32768.)
         .collect::<Vec<_>>();
     let control = crate::PrepareCancel::new();
-    control.check().unwrap();
+    control.check(crate::PrepareStage::Snapshot).unwrap();
     let mut input = sources.bytes(&wav);
-    control.check().unwrap();
+    control.check(crate::PrepareStage::Snapshot).unwrap();
     assert!(
         input.input.write(&[0]).is_err(),
         "all writable snapshot owners are closed"

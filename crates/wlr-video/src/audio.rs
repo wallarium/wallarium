@@ -1,6 +1,8 @@
 //! Owned FFmpeg PCM decode; no audio device or callback is touched here.
 use crate::{
-    VideoError, probe,
+    VideoError,
+    prepare::PrepareStage,
+    probe,
     process::{self, Process, read_available},
 };
 use serde_json::Value;
@@ -141,7 +143,7 @@ impl AudioDecoder {
         control: &crate::PrepareCancel,
     ) -> Result<AudioSource, process::OwnedProcessFailure> {
         control.check_stage(
-            "audio-open-admission",
+            PrepareStage::Probe,
             Instant::now(),
             format_args!("owner=none"),
         )?;
@@ -207,7 +209,7 @@ impl AudioDecoder {
     pub(crate) fn check_preparation(
         &self,
         control: &crate::PrepareCancel,
-        stage: &'static str,
+        stage: PrepareStage,
         started: Instant,
     ) -> Result<(), VideoError> {
         control.check_stage(

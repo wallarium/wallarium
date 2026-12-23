@@ -340,13 +340,13 @@ impl SceneSounds {
     ) -> Result<Option<Self>> {
         let mut sources = Vec::new();
         for (index, sound) in scene.sounds.iter().enumerate() {
-            cancel.check()?;
+            cancel.check(wlr_video::PrepareStage::Snapshot)?;
             if sound.start_silent {
                 continue;
             }
             let random = random_track(index, sound);
             for asset in &sound.assets {
-                cancel.check()?;
+                cancel.check(wlr_video::PrepareStage::Snapshot)?;
                 ensure!(
                     sources.len() < 8,
                     "scene audio selection exceeds eight sources"
@@ -573,7 +573,7 @@ pub(crate) fn snapshot_inputs(
     sources: Vec<SnapshotSource>,
     control: &wlr_video::PrepareCancel,
 ) -> Result<Vec<wlr_video::SceneSoundInput>> {
-    control.check()?;
+    control.check(wlr_video::PrepareStage::Snapshot)?;
     for source in &sources {
         ensure!(
             source.volume.is_finite() && (0. ..=4.).contains(&source.volume),
@@ -591,7 +591,7 @@ pub(crate) fn snapshot_inputs(
             random: source.random,
         });
     }
-    control.check()?;
+    control.check(wlr_video::PrepareStage::Snapshot)?;
     Ok(inputs)
 }
 

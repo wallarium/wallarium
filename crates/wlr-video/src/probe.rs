@@ -545,7 +545,7 @@ const SIDE_FIELDS: &str = "side_data_type,displaymatrix,rotation,red_x,red_y,gre
 
 /// Inspect one securely opened regular local file without starting a decoder or audio owner.
 /// The retained descriptor is the only media input; protocol access remains file/pipe only.
-/// One shared five-second cancellation budget and 64 KiB output/diagnostic caps apply.
+/// One shared preparation budget and 64 KiB output/diagnostic caps apply.
 /// The existing demuxer whitelist is retained: a probe rejection leaves raw facts unknown.
 ///
 /// # Errors

@@ -33,7 +33,7 @@ pub(crate) type StdoutPipe = UnixStream;
 #[cfg(not(unix))]
 pub(crate) type StdoutPipe = std::process::ChildStdout;
 
-use crate::{PrepareCancel, VideoError};
+use crate::{PrepareCancel, VideoError, prepare::PrepareStage};
 
 /// Maximum time spent reaping a child after kill; kernel stalls become an explicit error.
 #[cfg(unix)]
@@ -370,7 +370,7 @@ pub(crate) fn capture_owned_controlled(
     control: &PrepareCancel,
 ) -> Result<Vec<u8>, OwnedProcessFailure> {
     control.check_stage(
-        "probe-admission",
+        PrepareStage::Probe,
         Instant::now(),
         format_args!("owner=none"),
     )?;
@@ -419,12 +419,13 @@ fn capture_owned_process(
         let mut stderr_eof = false;
         let mut buffer = [0; 4096];
         loop {
-            control.check_stage("ffprobe-capture", started, format_args!(
+            control.check_stage(PrepareStage::Probe, started, format_args!(
                 "owner=probe pid={} reaped={} stdout_eof={} stderr_eof={} stdout_bytes={} stderr_bytes={}",
                 process.id(), process.is_reaped(), stdout_eof, stderr_eof, output.len(), diagnostics.len(),
             ))?;
             if let Some(count) = read_available(&mut process.stdout, &mut buffer)? {
                 stdout_eof |= count == 0;
+                control.progress();
                 if output.len() + count > MAX_PROBE_BYTES {
                     return Err(VideoError::Limit("probe output"));
                 }
@@ -788,7 +789,7 @@ mod tests {
     #[test]
     fn hanging_probe_uses_original_shared_deadline_and_is_reaped() {
         let probe = HangingProbe::new();
-        let control = PrepareCancel::new();
+        let control = PrepareCancel::with_limits(Duration::from_secs(5), Duration::from_secs(9));
         // Spend part of the one preparation budget before entering the probe.
         thread::sleep(Duration::from_secs(1));
         let shared = control.clone();
@@ -800,7 +801,10 @@ mod tests {
         );
         let elapsed = started.elapsed();
         assert!(
-            matches!(result, Err(VideoError::Timeout("preparing audio"))),
+            matches!(
+                result,
+                Err(VideoError::Timeout("reading the media headers"))
+            ),
             "{result:?}"
         );
         assert!(elapsed >= Duration::from_millis(3_800), "{elapsed:?}");
@@ -813,7 +817,7 @@ mod tests {
         );
         assert!(matches!(
             expired,
-            Err(VideoError::Timeout("preparing audio"))
+            Err(VideoError::Timeout("reading the media headers"))
         ));
     }
 }
