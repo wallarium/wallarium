@@ -231,7 +231,10 @@ fn command_failure_toast<'a>(
                 error: ErrorKey::CommandTimedOut,
             };
         }
-        FailureKind::NotRunning | FailureKind::Unavailable | FailureKind::TimedOut => 13,
+        FailureKind::NotRunning
+        | FailureKind::NoAddress
+        | FailureKind::Unavailable
+        | FailureKind::TimedOut => 13,
         FailureKind::Other => 15,
     };
     CommandToast::Error {
@@ -402,7 +405,7 @@ impl PendingRequest {
             || (self.disconnected.is_some()
                 && !matches!(
                     failure.kind,
-                    FailureKind::NotRunning | FailureKind::Unavailable
+                    FailureKind::NotRunning | FailureKind::NoAddress | FailureKind::Unavailable
                 ))
         {
             return None;

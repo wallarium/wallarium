@@ -86,7 +86,7 @@ impl Endpoint {
 pub enum DiscoveryError {
     /// No source is configured.
     #[error(
-        "manager socket not found: no --state-dir, ${SOCKET_ENV} or ${RUNTIME_DIR_ENV} is set; start 'manager serve' or pass --state-dir"
+        "cannot tell where the manager socket is: ${RUNTIME_DIR_ENV} is not set. Set it, or name the manager with --state-dir or ${SOCKET_ENV}"
     )]
     NotConfigured,
     /// A configured path is relative.

@@ -20,7 +20,6 @@ use wlr_control::{
         DesiredConfig, DesktopMode, ErrorBody, OutputSet, Reply, Request, parse_manager_settings,
     },
 };
-use wlr_host_env::{InstallCandidates, InstallRecord, ServiceNaming};
 
 use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET};
 
@@ -93,19 +92,11 @@ fn answer(reply: Result<Reply, ClientError>, endpoint: &Endpoint) -> Result<()> 
 fn not_running(endpoint: &Endpoint) -> String {
     let socket = endpoint.path().display();
     match endpoint.source() {
-        Source::RuntimeLink => {
-            // Without a readable installation file no service is known.
-            let install = InstallCandidates::from_env().load().ok();
-            let start = start_command(
-                install.as_ref().map(|install| &install.record),
-                ServiceNaming::HOST,
-                rustix::process::getuid().as_raw(),
-            );
-            format!(
-                "the wallpaper service is not running. Start it with: {start}\n\
-                 If a service still runs with a state directory of its own, name it with --state-dir"
-            )
-        }
+        Source::RuntimeLink => format!(
+            "the wallpaper service is not running. Start it with: {}\n\
+             If a service still runs with a state directory of its own, name it with --state-dir",
+            wlr_host_env::service_start_command()
+        ),
         Source::StateDir => format!(
             "no wallpaper service runs with --state-dir {}",
             endpoint
@@ -117,26 +108,6 @@ fn not_running(endpoint: &Endpoint) -> String {
         Source::Environment => format!(
             "no wallpaper service answers at ${SOCKET_ENV} ({socket}); unset it to reach the service of this session"
         ),
-    }
-}
-
-/// The shell command that starts the installed service, or a manager by hand
-/// when no service is installed.
-fn start_command(install: Option<&InstallRecord>, naming: ServiceNaming, uid: u32) -> String {
-    let unit = install.and_then(InstallRecord::service_unit);
-    match (naming, unit) {
-        // The launcher also passes the session's display to the service.
-        (ServiceNaming::SystemdUnit, Some(unit)) => {
-            match install.and_then(InstallRecord::launcher) {
-                Some(launcher) => format!("{} start", launcher.display()),
-                None => format!("systemctl --user start {unit}"),
-            }
-        }
-        // `bootstrap` starts an unloaded agent, `kickstart` a loaded one.
-        (ServiceNaming::LaunchdLabel, Some(label)) => format!(
-            "launchctl bootstrap gui/{uid} ~/Library/LaunchAgents/{label}.plist || launchctl kickstart gui/{uid}/{label}"
-        ),
-        (_, None) => "wallarium manager serve --state-dir ABSOLUTE_DIR".to_owned(),
     }
 }
 
@@ -407,41 +378,6 @@ mod tests {
             1,
             "the executed command was sent again"
         );
-    }
-
-    /// The command starts what is installed: through the launcher, which also
-    /// passes the display on, else the unit or the launchd agent itself.
-    #[test]
-    fn the_start_command_follows_the_installation() {
-        // A name both systemd and launchd admit.
-        let record = |launcher: Value| {
-            InstallRecord::from_json(
-                &serde_json::to_vec(&json!({"version":wlr_host_env::INSTALL_SCHEMA,
-                    "service_unit":"wallpaper.service","launcher":launcher}))
-                .unwrap(),
-            )
-            .unwrap()
-        };
-        let with_launcher = record(json!("/opt/w/wallarium-session"));
-        let without = record(Value::Null);
-        let systemd =
-            |record: &InstallRecord| start_command(Some(record), ServiceNaming::SystemdUnit, 501);
-        assert_eq!(systemd(&with_launcher), "/opt/w/wallarium-session start");
-        assert_eq!(
-            systemd(&without),
-            "systemctl --user start wallpaper.service"
-        );
-        assert_eq!(
-            start_command(Some(&with_launcher), ServiceNaming::LaunchdLabel, 501),
-            "launchctl bootstrap gui/501 ~/Library/LaunchAgents/wallpaper.service.plist \
-             || launchctl kickstart gui/501/wallpaper.service"
-        );
-        for naming in [ServiceNaming::SystemdUnit, ServiceNaming::LaunchdLabel] {
-            assert_eq!(
-                start_command(None, naming, 501),
-                "wallarium manager serve --state-dir ABSOLUTE_DIR"
-            );
-        }
     }
 
     /// A private directory for a fake manager socket.

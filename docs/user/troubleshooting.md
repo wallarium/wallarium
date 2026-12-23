@@ -31,6 +31,12 @@ The service is not running, or it runs under a different version. Press **Start 
 picker or tray, or run `wallarium-session start`. After an update, restart the picker and tray too:
 the picker, the tray and the service must come from the same release.
 
+## The picker says "Cannot determine the address of the wallpaper service"
+
+The line below the message says what to correct. Either the app was not opened from your desktop
+session and `XDG_RUNTIME_DIR` is not set, or the folder `$XDG_RUNTIME_DIR/wallarium` is open to
+other users: run `chmod 700 "$XDG_RUNTIME_DIR/wallarium"`.
+
 ## No wallpaper on the screen
 
 - **Nothing on any monitor on GNOME.** The reason is shown in the picker and in the service log:

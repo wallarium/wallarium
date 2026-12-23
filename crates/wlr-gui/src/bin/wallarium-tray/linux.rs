@@ -15,7 +15,7 @@ use ksni::{
 };
 use wlr_gui::{
     activation,
-    link::{LinkEvent, ManagerLink},
+    link::{LinkEvent, ManagerLink, Offline},
     prefs::Prefs,
     service::{self, Action, Outcome, Service, ServiceCapability, ServiceError, ServiceView},
     tray::{
@@ -348,7 +348,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
     // The panel reads a new item once and can miss a change right after that.
     let mut summary = first_summary(&rx, FIRST_STATE_WAIT);
     if let Some(view) = &mut view {
-        view.connection(summary.mood != Mood::Offline);
+        view.connection(!summary.mood.is_offline());
     }
     let tray = Tray {
         summary: summary.clone(),
@@ -443,7 +443,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
                     continue;
                 };
                 if let Some(view) = &mut view {
-                    view.connection(current.mood != Mood::Offline);
+                    view.connection(!current.mood.is_offline());
                 }
                 if current != summary {
                     summary = current;
@@ -512,21 +512,23 @@ pub fn run() -> anyhow::Result<ExitCode> {
 fn summary_of(event: &LinkEvent) -> Option<Summary> {
     match event {
         LinkEvent::Status(status) => Some(Summary::of(status)),
-        LinkEvent::Offline(failure) => {
-            Some(Summary::offline_of(wlr_gui::link::Offline::of(failure)))
-        }
+        LinkEvent::Offline(failure) => Some(Summary::offline_of(Offline::of(failure))),
         _ => None,
     }
 }
 
-/// The state the icon appears with: the link's first answer, or offline when
-/// it takes longer than `limit`. Only the link sends messages this early.
+/// The state the icon appears with: the link's first answer, or «not running»
+/// when there is none within `limit`. That nobody runs yet is no answer: at
+/// login the service may start after the tray. Only the link sends messages
+/// this early.
 fn first_summary(rx: &mpsc::Receiver<Message>, limit: Duration) -> Summary {
     let deadline = Instant::now() + limit;
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Message::Link(event)) => {
-                if let Some(summary) = summary_of(&event) {
+                if let Some(summary) = summary_of(&event)
+                    && summary.mood != Mood::Offline(Offline::NotRunning)
+                {
                     return summary;
                 }
             }
@@ -589,7 +591,7 @@ impl Icons {
             Mood::Running | Mood::Idle => &self.base,
             Mood::Paused => &self.paused,
             Mood::Error => &self.error,
-            Mood::Offline => &self.offline,
+            Mood::Offline(_) => &self.offline,
         }
     }
 }
@@ -814,7 +816,41 @@ mod tests {
         assert_eq!(first.mood, Mood::Idle);
         tx.send(link(LinkEvent::Connecting)).unwrap();
         let silent = first_summary(&rx, Duration::from_millis(20));
-        assert_eq!(silent.mood, Mood::Offline);
+        assert!(silent.mood.is_offline());
+    }
+
+    /// At login the service may start after the tray: until the wait is over
+    /// the icon does not say that it is not running. What waiting cannot
+    /// change is shown at once.
+    #[test]
+    fn the_icon_gives_a_starting_service_time_before_calling_it_absent() {
+        use wlr_control::{client::ClientError, discovery::DiscoveryError};
+
+        let offline =
+            |error: ClientError| Message::Link(Box::new(LinkEvent::Offline(error.into())));
+        let absent = || {
+            offline(ClientError::NotRunning {
+                path: PathBuf::from("manager.sock"),
+                source: std::io::ErrorKind::NotFound.into(),
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(absent()).unwrap();
+        tx.send(offline(ClientError::UnsupportedProtocol {
+            supported: None,
+        }))
+        .unwrap();
+        let first = first_summary(&rx, Duration::from_secs(10));
+        assert_eq!(first.mood, Mood::Offline(Offline::OtherVersion));
+
+        tx.send(offline(DiscoveryError::NotConfigured.into()))
+            .unwrap();
+        let first = first_summary(&rx, Duration::from_secs(10));
+        assert_eq!(first.mood, Mood::Offline(Offline::NoAddress));
+
+        tx.send(absent()).unwrap();
+        let first = first_summary(&rx, Duration::from_millis(20));
+        assert_eq!(first.mood, Mood::Offline(Offline::NotRunning));
     }
 
     #[test]

@@ -69,6 +69,10 @@ pub struct ClientOptions {
     pub client: String,
     /// Total time spent retrying before a command is committed (2 s).
     pub retry_budget: Duration,
+    /// Whether an absent manager ([`ClientError::NotRunning`]) is retried too,
+    /// which covers its restart (yes). A caller with a loop of its own turns it
+    /// off to learn of the absence from the first attempt.
+    pub retry_absent: bool,
     /// First pause between attempts; each later pause doubles (10 ms).
     pub first_retry_pause: Duration,
     /// Wait for the handshake reply and the first reply to a request (10 s).
@@ -101,6 +105,7 @@ impl Default for ClientOptions {
         Self {
             client: concat!("wlr-control/", env!("CARGO_PKG_VERSION")).to_owned(),
             retry_budget: Duration::from_secs(2),
+            retry_absent: true,
             first_retry_pause: Duration::from_millis(10),
             reply_wait: Duration::from_secs(10),
             inspect_reply_wait: Duration::from_secs(15),
@@ -118,7 +123,8 @@ pub enum ClientError {
     #[error(transparent)]
     Discovery(#[from] DiscoveryError),
     /// No manager runs at this address: the socket is missing or nobody listens
-    /// on it, also after the retries. Nothing was sent.
+    /// on it, also after the retries ([`ClientOptions::retry_absent`]). Nothing
+    /// was sent.
     #[error("no wallpaper service answers at {path:?}")]
     NotRunning {
         /// Socket path.
@@ -508,15 +514,19 @@ impl Client {
             match attempt()? {
                 Attempt::Done(value) => return Ok(value),
                 Attempt::Retry(cause) => {
-                    if Instant::now() + pause > deadline {
-                        return Err(match cause {
-                            ClientError::NotRunning { .. } => cause,
-                            cause => ClientError::Unavailable {
+                    let spent = Instant::now() + pause > deadline;
+                    match cause {
+                        ClientError::NotRunning { .. } if spent || !self.options.retry_absent => {
+                            return Err(cause);
+                        }
+                        cause if spent => {
+                            return Err(ClientError::Unavailable {
                                 attempts,
                                 budget,
                                 last: Box::new(cause),
-                            },
-                        });
+                            });
+                        }
+                        _ => {}
                     }
                     thread::sleep(pause);
                     pause = pause.saturating_mul(2);

@@ -109,6 +109,24 @@ msgstr "Каталог доступен для просмотра"
 msgid "The wallpaper service is not running. You can still browse the catalog. Applying wallpapers requires the service."
 msgstr "Служба обоев не запущена. Каталог можно посмотреть, а применить обои пока нельзя."
 
+msgid "Cannot determine the address of the wallpaper service."
+msgstr "Не удаётся определить адрес службы обоев."
+
+msgid "{} is not set in the environment. Open the app from your desktop session, or set {} to the path of the service socket."
+msgstr "В окружении не задана переменная {}. Откройте приложение из сеанса рабочего стола или укажите в {} путь к сокету службы."
+
+msgid "{} must be an absolute path: {}"
+msgstr "{}: нужен абсолютный путь, указано {}"
+
+msgid "The folder {} must belong to you and be closed to other users (mode 0700)."
+msgstr "Папка {} должна принадлежать вам и быть закрытой для других пользователей (права 0700)."
+
+msgid "Could not check the folder {}: {}"
+msgstr "Не удалось проверить папку {}: {}"
+
+msgid "The wallpaper service is not supported on {} yet."
+msgstr "Служба обоев пока не поддерживается на {}."
+
 msgid "Lost connection to the wallpaper service — reconnecting…"
 msgstr "Нет связи со службой обоев — переподключаюсь…"
 
@@ -1165,8 +1183,8 @@ msgstr "Мастер настройки"
 msgid "Skip setup"
 msgstr "Пропустить настройку"
 
-msgid "Start it with “wallarium manager serve” or install the engine with its service. ({})"
-msgstr "Запустите службу командой «wallarium manager serve» или установите движок вместе со службой. ({})"
+msgid "Start it with “{}” or install the engine with its service. ({})"
+msgstr "Запустите службу командой «{}» или установите движок вместе со службой. ({})"
 
 msgid "Steam is here, Wallpaper Engine is not"
 msgstr "Steam есть, Wallpaper Engine нет"
@@ -1231,8 +1249,8 @@ msgstr "Общие ресурсы Wallpaper Engine"
 msgid "Wallpaper set: {}"
 msgstr "Обои поставлены: {}"
 
-msgid "The wallpaper service shows your wallpapers. Start it in a terminal with “wallarium manager serve” or install the engine with its service. The window connects automatically."
-msgstr "Служба обоев показывает обои. Запустите её в терминале командой «wallarium manager serve» или установите движок вместе со службой. Окно подключится автоматически."
+msgid "The wallpaper service shows your wallpapers. Start it in a terminal with “{}” or install the engine with its service. The window connects automatically."
+msgstr "Служба обоев показывает обои. Запустите её в терминале командой «{}» или установите движок вместе со службой. Окно подключится автоматически."
 
 msgid "Start the wallpaper service to show wallpapers. The window connects automatically."
 msgstr "Чтобы показывать обои, запустите службу обоев. Окно подключится автоматически."

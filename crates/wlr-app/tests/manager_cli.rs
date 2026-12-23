@@ -1332,24 +1332,71 @@ fn every_client_command_finds_the_running_service() {
     fixture.stop_controller();
 }
 
-/// Without a service a command says so and how to start it: before the first
-/// start, when nothing exists yet, and after a crash that left the link.
+/// The start command in the error of a command that found no service.
+fn advised_start(stderr: &str) -> &str {
+    let (_, rest) = stderr
+        .split_once("the wallpaper service is not running. Start it with: ")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    rest.lines().next().unwrap()
+}
+
+/// Runs an advised command as pasted into a shell, `wallarium` being on `PATH`.
+fn in_a_shell(fixture: &Fixture, line: &str) -> Command {
+    let engine = Path::new(env!("CARGO_BIN_EXE_wallarium"));
+    let mut path = engine.parent().unwrap().as_os_str().to_owned();
+    path.push(":/usr/bin:/bin");
+    let mut command = Command::new("sh");
+    fixture
+        .isolate(&mut command)
+        .args(["-c", line])
+        .env("PATH", path)
+        // `mktemp` stays inside the fixture.
+        .env("TMPDIR", fixture.runtime())
+        .env_remove("MANAGERPID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+/// Before the first start nothing exists yet. The advised command, run as it
+/// is, starts a manager that the next command finds.
 #[test]
-fn a_command_without_a_service_names_the_command_that_starts_it() {
+fn without_an_installed_service_the_advised_command_starts_a_manager() {
+    let mut fixture = Fixture::new();
+    let stderr = reaches_no_service(&mut typed(&fixture, &["status"]));
+    assert!(
+        !fixture.runtime().join("wallarium").exists(),
+        "the command created nothing"
+    );
+    let start = format!("exec {}", advised_start(&stderr));
+    fixture.child = Some(in_a_shell(&fixture, &start).spawn().unwrap());
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    while !typed(&fixture, &["status"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
+        assert!(
+            fixture
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "the advised command failed: {start}"
+        );
+        assert!(Instant::now() < deadline, "no manager after: {start}");
+    }
+    fixture.stop_controller();
+}
+
+/// After a crash that left the link, the advice is the installed service.
+#[test]
+fn an_installed_service_is_started_by_its_own_command() {
     let fixture = Fixture::new();
     let directory = fixture.runtime().join("wallarium");
-    let absent = reaches_no_service(&mut typed(&fixture, &["status"]));
-    assert!(!directory.exists(), "the command created nothing");
-
-    let launcher = fixture.root.join("wallarium-session");
-    let install = fixture.data_home().join("wallarium/install.json");
-    fs::write(
-        install,
-        serde_json::to_vec(&serde_json::json!({"version":wlr_host_env::INSTALL_SCHEMA,
-            "service_unit":"wallpaper.service","launcher":launcher}))
-        .unwrap(),
-    )
-    .unwrap();
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&directory)
@@ -1359,22 +1406,27 @@ fn a_command_without_a_service_names_the_command_that_starts_it() {
         directory.join("manager.sock"),
     )
     .unwrap();
-    let crashed = reaches_no_service(&mut typed(&fixture, &["pause"]));
-
-    let start = if cfg!(target_os = "macos") {
-        "launchctl kickstart gui/".to_owned()
-    } else {
-        format!("Start it with: {} start\n", launcher.display())
-    };
-    for (stderr, start) in [
-        (absent, "wallarium manager serve --state-dir"),
-        (crashed, start.as_str()),
-    ] {
-        assert!(
-            stderr.contains("the wallpaper service is not running") && stderr.contains(start),
-            "{stderr}"
-        );
+    // The launcher's path is not one word to a shell unless quoted.
+    let launcher = fixture.root.join("it's a launcher");
+    fs::write(&launcher, "#!/bin/sh\nprintf '%s' \"$*\" > \"$0.ran\"\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fixture.data_home().join("wallarium/install.json"),
+        serde_json::to_vec(&serde_json::json!({"version":wlr_host_env::INSTALL_SCHEMA,
+            "service_unit":"wallpaper.service","launcher":launcher}))
+        .unwrap(),
+    )
+    .unwrap();
+    let stderr = reaches_no_service(&mut typed(&fixture, &["pause"]));
+    let start = advised_start(&stderr);
+    if cfg!(target_os = "macos") {
+        // Never run here: it would address the user's own launchd.
+        assert!(start.starts_with("launchctl bootstrap gui/"), "{start}");
+        return;
     }
+    assert!(in_a_shell(&fixture, start).status().unwrap().success());
+    let ran = fs::read_to_string(fixture.root.join("it's a launcher.ran")).unwrap();
+    assert_eq!(ran, "start", "{start}");
 }
 
 /// `--state-dir`, then `$WLR_CONTROL_SOCKET`, then the link. The first one set

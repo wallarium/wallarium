@@ -29,6 +29,7 @@ pub fn install(window: &AppWindow) {
         ServiceCapability::Unavailable { key, reason, field } => {
             eprintln!("wallarium-picker: service control unavailable: {reason}");
             ui.set_available(false);
+            ui.set_start_command(wlr_host_env::service_start_command().into());
             ui.set_reason_key(key.index());
             ui.set_reason_field(field.unwrap_or_default().into());
             ui.set_reason(reason.into());

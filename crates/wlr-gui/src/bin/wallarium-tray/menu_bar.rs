@@ -92,12 +92,12 @@ fn icon(mood: Mood, reconfiguring: bool) -> Icon {
         Mood::Error => ("exclamationmark.triangle", "WL!"),
         _ if reconfiguring => ("arrow.triangle.2.circlepath", "WL…"),
         Mood::Paused => ("pause.rectangle", "WL‖"),
-        Mood::Offline | Mood::Idle | Mood::Running => ("photo.on.rectangle", "WL"),
+        Mood::Offline(_) | Mood::Idle | Mood::Running => ("photo.on.rectangle", "WL"),
     };
     Icon {
         symbol,
         fallback,
-        dimmed: mood == Mood::Offline,
+        dimmed: mood.is_offline(),
     }
 }
 
@@ -119,7 +119,7 @@ mod tests {
         for mood in [Mood::Idle, Mood::Running, Mood::Paused, Mood::Error] {
             assert!(!icon(mood, false).dimmed, "{mood:?}");
         }
-        assert!(icon(Mood::Offline, false).dimmed);
+        assert!(icon(Mood::Offline(Offline::NotRunning), false).dimmed);
     }
 
     #[test]
@@ -138,6 +138,7 @@ mod tests {
         for (offline, text) in [
             (Offline::NotRunning, Text::Offline),
             (Offline::OtherVersion, Text::OtherVersion),
+            (Offline::NoAddress, Text::NoAddress),
         ] {
             let view = MenuBarView::of(&Summary::offline_of(offline), None);
             assert_eq!(

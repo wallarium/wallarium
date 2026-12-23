@@ -535,6 +535,16 @@ fn only_an_absent_manager_is_not_running() {
         }
     }
 
+    // Told not to wait for it, the client answers from the first attempt.
+    let mut at_once = options.clone();
+    at_once.retry_absent = false;
+    at_once.first_retry_pause = Duration::from_secs(3600);
+    at_once.retry_budget = Duration::from_secs(7200);
+    assert!(matches!(
+        Client::new(dir.path().join("gone.sock"), at_once).hello(),
+        Err(ClientError::NotRunning { .. })
+    ));
+
     // Linux refuses a connection over the backlog with EAGAIN.
     if cfg!(target_os = "linux") {
         let busy = dir.path().join("busy.sock");
@@ -627,7 +637,7 @@ mod quiesce {
         let server = serve(quiesced(0, 8, 10));
         let client = Client::new(&server.socket, options());
         let error = client
-            .quiesce(std::time::Instant::now() + Duration::from_secs(3))
+            .quiesce(Instant::now() + Duration::from_secs(3))
             .unwrap_err();
         assert!(
             matches!(
@@ -732,7 +742,7 @@ mod quiesce {
         });
         let client = Client::new(&server.socket, options());
         match client
-            .quiesce(std::time::Instant::now() + Duration::from_secs(3))
+            .quiesce(Instant::now() + Duration::from_secs(3))
             .unwrap_err()
         {
             ClientError::Refused(error) => assert_eq!(error.code, ErrorCode::NotSupported),

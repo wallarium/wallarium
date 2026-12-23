@@ -290,6 +290,7 @@ component OfflineNotice inherits Notice {
                     spacing: 3px;
                     Text {
                         text: Backend.offline-kind == 0 ? @tr("The wallpaper service is not running. You can still browse the catalog. Applying wallpapers requires the service.")
+                            : Backend.offline-kind == 4 ? @tr("Cannot determine the address of the wallpaper service.")
                             : Backend.offline-kind == 3 ? @tr("The app and wallpaper service versions do not match. Restart the app after updating.")
                             : @tr("Lost connection to the wallpaper service — reconnecting…");
                         color: Theme.text;
@@ -300,7 +301,7 @@ component OfflineNotice inherits Notice {
                     }
                     Text {
                         text: !ServiceBackend.available && Backend.offline-kind == 0
-                            ? @tr("Start it with “wallarium manager serve” or install the engine with its service. ({})", Backend.offline-detail)
+                            ? @tr("Start it with “{}” or install the engine with its service. ({})", ServiceBackend.start-command, Backend.offline-detail)
                             : Backend.offline-detail;
                         color: Theme.muted;
                         font-size: Theme.font-xs;
@@ -314,7 +315,7 @@ component OfflineNotice inherits Notice {
             HorizontalLayout {
                 alignment: end;
                 spacing: 8px;
-                ServiceStartButton { enabled: root.shown; }
+                if Backend.offline-kind != 4: ServiceStartButton { enabled: root.shown; }
                 Button {
                     text: @tr("Retry");
                     compact: true;

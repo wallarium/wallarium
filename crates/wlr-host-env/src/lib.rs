@@ -41,6 +41,7 @@ mod install;
 mod kernel_file;
 pub mod memory;
 pub mod scene_cache;
+mod service_start;
 pub mod timezone;
 pub mod user_dirs;
 
@@ -57,6 +58,7 @@ pub use install::{
     SYSTEM_INSTALL_FILE, SelectedInstall, ServiceNaming, USER_INSTALL_FILE, read_install_record,
     user_install_file,
 };
+pub use service_start::{LaunchAgent, service_start_command};
 
 /// Why a host resource was not admitted.
 #[derive(Debug, thiserror::Error)]
