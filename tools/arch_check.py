@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check dependencies, process launches, thread sleeps, test-only fields and branches,
-and version references. Warn about Rust code size.
+GPU queue use and version references. Warn about Rust code size.
 """
 
 import argparse
@@ -20,7 +20,7 @@ from package_engine import wlr_control_desired, wlr_control_protocol
 
 CONFIG_PATH = "tools/arch_check.toml"
 COUNTED_CHECKS = {"sleep", "cfg-test"}
-EXCEPTION_CHECKS = {"spawn", "constants"} | COUNTED_CHECKS
+EXCEPTION_CHECKS = {"spawn", "constants", "gpu-queue"} | COUNTED_CHECKS
 EXCEPTION_FIELDS = {"check", "path", "reason", "debt"}
 MAX_FILE_LINES = 1500
 MAX_FUNCTION_LINES = 150
@@ -75,6 +75,12 @@ RUN_METHOD = re.compile(r"\.\s*(?:spawn|output|status)\s*\(\s*\)")
 RUST_TOKEN = re.compile(r"::|\w+|[^\s]")
 BRACKETS = {")": "(", "]": "[", "}": "{"}
 RUST_VISIBILITY = r"(?:pub(?:\([^\n)]*\))?\s+)?"
+# What types cannot keep from the queue: wgpu submits staged writes when it maps
+# their buffer, and the raw Vulkan device reaches the queue directly.
+GPU_QUEUE_USE = re.compile(
+    r"\b(?:map_async|raw_queue|get_device_queue2?|queue_submit2?|queue_present"
+    r"|queue_bind_sparse|queue_wait_idle|device_wait_idle)\b"
+)
 SLEEP_CALL = re.compile(r"\b(?:std\s*::\s*)?thread\s*::\s*sleep\s*\(")
 CFG_TEST = re.compile(r"#\[cfg\((?:test|not\(test\))\)\]")
 TEST_SEAM = re.compile(
@@ -571,6 +577,18 @@ def check_cfg_test(root: Path, _config: Config) -> list[Violation]:
     return violations
 
 
+def check_gpu_queue(root: Path, _config: Config) -> list[Violation]:
+    violations = []
+    for path, code in production_sources(root).items():
+        for use in GPU_QUEUE_USE.finditer(code):
+            violations.append(Violation(
+                path.relative_to(root).as_posix(), code.count("\n", 0, use.start()) + 1, "gpu-queue",
+                f"{use[0]} reaches the device queue without its lock and races a surface change; "
+                "go through wlr_render::GpuQueue",
+            ))
+    return violations
+
+
 def version_violations(
     path: str, source: str, label: str, constant: str, expected: int, matches: Iterable[re.Match[str]],
 ) -> list[Violation]:
@@ -794,7 +812,7 @@ def apply_exceptions(config: Config, found: list[Violation]) -> list[Violation]:
     return violations
 
 
-CHECKS = (check_deps, check_spawn, check_sleep, check_cfg_test, check_constants)
+CHECKS = (check_deps, check_spawn, check_sleep, check_cfg_test, check_gpu_queue, check_constants)
 
 
 def main(argv=None) -> int:
