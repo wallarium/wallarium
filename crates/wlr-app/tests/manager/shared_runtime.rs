@@ -3565,7 +3565,7 @@ fn members_of(status: &wlr_control::protocol::Status) -> [&wlr_control::protocol
 fn shared_group_returns_once_the_compositor_is_back() {
     use std::io::Write as _;
     use wlr_control::protocol::RestartState;
-    use wlr_platform::{OutputsSnapshot, WatchedOutputs};
+    use wlr_platform::WatchedOutputs;
 
     let mut fixture = restart_fixture();
     let root = fixture.base.root.clone();
@@ -3579,13 +3579,7 @@ fn shared_group_returns_once_the_compositor_is_back() {
         .unwrap();
     kill_root(&mut group);
     let server = &mut fixture.base.server;
-    let watch = |server: &mut Server, outputs| {
-        server.output_source.watch_snapshot = Some(OutputsSnapshot {
-            revision: server.output_source.watch_revision + 1,
-            outputs,
-        });
-        server.poll_outputs().unwrap();
-    };
+    let watch = super::output_registry::server_tests::played::report;
     watch(server, WatchedOutputs::CompositorLost);
     server.groups.insert("desk".into(), group);
     server.poll_groups().unwrap();
@@ -5398,13 +5392,11 @@ fn retired_after_sound_failure(fixture: &mut RuntimeFixture) -> Instant {
 /// Deliver a compositor watch snapshot after a root releases its tickets.
 #[cfg(target_os = "linux")]
 fn poll_member_outputs(server: &mut Server) {
-    use wlr_platform::{
-        OutputDescription, OutputTransform, OutputsSnapshot, ScaleSource, WatchedOutputs,
-    };
+    use wlr_platform::{OutputDescription, OutputTransform, ScaleSource, WatchedOutputs};
 
-    server.output_source.watch_snapshot = Some(OutputsSnapshot {
-        revision: server.output_source.watch_revision + 1,
-        outputs: WatchedOutputs::Connected(
+    super::output_registry::server_tests::played::report(
+        server,
+        WatchedOutputs::Connected(
             ["A", "B"]
                 .into_iter()
                 .map(|name| OutputDescription {
@@ -5421,8 +5413,7 @@ fn poll_member_outputs(server: &mut Server) {
                 })
                 .collect(),
         ),
-    });
-    server.poll_outputs().unwrap();
+    );
     for name in ["A", "B"] {
         assert_eq!(server.seen_outputs.connected(name), Some(true));
         assert_eq!(

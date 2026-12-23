@@ -3507,8 +3507,7 @@ impl Server {
         // is requested. Run the dependency's joining destructor off-thread.
         let watch = self
             .output_source
-            .watch
-            .take()
+            .close()
             .map(|watch| ("output watch", drop_observer(watch)));
         let signals = self.signals.request_close();
         let media = self.media.take();
@@ -4791,7 +4790,7 @@ impl Server {
                     || self.recovery.partial_output(name)
                     || (!self.active.contains_key(name) && self.recovery.has_output(name))
                     || !self.output_audio_launch_ready(&assignment)
-                    || self.compositor_away()
+                    || self.launches_wait_for_display()
                 {
                     self.launches
                         .insert(group_runtime::Launch::Output(name.clone()));
@@ -5057,11 +5056,6 @@ impl Server {
             }
         }
         Ok(failures)
-    }
-
-    /// The compositor is starting again; every launch waits for it.
-    pub(crate) fn compositor_away(&self) -> bool {
-        self.output_source.display == output_registry::Display::CompositorAway
     }
 
     fn shared_quiesce_state(&self) -> Result<Option<Value>> {

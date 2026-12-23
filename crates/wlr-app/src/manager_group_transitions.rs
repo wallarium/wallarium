@@ -1726,7 +1726,7 @@ impl Server {
         if self.quiesce.is_some() || self.recovery.shutdown_started() {
             return Ok(());
         }
-        if self.compositor_away() {
+        if self.launches_wait_for_display() {
             return Ok(());
         }
         let launches: Vec<Launch> = self.launches.iter().cloned().collect();

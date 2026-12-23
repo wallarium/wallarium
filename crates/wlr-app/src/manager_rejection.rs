@@ -644,9 +644,22 @@ impl Server {
 
     /// The accepted command wants the `touched` outputs shown: each owes
     /// one terminal `transaction` event for the current (accepted) revision,
-    /// whatever process shows it. After saving the intent, end any older
-    /// debt before recording the new one.
+    /// whatever process shows it. Without a display to show it on, the change
+    /// ends at once; its assignment stays desired and its launch waits.
     pub(super) fn owe_transactions(&mut self, touched: &BTreeSet<String>) {
+        self.record_transactions(touched);
+        if !touched.is_empty()
+            && let Err(error) = self.reach_display()
+        {
+            self.fail_waiting_transactions(&format!(
+                "the desktop session ended and no other display answers: {error}"
+            ));
+        }
+    }
+
+    /// After saving the intent, ends any older debt before recording the new
+    /// one.
+    fn record_transactions(&mut self, touched: &BTreeSet<String>) {
         for name in touched {
             self.launch_budgets.remove(name);
             self.supersede_transaction(name);
@@ -744,7 +757,7 @@ impl Server {
     }
 
     pub(super) fn fail_blocked_wallpaper_outputs(&mut self, blocked: &BTreeSet<String>) {
-        self.owe_transactions(blocked);
+        self.record_transactions(blocked);
         for name in blocked {
             self.fail_recovery_blocked_launch(&Launch::Output(name.clone()));
         }
@@ -1220,6 +1233,21 @@ impl Server {
         for name in outputs {
             self.fail_output(name, code, reason);
         }
+    }
+
+    /// The session is over: no owed change can be shown, each ends `failed`
+    /// and its output says why. The assignments stay desired and their
+    /// launches wait for a display (decision
+    /// `manager/compositor-loss-is-a-restart`).
+    pub(super) fn fail_waiting_transactions(&mut self, reason: &str) {
+        let owed: Vec<String> = self.rejections.owed.keys().cloned().collect();
+        for name in &owed {
+            let code = protocol::ProblemCode::LaunchFailed;
+            if let Err(error) = self.state.failed(name, code, &bounded_message(reason)) {
+                eprintln!("manager output {name}: recording that {reason}: {error:#}");
+            }
+        }
+        self.fail_outputs(&owed, protocol::RejectedCode::ActivationFailed, reason);
     }
 
     /// Ends the failed audio cut's own transaction (decision `protocol/transaction-terminal-event`).

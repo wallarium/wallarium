@@ -26,6 +26,50 @@ fn status(server: &Server) -> Status {
     server.wire_status(&mut super::super::control::WireCache::default())
 }
 
+/// The live watch, played by a test. Its users are Linux-only.
+#[cfg(target_os = "linux")]
+pub(in crate::manager_runtime) mod played {
+    use super::super::{LiveOutputs, Watched};
+    use crate::manager_runtime::Server;
+    use wlr_platform::{OutputsError, OutputsSnapshot, WatchedOutputs};
+
+    /// A watch that a test plays: it never changes by itself.
+    struct Played(OutputsSnapshot);
+
+    impl LiveOutputs for Played {
+        fn snapshot(&self) -> OutputsSnapshot {
+            self.0.clone()
+        }
+    }
+
+    /// The watch in use reports `outputs`, and the manager polls it.
+    pub(in crate::manager_runtime) fn report(server: &mut Server, outputs: WatchedOutputs) {
+        let nothing = || Watched::new(Box::new(Played(OutputsSnapshot::default())));
+        let watched = server.output_source.watched.get_or_insert_with(nothing);
+        watched.live = Box::new(Played(OutputsSnapshot {
+            revision: watched.revision + 1,
+            outputs,
+        }));
+        server.poll_outputs().unwrap();
+    }
+
+    /// A display answers under the name in the environment from now on: a new
+    /// watch of it starts with `first`.
+    pub(in crate::manager_runtime) fn display_answers(server: &mut Server, first: OutputsSnapshot) {
+        server.output_source.connect = Box::new(move |_| Ok(Box::new(Played(first.clone()))));
+    }
+
+    /// Nobody listens under the display's name from now on.
+    pub(in crate::manager_runtime) fn no_display(server: &mut Server) {
+        server.output_source.connect = Box::new(|_| {
+            Err(OutputsError::NoDisplay {
+                backend: "Wayland",
+                source: "connection refused".into(),
+            })
+        });
+    }
+}
+
 /// What the live watch reports, as `poll_outputs` takes it.
 fn live(server: &mut Server, outputs: &[OutputInfo]) {
     if server.seen_outputs.observe(outputs, true) {

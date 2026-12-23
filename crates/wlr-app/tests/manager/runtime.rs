@@ -759,7 +759,7 @@ fn closing_observers_clears_sources_and_journals_the_phase() {
     server.close_observers().unwrap();
 
     assert!(server.media.is_none());
-    assert!(server.output_source.watch.is_none());
+    assert!(server.output_source.close().is_none());
     assert_eq!(
         server.signals.running(),
         (false, false, false, false, false)

@@ -252,6 +252,47 @@ fn b_with_another_wallpaper_leaves_the_shared_process_and_a_is_not_restarted() {
     });
 }
 
+/// Without a display B's own process cannot start next to its member, which
+/// shows nothing either: the member leaves, and the owed launch is carried
+/// out once a display answers.
+#[test]
+fn an_output_leaving_the_shared_process_waits_for_a_display() {
+    use wlr_platform::WatchedOutputs;
+    let report = crate::manager_runtime::output_registry::server_tests::played::report;
+
+    let mut fixture = running();
+    let mut next = fixture.base.assignment("B");
+    next.fps = 24;
+    let _peer = hand_in(&mut fixture, "B");
+    report(&mut fixture.base.server, WatchedOutputs::CompositorLost);
+    let target = TopologyPlan {
+        processes: vec![
+            shared("desk", &["A"]),
+            separate("B", SeparateReason::RecipeDiffers),
+        ],
+    };
+    let groups = vec![GroupEntry {
+        id: "desk".into(),
+        members: vec!["A".into()],
+    }];
+    apply(&mut fixture, &[next], groups, &target);
+    let server = &mut fixture.base.server;
+    server.launch_owed(false).unwrap();
+    assert!(!server.candidates.contains_key("B"));
+    assert!(server.state.outputs["B"].pending.is_none());
+    assert!(server.launch_owed_for("B"));
+    assert!(member(server, "B").stop_requested);
+    member_stopped(&mut fixture, "B");
+    let server = &mut fixture.base.server;
+    server.launch_owed(false).unwrap();
+    assert!(server.launch_owed_for("B"));
+
+    report(server, WatchedOutputs::Connected(Vec::new()));
+    server.launch_owed(false).unwrap();
+    assert!(server.candidates.contains_key("B"));
+    assert!(!server.launch_owed_for("B"));
+}
+
 #[test]
 fn a_property_committed_on_b_alone_moves_b_to_its_own_process() {
     b_leaves(|fixture| {
