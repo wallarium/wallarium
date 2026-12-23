@@ -35,7 +35,7 @@ fn a_page_that_reads_without_end_does_not_slow_its_picture_or_another_view() {
     std::fs::copy(page.join("index.html"), root.path().join("index.html")).unwrap();
     std::fs::File::create(root.path().join("large.data"))
         .unwrap()
-        .set_len(200 * 1024 * 1024)
+        .set_len(3 << 30)
         .unwrap();
     let runtime = PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME"));
     let config = CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)

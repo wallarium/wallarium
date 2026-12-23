@@ -16,6 +16,10 @@ const DEADLINE: Duration = Duration::from_secs(3);
 /// How long one turn of the browser's loop sends files, after everybody had a piece. The
 /// same loop shows the pages and answers the host.
 const TURN: Duration = Duration::from_millis(2);
+/// How much it sends at most. A few hundred MiB a second is more than a page needs; one
+/// that reads without end at the speed of memory fills its own memory with what it threw
+/// away before it is collected.
+const TURN_BYTES: u64 = 512 * 1024;
 
 // A page runs any script of its own project, also one built from a string: eval,
 // Function, setTimeout("tick()", 1000), blob scripts and WebAssembly. The browser's
@@ -86,8 +90,8 @@ fn document_request(request: &str, authority: &str) -> bool {
 /// What one step of a connection came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    /// It took or gave some bytes and may do so again.
-    Moved,
+    /// It took or gave this many bytes and may do so again.
+    Moved(u64),
     /// The other side has nothing or takes nothing now.
     Waiting,
     Finished,
@@ -303,6 +307,7 @@ impl AssetServer {
             }
         }
         let started = Instant::now();
+        let mut turn = 0;
         loop {
             let mut moved = false;
             let mut index = 0;
@@ -319,12 +324,15 @@ impl AssetServer {
                         self.connections.swap_remove(index);
                         continue;
                     }
-                    Step::Moved => moved = true,
+                    Step::Moved(bytes) => {
+                        moved = true;
+                        turn += bytes;
+                    }
                     Step::Waiting => {}
                 }
                 index += 1;
             }
-            if !moved || started.elapsed() >= TURN {
+            if !moved || turn >= TURN_BYTES || started.elapsed() >= TURN {
                 return Ok(());
             }
         }
@@ -371,7 +379,7 @@ fn process(
             .windows(4)
             .any(|bytes| bytes == b"\r\n\r\n")
         {
-            return Ok(Step::Moved);
+            return Ok(Step::Moved(0));
         }
         let Ok(request) = std::str::from_utf8(&connection.request) else {
             return Ok(Step::Finished);
@@ -468,7 +476,7 @@ fn process(
                 refusals.push(CefPageProblemKind::CutFile, connection);
                 return Ok(Step::Finished);
             }
-            Ok(false) if stream.sent() > sent => Step::Moved,
+            Ok(false) if stream.sent() > sent => Step::Moved(stream.sent() - sent),
             Ok(false) => Step::Waiting,
         });
     }
@@ -502,7 +510,7 @@ fn process(
         return Ok(if finished {
             Step::Finished
         } else {
-            Step::Moved
+            Step::Moved(0)
         });
     }
     Ok(Step::Waiting)
