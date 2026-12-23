@@ -52,9 +52,15 @@
   const MAX_DIAGNOSTIC_BYTES = 200;
   const MAX_SOUND_VOLUME = 4;
 
+  // While the scene is prepared an unknown API refuses it by name. Once it is
+  // shown, only the module that made the call stops (decision
+  // `scenescript/live-unsupported-disables-module`), even if it catches this.
+  let shown = false;
   function unsupported(name) {
-    reportUnsupported(StringC(name));
-    throw new TypeErrorC('unsupported SceneScript API: ' + name);
+    const text = 'unsupported SceneScript API: ' + name;
+    if (shown && current !== null) current.refused = text;
+    else reportUnsupported(StringC(name));
+    throw new TypeErrorC(text);
   }
   // Proxy over a fixed API object: unknown members are explicit refusals,
   // never silently undefined. Symbols and thenable probes stay undefined.
@@ -590,7 +596,7 @@
       // A sound layer's `volume` program shares its value with thisLayer.volume.
       volume: binding === 'volume',
       kind: p.value.kind, value: p.value.value, dirty: false, touched: false,
-      overrides: p.properties, live: false, ns: null, workshop: null,
+      overrides: p.properties, live: false, ns: null, workshop: null, refused: null,
       // `effects/<n>/visible` shares its value with getEffect(n).visible.
       effect: p.effect === undefined || p.effect === null ? null : layers[p.layer].effects[p.effect],
     };
@@ -624,12 +630,14 @@
   }
   // Runs one authored callback as its owner. An exception disables only this
   // module (as the original keeps the previous value); unsupported API usage
-  // was already recorded host-side and fails the whole runtime there.
+  // before the scene is shown was recorded host-side and refuses it there.
   function invoke(program, fn, args) {
     const previous = current;
     current = program;
     try {
-      return { ok: true, value: ReflectApply(fn, undefined, args) };
+      const value = ReflectApply(fn, undefined, args);
+      if (program.refused !== null) throw new TypeErrorC(program.refused);
+      return { ok: true, value };
     } catch (error) {
       if (InternalErrorC !== null && error instanceof InternalErrorC) throw error;
       // QuickJS throws null when it cannot even allocate the out-of-memory
@@ -641,7 +649,8 @@
       try { name = error && typeof error === 'object' ? StringC(error.name) : typeof error; } catch (_) { /* hostile getter */ }
       let message = '';
       try { message = error && typeof error === 'object' ? StringC(error.message) : StringC(error); } catch (_) { /* hostile getter */ }
-      diagnose('module ' + program.index + ' (' + program.property + ') disabled: ' + name + ': ' + message);
+      const layer = slice.call(StringC(program.layer.name), 0, 48);
+      diagnose('module ' + program.index + ' (' + program.property + ' of layer "' + layer + '") disabled: ' + name + ': ' + message);
       return { ok: false };
     } finally {
       current = previous;
@@ -1141,6 +1150,7 @@
         const apply = p.ns.applyUserProperties;
         if (typeof apply === 'function') invoke(p, apply, [parse(stringify(setup.user_properties))]);
       }
+      shown = true;
     },
     tick(json) {
       const input = parse(json);

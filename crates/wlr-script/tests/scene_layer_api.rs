@@ -718,21 +718,26 @@ fn text_pointsize_reads_authored_and_written_values() {
 #[test]
 fn image_pointsize_is_undefined_and_refuses_writes() {
     let source = r"
-        export function init() { return thisLayer.pointsize === undefined; }
-        export function update() { thisLayer.pointsize = 20; }";
-    let setup = setup(
-        vec![layer("cover", LayerKind::Image)],
-        vec![program(
-            0,
-            Binding::Detached,
-            ScriptValue::Bool(false),
-            source,
-        )],
-    );
-    let initial = run(&setup, 0).unwrap();
+        export function init() { return thisLayer.pointsize === undefined; }";
+    let setup = |source| {
+        setup(
+            vec![layer("cover", LayerKind::Image)],
+            vec![program(
+                0,
+                Binding::Detached,
+                ScriptValue::Bool(false),
+                source,
+            )],
+        )
+    };
+    let initial = run(&setup(source), 0).unwrap();
     assert_eq!(initial.programs[0].value, Some(ScriptValue::Bool(true)));
     assert_eq!(
-        run(&setup, 1).unwrap_err(),
+        run(
+            &setup("export function init() { thisLayer.pointsize = 20; }"),
+            0
+        )
+        .unwrap_err(),
         SceneError::Unsupported("layer.pointsize on a non-text layer".into())
     );
 }
@@ -1010,19 +1015,19 @@ fn get_parent_returns_the_parent_layer_or_undefined() {
 fn effect_material_access_and_name_writes_are_refused_by_name() {
     for (source, api) in [
         (
-            "export function update(v){ thisLayer.getEffect(0).setMaterialProperty('a', 1); }",
+            "export function init(v){ thisLayer.getEffect(0).setMaterialProperty('a', 1); }",
             "effect.setMaterialProperty",
         ),
         (
-            "export function update(v){ try { thisLayer.getEffect(0).getMaterial(0); } catch (e) {} }",
+            "export function init(v){ try { thisLayer.getEffect(0).getMaterial(0); } catch (e) {} }",
             "effect.getMaterial",
         ),
         (
-            "export function update(v){ thisLayer.getEffect(0).executeMaterialFunction('f'); }",
+            "export function init(v){ thisLayer.getEffect(0).executeMaterialFunction('f'); }",
             "effect.executeMaterialFunction",
         ),
         (
-            "export function update(v){ thisLayer.getEffect(0).name = 'x'; }",
+            "export function init(v){ thisLayer.getEffect(0).name = 'x'; }",
             "effect.name (write)",
         ),
     ] {
@@ -1036,7 +1041,7 @@ fn effect_material_access_and_name_writes_are_refused_by_name() {
                     source,
                 )],
             ),
-            1,
+            0,
         )
         .unwrap_err();
         assert_eq!(error, SceneError::Unsupported(api.into()), "{source}");
