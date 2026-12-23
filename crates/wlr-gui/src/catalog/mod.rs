@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub mod compat;
+pub mod library;
 pub mod project;
 pub mod query;
 pub mod scan;

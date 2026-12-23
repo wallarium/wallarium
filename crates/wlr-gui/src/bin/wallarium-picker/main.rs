@@ -24,15 +24,22 @@ use std::{
 
 use anyhow::{Context, bail};
 use slint::ComponentHandle;
+use wlr_control::client::{Client, ClientOptions};
 use wlr_gui::{
     activation,
+    catalog::library,
+    headless::{self, Monitors},
     instance::{self, AcquireError, Instance, Launch},
+    paths,
+    prefs::{self, Prefs},
 };
 
 slint::include_modules!();
 
 const USAGE: &str = "\
 usage: wallarium-picker [--page catalog|monitors|settings] [--socket PATH]
+       wallarium-picker --list
+       wallarium-picker --put DIR (--output NAME... | --all-monitors) [--socket PATH]
 
 Opens the wallpaper picker, or shows the running one.
 
@@ -43,11 +50,59 @@ Opens the wallpaper picker, or shows the running one.
   --all-monitors  target every connected monitor when applying
   --apply         apply the selected wallpaper once the engine has checked it
   --version       print the version
+
+Without a window, for shells and scripts:
+  --list          print the wallpaper library as JSON
+  --put DIR       put the wallpaper of this directory (as --list names it) on
+                  the monitors named by --output, or on all of them; waits
+                  and prints as JSON how it ended on each: shown, saved,
+                  failed, replaced or unknown; exits with 0 when all are
+                  shown or saved
+  --output NAME   a monitor for --put (repeatable)
 ";
+
+/// What to do without a window.
+enum Command {
+    List,
+    Put(PathBuf),
+}
+
+/// `--list` and `--put`: no window, no running picker is involved.
+fn run_command(
+    command: &Command,
+    socket: Option<PathBuf>,
+    monitors: &Monitors,
+) -> anyhow::Result<()> {
+    let prefs = prefs::file().map_or_else(Prefs::default, |path| Prefs::load(&path));
+    let library = library::read(
+        &prefs,
+        paths::home().as_deref(),
+        paths::cache_dir().as_deref(),
+    );
+    match command {
+        Command::List => println!("{}", serde_json::to_string(&headless::list(&library))?),
+        Command::Put(dir) => {
+            let options =
+                ClientOptions::new(concat!("wallarium-picker/", env!("CARGO_PKG_VERSION")));
+            let client = match socket {
+                Some(socket) => Client::new(socket, options),
+                None => Client::discover(None, options)?,
+            };
+            let put = headless::put(&client, &library, &prefs, dir, monitors)?;
+            println!("{}", serde_json::to_string(&put)?);
+            if !put.is_done() {
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
 
 fn main() -> anyhow::Result<()> {
     let mut launch = Launch::default();
     let mut socket: Option<PathBuf> = None;
+    let mut command: Option<Command> = None;
+    let mut outputs = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -59,6 +114,12 @@ fn main() -> anyhow::Result<()> {
             "--select" => launch.select = Some(args.next().context("--select needs a text")?),
             "--all-monitors" => launch.all_monitors = true,
             "--apply" => launch.apply = true,
+            "--list" => command = Some(Command::List),
+            "--put" => {
+                let dir = args.next().context("--put needs a directory")?;
+                command = Some(Command::Put(dir.into()));
+            }
+            "--output" => outputs.push(args.next().context("--output needs a monitor name")?),
             "--version" => {
                 println!("wallarium-picker {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -73,6 +134,29 @@ fn main() -> anyhow::Result<()> {
             }
             other => bail!("unknown argument {other:?}\n\n{USAGE}"),
         }
+    }
+
+    match command {
+        Some(Command::List) => {
+            anyhow::ensure!(
+                outputs.is_empty() && !launch.all_monitors,
+                "--list takes no monitors: the library is the same for all of them"
+            );
+            return run_command(&Command::List, socket, &Monitors::All);
+        }
+        Some(command) => {
+            anyhow::ensure!(
+                launch.all_monitors != !outputs.is_empty(),
+                "--put needs either --output NAME (repeatable) or --all-monitors"
+            );
+            let monitors = if launch.all_monitors {
+                Monitors::All
+            } else {
+                Monitors::Named(outputs)
+            };
+            return run_command(&command, socket, &monitors);
+        }
+        None => anyhow::ensure!(outputs.is_empty(), "--output is only valid with --put"),
     }
 
     // Only a forwarded launch uses this field. The first instance leaves the

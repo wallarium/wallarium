@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use wlr_gui::{
     assign,
-    catalog::steam,
+    catalog::{library, steam},
     errors,
     link::InspectJob,
     onboarding::{self, ApplyBlock, LibraryState, Step, Transition, Wizard},
@@ -85,11 +85,7 @@ impl App {
     /// The assets the engine gets: the folder chosen by hand while it still
     /// exists, else the one found in Steam.
     pub(super) fn assets(&self) -> Option<PathBuf> {
-        self.prefs
-            .assets_dir
-            .clone()
-            .filter(|dir| dir.is_dir())
-            .or_else(|| self.steam.assets.clone())
+        library::assets(&self.steam, &self.prefs)
     }
 
     /// Library state, Steam roots and assets for the wizard, the catalog and
@@ -137,7 +133,10 @@ impl App {
         if self.wizard_shown {
             return;
         }
-        let sources = self.sources().iter().filter(|s| s.path.exists()).count();
+        let sources = library::sources(&self.steam, &self.prefs)
+            .iter()
+            .filter(|s| s.path.exists())
+            .count();
         if onboarding::should_open(self.prefs.setup_done, sources) {
             self.open_wizard(Step::Library);
         }
@@ -150,7 +149,10 @@ impl App {
         wizard.go(step);
         self.wizard = Some(wizard);
         // The first stop is set before `open`: the wizard reads it when it appears.
-        let sources = self.sources().iter().filter(|s| s.path.exists()).count();
+        let sources = library::sources(&self.steam, &self.prefs)
+            .iter()
+            .filter(|s| s.path.exists())
+            .count();
         let first = onboarding::focus_on_open(step, sources, self.assets().is_some());
         self.onboarding(|o| {
             o.set_first_focus(first.code());
