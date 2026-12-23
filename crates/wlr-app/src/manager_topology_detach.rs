@@ -10,8 +10,9 @@
 //! new process confirms once the member is gone (`advance`, `RetiringOld`
 //! with `replaces_member`). The root and the other members are never
 //! restarted. When the output's own process cannot start next to the member
-//! (another owner of the output is still retiring), the member detaches
-//! first and the launch is owed (break-before-make).
+//! (another owner of the output is still retiring, or there is no display to
+//! show on), the member detaches first and the launch is owed
+//! (break-before-make).
 //!
 //! A failure before the first frame leaves the member showing; the rollback
 //! restores the previous intent and the plan puts the output back.
@@ -59,11 +60,13 @@ impl Server {
             }
             return Ok(());
         };
-        if !self.output_free_beside_member(output) {
-            // Break-before-make: the member detaches, the launch waits for
-            // the output's other owner.
-            self.release_group_member(process, output)?;
+        if self.launches_wait_for_display() || !self.output_free_beside_member(output) {
+            // Break-before-make: the member detaches, the launch waits for a
+            // display or for the output's other owner. It is owed first: the
+            // Shared process may be gone with the display already, and then
+            // its end frees the output instead of the detach.
             self.queue_output_launch(output);
+            self.release_group_member(process, output)?;
             return Ok(());
         }
         if let Err(error) = self.start_output_candidate(&assignment) {

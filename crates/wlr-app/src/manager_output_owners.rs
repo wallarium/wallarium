@@ -5,7 +5,7 @@ use super::{
     live_independent_worker, member_detached,
 };
 use crate::config::Assignment;
-use crate::manager::{Pending, Phase, Ticket};
+use crate::manager::{Pending, Ticket};
 use crate::manager_runtime::Server;
 #[cfg(all(test, target_os = "linux"))]
 use std::collections::BTreeSet;
@@ -179,7 +179,7 @@ impl Server {
             || (worker.stage == Stage::AudioHandoff
                 && (self
                     .candidate_pending(output, worker.ticket)
-                    .is_some_and(|pending| pending.phase == Phase::Activated)
+                    .is_some_and(Pending::presented)
                     || self.completing_audio_visual_handoff(output, worker.ticket)))
     }
 

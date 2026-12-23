@@ -12,7 +12,6 @@ use crate::{
     gnome::{Claim, window_tag},
     native::Role,
 };
-use rustix::event::{PollFd, PollFlags, Timespec};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -299,7 +298,9 @@ fn connection_error(
 /// so: that stays a presenter error and carries the compositor's words.
 fn presenter_or_connection_error(connection: &Connection, error: PlatformError) -> PlatformError {
     match error {
-        PlatformError::Presenter { stage, message } if hung_up(connection) => {
+        PlatformError::Presenter { stage, message }
+            if crate::wayland_watch::hung_up(connection) =>
+        {
             let end = drain(connection);
             if crate::wayland_watch::closed(&end) {
                 PlatformError::WaylandCompositorLost { stage, message }
@@ -328,17 +329,6 @@ fn drain(connection: &Connection) -> WaylandError {
             return error;
         }
     }
-}
-
-/// Whether the compositor closed its end of the connection.
-fn hung_up(connection: &Connection) -> bool {
-    let backend = connection.backend();
-    let mut ends = [PollFd::from_borrowed_fd(
-        backend.poll_fd(),
-        PollFlags::empty(),
-    )];
-    rustix::event::poll(&mut ends, Some(&Timespec::default())).is_ok()
-        && ends[0].revents().contains(PollFlags::HUP)
 }
 
 /// The first connect never reports `WaylandCompositorLost`: a missing or wrong

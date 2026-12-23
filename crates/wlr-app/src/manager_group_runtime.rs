@@ -2367,6 +2367,23 @@ impl Server {
         }
     }
 
+    /// Why the candidate of `worker` that failed with `error` gives way;
+    /// `None`: its wallpaper is refused.
+    fn candidate_fallback(
+        &self,
+        error: &anyhow::Error,
+        reason: &str,
+        worker: &Worker,
+    ) -> Option<CandidateFallback> {
+        if self.failed_for_the_display(worker) {
+            return Some(CandidateFallback::DisplayLost);
+        }
+        let known = error.downcast_ref::<CandidateFallback>().cloned();
+        known.or_else(|| {
+            resource_failure(reason, worker).then(|| CandidateFallback::Resource(reason.to_owned()))
+        })
+    }
+
     /// One poll of every candidate generation (`poll_groups`).
     fn poll_group_candidates(&mut self) -> Result<()> {
         let mut result = Ok(());
@@ -2423,13 +2440,8 @@ impl Server {
                         .collect::<Vec<_>>();
                     let recipe = candidate.specification.members[0].clone();
                     refused.push((id.clone(), members, recipe, refusal));
-                } else if let Some(fallback) = error
-                    .downcast_ref::<CandidateFallback>()
-                    .cloned()
-                    .or_else(|| {
-                        resource_failure(&reason, &candidate.worker)
-                            .then(|| CandidateFallback::Resource(reason.clone()))
-                    })
+                } else if let Some(fallback) =
+                    self.candidate_fallback(&error, &reason, &candidate.worker)
                 {
                     // Not a refusal: the transition retires the candidate
                     // without a rejection once it is back in its map.
@@ -2507,7 +2519,9 @@ impl Server {
             eprintln!("manager shared group {id}: candidate gives way: {fallback}");
             let step = match fallback {
                 CandidateFallback::Resource(_) => self.group_candidate_resource_failure(&id),
-                CandidateFallback::OutputLost => self.group_candidate_output_lost(&id),
+                CandidateFallback::OutputLost | CandidateFallback::DisplayLost => {
+                    self.group_candidate_waits(&id, &fallback.to_string())
+                }
             };
             result = crate::web::finish(result, step);
         }
@@ -2517,7 +2531,8 @@ impl Server {
 
 /// A candidate before `RetiringOld` gives way without a refusal of the
 /// assignment (decisions `shared/group-make-before-break`,
-/// `shared/group-candidate-output-lost`).
+/// `shared/group-candidate-output-lost`,
+/// `manager/compositor-loss-is-a-restart`).
 #[derive(Debug, Clone)]
 enum CandidateFallback {
     /// Out of memory, device lost, memory below the reserve: the one retry is
@@ -2525,12 +2540,15 @@ enum CandidateFallback {
     Resource(String),
     /// No member output is left.
     OutputLost,
+    /// There is no display to show it on.
+    DisplayLost,
 }
 impl std::fmt::Display for CandidateFallback {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Resource(reason) => write!(formatter, "resource failure: {reason}"),
             Self::OutputLost => write!(formatter, "no member output is left"),
+            Self::DisplayLost => write!(formatter, "the compositor is gone"),
         }
     }
 }
@@ -3320,7 +3338,7 @@ impl Server {
         }
         let crashed_now = !group.stopping && self.quiesce.is_none();
         let was_active = group.worker.stage == Stage::Active;
-        let compositor_lost = audio.is_none() && group.worker.compositor_lost;
+        let compositor_lost = audio.is_none() && self.failed_for_the_display(&group.worker);
         // The cause on each output (decision `protocol/status-error-codes`).
         let code = if audio.is_some() {
             wlr_control::protocol::ProblemCode::AudioFailed

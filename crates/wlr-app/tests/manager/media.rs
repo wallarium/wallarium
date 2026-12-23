@@ -464,7 +464,12 @@ fn media_wire_keeps_the_newest_revision_and_rejects_malformed_payload() {
         &json!({"command":"media","media":{"revision":5,"previous_thumbnail_id":null}}),
     )
     .unwrap();
-    drop(peer);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stop.is_stopped() {
+        assert!(Instant::now() < deadline, "the malformed update is refused");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    control.finish(&Ok(())).unwrap();
 
     let error = thread.join().unwrap().unwrap_err();
     assert!(format!("{error:#}").contains("worker media update"));

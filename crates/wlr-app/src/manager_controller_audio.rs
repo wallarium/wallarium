@@ -877,7 +877,9 @@ impl Server {
                 && !slot.no_sources
                 && !slot.output.exiting()
         })?;
-        if self.quiesce.is_some() {
+        // Without a display the successor's new process could not start: the
+        // sound must not move to an output that will never play it.
+        if self.quiesce.is_some() || self.launches_wait_for_display() {
             return None;
         }
         // `active` is ordered by output name. A successor needs the same

@@ -82,11 +82,12 @@ fn fixture() -> Fixture {
 fn ready_ticket(fixture: &mut Fixture, assignment: &Assignment) -> Ticket {
     let server = &mut fixture.server;
     let now = Instant::now();
-    let _ = server
+    let begun = server.state.begin(assignment.clone(), now).unwrap();
+    let deadline = Some(now + crate::manager::worker_prepare_limit(None));
+    let ticket = server
         .state
-        .connection(&assignment.output, true, now)
+        .observed_connection(&assignment.output, begun.request, 1, deadline)
         .unwrap();
-    let ticket = server.state.begin(assignment.clone(), now).unwrap();
     let receipt = RenderReceipt {
         ticket,
         width: 1,

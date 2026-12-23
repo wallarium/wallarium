@@ -70,6 +70,87 @@ fn output_watch_connects_again_to_a_compositor_started_again() {
     drop(watch);
 }
 
+/// A compositor that ends right after every start: the watch reaches the
+/// listener at once, but does not speak on the new connection for a while.
+#[test]
+fn output_watch_pauses_between_short_connections() {
+    let display = Display::new("output-watch-pause");
+    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    drop(display.accept());
+    let mut next = display.accept();
+    next.0
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .expect("read timeout");
+    let error = std::io::Read::read(&mut next.0, &mut [0]).expect_err("the watch pauses");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    next.0.set_read_timeout(Some(WAIT)).expect("read timeout");
+    announce(&mut next, "DP-1");
+    wait_for(&watch, "DP-1");
+}
+
+/// The answer does not wait for the thread, which here never gets to read.
+#[test]
+fn output_watch_knows_of_the_loss_before_its_thread() {
+    let (client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let connection = wayland_client::Connection::from_socket(client).expect("connection");
+    let (stop, _stopped) = std::os::unix::net::UnixStream::pair().expect("stop");
+    let shown = OutputsSnapshot {
+        revision: 1,
+        outputs: WatchedOutputs::Connected(Vec::new()),
+    };
+    let watch = OutputWatch {
+        stop,
+        join: None,
+        latest: std::sync::Arc::new(std::sync::Mutex::new(super::Latest {
+            snapshot: shown.clone(),
+            connection: Some(connection),
+        })),
+    };
+    assert_eq!(watch.snapshot(), shown);
+    drop(server);
+    let lost = OutputsSnapshot {
+        revision: 1,
+        outputs: WatchedOutputs::CompositorLost,
+    };
+    assert_eq!(watch.snapshot(), lost);
+    let stored = watch.latest.lock().unwrap().snapshot.clone();
+    assert_eq!(stored, shown, "the change is left to the thread");
+}
+
+/// Whoever asks first does not take the wake away: the thread still publishes
+/// the loss and wakes the manager for it.
+#[test]
+fn output_watch_wakes_for_a_loss_that_was_asked_about_first() {
+    struct Wakes(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for Wakes {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let display = Display::new("output-watch-asked");
+    let wakes = std::sync::Arc::new(Wakes(0.into()));
+    let waker = std::task::Waker::from(std::sync::Arc::clone(&wakes));
+    let watch = OutputWatch::watch(display.session(), Some(waker)).expect("watch");
+    let mut compositor = display.accept();
+    announce(&mut compositor, "DP-1");
+    wait_for(&watch, "DP-1");
+    let count = || wakes.0.load(std::sync::atomic::Ordering::SeqCst);
+    eventually("the outputs wake", || (count() == 1).then_some(()));
+    // The lock holds the thread back until the question is answered.
+    let held = watch.latest.lock().unwrap();
+    drop(compositor);
+    let connection = held.connection.clone().unwrap();
+    eventually("the kernel knows", || {
+        crate::wayland_watch::hung_up(&connection).then_some(())
+    });
+    assert_eq!(held.now().outputs, WatchedOutputs::CompositorLost);
+    drop(held);
+    eventually("the loss wakes", || (count() == 2).then_some(()));
+    let published = watch.latest.lock().unwrap().snapshot.clone();
+    assert_eq!(published.outputs, WatchedOutputs::CompositorLost);
+    assert_eq!(published.revision, 2);
+}
+
 #[test]
 fn output_watch_ends_with_the_session() {
     let mut display = Display::new("output-watch-end");

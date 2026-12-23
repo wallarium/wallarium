@@ -2054,10 +2054,10 @@ impl Server {
     /// `last_error` does not hold it back, and a launch that fails ends its
     /// change `failed`.
     ///
-    /// Without a compositor none runs: the output watch wakes the loop once
-    /// one answers (decision `manager/compositor-loss-is-a-restart`).
+    /// Without a display none runs (decision
+    /// `manager/compositor-loss-is-a-restart`).
     pub(super) fn restart_automatically(&mut self, now: Instant) -> Result<()> {
-        if self.output_source.display != super::output_registry::Display::Usable {
+        if self.launches_wait_for_display() {
             return Ok(());
         }
         let ready = self.recovery_assignments(now);

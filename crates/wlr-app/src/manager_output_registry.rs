@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use wlr_control::protocol::{MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS, OutputInfo, PhysicalSize};
 
-use wlr_platform::WatchedOutputs;
+use wlr_platform::{OutputsSnapshot, WatchedOutputs};
 
 use crate::config::{OUTPUTS_FILE, Store, VersionedState};
 
@@ -189,35 +189,107 @@ impl OutputRegistry {
     }
 }
 
-/// Whether a display process launched now can show anything, as the watch last
-/// reported (decision `manager/compositor-loss-is-a-restart`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Display {
-    /// Nothing says it cannot; also without a watch.
-    #[default]
-    Usable,
-    /// The compositor is starting again: every launch waits for it.
-    CompositorAway,
-    /// The session ended. Nothing restarts by itself any more; a command of
-    /// the user is still tried, a later session may own the display's name.
-    SessionOver,
+/// A running watch of the outputs: [`wlr_platform::OutputWatch`], or one that
+/// a test feeds by hand.
+pub(crate) trait LiveOutputs: Send {
+    /// The snapshot as of now; its revision grows with every change.
+    fn snapshot(&self) -> OutputsSnapshot;
+}
+
+impl LiveOutputs for wlr_platform::OutputWatch {
+    fn snapshot(&self) -> OutputsSnapshot {
+        Self::snapshot(self)
+    }
+}
+
+/// Connects a watch to the display the environment names.
+type Connect = Box<
+    dyn Fn(std::task::Waker) -> Result<Box<dyn LiveOutputs>, wlr_platform::OutputsError> + Send,
+>;
+
+/// One watch and what was taken from it. Another connection is another
+/// value: the revision does not outlive its watch.
+struct Watched {
+    live: Box<dyn LiveOutputs>,
+    /// Revision of the last snapshot taken.
+    revision: u64,
+}
+
+impl Watched {
+    fn new(live: Box<dyn LiveOutputs>) -> Self {
+        Self { live, revision: 0 }
+    }
+
+    /// The outputs, if the watch published something since the last call.
+    fn take_changed(&mut self) -> Option<WatchedOutputs> {
+        let snapshot = self.live.snapshot();
+        if snapshot.revision == self.revision {
+            return None;
+        }
+        self.revision = snapshot.revision;
+        Some(snapshot.outputs)
+    }
 }
 
 /// Where the manager learns outputs: the live watch when the window system
 /// has one, else one-shot enumerations handed over by other threads
 /// (`list-outputs` answers, the start-up enumeration).
-#[derive(Default)]
 pub(crate) struct OutputSource {
-    pub(crate) watch: Option<wlr_platform::OutputWatch>,
-    /// A test compositor snapshot consumed by the next poll.
-    #[cfg(test)]
-    pub(crate) watch_snapshot: Option<wlr_platform::OutputsSnapshot>,
-    /// Revision of the last watch snapshot taken.
-    pub(crate) watch_revision: u64,
-    pub(crate) display: Display,
+    connect: Connect,
+    watched: Option<Watched>,
     pub(crate) offered: OutputOffer,
     /// Observations can be saved once the persistent registry has been loaded.
     registry_loaded: bool,
+}
+
+impl OutputSource {
+    fn new(connect: Connect) -> Self {
+        Self {
+            connect,
+            watched: None,
+            offered: OutputOffer::default(),
+            registry_loaded: false,
+        }
+    }
+
+    /// Replaces the watch by a new connection; a failed one changes nothing.
+    fn connect(&mut self, waker: &crate::wake::Waker) -> Result<(), wlr_platform::OutputsError> {
+        self.watched = Some(Watched::new((self.connect)(waker.task())?));
+        Ok(())
+    }
+
+    /// What the watch knows at this moment, taken or not; `None` without one.
+    fn now(&self) -> Option<WatchedOutputs> {
+        let watched = self.watched.as_ref()?;
+        Some(watched.live.snapshot().outputs)
+    }
+
+    /// Whether a display process can show anything now. Without a watch
+    /// nothing says it cannot.
+    fn usable(&self) -> bool {
+        !matches!(
+            self.now(),
+            Some(WatchedOutputs::CompositorLost | WatchedOutputs::SessionOver)
+        )
+    }
+
+    fn session_over(&self) -> bool {
+        self.now() == Some(WatchedOutputs::SessionOver)
+    }
+
+    /// Takes the watch away, to be stopped off this thread.
+    pub(crate) fn close(&mut self) -> Option<Box<dyn LiveOutputs>> {
+        self.watched.take().map(|watched| watched.live)
+    }
+}
+
+impl Default for OutputSource {
+    fn default() -> Self {
+        Self::new(Box::new(|wake| {
+            let watch = wlr_platform::OutputWatch::start(Some(wake))?;
+            Ok(Box::new(watch))
+        }))
+    }
 }
 
 /// The latest one-shot enumeration, waiting for the dispatch loop.
@@ -304,26 +376,70 @@ impl super::Server {
     /// OS) the registry learns from one-shot enumerations instead, the
     /// first one right now on its own thread.
     pub(crate) fn start_output_watch(&mut self) {
-        match wlr_platform::OutputWatch::start(Some(self.waker.task())) {
-            Ok(watch) => self.output_source.watch = Some(watch),
-            Err(error) => {
-                eprintln!(
-                    "manager: no output watch ({error}); outputs are learned from enumerations"
-                );
-                let offer = self.output_source.offered.clone();
-                let waker = self.waker.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("output-enumerate".into())
-                    .spawn(move || {
-                        if let Ok(outputs) = crate::outputs::list(ENUMERATION_WAIT) {
-                            offer.offer(outputs);
-                            waker.wake();
-                        }
-                    });
-                if let Err(error) = spawned {
-                    eprintln!("manager: start-up output enumeration not started: {error}");
+        let Err(error) = self.output_source.connect(&self.waker) else {
+            return;
+        };
+        eprintln!("manager: no output watch ({error}); outputs are learned from enumerations");
+        let offer = self.output_source.offered.clone();
+        let waker = self.waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("output-enumerate".into())
+            .spawn(move || {
+                if let Ok(outputs) = crate::outputs::list(ENUMERATION_WAIT) {
+                    offer.offer(outputs);
+                    waker.wake();
                 }
-            }
+            });
+        if let Err(error) = spawned {
+            eprintln!("manager: start-up output enumeration not started: {error}");
+        }
+    }
+
+    /// Every launch waits for a display (decision
+    /// `manager/compositor-loss-is-a-restart`). The one question about it:
+    /// whoever starts a display process asks here and otherwise leaves the
+    /// launch owed or the restart pending. The watch answers as of now, so it
+    /// does not matter what the loop has read before. The watch, or a command
+    /// after the session ended ([`Self::reach_display`]), wakes the loop that
+    /// takes the launches.
+    pub(crate) fn launches_wait_for_display(&self) -> bool {
+        !self.output_source.usable()
+    }
+
+    /// The failure of `worker` says nothing about its wallpaper: the process
+    /// lost the compositor, or there is none now. The one rule for every
+    /// process whose failure could refuse an accepted change: the change is
+    /// kept and shown by the next display. A process that lost the compositor
+    /// need not say so (a driver can end it), and one that found none cannot
+    /// tell a lost display from a wrong name. A resource limit is a reason of
+    /// its own.
+    pub(super) fn failed_for_the_display(&self, worker: &super::Worker) -> bool {
+        worker.compositor_lost || (worker.exhausted.is_none() && self.launches_wait_for_display())
+    }
+
+    /// The command being accepted owes its changes. After the session ended
+    /// the next one often takes the same display name, so the command
+    /// connects again; the display is then as good as at the manager's start,
+    /// for these changes and for every launch that waited. If none answers,
+    /// the changes end `failed` at once: their assignments stay desired and
+    /// their launches wait.
+    pub(crate) fn reach_display(&mut self) {
+        if !self.output_source.session_over() || !self.rejections.waiting() {
+            return;
+        }
+        if let Err(error) = self.output_source.connect(&self.waker) {
+            self.fail_waiting_transactions(&format!(
+                "the desktop session ended and no other display answers: {error}"
+            ));
+            return;
+        }
+        eprintln!("manager: a display answers again after the session ended");
+        // Nothing is known about its monitors until the new watch reports.
+        self.seen_outputs.lost();
+        // It followed the ended session too; the other sources connect again
+        // by themselves.
+        if let Err(error) = self.signals.restart_idle(&self.waker) {
+            eprintln!("manager: restarting the idle source: {error:#}");
         }
     }
 
@@ -342,34 +458,28 @@ impl super::Server {
 
     /// Takes what the sources reported since the last iteration into the
     /// registry and saves it when a monitor or its facts are new. The watch
-    /// is authoritative while it runs; one-shot offers only add facts.
+    /// is authoritative while it runs; one-shot offers only add facts. Whether
+    /// a display can be used is not decided here
+    /// ([`Self::launches_wait_for_display`]).
     pub(crate) fn poll_outputs(&mut self) -> Result<()> {
         let mut changed = false;
-        let snapshot = self
-            .output_source
-            .watch
-            .as_ref()
-            .map(wlr_platform::OutputWatch::snapshot);
-        #[cfg(test)]
-        let snapshot = self.output_source.watch_snapshot.take().or(snapshot);
-        if let Some(snapshot) = snapshot
-            && snapshot.revision != self.output_source.watch_revision
-        {
-            self.output_source.watch_revision = snapshot.revision;
-            self.output_source.display = match &snapshot.outputs {
-                WatchedOutputs::CompositorLost => Display::CompositorAway,
-                WatchedOutputs::SessionOver => Display::SessionOver,
-                WatchedOutputs::Unknown | WatchedOutputs::Connected(_) => Display::Usable,
-            };
-            match snapshot.outputs {
+        let watched = self.output_source.watched.as_mut();
+        if let Some(outputs) = watched.and_then(Watched::take_changed) {
+            match outputs {
                 WatchedOutputs::Connected(outputs) => {
                     let outputs: Vec<OutputInfo> =
                         outputs.into_iter().map(crate::outputs::info).collect();
                     changed |= self.seen_outputs.observe(&outputs, true);
                 }
-                WatchedOutputs::Unknown
-                | WatchedOutputs::CompositorLost
-                | WatchedOutputs::SessionOver => self.seen_outputs.lost(),
+                WatchedOutputs::Unknown | WatchedOutputs::CompositorLost => {
+                    self.seen_outputs.lost();
+                }
+                WatchedOutputs::SessionOver => {
+                    self.seen_outputs.lost();
+                    // What was shown in time still counts.
+                    self.settle_transactions();
+                    self.fail_waiting_transactions("the desktop session ended");
+                }
             }
         }
         if let Some(outputs) = self.output_source.offered.take() {
@@ -387,7 +497,7 @@ const ENUMERATION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(test)]
 #[path = "../tests/manager/output_registry.rs"]
-mod server_tests;
+pub(super) mod server_tests;
 
 #[cfg(test)]
 mod tests {

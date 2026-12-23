@@ -36,6 +36,18 @@ pub(crate) fn closed(error: &WaylandError) -> bool {
     ))
 }
 
+/// Whether the compositor has closed its end by now. The kernel knows as soon
+/// as it happens, before anybody has read the connection. Never waits.
+pub(crate) fn hung_up(connection: &Connection) -> bool {
+    let backend = connection.backend();
+    let mut ends = [PollFd::from_borrowed_fd(
+        backend.poll_fd(),
+        PollFlags::empty(),
+    )];
+    poll(&mut ends, Some(&Timespec::default())).is_ok()
+        && ends[0].revents().contains(PollFlags::HUP)
+}
+
 /// Sleeps for `duration`; false if `stop` became readable meanwhile.
 pub(crate) fn pause(stop: &UnixStream, duration: Duration) -> io::Result<bool> {
     let until = Instant::now() + duration;

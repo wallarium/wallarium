@@ -324,7 +324,6 @@ fn selected_candidate_outputs(candidate: &GroupWorker, touched: &BTreeSet<String
 const SUPERSEDED: &str = "superseded by a newer command";
 pub(super) const STOPPED: &str = "stopped";
 const RESOURCE_FALLBACK: &str = "retried break-before-make after a resource failure";
-const OUTPUT_LOST: &str = "no member output is left";
 
 /// Test seams for supplying CPU workers and observing candidate starts and retirements.
 #[cfg(test)]
@@ -1193,14 +1192,16 @@ impl Server {
         )
     }
 
-    /// Every member output of the candidate of group `id` went away before
-    /// `RetiringOld` (decision `shared/group-candidate-output-lost`): no
-    /// waiting for the prepare deadline and no rejection. The candidate only
-    /// retires, and the owed launch waits until an output of the group is
-    /// back. A member that lost its output while others keep theirs only
-    /// waits for it (decision `shared/group-candidate-absent-output`).
-    pub(crate) fn group_candidate_output_lost(&mut self, id: &str) -> Result<()> {
-        let result = self.retire_group_candidate(id, OUTPUT_LOST).map(drop);
+    /// Nothing is left to show the candidate of group `id` on before
+    /// `RetiringOld`: every member output went away (decision
+    /// `shared/group-candidate-output-lost`), or the display itself (decision
+    /// `manager/compositor-loss-is-a-restart`). No waiting for the prepare
+    /// deadline and no rejection. The candidate only retires, and the owed
+    /// launch waits until an output or the display is back. A member that lost
+    /// its output while others keep theirs only waits for it (decision
+    /// `shared/group-candidate-absent-output`).
+    pub(crate) fn group_candidate_waits(&mut self, id: &str, reason: &str) -> Result<()> {
+        let result = self.retire_group_candidate(id, reason).map(drop);
         self.launches.insert(Launch::Group(id.to_owned()));
         result
     }
@@ -1726,7 +1727,7 @@ impl Server {
         if self.quiesce.is_some() || self.recovery.shutdown_started() {
             return Ok(());
         }
-        if self.compositor_away() {
+        if self.launches_wait_for_display() {
             return Ok(());
         }
         let launches: Vec<Launch> = self.launches.iter().cloned().collect();
@@ -3208,6 +3209,7 @@ impl Server {
             // Each touched output owes the new revision after its older
             // change ends (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&intent.touched);
+            self.reach_display();
             // A new intent replaces the one whose failure required
             // recovery, as `recover` does (`check_transition` let it in).
             // A requirement next to a pending transaction (the cleanup that

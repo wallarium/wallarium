@@ -1345,6 +1345,26 @@ impl SoundHandoverFixture {
     }
 }
 
+/// Without a display the successor could not start its new process: the sound
+/// stays with its owner and stops there (decision
+/// `manager/compositor-loss-is-a-restart`).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sound_does_not_move_while_launches_wait_for_a_display() {
+    use wlr_platform::WatchedOutputs;
+    for away in [WatchedOutputs::CompositorLost, WatchedOutputs::SessionOver] {
+        let mut handover = SoundHandoverFixture::new(true);
+        let server = &mut handover.fixture.server;
+        crate::manager_runtime::output_registry::server_tests::played::report(server, away);
+        server.stop_outputs(&["A".to_owned()].into()).unwrap();
+        assert_eq!(server.audio["A"].phase, Phase::Stopping);
+        assert_eq!(ledger_audio(server, 100), "Submitted(100)");
+        assert!(!server.audio.contains_key("B"));
+        assert!(!server.candidates.contains_key("B"));
+        assert!(!server.launch_owed_for("B"));
+    }
+}
+
 /// Linux only: the handover fixture needs a hosted native endpoint, which
 /// other OSes refuse (`prepare_controller_audio_clock`).
 #[test]

@@ -446,13 +446,6 @@ count = 2
 
 [[exception]]
 check = "cfg-test"
-path = "crates/wlr-app/src/manager_output_registry.rs"
-reason = "Output watching can substitute a test snapshot."
-debt = "architecture-test-seams-in-production-types"
-count = 2
-
-[[exception]]
-check = "cfg-test"
 path = "crates/wlr-app/src/manager_runtime.rs"
 reason = "Worker launch stores test delays, counts and a Shared planning flag."
 debt = "architecture-test-seams-in-production-types"

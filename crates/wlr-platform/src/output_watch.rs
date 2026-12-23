@@ -77,7 +77,35 @@ pub enum WatchedOutputs {
 pub struct OutputWatch {
     stop: UnixStream,
     join: Option<JoinHandle<()>>,
-    latest: Arc<Mutex<OutputsSnapshot>>,
+    latest: Arc<Mutex<Latest>>,
+}
+
+/// What the thread published last, and the connection it was read from.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Latest {
+    snapshot: OutputsSnapshot,
+    connection: Option<Connection>,
+}
+
+#[cfg(target_os = "linux")]
+impl Latest {
+    /// The answer at this moment. A compositor that has closed the connection
+    /// is lost even if the thread has not come to read that yet: whoever asks
+    /// because another client of it has just ended gets the answer that the
+    /// end already implies. Only the answer says so. The change itself, with
+    /// its revision and its wake, stays the thread's to publish.
+    fn now(&self) -> OutputsSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        let closed = || {
+            let connection = self.connection.as_ref();
+            connection.is_some_and(crate::wayland_watch::hung_up)
+        };
+        if matches!(snapshot.outputs, WatchedOutputs::Connected(_)) && closed() {
+            snapshot.outputs = WatchedOutputs::CompositorLost;
+        }
+        snapshot
+    }
 }
 
 /// No output watch on this OS.
@@ -112,14 +140,14 @@ impl OutputWatch {
 
     fn watch(session: WaylandSession, wake: Option<std::task::Waker>) -> io::Result<Self> {
         let (stop, stopped) = UnixStream::pair()?;
-        let latest = Arc::new(Mutex::new(OutputsSnapshot::default()));
+        let latest = Arc::new(Mutex::new(Latest::default()));
         let published = Arc::clone(&latest);
         let join = std::thread::Builder::new()
             .name("output-watch".into())
             .spawn(move || {
                 let publish = |outputs: WatchedOutputs| {
                     let mut latest = published.lock().expect("output snapshot poisoned");
-                    if output_watch_rules::publish(&mut latest, outputs) {
+                    if output_watch_rules::publish(&mut latest.snapshot, outputs) {
                         drop(latest);
                         if let Some(wake) = &wake {
                             wake.wake_by_ref();
@@ -127,6 +155,10 @@ impl OutputWatch {
                     }
                 };
                 let ended = session.follow(&stopped, |connection| {
+                    published
+                        .lock()
+                        .expect("output snapshot poisoned")
+                        .connection = Some(connection.clone());
                     watch_connection(connection, &stopped, |outputs| {
                         publish(WatchedOutputs::Connected(outputs));
                     })
@@ -144,12 +176,10 @@ impl OutputWatch {
         })
     }
 
-    /// The latest snapshot.
+    /// The snapshot as of now: a compositor that has closed the connection is
+    /// lost even before the change is published.
     pub fn snapshot(&self) -> OutputsSnapshot {
-        self.latest
-            .lock()
-            .expect("output snapshot poisoned")
-            .clone()
+        self.latest.lock().expect("output snapshot poisoned").now()
     }
 }
 

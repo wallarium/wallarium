@@ -281,6 +281,11 @@ impl Rejections {
         self.owed.get(output).map(|debt| debt.revision)
     }
 
+    /// Some accepted change waits to be shown.
+    pub(super) fn waiting(&self) -> bool {
+        !self.owed.is_empty()
+    }
+
     pub(super) fn cleanup_deadline(&self) -> Option<Instant> {
         self.owed
             .values()
@@ -1220,6 +1225,21 @@ impl Server {
         for name in outputs {
             self.fail_output(name, code, reason);
         }
+    }
+
+    /// The session is over: no owed change can be shown, each ends `failed`
+    /// and its output says why. The assignments stay desired and their
+    /// launches wait for a display (decision
+    /// `manager/compositor-loss-is-a-restart`).
+    pub(super) fn fail_waiting_transactions(&mut self, reason: &str) {
+        let owed: Vec<String> = self.rejections.owed.keys().cloned().collect();
+        for name in &owed {
+            let code = protocol::ProblemCode::LaunchFailed;
+            if let Err(error) = self.state.failed(name, code, &bounded_message(reason)) {
+                eprintln!("manager output {name}: recording that {reason}: {error:#}");
+            }
+        }
+        self.fail_outputs(&owed, protocol::RejectedCode::ActivationFailed, reason);
     }
 
     /// Ends the failed audio cut's own transaction (decision `protocol/transaction-terminal-event`).

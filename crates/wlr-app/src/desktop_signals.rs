@@ -184,6 +184,23 @@ impl Idle {
     }
 }
 
+impl Tracked<Idle> {
+    /// Stops the source and, where idle is wanted and provided, starts
+    /// another one.
+    fn restart(
+        &mut self,
+        endpoint: Option<&IdleEndpoint>,
+        timeout: Option<Duration>,
+        waker: &crate::wake::Waker,
+    ) -> Result<()> {
+        self.stop();
+        if let (Some(endpoint), Some(timeout)) = (endpoint, timeout) {
+            self.run(Idle::start(endpoint.clone(), timeout, waker)?);
+        }
+        Ok(())
+    }
+}
+
 impl LockEndpoint {
     /// Status name of the source.
     fn name(&self) -> &'static str {
@@ -408,14 +425,12 @@ impl Signals {
             }
         }
         // A new idle timeout needs a new notification: restart.
-        if wants.idle != previous.idle {
-            self.idle.stop();
-            if let (Some(timeout), Some(endpoint)) = (wants.idle, environment.idle.clone()) {
-                match Idle::start(endpoint, timeout, waker) {
-                    Ok(monitor) => self.idle.run(monitor),
-                    Err(error) => failed(error),
-                }
-            }
+        if wants.idle != previous.idle
+            && let Err(error) = self
+                .idle
+                .restart(environment.idle.as_ref(), wants.idle, waker)
+        {
+            failed(error);
         }
         if !wants.locked {
             self.locked.stop();
@@ -466,6 +481,13 @@ impl Signals {
             }
         }
         result
+    }
+
+    /// Starts the wanted idle source anew: the display it followed is gone
+    /// for good and another answers under the same name.
+    pub(crate) fn restart_idle(&mut self, waker: &crate::wake::Waker) -> Result<()> {
+        self.idle
+            .restart(self.environment.idle.as_ref(), self.wants.idle, waker)
     }
 
     /// Forwards every changed source to `apply`, in a fixed order. `outputs`

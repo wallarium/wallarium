@@ -71,6 +71,18 @@ pub(super) fn run(
         let started = Instant::now();
         server.clear_pointer_analyses();
         iterations.fetch_add(1, Ordering::Relaxed);
+        let mut failed = false;
+        // Only for its events: monitors for the registry, and the end of the
+        // changes that waited when the session ended. Whether a display can be
+        // used is asked of the watch itself, so no step below depends on this
+        // one coming first.
+        if let Err(error) = server.poll_outputs() {
+            server.last_error = Some(crate::manager::problem(
+                wlr_control::protocol::ProblemCode::InternalError,
+                &bounded(&error),
+            ));
+            failed = true;
+        }
         let consumed = match inputs.receiver.try_next_control() {
             Ok(Some(dispatch)) => {
                 if let Some(dispatch) = dispatch {
@@ -84,15 +96,6 @@ pub(super) fn run(
         publisher.publish(server);
         if stop.is_stopped() || server.quiesce.is_some() {
             break;
-        }
-        let mut failed = false;
-        // First: a compositor that came back lets the poll below launch.
-        if let Err(error) = server.poll_outputs() {
-            server.last_error = Some(crate::manager::problem(
-                wlr_control::protocol::ProblemCode::InternalError,
-                &bounded(&error),
-            ));
-            failed = true;
         }
         if let Err(error) = server.poll() {
             // A local persistence/worker fault must not tear down unrelated outputs.

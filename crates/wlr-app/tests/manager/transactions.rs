@@ -1,5 +1,5 @@
 use crate::config::{Assignment, Config};
-use crate::manager::{Manager, Phase, RenderReceipt, Ticket, WorkerControl};
+use crate::manager::{Manager, PREPARE_LIMIT, Phase, RenderReceipt, Ticket, WorkerControl};
 use std::time::{Duration, Instant};
 
 fn assignment(output: &str, project: &str) -> Assignment {
@@ -22,6 +22,16 @@ fn receipt(ticket: Ticket) -> RenderReceipt {
     }
 }
 
+/// Opens the ticket of `assignment`, whose process then reports its output,
+/// as an independent launch does.
+fn begin_connected(manager: &mut Manager, assignment: Assignment, now: Instant) -> Ticket {
+    let output = assignment.output.clone();
+    let begun = manager.begin(assignment, now).unwrap();
+    manager
+        .observed_connection(&output, begun.request, 1, Some(now + PREPARE_LIMIT))
+        .unwrap()
+}
+
 #[test]
 fn commit_requires_source_render_activation_retirement_and_durable_config() {
     let now = Instant::now();
@@ -30,9 +40,8 @@ fn commit_requires_source_render_activation_retirement_and_durable_config() {
     let mut manager = Manager::restore(Config {
         assignments: vec![old.clone(), second.clone()],
     });
-    manager.connection("eDP-1", true, now).unwrap();
     let candidate = assignment("eDP-1", "new");
-    let ticket = manager.begin(candidate.clone(), now).unwrap();
+    let ticket = begin_connected(&mut manager, candidate.clone(), now);
     assert!(manager.next_config("eDP-1", ticket).is_err());
     assert!(manager.activated("eDP-1", ticket, now).is_err());
     assert!(manager.ready("eDP-1", receipt(ticket), now).unwrap());
@@ -64,8 +73,7 @@ fn alive_without_render_result_times_out_and_never_replaces_confirmed() {
     let mut manager = Manager::restore(Config {
         assignments: vec![old.clone()],
     });
-    manager.connection("eDP-1", true, now).unwrap();
-    let ticket = manager.begin(assignment("eDP-1", "new"), now).unwrap();
+    let ticket = begin_connected(&mut manager, assignment("eDP-1", "new"), now);
     assert!(
         manager
             .ready("eDP-1", receipt(ticket), now + Duration::from_secs(30))
@@ -103,38 +111,126 @@ fn web_candidate_has_time_for_both_cef_startup_attempts() {
 #[test]
 fn output_reconnect_invalidates_readiness_and_waiting_is_not_success() {
     let now = Instant::now();
+    let limit = Some(now + PREPARE_LIMIT);
     let mut manager = Manager::default();
-    manager.connection("HDMI-A-1", false, now).unwrap();
-    let first = manager.begin(assignment("HDMI-A-1", "new"), now).unwrap();
+    let output = "HDMI-A-1";
+    let request = manager
+        .begin(assignment(output, "new"), now)
+        .unwrap()
+        .request;
+    let first = manager
+        .observed_connection(output, request, 0, None)
+        .unwrap();
     assert_eq!(
-        manager.outputs["HDMI-A-1"].pending.as_ref().unwrap().phase,
+        manager.outputs[output].pending.as_ref().unwrap().phase,
         Phase::WaitingForOutput
     );
-    assert!(!manager.ready("HDMI-A-1", receipt(first), now).unwrap());
-    assert_eq!(
-        manager.connection("HDMI-A-1", true, now).unwrap(),
-        Some(first)
-    );
-    let second = manager.outputs["HDMI-A-1"].pending.as_ref().unwrap().ticket;
+    assert!(!manager.ready(output, receipt(first), now).unwrap());
+    let second = manager
+        .observed_connection(output, request, 1, limit)
+        .unwrap();
     assert_ne!(first, second);
-    assert!(!manager.ready("HDMI-A-1", receipt(first), now).unwrap());
-    assert!(manager.ready("HDMI-A-1", receipt(second), now).unwrap());
-    manager.connection("HDMI-A-1", false, now).unwrap();
-    assert!(manager.activated("HDMI-A-1", second, now).is_err());
-    assert!(!manager.outputs["HDMI-A-1"].running);
-    manager.cancel("HDMI-A-1");
-    manager.stopped("HDMI-A-1").unwrap();
+    assert!(!manager.ready(output, receipt(first), now).unwrap());
+    assert!(manager.ready(output, receipt(second), now).unwrap());
+    let third = manager
+        .observed_connection(output, request, 2, None)
+        .unwrap();
+    assert!(manager.activated(output, second, now).is_err());
+    assert!(manager.activated(output, third, now).is_err());
+    assert!(!manager.outputs[output].running);
+    manager.cancel(output);
+    manager.stopped(output).unwrap();
+}
+
+#[test]
+fn pending_candidate_prepares_without_changing_the_running_slot() {
+    let now = Instant::now();
+    let output = "eDP-1";
+    // The running slot holds a prepared ticket; the candidate opens next to it.
+    let opened = || {
+        let mut manager = Manager::default();
+        let running = begin_connected(&mut manager, assignment(output, "running"), now);
+        assert!(manager.ready(output, receipt(running), now).unwrap());
+        let next = assignment(output, "next");
+        let candidate = manager.begin_candidate(next, now).unwrap();
+        (manager, running, candidate)
+    };
+    let (mut manager, running, candidate) = opened();
+    let phase = |manager: &Manager, ticket| manager.outputs[output].slot(ticket).unwrap().phase;
+    let ready = phase(&manager, running);
+    assert!(matches!(
+        phase(&manager, candidate),
+        Phase::Preparing { .. }
+    ));
+    let third = assignment(output, "third");
+    assert!(manager.begin_candidate(third, now).is_err());
+    let in_time = now + PREPARE_LIMIT - Duration::from_millis(1);
+    assert!(manager.ready(output, receipt(candidate), in_time).unwrap());
+    assert!(matches!(phase(&manager, candidate), Phase::Ready { .. }));
+    assert_eq!(phase(&manager, running), ready);
+    let slots = &manager.outputs[output];
+    assert_eq!(slots.pending.as_ref().unwrap().ticket, running);
+    assert_eq!(slots.candidate.as_ref().unwrap().ticket, candidate);
+
+    let (mut late, _, candidate) = opened();
+    let expired = now + PREPARE_LIMIT;
+    assert!(late.ready(output, receipt(candidate), expired).is_err());
+}
+
+#[test]
+fn pending_candidate_waits_without_a_deadline() {
+    let now = Instant::now();
+    let output = "eDP-1";
+    let mut manager = Manager::default();
+    let next = assignment(output, "next");
+    let candidate = manager.begin_candidate(next, now).unwrap();
+    let slot = |manager: &Manager| manager.outputs[output].slot(candidate).unwrap().phase;
+    let late = now + PREPARE_LIMIT * 2;
+    assert!(
+        manager.outputs[output]
+            .slot(candidate)
+            .unwrap()
+            .awaits_output()
+    );
+    assert!(!manager.ready(output, receipt(candidate), late).unwrap());
+
+    manager.group_member_bound(output, candidate, late).unwrap();
+    let deadline = late + PREPARE_LIMIT;
+    assert_eq!(slot(&manager), Phase::Preparing { deadline });
+    assert!(manager.ready(output, receipt(candidate), late).unwrap());
+}
+
+/// The commit needs the retirement acknowledged for this very binding.
+#[test]
+fn a_binding_after_the_old_process_left_starts_the_ticket_over() {
+    let now = Instant::now();
+    let output = "eDP-1";
+    let mut manager = Manager::default();
+    let ticket = begin_connected(&mut manager, assignment(output, "new"), now);
+    let show = |manager: &mut Manager| {
+        assert!(manager.ready(output, receipt(ticket), now).unwrap());
+        manager.activated(output, ticket, now).unwrap();
+        assert!(manager.next_config(output, ticket).is_err());
+    };
+    show(&mut manager);
+    manager.retired_old(output, ticket).unwrap();
+    manager.retired_old(output, ticket).unwrap();
+    assert!(manager.next_config(output, ticket).is_ok());
+    manager.group_member_bound(output, ticket, now).unwrap();
+    assert!(manager.next_config(output, ticket).is_err());
+    show(&mut manager);
+    manager.retired_old(output, ticket).unwrap();
+    manager.committed(output, ticket).unwrap();
 }
 
 #[test]
 fn cancelled_or_superseded_request_cannot_activate_late() {
     let now = Instant::now();
     let mut manager = Manager::default();
-    manager.connection("eDP-1", true, now).unwrap();
-    let old = manager.begin(assignment("eDP-1", "first"), now).unwrap();
+    let old = begin_connected(&mut manager, assignment("eDP-1", "first"), now);
     assert!(manager.begin(assignment("eDP-1", "second"), now).is_err());
     manager.cancel("eDP-1").unwrap(); // caller retires this exact candidate first
-    let new = manager.begin(assignment("eDP-1", "second"), now).unwrap();
+    let new = begin_connected(&mut manager, assignment("eDP-1", "second"), now);
     assert!(!manager.ready("eDP-1", receipt(old), now).unwrap());
     assert!(manager.activated("eDP-1", old, now).is_err());
     assert!(manager.ready("eDP-1", receipt(new), now).unwrap());
@@ -147,8 +243,7 @@ fn cleanup_refusal_blocks_commit_and_preserves_recovery_parameters() {
     let mut manager = Manager::restore(Config {
         assignments: vec![old.clone()],
     });
-    manager.connection("eDP-1", true, now).unwrap();
-    let ticket = manager.begin(assignment("eDP-1", "new"), now).unwrap();
+    let ticket = begin_connected(&mut manager, assignment("eDP-1", "new"), now);
     assert!(manager.ready("eDP-1", receipt(ticket), now).unwrap());
     manager.activated("eDP-1", ticket, now).unwrap();
     let rejected = manager
@@ -170,10 +265,7 @@ fn cleanup_refusal_blocks_commit_and_preserves_recovery_parameters() {
 fn invalid_renderer_receipt_never_becomes_ready() {
     let now = Instant::now();
     let mut manager = Manager::default();
-    manager.connection("eDP-1", true, now).unwrap();
-    let ticket = manager
-        .begin(assignment("eDP-1", "candidate"), now)
-        .unwrap();
+    let ticket = begin_connected(&mut manager, assignment("eDP-1", "candidate"), now);
     for (width, height, rgba_bytes) in [(0, 1, 0), (8, 4, 127), (16_384, 16_384, 1 << 30)] {
         assert!(
             manager
@@ -190,10 +282,10 @@ fn invalid_renderer_receipt_never_becomes_ready() {
                 .is_err()
         );
     }
-    assert_eq!(
+    assert!(matches!(
         manager.outputs["eDP-1"].pending.as_ref().unwrap().phase,
-        Phase::Preparing
-    );
+        Phase::Preparing { .. }
+    ));
 }
 
 struct ControlFixture {
@@ -1114,4 +1206,46 @@ fn wire_discards_a_descriptor_on_an_undeclared_frame() {
     assert!(clock.send(b"x").is_err(), "the descriptor stayed open");
     drop(reader);
     thread.join().unwrap().unwrap();
+}
+
+/// A command that crosses the end of the process is refused by it. The
+/// receipt still tells why the process ended.
+#[test]
+fn a_refused_command_does_not_cost_the_retirement_receipt() {
+    use std::io::{Read, Write};
+
+    let lost = wlr_platform::PlatformError::WaylandCompositorLost {
+        stage: "dispatch",
+        message: "socket closed".into(),
+    };
+    for (result, cause) in [
+        (Err(lost.into()), serde_json::json!("compositor-lost")),
+        (Ok(()), serde_json::Value::Null),
+    ] {
+        let mut fixture = ControlFixture::new();
+        let command = b"{\"command\":\"activate\",\"sequence\":99}\n";
+        fixture.peer.write_all(command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fixture.control.0.stop.is_stopped() {
+            assert!(
+                Instant::now() < deadline,
+                "the refused command ends the run"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = fixture.control.finish(&result);
+        let mut text = String::new();
+        fixture.peer.read_to_string(&mut text).unwrap();
+        let last = text.lines().last().expect("a receipt");
+        let receipt: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert_eq!(receipt["event"], "retired");
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["cause"], cause);
+        let refused = receipt["error"]
+            .as_str()
+            .unwrap()
+            .contains("activation sequence");
+        assert_eq!(refused, result.is_ok(), "{receipt}");
+        assert!(fixture.thread.take().unwrap().join().unwrap().is_err());
+    }
 }
