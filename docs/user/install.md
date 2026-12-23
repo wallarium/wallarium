@@ -32,8 +32,8 @@ your session and removing it. For what you need first, see
    | Distribution | Packages |
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, a Vulkan driver (`vulkan-intel`, `vulkan-radeon` or `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (the AUR package pulls these in) |
-   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free` with `openh264` for H.264, or `ffmpeg` from RPM Fusion for HEVC too, `bubblewrap`, `pulseaudio-libs`, `bzip2` |
+   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2`, `binutils` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free` with `openh264` for H.264, or `ffmpeg` from RPM Fusion for HEVC too, `bubblewrap`, `pulseaudio-libs`, `bzip2`, `binutils` |
 
    Wallarium looks for `ffmpeg`, `ffprobe` and `bwrap` only in system directories (`/usr/bin` and
    similar), owned by root. A copy in your home directory is not used.
@@ -128,7 +128,7 @@ cd wallarium-0.1.0-x86_64-linux
 ```
 
 The installer works in your home directory without root and requires an absolute
-`XDG_RUNTIME_DIR`. It needs `python3` and, for the browser runtime, `bzip2` and `curl` or `wget`. It
+`XDG_RUNTIME_DIR`. It needs `python3` and, for the browser runtime, `bzip2`, `strip` (binutils) and `curl` or `wget`. It
 checks these and the other system dependencies and lists anything missing, then:
 
 - downloads the CEF 158.0.7 browser runtime for web wallpapers (about 340 MB), verifies its

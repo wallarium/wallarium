@@ -374,6 +374,20 @@ exec /bin/rm "$@"
                 done = self.run_script("install.sh", "--no-start", *options, WLR_TOOL_BWRAP=str(self.stub / "absent"))
                 self.assertEqual("package bubblewrap" in done.stderr, required, done.stderr)
 
+    def test_strip_is_required_only_with_web_wallpapers(self):
+        # The engine refuses a libcef.so with its symbols, so an installation without strip has no Web wallpapers.
+        tools = self.stub / "tools"
+        tools.mkdir()
+        for path in Path("/usr/bin").iterdir():
+            if path.name != "strip":
+                (tools / path.name).symlink_to(path)
+        archive = self.dir / "no-cef.tar.bz2"
+        archive.write_bytes(b"not cef")
+        for options, required in ((["--cef-archive", str(archive)], True), (["--no-cef"], False)):
+            with self.subTest(options=options):
+                done = self.run_script("install.sh", "--no-start", *options, PATH=f"{self.stub}:{tools}")
+                self.assertEqual("package binutils" in done.stderr, required, done.stderr)
+
     def test_the_gnome_extension_goes_only_where_gnome_shell_is(self):
         extension = self.home / ".local/share/gnome-shell/extensions/wallarium@wallarium.github.io"
         (self.stub / "gnome-shell").write_text("#!/bin/sh\nexit 1\n")
