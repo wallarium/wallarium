@@ -147,8 +147,7 @@ mod tests {
     use super::cell::{CellArgs, OutputArg, run};
     use std::time::Duration;
 
-    // Allow occasional updates between frame phases within the sample window.
-    const NON_FRAME_ITERATIONS_PER_FRAME: f64 = 0.02;
+    const WINDOW: Duration = Duration::from_millis(1500);
 
     fn run_cell(
         outputs: Vec<OutputArg>,
@@ -182,10 +181,6 @@ mod tests {
         super::matrix::metrics(&[run_cell(outputs, window, hotplug)])
     }
 
-    fn cell(outputs: Vec<OutputArg>) -> super::matrix::Metrics {
-        cell_with(outputs, Duration::from_millis(1500), None)
-    }
-
     fn output(hz: u32, cap: u32, delay_ms: u64) -> OutputArg {
         OutputArg { hz, cap, delay_ms }
     }
@@ -208,6 +203,30 @@ mod tests {
         facts[key]
             .as_f64()
             .unwrap_or_else(|| panic!("{key} in {facts}"))
+    }
+
+    /// Outside frames only the source's service and the rate meter wake the loop
+    /// of an output. Returns the wakes for a service.
+    fn service_wakes(facts: &serde_json::Value, label: &str) -> f64 {
+        let service = fact(facts, "service_iterations");
+        assert_eq!(
+            fact(facts, "non_frame_iterations"),
+            service,
+            "{label}: only a service wakes the loop outside frames"
+        );
+        service
+    }
+
+    /// The loop of an output asks for its frames at `fps` or more. A busy machine
+    /// shows fewer, which says nothing of the pacing.
+    fn assert_paces(facts: &serde_json::Value, fps: f64, label: &str) {
+        let (planned, frames) = (fact(facts, "planned_fps"), fact(facts, "planned_frames"));
+        eprintln!("{label}: paces {frames} frames at {planned:.2} FPS");
+        assert!(frames >= 20.0, "{label}: only {frames} frames to judge by");
+        assert!(
+            planned >= fps,
+            "{label}: paces frames at {planned:.2} FPS, expected at least {fps:.2}"
+        );
     }
 
     fn print_output_metrics(metrics: &super::matrix::Metrics, hz: u32, cap: u32) {
@@ -256,13 +275,18 @@ mod tests {
     }
 
     /// The synchronous path can combine callback receipt and present. The
-    /// timer-only divisor requests the callback with present. Gate work
-    /// outside the frame phases separately.
+    /// timer-only divisor requests the callback with present. Work outside the
+    /// frame phases is gated separately. A loaded machine loses frames and leaves
+    /// services to a wake; `one_output_adds_no_service_wakeups` and
+    /// `a_cap_without_feedback_takes_few_wakeups_a_frame` hold the exact counts
+    /// and the whole rate on model time.
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
     fn variant_b_one_output_keeps_the_frame_structure() {
         for (hz, cap, frame_phases) in [(120, 180, 1.0), (60, 60, 1.0), (120, 60, 3.0)] {
-            let variant_b = cell(vec![output(hz, cap, 0)]);
+            let label = format!("{hz} Hz cap{cap}");
+            let run = run_cell(vec![output(hz, cap, 0)], WINDOW, None);
+            let variant_b = super::matrix::metrics(std::slice::from_ref(&run));
             print_output_metrics(&variant_b, hz, cap);
             assert_eq!(
                 get(&variant_b, "handoffs_per_frame"),
@@ -275,10 +299,13 @@ mod tests {
                 "{hz} Hz cap{cap}: {iterations} iterations per frame"
             );
             assert_eq!(get(&variant_b, "poll_timeouts_per_frame"), 0.0);
-            let non_frame = get(&variant_b, &format!("non_frame_iter_per_frame_out{hz}"));
+            let facts = display(&run, hz);
+            let wakes = service_wakes(facts, &label);
+            let services = fact(&run["counters"], "source_services");
+            // The window's edge may part a wake from its service.
             assert!(
-                non_frame <= NON_FRAME_ITERATIONS_PER_FRAME,
-                "{hz} Hz cap{cap}: {non_frame} iterations without frame work per frame"
+                wakes <= services + 1.0,
+                "{label}: {wakes} wakes for {services} services"
             );
             // One production per frame, counted over whole frames: a window
             // edge can fall between a frame's production and its present, so
@@ -288,16 +315,7 @@ mod tests {
                 (productions - frames).abs() <= 1.0,
                 "{hz} Hz cap{cap}: {productions} productions for {frames} frames"
             );
-            // Five SwiftShader sim runs at 120 Hz cap60 reached 54.67–55.33 FPS
-            // with a 25 ms scanout p99. With no presentation feedback, the
-            // floor used to start at the previous present's return, adding
-            // render time to the nominal frame period.
-            let fps = get(&variant_b, "fps_total");
-            let min_fps = f64::from(hz.min(cap)) * 0.97;
-            assert!(
-                fps >= min_fps,
-                "{hz} Hz cap{cap}: {fps:.2} FPS, expected at least {min_fps:.2}"
-            );
+            assert_paces(facts, f64::from(hz.min(cap)) * 0.97, &label);
         }
     }
 
@@ -306,7 +324,8 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
     fn two_outputs_produce_at_the_fastest_rate_without_handoffs() {
-        let two = cell(vec![output(120, 180, 0), output(144, 180, 0)]);
+        let run = run_cell(vec![output(120, 180, 0), output(144, 180, 0)], WINDOW, None);
+        let two = super::matrix::metrics(std::slice::from_ref(&run));
         for hz in [120, 144] {
             print_output_metrics(&two, hz, 180);
         }
@@ -318,15 +337,17 @@ mod tests {
             );
         }
         assert_eq!(get(&two, "handoffs_per_frame"), 0.0);
+        assert_paces(display(&run, 144), 140.0, "144 Hz cap180");
         let fastest = get(&two, "fps_fastest");
-        assert!(
-            fastest >= 140.0,
-            "the 144 Hz output reaches its rate: {fastest}"
-        );
         let productions = get(&two, "productions_per_s");
+        // At the rate of the faster one 144 of 264 frames are produced. Late
+        // frames meet less often: a loaded machine came to 62 %.
+        // `two_outputs_produce_at_the_rate_of_the_faster_one` holds the exact
+        // rate on model time.
+        let share = productions / get(&two, "fps_total");
         assert!(
-            productions <= fastest * super::matrix::EXPECT_PRODUCTION_FACTOR,
-            "{productions} productions/s for the fastest {fastest} FPS"
+            share <= 0.75,
+            "{share:.2} of the frames of both outputs are produced"
         );
         let services = get(&two, "services_per_s");
         assert!(
@@ -357,7 +378,7 @@ mod tests {
             Duration::from_secs(3),
             None,
         );
-        let mut service_wakes = 0.0;
+        let mut wakes = 0.0;
         for hz in [120, 144] {
             let facts = display(&cell, hz);
             let non_frame = fact(facts, "non_frame_iterations");
@@ -369,17 +390,13 @@ mod tests {
                 "{hz} Hz cap60: {iterations:.3} frame iterations/frame, \
                  {non_frame} without frame work, {service} of them for a service, {ticks} rate ticks"
             );
-            assert_eq!(
-                non_frame, service,
-                "{hz} Hz cap60: only a service wakes the loop outside frames"
-            );
-            service_wakes += service;
+            wakes += service_wakes(facts, &format!("{hz} Hz cap60"));
         }
         let services = fact(&cell["counters"], "source_services");
         // The window's edges may part a wake from its service on each output.
         assert!(
-            service_wakes <= services + 2.0,
-            "{service_wakes} wakes for {services} services"
+            wakes <= services + 2.0,
+            "{wakes} wakes for {services} services"
         );
     }
 

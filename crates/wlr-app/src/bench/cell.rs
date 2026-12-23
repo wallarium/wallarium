@@ -224,6 +224,9 @@ fn window_json(start: &Snapshot, end: &Snapshot, outputs: &[OutputArg], window: 
                 "age_p50_ms": stats.production_age.quantile_ms(0.5),
                 "age_p99_ms": stats.production_age.quantile_ms(0.99),
                 "acquire_wait_mean_ms": stats.acquire_wait.mean_ms(),
+                "planned_frames": stats.planned_frames,
+                "planned_fps": f64::from(output.hz) * stats.planned_frames as f64
+                    / stats.planned_refreshes.max(1) as f64,
                 "scanout_mean_ms": stats.scanout_interval.mean_ms(),
                 "scanout_p99_ms": stats.scanout_interval.quantile_ms(0.99),
                 "scanout_p999_ms": stats.scanout_interval.quantile_ms(0.999),
