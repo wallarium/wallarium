@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Page that hangs two seconds after it is shown</title>
+<body style="background:#123">
+<script>
+// With both listeners there the engine asks it for nothing but its picture.
+window.wallpaperPropertyListener = { applyUserProperties() {}, applyGeneralProperties() {} };
+setTimeout(() => { for (;;); }, 2000);
+</script>
+</html>

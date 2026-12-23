@@ -144,3 +144,30 @@ fn a_page_that_never_answers_gets_a_new_browser() {
         }
     }
 }
+
+/// Every new size asks for another picture. A page that gives none of them is as silent as
+/// one that was asked once.
+#[test]
+#[ignore = "requires coordinated native CEF slot and WLR_CEF_RUNTIME; takes 35 s"]
+fn a_page_that_hangs_is_given_up_though_its_size_changes_every_second() {
+    let mut session = launch("stuck-later.html");
+    stays(&mut session, |_, frames| frames > 0);
+    std::thread::sleep(Duration::from_secs(1));
+    let hung = Instant::now() + Duration::from_secs(2);
+    stays(&mut session, |_, _| Instant::now() >= hung);
+    let since = Instant::now();
+    let mut sizes = 0;
+    let error = serve(&mut session, |session, _| {
+        if since.elapsed() >= Duration::from_secs(sizes) {
+            sizes += 1;
+            let size = [128 + (sizes % 2) as u32 * 32, 96];
+            let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+            view.resize_viewport(CefViewport::new(size, 120).unwrap())
+                .unwrap();
+        }
+        since.elapsed() > Duration::from_secs(45)
+    })
+    .expect_err("a page that hangs is given up");
+    assert!(session.recovery_reason().is_some(), "{error}");
+    assert!(since.elapsed() >= Duration::from_secs(29), "{error}");
+}

@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 type Event = BTreeMap<String, Value>;
-const ACK_BUDGET: Duration = crate::cef_activity::PAGE_BUDGET;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ticket {
     pub context: i32,
@@ -28,7 +27,6 @@ pub(crate) struct Delivery {
 struct Inflight {
     ticket: Ticket,
     full: Arc<Event>,
-    sent: Duration,
 }
 #[derive(Debug)]
 pub(crate) struct Properties {
@@ -37,6 +35,8 @@ pub(crate) struct Properties {
     context: Option<(i32, i32, u64)>,
     acknowledged: Option<(u64, Arc<Event>)>,
     inflight: Option<Inflight>,
+    /// Deliveries the page has answered.
+    answers: u64,
     stopped: bool,
     settled: Option<u64>,
     applied: u64,
@@ -54,6 +54,7 @@ impl Properties {
             context: None,
             acknowledged: None,
             inflight: None,
+            answers: 0,
             stopped: false,
             settled: None,
             applied: 0,
@@ -151,7 +152,6 @@ impl Properties {
         self.inflight = Some(Inflight {
             ticket,
             full: Arc::clone(event),
-            sent: now,
         });
         Ok(Some(Delivery { ticket, bytes }))
     }
@@ -174,6 +174,7 @@ impl Properties {
             return Err(WebError::Browser("user properties not delivered".into()));
         }
         let sent = self.inflight.take().expect("matched ticket");
+        self.answers += 1;
         // Backoff belongs to the settled revision. A newer desired revision
         // bypasses it in request(), and an older inflight ACK can still settle.
         if self.settled != Some(ticket.revision) {
@@ -209,11 +210,9 @@ impl Properties {
     pub fn observed(&self) -> Option<(Ticket, Outcome)> {
         self.observed
     }
-    /// The page has owed an answer for longer than any page gets.
-    pub fn ack_expired(&self, now: Duration) -> bool {
-        self.inflight
-            .as_ref()
-            .is_some_and(|pending| now.saturating_sub(pending.sent) > ACK_BUDGET)
+    /// The answers so far while the page owes one.
+    pub fn owes(&self) -> Option<u64> {
+        self.inflight.as_ref().map(|_| self.answers)
     }
     pub fn stop(&mut self) {
         self.stopped = true;
@@ -335,12 +334,11 @@ mod tests {
         state.context(Some(PAGE));
         state.accept(1, b"{}").unwrap();
         let a = request(&mut state, 0);
-        assert!(!state.ack_expired(Duration::from_secs(4)));
-        assert!(!state.ack_expired(ACK_BUDGET));
-        let late = ACK_BUDGET + Duration::from_millis(1);
-        assert!(state.ack_expired(late));
+        assert_eq!(state.owes(), Some(0));
+        let late = Duration::from_secs(29);
         assert!(state.acknowledge(a.ticket, Outcome::Applied, late).unwrap());
-        assert!(state.ready() && !state.ack_expired(late));
+        assert!(state.ready());
+        assert_eq!((state.owes(), state.answers), (None, 1));
         state.accept(2, b"{}").unwrap();
         let a = request(&mut state, 40_000);
         assert!(

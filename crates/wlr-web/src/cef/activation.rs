@@ -2,7 +2,6 @@
 //! capture asked for once their result is known (see `readiness`), never a commit
 //! certificate.
 use crate::cef_general::{Outcome, Ticket as GeneralTicket};
-use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct View {
     pub generation: u64,
@@ -31,7 +30,8 @@ pub(super) struct ActivationCapture {
     context: Option<(i32, i32, u64)>,
     outcome: Option<Outcome>,
     phase: Phase,
-    since: Duration,
+    /// Qualifying Draws published so far.
+    drawn: u64,
 }
 impl ActivationCapture {
     pub fn new() -> Self {
@@ -39,21 +39,11 @@ impl ActivationCapture {
             context: None,
             outcome: None,
             phase: Phase::Dormant,
-            since: Duration::ZERO,
+            drawn: 0,
         }
     }
     pub fn quiescent(&self) -> bool {
         matches!(self.phase, Phase::Dormant | Phase::Need | Phase::Settled)
-    }
-    pub fn defer_for_activity(&mut self, now: Duration) {
-        if self.phase == Phase::Need {
-            self.since = now;
-        }
-    }
-    /// The page is not shown yet: its readiness deadline covers this capture too, and
-    /// the own one starts only after it.
-    pub fn covered_by_readiness(&mut self, now: Duration) {
-        self.since = now;
     }
     pub fn context(&mut self, context: Option<(i32, i32, u64)>) {
         if self.phase != Phase::Stopped && self.context != context {
@@ -70,7 +60,7 @@ impl ActivationCapture {
             self.context(None);
         }
     }
-    pub fn outcome(&mut self, ticket: GeneralTicket, outcome: Outcome, now: Duration) {
+    pub fn outcome(&mut self, ticket: GeneralTicket, outcome: Outcome) {
         if self.phase == Phase::Stopped
             || self.context != Some((ticket.context, ticket.process, ticket.document))
             || outcome == Outcome::Failed
@@ -80,20 +70,18 @@ impl ActivationCapture {
         }
         self.outcome = Some(outcome);
         self.phase = Phase::Need;
-        self.since = now;
     }
-    pub fn cancel_view(&mut self, now: Duration) {
+    pub fn cancel_view(&mut self) {
         if !matches!(self.phase, Phase::Stopped | Phase::Dormant) {
             self.phase = Phase::Need;
-            self.since = now;
         }
     }
-    /// The page has owed this Draw for longer than any page gets.
-    pub fn expired(&self, now: Duration) -> bool {
-        matches!(
-            self.phase,
-            Phase::Need | Phase::Waiting(_) | Phase::WaitingDraw(_) | Phase::Queued(..)
-        ) && now.saturating_sub(self.since) > crate::cef_activity::PAGE_BUDGET
+    /// A Draw is wanted, asked for already or not.
+    pub fn wanted(&self) -> bool {
+        self.phase == Phase::Need || self.holding()
+    }
+    pub fn drawn(&self) -> u64 {
+        self.drawn
     }
     /// The page's answer to its settings is known, or no script context waits for them.
     pub fn settings_delivered(&self) -> bool {
@@ -163,6 +151,7 @@ impl ActivationCapture {
     pub fn published(&mut self, sequence: u64) -> bool {
         if matches!(self.phase,Phase::Queued(_,seq) if seq==sequence) {
             self.phase = Phase::Settled;
+            self.drawn += 1;
             true
         } else {
             false
@@ -177,6 +166,7 @@ impl ActivationCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     fn view() -> View {
         View {
             generation: 1,
@@ -197,7 +187,7 @@ mod tests {
     fn exact_named_capture_static_publication_and_no_listener_retries_are_stable() {
         let mut c = ActivationCapture::new();
         c.context(Some((1, 2, 1)));
-        c.outcome(ticket(), Outcome::NoListener, Duration::ZERO);
+        c.outcome(ticket(), Outcome::NoListener);
         assert!(c.needs_capture(view()));
         let r = c.begin(10, view(), 4).unwrap();
         assert!(c.holding());
@@ -211,42 +201,35 @@ mod tests {
         assert!(!c.published(6));
         assert!(c.published(5));
         assert!(!c.holding());
-        c.outcome(ticket(), Outcome::NoListener, Duration::from_secs(99));
+        c.outcome(ticket(), Outcome::NoListener);
         assert!(!c.needs_capture(view()));
-        assert!(!c.expired(Duration::from_secs(99)));
-        c.outcome(ticket(), Outcome::Applied, Duration::from_secs(100));
+        assert!(!c.wanted());
+        assert_eq!(c.drawn(), 1);
+        c.outcome(ticket(), Outcome::Applied);
         assert_eq!(c.begin(11, view(), 6).unwrap().kind, 1);
     }
     #[test]
-    fn cancellation_context_stop_timeout_and_old_results_never_qualify() {
+    fn cancellation_context_stop_and_old_results_never_qualify() {
         let mut c = ActivationCapture::new();
         c.context(Some((1, 2, 1)));
-        c.outcome(ticket(), Outcome::Applied, Duration::ZERO);
+        c.outcome(ticket(), Outcome::Applied);
         let old = c.begin(1, view(), 0).unwrap();
-        c.cancel_view(Duration::ZERO);
+        c.cancel_view();
         assert!(c.expected(old.id).is_none());
         c.captured(old.id);
         assert!(!c.queued(old, 1));
         let r = c.begin(2, view(), 1).unwrap();
         c.captured(r.id);
         assert!(c.queued(r, 2));
-        let budget = crate::cef_activity::PAGE_BUDGET;
-        assert!(!c.expired(budget));
-        assert!(c.expired(budget + Duration::from_millis(1)));
-        c.covered_by_readiness(Duration::from_secs(20));
-        assert!(
-            !c.expired(Duration::from_secs(20) + budget),
-            "a page not shown yet has its readiness deadline"
-        );
-        assert!(c.expired(Duration::from_secs(21) + budget));
+        assert!(c.wanted(), "queued is not shown");
         c.context(Some((3, 2, 2)));
         c.released(1, 2);
         assert!(!c.published(2));
-        c.outcome(ticket(), Outcome::Applied, Duration::ZERO);
+        c.outcome(ticket(), Outcome::Applied);
         assert!(c.begin(3, view(), 3).is_none());
         c.stop();
         c.context(Some((1, 2, 1)));
-        c.outcome(ticket(), Outcome::Applied, Duration::ZERO);
+        c.outcome(ticket(), Outcome::Applied);
         assert!(c.begin(4, view(), 3).is_none());
     }
     #[test]
@@ -266,7 +249,7 @@ mod tests {
         );
         let mut capture = ActivationCapture::new();
         capture.context(Some((1, 2, 1)));
-        capture.outcome(ticket(), Outcome::NoListener, Duration::ZERO);
+        capture.outcome(ticket(), Outcome::NoListener);
         let request = capture.begin(10, view(), 4).unwrap();
         let due = Duration::from_millis(250);
         // This is the production dispatch gate: the due retry must not create a
@@ -300,8 +283,8 @@ mod tests {
                 .acknowledge(retry.ticket, PropertyOutcome::NoListener, due)
                 .unwrap()
         );
-        capture.outcome(ticket(), Outcome::NoListener, due);
+        capture.outcome(ticket(), Outcome::NoListener);
         assert!(!capture.needs_capture(view()));
-        assert!(!capture.expired(Duration::from_secs(1) + crate::cef_activity::PAGE_BUDGET));
+        assert!(!capture.wanted());
     }
 }

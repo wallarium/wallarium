@@ -25,6 +25,7 @@ mod media_ipc;
 mod media_v8;
 mod navigation;
 mod page_call;
+mod page_duty;
 mod page_problems;
 mod pointer;
 mod property_ipc;

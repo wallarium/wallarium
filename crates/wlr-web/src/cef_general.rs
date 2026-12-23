@@ -66,7 +66,9 @@ impl ListenerRetry {
 pub(crate) struct General {
     fps: u32,
     context: Option<(i32, i32, u64)>,
-    inflight: Option<(Ticket, Duration)>,
+    inflight: Option<Ticket>,
+    /// Requests the page has answered.
+    answers: u64,
     next_attempt: u64,
     applied: bool,
     retry: Option<ListenerRetry>,
@@ -82,6 +84,7 @@ impl General {
             fps,
             context: None,
             inflight: None,
+            answers: 0,
             next_attempt: 0,
             applied: false,
             retry: None,
@@ -131,7 +134,7 @@ impl General {
             fps: self.fps,
             attempt: self.next_attempt,
         };
-        self.inflight = Some((ticket, now));
+        self.inflight = Some(ticket);
         Ok(Some(ticket))
     }
     /// Report discovery milestones only when the corresponding ACK is accepted.
@@ -141,10 +144,11 @@ impl General {
         outcome: Outcome,
         now: Duration,
     ) -> Result<Option<Acknowledgement>, WebError> {
-        if self.stopped || self.inflight.is_none_or(|(sent, _)| sent != ticket) {
+        if self.stopped || self.inflight != Some(ticket) {
             return Ok(None);
         }
         self.inflight = None;
+        self.answers += 1;
         let acknowledgement = match outcome {
             Outcome::Applied | Outcome::Threw => {
                 self.applied = true;
@@ -174,10 +178,9 @@ impl General {
             .acknowledge_with_discovery(ticket, outcome, now)?
             .is_some())
     }
-    /// The page has owed an answer for longer than any page gets.
-    pub fn ack_expired(&self, now: Duration) -> bool {
-        self.inflight
-            .is_some_and(|(_, sent)| now.saturating_sub(sent) > crate::cef_activity::PAGE_BUDGET)
+    /// The answers so far while the page owes one.
+    pub fn owes(&self) -> Option<u64> {
+        self.inflight.map(|_| self.answers)
     }
     pub fn stop(&mut self) {
         self.stopped = true;
@@ -265,18 +268,16 @@ mod tests {
         assert!(state.request(ms(2), true).unwrap().is_none());
     }
     #[test]
-    fn inflight_deadline_checks_closed_readiness_and_late_reply_not_discovery_age() {
+    fn an_answer_is_owed_with_closed_readiness_and_counts_when_late() {
         let mut state = General::new(30).unwrap();
         state.context(Some(PAGE));
         let ticket = state.request(ms(100_000), true).unwrap().unwrap();
         // A page busy for a few seconds answers late, and the answer counts.
         assert!(state.request(ms(104_000), false).unwrap().is_none());
-        assert!(!state.ack_expired(ms(104_000)));
-        assert!(!state.ack_expired(ms(100_000) + crate::cef_activity::PAGE_BUDGET));
-        let late = ms(100_001) + crate::cef_activity::PAGE_BUDGET;
-        assert!(state.ack_expired(late));
+        assert_eq!(state.owes(), Some(0));
+        let late = ms(104_000);
         assert!(state.acknowledge(ticket, Outcome::Applied, late).unwrap());
-        assert!(!state.ack_expired(late));
+        assert_eq!((state.owes(), state.answers), (None, 1));
         state.stop();
         assert!(state.request(ms(200_000), true).unwrap().is_none());
     }
