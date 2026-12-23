@@ -357,6 +357,14 @@ export component CatalogPage inherits Rectangle {
         search.focus-input();
     }
 
+    // The arrows and Ctrl+Enter work only while something on the page has the
+    // focus.
+    public function focus-grid() {
+        keys.focus();
+    }
+    property <int> focus-request: Backend.grid-focus-request;
+    changed focus-request => { root.focus-grid(); }
+
     // Scrolls the grid by `dy`, back to the top past the end.
     public function scroll-by(dy: length) {
         let bottom = max(0px, grid.content-height - grid.visible-height);
@@ -418,7 +426,7 @@ export component CatalogPage inherits Rectangle {
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => {
             if event.text == Key.Return && event.modifiers.control && Backend.details.has {
-                if Backend.apply-block == 0 { Backend.apply(); }
+                if Backend.apply-block == 0 && !event.repeat { Backend.apply(); }
                 return accept;
             }
             return reject;
@@ -438,6 +446,7 @@ export component CatalogPage inherits Rectangle {
                     if event.text == Key.PageDown { root.step(7); return accept; }
                     // Enter: the first press selects, the next applies.
                     if event.text == Key.Return {
+                        if event.repeat { return accept; }
                         if Backend.selected-row < 0 { root.select(0); }
                         else if Backend.apply-block == 0 { Backend.apply(); }
                         return accept;

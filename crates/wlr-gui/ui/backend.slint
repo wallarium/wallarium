@@ -397,6 +397,14 @@ export global Backend {
     callback prop-color(string, color, bool);
     callback prop-combo(string, int);
     callback prop-text(string, string);
+    // A text or number field of a property (its name) got the focus, was typed
+    // in, lost the focus. Applying takes what is typed and not yet accepted.
+    callback prop-edit-begin(string);
+    callback prop-edited(string, string);
+    callback prop-edit-end(string);
+    // Counts up when the grid should take the focus: the field that had it is
+    // built anew with its accepted value.
+    in-out property <int> grid-focus-request: 0;
     callback prop-reset();
     callback prop-reset-one(string);
     callback preset-chosen(int);

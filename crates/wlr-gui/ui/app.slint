@@ -379,6 +379,7 @@ export component AppWindow inherits Window {
     property <bool> compact-pages: root.width < 1068px;
     // The std widgets (sliders, combo boxes, scroll bars) follow the theme.
     property <bool> dark-theme: Theme.dark;
+    property <bool> catalog-active: Backend.page == 0;
     property <bool> monitors-active: Backend.page == 1;
     property <bool> monitors-visited: false;
     property <bool> settings-active: Backend.page == 2;
@@ -396,6 +397,9 @@ export component AppWindow inherits Window {
         root.settings-visited = root.settings-active;
     }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
+    changed catalog-active => {
+        if root.catalog-active && !Onboarding.open { catalog.focus-grid(); }
+    }
     changed monitors-active => {
         if root.monitors-active { root.monitors-visited = true; }
     }

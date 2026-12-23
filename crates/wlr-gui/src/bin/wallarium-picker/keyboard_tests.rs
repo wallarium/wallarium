@@ -1,0 +1,600 @@
+//! Keys in the window against a scripted manager: the requests they lead to.
+//!
+//! The controller reads the user's directories from the environment, so a test
+//! runs itself again as a child with directories of its own.
+
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+    process::Command,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::json;
+use slint::{
+    ComponentHandle, LogicalSize, Model, PlatformError, SharedString,
+    platform::{
+        self, EventLoopProxy, Key, Platform, WindowAdapter, WindowEvent,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    },
+};
+use wlr_control::{
+    framing::{FrameReader, write_frame},
+    protocol::{
+        Assignment, ClientFrame, Event, Inspect, Offer, OutputInfo, OutputStatus, PROTOCOL_VERSION,
+        PropertyOutcome, PropertyValue, Reply, Request, ServerFrame, ServerHello, Stage, Status,
+    },
+};
+use wlr_gui::{
+    instance::{Launch, Page},
+    link::REQUIRED_CAPABILITIES,
+};
+
+use crate::{AppWindow, Backend, app};
+
+const CHILD: &str = "WLR_GUI_KEYBOARD_TEST_DIR";
+const LIMIT: Duration = Duration::from_secs(20);
+
+// ----- The manager -------------------------------------------------------------
+
+#[derive(Default)]
+struct Manager {
+    status: Option<Status>,
+    requests: Vec<Request>,
+    subscribers: Vec<UnixStream>,
+}
+
+impl Manager {
+    fn status(&self) -> Status {
+        self.status.clone().expect("a status")
+    }
+
+    /// Changes the assignments and tells the subscribers.
+    fn change(&mut self, edit: impl Fn(&mut Assignment)) {
+        let status = self.status.as_mut().expect("a status");
+        status.revision += 1;
+        for output in &mut status.outputs {
+            output.desired.iter_mut().for_each(&edit);
+        }
+        let frame = ServerFrame::Event(Event::StatusChanged {
+            seq: status.revision,
+            status: status.clone(),
+        });
+        self.subscribers
+            .retain_mut(|stream| write_frame(stream, &frame).is_ok());
+    }
+}
+
+fn schema(name: &str, kind: &str, value: serde_json::Value) -> serde_json::Value {
+    json!({
+        "name": name, "kind": kind, "text": name, "default": value, "raw_default": null,
+        "min": 0.0, "max": 100.0, "step": 1.0, "precision": 0, "fraction": false,
+        "editable": true, "file_type": null, "mode": null, "options": [],
+        "condition": null, "order": null, "value": value,
+    })
+}
+
+fn inspect() -> Inspect {
+    serde_json::from_value(json!({
+        "kind": "web",
+        "title": "Page",
+        "verdict": {"type": "supported"},
+        "preset": null,
+        "properties": [
+            schema("speed", "slider", json!({"type": "number", "value": 5.0})),
+            schema("caption", "textinput", json!({"type": "text", "value": "old"})),
+        ],
+        "capabilities": {
+            "playback_rate": {"type": "unsupported", "code": "web", "reason": "web"},
+            "audio": {"type": "supported"},
+            "audio_reactive": {"type": "supported"},
+            "pointer": {"type": "supported"},
+            "shared": {"type": "supported"},
+            "fit": {"type": "unsupported", "code": "web", "reason": "web"},
+        },
+    }))
+    .expect("an inspection")
+}
+
+fn output(name: &str, x: i32) -> OutputInfo {
+    serde_json::from_value(json!({
+        "name": name, "scale": 1.0, "transform": "normal",
+        "logical": {"x": x, "y": 0, "width": 1920, "height": 1080},
+    }))
+    .expect("an output")
+}
+
+fn serve(stream: UnixStream, manager: &Mutex<Manager>) -> Option<()> {
+    let mut writer = stream.try_clone().ok()?;
+    let mut reader = FrameReader::new(stream);
+    reader.read::<ClientFrame>().ok()??;
+    let hello = ServerHello {
+        protocol: PROTOCOL_VERSION,
+        server: "scripted/1".into(),
+        capabilities: REQUIRED_CAPABILITIES.to_vec(),
+    };
+    write_frame(&mut writer, &ServerFrame::Hello(hello)).ok()?;
+    let ClientFrame::Request { id, request } = reader.read::<ClientFrame>().ok()?? else {
+        return None;
+    };
+    if matches!(
+        request,
+        Request::SetProperty { .. } | Request::SetAssignment { .. }
+    ) {
+        let offer = Offer {
+            token: 1,
+            meaning: "scripted".into(),
+        };
+        write_frame(&mut writer, &ServerFrame::Offer { id, offer }).ok()?;
+        reader.read::<ClientFrame>().ok()??;
+    }
+    let mut manager = manager.lock().expect("the manager");
+    let reply = match &request {
+        Request::Subscribe {} => {
+            let snapshot = Event::Snapshot {
+                seq: 1,
+                status: manager.status(),
+            };
+            write_frame(&mut writer, &ServerFrame::Event(snapshot)).ok()?;
+            manager.subscribers.push(writer);
+            return Some(());
+        }
+        Request::ListOutputs {} => Reply::Outputs {
+            outputs: vec![output("DP-1", 0), output("DP-2", 1920)],
+        },
+        Request::Inspect { .. } => Reply::Inspect(inspect()),
+        Request::SetProperty { values, .. } => {
+            manager.change(|assignment| assignment.properties.extend(values.clone()));
+            Reply::Property {
+                outcome: PropertyOutcome::Applied,
+                revisions: Default::default(),
+            }
+        }
+        Request::SetAssignment { .. } => {
+            let status = manager.status();
+            Reply::Accepted {
+                revision: status.revision,
+                status,
+            }
+        }
+        _ => Reply::Status(manager.status()),
+    };
+    manager.requests.push(request);
+    write_frame(&mut writer, &ServerFrame::Result { id, reply }).ok()
+}
+
+// ----- The window ----------------------------------------------------------------
+
+type Task = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Default)]
+struct Tasks(Arc<Mutex<VecDeque<Task>>>);
+
+impl EventLoopProxy for Tasks {
+    fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(&self, task: Task) -> Result<(), slint::EventLoopError> {
+        self.0.lock().expect("the tasks").push_back(task);
+        Ok(())
+    }
+}
+
+struct Headless {
+    window: Rc<MinimalSoftwareWindow>,
+    tasks: Tasks,
+    start: Instant,
+}
+
+impl Platform for Headless {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.window.clone())
+    }
+
+    fn duration_since_start(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(self.tasks.clone()))
+    }
+}
+
+struct Desk {
+    window: AppWindow,
+    adapter: Rc<MinimalSoftwareWindow>,
+    tasks: Tasks,
+    manager: Arc<Mutex<Manager>>,
+    pixels: RefCell<Vec<slint::Rgb8Pixel>>,
+}
+
+const WIDTH: usize = 1280;
+const HEIGHT: usize = 1600;
+
+impl Desk {
+    /// The window on the catalog with the page selected; it stands on both
+    /// monitors, of which DP-1 is checked.
+    fn open(dir: &Path) -> Self {
+        let project = dir.join("library/page");
+        std::fs::create_dir_all(&project).expect("the project");
+        std::fs::write(
+            project.join("project.json"),
+            json!({"title": "Page", "type": "web", "file": "index.html"}).to_string(),
+        )
+        .expect("its description");
+        let config = dir.join("config/wallarium");
+        std::fs::create_dir_all(&config).expect("the configuration");
+        std::fs::write(
+            config.join("gui.json"),
+            json!({"version": 3, "setup_done": true, "language": "en",
+                "library_folders": [dir.join("library")]})
+            .to_string(),
+        )
+        .expect("the preferences");
+
+        let output = |name: &str| OutputStatus {
+            name: name.into(),
+            connected: true,
+            enabled: true,
+            stage: Stage::Active,
+            desired: Some(
+                serde_json::from_value(json!({"output": name, "project": project, "fps": 30}))
+                    .expect("an assignment"),
+            ),
+            ..OutputStatus::default()
+        };
+        let status = Status {
+            outputs: vec![output("DP-1"), output("DP-2")],
+            ..serde_json::from_value(json!({
+                "revision": 1,
+                "durability_unknown": false,
+                "previous_owner_unconfirmed": false,
+                "last_error": null,
+                "desktop_policy": {"mode": "off"},
+                "outputs": [],
+                "wallpapers": [],
+                "settings": {},
+                "installation": wlr_control::protocol::InstallationStatus::default(),
+            }))
+            .expect("a status")
+        };
+        let manager = Arc::new(Mutex::new(Manager {
+            status: Some(status),
+            ..Manager::default()
+        }));
+        let socket = dir.join("manager.sock");
+        let listener = UnixListener::bind(&socket).expect("the socket");
+        let shared = Arc::clone(&manager);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || serve(stream, &shared));
+            }
+        });
+
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        let tasks = Tasks::default();
+        platform::set_platform(Box::new(Headless {
+            window: adapter.clone(),
+            tasks: tasks.clone(),
+            start: Instant::now(),
+        }))
+        .expect("the platform");
+        let window = AppWindow::new().expect("the window");
+        adapter.set_size(LogicalSize::new(WIDTH as f32, HEIGHT as f32));
+        let launch = Launch {
+            page: Page::Catalog,
+            select: Some("Page".into()),
+            ..Launch::default()
+        };
+        app::App::install(
+            &window,
+            app::Options {
+                socket: Some(socket),
+                launch,
+                demo: None,
+            },
+        )
+        .expect("the controller");
+        // As `main` does for the catalog.
+        window.invoke_focus_search();
+        window.show().expect("shown");
+        adapter.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let desk = Self {
+            window,
+            adapter,
+            tasks,
+            manager,
+            pixels: RefCell::new(vec![slint::Rgb8Pixel::default(); WIDTH * HEIGHT]),
+        };
+        desk.wait("the properties can be edited", |desk| {
+            let backend = desk.backend();
+            backend.get_props().row_count() == 2
+                && backend.get_props_mode() == 0
+                && backend.get_apply_block() == 0
+        });
+        desk.settle();
+        desk
+    }
+
+    fn backend(&self) -> Backend<'_> {
+        self.window.global::<Backend>()
+    }
+
+    /// One turn of the event loop.
+    fn turn(&self) {
+        loop {
+            let task = self.tasks.0.lock().expect("the tasks").pop_front();
+            let Some(task) = task else { break };
+            task();
+        }
+        platform::update_timers_and_animations();
+        self.adapter.request_redraw();
+        self.adapter.draw_if_needed(|renderer| {
+            renderer.render(&mut self.pixels.borrow_mut(), WIDTH);
+        });
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    fn wait(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < LIMIT, "{what}");
+            self.turn();
+        }
+    }
+
+    /// Lets a request that should not come, come.
+    fn settle(&self) {
+        for _ in 0..60 {
+            self.turn();
+        }
+    }
+
+    fn press(&self, key: impl Into<SharedString>) {
+        let text = key.into();
+        self.adapter
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        self.adapter
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        self.turn();
+    }
+
+    fn type_text(&self, text: &str) {
+        for c in text.chars() {
+            self.press(c);
+        }
+    }
+
+    /// Ctrl+Enter, held for `repeats` more key events.
+    fn ctrl_enter(&self, repeats: usize) {
+        let (ctrl, enter) = (Key::Control.into(), SharedString::from(Key::Return));
+        self.adapter
+            .dispatch_event(WindowEvent::KeyPressed { text: ctrl });
+        self.hold(&enter, repeats);
+        self.adapter.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Control.into(),
+        });
+        self.turn();
+    }
+
+    fn hold(&self, key: &SharedString, repeats: usize) {
+        self.adapter
+            .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        self.turn();
+        for _ in 0..repeats {
+            self.adapter
+                .dispatch_event(WindowEvent::KeyPressRepeated { text: key.clone() });
+            // The manager answers in between, so the button is free again.
+            self.settle();
+        }
+        self.adapter
+            .dispatch_event(WindowEvent::KeyReleased { text: key.clone() });
+        self.turn();
+    }
+
+    /// Tabs to the field of the property `name` and selects what is in it.
+    fn focus_field(&self, name: &str) {
+        for _ in 0..80 {
+            self.press(Key::Tab);
+            if app::typing_in().as_deref() == Some(name) {
+                self.adapter.dispatch_event(WindowEvent::KeyPressed {
+                    text: Key::Control.into(),
+                });
+                self.press('a');
+                self.adapter.dispatch_event(WindowEvent::KeyReleased {
+                    text: Key::Control.into(),
+                });
+                return;
+            }
+        }
+        panic!("Tab does not reach the field of {name}");
+    }
+
+    fn applied(&self) -> Vec<Vec<Assignment>> {
+        let manager = self.manager.lock().expect("the manager");
+        manager
+            .requests
+            .iter()
+            .filter_map(|request| match request {
+                Request::SetAssignment { assignments, .. } => {
+                    Some(assignments.iter().cloned().collect())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The outputs and the value of each single property change.
+    fn changed(&self, name: &str) -> Vec<(Vec<String>, PropertyValue)> {
+        let manager = self.manager.lock().expect("the manager");
+        manager
+            .requests
+            .iter()
+            .filter_map(|request| match request {
+                Request::SetProperty {
+                    outputs, values, ..
+                } => Some((outputs.as_slice().to_vec(), values.get(name)?.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Runs `test` in a child with directories of its own.
+fn alone(name: &str, test: impl FnOnce(&Desk)) {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        return test(&Desk::open(Path::new(&dir)));
+    }
+    let dir = std::env::temp_dir().join(format!("wlr-gui-keys-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let at = |path: &str| -> PathBuf { dir.join(path) };
+    let output = Command::new(std::env::current_exe().expect("this test"))
+        .args([&format!("keyboard_tests::{name}"), "--exact", "--nocapture"])
+        .env(CHILD, &dir)
+        .env("HOME", at("home"))
+        .env("XDG_CONFIG_HOME", at("config"))
+        .env("XDG_CACHE_HOME", at("cache"))
+        .env("XDG_DATA_HOME", at("data"))
+        .env("XDG_RUNTIME_DIR", at("run"))
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env("LC_ALL", "C")
+        .output()
+        .expect("the child");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn text(value: &str) -> PropertyValue {
+    PropertyValue::Text(value.into())
+}
+
+#[test]
+fn ctrl_enter_applies_the_number_being_typed() {
+    alone("ctrl_enter_applies_the_number_being_typed", |desk| {
+        desk.focus_field("speed");
+        desk.type_text("42");
+        desk.ctrl_enter(0);
+        desk.wait("the wallpaper is applied", |desk| {
+            !desk.applied().is_empty()
+        });
+        desk.settle();
+        let applied = desk.applied();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].len(), 1, "only the checked monitor");
+        assert_eq!(
+            applied[0][0].properties.get("speed"),
+            Some(&PropertyValue::Number(42.0))
+        );
+        // The other monitor with this wallpaper follows, as after Enter.
+        assert_eq!(
+            desk.changed("speed"),
+            [(vec!["DP-2".to_owned()], PropertyValue::Number(42.0))]
+        );
+    });
+}
+
+#[test]
+fn ctrl_enter_applies_the_text_being_typed() {
+    alone("ctrl_enter_applies_the_text_being_typed", |desk| {
+        desk.focus_field("caption");
+        desk.type_text("new");
+        // A status that comes meanwhile does not wipe it.
+        desk.manager
+            .lock()
+            .expect("the manager")
+            .change(|assignment| assignment.fps = Some(31));
+        desk.settle();
+        desk.ctrl_enter(0);
+        desk.wait("the wallpaper is applied", |desk| {
+            !desk.applied().is_empty()
+        });
+        assert_eq!(
+            desk.applied()[0][0].properties.get("caption"),
+            Some(&text("new"))
+        );
+        // The keys go on working: the grid has the focus now.
+        desk.settle();
+        desk.ctrl_enter(0);
+        desk.wait("applied again", |desk| desk.applied().len() == 2);
+    });
+}
+
+#[test]
+fn a_field_left_without_enter_changes_nothing() {
+    alone("a_field_left_without_enter_changes_nothing", |desk| {
+        for (field, typed) in [("speed", "42"), ("caption", "new")] {
+            desk.focus_field(field);
+            desk.type_text(typed);
+            desk.press(Key::Tab);
+            desk.settle();
+        }
+        desk.ctrl_enter(0);
+        desk.wait("the wallpaper is applied", |desk| {
+            !desk.applied().is_empty()
+        });
+        assert!(desk.applied()[0][0].properties.is_empty());
+        assert!(desk.changed("speed").is_empty() && desk.changed("caption").is_empty());
+    });
+}
+
+#[test]
+fn enter_accepts_the_value_and_ctrl_enter_works_after_it() {
+    alone(
+        "enter_accepts_the_value_and_ctrl_enter_works_after_it",
+        |desk| {
+            desk.focus_field("speed");
+            desk.type_text("7");
+            desk.press(Key::Return);
+            desk.wait("the value is set", |desk| desk.changed("speed").len() == 1);
+            desk.settle();
+            assert!(desk.applied().is_empty(), "Enter alone applies nothing");
+            desk.ctrl_enter(0);
+            desk.wait("applied", |desk| desk.applied().len() == 1);
+            assert_eq!(
+                desk.applied()[0][0].properties.get("speed"),
+                Some(&PropertyValue::Number(7.0))
+            );
+        },
+    );
+}
+
+#[test]
+fn a_held_key_applies_once() {
+    alone("a_held_key_applies_once", |desk| {
+        desk.ctrl_enter(5);
+        desk.settle();
+        assert_eq!(desk.applied().len(), 1, "Ctrl+Enter");
+        // From the search field into the grid, on the selected card.
+        desk.press(Key::Return);
+        desk.settle();
+        assert_eq!(desk.applied().len(), 1);
+        desk.hold(&Key::Return.into(), 5);
+        desk.settle();
+        assert_eq!(desk.applied().len(), 2, "Enter in the grid");
+    });
+}
+
+#[test]
+fn ctrl_enter_works_after_another_page() {
+    alone("ctrl_enter_works_after_another_page", |desk| {
+        for page in [1, 0] {
+            desk.backend().set_page(page);
+            desk.backend().invoke_page_changed(page);
+            desk.settle();
+        }
+        desk.ctrl_enter(0);
+        desk.wait("applied", |desk| desk.applied().len() == 1);
+    });
+}

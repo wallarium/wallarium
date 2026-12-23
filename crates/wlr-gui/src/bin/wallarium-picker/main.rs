@@ -7,6 +7,8 @@
 
 mod app;
 mod frame_stats;
+#[cfg(all(test, target_os = "linux"))]
+mod keyboard_tests;
 mod media;
 mod opening_size;
 mod raise;

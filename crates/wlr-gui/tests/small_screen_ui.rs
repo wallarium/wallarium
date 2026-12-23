@@ -98,16 +98,3 @@ fn the_monitor_actions_wrap_when_large_text_needs_the_room() {
         assert!(row.contains(action), "{action}");
     }
 }
-
-#[test]
-fn ctrl_enter_applies_before_the_focused_control_sees_enter() {
-    let catalog = read("ui/catalog.slint");
-    let page = block(&catalog, "export component CatalogPage");
-    // The scope holds the whole page: the grid and the wallpaper panel.
-    let scope = block(page, "\n    FocusScope");
-    assert!(scope.contains("keys := FocusScope") && scope.contains("DetailsPanel"));
-    let capture = block(scope, "capture-key-pressed(event) =>");
-    assert!(capture.contains("event.text == Key.Return && event.modifiers.control"));
-    assert!(capture.contains("if Backend.apply-block == 0 { Backend.apply(); }"));
-    assert!(read("ui/details.slint").contains("Ctrl+Enter applies."));
-}

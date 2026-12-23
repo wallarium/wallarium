@@ -396,9 +396,13 @@ component PropEditor inherits HorizontalLayout {
                         Backend.prop-number(prop.name, t);
                         number.text = displayed-value;
                     }
+                    edited(t) => { Backend.prop-edited(prop.name, t); }
                     changed has-focus => {
-                        if !self.has-focus {
+                        if self.has-focus {
+                            Backend.prop-edit-begin(prop.name);
+                        } else {
                             self.text = displayed-value;
+                            Backend.prop-edit-end(prop.name);
                         }
                     }
                 }
@@ -468,6 +472,15 @@ component PropEditor inherits HorizontalLayout {
                 enabled: root.editable;
                 text: prop.text;
                 accepted(t) => { Backend.prop-text(prop.name, t); }
+                edited(t) => { Backend.prop-edited(prop.name, t); }
+                changed has-focus => {
+                    if self.has-focus {
+                        Backend.prop-edit-begin(prop.name);
+                    } else {
+                        self.text = prop.text;
+                        Backend.prop-edit-end(prop.name);
+                    }
+                }
             }
         }
         if prop.kind == 6: VerticalLayout {
