@@ -861,6 +861,14 @@ fn append_counting_gpu_exits(diagnostics: &mut Vec<u8>, bytes: &[u8]) -> usize {
         .count()
 }
 
+/// The last thing Chromium said about its GPU process.
+fn last_gpu_process_line(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let line = text.lines().rfind(|line| line.contains("GPU process"));
+    let message = line.map(|line| line.split_once("] ").map_or(line, |(_, message)| message));
+    message.unwrap_or("no message").chars().take(200).collect()
+}
+
 fn first_paint_stderr_tail(raw: &[u8]) -> String {
     // Leave room for the presenter and renderer prefixes in the manager's
     // 1024-byte rejection message, including any expansion from escaping.
@@ -2620,15 +2628,17 @@ impl Instance {
         self.gpu_worker.is_some()
             && (self.supervisor.frame_path_failed() || self.crashed_before_paint())
     }
+    /// Chromium said its GPU process ended, then crashed itself. A crash without that
+    /// is not about the frame path, and the same browser is started again.
     fn crashed_before_paint(&self) -> bool {
-        self.first_paint.is_none() && self.supervisor.crashed()
+        self.first_paint.is_none() && self.gpu_exits > 0 && self.supervisor.crashed()
     }
     fn gpu_exit_error(&self) -> WebError {
         match &self.gpu_fault {
             Some(fault) => cef_gpu_frames::failure(fault),
             None if self.crashed_before_paint() => cef_gpu_frames::failure(format_args!(
-                "the browser crashed before its first paint; stderr_tail=\"{}\"",
-                first_paint_stderr_tail(&self.diagnostics)
+                "the browser crashed before its first paint: {}",
+                last_gpu_process_line(&self.diagnostics)
             )),
             None => cef_gpu_frames::exit_failure(),
         }
@@ -3201,6 +3211,8 @@ impl Instance {
             if self.deadline.is_some_and(|deadline| observed >= deadline) {
                 return Err(WebError::Limit("CEF session deadline exceeded"));
             }
+            // The process is gone, so its stderr is complete: read why it ended.
+            let _ = self.drain_errors();
             let gpu_exit = self.frame_path_failed();
             let reason = if self.renderer_terminated.is_some() && self.supervisor.exited_cleanly() {
                 Some(CefRecoveryReason::RendererTerminated)

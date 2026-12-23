@@ -2061,10 +2061,12 @@ fn status_hangup_with_queued_final_starts_a_window_after_the_startup_budget() {
 }
 
 /// Chromium traps when no GPU process starts. Before the first paint that ends the
-/// DMA-BUF path; later the same browser is started again.
+/// DMA-BUF path; later, or without a word about the GPU process, the same browser is
+/// started again.
 #[test]
 fn a_browser_crash_before_the_first_paint_falls_back_to_shared_memory() {
-    for painted in [false, true] {
+    for (painted, gpu_exits) in [(false, 1), (false, 0), (true, 1)] {
+        let falls_back = !painted && gpu_exits > 0;
         let runtime = Runtime::new();
         let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
         resource_counters(&mut owner, false);
@@ -2078,7 +2080,10 @@ fn a_browser_crash_before_the_first_paint_falls_back_to_shared_memory() {
             .write_all(&child_exit_final(pid, 133, 1).encode())
             .unwrap();
         rustix::net::shutdown(&status, rustix::net::Shutdown::Write).unwrap();
-        owner.instance.diagnostics = b"GPU process isn't usable. Goodbye.\n".to_vec();
+        owner.instance.diagnostics =
+            b"[2:2:FATAL:a.cc:385] GPU process isn't usable. Goodbye.\n\nWLR_CAPS_STOP1 {}\n"
+                .to_vec();
+        owner.instance.gpu_exits = gpu_exits;
         owner.instance.first_paint = painted.then(Instant::now);
 
         let error = loop {
@@ -2091,14 +2096,16 @@ fn a_browser_crash_before_the_first_paint_falls_back_to_shared_memory() {
             Some(CefRecoveryReason::ProcessExited)
         );
         assert_eq!(
-            cef_gpu_frames::failure_reason(&error).is_some_and(|reason| reason.contains("Goodbye")),
-            !painted,
+            cef_gpu_frames::failure_reason(&error),
+            falls_back.then_some(
+                "the browser crashed before its first paint: GPU process isn't usable. Goodbye."
+            ),
             "{error}"
         );
         owner
             .instance
             .note_frame_path_failure(&mut owner.views, &error);
-        assert_eq!(config.gpu_frames.sink(true).is_none(), !painted);
+        assert_eq!(config.gpu_frames.sink(true).is_none(), falls_back);
         owner.stop().unwrap();
     }
 }
