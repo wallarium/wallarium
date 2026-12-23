@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Questions and ideas
+    url: https://github.com/wallarium/wallarium/discussions
+    about: Ask how something works, share an idea or tell us how Wallarium runs on your desktop.
   - name: Troubleshooting guide
     url: https://github.com/wallarium/wallarium/blob/main/docs/user/troubleshooting.md
     about: Common problems and how to fix them, before you open an issue.

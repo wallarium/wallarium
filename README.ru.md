@@ -76,7 +76,7 @@ Wallarium — движок живых обоев на Rust поверх wgpu (Vu
 Mesa, но не проверялась.
 
 Если вы запустили Wallarium там, где в таблице «виртуальная машина» или «не проверялись»,
-[расскажите, как прошло](https://github.com/wallarium/wallarium/issues), хорошо или плохо.
+[расскажите, как прошло](https://github.com/wallarium/wallarium/discussions), хорошо или плохо.
 
 ## Галерея
 

@@ -74,7 +74,7 @@ GNOME, or the Wallarium wallpaper type is chosen on Plasma, the wallpaper does n
 video decoding works) are checked on real hardware. AMD should work through Mesa and has not been tested.
 
 If you run Wallarium on something marked "virtual machine" or "not tested",
-[tell us how it went](https://github.com/wallarium/wallarium/issues), good or bad.
+[tell us how it went](https://github.com/wallarium/wallarium/discussions), good or bad.
 
 ## Gallery
 
