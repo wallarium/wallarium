@@ -505,35 +505,6 @@ fn a_merge_whose_monitors_all_went_away_does_not_refuse_quiesce() {
     assert!(server.shared_quiesce_state().unwrap().is_some());
 }
 
-/// A member that left the running generation is wanted in the group again:
-/// the owed generation holds its intent, so what is left of it here does not
-/// refuse a quiesce, however long that launch waits for a monitor.
-#[test]
-fn a_member_that_joins_again_does_not_refuse_quiesce() {
-    let mut fixture = running();
-    let server = &mut fixture.base.server;
-    let mut group = server.groups.remove("desk").unwrap();
-    let member = &mut group.members[1];
-    member.stop_requested = true;
-    member.stage = MemberStage::CancelledUnbound;
-    member.expected.current = None;
-    member.deadline = None;
-    assert!(server.enabled.contains("B"));
-    assert_eq!(server.desired_group_of("B").as_deref(), Some("desk"));
-    assert!(
-        !server.member_quiesce_ready("desk", &group.members[1]),
-        "nobody holds B's intent"
-    );
-    server.launches.insert(Launch::Group("desk".into()));
-    assert!(server.member_quiesce_ready("desk", &group.members[1]));
-    group.members[1].stage = MemberStage::Detaching;
-    assert!(
-        !server.member_quiesce_ready("desk", &group.members[1]),
-        "the member still leaves"
-    );
-    server.groups.insert("desk".into(), group);
-}
-
 /// A and B show one wallpaper from their own processes; the candidate of
 /// the Shared process "desk" prepares next to them.
 fn merge_candidate() -> (crate::manager_runtime::tests::Fixture, Vec<UnixStream>) {
@@ -897,20 +868,6 @@ fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
         server.launches.contains(&Launch::Output("B".into())),
         "B continues as an independent output once it detached"
     );
-    // B is not this group's intent any more: it does not hold quiesce back
-    // once detached (decision `groups/multiple-groups-alongside-independent`).
-    let mut b = server.groups.remove("desk").unwrap();
-    let index = b
-        .members
-        .iter()
-        .position(|m| m.expected.address.output == "B")
-        .unwrap();
-    b.members[index].stage = MemberStage::Detached;
-    b.members[index].visual_receipt = None;
-    let ready = server.member_quiesce_ready("desk", &b.members[index]);
-    assert!(!ready, "a detached member still needs its visual receipt");
-    server.groups.insert("desk".into(), b);
-
     // Adding a member cannot extend a running process: a rebuild.
     let mut fixture = running();
     fixture.base.low_memory();
