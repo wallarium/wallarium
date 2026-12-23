@@ -2,6 +2,16 @@
 use crate::{CefViewId, WebError};
 use std::time::{Duration, Instant};
 
+/// How long a page may take to become ready for a pause, and again to finish a
+/// pause or a resume. A busy machine is no reason to give the page up sooner than
+/// a new browser would show its first picture.
+pub(crate) const PAGE_BUDGET: Duration = crate::CEF_FIRST_PAINT_BUDGET;
+/// The host waits for the helper's own verdict: both waits of the page and the
+/// way there and back.
+pub(crate) const ACK_BUDGET: Duration = PAGE_BUDGET
+    .saturating_mul(2)
+    .saturating_add(Duration::from_secs(5));
+
 /// Requested lifecycle of one isolated CEF browser, never a global engine switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CefBrowserActivity {
@@ -88,9 +98,10 @@ impl Host {
         view: CefViewId,
         now: Instant,
     ) -> Result<Option<[u8; CONTROL_BYTES]>, WebError> {
-        if self.inflight.is_some_and(|(_, _, sent)| {
-            now.saturating_duration_since(sent) >= Duration::from_secs(5)
-        }) {
+        if self
+            .inflight
+            .is_some_and(|(_, _, sent)| now.saturating_duration_since(sent) >= ACK_BUDGET)
+        {
             return Err(WebError::Limit(
                 "browser activity applied acknowledgement timeout",
             ));
@@ -218,7 +229,7 @@ mod tests {
         timeout.pending_control(CefViewId::FIRST, now).unwrap();
         assert!(
             timeout
-                .pending_control(CefViewId::FIRST, now + Duration::from_secs(5))
+                .pending_control(CefViewId::FIRST, now + ACK_BUDGET)
                 .is_err()
         );
         assert_eq!(timeout.status(), CefBrowserActivityStatus::Pausing);

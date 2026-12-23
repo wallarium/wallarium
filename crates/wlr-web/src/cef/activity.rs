@@ -4,7 +4,7 @@ use super::activity_ipc::{Proof, Ticket};
 use crate::WebError;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-const BUDGET: Duration = Duration::from_secs(3);
+const BUDGET: Duration = crate::cef_activity::PAGE_BUDGET;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,

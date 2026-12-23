@@ -529,9 +529,10 @@ struct View {
     navigation: Mutex<Navigation>,
     document_response: Mutex<Option<crate::cef_http::DocumentResponse>>,
     closed: AtomicBool,
-    /// The first `cef_termination_status_t` CEF reported for this view's renderer
-    /// outside a stop; the turn reports it and stops the instance.
-    renderer_terminated: OnceLock<cef_termination_status_t>,
+    /// Why this view's renderer is of no more use, found first outside a stop
+    /// (`None`: CEF gave a number it does not define); the turn reports it and stops
+    /// the instance.
+    renderer_terminated: OnceLock<Option<cef_ipc::RendererTermination>>,
     /// The page lost its WebGL context and does not restore it; not reported yet.
     graphics_lost: AtomicBool,
     pool: Mutex<Pool>,
@@ -1284,7 +1285,9 @@ unsafe extern "C" fn render_process_terminated(
         let view = &unsafe { &*this.cast::<Object<cef_request_handler_t>>() }.view;
         if !view.process.stopping.load(Ordering::Acquire) {
             // A later termination of the same view finds the first one kept.
-            let _ = view.renderer_terminated.set(status);
+            let _ = view
+                .renderer_terminated
+                .set(cef_ipc::RendererTermination::from_cef(status));
         }
     });
 }
@@ -3422,8 +3425,9 @@ impl Views {
             .chain(self.closing.iter().map(|closing| &closing.view))
             .find_map(|open| {
                 let view = &open.page.view;
-                let status = *view.renderer_terminated.get()?;
-                let termination = cef_ipc::RendererTermination::from_code(u64::from(status))
+                let termination = view
+                    .renderer_terminated
+                    .get()?
                     .ok_or(WebError::Limit("unknown CEF renderer termination"));
                 Some(termination.map(|termination| {
                     diagnostic(format_args!(
@@ -3883,7 +3887,7 @@ fn send_activity_command(view: &View, message: &str) -> bool {
     });
     sent
 }
-const ACTIVITY_QUIESCENCE_BUDGET: Duration = Duration::from_secs(3);
+const ACTIVITY_QUIESCENCE_BUDGET: Duration = crate::cef_activity::PAGE_BUDGET;
 
 struct PendingActivity {
     serial: u64,
@@ -5190,8 +5194,14 @@ impl ViewLoop {
         if !view.process.stopping.load(Ordering::Acquire)
             && let Err(error) =
                 tick_activity(api, view, &mut self.activity_input, self.initial_ready)
+            && view
+                .renderer_terminated
+                .set(Some(cef_ipc::RendererTermination::ActivityFailed))
+                .is_ok()
         {
-            fault.replace(error);
+            // The page is stuck or changed under the pause: the next turn hands the
+            // instance over to recovery (decision `web/late-activity-is-waited-for`).
+            diagnostic(format_args!("{error} view={}", view.id.get()));
         }
         if self.activity_reply.is_none() && !view.process.stopping.load(Ordering::Acquire) {
             let done = view
@@ -8111,7 +8121,7 @@ mod tests {
             paused: true,
             received,
         };
-        let ready = received + Duration::from_secs(6);
+        let ready = received + ACTIVITY_QUIESCENCE_BUDGET * 2;
         assert!(
             !pause
                 .can_dispatch(None, ready - Duration::from_millis(1), || {
@@ -8130,7 +8140,7 @@ mod tests {
             paused: true,
             received,
         };
-        let ready = received + Duration::from_secs(6);
+        let ready = received + ACTIVITY_QUIESCENCE_BUDGET * 2;
         let deadline = ready + ACTIVITY_QUIESCENCE_BUDGET;
         assert!(
             !pause
@@ -8353,14 +8363,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                cef_ipc::RendererTermination::from_code(u64::from(status)),
+                cef_ipc::RendererTermination::from_cef(status),
                 Some(termination)
             );
         }
         assert_eq!(
-            cef_ipc::RendererTermination::from_code(u64::from(
-                cef_termination_status_t_TS_NUM_VALUES
-            )),
+            cef_ipc::RendererTermination::from_cef(cef_termination_status_t_TS_NUM_VALUES),
             None
         );
 
@@ -8383,7 +8391,7 @@ mod tests {
         terminate(&view, cef_termination_status_t_TS_PROCESS_CRASHED);
         assert_eq!(
             view.renderer_terminated.get(),
-            Some(&cef_termination_status_t_TS_PROCESS_WAS_KILLED),
+            Some(&Some(cef_ipc::RendererTermination::Killed)),
             "the first report stands"
         );
         let stopping = state();
