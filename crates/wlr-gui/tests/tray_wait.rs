@@ -124,7 +124,12 @@ fn a_waiting_tray_registers_with_a_late_panel_and_again_after_its_restart() {
     let bus = Bus::start("late");
     let (linked, settled) = mpsc::channel();
     let manager = bus.manager_socket();
-    thread::spawn(move || linked.send(manager.accept().map(drop)));
+    // The first refusal gives the icon its state; the next attempt comes
+    // later, when the icon is up.
+    thread::spawn(move || {
+        let refused = manager.accept().and_then(|_| manager.accept());
+        linked.send(refused.map(drop))
+    });
     let observer = bus.connect();
     let mut connections = DBusProxy::new(&observer)
         .and_then(|proxy| proxy.receive_name_owner_changed())
@@ -143,18 +148,33 @@ fn a_waiting_tray_registers_with_a_late_panel_and_again_after_its_restart() {
     let first = registered
         .recv_timeout(LIMIT)
         .expect("the tray registers with the late panel");
-    // The tray turns to the manager only once its icon is up.
+    // Only now does ksni surely watch the panel's name.
     settled
         .recv_timeout(LIMIT)
         .expect("the tray keeps its icon while the panel has no host yet")
         .expect("manager socket accepts");
     panel.close().expect("the panel quits");
 
-    let _panel = bus.panel(&items);
+    let panel = bus.panel(&items);
     let again = registered
         .recv_timeout(LIMIT)
         .expect("the tray registers with the restarted panel");
     assert_eq!(first, again);
+
+    // The panel can show items only now and may have missed the registration.
+    panel
+        .emit_signal(
+            None::<zbus::names::BusName>,
+            "/StatusNotifierWatcher",
+            WATCHER,
+            "StatusNotifierHostRegistered",
+            &(),
+        )
+        .expect("the panel announces its host");
+    for repeat in ["at once", "a second later"] {
+        let missed = registered.recv_timeout(LIMIT);
+        assert_eq!(missed.as_ref(), Ok(&first), "{repeat}");
+    }
 }
 
 #[test]

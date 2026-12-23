@@ -4,6 +4,7 @@
 //! ([`Text`]) and go through [`tr!`](crate::tr) with the window's catalogue.
 
 pub mod menu;
+pub mod repeat;
 
 use wlr_control::protocol::{Stage, Status};
 

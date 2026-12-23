@@ -117,11 +117,70 @@ pub fn wait_for_watcher(limit: Duration) -> Result<bool, zbus::Error> {
     linux::wait_for_owner(WATCHER, limit)
 }
 
+/// Registers this process's tray item again with a panel that has just
+/// become able to show items (decision `gui/tray-repeats-changes`).
+///
+/// A panel can own [`WATCHER`] before anything in it shows items, and Waybar
+/// loses an item registered in between: its host lists the registered items,
+/// then announces itself and only after that listens for new ones. The
+/// announcement (`StatusNotifierHostRegistered`) is the sign to register
+/// again. A panel that already shows the item ignores a repetition.
+#[cfg(target_os = "linux")]
+pub use linux::Registration;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{sync::mpsc, time::Duration};
 
-    use zbus::{blocking::Connection, blocking::fdo::DBusProxy, names::BusName};
+    use zbus::{
+        blocking::{Connection, Proxy, fdo::DBusProxy},
+        names::BusName,
+        proxy::CacheProperties,
+    };
+
+    use super::WATCHER;
+
+    /// See [`super::Registration`].
+    pub struct Registration {
+        watcher: Proxy<'static>,
+        item: String,
+    }
+
+    impl Registration {
+        /// Watches for hosts of the item with bus name `item`; `on_host` runs
+        /// on a thread of its own for each. One sign per host announced from
+        /// now on; `item` need not exist yet.
+        ///
+        /// # Errors
+        /// The session bus is unreachable or refuses the subscription.
+        pub fn watch(
+            item: String,
+            on_host: impl Fn() + Send + 'static,
+        ) -> Result<Self, zbus::Error> {
+            let connection = Connection::session()?;
+            // Built without asking the panel anything: it may not run yet.
+            let watcher: Proxy = zbus::blocking::proxy::Builder::new(&connection)
+                .destination(WATCHER)?
+                .path("/StatusNotifierWatcher")?
+                .interface(WATCHER)?
+                .cache_properties(CacheProperties::No)
+                .build()?;
+            let hosts = watcher.receive_signal("StatusNotifierHostRegistered")?;
+            std::thread::Builder::new()
+                .name("tray-hosts".into())
+                .spawn(move || hosts.for_each(|_| on_host()))?;
+            Ok(Self { watcher, item })
+        }
+
+        /// Registers the item once more. Does not wait for the panel.
+        ///
+        /// # Errors
+        /// The session bus is unreachable.
+        pub fn again(&self) -> Result<(), zbus::Error> {
+            self.watcher
+                .call_noreply("RegisterStatusNotifierItem", &self.item.as_str())
+        }
+    }
 
     pub fn name_has_owner(name: &str) -> Result<bool, zbus::Error> {
         let connection = Connection::session()?;
