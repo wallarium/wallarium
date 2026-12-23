@@ -5683,6 +5683,15 @@ fn route_control(
                     Err(error) => reject(error, fault),
                 }
             }
+            Addressed::Instance(InstanceControl::RestartGpu) => {
+                let step = instance_control(control_bytes, cef_ipc::restart_gpu(), fault);
+                if matches!(step, ControlStep::Next(_))
+                    && let Some(page) = views.pages().next()
+                {
+                    restart_gpu_process(&page.view);
+                }
+                step
+            }
             Addressed::Instance(InstanceControl::FrameRate) => {
                 match cef_ipc::requested_frame_rate(control_bytes) {
                     Ok(None) => ControlStep::Wait,
@@ -6187,6 +6196,23 @@ fn receive_pointer(
         result = unsafe { super::pointer::dispatch(host, action) };
     });
     result
+}
+
+/// Asks Chromium, through the browser of `view`, for another GPU process: it ends the
+/// one that runs, which every view of the instance draws with.
+fn restart_gpu_process(view: &View) {
+    let id = view
+        .readiness
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .reserve_id();
+    let sent = id.is_some_and(|id| {
+        send_activity_command(
+            view,
+            &format!("{{\"id\":{id},\"method\":\"Browser.crashGpuProcess\"}}"),
+        )
+    });
+    diagnostic(format_args!("CEF GPU process restart sent={sent}"));
 }
 
 /// Sets the paint rate of the instance on the browser of `view`, if it exists.

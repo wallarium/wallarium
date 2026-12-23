@@ -10,7 +10,7 @@ use std::{
 use crate::{CefViewId, WebError};
 
 pub(crate) const HEADER_BYTES: usize = 64;
-/// `WLHB` and `WLST`: signature, version 1, zeros. They address the instance.
+/// `WLHB`, `WLGR` and `WLST`: signature, version 1, zeros. They address the instance.
 pub(crate) const INSTANCE_CONTROL_BYTES: usize = 24;
 /// `WLVP`: signature, view, CSS extent, generation, version, scale, zero.
 pub(crate) const VIEWPORT_BYTES: usize = 36;
@@ -577,6 +577,8 @@ pub(crate) enum InstanceControl {
     SoundView,
     /// `WLFR`: every view paints at most this often from now on.
     FrameRate,
+    /// `WLGR`: Chromium starts another GPU process.
+    RestartGpu,
 }
 
 #[cfg(target_os = "linux")]
@@ -618,6 +620,7 @@ pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
         b"WLVX" => return Ok(Some(Route::Instance(InstanceControl::CloseView))),
         b"WLSV" => return Ok(Some(Route::Instance(InstanceControl::SoundView))),
         b"WLFR" => return Ok(Some(Route::Instance(InstanceControl::FrameRate))),
+        b"WLGR" => return Ok(Some(Route::Instance(InstanceControl::RestartGpu))),
         b"WLVP" => ViewControl::Viewport,
         b"WLBA" => ViewControl::Activity,
         b"WLPT" => ViewControl::Pointer,
@@ -1021,6 +1024,11 @@ fn instance_control(magic: &[u8; 4]) -> [u8; INSTANCE_CONTROL_BYTES] {
 /// `WLHB`: the host is alive.
 pub(crate) fn heartbeat() -> [u8; INSTANCE_CONTROL_BYTES] {
     instance_control(b"WLHB")
+}
+
+/// `WLGR`: give back what the GPU process gathered by starting another.
+pub(crate) fn restart_gpu() -> [u8; INSTANCE_CONTROL_BYTES] {
+    instance_control(b"WLGR")
 }
 
 /// `WLST`: stop the instance and every view in it.

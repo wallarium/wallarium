@@ -608,6 +608,7 @@ struct Instance {
     /// Ends of the browser's GPU process so far.
     gpu_exits: u32,
     graphics_loss: GraphicsLoss,
+    wear: crate::cef_wear::Wear,
     /// The view whose renderer ended, as the helper reported it.
     renderer_terminated: Option<(crate::CefViewId, cef_ipc::RendererTermination)>,
     epoch: u64,
@@ -1173,6 +1174,7 @@ impl CefInstance {
                 gpu_fault: None,
                 gpu_exits: 0,
                 graphics_loss: GraphicsLoss::default(),
+                wear: crate::cef_wear::Wear::default(),
                 renderer_terminated: None,
                 epoch,
                 terminal: None,
@@ -1775,6 +1777,36 @@ impl CefInstance {
     /// frame path also updates the recipe so recreation starts with CPU frames.
     pub fn recovery_reason(&self) -> Option<CefRecoveryReason> {
         self.instance.recovery_reason()
+    }
+    /// Watches what the browser gathers over hours: Chromium keeps a little memory and
+    /// a few descriptors with the frames it paints, and at the limit the kernel would
+    /// kill it. A browser that grew into most of its room is told to start another GPU
+    /// process, sooner while `hidden`. True when that did not help and only a new
+    /// browser gives the growth back.
+    ///
+    /// # Errors
+    /// An unreadable scope or a failed control write.
+    pub fn relieve(&mut self, hidden: bool, now: Instant) -> Result<bool, WebError> {
+        use crate::cef_wear::Relief;
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || !self.instance.wear.due(self.views.open.len(), now)
+        {
+            return Ok(false);
+        }
+        let level = self.instance.scope_level()?;
+        match self.instance.wear.observe(level, hidden, now) {
+            None => Ok(false),
+            Some(Relief::NewBrowser) => Ok(true),
+            Some(Relief::RestartGpu) => {
+                self.instance.retain_diagnostic(&format!(
+                    "host: the browser grew to {level:?}; restarting its GPU process\n"
+                ));
+                self.instance.priority.restart_gpu();
+                self.instance.flush_priority(&mut self.views)?; // false means retained, not lost.
+                Ok(false)
+            }
+        }
     }
     /// The end of the GPU process took the page's WebGL context, and the page does not
     /// restore it: the browser lives, the wallpaper does not. Only a new browser draws
@@ -2478,6 +2510,21 @@ impl Instance {
         match (&self.child, self.scope()) {
             (Some(child), Some(unit)) => {
                 crate::cef_contained::systemd_scope_usage(child.id(), unit)
+            }
+            _ => Err(WebError::IsolationUnavailable(
+                "no owned browser scope to read".into(),
+            )),
+        }
+    }
+    /// What the owned scope holds of its limits.
+    fn scope_level(&self) -> Result<crate::cef_wear::Level, WebError> {
+        let memory_max = self.scope_budget.memory_max();
+        if let Some(scope) = self.contained_scope() {
+            return scope.level(memory_max);
+        }
+        match (&self.child, self.scope()) {
+            (Some(child), Some(unit)) => {
+                crate::cef_contained::systemd_scope_level(child.id(), unit, memory_max)
             }
             _ => Err(WebError::IsolationUnavailable(
                 "no owned browser scope to read".into(),
@@ -5327,6 +5374,7 @@ impl CefInstance {
                 gpu_fault: None,
                 gpu_exits: 0,
                 graphics_loss: GraphicsLoss::default(),
+                wear: crate::cef_wear::Wear::default(),
                 renderer_terminated: None,
                 epoch: 0,
                 terminal: Some("retained owner".to_owned()),

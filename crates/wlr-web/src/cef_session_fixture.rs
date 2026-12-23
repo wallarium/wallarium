@@ -165,9 +165,9 @@ fn next_control(control: &[u8]) -> Result<Option<(Route, usize)>, WebError> {
         return Ok(None);
     };
     let bytes = match route {
-        Route::Instance(InstanceControl::Heartbeat | InstanceControl::Stop) => {
-            Some(cef_ipc::INSTANCE_CONTROL_BYTES)
-        }
+        Route::Instance(
+            InstanceControl::Heartbeat | InstanceControl::Stop | InstanceControl::RestartGpu,
+        ) => Some(cef_ipc::INSTANCE_CONTROL_BYTES),
         Route::Instance(InstanceControl::Spectrum) => Some(crate::audio::SPECTRUM_CONTROL_BYTES),
         Route::Instance(InstanceControl::CreateView) => Some(cef_ipc::CREATE_VIEW_BYTES),
         Route::Instance(InstanceControl::CloseView) => Some(cef_ipc::CLOSE_VIEW_BYTES),

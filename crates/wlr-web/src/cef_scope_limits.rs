@@ -146,6 +146,11 @@ impl Budget {
         Ok((next != self.applied).then_some(next))
     }
 
+    /// The `memory.max` written to the scope.
+    pub(crate) fn memory_max(&self) -> u64 {
+        self.applied.memory_max
+    }
+
     /// `limits` are written to the scope.
     pub(crate) fn applied(&mut self, limits: ScopeLimits) {
         self.applied = limits;

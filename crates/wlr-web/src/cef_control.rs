@@ -46,13 +46,14 @@ struct ViewSlots {
 /// Unsent lifecycle commands (each view is created and closed at most once, its
 /// close preceded by at most one `WLSV`, and at most [`MAX_VIEWS`] views hold
 /// places, so at most [`LIFECYCLE_COMMANDS`] wait), the slots of each open view and
-/// the instance's spectrum state and paint rate.
+/// the instance's spectrum state, paint rate and wish for another GPU process.
 #[derive(Debug)]
 pub(crate) struct Priority {
     lifecycle: VecDeque<Lifecycle>,
     views: Vec<ViewSlots>,
     spectrum: Option<[u8; SPECTRUM_CONTROL_BYTES]>,
     frame_rate: Option<[u8; FRAME_RATE_BYTES]>,
+    restart_gpu: bool,
 }
 impl Default for Priority {
     fn default() -> Self {
@@ -61,6 +62,7 @@ impl Default for Priority {
             views: Vec::with_capacity(MAX_VIEWS),
             spectrum: None,
             frame_rate: None,
+            restart_gpu: false,
         }
     }
 }
@@ -115,6 +117,9 @@ impl Priority {
     pub fn frame_rate(&mut self, message: [u8; FRAME_RATE_BYTES]) {
         self.frame_rate = Some(message);
     }
+    pub fn restart_gpu(&mut self) {
+        self.restart_gpu = true;
+    }
     fn slots(&mut self, view: CefViewId) -> Result<&mut ViewSlots, WebError> {
         let at = match self.views.iter().position(|slots| slots.view == view) {
             Some(at) => at,
@@ -142,6 +147,7 @@ impl Priority {
                 .any(|slots| slots.activity.is_some() || slots.viewport.is_some())
             || self.spectrum.is_some()
             || self.frame_rate.is_some()
+            || self.restart_gpu
     }
     /// False retains exact required controls after kernel backpressure/signals.
     /// A sample/property packet must not overtake these pending state controls,
@@ -178,6 +184,12 @@ impl Priority {
                 return Ok(false);
             }
             self.frame_rate = None;
+        }
+        if self.restart_gpu {
+            if !atomic(pipe, &crate::cef_ipc::restart_gpu())? {
+                return Ok(false);
+            }
+            self.restart_gpu = false;
         }
         Ok(true)
     }
@@ -377,10 +389,16 @@ mod tests {
         controls.frame_rate(crate::cef_ipc::frame_rate(180));
         controls.frame_rate(crate::cef_ipc::frame_rate(60));
         controls.create(create).unwrap();
+        controls.restart_gpu();
         assert!(controls.pending());
         assert!(controls.flush(&mut writer).unwrap());
         assert!(!controls.pending());
-        let expected = [&create[..], &crate::cef_ipc::frame_rate(60)].concat();
+        let expected = [
+            &create[..],
+            &crate::cef_ipc::frame_rate(60),
+            &crate::cef_ipc::restart_gpu(),
+        ]
+        .concat();
         assert_eq!(read_all(&mut reader), expected);
     }
 

@@ -1533,6 +1533,14 @@ impl WebPlayback {
             eprintln!("web: {reason}; starting the browser again");
             self.recreate_browser(reason)?;
         }
+        if !self.recovery_requested
+            && let Some(session) = &mut self.session
+            && session.relieve(self.desktop.paused, Instant::now())?
+        {
+            let reason = "the browser gathered too much memory over a long run";
+            eprintln!("web: {reason}; starting it again");
+            self.recreate_browser(reason)?;
+        }
         if self.recovery_requested && self.service_recovery(RelaunchPolicy::RetryWithBackoff)? {
             return Ok(());
         }
