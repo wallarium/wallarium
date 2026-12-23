@@ -564,43 +564,40 @@ component FirstStep inherits VerticalLayout {
             clicked => { Onboarding.choose-pick(i); }
         }
     }
-}
-
-// Sets the chosen first wallpaper; pinned under the scrolled step.
-component PickActions inherits VerticalLayout {
-    padding: 14px;
-    padding-left: 24px;
-    padding-right: 24px;
-    spacing: 12px;
-    if Backend.link-state == 1 && Onboarding.picks.length > 0: HorizontalLayout {
-        spacing: 12px;
-        apply-pick := Button {
-            property <string> idle-label: @tr("Set on {}", Onboarding.output);
-            property <string> busy-label: @tr("Setting…");
-            text: Onboarding.apply-block == 4 ? apply-pick.busy-label : apply-pick.idle-label;
-            alt-text: Onboarding.apply-block == 4 ? apply-pick.idle-label : apply-pick.busy-label;
-            variant: 0;
-            has-icon: true;
-            icon: @image-url("icons/play.svg");
-            enabled: Onboarding.apply-block == 0 && Backend.apply-block != 6;
-            clicked => { Onboarding.apply-pick(); }
-        }
-        Text {
-            text: Backend.apply-block == 6 ? @tr("Waiting for monitor status…")
-                : Onboarding.apply-block == 2 ? @tr("Choose a monitor on the previous step.")
-                : Onboarding.apply-block == 3 ? @tr("Choose a wallpaper.")
-                : "";
-            color: Theme.muted;
-            font-size: Theme.font-s;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            wrap: word-wrap;
-        }
-    }
     if Onboarding.applied != "": Callout {
         tone: 1;
         title: @tr("Wallpaper set: {}", Onboarding.applied);
         text: @tr("Change it, its properties and monitor settings any time in the catalog and on the “Monitors” page.");
+    }
+}
+
+// Sets the chosen first wallpaper; pinned under the scrolled step.
+component PickActions inherits HorizontalLayout {
+    padding: 14px;
+    padding-left: 24px;
+    padding-right: 24px;
+    spacing: 12px;
+    apply-pick := Button {
+        property <string> idle-label: @tr("Set on {}", Onboarding.output);
+        property <string> busy-label: @tr("Setting…");
+        text: Onboarding.apply-block == 4 ? apply-pick.busy-label : apply-pick.idle-label;
+        alt-text: Onboarding.apply-block == 4 ? apply-pick.idle-label : apply-pick.busy-label;
+        variant: 0;
+        has-icon: true;
+        icon: @image-url("icons/play.svg");
+        enabled: Onboarding.apply-block == 0 && Backend.apply-block != 6;
+        clicked => { Onboarding.apply-pick(); }
+    }
+    Text {
+        text: Backend.apply-block == 6 ? @tr("Waiting for monitor status…")
+            : Onboarding.apply-block == 2 ? @tr("Choose a monitor on the previous step.")
+            : Onboarding.apply-block == 3 ? @tr("Choose a wallpaper.")
+            : "";
+        color: Theme.muted;
+        font-size: Theme.font-s;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
     }
 }
 
@@ -654,8 +651,7 @@ export component SetupWizard inherits Rectangle {
     // The column inside the dialog: its width minus padding and a scroll bar.
     property <length> body-w: min(860px, root.width - 48px) - 2 * 24px - 14px;
     property <int> focus-request: Onboarding.focus-request;
-    property <bool> pick-actions: Onboarding.step == 3
-        && (Onboarding.applied != "" || (Backend.link-state == 1 && Onboarding.picks.length > 0));
+    property <bool> pick-actions: Onboarding.step == 3 && Backend.link-state == 1 && Onboarding.picks.length > 0;
     background: #05070bd0;
     // A stop the wizard puts the focus on (FocusStop::code; the fields are
     // focused by their steps).

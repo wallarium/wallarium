@@ -64,6 +64,11 @@ fn main_buttons_stay_outside_the_scrolled_content() {
 
     let onboarding = read("ui/onboarding.slint");
     assert!(!block(&onboarding, "component FirstStep").contains("Onboarding.apply-pick"));
+    // The confirmation is tall: pinned, it would leave no room for the cards.
+    assert!(
+        block(&onboarding, "component FirstStep").contains("Onboarding.applied != \"\": Callout")
+    );
+    assert!(!block(&onboarding, "component PickActions").contains("Callout"));
     let wizard = block(&onboarding, "export component SetupWizard");
     let scrolled = block(wizard, "ScrollView");
     for button in ["PickActions", "Onboarding.next()", "Onboarding.back()"] {
