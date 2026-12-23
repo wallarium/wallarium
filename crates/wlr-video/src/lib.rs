@@ -112,6 +112,9 @@ pub enum VideoError {
     /// ffprobe refused the file; what it said about it, in one line.
     #[error("the media file cannot be read: {0}")]
     Unreadable(Box<str>),
+    /// FFmpeg opened the file and failed to decode it; what it said, in one line.
+    #[error("the media file cannot be decoded: {0}")]
+    Undecodable(Box<str>),
     /// FFmpeg tool or hardware decode helper exited unsuccessfully.
     #[error("video backend {0} failed (exit {1:?})")]
     Backend(&'static str, Option<i32>),
@@ -396,7 +399,7 @@ impl Decoder {
             "-nostdin",
             "-hide_banner",
             "-loglevel",
-            "quiet",
+            "error",
             "-xerror",
             "-max_alloc",
             "67108864",
@@ -487,9 +490,6 @@ impl Decoder {
             "passthrough",
             "-enc_time_base",
             info.encoder_time_base(),
-            "-f",
-            "tee",
-            "[f=rawvideo]pipe:1|[f=framecrc]pipe:2",
         ]);
         Ok(command)
     }
@@ -522,21 +522,22 @@ impl Decoder {
     }
 
     fn start(&mut self, hardware: bool, max_held: Option<usize>) -> Result<(), VideoError> {
-        let mut command = if let Some(max_held) = max_held {
+        let process = if let Some(max_held) = max_held {
             if !cfg!(target_os = "linux") {
                 return Err(VideoError::Unsupported("VA-API decode helper on this OS"));
             }
-            Self::helper_command(self.seek, self.looping, max_held)?
+            let mut command = Self::helper_command(self.seek, self.looping, max_held)?;
+            Process::spawn(&mut command, &self.input)?
         } else {
-            Self::build_command(
+            let command = Self::build_command(
                 &self.info,
                 self.seek,
                 self.output,
                 hardware,
                 self.looping.is_some(),
-            )?
+            )?;
+            Process::spawn_ffmpeg(command, "rawvideo", &self.input)?
         };
-        let process = Process::spawn(&mut command, &self.input)?;
         self.recycle_partial();
         self.hw = None;
         #[cfg(target_os = "linux")]
@@ -795,6 +796,9 @@ impl Decoder {
                 self.pending_since = None;
                 self.filled = 0;
                 self.published += 1;
+                if let Some(process) = self.process.as_mut() {
+                    process.drain_log();
+                }
                 #[cfg(target_os = "linux")]
                 if let Some((record, color, objects)) = hw_record {
                     let link = self
@@ -859,7 +863,7 @@ impl Decoder {
                 } else {
                     "ffmpeg"
                 };
-                return Err(VideoError::Backend(backend, status.code()));
+                return Err(process.failure(backend, status.code()));
             }
             if missing_framecrc {
                 return Err(VideoError::Protocol("video frame without framecrc"));

@@ -39,13 +39,17 @@ use std::sync::{
 };
 use std::{
     fmt, io,
-    os::{fd::BorrowedFd, unix::process::CommandExt},
+    os::{
+        fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
+        unix::process::CommandExt,
+    },
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    io::{FdFlags, fcntl_setfd},
     process::{Pid, Signal},
 };
 
@@ -156,6 +160,24 @@ fn clear_inherited_environment(command: &mut Command) {
         .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
         .collect();
     command.env_clear().envs(explicit);
+}
+
+/// Hands `descriptor` to the child of `command` under the number it has here, which the
+/// returned value names for the child's arguments. The command owns the descriptor: drop
+/// the command after the spawn when the host waits for the end of the stream.
+#[allow(
+    unsafe_code,
+    reason = "a descriptor beyond stdio passes to a child only between fork and exec"
+)]
+pub fn inherit(command: &mut Command, descriptor: OwnedFd) -> RawFd {
+    let number = descriptor.as_raw_fd();
+    // SAFETY: std runs the closure in the forked child immediately before exec. It makes
+    // one async-signal-safe `fcntl` call on a descriptor the closure owns; the error is a
+    // raw errno. Nothing allocates or locks after fork.
+    unsafe {
+        command.pre_exec(move || Ok(fcntl_setfd(&descriptor, FdFlags::empty())?));
+    }
+    number
 }
 
 impl Supervised {

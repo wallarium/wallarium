@@ -86,13 +86,55 @@ pub(crate) struct Process {
     #[cfg(not(unix))]
     pub(crate) child: UnavailableChild,
     pub(crate) stdout: StdoutPipe,
+    /// Packet metadata of a decoder (`framecrc`), or the diagnostics of ffprobe.
     pub(crate) stderr: ChildStderr,
+    /// What an FFmpeg decoder says; apart from its metadata.
+    log: Option<Log>,
     retiring_since: Option<Instant>,
+}
+
+/// The end of an FFmpeg decoder's log. The child's writes never wait: words that do not
+/// fit the pipe are lost, not the picture.
+#[derive(Debug)]
+struct Log {
+    pipe: ChildStderr,
+    tail: Vec<u8>,
+}
+
+impl Log {
+    const TAIL: usize = 4096;
+
+    /// Take what has arrived, up to one full pipe; the log is not worth an error of its own.
+    fn drain(&mut self) {
+        let mut buffer = [0; Self::TAIL];
+        for _ in 0..16 {
+            let Ok(Some(count @ 1..)) = read_available(&mut self.pipe, &mut buffer) else {
+                return;
+            };
+            self.tail.extend_from_slice(&buffer[..count]);
+            let excess = self.tail.len().saturating_sub(Self::TAIL);
+            self.tail.drain(..excess);
+        }
+    }
 }
 
 impl Process {
     pub(crate) fn spawn(command: &mut Command, input: &File) -> Result<Self, VideoError> {
         Self::spawn_owned(command, input).map_err(OwnedProcessFailure::finish)
+    }
+
+    /// Keep the decoder's log from filling its pipe.
+    pub(crate) fn drain_log(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.drain();
+        }
+    }
+
+    /// The error of this decoder, which exited with `code`: its own words when it left any.
+    pub(crate) fn failure(&mut self, backend: &'static str, code: Option<i32>) -> VideoError {
+        self.drain_log();
+        let said = self.log.as_ref().and_then(|log| decode_failure(&log.tail));
+        said.map_or(VideoError::Backend(backend, code), VideoError::Undecodable)
     }
 
     /// Block until the child is reaped, even if the bounded stop times out.
@@ -113,23 +155,59 @@ impl Process {
 }
 
 #[cfg(unix)]
+fn nonblocking(pipe: &impl std::os::fd::AsFd) -> io::Result<()> {
+    let flags = fs::fcntl_getfl(pipe)?;
+    Ok(fs::fcntl_setfl(pipe, flags | OFlags::NONBLOCK)?)
+}
+
+#[cfg(unix)]
 impl Process {
-    fn spawn_owned(command: &mut Command, input: &File) -> Result<Self, OwnedProcessFailure> {
-        Self::spawn_owned_with_setup(command, input, |process| {
-            process.stdout.set_nonblocking(true)?;
-            let flags = fs::fcntl_getfl(&process.stderr).map_err(io::Error::from)?;
-            fs::fcntl_setfl(&process.stderr, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+    /// Run an FFmpeg decode of `command`: raw `format` data to `stdout`, packet metadata to
+    /// `stderr`, the log apart from both. FFmpeg writes its log only to the child's stderr,
+    /// in pieces that would break metadata lines, so the metadata gets its own pipe.
+    pub(crate) fn spawn_ffmpeg(
+        mut command: Command,
+        format: &str,
+        input: &File,
+    ) -> Result<Self, VideoError> {
+        let (metadata, writer) = io::pipe()?;
+        let writer = wlr_process::supervisor::inherit(&mut command, writer.into());
+        command.args([
+            "-f",
+            "tee",
+            &format!("[f={format}]pipe:1|[f=framecrc]pipe:{writer}"),
+        ]);
+        let (log, log_writer) = io::pipe()?;
+        nonblocking(&log_writer)?;
+        Self::spawn_owned_with_setup(&mut command, input, (log, log_writer), |process| {
+            Self::set_nonblocking(process)?;
+            nonblocking(&metadata)?;
+            process.log = Some(Log {
+                pipe: std::mem::replace(&mut process.stderr, OwnedFd::from(metadata).into()),
+                tail: Vec::new(),
+            });
             Ok(())
         })
+        .map_err(OwnedProcessFailure::finish)
+    }
+
+    fn set_nonblocking(process: &mut Self) -> Result<(), VideoError> {
+        process.stdout.set_nonblocking(true)?;
+        nonblocking(&process.stderr)?;
+        Ok(())
+    }
+
+    fn spawn_owned(command: &mut Command, input: &File) -> Result<Self, OwnedProcessFailure> {
+        Self::spawn_owned_with_setup(command, input, io::pipe()?, Self::set_nonblocking)
     }
 
     fn spawn_owned_with_setup(
         command: &mut Command,
         input: &File,
+        (stderr_reader, stderr_writer): (io::PipeReader, io::PipeWriter),
         setup: impl FnOnce(&mut Self) -> Result<(), VideoError>,
     ) -> Result<Self, OwnedProcessFailure> {
         let (stdout, writer) = UnixStream::pair().map_err(VideoError::from)?;
-        let (stderr_reader, stderr_writer) = io::pipe()?;
         command
             .stdin(Stdio::from(crate::ffmpeg_input::independent(input)?))
             .stdout(Stdio::from(OwnedFd::from(writer)))
@@ -150,6 +228,7 @@ impl Process {
             child: child.map_err(VideoError::from)?,
             stdout,
             stderr: ChildStderr::from(OwnedFd::from(stderr_reader)),
+            log: None,
             retiring_since: None,
         };
         if let Err(error) = setup(&mut process) {
@@ -225,6 +304,14 @@ impl Process {
 
 #[cfg(not(unix))]
 impl Process {
+    pub(crate) fn spawn_ffmpeg(
+        mut command: Command,
+        _format: &str,
+        input: &File,
+    ) -> Result<Self, VideoError> {
+        Self::spawn(&mut command, input)
+    }
+
     /// No nonblocking pipes on this OS: refuses before spawning.
     fn spawn_owned(_command: &mut Command, _input: &File) -> Result<Self, OwnedProcessFailure> {
         Err(VideoError::Unsupported("nonblocking subprocess pipes on this OS").into())
@@ -377,34 +464,58 @@ pub(crate) fn capture_owned_controlled(
     let process = Process::spawn_owned(command, input)?;
     capture_owned_process(process, control)
 }
-/// The refusal of a probe that exited with `code`: its error lines without
-/// the reporting component's address and the descriptor path. They can quote the file, so control
-/// characters are dropped and the text is bounded.
+/// The refusal of a probe that exited with `code`: its error lines.
 fn refusal(diagnostics: &[u8], code: Option<i32>) -> VideoError {
-    let input = crate::ffmpeg_input::stdin_path().unwrap_or("stdin");
-    const MAX_CHARS: usize = 240;
     let text = String::from_utf8_lossy(diagnostics);
-    let said = text
+    said(text.lines()).map_or(VideoError::Backend("ffprobe", code), VideoError::Unreadable)
+}
+
+/// Why a decode failed, from the end of FFmpeg's log. A damaged stream makes the codec
+/// report every packet, and the stages after the failed one repeat its error, so the reason
+/// is the first line of a pipeline stage (`[vist#0:0/h264 @ …]`) with the line before it.
+fn decode_failure(log: &[u8]) -> Option<Box<str>> {
+    let text = String::from_utf8_lossy(log);
+    let lines: Vec<_> = text
         .lines()
-        .map(|line| match line.strip_prefix('[') {
-            Some(tagged) => tagged.split_once("] ").map_or(line, |(_, rest)| rest),
-            None => line,
+        .filter(|line| !line.is_empty() && !line.trim_start().starts_with("Last message repeated"))
+        .collect();
+    let stage = |line: &&str| {
+        line.strip_prefix('[')
+            .and_then(|line| line.split_once(" @ "))
+            .is_some_and(|(name, _)| name.contains('#'))
+    };
+    let last = lines
+        .iter()
+        .position(stage)
+        .map_or(lines.len(), |index| index + 1);
+    said(lines[last.saturating_sub(2)..last].iter().copied())
+}
+
+/// FFmpeg's words in one line: without the reporting components' addresses and the
+/// descriptor path. They can quote the file, so control characters are dropped and the text
+/// is bounded.
+fn said<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Box<str>> {
+    const MAX_CHARS: usize = 240;
+    let input = crate::ffmpeg_input::stdin_path().unwrap_or("stdin");
+    let said: String = lines
+        .map(|mut line| {
+            while let Some((_, rest)) = line
+                .strip_prefix('[')
+                .and_then(|tagged| tagged.split_once("] "))
+            {
+                line = rest;
+            }
+            line.trim()
         })
-        .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("; ");
-    let said: String = said
+        .join("; ")
         .replace(&format!("{input}: "), "")
         .chars()
         .filter(|character| !character.is_control())
         .take(MAX_CHARS)
         .collect();
-    if said.is_empty() {
-        VideoError::Backend("ffprobe", code)
-    } else {
-        VideoError::Unreadable(said.into())
-    }
+    (!said.is_empty()).then(|| said.into())
 }
 fn capture_owned_process(
     mut process: Process,
@@ -503,6 +614,67 @@ mod tests {
             matches!(&error, Err(VideoError::Unreadable(said)) if &**said == "moov atom not found"),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn a_failed_decode_names_the_first_stage_that_failed_and_the_codecs_reason() {
+        let log = b"ncated line of the kept tail\n\
+            [h264 @ 0x1] Invalid NAL unit size (0 > 4866).\n\
+            [h264 @ 0x1] Error splitting the input into NAL units.\n\
+            \x20   Last message repeated 3 times\n\
+            [vist#0:0/h264 @ 0x2] [dec:h264 @ 0x3] Error submitting packet to decoder: Invalid data\n\
+            [vist#0:0/h264 @ 0x2] [dec:h264 @ 0x3] Task finished with error: Invalid data\n\
+            [vost#0:0/rawvideo @ 0x4] Task finished with error: Invalid argument\n";
+        assert_eq!(
+            decode_failure(log).as_deref(),
+            Some(
+                "Error splitting the input into NAL units.; \
+                 Error submitting packet to decoder: Invalid data"
+            )
+        );
+        assert_eq!(
+            decode_failure(b"one\ntwo\nthree\n").as_deref(),
+            Some("two; three")
+        );
+        assert_eq!(decode_failure(b"\n"), None);
+    }
+
+    /// A decoder that never stops talking neither waits for its owner nor grows it, and its
+    /// metadata stays whole.
+    #[test]
+    fn a_talkative_decoder_is_not_held_up_and_only_the_end_of_its_log_is_kept() {
+        let mut command = Command::new("/usr/bin/python3");
+        command.args([
+            "-c",
+            "import os,re,sys\n\
+             try:\n\
+             \x20for _ in range(4000): os.write(2, b'x' * 99 + b'\\n')\n\
+             except BlockingIOError: pass\n\
+             os.write(int(re.search(r'framecrc.pipe:(\\d+)', sys.argv[-1])[1]), b'#metadata')\n\
+             sys.exit(3)",
+        ]);
+        let input = File::open("/dev/null").unwrap();
+        let mut process = Process::spawn_ffmpeg(command, "rawvideo", &input).unwrap();
+        assert!(
+            process.child.wait_exit(Duration::from_secs(10)).unwrap(),
+            "the full log held the decoder"
+        );
+        let status = process.status().unwrap().expect("exited");
+        assert_eq!(status.code(), Some(3));
+        let mut metadata = [0; 64];
+        let count = read_available(&mut process.stderr, &mut metadata).unwrap();
+        assert_eq!(
+            count.map(|count| &metadata[..count]),
+            Some(&b"#metadata"[..])
+        );
+        assert_eq!(
+            read_available(&mut process.stderr, &mut metadata).unwrap(),
+            Some(0),
+            "only the child held the writing end"
+        );
+        let failure = process.failure("ffmpeg", status.code());
+        assert!(matches!(failure, VideoError::Undecodable(_)), "{failure}");
+        assert_eq!(process.log.as_ref().unwrap().tail.len(), Log::TAIL);
     }
 
     /// Baseline finding 13 on macOS: each spawn reads its stdin from the start,
@@ -859,6 +1031,7 @@ mod owned_retirement_tests {
         let mut failure = Process::spawn_owned_with_setup(
             Command::new("/bin/sleep").arg("30"),
             &File::open("/dev/null").unwrap(),
+            io::pipe().unwrap(),
             |process| {
                 pid = process.child.id();
                 process.set_reap_gate_for_test(Arc::clone(&gate));
@@ -933,11 +1106,13 @@ mod clean_failure_clock_tests {
     fn clean_setup_and_cancelled_probe_reap_preserve_actual_retirement_start() {
         let input = File::open("/dev/null").unwrap();
         let setup_begin = Instant::now();
-        let setup =
-            Process::spawn_owned_with_setup(Command::new("/bin/sleep").arg("30"), &input, |_| {
-                Err(VideoError::Protocol("controlled post-spawn setup error"))
-            })
-            .unwrap_err();
+        let setup = Process::spawn_owned_with_setup(
+            Command::new("/bin/sleep").arg("30"),
+            &input,
+            io::pipe().unwrap(),
+            |_| Err(VideoError::Protocol("controlled post-spawn setup error")),
+        )
+        .unwrap_err();
         assert!(setup.pending.is_none() && setup.cleanup.is_none());
         assert!(
             setup
