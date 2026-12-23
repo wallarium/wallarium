@@ -394,7 +394,7 @@ fn a_missing_cef_runtime_makes_only_web_unavailable() {
     assert_eq!(status.source.as_deref(), Some(system.to_str().unwrap()));
     assert!(status.scene.available, "{status:?}");
     assert!(!status.web.available);
-    assert_eq!(code(&status.web), Some(UnavailableCode::NotFound));
+    assert_eq!(code(&status.web), Some(UnavailableCode::RuntimeMissing));
     assert!(
         status
             .web
@@ -406,7 +406,7 @@ fn a_missing_cef_runtime_makes_only_web_unavailable() {
     let why = installation.check(ProjectKind::Web).unwrap_err();
     assert!(
         Installation::refusal(ProjectKind::Web, &why)
-            .starts_with("web wallpapers are unavailable (not-found)")
+            .starts_with("web wallpapers are unavailable (runtime-missing)")
     );
     // A runtime that is a group-writable directory is untrusted.
     fs::set_permissions(tree.0.join("bundle/cef"), fs::Permissions::from_mode(0o770)).unwrap();
@@ -421,7 +421,13 @@ fn a_missing_cef_runtime_makes_only_web_unavailable() {
     tree.write("system", &absent);
     assert_eq!(
         code(&tree.locate().status().web),
-        Some(UnavailableCode::PathMissing)
+        Some(UnavailableCode::RuntimeMissing)
+    );
+    // A missing helper is a fault of the installation, whatever the runtime.
+    fs::remove_file(tree.0.join("bundle/bin/wlr-cef-helper")).unwrap();
+    assert_eq!(
+        code(&tree.locate().status().web),
+        Some(UnavailableCode::NotFound)
     );
 }
 
@@ -453,7 +459,7 @@ fn a_cef_runtime_of_another_version_makes_only_web_unavailable() {
     fs::remove_file(&library).unwrap();
     assert_eq!(
         code(&tree.locate().status().web),
-        Some(UnavailableCode::NotFound)
+        Some(UnavailableCode::RuntimeMissing)
     );
 }
 

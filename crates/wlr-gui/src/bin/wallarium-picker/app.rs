@@ -334,7 +334,7 @@ fn apply_block_reason(
     status_known: bool,
     views_empty: bool,
     selected_count: usize,
-    compat_usable: bool,
+    compat: Option<&Compat>,
     applying: bool,
 ) -> i32 {
     if !online {
@@ -345,8 +345,12 @@ fn apply_block_reason(
         5
     } else if selected_count == 0 {
         2
-    } else if !compat_usable {
-        3
+    } else if let Some(Compat::Unsupported { reason }) = compat {
+        if *reason == compat::UnsupportedReason::BrowserPackage {
+            7
+        } else {
+            3
+        }
     } else if applying {
         4
     } else {
@@ -1295,9 +1299,40 @@ impl App {
 
     fn current_compat(&self, entry: &CatalogEntry) -> Compat {
         match compat::static_verdict(entry, &self.entries) {
-            Compat::Unknown => self.verdicts.get(entry).cloned().unwrap_or(Compat::Unknown),
+            Compat::Unknown => self
+                .status
+                .as_ref()
+                .and_then(|status| {
+                    compat::installation_verdict(entry, &self.entries, &status.installation.web)
+                })
+                .or_else(|| self.verdicts.get(entry).cloned())
+                .unwrap_or(Compat::Unknown),
             definite => definite,
         }
+    }
+
+    /// Recomputes every verdict after its sources changed.
+    fn refresh_compat(&mut self) {
+        let fresh: Vec<Compat> = self
+            .entries
+            .iter()
+            .map(|entry| self.current_compat(entry))
+            .collect();
+        if fresh != self.compat {
+            self.compat = fresh;
+            self.refilter();
+        }
+    }
+
+    /// Whether `assignment` is a Web wallpaper and the browser package is missing.
+    fn needs_browser_package(&self, assignment: &Assignment) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| compat::needs_browser_package(&status.installation.web))
+            && self.entries.iter().any(|entry| {
+                entry.dir == assignment.project
+                    && scan::engine_kind(entry, &self.entries) == ProjectType::Web
+            })
     }
 
     fn refresh_sources(&self) {
@@ -1919,7 +1954,7 @@ impl App {
             self.status.is_some(),
             self.views.is_empty(),
             count,
-            compat.is_none_or(Compat::is_usable),
+            compat,
             self.applying,
         );
         self.backend(|b| {
@@ -1997,6 +2032,9 @@ impl App {
                     view::MonitorMarks {
                         selected: self.targets.contains(&v.name),
                         rejected: rejection.as_ref().map(|r| (r, rejected_title)),
+                        needs_browser: v
+                            .desired()
+                            .is_some_and(|assignment| self.needs_browser_package(assignment)),
                         color: colors.get(&v.name).copied().unwrap_or(0),
                     },
                     wallpaper,
@@ -2521,13 +2559,7 @@ impl App {
                 }
                 self.was_online = true;
                 // Verdicts may come from another engine build now.
-                let fresh: Vec<Compat> = self
-                    .entries
-                    .iter()
-                    .map(|e| self.current_compat(e))
-                    .collect();
-                self.compat = fresh;
-                self.refilter();
+                self.refresh_compat();
                 self.inspect_selected();
                 self.refresh_details();
                 self.refresh_monitors();
@@ -2711,15 +2743,10 @@ impl App {
         };
         match result {
             Ok(inspect) => {
-                let compat = Compat::from(&inspect.verdict);
                 self.verdicts
-                    .insert(&self.entries[entry_index], compat.clone());
+                    .insert(&self.entries[entry_index], Compat::from(&inspect.verdict));
                 self.verdicts_dirty += 1;
-                if compat::static_verdict(&self.entries[entry_index], &self.entries)
-                    == Compat::Unknown
-                {
-                    self.compat[entry_index] = compat;
-                }
+                self.compat[entry_index] = self.current_compat(&self.entries[entry_index]);
                 if self.selected == Some(entry_index)
                     && inspected_assignment(&self.views, &project).is_none()
                 {
@@ -2741,10 +2768,9 @@ impl App {
                             reason: failure.message.clone(),
                         },
                     };
-                    self.verdicts
-                        .insert(&self.entries[entry_index], compat.clone());
+                    self.verdicts.insert(&self.entries[entry_index], compat);
                     self.verdicts_dirty += 1;
-                    self.compat[entry_index] = compat;
+                    self.compat[entry_index] = self.current_compat(&self.entries[entry_index]);
                     self.update_card(entry_index);
                 }
             }
@@ -2881,8 +2907,14 @@ impl App {
 
     fn receive_status(&mut self, status: Status) -> bool {
         let hotplug = model::connections_changed(self.status.as_ref(), &status);
+        let web = self.status.as_ref().map(|s| s.installation.web.clone());
         if !update_status(&mut self.status, status) {
             return false;
+        }
+        if web.as_ref() != self.status.as_ref().map(|s| &s.installation.web) {
+            self.refresh_compat();
+            self.start_prefetch();
+            self.update_picks();
         }
         self.sound_status();
         if hotplug && let Some(link) = &self.link {
@@ -2984,6 +3016,12 @@ impl App {
             .as_ref()
             .err()
             .and_then(|failure| pending.failure_toast(failure, self.online));
+        if let Some(CommandToast::Error { error, .. }) = &mut failure_toast
+            && let Some((_, sent)) = &pending.watch
+            && sent.assignments().any(|a| self.needs_browser_package(a))
+        {
+            *error = error.without_browser_package();
+        }
         if pending.disconnected.is_some() {
             for notice in pending.finish_watch(&mut self.feedback, &result, Instant::now()) {
                 self.notice(notice);
@@ -4543,8 +4581,28 @@ mod tests {
 
     #[test]
     fn apply_stays_blocked_until_the_first_status_after_reconnect() {
-        assert_eq!(apply_block_reason(true, true, false, 1, true, false), 0);
-        assert_ne!(apply_block_reason(true, false, false, 1, true, false), 0);
+        assert_eq!(apply_block_reason(true, true, false, 1, None, false), 0);
+        assert_ne!(apply_block_reason(true, false, false, 1, None, false), 0);
+    }
+
+    #[test]
+    fn apply_names_the_missing_browser_package_and_not_the_engine() {
+        let blocked = |reason| {
+            let compat = Compat::Unsupported { reason };
+            apply_block_reason(true, true, false, 1, Some(&compat), false)
+        };
+        assert_eq!(blocked(compat::UnsupportedReason::BrowserPackage), 7);
+        assert_eq!(blocked(compat::UnsupportedReason::Application), 3);
+        for blames_the_project in [ErrorKey::PreflightFailed, ErrorKey::RestoreFailed] {
+            assert_eq!(
+                blames_the_project.without_browser_package(),
+                ErrorKey::BrowserPackageMissing
+            );
+        }
+        assert_eq!(
+            ErrorKey::Conflict.without_browser_package(),
+            ErrorKey::Conflict
+        );
     }
 
     #[test]

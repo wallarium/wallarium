@@ -114,12 +114,21 @@ impl Installation {
         let web = executable("workers.cef_helper", workers.cef_helper()).and_then(|helper| {
             let runtime = record.cef_runtime().ok_or_else(|| {
                 needs_cef(Unavailable {
-                    code: UnavailableCode::PathMissing,
+                    code: UnavailableCode::RuntimeMissing,
                     reason: format!("{file}: no cef_runtime"),
                 })
             })?;
             TrustedExecutable::verify_owned_directory(runtime, uid)
-                .map_err(|error| refused(&file, "cef_runtime", &error))
+                .map_err(|error| {
+                    let why = refused(&file, "cef_runtime", &error);
+                    match why.code {
+                        UnavailableCode::NotFound => Unavailable {
+                            code: UnavailableCode::RuntimeMissing,
+                            ..why
+                        },
+                        _ => why,
+                    }
+                })
                 .and_then(|_| cef_build(&file, runtime))
                 .map_err(needs_cef)?;
             Ok(WebPaths {
@@ -408,7 +417,7 @@ fn cef_build(file: &impl std::fmt::Display, runtime: &Path) -> Result<(), Unavai
         }),
         Err(error) => Err(Unavailable {
             code: if error.kind() == std::io::ErrorKind::NotFound {
-                UnavailableCode::NotFound
+                UnavailableCode::RuntimeMissing
             } else {
                 UnavailableCode::Untrusted
             },
@@ -445,6 +454,7 @@ fn code_name(code: UnavailableCode) -> &'static str {
         UnavailableCode::PathMissing => "path-missing",
         UnavailableCode::NotFound => "not-found",
         UnavailableCode::Untrusted => "untrusted",
+        UnavailableCode::RuntimeMissing => "runtime-missing",
         UnavailableCode::WrongVersion => "wrong-version",
     }
 }

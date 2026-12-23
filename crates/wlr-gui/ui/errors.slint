@@ -62,6 +62,7 @@ export global ErrorText {
         if key == 55 { return @tr("The service is running, but did not reply in time."); }
         if key == 56 { return @tr("The wallpaper was stopped because its browser reached its memory limit."); }
         if key == 57 { return @tr("This desktop cannot show wallpapers yet."); }
+        if key == 58 { return @tr("Web wallpapers need the browser package. It is not installed or is from another version of Wallarium."); }
         return "";
     }
     public pure function forget-what(key: int) -> string {
@@ -126,6 +127,7 @@ export global ErrorText {
         if key == 55 { return @tr("The change may still take effect — check the monitor state."); }
         if key == 56 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
         if key == 57 { return @tr("On GNOME 49 or newer, switch on the Wallarium extension: run “gnome-extensions enable wallarium@wallarium.github.io” in a terminal or use the Extensions app. If GNOME does not find it, log out and in first. Older versions of GNOME are not supported."); }
+        if key == 58 { return @tr("Install the package wallarium-cef158 from the releases page, github.com/wallarium/wallarium/releases (on Arch, wallarium-cef158-bin from the AUR). If you installed from the release archive, run its install.sh again without options. Then restart the wallpaper service."); }
         return "";
     }
 }

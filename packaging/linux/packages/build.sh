@@ -106,6 +106,8 @@ if [ $# -lt 4 ] && ! echo "$sum  $cef_archive" | sha256sum --status -c - 2>/dev/
 	curl -sSfL --retry 3 --connect-timeout 30 --speed-time 60 --speed-limit 1000 -o "$cef_archive" "$cef_source"
 fi
 echo "$sum  $cef_archive" | sha256sum -c -
+size=$(sed -n 's/^CEF_SIZE=//p' /src/packaging/linux/install.sh)
+[ "$(stat -c %s "$cef_archive")" = "$size" ] || { echo "$cef_archive is not the $size bytes install.sh expects" >&2; exit 1; }
 mkdir "$work/cef"
 tar -xf "$cef_archive" --no-same-owner -C "$work/cef"
 SOURCE_DATE_EPOCH=$(stat -c %Y "$work/cef/${name%.tar.bz2}/LICENSE.txt")

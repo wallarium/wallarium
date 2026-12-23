@@ -16,7 +16,13 @@ CEF_VERSION=158.0.7
 CEF_DIST=cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal
 CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2
 CEF_SHA256=c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085
+CEF_SIZE=339832832
 CEF_MARKER=.wallarium-cef-sha256
+# A download without data for this many seconds is started again from where it stopped.
+DOWNLOAD_STALL=25
+# Attempts in a row that get no further, and attempts in all.
+DOWNLOAD_ATTEMPTS=10
+DOWNLOAD_LIMIT=100
 # The browser runtime of releases before 0.1.0, which do not name it in release-info.json.
 CEF_BEFORE_0_1_0=135.0.17
 UNIT=wallarium.service
@@ -232,6 +238,66 @@ own_dir() {
 
 # ---------------------------------------------------------------- CEF
 
+size() { wc -c 2>/dev/null <"$1" || echo 0; }
+
+free_space() { printf '%s MB free on this disk' "$(df -Pm "$1" | awk 'NR == 2 { print $4 }')"; }
+
+# Downloads the CEF archive to $1; without it, download_error says why. A connection that hangs or breaks
+# is replaced by a new one, which continues the file where the server can do that. Attempts in a row that
+# do not get further than any before are counted, so a slow network gets there and a server that only ever
+# starts from the beginning does not keep the installer for ever.
+download() {
+	: >"$1"
+	best=0 attempt=1 total=1
+	continue=--continue
+	# wget2 appends an answer that starts from the beginning to the part it has.
+	case $(wget --version 2>/dev/null | head -n1) in *[Ww]get2*) continue=--no-continue ;; esac
+	elsewhere="download the file another way and pass it with --cef-archive FILE, or install without Web wallpapers for now: --no-cef"
+	while :; do
+		status=0 refused='' unwritable=''
+		if command -v curl >/dev/null 2>&1; then
+			answer=$(curl -fL -C - --connect-timeout "$DOWNLOAD_STALL" --speed-limit 1024 --speed-time "$DOWNLOAD_STALL" \
+				-w '%{http_code}' -o "$1" "$CEF_URL") || status=$?
+			case $status in
+			22) case $answer in 408 | 429 | 5??) ;; *) refused="the server answered HTTP $answer" ;; esac ;;
+			23) unwritable=1 ;;
+			# The server cannot continue a file: from the beginning.
+			33) : >"$1" ;;
+			esac
+		else
+			wget "$continue" --tries=1 --timeout="$DOWNLOAD_STALL" -O "$1" "$CEF_URL" || status=$?
+			case $status in
+			3) unwritable=1 ;;
+			8) refused="the server refused the file, its answer is above" ;;
+			esac
+		fi
+		now=$(size "$1")
+		[ "$now" != "$CEF_SIZE" ] || return 0
+		if [ -n "$unwritable" ]; then
+			download_error="cannot write $1 ($(free_space "$1"))"
+			return 1
+		fi
+		if [ "$now" -gt "$CEF_SIZE" ]; then
+			refused="the server sent more than the $CEF_SIZE bytes of the file"
+		elif [ "$status" = 0 ]; then
+			# Another file, such as the login page of a network; wget2 also ends like this on a full disk.
+			refused="the download ended with $now of $CEF_SIZE bytes ($(free_space "$1"))"
+		fi
+		if [ -n "$refused" ]; then
+			download_error="$refused. To go on, $elsewhere"
+			return 1
+		fi
+		if [ "$now" -gt "$best" ]; then best=$now attempt=1; else attempt=$((attempt + 1)); fi
+		total=$((total + 1))
+		if [ "$attempt" -gt "$DOWNLOAD_ATTEMPTS" ] || [ "$total" -gt "$DOWNLOAD_LIMIT" ]; then
+			download_error="stopped at $((best / 1048576)) MB after $((total - 1)) attempts. Check the network and run install.sh again, $elsewhere"
+			return 1
+		fi
+		say "the download stopped at $((now / 1048576)) MB; trying again (attempt $attempt of $DOWNLOAD_ATTEMPTS)"
+		sleep 1
+	done
+}
+
 install_cef() {
 	if [ -f "$cef_dir/$CEF_MARKER" ] && [ "$(cat "$cef_dir/$CEF_MARKER")" = "$CEF_SHA256" ]; then
 		own_dir "$(dirname "$cef_dir")"
@@ -242,12 +308,7 @@ install_cef() {
 	if [ -z "$archive" ]; then
 		archive=$work/cef.tar.bz2
 		say "downloading CEF $CEF_VERSION (about 340 MB): $CEF_URL"
-		if command -v curl >/dev/null 2>&1; then
-			# A server that stops sending must not hold the installer for ever.
-			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
-		else
-			wget --timeout=60 -O "$archive" "$CEF_URL" || die "CEF download failed"
-		fi
+		download "$archive" || die "CEF download failed: $download_error"
 	fi
 	[ -f "$archive" ] || die "CEF archive not found: $archive"
 	sum=$(sha256sum "$archive" | cut -d' ' -f1)

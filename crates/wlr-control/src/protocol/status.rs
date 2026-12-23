@@ -115,6 +115,8 @@ pub enum UnavailableCode {
     NotFound,
     /// The path failed the trust rules (owner, permissions, file type).
     Untrusted,
+    /// The installation names no browser runtime, or it is not there.
+    RuntimeMissing,
     /// The browser runtime is another CEF build than the helper works with.
     WrongVersion,
 }

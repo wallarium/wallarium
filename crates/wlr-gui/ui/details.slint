@@ -4,6 +4,7 @@ import { ScrollView, Slider, ComboBox } from "std-widgets.slint";
 import { Theme, Labels } from "theme.slint";
 import { Backend, MonitorData, PropRow } from "backend.slint";
 import { FadingDesktopMapBadge, DesktopMapBadge } from "desktop_warning.slint";
+import { ErrorText } from "errors.slint";
 import { Badge, Button, Callout, DetailsLink, Divider, Icon, Section, Segmented, Spinner, StatusNote, Toggle, TextField, IconButton } from "widgets.slint";
 import { PageEnter, Reveal } from "notice.slint";
 import { ColorPicker } from "color.slint";
@@ -534,7 +535,7 @@ component PropEditor inherits HorizontalLayout {
 
 // Detailed verdicts can grow below the monitors. Checking, supported
 // and unknown share one reserved line.
-struct CompatibilityVerdict { code: int, explanation: string, reasons: [string] }
+struct CompatibilityVerdict { code: int, browser-missing: bool, explanation: string, reasons: [string] }
 
 component SupportVerdict inherits Rectangle {
     property <length> line-height: max(14px, Theme.font-s * 1.4);
@@ -544,7 +545,9 @@ component SupportVerdict inherits Rectangle {
         explanation: Backend.details.unsupported-code == 1 ? @tr("Application wallpapers do not run: they are executable programs.")
             : Backend.details.unsupported-code == 2 ? @tr("The project does not declare a known type (scene, video, web).")
             : Backend.details.unsupported-code == 3 ? @tr("This is a preset, and its base wallpaper (ID {}) is not installed. Subscribe to it in the Workshop.", Backend.details.unsupported-detail)
+            : Backend.details.unsupported-code == 5 ? ErrorText.what(58) + " " + ErrorText.todo(58)
             : Backend.details.unsupported-detail,
+        browser-missing: Backend.details.unsupported-code == 5,
         reasons: Backend.details.compat-reasons,
     };
     property <bool> show-callout: !root.inspecting && (root.verdict.code == 2 || root.verdict.code == 3);
@@ -590,7 +593,8 @@ component SupportVerdict inherits Rectangle {
         slide: 0px;
         Callout {
             tone: root.displayed.code == 3 ? 3 : 2;
-            title: root.displayed.code == 3 ? @tr("Not supported by the engine") : @tr("Partially supported");
+            title: root.displayed.browser-missing ? @tr("Browser package needed")
+                : root.displayed.code == 3 ? @tr("Not supported by the engine") : @tr("Partially supported");
             text: root.displayed.explanation;
             for reason in root.displayed.reasons: Text {
                 text: "• " + reason;
@@ -612,6 +616,7 @@ component ApplyButton inherits Button {
         : Backend.apply-block == 4 ? @tr("Applying…")
         : Backend.apply-block == 5 ? @tr("No monitors")
         : Backend.apply-block == 6 ? @tr("Waiting for monitor status…")
+        : Backend.apply-block == 7 ? @tr("Browser package needed")
         : Backend.selected-monitor-count == 0 ? @tr("Apply")
         : Backend.selected-monitor-count == 1 ? @tr("Apply on {}", Backend.selected-monitor-names)
         : @tr("Apply on selected ({})", Backend.selected-monitor-count);
@@ -625,6 +630,7 @@ component ApplyButton inherits Button {
         : Backend.apply-block == 3 ? @tr("The engine does not support this wallpaper.")
         : Backend.apply-block == 5 ? @tr("The wallpaper service reported no monitors.")
         : Backend.apply-block == 6 ? @tr("Applying wallpapers is available once the service reports monitor status.")
+        : Backend.apply-block == 7 ? ErrorText.what(58)
         : "";
     clicked => { Backend.apply(); }
     HorizontalLayout {
