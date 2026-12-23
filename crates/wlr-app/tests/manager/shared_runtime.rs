@@ -320,28 +320,6 @@ impl RuntimeFixture {
             MemberStage::Active
         );
     }
-    /// The output half of the Shared ExecStop acceptance, with the group owned
-    /// by the server as at the live check.
-    fn outputs_settled(&mut self) -> bool {
-        let group = self.group.take().unwrap();
-        self.base.server.groups.insert("desk".into(), group);
-        let settled = self.base.server.shared_outputs_quiesce_settled();
-        self.group = self.base.server.groups.remove("desk");
-        settled
-    }
-    fn refresh_shared_quiesce(&mut self) -> Result<()> {
-        let group = self.group.take().unwrap();
-        let server = &mut self.base.server;
-        server.groups.insert("desk".into(), group);
-        let refreshed = server.refresh_shared_quiesce();
-        self.group = Some(
-            server
-                .groups
-                .remove("desk")
-                .expect("refresh keeps the group supervised"),
-        );
-        refreshed
-    }
     fn present(&mut self, index: usize, confirmation: u64) -> Result<()> {
         let (server, group) = self.parts();
         let member = &group.members[index];
@@ -2394,31 +2372,6 @@ fn shared_execstop_quiesce_reads_root_status_reports_and_certifies() {
         send(&mut fixture.peer, &event).unwrap();
     }
 
-    fixture.refresh_shared_quiesce().unwrap();
-    let group = fixture.group.as_ref().unwrap();
-    assert_eq!(
-        group.worker.analysis,
-        Some(wlr_control::protocol::AnalysisState::Active)
-    );
-    assert_eq!(
-        group.worker.applied_rate,
-        wlr_control::protocol::PlaybackRate::from_hundredths(150)
-    );
-    assert_eq!(
-        group.members[0].applied_interval,
-        Some(Duration::from_nanos(interval_ns))
-    );
-    assert_eq!(group.members[0].frame_stats, Some(stats));
-    let mut byte = [0];
-    assert_eq!(
-        rustix::net::recv(
-            &group.worker.stream,
-            &mut byte,
-            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
-        ),
-        Err(rustix::io::Errno::AGAIN)
-    );
-
     let root = send_clean_root_receipts(&mut fixture);
     let saved = accept_shared_quiesce(&mut fixture);
     let server = &mut fixture.base.server;
@@ -2435,203 +2388,6 @@ fn shared_execstop_quiesce_reads_root_status_reports_and_certifies() {
     let actual: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(actual["runtime_active"], false);
     assert_eq!(actual["revision"], saved["revision"].as_u64().unwrap() + 1);
-}
-
-// не запускался
-#[test]
-fn shared_execstop_quiesce_consumes_only_current_audio_permitted_ack() {
-    let mut fixture = RuntimeFixture::new();
-    let group = fixture.group.as_mut().unwrap();
-    group.worker.stage = Stage::Active;
-    group.audio_permitted = true;
-    let request = group.worker.ticket.request;
-    let sequence = group.worker.sequence;
-    let ack = json!({"event":"audio-permitted","request":request,"sequence":sequence});
-    send(&mut fixture.peer, &ack).unwrap();
-    fixture.refresh_shared_quiesce().unwrap();
-    let worker = &mut fixture.group.as_mut().unwrap().worker;
-    assert!(worker.events().unwrap().is_empty());
-
-    let stale = json!({"event":"audio-permitted","request":request,"sequence":sequence + 1});
-    send(&mut fixture.peer, &stale).unwrap();
-    let error = fixture.refresh_shared_quiesce().unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Shared worker changed before ExecStop quiesce acceptance"
-    );
-    assert_eq!(
-        fixture.group.as_mut().unwrap().worker.events().unwrap(),
-        vec![stale]
-    );
-}
-
-// не запускался
-#[test]
-fn shared_execstop_quiesce_leaves_top_level_frame_interval_unread() {
-    let mut fixture = RuntimeFixture::new();
-    let request = fixture.group.as_ref().unwrap().worker.ticket.request;
-    let interval = json!({"event":"frame-interval","request":request,"interval_ns":16_666_667});
-    send(&mut fixture.peer, &interval).unwrap();
-    let error = fixture.refresh_shared_quiesce().unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Shared worker changed before ExecStop quiesce acceptance"
-    );
-    assert_eq!(
-        fixture.group.as_mut().unwrap().worker.events().unwrap(),
-        vec![interval]
-    );
-}
-
-// не запускался
-#[test]
-fn shared_execstop_quiesce_leaves_foreign_member_report_and_following_status_unread() {
-    let mut fixture = RuntimeFixture::new();
-    let group = fixture.group.as_ref().unwrap();
-    let request = group.worker.ticket.request;
-    let mut address = group.members[0].expected.address.clone();
-    address.output = "foreign".into();
-    let message = Message::Member {
-        address,
-        event: MemberEvent::FrameInterval {
-            interval_ns: 16_666_667,
-        },
-    };
-    let message: Value = serde_json::from_slice(&message.encode().unwrap()).unwrap();
-    let foreign = json!({"event":"shared-member","request":request,"message":message});
-    let analysis = json!({"event":"audio-analysis","request":request,"state":"active"});
-    send(&mut fixture.peer, &foreign).unwrap();
-    send(&mut fixture.peer, &analysis).unwrap();
-
-    let error = fixture.refresh_shared_quiesce().unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Shared worker changed before ExecStop quiesce acceptance"
-    );
-    let group = fixture.group.as_mut().unwrap();
-    assert!(group.error.is_none());
-    assert_eq!(group.worker.events().unwrap(), vec![foreign, analysis]);
-}
-
-// не запускался
-#[test]
-fn shared_execstop_quiesce_group_handler_failure_leaves_following_status_unread() {
-    let mut fixture = RuntimeFixture::new();
-    let request = fixture.group.as_ref().unwrap().worker.ticket.request;
-    let bad_rate = json!({"event":"playback-rate","request":request,"rate":0});
-    let analysis = json!({"event":"audio-analysis","request":request,"state":"active"});
-    send(&mut fixture.peer, &bad_rate).unwrap();
-    send(&mut fixture.peer, &analysis).unwrap();
-
-    assert!(fixture.refresh_shared_quiesce().is_err());
-    let group = fixture.group.as_mut().unwrap();
-    assert!(group.error.is_some());
-    assert_eq!(group.worker.events().unwrap(), vec![analysis]);
-}
-
-// не запускался
-#[test]
-fn shared_execstop_quiesce_refuses_buffered_newline_before_reading_socket() {
-    use std::io::Write as _;
-
-    let mut fixture = RuntimeFixture::new();
-    let worker = &mut fixture.group.as_mut().unwrap().worker;
-    let request = worker.ticket.request;
-    let mut buffered =
-        serde_json::to_vec(&json!({"event":"audio-analysis","request":request,"state":"active"}))
-            .unwrap();
-    buffered.extend_from_slice(b"\n{");
-    worker.input = buffered.clone();
-    const SUFFIX: &[u8] = b"\"event\":\"retired\"}\n";
-    fixture.peer.write_all(SUFFIX).unwrap();
-
-    let error = fixture.refresh_shared_quiesce().unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Shared worker changed before ExecStop quiesce acceptance"
-    );
-    let worker = &fixture.group.as_ref().unwrap().worker;
-    assert_eq!(worker.input, buffered);
-    let mut unread = [0; SUFFIX.len()];
-    (&worker.stream).read_exact(&mut unread).unwrap();
-    assert_eq!(unread.as_slice(), SUFFIX);
-}
-
-#[test]
-fn shared_execstop_quiesce_refuses_a_real_root_change_and_leaves_it_for_poll() {
-    let mut fixture = RuntimeFixture::new();
-    let group = fixture.group.as_ref().unwrap();
-    let ticket = group.worker.ticket;
-    let message = Message::Member {
-        address: group.members[0].expected.address.clone(),
-        event: MemberEvent::MemberFailed("output gone".into()),
-    };
-    let message: Value = serde_json::from_slice(&message.encode().unwrap()).unwrap();
-    let failure = json!({"event":"shared-member","request":ticket.request,
-        "connection":ticket.connection,"message":message});
-    send(
-        &mut fixture.peer,
-        &json!({"event":"audio-analysis","request":ticket.request,"state":"active"}),
-    )
-    .unwrap();
-    send(&mut fixture.peer, &failure).unwrap();
-    let error = fixture.refresh_shared_quiesce().unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Shared worker changed before ExecStop quiesce acceptance"
-    );
-    let worker = &mut fixture.group.as_mut().unwrap().worker;
-    assert_eq!(
-        worker.analysis,
-        Some(wlr_control::protocol::AnalysisState::Active)
-    );
-    assert_eq!(worker.events().unwrap(), vec![failure]);
-
-    let mut retiring = RuntimeFixture::new();
-    let root = retiring.group.as_ref().unwrap().worker.ticket.request;
-    let receipt = json!({"event":"retired","request":root,"clean":true,"ok":true,"error":null});
-    send(&mut retiring.peer, &receipt).unwrap();
-    let error = retiring.refresh_shared_quiesce().unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Shared worker changed before ExecStop quiesce acceptance"
-    );
-    let worker = &mut retiring.group.as_mut().unwrap().worker;
-    assert_eq!(worker.events().unwrap(), vec![receipt]);
-}
-
-#[test]
-fn shared_execstop_quiesce_refuses_eof_after_a_buffered_status_report() {
-    use std::io::Write as _;
-    use std::net::Shutdown;
-
-    let mut fixture = RuntimeFixture::new();
-    let worker = &mut fixture.group.as_mut().unwrap().worker;
-    let root = worker.ticket.request;
-    let mut line =
-        serde_json::to_vec(&json!({"event":"audio-analysis","request":root,"state":"active"}))
-            .unwrap();
-    line.push(b'\n');
-    let (prefix, suffix) = line.split_at(line.len() / 2);
-    fixture.peer.write_all(prefix).unwrap();
-    assert!(worker.events().unwrap().is_empty());
-    assert_eq!(worker.input, prefix);
-    fixture.peer.write_all(suffix).unwrap();
-    fixture.peer.shutdown(Shutdown::Write).unwrap();
-
-    let error = fixture.refresh_shared_quiesce().unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Shared worker changed before ExecStop quiesce acceptance"
-    );
-    let worker = &mut fixture.group.as_mut().unwrap().worker;
-    assert_eq!(
-        worker.analysis,
-        Some(wlr_control::protocol::AnalysisState::Active)
-    );
-    assert!(worker.input.is_empty());
-    assert!(worker.events().unwrap().is_empty());
-    assert!(worker.closed);
 }
 
 /// The bootstrap of a Shared group root as `spawn_group` builds it before
@@ -2979,87 +2735,131 @@ fn shared_execstop_quiesce_repeated_signal_escalates_hung_group_root_at_once() {
     assert!(error.contains("forced manager exit"), "{error}");
 }
 
-/// Decision `manager/shared-execstop-certificate`: an enabled member whose output is gone (unplugged monitor)
-/// does not block ExecStop acceptance; any member mid-transition does.
-#[test]
-fn shared_execstop_quiesce_member_readiness_accepts_unbound_waiting_member_only() {
-    let mut fixture = RuntimeFixture::new();
-    fixture.base.server.enabled = ["A", "B"].map(String::from).into();
-    let (server, group) = fixture.parts();
-    assert!(group.members[0].stage == MemberStage::Waiting);
-    assert!(server.member_quiesce_ready("desk", &group.members[0]));
-    group.members[0].deadline = Some(Instant::now());
-    assert!(
-        !server.member_quiesce_ready("desk", &group.members[0]),
-        "pending deadline"
+/// The group of the fixture as the server owns it, its generation held.
+#[cfg(target_os = "linux")]
+fn held_group(fixture: &mut RuntimeFixture) {
+    let group = fixture.group.take().unwrap();
+    let server = &mut fixture.base.server;
+    server.recovery.test_hold_removable_generation(
+        &group.owner.output,
+        group.worker.ticket,
+        &fixture.base.root,
     );
-    group.members[0].deadline = None;
-    for (name, stage) in [
-        ("preparing", MemberStage::Preparing),
-        ("prepared", MemberStage::Prepared),
-        ("submitted", MemberStage::Submitted),
-        ("confirming", MemberStage::Confirming),
-        ("detaching", MemberStage::Detaching),
-        ("failed", MemberStage::Failed),
-    ] {
-        group.members[0].stage = stage;
-        assert!(
-            !server.member_quiesce_ready("desk", &group.members[0]),
-            "{name}"
-        );
-    }
-    group.members[0].stage = MemberStage::Waiting;
-    server.enabled.remove("A");
-    assert!(
-        !server.member_quiesce_ready("desk", &group.members[0]),
-        "disabled member must be a completed user stop"
-    );
-    server.enabled.insert("A".into());
-    fixture.bind_and_prepare(1);
-    let (server, group) = fixture.parts();
-    assert!(group.members[1].expected.current.is_some());
-    group.members[1].stage = MemberStage::Waiting;
-    assert!(
-        !server.member_quiesce_ready("desk", &group.members[1]),
-        "a bound member is never treated as unplugged"
-    );
+    server.groups.insert("desk".into(), group);
 }
 
-/// Every monitor of a Shared process was unplugged before the service
-/// started: the root prepared its source and waits, no member ever showed
-/// and its sound was never permitted (decision
-/// `manager/quiesce-waits-for-output`).
+/// Decision `manager/quiesce-stops-a-shared-start`: a live root is stopped at
+/// any stage of its start, one that already ends is waited for.
 #[cfg(target_os = "linux")]
 #[test]
-fn shared_execstop_quiesce_accepts_a_root_that_never_showed() {
+fn shared_execstop_quiesce_takes_a_live_root_at_any_stage_but_not_one_that_ends() {
     let mut fixture = RuntimeFixture::new();
     fixture.base.server.enabled = ["A", "B"].map(String::from).into();
-    let generation = fixture.group.as_ref().unwrap().worker.ticket;
-    let owner = fixture.group.as_ref().unwrap().owner.output.clone();
-    let root = fixture.base.root.clone();
-    fixture
-        .base
-        .server
-        .recovery
-        .test_hold_generation(&owner, generation, &root);
-    let ready = |fixture: &mut RuntimeFixture| {
-        let group = fixture.group.take().unwrap();
-        let server = &mut fixture.base.server;
-        server.groups.insert("desk".into(), group);
-        let ready = server.shared_groups_quiesce_ready() && server.shared_outputs_quiesce_settled();
-        fixture.group = server.groups.remove("desk");
-        ready
-    };
-    assert!(ready(&mut fixture), "no monitor at all");
+    held_group(&mut fixture);
+    let server = &mut fixture.base.server;
+    for (profile, stage) in [
+        (false, Stage::Launched),
+        (true, Stage::Prepared),
+        (true, Stage::Active),
+    ] {
+        for member in [
+            MemberStage::Waiting,
+            MemberStage::Preparing,
+            MemberStage::Prepared,
+            MemberStage::Submitted,
+            MemberStage::Confirming,
+            MemberStage::Active,
+        ] {
+            let group = server.groups.get_mut("desk").unwrap();
+            group.profile = profile;
+            group.worker.stage = stage;
+            group.members[0].stage = member;
+            assert!(server.shared_groups_quiesce_ready(), "{stage:?} {member:?}");
+        }
+    }
+    let ends: [fn(&mut GroupWorker); 4] = [
+        |group| group.stopping = true,
+        |group| group.worker.closed = true,
+        |group| group.source_clean = Some(true),
+        |group| group.worker.clean = Some(true),
+    ];
+    for end in ends {
+        let group = server.groups.get_mut("desk").unwrap();
+        end(group);
+        assert!(!server.shared_groups_quiesce_ready());
+        let group = server.groups.get_mut("desk").unwrap();
+        group.stopping = false;
+        group.worker.closed = false;
+        group.source_clean = None;
+        group.worker.clean = None;
+    }
+    assert!(server.shared_groups_quiesce_ready());
+}
 
-    fixture.group.as_mut().unwrap().profile = false;
-    assert!(!ready(&mut fixture), "the root still prepares its source");
-    fixture.group.as_mut().unwrap().profile = true;
-    fixture.bind_and_prepare(0);
-    assert!(
-        !ready(&mut fixture),
-        "a monitor returned: its member prepares"
-    );
+/// The service stops while the root still loads its wallpaper: it had no
+/// source to retire, so its own clean receipt is the whole proof. Once the
+/// source was announced, its receipt is owed.
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_execstop_quiesce_certifies_a_root_stopped_before_its_source() {
+    for announced in [false, true] {
+        let mut fixture = RuntimeFixture::new();
+        let group = fixture.group.as_mut().unwrap();
+        group.profile = false;
+        group.worker.stage = Stage::Launched;
+        let output = group.owner.output.clone();
+        let root = group.worker.ticket.request;
+        if announced {
+            send(
+                &mut fixture.peer,
+                &json!({"event":"shared-profile-prepared","request":root,"sequence":1}),
+            )
+            .unwrap();
+        }
+        send(
+            &mut fixture.peer,
+            &json!({"event":"retired","request":root,"clean":true,"ok":true,"error":null}),
+        )
+        .unwrap();
+        accept_shared_quiesce(&mut fixture);
+        let server = &mut fixture.base.server;
+        server.observe_group_scope(
+            &output,
+            root,
+            json!({"kind":"clean-scope-retired","request":root,"output":output,
+                "scope":{"epoch":"synthetic"},"clean_receipt":true,
+                "root_exit":{"kind":"exit-code","code":0}}),
+        );
+        let ended = server.terminate(None, &wlr_platform::StopToken::default());
+        assert_eq!(ended.is_ok(), !announced, "{ended:?}");
+        let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+        assert_eq!(saved["runtime_active"], announced);
+    }
+}
+
+/// The compositor leaves as the service stops: the root has ended on its own
+/// and its receipts are still on the socket. Nothing is left to stop once it
+/// is retired.
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_quiesce_waits_for_a_root_that_ended_on_its_own() {
+    let mut fixture = restart_fixture();
+    let mut group = fixture.group.take().unwrap();
+    let root = group.worker.ticket.request;
+    for event in [
+        json!({"event":"shared-source-retired","request":root,"clean":true}),
+        json!({"event":"retired","request":root,"clean":true,"ok":false,
+            "cause":"compositor-lost","error":"Wayland connection lost"}),
+    ] {
+        send(&mut fixture.peer, &event).unwrap();
+    }
+    kill_root(&mut group);
+    fixture.group = Some(group);
+    held_group(&mut fixture);
+    let server = &mut fixture.base.server;
+    server.await_shared_settled(Instant::now() + Duration::from_secs(5));
+    assert!(server.groups.is_empty());
+    assert!(server.shared_groups_quiesce_ready());
 }
 
 /// A running member loses its monitor next to a separate process that has
@@ -3125,155 +2925,6 @@ fn shared_member_reports_a_lost_monitor_next_to_another_ticket() {
             "the monitor is back, main_slot={main_slot}"
         );
     }
-}
-
-/// The monitor is unplugged as the service stops: the member's report is
-/// still on the socket when ExecStop asks.
-#[test]
-fn shared_execstop_quiesce_reads_a_member_unplugged_during_the_stop() {
-    let mut fixture = RuntimeFixture::new();
-    fixture.base.server.enabled = ["A", "B"].map(String::from).into();
-    fixture.activate_first();
-    let group = fixture.group.as_ref().unwrap();
-    let root = group.worker.ticket.request;
-    let address = group.members[0].expected.address.clone();
-    send(
-        &mut fixture.peer,
-        &json!({"event":"shared-member-unbound","request":root,"output":address.output,
-            "member_request":address.ticket.request,
-            "member_connection":address.ticket.connection}),
-    )
-    .unwrap();
-    fixture.refresh_shared_quiesce().unwrap();
-    let (server, group) = fixture.parts();
-    assert_eq!(group.members[0].stage, MemberStage::Waiting);
-    assert!(server.member_quiesce_ready("desk", &group.members[0]));
-}
-
-// не запускался
-#[test]
-fn shared_execstop_quiesce_member_readiness_accepts_cancelled_unbound_stop() {
-    let mut fixture = RuntimeFixture::new();
-    let (server, group) = fixture.parts();
-    let member = &mut group.members[0];
-    server.enabled.remove(&member.expected.address.output);
-    member.stop_requested = true;
-    member.stage = MemberStage::CancelledUnbound;
-    assert!(member.expected.current.is_none());
-    assert!(member.deadline.is_none());
-    assert!(member.visual_receipt.is_none());
-    assert!(server.member_quiesce_ready("desk", member));
-
-    member.deadline = Some(Instant::now());
-    assert!(!server.member_quiesce_ready("desk", member));
-}
-
-/// Decision `manager/pending-missing-monitor-desired` (backlog C14): a member whose monitor is gone keeps a pending
-/// transaction with changed intent (new worker paths after an install). That
-/// parked desired intent does not block ExecStop; anything in exchange with a
-/// worker, a connected output or intent that is not the saved desired does.
-#[test]
-fn shared_execstop_quiesce_outputs_accept_absent_member_pending_with_changed_intent_only() {
-    let mut fixture = RuntimeFixture::new();
-    fixture.base.server.enabled = ["A", "B"].map(String::from).into();
-    let changed = fixture.change_waiting_member(1, 15);
-    {
-        let state = &fixture.base.server.state;
-        assert_ne!(
-            state.outputs["B"]
-                .confirmed
-                .as_ref()
-                .unwrap()
-                .value()
-                .unwrap(),
-            changed.value().unwrap(),
-            "confirmed keeps the old assignment"
-        );
-        assert!(state.outputs["B"].pending.as_ref().unwrap().awaits_output());
-    }
-    // Member A is still preparing: a transaction in progress always refuses.
-    fixture.bind_and_prepare(0);
-    assert!(!fixture.outputs_settled(), "preparing member transaction");
-    fixture.advance().unwrap();
-    let _activate = receive(&mut fixture.peer, 4096).unwrap();
-    assert!(!fixture.outputs_settled(), "submitted member transaction");
-    fixture.present(0, 0).unwrap();
-    fixture.advance().unwrap();
-    let _confirm = receive(&mut fixture.peer, 4096).unwrap();
-    assert!(!fixture.outputs_settled(), "confirming member transaction");
-    fixture.present(0, 1).unwrap();
-    fixture.advance().unwrap();
-    let _permit = receive(&mut fixture.peer, 4096).unwrap();
-    assert!(fixture.base.server.state.outputs["A"].pending.is_none());
-    assert!(
-        fixture.base.server.state.outputs["B"].pending.is_some(),
-        "absent member keeps its changed intent pending"
-    );
-    assert!(
-        fixture.outputs_settled(),
-        "parked intent of an absent output"
-    );
-
-    // The same pending with the unchanged (confirmed) assignment is accepted too.
-    let original = fixture.base.server.state.outputs["B"]
-        .confirmed
-        .clone()
-        .unwrap();
-    fixture.change_waiting_member(1, original.fps);
-    assert!(fixture.outputs_settled(), "unchanged parked intent");
-    fixture.change_waiting_member(1, changed.fps);
-
-    // Pending intent that is not the saved desired is never parked intent.
-    let mut other = changed.clone();
-    other.fps = 12;
-    fixture.base.server.desired.insert("B".into(), other);
-    assert!(!fixture.outputs_settled(), "pending differs from desired");
-    fixture
-        .base
-        .server
-        .desired
-        .insert("B".into(), changed.clone());
-    assert!(fixture.outputs_settled());
-
-    // A connected output with a waiting transaction is inconsistent: refuse.
-    let output = fixture.base.server.state.outputs.get_mut("B").unwrap();
-    output.connection = crate::manager::Connection::Present;
-    assert!(!fixture.outputs_settled(), "connected output");
-    let output = fixture.base.server.state.outputs.get_mut("B").unwrap();
-    output.connection = crate::manager::Connection::Absent;
-    assert!(fixture.outputs_settled());
-
-    // Recovery debt, a disabled member and a stop in progress all refuse.
-    let output = fixture.base.server.state.outputs.get_mut("B").unwrap();
-    output.recovery_required = Some(wlr_control::protocol::Problem::new(
-        wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
-        "unconfirmed",
-    ));
-    assert!(
-        fixture.outputs_settled(),
-        "a name of the state holds no process"
-    );
-    let output = fixture.base.server.state.outputs.get_mut("B").unwrap();
-    output.recovery_required = None;
-    fixture.base.server.enabled.remove("B");
-    assert!(!fixture.outputs_settled(), "disabled member");
-    fixture.base.server.enabled.insert("B".into());
-    fixture.group.as_mut().unwrap().members[1].stop_requested = true;
-    assert!(!fixture.outputs_settled(), "member stop in progress");
-    fixture.group.as_mut().unwrap().members[1].stop_requested = false;
-    assert!(fixture.outputs_settled());
-
-    // Pending without the owning group member (no root holds it) refuses.
-    let group = fixture.group.take().unwrap();
-    assert!(
-        !fixture.base.server.shared_outputs_quiesce_settled(),
-        "no group owner"
-    );
-    fixture.group = Some(group);
-
-    // The monitor returns: the member binds and prepares, the transaction runs.
-    fixture.bind_and_prepare(1);
-    assert!(!fixture.outputs_settled(), "pending on a connected output");
 }
 
 /// не запускался: решение «без сборок» 2026-11-23
@@ -3388,7 +3039,6 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
             .unwrap(),
     );
     fixture.activate_first();
-    assert!(fixture.outputs_settled());
     let output = fixture.group.as_ref().unwrap().owner.output.clone();
     let root = send_clean_root_receipts(&mut fixture);
     let saved = accept_shared_quiesce(&mut fixture);
@@ -3587,8 +3237,7 @@ fn shared_runtime_unbound_member_drops_gate_deadline_and_loop_sees_earliest_gate
     let member = &fixture.group.as_ref().unwrap().members[1];
     assert_eq!(member.deadline, None, "Waiting carries no gate");
     assert!(member.expected.current.is_none());
-    let (server, group) = fixture.parts();
-    assert!(server.member_quiesce_ready("desk", &group.members[1]));
+    let group = fixture.group.as_ref().unwrap();
     let remaining = group.members[0].deadline.expect("member A still preparing");
     let group = fixture.group.take().unwrap();
     fixture.base.server.groups.insert("desk".into(), group);
