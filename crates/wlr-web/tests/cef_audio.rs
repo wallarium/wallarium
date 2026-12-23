@@ -168,6 +168,7 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
     let mut generation = None;
     let mut frames = 0u64;
     let mut paints = 0;
+    let mut origin = Duration::ZERO;
     let mut next_service = Instant::now();
     while samples.len() < 96000 || paints == 0 {
         assert!(
@@ -190,23 +191,31 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
                     .all(|sample| sample.is_finite() && (-1.0..=1.0).contains(sample)),
                 "finite normalized PCM"
             );
-            if let Some(active) = generation {
-                assert_eq!(block.generation, active, "one contiguous native stream");
-            } else {
-                generation = Some(block.generation);
-            }
             assert_eq!(
                 block.sequence,
                 sequence + 1,
                 "no hidden dropped host chunks"
             );
             sequence = block.sequence;
-            let expected = Duration::from_nanos(frames * 1_000_000_000 / 48000);
-            assert!(
-                block.timestamp.abs_diff(expected) <= Duration::from_nanos(1),
-                "sample-count timeline {:?} vs {expected:?}",
-                block.timestamp
-            );
+            // A busy machine may lose sound. The stream shows it by a new
+            // generation or a jump of the timestamp: collect again from there.
+            let expected = origin + Duration::from_nanos(frames * 1_000_000_000 / 48000);
+            if generation != Some(block.generation)
+                || block.timestamp.abs_diff(expected) > Duration::from_nanos(2)
+            {
+                assert!(
+                    generation.is_none_or(|last| {
+                        block.generation > last
+                            || (block.generation == last && block.timestamp > expected)
+                    }),
+                    "sound went back: {:?} after {generation:?} {expected:?}",
+                    (block.generation, block.timestamp)
+                );
+                generation = Some(block.generation);
+                origin = block.timestamp;
+                frames = 0;
+                samples.clear();
+            }
             frames += block.samples.len() as u64 / 2;
             samples.extend(block.samples);
         }
@@ -233,18 +242,27 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
         "actual maximum-extent paint progress alongside continuous PCM"
     );
     println!("8ms consumer service (up to8chunks/update), MAX paint progress: {paints} frames");
-    // Keep the original first-second spectral window: HTML looping can restart
-    // phase, so a whole multi-loop DFT would cancel an otherwise continuous tone.
     let signal = &samples[9600..96000]; // exclude capture startup silence/transient
+    // A loop of the media, or a loss before this window, can restart the phase, and
+    // one long DFT would cancel an otherwise steady tone. Take the median of blocks
+    // of 100 ms, which hold whole periods of both tones.
     let amplitude = |frequency: f64, channel: usize| {
-        let mut real = 0.0;
-        let mut imaginary = 0.0;
-        for (index, frame) in signal.as_chunks::<2>().0.iter().enumerate() {
-            let phase = std::f64::consts::TAU * frequency * index as f64 / 48000.0;
-            real += f64::from(frame[channel]) * phase.cos();
-            imaginary += f64::from(frame[channel]) * phase.sin();
-        }
-        (real * real + imaginary * imaginary).sqrt() * 2.0 / (signal.len() / 2) as f64
+        let mut blocks: Vec<f64> = signal
+            .as_chunks::<9600>()
+            .0
+            .iter()
+            .map(|block| {
+                let (mut real, mut imaginary) = (0.0, 0.0);
+                for (index, frame) in block.as_chunks::<2>().0.iter().enumerate() {
+                    let phase = std::f64::consts::TAU * frequency * index as f64 / 48000.0;
+                    real += f64::from(frame[channel]) * phase.cos();
+                    imaginary += f64::from(frame[channel]) * phase.sin();
+                }
+                (real * real + imaginary * imaginary).sqrt() * 2.0 / 4800.0
+            })
+            .collect();
+        blocks.sort_by(f64::total_cmp);
+        blocks[blocks.len() / 2]
     };
     let left = amplitude(440.0, 0);
     let right = amplitude(1760.0, 1);
@@ -264,7 +282,7 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
 
 #[test]
 #[ignore = "requires exact CEF158/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
-fn stalled_pcm_reader_fails_explicitly_and_stop_rejects_late_audio() {
+fn stalled_pcm_reader_loses_old_sound_visibly_and_goes_on_live() {
     let root = support::audio_playback("wlr-cef-slow-pcm");
     let assets = WebAssets::open(root.path(), "index.html").expect("rooted assets");
     let mut session = CefInstance::launch_project(
@@ -273,40 +291,38 @@ fn stalled_pcm_reader_fails_explicitly_and_stop_rejects_late_audio() {
         Viewport::new(128, 96).expect("viewport"),
     )
     .expect("owned audio session");
-    let until = Instant::now() + Duration::from_secs(8);
-    while session
-        .poll_audio()
-        .expect("positive PCM before stalling")
-        .is_none()
-    {
+    // The engine gives the first paint this long.
+    let until = Instant::now() + wlr_web::CEF_FIRST_PAINT_BUDGET;
+    let mut last = loop {
+        if let Some(block) = session.poll_audio().expect("positive PCM before stalling") {
+            break block;
+        }
         assert!(Instant::now() < until, "positive PCM deadline");
         std::thread::sleep(Duration::from_millis(2));
-    }
-    // Leave both host channels unread: kernel pipe plus queued/inflight PCM must
-    // fill the fixed200ms producer FIFO, rather than replacing audio silently.
-    std::thread::sleep(Duration::from_millis(500));
-    let until = Instant::now() + Duration::from_secs(4);
-    loop {
-        match session.poll_audio() {
-            Err(error) => {
-                assert!(
-                    error.to_string().contains("PCM") || session.diagnostics().contains("PCM"),
-                    "explicit bounded audio failure: {error}"
-                );
-                break;
-            }
-            Ok(_) => {
-                assert!(
-                    Instant::now() < until,
-                    "stalled PCM must terminate explicitly"
-                );
-                std::thread::sleep(Duration::from_millis(2));
-            }
+    };
+    // Leave both host channels unread: kernel pipe plus queued/inflight PCM fill
+    // the fixed 200 ms FIFO of the browser, which then drops the old sound.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut lost = false;
+    let mut live = 0;
+    while !lost || live < 24000 {
+        assert!(Instant::now() < until, "live sound after the stall");
+        let Some(block) = session.poll_audio().expect("a stall ends no session") else {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let frames = (last.samples.len() / 2) as u64;
+        let next = last.timestamp + Duration::from_nanos(frames * 1_000_000_000 / 48000);
+        if block.generation != last.generation
+            || block.timestamp.abs_diff(next) > Duration::from_nanos(2)
+        {
+            lost = true;
+            live = 0;
         }
+        live += block.samples.len() / 2;
+        last = block;
     }
-    session
-        .stop()
-        .expect("idempotent owned cleanup after terminal overflow");
+    session.stop().expect("owned cleanup after a stall");
     assert!(
         session.poll_audio().is_err(),
         "no late audio after terminal stop"

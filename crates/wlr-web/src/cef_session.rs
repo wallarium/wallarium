@@ -1578,10 +1578,11 @@ impl CefInstance {
     /// Polls bounded browser PCM, preserving paints for poll_frame. Returned chunks
     /// contain at most480 stereo frames at48kHz. Stream generations and sample-count
     /// timestamps are independent of the monitor and viewport. Drain regularly:
-    /// overflowing the200ms FIFO is an explicit session failure, never hidden loss.
+    /// sound that falls 200 ms behind is dropped and goes on live, in the browser
+    /// as a new generation and here as a jump of the timestamp.
     ///
     /// # Errors
-    /// Stops on malformed/truncated IPC, sample/sequence discontinuity or FIFO overflow.
+    /// Stops on malformed/truncated IPC or a sample/sequence discontinuity of it.
     pub fn poll_audio(&mut self) -> Result<Option<crate::OwnedPcm>, WebError> {
         let Self { instance, views } = self;
         if instance.child.is_none() {
@@ -3645,9 +3646,6 @@ impl Instance {
             return Err(WebError::Limit("CEF PCM sample timeline discontinuity"));
         }
         let frames = header.height as usize;
-        if self.pcm_frames + frames > 9600 || self.pcm.len() >= 64 {
-            return Err(WebError::Limit("host PCM200ms FIFO overflow"));
-        }
         let mut samples = Vec::with_capacity(frames * 2);
         for bytes in self.pcm_payload.as_chunks::<4>().0 {
             let sample = f32::from_le_bytes(*bytes);
@@ -3657,6 +3655,13 @@ impl Instance {
             samples.push(sample);
         }
         self.pcm_payload.clear();
+        if self.pcm_frames + frames > 9600 || self.pcm.len() >= 64 {
+            // The consumer fell behind: the backlog goes, and the timestamp of
+            // the next chunk jumps over it.
+            self.pcm.clear();
+            self.pcm_frames = 0;
+            self.pcm_emitted_frames = self.pcm_received_frames;
+        }
         self.pcm_frames += frames;
         self.pcm_received_frames = self
             .pcm_received_frames
@@ -4697,13 +4702,19 @@ mod tests {
                 .drain_pcm(&session.views)
                 .expect("separate PCM pipe drains with stdout blocked");
             while let Some(packet) = session.instance.pcm.pop_front() {
-                if let Some(expected) = expected_sequence {
+                if let Some((generation, expected)) = expected_sequence {
+                    // A busy machine may lose sound, but only with a new generation.
+                    let expected = if packet.header.generation == generation {
+                        expected
+                    } else {
+                        0
+                    };
                     assert_eq!(
                         packet.header.sequence, expected,
-                        "no PCM loss during paint stall"
+                        "no hidden PCM loss during paint stall"
                     );
                 }
-                expected_sequence = Some(packet.header.sequence + 1);
+                expected_sequence = Some((packet.header.generation, packet.header.sequence + 1));
                 frames += (packet.samples.len() / 2) as u64;
                 session.instance.pcm_frames -= packet.samples.len() / 2 - packet.offset;
             }

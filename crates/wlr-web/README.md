@@ -278,13 +278,14 @@ A dedicated PCM pipe lets
 PCM progress while maximum-size paints are backpressured. The helper FIFO includes queued
 and checked-out blocks and allows at most9600 frames/16 buffers; the host FIFO separately
 allows9600 frames/64 packets. These are separate bounds, not a200ms end-to-end latency claim.
-Capacity/discontinuity/malformed data are explicit session failures, never silent latest-only
-PCM loss. The writer cannot hold the producer's bounded CPU-only mailbox lock during I/O.
+Discontinuous or malformed data ends the session. A side that falls behind by its whole FIFO
+drops the old sound and goes on live, and the loss is never hidden: the helper starts a new
+generation, the host lets the timestamp of the next chunk jump. The writer cannot hold the producer's bounded CPU-only mailbox lock during I/O.
 
 Native checks cover stereo/bin pixels, one timestamp held450ms before/during V8 preparation,
 missing ACK timeout, real page reload with old data/ACK replay, continuous authored WAV
-L440/R1760Hz capture, MAX paint progress,800ms unread paint with contiguous PCM, slow PCM
-failure and clean stop. The common AU04 proof uses the actual private sink monitor and
+L440/R1760Hz capture, MAX paint progress,800ms unread paint with contiguous PCM, live sound
+after a stall and clean stop. The common AU04 proof uses the actual private sink monitor and
 production FFT before the real renderer and shared wgpu uploader. A synthetic flat-spectrum
 Hexagon saturation attempt is retained as a failed stress artifact; it is not a normal-use
 or system-monitor acceptance result.
