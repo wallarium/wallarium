@@ -497,19 +497,14 @@ impl VideoHandoff {
         self.committed |= healthy && has_frame;
     }
 }
-/// Joins the cancelled sound preparation of a refused video and stops what it
-/// prepared. Its own refusal adds nothing: only a decoder it could not retire
-/// is a failure.
+/// Ends the cancelled sound preparation of a refused video and stops what it
+/// prepared.
 fn retire_refused(
     prepare: crate::preparation::Preparation<Result<Option<wlr_video::PreparedVideoAudio>>>,
 ) -> Result<()> {
-    match prepare
-        .join()
-        .map_err(|_| anyhow::anyhow!("video audio preparation panicked"))?
-    {
-        Ok(Some(mut prepared)) => Ok(prepared.stop()?),
-        Err(error) if crate::cleanup::left_running(&error) => Err(error),
-        Ok(None) | Err(_) => Ok(()),
+    match prepare.retire()?.flatten() {
+        Some(mut prepared) => Ok(prepared.stop()?),
+        None => Ok(()),
     }
 }
 
@@ -655,26 +650,8 @@ impl GroupedVideoPlayback {
         let active = self.active.as_mut().map_or(Ok(()), |active| active.stop());
         let silent = self.silent.stop();
         let worker = self.prepare.take().map_or(Ok(()), |worker| {
-            match worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("video audio preparation panicked"))?
-            {
-                Ok(prepared) => {
-                    self.prepared = prepared;
-                    Ok(())
-                }
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<wlr_video::VideoAudioError>(),
-                        Some(wlr_video::VideoAudioError::Decode(
-                            wlr_video::VideoError::Cancelled
-                        ))
-                    ) =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
+            self.prepared = worker.retire()?.flatten();
+            Ok(())
         });
         let prepared = self
             .prepared

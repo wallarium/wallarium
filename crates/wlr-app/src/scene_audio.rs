@@ -491,17 +491,8 @@ impl SceneSounds {
             .as_mut()
             .map_or(Ok(()), |session| Ok(session.stop()?));
         let worker = self.prepare.take().map_or(Ok(()), |worker| {
-            match worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("scene sound preparation panicked"))?
-            {
-                Ok(prepared) => {
-                    self.prepared = Some(prepared);
-                    Ok(())
-                }
-                Err(error) if preparation_cancelled(&error) => Ok(()),
-                Err(error) => Err(error),
-            }
+            self.prepared = worker.retire()?;
+            Ok(())
         });
         let prepared = self
             .prepared
@@ -602,24 +593,6 @@ pub(crate) fn snapshot_inputs(
     }
     control.check()?;
     Ok(inputs)
-}
-
-fn preparation_cancelled(error: &anyhow::Error) -> bool {
-    let cancelled = |error: &wlr_video::SceneSoundError| {
-        matches!(
-            error,
-            wlr_video::SceneSoundError::Source {
-                error: wlr_video::VideoError::Cancelled,
-                ..
-            }
-        )
-    };
-    matches!(
-        error.downcast_ref::<wlr_video::VideoError>(),
-        Some(wlr_video::VideoError::Cancelled)
-    ) || error
-        .downcast_ref::<wlr_video::SceneSoundError>()
-        .is_some_and(cancelled)
 }
 
 fn retire_preparation_failure(mut failure: wlr_video::SceneSoundPrepareFailure) -> anyhow::Error {

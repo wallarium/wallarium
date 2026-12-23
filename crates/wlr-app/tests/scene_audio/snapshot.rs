@@ -85,7 +85,10 @@ fn caller_refuses_cancelled_budget_invalid_gain_and_changed_source_before_decode
         &control,
     )
     .unwrap_err();
-    assert!(preparation_cancelled(&error));
+    assert!(matches!(
+        error.downcast_ref::<wlr_video::VideoError>(),
+        Some(wlr_video::VideoError::Cancelled)
+    ));
     assert!(
         snapshot_inputs(
             vec![SnapshotSource {
@@ -126,7 +129,7 @@ fn ordinary_owned_failure_preserves_cancellation_after_actual_retirement() {
         wlr_video::SceneSoundSession::prepare_owned_snapshot_cancellable(Vec::new(), &control)
             .unwrap_err();
     let error = retire_preparation_failure(failure);
-    assert!(preparation_cancelled(&error));
+    assert!(!crate::cleanup::left_running(&error));
     assert!(matches!(
         error.downcast_ref::<wlr_video::SceneSoundError>(),
         Some(wlr_video::SceneSoundError::Source {
