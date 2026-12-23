@@ -165,6 +165,7 @@ pub(super) fn load_configured<'text>(
         props,
         scene_asset,
     )?;
+    let pivot = [origin[0], origin[1]];
     let scale = vector(object.get("scale"), [1.0; 3], props, scene_asset)?;
     let angles = vector(object.get("angles"), [0.0; 3], props, scene_asset)?;
     if angles[0] != 0.0 || angles[1] != 0.0 {
@@ -260,6 +261,7 @@ pub(super) fn load_configured<'text>(
         size: [image.width as f32, image.height as f32],
         source: crate::ImageSource::Texture(image),
         origin,
+        pivot,
         parallax_depth: [0.; 2],
         perspective,
         scale,
@@ -1371,6 +1373,7 @@ mod tests {
     #[test]
     fn live_canvas_keeps_the_centre_and_charges_the_budget() {
         let mut image = SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             size: [3.0, 2.0],
             source: crate::ImageSource::Texture(crate::DecodedImage {

@@ -234,6 +234,7 @@ fn fullscreen_snapshots_keep_the_loaded_placement_through_live_updates() {
         assert_eq!(image.scale, [1.; 3]);
         assert_eq!(image.angles, [0.; 3]);
         let expected = ImageLayerState {
+            pivot: image.pivot,
             origin: image.origin,
             size: image.size,
             scale: image.scale,

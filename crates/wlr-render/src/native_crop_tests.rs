@@ -88,6 +88,7 @@ fn scene(storage: [u32; 2], tint: bool) -> Scene {
         height: LOGICAL[1],
         clear_color: [0.; 4],
         images: vec![wlr_content::SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source,
             origin: [3.5, 2.5, 0.],

@@ -388,6 +388,7 @@ fn owned_tint_scene() -> wlr_content::Scene {
         property_animations: Vec::new(),
         property_modules: vec![module],
         images: vec![wlr_content::SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: wlr_content::ImageSource::Texture(wlr_content::DecodedImage {
                 width: 1,

@@ -286,7 +286,7 @@ impl SceneRenderer {
                 camera,
                 self.scene_size[0],
                 image.base_origin,
-                image.parallax_depth,
+                image.parallax,
             )?;
             *origin = crate::camera_shake::translated(
                 *origin,

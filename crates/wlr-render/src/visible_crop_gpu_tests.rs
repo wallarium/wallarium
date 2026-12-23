@@ -73,6 +73,7 @@ fn tint(blend_mode: u32) -> ImageEffect {
 
 fn layer(size: [u32; 2], effects: Vec<ImageEffect>) -> SceneImage {
     SceneImage {
+        pivot: [size[0] as f32 / 2., size[1] as f32 / 2.],
         initially_visible: true,
         source: ImageSource::Texture(pattern(size[0], size[1], 1)),
         origin: [size[0] as f32 / 2., size[1] as f32 / 2., 0.],

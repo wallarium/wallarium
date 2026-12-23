@@ -101,6 +101,7 @@ mod scene_shape_tests {
 
     fn scene(images: usize) -> Scene {
         let image = || SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::Texture(DecodedImage {
                 width: 1,
@@ -1041,7 +1042,7 @@ struct ImageDraw {
     blend: usize,
     base_origin: [f32; 2],
     base_size: [f32; 2],
-    parallax_depth: [f32; 2],
+    parallax: ParallaxLayer,
     /// Perspective layers and fullscreen layers reading the scene prefix stay fixed under shake.
     shake_fixed: bool,
     /// Index into `SceneRenderer::timed_images` of a native timed source.
@@ -1141,7 +1142,7 @@ impl ImageDraw {
             blend: image_blend_pipeline(image.blend_mode),
             base_origin: [image.origin[0], image.origin[1]],
             base_size: image.size,
-            parallax_depth: image.parallax_depth,
+            parallax: ParallaxLayer::new(image.parallax_depth, image.pivot, scene_size),
             shake_fixed: image.perspective,
             timed: None,
             live: LiveSource::for_image(image, None, 0, false),
@@ -1211,7 +1212,7 @@ impl ImageDraw {
 
     fn layer_placement(
         &self,
-        scene_width: u32,
+        scene_size: [u32; 2],
         camera: CameraOffset,
         state: &wlr_content::ImageLayerState,
     ) -> Result<[f32; 4], RenderError> {
@@ -1252,9 +1253,9 @@ impl ImageDraw {
         let [width, height] = if state.visible { extent } else { [0.; 2] };
         let [x, y] = camera_origin(
             camera,
-            scene_width,
+            scene_size[0],
             [state.origin[0], state.origin[1]],
-            self.parallax_depth,
+            ParallaxLayer::new(self.parallax.depth, state.pivot, scene_size),
         )?;
         Ok([x, y, width, height])
     }
@@ -1303,6 +1304,7 @@ impl ImageDraw {
         params.v[7] = placement;
         params.v[8][0] = state.angles[2];
         self.base_origin = [state.origin[0], state.origin[1]];
+        self.parallax = ParallaxLayer::new(self.parallax.depth, state.pivot, scene_size);
         self.base_size = state.size;
         if !self.live.uses_composite_color() {
             // An indirect SceneScript write can reach an otherwise static alpha.
@@ -1534,14 +1536,31 @@ fn normalized_quad_point(placement: [f32; 4], angle: f32, point: [f64; 2]) -> Op
     uv.iter().all(|n| n.is_finite()).then_some(uv)
 }
 
+/// What camera parallax reads from a layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ParallaxLayer {
+    depth: [f32; 2],
+    /// Layer pivot relative to the scene centre, Y up.
+    from_centre: [f32; 2],
+}
+
+impl ParallaxLayer {
+    fn new(depth: [f32; 2], pivot: [f32; 2], scene_size: [u32; 2]) -> Self {
+        Self {
+            depth,
+            from_centre: std::array::from_fn(|axis| pivot[axis] - scene_size[axis] as f32 * 0.5),
+        }
+    }
+}
+
 fn camera_origin(
     offset: CameraOffset,
     scene_width: u32,
     base: [f32; 2],
-    depth: [f32; 2],
+    layer: ParallaxLayer,
 ) -> Result<[f32; 2], RenderError> {
     let delta = offset
-        .origin_delta(scene_width, depth)
+        .origin_delta(scene_width, layer.from_centre, layer.depth)
         .map_err(|error| RenderError::Input(format!("camera: {error}")))?;
     if delta
         .iter()
@@ -1571,7 +1590,7 @@ fn camera_candidate(
     active_time: Duration,
     sample: Option<SceneUv>,
     scene_width: u32,
-    layers: impl Iterator<Item = ([f32; 2], [f32; 2])>,
+    layers: impl Iterator<Item = ([f32; 2], ParallaxLayer)>,
 ) -> Result<CameraState, RenderError> {
     let proposed = camera
         .advanced(active_time, sample)
@@ -2618,7 +2637,7 @@ impl ImagePreparation<'_, '_, '_> {
                 blend,
                 base_origin: [image.origin[0], image.origin[1]],
                 base_size: image.size,
-                parallax_depth: image.parallax_depth,
+                parallax: ParallaxLayer::new(image.parallax_depth, image.pivot, scene_size),
                 shake_fixed: image.perspective || frame_fixed,
                 timed,
                 live,
@@ -2875,6 +2894,7 @@ impl SceneRenderer {
                 let layer = &scene.images[image];
                 let base = wlr_content::ImageLayerState {
                     origin: layer.origin,
+                    pivot: layer.pivot,
                     size: layer.size,
                     scale: layer.scale,
                     angles: layer.angles,
@@ -2911,7 +2931,11 @@ impl SceneRenderer {
                 camera.offset(),
                 scene.width,
                 [image.origin[0], image.origin[1]],
-                image.parallax_depth,
+                ParallaxLayer::new(
+                    image.parallax_depth,
+                    image.pivot,
+                    [scene.width, scene.height],
+                ),
             )?;
         }
         let mut vec3_slots = prepare_vec3_bindings(scene)?;
@@ -3613,7 +3637,7 @@ impl SceneRenderer {
             self.scene_size[0],
             self.images
                 .iter()
-                .map(|image| (image.base_origin, image.parallax_depth)),
+                .map(|image| (image.base_origin, image.parallax)),
         )?;
         let offset = proposed.offset();
         self.particles.validate_camera(offset)?;
@@ -3623,7 +3647,7 @@ impl SceneRenderer {
                 offset,
                 self.scene_size[0],
                 image.base_origin,
-                image.parallax_depth,
+                image.parallax,
             )
             .expect("same owned origins and candidate were checked before mutation");
             let centre = &mut image.composite.params_mut().v[7][..2];
@@ -3646,11 +3670,21 @@ impl SceneRenderer {
     pub fn reset_camera(&mut self, active_time: Duration) {
         self.camera.reset(active_time);
         self.camera_sample = None;
+        let offset = self.camera.offset();
         let mut moved = false;
         for image in &mut self.images {
+            // The next production reports a layer out of the camera's range.
+            let Ok(origin) = camera_origin(
+                offset,
+                self.scene_size[0],
+                image.base_origin,
+                image.parallax,
+            ) else {
+                continue;
+            };
             let centre = &mut image.composite.params_mut().v[7][..2];
-            moved |= *centre != image.base_origin[..];
-            centre.copy_from_slice(&image.base_origin);
+            moved |= *centre != origin[..];
+            centre.copy_from_slice(&origin);
         }
         if moved {
             self.hit_revision = self.hit_revision.wrapping_add(1);
@@ -3709,7 +3743,7 @@ impl SceneRenderer {
             .images
             .get(image)
             .ok_or_else(|| RenderError::Input("unknown live layer image".into()))?;
-        let placement = draw.layer_placement(self.scene_size[0], self.camera.offset(), state)?;
+        let placement = draw.layer_placement(self.scene_size, self.camera.offset(), state)?;
         self.update_layer_base(gpu, image, state, placement);
         Ok(())
     }
@@ -3779,7 +3813,7 @@ impl SceneRenderer {
             let animations = &mut layer.animations;
             let image = layer.image;
             let place = |state: &wlr_content::ImageLayerState| {
-                self.images[image].layer_placement(self.scene_size[0], camera, state)
+                self.images[image].layer_placement(self.scene_size, camera, state)
             };
             let mut state = layer.base.clone();
             for binding in &animations.properties {
@@ -3985,7 +4019,7 @@ impl SceneRenderer {
                     ));
                 }
                 let placement =
-                    draw.layer_placement(self.scene_size[0], self.camera.offset(), state)?;
+                    draw.layer_placement(self.scene_size, self.camera.offset(), state)?;
                 let _ = draw.write_layer(gpu, self.scene_size, state, placement);
                 for ((owner, key), value) in &old.script_constants {
                     let _ = draw.write_script_constant(gpu, *owner, key, value)?;
@@ -4110,7 +4144,7 @@ impl SceneRenderer {
             .images
             .get(image)
             .ok_or_else(|| RenderError::Input("unknown live layer image".into()))?;
-        let placement = draw.layer_placement(self.scene_size[0], self.camera.offset(), state)?;
+        let placement = draw.layer_placement(self.scene_size, self.camera.offset(), state)?;
         self.replace_image_texture(gpu, image, pixels)?;
         self.update_layer_base(gpu, image, state, placement);
         Ok(())
@@ -4798,7 +4832,7 @@ impl SceneRenderer {
                                 camera,
                                 self.scene_size[0],
                                 image.base_origin,
-                                image.parallax_depth,
+                                image.parallax,
                             )?;
                             let origin =
                                 camera_shake::translated(origin, shake, image.shake_fixed)?;
@@ -5035,14 +5069,14 @@ impl SceneRenderer {
                 passes,
                 composite,
                 base_origin,
-                parallax_depth,
+                parallax,
                 shake_fixed,
                 crop,
                 ..
             } = image;
             let Some(plan) = crop else { continue };
             let placed = region.and_then(|region| {
-                camera_origin(camera, self.scene_size[0], *base_origin, *parallax_depth)
+                camera_origin(camera, self.scene_size[0], *base_origin, *parallax)
                     .and_then(|origin| camera_shake::translated(origin, shake, *shake_fixed))
                     .ok()
                     .map(|origin| (region, origin))
@@ -5467,6 +5501,7 @@ mod tests {
     #[test]
     fn cursor_hit_uses_composed_shake() {
         let image = |origin, perspective| SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: wlr_content::ImageSource::Texture(DecodedImage {
                 width: 1,
@@ -5536,6 +5571,7 @@ mod tests {
             height: 64,
             clear_color: [0.0; 4],
             images: vec![SceneImage {
+                pivot: [24.; 2],
                 initially_visible: true,
                 source: wlr_content::ImageSource::Texture(DecodedImage {
                     width: 1,
@@ -5579,6 +5615,7 @@ mod tests {
         assert_eq!(renderer.hit_geometry_revision(), initial);
 
         let mut state = wlr_content::ImageLayerState {
+            pivot: [0.; 2],
             origin: [28.0, 24.0, 0.0],
             size: [4.0; 2],
             scale: [1.0; 3],
@@ -5745,6 +5782,13 @@ mod tests {
         );
     }
 
+    fn centred(depth: [f32; 2]) -> ParallaxLayer {
+        ParallaxLayer {
+            depth,
+            from_centre: [0.; 2],
+        }
+    }
+
     #[test]
     fn camera_candidate_validates_all_layers_before_committing_time_or_origins() {
         let state = CameraState::new(CameraConfig::new(64., 0., 64.).unwrap());
@@ -5756,7 +5800,11 @@ mod tests {
                 Duration::from_secs(1),
                 sample,
                 16_384,
-                [([10., 20.], [0.; 2]), ([10., 20.], [64.; 2])].into_iter()
+                [
+                    ([10., 20.], centred([0.; 2])),
+                    ([10., 20.], centred([64.; 2]))
+                ]
+                .into_iter()
             )
             .is_err(),
             "a later layer must reject the entire proposal"
@@ -5767,28 +5815,31 @@ mod tests {
             Duration::from_secs(1),
             sample,
             200,
-            std::iter::once(([10., 20.], [1., 0.])),
+            std::iter::once(([10., 20.], centred([1., 0.]))),
         )
         .unwrap();
         assert_eq!(valid.offset().components(), [2048., -2048.]);
         assert_eq!(state.offset().components(), [0.; 2]);
         assert_eq!(
-            camera_origin(valid.offset(), 200, [10., 20.], [0.; 2]).unwrap(),
+            camera_origin(valid.offset(), 200, [10., 20.], centred([0.; 2])).unwrap(),
             [10., 20.]
         );
-        assert!(camera_origin(valid.offset(), 200, [1.0e8, 20.], [1., 0.]).is_err());
+        assert!(camera_origin(valid.offset(), 200, [1.0e8, 20.], centred([1., 0.])).is_err());
         let opposite_base = [-50_000_000., 0.];
         let cancellation_sample = Some(SceneUv::new([1., 0.5]).unwrap());
         let unbounded = state
             .advanced(Duration::from_secs(1), cancellation_sample)
             .unwrap();
-        let delta = unbounded.offset().origin_delta(16_384, [4., 0.]).unwrap();
+        let delta = unbounded
+            .offset()
+            .origin_delta(16_384, [0.; 2], [4., 0.])
+            .unwrap();
         assert_eq!(delta, [134_217_728., 0.]);
         assert!((f64::from(opposite_base[0]) + f64::from(delta[0])).abs() < 1.0e8);
         assert!(
             matches!(
                 camera_candidate(&state, Duration::from_secs(1), cancellation_sample, 16_384,
-                    std::iter::once((opposite_base, [4., 0.]))),
+                    std::iter::once((opposite_base, centred([4., 0.])))),
                 Err(RenderError::Input(reason)) if reason == "camera origin delta outside finite scene range"
             ),
             "an opposite base must not hide an oversized independent camera delta"
@@ -5806,17 +5857,18 @@ mod tests {
             Duration::from_secs(1),
             sample,
             200,
-            std::iter::once(([10., 20.], [1., 2.])),
+            std::iter::once(([10., 20.], centred([1., 2.]))),
         )
         .unwrap();
-        let translated = camera_origin(proposed.offset(), 200, [10., 20.], [1., 2.]).unwrap();
+        let translated =
+            camera_origin(proposed.offset(), 200, [10., 20.], centred([1., 2.])).unwrap();
         assert!((translated[0] - 11.25).abs() < 1e-6);
         assert!((translated[1] - 25.).abs() < 1e-6);
         // Composite reads use the same immutable base, independent of layer angle
         // and how often a committed frame is rendered/captured.
         for _ in 0..3 {
             assert_eq!(
-                camera_origin(proposed.offset(), 200, [10., 20.], [1., 2.]).unwrap(),
+                camera_origin(proposed.offset(), 200, [10., 20.], centred([1., 2.])).unwrap(),
                 translated
             );
         }
@@ -5853,6 +5905,7 @@ mod tests {
             property_modules: vec![module],
             bloom: None,
             images: vec![SceneImage {
+                pivot: [0.; 2],
                 initially_visible: true,
                 parallax_depth: [0.; 2],
                 perspective: false,
@@ -6057,6 +6110,7 @@ mod tests {
         scene.images.insert(
             0,
             SceneImage {
+                pivot: [0.; 2],
                 initially_visible: true,
                 source: wlr_content::ImageSource::Texture(DecodedImage {
                     width: 1,
@@ -6147,6 +6201,7 @@ mod tests {
             });
             canvas.size = [3., 1.];
             let state = wlr_content::ImageLayerState {
+                pivot: canvas.pivot,
                 origin: canvas.origin,
                 size: canvas.size,
                 scale: canvas.scale,
@@ -6192,6 +6247,7 @@ mod tests {
             property_modules: Vec::new(),
             bloom: None,
             images: vec![SceneImage {
+                pivot: [0.; 2],
                 initially_visible: true,
                 parallax_depth: [0.; 2],
                 perspective: false,
@@ -6253,6 +6309,7 @@ mod tests {
                 property_modules: Vec::new(),
                 bloom: None,
                 images: vec![SceneImage {
+                    pivot: [0.; 2],
                     initially_visible: true,
                     parallax_depth: [0.; 2],
                     perspective: false,

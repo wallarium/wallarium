@@ -23,6 +23,8 @@ use crate::{
 pub struct ImageLayerState {
     /// Quad centre in scene coordinates (alignment applied).
     pub origin: [f32; 3],
+    /// The layer's own origin, as in [`SceneImage::pivot`].
+    pub pivot: [f32; 2],
     /// Unscaled quad size.
     pub size: [f32; 2],
     pub scale: [f32; 3],
@@ -369,6 +371,7 @@ impl TextCanvas {
             source: ImageSource::Texture(pixels),
             initially_visible: true,
             origin: state.origin,
+            pivot: state.pivot,
             parallax_depth: self.parallax_depth,
             perspective: self.perspective,
             size: state.size,
@@ -406,11 +409,13 @@ impl Target {
             effective
         };
         let mut origin = placement.origin;
+        let pivot = [origin[0], origin[1]];
         // Same expression as the loader's alignment shift.
         origin[0] += self.anchor[0] * self.size[0] * placement.scale[0] * 0.5;
         origin[1] += self.anchor[1] * self.size[1] * placement.scale[1] * 0.5;
         ImageLayerState {
             origin,
+            pivot,
             size: self.size,
             scale: placement.scale,
             angles: placement.angles,
@@ -805,6 +810,7 @@ impl SceneScriptPlan {
             };
             let initial = ImageLayerState {
                 origin: image.origin,
+                pivot: image.pivot,
                 size: image.size,
                 scale: image.scale,
                 angles: image.angles,
@@ -1420,6 +1426,7 @@ impl LiveLayers {
                     target.size = image.size;
                     ImageLayerState {
                         origin: image.origin,
+                        pivot: image.pivot,
                         size: image.size,
                         scale: image.scale,
                         angles: image.angles,

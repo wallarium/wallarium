@@ -35,6 +35,7 @@ fn native_uniform_reuse_preserves_dynamic_chain_history_and_particles() {
     ]
     .repeat(2);
     scene.images.push(SceneImage {
+        pivot: [0.; 2],
         initially_visible: true,
         source: ImageSource::Texture(DecodedImage {
             width: 4,

@@ -2341,7 +2341,7 @@ enum DrawSource {
 
 #[derive(Debug)]
 struct ParticleDraw {
-    parallax_depth: [f32; 2],
+    parallax: crate::ParallaxLayer,
     /// Uploaded static normal map; an atlas normal lives in the atlas arena.
     normal: Option<ImageTarget>,
     /// Drawn by the refraction pipeline over a snapshot of the scene before it.
@@ -2857,7 +2857,7 @@ impl ParticleRenderer {
                 mapped_at_creation: false,
             });
             systems.push(ParticleDraw {
-                parallax_depth: system.placement.parallax_depth,
+                parallax: parallax_layer(&system.placement),
                 normal,
                 refractive: system.refraction.is_some(),
                 blend: system.blend,
@@ -3065,12 +3065,12 @@ impl ParticleRenderer {
             for system in self
                 .systems
                 .iter()
-                .filter(|system| system.parallax_depth != [0.; 2])
+                .filter(|system| system.parallax.depth != [0.; 2])
             {
                 rendered_uniform(
                     system.state.params,
                     self.scene_size[0],
-                    system.parallax_depth,
+                    system.parallax,
                     Some(camera),
                 )?;
             }
@@ -3210,7 +3210,7 @@ impl ParticleRenderer {
         let mut params = rendered_uniform(
             system.state.params,
             self.scene_size[0],
-            system.parallax_depth,
+            system.parallax,
             pose.camera,
         )?;
         // The placement offset is a raster shift too; zero for a centered fit.
@@ -3501,22 +3501,29 @@ fn model_rotation(model: &[[f32; 4]; 4], require_full_rank: bool) -> Option<[[f3
     Some([x, y, z])
 }
 
+fn parallax_layer(placement: &wlr_content::ParticlePlacement) -> crate::ParallaxLayer {
+    crate::ParallaxLayer {
+        depth: placement.parallax_depth,
+        from_centre: placement.pivot,
+    }
+}
+
 // Translate only the final visible copy, in scene axes after static/event placement.
 // This never feeds camera motion back into birth positions, frozen models or noise.
 fn rendered_uniform(
     mut params: Uniform,
     scene_width: u32,
-    depth: [f32; 2],
+    layer: crate::ParallaxLayer,
     camera: Option<crate::CameraOffset>,
 ) -> Result<Uniform, RenderError> {
-    if depth != [0.; 2]
+    if layer.depth != [0.; 2]
         && let Some(camera) = camera
     {
         let origin = crate::camera_origin(
             camera,
             scene_width,
             [params.model[3][0], params.model[3][1]],
-            depth,
+            layer,
         )?;
         // The camera delta is a Y-up scene displacement; an orthographic model
         // lives in the Y-mirrored simulation space the vertex stage mirrors back.
@@ -3758,6 +3765,7 @@ mod tests {
                 rgba: vec![255; 4],
             }),
             placement: wlr_content::ParticlePlacement {
+                pivot: [0.; 2],
                 worldspace: false,
                 parallax_depth: [0.; 2],
                 model: [
@@ -4596,6 +4604,10 @@ mod wave2_motion_tests;
 #[cfg(test)]
 #[test]
 fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_trail_eye() {
+    let centred = |depth| crate::ParallaxLayer {
+        depth,
+        from_centre: [0.; 2],
+    };
     let camera = crate::CameraState::new(crate::CameraConfig::new(0.5, 0., 1.).unwrap());
     let sample = Some(crate::SceneUv::new([0.75, 0.25]).unwrap());
     let camera = camera
@@ -4621,7 +4633,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
     let visible = rendered_uniform(
         frozen,
         200,
-        system.placement.parallax_depth,
+        parallax_layer(&system.placement),
         Some(camera.offset()),
     )
     .unwrap();
@@ -4637,7 +4649,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         rendered_uniform(
             frozen,
             200,
-            system.placement.parallax_depth,
+            parallax_layer(&system.placement),
             Some(camera.offset())
         )
         .unwrap()
@@ -4646,20 +4658,33 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         "no accumulated camera translation"
     );
     assert_eq!(
-        rendered_uniform(frozen, 200, [0.; 2], Some(camera.offset()))
+        rendered_uniform(frozen, 200, centred([0.; 2]), Some(camera.offset()))
             .unwrap()
             .model,
         original
     );
     assert_eq!(
-        rendered_uniform(frozen, 200, [0., 1.], Some(camera.offset()))
+        rendered_uniform(frozen, 200, centred([0., 1.]), Some(camera.offset()))
             .unwrap()
             .model[3],
-        [10., 45., 7., 1.]
+        [10., -5., 7., 1.]
+    );
+    // An off-centre layer is displaced by amount * depth * position as well.
+    system.placement.pivot = [10., 20.];
+    assert_eq!(
+        rendered_uniform(
+            frozen,
+            200,
+            parallax_layer(&system.placement),
+            Some(camera.offset())
+        )
+        .unwrap()
+        .model[3],
+        [25., 28.75, 7., 1.]
     );
     let mut invalid = frozen;
     invalid.model[3][0] = 100_000_000.;
-    assert!(rendered_uniform(invalid, 200, [1.; 2], Some(camera.offset())).is_err());
+    assert!(rendered_uniform(invalid, 200, centred([1.; 2]), Some(camera.offset())).is_err());
     assert_eq!(invalid.model[3][0], 100_000_000.);
     for depth in [[f32::NAN, 0.], [65., 0.]] {
         system.placement.parallax_depth = depth;

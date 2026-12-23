@@ -24,6 +24,7 @@ fn scene(images: Vec<SceneImage>, size: [u32; 2]) -> Scene {
 }
 fn image(source: ImageSource, size: [u32; 2], effects: Vec<ImageEffect>) -> SceneImage {
     SceneImage {
+        pivot: [0.; 2],
         initially_visible: true,
         source,
         origin: [size[0] as f32 * 0.5, size[1] as f32 * 0.5, 0.],
@@ -241,6 +242,7 @@ fn grown_canvas_keeps_the_prepared_red_mask_format_and_reservation() {
     let grown = scene(vec![masked_canvas([12, 6])], extent);
     let image = &grown.images[0];
     let state = wlr_content::ImageLayerState {
+        pivot: image.pivot,
         origin: image.origin,
         size: image.size,
         scale: image.scale,

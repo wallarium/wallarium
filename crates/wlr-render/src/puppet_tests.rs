@@ -81,6 +81,7 @@ fn scene(layers: Vec<PuppetLayer>) -> Scene {
         height: 64,
         clear_color: [0., 0., 0., 1.],
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::Texture(DecodedImage {
                 width: 1,

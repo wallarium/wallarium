@@ -97,6 +97,7 @@ fn scene() -> Scene {
         property_animations: Vec::new(),
         property_modules: vec![],
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::Texture(DecodedImage {
                 width: 2,

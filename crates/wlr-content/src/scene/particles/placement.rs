@@ -58,8 +58,10 @@ pub(super) fn compose(
     validate(model, asset)?;
     Ok(ParticlePlacement {
         worldspace: false,
-        model,
         parallax_depth: parent.map_or([0.; 2], |parent| parent.parallax_depth),
+        // The model lives in Y-down axes around the scene centre.
+        pivot: parent.map_or([model[3][0], -model[3][1]], |parent| parent.pivot),
+        model,
     })
 }
 

@@ -9,6 +9,7 @@ use wlr_content::{
 
 fn image(color: [u8; 4], origin: [f32; 3], size: [f32; 2], blend_mode: BlendMode) -> SceneImage {
     SceneImage {
+        pivot: [0.; 2],
         initially_visible: true,
         source: ImageSource::Texture(DecodedImage {
             width: 1,
@@ -44,6 +45,8 @@ fn scene(with_particles: bool) -> Scene {
         BlendMode::Opaque,
     );
     marker.parallax_depth = [1., 1.];
+    // At the scene centre: only the pointer moves the layer.
+    marker.pivot = [100., 50.];
     marker.effects.push(ImageEffect::Tint(Tint {
         mask: None,
         alpha: 1.,
@@ -440,6 +443,7 @@ fn rejected_output_or_camera_never_consumes_composition_or_changes_output_pixels
     let mut source = scene(false);
     source.images[1].origin[0] = 1.0e8;
     source.images[1].parallax_depth = [64., 0.];
+    source.images[1].pivot = [100., 50.];
     let mut renderer = SceneRenderer::new(&gpu, &source, wgpu::TextureFormat::Rgba8Unorm)
         .expect("valid neutral origins");
     let output = target(&gpu, [200, 100]);
@@ -633,6 +637,7 @@ fn transparent_layer_is_skipped_and_draws_again_with_live_params() {
             overlay.origin[0] = 120.;
             overlay.color[3] = 1.;
             let state = wlr_content::ImageLayerState {
+                pivot: overlay.pivot,
                 origin: overlay.origin,
                 size: overlay.size,
                 scale: overlay.scale,
@@ -841,6 +846,7 @@ fn property_animation_alpha_changes_render_and_capture_over_live_base() {
     );
     overlay.color[3] = 0.;
     let mut live = ImageLayerState {
+        pivot: overlay.pivot,
         origin: overlay.origin,
         size: overlay.size,
         scale: overlay.scale,

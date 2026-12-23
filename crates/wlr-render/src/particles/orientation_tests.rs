@@ -18,6 +18,7 @@ fn close(a: [f32; 4], b: [f32; 4]) -> bool {
 
 fn placement(model: [[f32; 4]; 4], worldspace: bool) -> wlr_content::ParticlePlacement {
     wlr_content::ParticlePlacement {
+        pivot: [0.; 2],
         model,
         worldspace,
         parallax_depth: [0.; 2],

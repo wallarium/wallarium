@@ -105,6 +105,7 @@ fn cursor_scene_with_shake(
         .images
         .iter()
         .map(|image| wlr_content::ImageLayerState {
+            pivot: image.pivot,
             origin: image.origin,
             size: image.size,
             scale: image.scale,

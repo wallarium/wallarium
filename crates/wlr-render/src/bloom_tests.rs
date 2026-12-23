@@ -423,6 +423,7 @@ mod offscreen {
     }
     fn layer(extent: [u32; 2], color: [u8; 4], origin: [f32; 3], size: [f32; 2]) -> SceneImage {
         SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
@@ -483,6 +484,7 @@ mod offscreen {
                 rgba: vec![180, 120, 40, 255],
             }),
             placement: ParticlePlacement {
+                pivot: [0.; 2],
                 worldspace: false,
                 parallax_depth: [0.; 2],
                 model: [

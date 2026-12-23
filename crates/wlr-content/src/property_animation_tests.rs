@@ -112,6 +112,7 @@ fn property_animation_origin_and_scale_share_loader_alignment() {
         ImagePropertyAnimation::new(property, parse(&animation, base)).unwrap()
     };
     let mut state = ImageLayerState {
+        pivot: [0.; 2],
         origin: [15.0, 20.0, 0.0],
         size: [10.0, 4.0],
         scale: [1.0; 3],

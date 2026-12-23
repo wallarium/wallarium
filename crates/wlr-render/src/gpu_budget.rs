@@ -71,6 +71,7 @@ fn empty_group_can_be_elided(scene: &Scene, image: &SceneImage) -> bool {
             source: ImageSource::AuthoredBase(pass),
             initially_visible: image.initially_visible,
             origin: image.origin,
+            pivot: image.pivot,
             parallax_depth: image.parallax_depth,
             perspective: image.perspective,
             size: image.size,
@@ -709,6 +710,7 @@ mod tests {
         effects: Vec<ImageEffect>,
     ) -> SceneImage {
         SceneImage {
+            pivot: [0.; 2],
             initially_visible,
             source,
             origin: [1., 0.5, 0.],

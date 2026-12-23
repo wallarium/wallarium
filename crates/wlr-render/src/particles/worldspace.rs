@@ -312,7 +312,7 @@ mod tests {
         let visible = rendered_uniform(
             params,
             200,
-            system.placement.parallax_depth,
+            parallax_layer(&system.placement),
             Some(camera.offset()),
         )
         .unwrap();

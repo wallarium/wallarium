@@ -496,6 +496,8 @@ fn parallax_scene(image_depth: f32, particle_depth: f32, shift: [f32; 2]) -> Sce
     system.emitter_origin[0] += shift[1];
     let mut scene = scene(vec![system], [4, 1]);
     scene.images.push(wlr_content::SceneImage {
+        // At the scene centre: only the pointer moves the layer.
+        pivot: [2., 0.5],
         initially_visible: true,
         source: wlr_content::ImageSource::Texture(wlr_content::DecodedImage {
             width: 4,

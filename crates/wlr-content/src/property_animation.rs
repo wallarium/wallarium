@@ -490,6 +490,9 @@ impl ImagePropertyAnimation {
                 self.curve.overlay(seconds, &mut authored);
                 for (axis, _) in &self.curve.channels {
                     state.origin[*axis] = authored[*axis] + offset[*axis];
+                    if let Some(pivot) = state.pivot.get_mut(*axis) {
+                        *pivot = authored[*axis];
+                    }
                 }
             }
         }

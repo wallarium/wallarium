@@ -1894,18 +1894,25 @@ impl ImageObject<'_> {
         } else {
             parallax_depth
         };
-        let (origin, size, scale, angles) = if fullscreen_snapshot {
+        let (origin, pivot, size, scale, angles) = if fullscreen_snapshot {
             if scale != [1.0, 1.0, 1.0] || angles != [0.0, 0.0, 0.0] {
                 return Err(unsupported(name, "transformed fullscreen scene snapshot"));
             }
             (
                 [width as f32 * 0.5, height as f32 * 0.5, 0.0],
+                [width as f32 * 0.5, height as f32 * 0.5],
                 [width as f32, height as f32],
                 scale,
                 angles,
             )
         } else {
-            (origin, size, scale, angles)
+            (
+                origin,
+                [authored_origin[0], authored_origin[1]],
+                size,
+                scale,
+                angles,
+            )
         };
         let puppet = puppet_models.load(
             assets,
@@ -1975,6 +1982,7 @@ impl ImageObject<'_> {
             source,
             initially_visible,
             origin,
+            pivot,
             parallax_depth,
             perspective,
             size,

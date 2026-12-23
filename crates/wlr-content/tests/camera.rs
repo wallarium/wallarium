@@ -174,6 +174,30 @@ fn camera_wrappers_resolve_once_for_image_and_static_text_depths() {
     assert!((loaded.images[0].angles[2] - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
 }
 
+/// Parallax measures the layer's own origin, not the quad centre that its
+/// alignment or text offset produces.
+#[test]
+fn pivot_is_the_authored_origin_of_aligned_images_and_text() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "font.ttf",
+        include_bytes!("../../../fixtures/fonts/dejavu-sans/DejaVuSans.ttf"),
+    );
+    scene(
+        &fixture,
+        json!({"cameraparallax":true}),
+        json!([
+            {"image":"models/base.json","origin":"40 50 0","size":"20 10","alignment":"left","parallaxDepth":"1 1"},
+            {"text":"AB","font":"font.ttf","pointsize":24,"origin":"60 30 0","horizontalalign":"left","parallaxDepth":"1 1"}
+        ]),
+    );
+    let loaded = load_scene(&fixture.0, None).unwrap();
+    for (image, pivot) in loaded.images.iter().zip([[40., 50.], [60., 30.]]) {
+        assert_eq!(image.pivot, pivot);
+        assert!(image.origin[0] > pivot[0] + 5., "the quad is to the right");
+    }
+}
+
 #[test]
 fn active_camera_and_depth_scripts_types_and_budgets_refuse_precisely() {
     let fixture = Fixture::new();

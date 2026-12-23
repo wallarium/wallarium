@@ -61,6 +61,7 @@ fn scene(translated: bool, shake: bool) -> Scene {
         property_modules: vec![],
         particles: vec![fog, sparkle],
         images: vec![SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::Texture(DecodedImage {
                 width: 1,

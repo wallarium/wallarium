@@ -339,6 +339,7 @@ fn layer_color_blend_uses_the_pixel_under_each_fragment() {
                     &gpu,
                     1,
                     &ImageLayerState {
+                        pivot: [0.; 2],
                         origin: [3.5, 0.5, 0.],
                         size: [3., 1.],
                         scale: [1.; 3],
@@ -407,6 +408,7 @@ impl Drop for SceneFixture {
 
 fn image_layer_state(image: &SceneImage) -> ImageLayerState {
     ImageLayerState {
+        pivot: image.pivot,
         origin: image.origin,
         size: image.size,
         scale: image.scale,

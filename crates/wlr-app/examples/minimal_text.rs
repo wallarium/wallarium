@@ -141,6 +141,7 @@ fn prepare(gpu: &Gpu, batch: &TextBatch) -> Result<Active> {
             .context("text budget overflow")?;
         ensure!(budget <= 8 << 20, "pair text budget exceeded");
         images.push(SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             size: [raster.image.width as f32, raster.image.height as f32],
             source: ImageSource::Texture(raster.image),

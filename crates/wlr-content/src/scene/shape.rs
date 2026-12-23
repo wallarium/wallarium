@@ -151,6 +151,7 @@ pub(super) fn load(
             initially_visible: true,
             source,
             origin,
+            pivot: [origin[0], origin[1]],
             parallax_depth: [0.0; 2],
             perspective: false,
             size: quad.size,

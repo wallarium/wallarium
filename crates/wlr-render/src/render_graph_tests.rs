@@ -427,6 +427,7 @@ fn skipping_the_stock_zero_alpha_solid_preserves_rgba_in_both_compositors() {
 
         let solid = &scene.images[1];
         let state = wlr_content::ImageLayerState {
+            pivot: solid.pivot,
             origin: solid.origin,
             size: solid.size,
             scale: solid.scale,
@@ -504,12 +505,14 @@ fn composition_layer_reads_the_prefix_under_its_own_transformed_quad() {
         );
         assert_eq!(capture(&scene, [4, 4]), expected);
     }
-    // A parallax scene composes the prefix with the production camera; at rest
-    // it is the same frame, and the layer read moves with its own depth.
+    // A parallax scene composes the prefix with the production camera, and the
+    // layer read moves with its own depth.
     let mut parallax = compose_scene(
         serde_json::json!({"id": 2, "image": "models/compose.json", "origin": "3 3 0", "size": "2 2", "copybackground": true, "parallaxDepth": "1 1"}),
     );
+    // At rest the layer sits twice as far from the centre as authored: at (3, 3).
     parallax["general"]["cameraparallax"] = serde_json::json!(true);
+    parallax["general"]["cameraparallaxamount"] = serde_json::json!(1);
     let scene = load(&fixture, parallax).unwrap();
     assert!(scene.parallax.is_some());
     assert_eq!(capture(&scene, [4, 4]), expected);
@@ -1058,6 +1061,7 @@ fn tint_scene(blend_mode: u32, alpha: f32, color: [f32; 3]) -> Scene {
         height: 2,
         clear_color: [0., 0., 0., 1.],
         images: vec![wlr_content::SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::Texture(DecodedImage {
                 width: 4,

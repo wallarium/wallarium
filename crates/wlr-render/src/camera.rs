@@ -154,19 +154,28 @@ pub fn map_surface_uv(value: [f64; 2], cover: [f32; 2]) -> Result<SceneUv, Camer
     SceneUv::from_surface_uv(value, cover)
 }
 
-/// Committed or proposed displacement, already in scene X-right/Y-up axes.
+/// Committed or proposed camera parallax, in scene X-right/Y-up axes.
+///
+/// A layer moves by `depth * (amount * (pivot - scene centre) + pointer part)`:
+/// the camera looks at the scene centre, so an off-centre layer is displaced
+/// even while the pointer rests (decision `scene/parallax-layer-position`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CameraOffset([f64; 2]);
+pub struct CameraOffset {
+    /// Pointer part, normalized to the scene width.
+    pointer: [f64; 2],
+    amount: f64,
+}
 
 impl CameraOffset {
-    /// Returns the unscaled normalized displacement, retaining f64 precision.
+    /// Returns the unscaled normalized pointer displacement, retaining f64 precision.
     pub fn components(self) -> [f64; 2] {
-        self.0
+        self.pointer
     }
 
     /// Produces the checked f32 translation to add to a layer's base origin.
     ///
-    /// Scene width scales both axes. Zero depth disables that axis; amount is
+    /// `from_centre` is the layer's pivot relative to the scene centre, Y up.
+    /// Scene width scales both pointer axes. Zero depth disables that axis; amount is
     /// never added to depth. The translation stays in scene axes even when the
     /// layer is rotated. The caller must also check addition to its base origin
     /// and all other layers before committing the proposed state/parameters.
@@ -175,7 +184,12 @@ impl CameraOffset {
     ///
     /// # Errors
     /// Rejects invalid width/depth or nonfinite calculated/upload values.
-    pub fn origin_delta(self, scene_width: u32, depth: [f32; 2]) -> Result<[f32; 2], CameraError> {
+    pub fn origin_delta(
+        self,
+        scene_width: u32,
+        from_centre: [f32; 2],
+        depth: [f32; 2],
+    ) -> Result<[f32; 2], CameraError> {
         if !(1..=MAX_SCENE_WIDTH).contains(&scene_width) {
             return Err(CameraError::SceneWidth);
         }
@@ -186,7 +200,9 @@ impl CameraOffset {
             return Err(CameraError::Depth);
         }
         let calculated: [f64; 2] = std::array::from_fn(|axis| {
-            f64::from(scene_width) * f64::from(depth[axis]) * self.0[axis]
+            f64::from(depth[axis])
+                * (f64::from(scene_width) * self.pointer[axis]
+                    + self.amount * f64::from(from_centre[axis]))
         });
         if calculated.iter().any(|component| !component.is_finite()) {
             return Err(CameraError::Offset);
@@ -232,7 +248,10 @@ impl CameraState {
 
     /// Returns the displacement without advancing time or modifying state.
     pub fn offset(&self) -> CameraOffset {
-        CameraOffset(self.displacement)
+        CameraOffset {
+            pointer: self.displacement,
+            amount: self.config.amount,
+        }
     }
 
     /// Proposes a sampled-input advance without changing this committed state.

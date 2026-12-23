@@ -108,6 +108,7 @@ fn appended_compound_preserves_an_existing_tint_slot_source_and_original_identit
         height: 200,
         clear_color: [0., 0., 0., 1.],
         images: vec![crate::SceneImage {
+            pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
