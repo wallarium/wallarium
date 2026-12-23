@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn levels_are_linear_from_silence_to_one() {
         assert_eq!(window(|_| [0.; 2]).stereo_bands(), [0.; 128]);
-        // Bin 3 fills almost a band alone, bin 750 lies inside a wide one with
+        // Bin 3 fills almost a band alone, bin 770 lies inside a wide one with
         // both halves that the Hann window gives its neighbours.
         for (bin, factor) in [(3, 0.98 + 0.5 * 0.02), (770, 2.)] {
             let band = band_of(bin as f32 * BIN_HZ).unwrap();
