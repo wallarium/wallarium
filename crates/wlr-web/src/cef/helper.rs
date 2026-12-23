@@ -2022,8 +2022,13 @@ unsafe extern "C" fn on_accelerated_paint(
                 // SAFETY: CEF keeps the single plane fd open through this callback.
                 // sendmsg duplicates it and only a completed copy or skip permits return.
                 let fd = unsafe { BorrowedFd::borrow_raw(plane.fd) };
+                let started = Instant::now();
                 let outcome = cef_gpu_frames::copy(&capture.socket, request, fd)
                     .unwrap_or_else(|fault| capture.fail(fault));
+                let took = started.elapsed();
+                if took >= cef_gpu_frames::SLOW_COPY {
+                    diagnostic(format_args!("DMA-BUF copy took {} ms", took.as_millis()));
+                }
                 // Before Ready, the startup deadline bounds retries for a skipped Draw.
                 match outcome {
                     CopyOutcome::Copied => capture.accept(),

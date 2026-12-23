@@ -35,7 +35,14 @@ pub(crate) const WAYLAND_SOCKET: &str = "/tmp/wlr-wayland/wayland-0";
 pub(crate) const FAILURE_EXIT_CODE: u8 = 86;
 pub(crate) const PROTOCOL_EXIT_CODE: u8 = 1;
 pub(crate) const FAILURE_PREFIX: &str = "DMA-BUF path failed: ";
-const COPY_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long the helper waits for the host's reply. The browser's buffer must not go
+/// back before it, so a late copy holds the browser, which paints nothing meanwhile,
+/// and the path stays. Longer than the host's own wait for the GPU: a live host
+/// answers first. Shorter than the 3 s a pause may take to settle and the 5 s of UI
+/// silence the host allows.
+const COPY_TIMEOUT: Duration = Duration::from_millis(2500);
+/// A copy slower than this is reported: the machine or its GPU is overloaded.
+pub(crate) const SLOW_COPY: Duration = Duration::from_millis(250);
 const REQUEST_BYTES: usize = 64;
 const REPLY_BYTES: usize = 16;
 const SEQUENCE_MASK: u64 = u64::MAX >> 3;
@@ -435,7 +442,15 @@ pub(crate) fn copy(
     request: Request,
     fd: BorrowedFd<'_>,
 ) -> Result<CopyOutcome, CopyFault> {
-    let deadline = Instant::now() + COPY_TIMEOUT;
+    copy_by(socket, request, fd, Instant::now() + COPY_TIMEOUT)
+}
+
+fn copy_by(
+    socket: &File,
+    request: Request,
+    fd: BorrowedFd<'_>,
+    deadline: Instant,
+) -> Result<CopyOutcome, CopyFault> {
     send(socket, &request.encode(), &[fd]).map_err(|_| CopyFault::Transport)?;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -443,7 +458,7 @@ pub(crate) fn copy(
             return Err(CopyFault::Timeout);
         }
         let timeout = Timespec {
-            tv_sec: 0,
+            tv_sec: remaining.as_secs().cast_signed(),
             tv_nsec: remaining.subsec_nanos().into(),
         };
         let mut watched = [PollFd::new(socket, PollFlags::IN)];
@@ -1214,6 +1229,50 @@ mod tests {
             drop(worker);
             drop(helper);
         }
+    }
+
+    /// Copies after a pause, as on a GPU busy with other work.
+    #[derive(Debug)]
+    struct LateSink(Duration);
+    impl GpuFrameSink for LateSink {
+        fn copy_in(&self, _: CefViewId, _: usize, _: GpuFrame<'_>) -> Result<(), GpuFrameError> {
+            thread::sleep(self.0);
+            Ok(())
+        }
+        fn release_view(&self, _: CefViewId) {}
+        fn forget_sources(&self, _: CefViewId) {}
+    }
+
+    #[test]
+    fn late_copy_is_a_copy_and_keeps_the_path() {
+        let (host, helper) = crate::cef_frames::pair().unwrap();
+        let request = request();
+        let sink = Arc::new(LateSink(Duration::from_millis(400)));
+        let worker = CopyWorker::start(host, sink, slots(request)).unwrap();
+        let file = File::open("/dev/null").unwrap();
+        assert_eq!(
+            copy(&helper, request, file.as_fd()),
+            Ok(CopyOutcome::Copied)
+        );
+        drop(worker);
+    }
+
+    #[test]
+    fn silent_host_times_out_and_a_gone_host_fails_at_once() {
+        let (host, helper) = crate::cef_frames::pair().unwrap();
+        let file = File::open("/dev/null").unwrap();
+        let soon = Instant::now() + Duration::from_millis(30);
+        assert_eq!(
+            copy_by(&helper, request(), file.as_fd(), soon),
+            Err(CopyFault::Timeout)
+        );
+        drop(host);
+        let started = Instant::now();
+        assert_eq!(
+            copy(&helper, request(), file.as_fd()),
+            Err(CopyFault::Transport)
+        );
+        assert!(started.elapsed() < COPY_TIMEOUT / 2);
     }
 
     #[test]
