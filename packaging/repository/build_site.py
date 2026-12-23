@@ -2,12 +2,14 @@
 
 publish.sh runs it in the packaging container, without network:
 
-    build_site.py --files DIR --current DIR --published DIR --key FILE --gnupg-home DIR
+    build_site.py --files DIR --current DIR --published DIR --config FILE --key FILE --gnupg-home DIR
                   [--passphrase-file FILE] --keyring DIR --time SECONDS --site DIR --packages DIR
 
 --current is the site as it is now (empty before the first publication) and --published the package files
-it names. --site gets the complete new site, for GitHub Pages; --packages every package file the new
-metadata names, for the "packages" release. --keyring is an empty directory in memory for the copy of the
+it names. --config is repository.conf with the addresses. --key has the public keys: the first one signs, and
+those after it are trusted too, while a new key takes over from an old one.
+--site gets the complete new site, for GitHub Pages; --packages every package file the new metadata names,
+ for the "packages" release. --keyring is an empty directory in memory for the copy of the
 private key. Nothing is written elsewhere.
 
 How the files stay consistent while GitHub's caches still serve some old ones:
@@ -33,8 +35,6 @@ import tarfile
 import tempfile
 import xml.etree.ElementTree
 
-SITE_URL = "https://wallarium.github.io/wallarium"
-PACKAGES_URL = "https://github.com/wallarium/wallarium/releases/download/packages"
 NAMES = {
     "deb": re.compile(r"(?P<name>[a-z0-9-]+)_(?P<version>[0-9.]+)-(?P<release>[0-9]+)_amd64\.deb"),
     "rpm": re.compile(r"(?P<name>[a-z0-9-]+)-(?P<version>[0-9.]+)-(?P<release>[0-9]+)\.x86_64\.rpm"),
@@ -42,6 +42,8 @@ NAMES = {
 }
 ARCHIVE = re.compile(r"wallarium-(?P<version>[0-9.]+)-x86_64-linux\.tar\.zst")
 STATE = "published.json"
+REPOSITORY = "wallarium-repository"
+SUFFIX = {"deb": "deb", "rpm": "rpm", "pacman": "pkg.tar.zst"}
 HERE = pathlib.Path(__file__).resolve().parent
 
 
@@ -62,6 +64,14 @@ def run(*command, **options):
     if done.returncode:
         raise Refused(f"{command[0]} failed: {done.stderr.decode(errors='replace').strip()}")
     return done.stdout
+
+
+def read_config(path):
+    """The values of repository.conf, as sh sees them."""
+    names = re.findall(r"^([A-Z_]+)=", pathlib.Path(path).read_text(), re.MULTILINE)
+    script = '. "$1"; shift; for name in "$@"; do eval "printf \'%s\\n\' \\"\\$$name\\""; done'
+    values = run("sh", "-euc", script, "sh", pathlib.Path(path).resolve(), *names).decode().splitlines()
+    return dict(zip(names, values, strict=True))
 
 
 # --------------------------------------------------------------------------- what is published
@@ -130,9 +140,10 @@ class Signer:
             folder.chmod(0o700)
         listing = run("gpg", "--homedir", self.public, "--batch", "--with-colons", "--show-keys", key).decode()
         rows = [row.split(":") for row in listing.splitlines()]
-        if [row[0] for row in rows].count("pub") != 1 or any(row[0] == "sec" for row in rows):
-            raise Refused(f"{key} is not one public key")
-        self.fingerprint = next(row[9] for row in rows if row[0] == "fpr")
+        self.trusted = [following[9] for row, following in zip(rows, rows[1:]) if row[0] == "pub"]
+        if not self.trusted or any(row[0] == "sec" for row in rows):
+            raise Refused(f"{key} has no public key, or a private one")
+        self.fingerprint = self.trusted[0]
         run("gpg", "--homedir", self.public, "--batch", "--import", key)
         if subprocess.run(["gpg", "--homedir", self.home, "--batch", "--list-secret-keys", self.fingerprint],
                           capture_output=True, check=False).returncode:
@@ -158,11 +169,38 @@ class Signer:
         if not re.search(rf"^\[GNUPG:\] VALIDSIG {self.fingerprint} ", status, re.MULTILINE):
             raise Refused(f"{arguments[0]} is not signed by {self.fingerprint}")
 
+    def rpm_key(self, path, work):
+        """The trusted key that signed the rpm."""
+        for number, key in enumerate(self.trusted):
+            database = work / f"rpmdb-{number}"
+            if not database.exists():
+                database.mkdir()
+                run("gpg", "--homedir", self.public, "--batch", "--armor", "--output", f"{database}.asc",
+                    "--export", key)
+                run("rpmkeys", "--dbpath", database, "--import", f"{database}.asc")
+            done = subprocess.run(["rpmkeys", "--dbpath", database, "--define", "_pkgverify_level signature",
+                                   "--checksig", path], capture_output=True, check=False)
+            if done.returncode == 0 and b"signatures OK" in done.stdout:
+                return key
+        raise Refused(f"{path.name} is not signed by a trusted key")
+
     def close(self):
         subprocess.run(["gpgconf", "--homedir", self.home, "--kill", "all"], capture_output=True, check=False)
 
 
-def collect(families, state, published, packages, signer):
+def build_repository_package(config, families, signer, folder):
+    """Adds the package that brings the address and the keys to the users."""
+    folder.mkdir()
+    run("bash", HERE / "build_package.sh", config, signer.public, folder, *signer.trusted)
+    for path in folder.iterdir():
+        for family, pattern in NAMES.items():
+            if pattern.fullmatch(path.name):
+                families[family][REPOSITORY] = path
+    if any(REPOSITORY not in files for files in families.values()):
+        raise Refused(f"{REPOSITORY} was not built for every family")
+
+
+def collect(families, state, published, packages, signer, work):
     """Puts every package file into `packages`: the published one where there is one, or a new one."""
     rows = {}
     known = {**state.get("previous", {}), **state.get("packages", {})}
@@ -172,14 +210,18 @@ def collect(families, state, published, packages, signer):
             row = known.get(path.name)
             if row:
                 if row["source"] != source:
-                    raise Refused(f"{path.name} is published already with other contents: build the packages with "
-                                  "the next --release number")
-                if family == "rpm" and state["key"] != signer.fingerprint:
-                    raise Refused(f"{path.name} is published already with the signature of the previous key: build the "
-                                  "packages with the next --release number")
+                    remedy = ("raise REPOSITORY_VERSION in repository.conf" if name == REPOSITORY else
+                              "build the packages with the next --release number")
+                    raise Refused(f"{path.name} is published already with other contents: {remedy}")
                 shutil.copyfile(published / path.name, target)
                 if sha256(target) != row["sha256"]:
                     raise Refused(f"the published {path.name} is not the file that was published")
+                if family == "rpm":
+                    try:
+                        signer.rpm_key(target, work)
+                    except Refused as refusal:
+                        raise Refused(f"{refusal}, and a published file is never replaced: keep the old key in the key "
+                                      "file, or build the packages with the next --release number") from refusal
             else:
                 shutil.copyfile(path, target)
                 if family == "rpm":
@@ -204,7 +246,7 @@ def apt_lists(in_release):
     return {path: digest for digest, _, path in (line.split() for line in found[1].splitlines())}
 
 
-def build_apt(rows, packages, current, site, signer, time, work):
+def build_apt(rows, packages, current, site, signer, time, work, config):
     pool = link_files(rows, "deb", packages, work / "deb")
     suite, lists = site / "apt/dists/stable", "main/binary-amd64"
     by_hash = suite / lists / "by-hash/SHA256"
@@ -228,21 +270,22 @@ def build_apt(rows, packages, current, site, signer, time, work):
             if not (by_hash / digest).exists():
                 shutil.copyfile(old / path, by_hash / digest)
     # The lists come from the site and the packages from the GitHub release.
-    (site / "apt/mirrors.txt").write_text(f"{SITE_URL}/apt/\ttype:index\n{PACKAGES_URL}/\ttype:deb\n")
+    (site / "apt/mirrors.txt").write_text(
+        f"{config['SITE_URL']}/apt/\ttype:index\n{config['PACKAGES_URL']}/\ttype:deb\n")
 
 
-def build_rpm(rows, packages, current, site, signer, time, work):
+def build_rpm(rows, packages, current, site, signer, time, work, config):
     pool = link_files(rows, "rpm", packages, work / "rpm")
     folder = site / "rpm" / str(time)
     if (current / "rpm" / str(time)).exists():
         raise Refused(f"rpm/{time} exists already")
     run("createrepo_c", "--quiet", "--no-database", "--revision", time, "--set-timestamp-to-revision",
-        "--baseurl", PACKAGES_URL + "/", "--outputdir", work, pool)
+        "--baseurl", config["PACKAGES_URL"] + "/", "--outputdir", work, pool)
     folder.mkdir(parents=True)
     shutil.move(work / "repodata", folder / "repodata")
     repomd = folder / "repodata/repomd.xml"
     signer.sign(repomd, f"{repomd}.asc", "--armor", "--detach-sign")
-    (site / "rpm/mirrorlist").write_text(f"{SITE_URL}/rpm/{time}/\n")
+    (site / "rpm/mirrorlist").write_text(f"{config['SITE_URL']}/rpm/{time}/\n")
     if (current / "rpm/mirrorlist").is_file():
         previous = (current / "rpm/mirrorlist").read_text().strip().rstrip("/").rsplit("/", 1)[1]
         shutil.copytree(current / "rpm" / previous, site / "rpm" / previous)
@@ -262,7 +305,7 @@ def build_pacman(rows, packages, site, signer, work):
         signer.sign(folder / name, folder / f"{name}.sig", "--detach-sign")
 
 
-def build_script(archive, version, key, signer, site, work):
+def build_script(archive, version, config, rows, packages, signer, site, work):
     """install.sh, and next to it the uninstaller for a copy in the home directory."""
     top = f"wallarium-{version[0]}-x86_64-linux"
     folder = site / "home" / version[0]
@@ -271,13 +314,21 @@ def build_script(archive, version, key, signer, site, work):
     run("tar", "--zstd", "-xf", archive, "-C", work, *names.values())
     for name, path in names.items():
         shutil.copyfile(work / path, folder / name)
-    values = {"VERSION": version[0], "FINGERPRINT": signer.fingerprint, "KEY": pathlib.Path(key).read_text().strip(),
+    values = {"VERSION": version[0], "FINGERPRINT": signer.fingerprint,
+              "ALL_KEYS": " ".join([*signer.trusted, *config["RETIRED_KEYS"].split()]),
+              "SITE_URL": config["SITE_URL"], "PACKAGES_URL": config["PACKAGES_URL"],
+              "ARCHIVES_URL": config["ARCHIVES_URL"], "REPOSITORY_VERSION": config["REPOSITORY_VERSION"],
               "ARCHIVE_SHA256": sha256(archive), "UNINSTALL_SHA256": sha256(folder / "uninstall.sh"),
               "LEFTOVERS_SHA256": sha256(folder / "leftovers.sh")}
+    for name, row in rows.items():
+        if row["name"] == REPOSITORY:
+            values[f"REPOSITORY_{row['family'].upper()}"] = f"{name} {row['sha256']}"
+            # Under a lasting name, for those who install it by hand.
+            shutil.copyfile(packages / name, site / f"{REPOSITORY}.{SUFFIX[row['family']]}")
     text = (HERE / "install.sh.in").read_text()
     for name, value in values.items():
-        if text.count(f"@{name}@") != 1:
-            raise Refused(f"install.sh.in: expected one @{name}@")
+        if f"@{name}@" not in text:
+            raise Refused(f"install.sh.in: @{name}@ is missing")
         text = text.replace(f"@{name}@", value)
     if left := re.search(r"@[A-Z0-9_]+@", text):
         raise Refused(f"install.sh.in: {left[0]} has no value")
@@ -287,7 +338,7 @@ def build_script(archive, version, key, signer, site, work):
 
 # --------------------------------------------------------------------------- the check of the result
 
-def verify(site, packages, state, signer, work):
+def verify(site, packages, state, signer, work, config):
     """What a client does: from the signature through the metadata to the package files."""
     expected = {name: row["sha256"] for name, row in state["packages"].items()}
     found = {}
@@ -313,19 +364,12 @@ def verify(site, packages, state, signer, work):
             root = xml.etree.ElementTree.fromstring(gzip.decompress(path.read_bytes()))
             for package in root.findall("c:package", space):
                 location = package.find("c:location", space)
-                if location.get("{http://www.w3.org/XML/1998/namespace}base") != PACKAGES_URL + "/":
+                if location.get("{http://www.w3.org/XML/1998/namespace}base") != config["PACKAGES_URL"] + "/":
                     raise Refused("rpm: a package does not come from the release")
                 found[location.get("href")] = package.find("c:checksum", space).text
-    database = work / "rpmdb"
-    database.mkdir()
-    run("gpg", "--homedir", signer.public, "--batch", "--armor", "--output", work / "key.asc", "--export")
-    run("rpmkeys", "--dbpath", database, "--import", work / "key.asc")
     for name in expected:
         if name.endswith(".rpm"):
-            answer = run("rpmkeys", "--dbpath", database, "--define", "_pkgverify_level signature",
-                         "--checksig", packages / name).decode()
-            if "signatures OK" not in answer:
-                raise Refused(f"rpm: {answer.strip()}")
+            signer.rpm_key(packages / name, work)
 
     folder = site / "pacman/x86_64"
     for name in ("wallarium.db", "wallarium.files"):
@@ -350,17 +394,19 @@ def build(options):
     site, packages = pathlib.Path(options.site), pathlib.Path(options.packages)
     current, published = pathlib.Path(options.current), pathlib.Path(options.published)
     families, archive, version = read_files(options.files)
+    config = read_config(options.config)
     state = json.loads((current / STATE).read_text()) if (current / STATE).is_file() else {}
     with tempfile.TemporaryDirectory(prefix="work.", dir=packages.parent) as name:
         work = pathlib.Path(name)
         signer = Signer(pathlib.Path(options.keyring), options.gnupg_home, options.key, options.passphrase_file)
         try:
             check_successor(state, version)
-            rows = collect(families, state, published, packages, signer)
-            build_apt(rows, packages, current, site, signer, options.time, work)
-            build_rpm(rows, packages, current, site, signer, options.time, work)
+            build_repository_package(options.config, families, signer, work / "repository")
+            rows = collect(families, state, published, packages, signer, work)
+            build_apt(rows, packages, current, site, signer, options.time, work, config)
+            build_rpm(rows, packages, current, site, signer, options.time, work, config)
             build_pacman(rows, packages, site, signer, work)
-            build_script(archive, version, options.key, signer, site, work)
+            build_script(archive, version, config, rows, packages, signer, site, work)
             if state and state["version"] != version[0]:
                 shutil.copytree(current / "home" / state["version"], site / "home" / state["version"])
             # The files of the previous publication stay in the release: a system may still have its lists.
@@ -369,7 +415,7 @@ def build(options):
                       "previous": state.get("packages", {})}
             (site / STATE).write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
             (site / ".nojekyll").touch()
-            verify(site, packages, result, signer, work)
+            verify(site, packages, result, signer, work, config)
         finally:
             signer.close()
     print(f"wallarium {version[0]}-{version[1]}, signed by {signer.fingerprint}: signatures, lists and files agree")
@@ -377,7 +423,7 @@ def build(options):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("files", "current", "published", "key", "gnupg-home", "keyring", "site", "packages"):
+    for name in ("files", "current", "published", "config", "key", "gnupg-home", "keyring", "site", "packages"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--passphrase-file")
     parser.add_argument("--time", type=int, required=True)

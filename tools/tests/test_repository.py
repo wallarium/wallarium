@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -286,8 +287,8 @@ class Prepare(Temporary):
     def setUp(self):
         super().setUp()
         self.tree = self.dir / "tree"
-        for name in ("packaging/repository/publish.sh", "packaging/linux/build/Containerfile", "README.md",
-                     "README.ru.md"):
+        for name in ("packaging/repository/publish.sh", "packaging/repository/repository.conf",
+                     "packaging/linux/build/Containerfile", "README.md", "README.ru.md"):
             (self.tree / name).parent.mkdir(parents=True, exist_ok=True)
             (self.tree / name).write_bytes((REPO / name).read_bytes())
         self.program("podman", f'#!/bin/sh\nprintf "%s\\n" "$@" >{self.dir}/podman.$1\n')
@@ -342,14 +343,30 @@ class Prepare(Temporary):
         self.assertTrue(list(signer.home.glob("private-keys-v1.d/*.key")))
 
 
+class Addresses(unittest.TestCase):
+    def test_only_repository_conf_has_them(self):
+        """Another hosting changes this file and the "push" of publish.sh."""
+        config = build_site.read_config(FOLDER / "repository.conf")
+        self.assertTrue(config["APT_URI"].endswith(config["SITE_URL"] + "/apt/mirrors.txt"))
+        found = [str(path.relative_to(REPO)) for path in (REPO / "packaging").rglob("*")
+                 if path.is_file() and path.suffix != ".md" and "check" not in path.parts and "macos" not in path.parts
+                 and re.search(rf"{re.escape(config['SITE_URL'])}|{re.escape(config['PACKAGES_URL'])}",
+                               path.read_text(errors="replace"))]
+        self.assertEqual(found, ["packaging/repository/repository.conf"])
+
+    def test_the_guides_name_the_address(self):
+        site = build_site.read_config(FOLDER / "repository.conf")["SITE_URL"]
+        for name in ("README.md", "README.ru.md", "docs/user/install.md", "docs/user/ru/install.md"):
+            self.assertIn(f"curl -fsSL {site}/install.sh | sh", (REPO / name).read_text(), name)
+
+
 class InstallScript(Temporary):
     def setUp(self):
         super().setUp()
         text = (FOLDER / "install.sh.in").read_text()
-        for name in ("VERSION", "FINGERPRINT", "KEY", "ARCHIVE_SHA256", "UNINSTALL_SHA256", "LEFTOVERS_SHA256"):
-            self.assertEqual(text.count(f"@{name}@"), 1, name)
-            text = text.replace(f"@{name}@", "1.0.0" if name == "VERSION" else name)
-        self.text = text
+        config = build_site.read_config(FOLDER / "repository.conf")
+        self.text = re.sub(r"@([A-Z0-9_]+)@", lambda found: config.get(found[1]) or
+                           ("1.0.0" if found[1] == "VERSION" else found[1]), text)
         self.home = self.dir / "home"
         self.home.mkdir()
         # Whatever would change the system or use the network only leaves a mark.

@@ -19,7 +19,7 @@ if command -v apt-get >/dev/null; then
 	apt-get update -q >/dev/null
 	# A fresh Debian has wget and no curl.
 	if [ "$ID" = debian ]; then tool=wget; else tool=curl; fi
-	apt-get install -y -q ca-certificates sudo $tool >/dev/null 2>&1
+	apt-get install -y -q ca-certificates sudo gpg $tool >/dev/null 2>&1
 	cp /check/ca.pem /usr/local/share/ca-certificates/check.crt && update-ca-certificates >/dev/null 2>&1
 	version() { dpkg-query -W -f '${db:Status-Status} ${Version}' "$1" 2>/dev/null | sed -n 's/^installed //p'; }
 	update() { apt-get update && apt-get upgrade -y; }
@@ -33,10 +33,10 @@ elif command -v dnf >/dev/null; then
 			/etc/yum.repos.d/fedora{,-updates}.repo
 	}
 	cp /check/ca.pem /etc/pki/ca-trust/source/anchors/ && update-ca-trust
-	dnf -y install util-linux sudo >/dev/null 2>&1
+	dnf -y install util-linux sudo gnupg2 >/dev/null 2>&1
 	version() { rpm -q --qf '%{VERSION}-%{RELEASE}' "$1" 2>/dev/null | grep -v 'not installed'; }
 	update() { dnf -y --refresh upgrade 'wallarium*'; }
-	forget() { dnf clean all; }
+	forget() { rm -rf /var/cache/libdnf5/wallarium-*; }
 	config=/etc/yum.repos.d
 else
 	trust anchor --store /check/ca.pem
@@ -56,15 +56,20 @@ useradd -m admin
 mkdir -p /etc/sudoers.d
 echo 'admin ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/check
 
-# The key of the repository is among those the package manager trusts.
+# The key $1, or the first one of the repository, is among those the package manager trusts.
 trusted() {
+	local fingerprint=${1:-$fingerprint}
 	if command -v pacman >/dev/null; then
 		pacman-key --list-keys "$fingerprint" >/dev/null 2>&1
 	elif command -v rpm >/dev/null; then
+		# In the files dnf takes keys from when it needs them, or already taken.
+		for key in /etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium*; do
+			[ ! -e "$key" ] || ! gpg --batch --with-colons --show-keys "$key" 2>/dev/null | grep -q ":$fingerprint:" || return 0
+		done
 		for key in $(rpm -qa --qf '%{VERSION}\n' 'gpg-pubkey*'); do [[ $fingerprint = *"${key^^}" ]] && return 0; done
 		return 1
 	else
-		[ -e /etc/apt/keyrings/wallarium.asc ]
+		gpg --batch --with-colons --show-keys /etc/apt/keyrings/wallarium.asc 2>/dev/null | grep -q ":$fingerprint:"
 	fi
 }
 # No package, no repository, no key.
@@ -73,6 +78,7 @@ untouched() { none && [ "$(snapshot)" = "$clean" ] && ! trusted; }
 publication 1
 clean=$(snapshot)
 get "$SCRIPT" >/tmp/install.sh
+next=$(cat /check/next.fingerprint)
 fingerprint=$(sed -n "s/^FINGERPRINT='\(.*\)'$/\1/p" /tmp/install.sh)
 size=$(stat -c %s /tmp/install.sh)
 broken=0
@@ -86,12 +92,14 @@ grep -q "As root" /tmp/log && none && [ "$(snapshot)" = "$clean" ] && pass "--dr
 publication foreign
 refused "first installation: lists signed with another key" script
 untouched && pass "  nothing installed, the repository and the key are removed again" || fail "  nothing installed, the repository and the key are removed again"
+publication repository
+refused "first installation: changed wallarium-repository" script
+grep -q "it was not used" /tmp/log && untouched && pass "  not used" || fail "  not used"
 publication packages
 forget >/dev/null 2>&1
 # dnf trusts the key as soon as it has a good file; an installation can still fail after that.
 if command -v rpmkeys >/dev/null && command -v dnf >/dev/null; then
-	sed -n '/BEGIN PGP/,/END PGP/p' /tmp/install.sh | sed "s/^KEY='//; s/'$//" >/tmp/key.asc
-	rpmkeys --import /tmp/key.asc
+	rpmkeys --import /check/key.asc
 	trusted || fail "  the key is trusted before"
 fi
 refused "first installation: changed package files" script
@@ -157,7 +165,7 @@ if [ -e /etc/pacman.conf ]; then
 		inode=$(stat -L -c %i /etc/pacman.conf)
 		check "pacman.conf is a link, $mode: installation" as_admin --no-web
 		[ "$(stat -L -c %i /etc/pacman.conf)" = "$inode" ] && [ "$(head -n -1 /etc/pacman.conf | sha256sum)" = "$(tail -n 1 <<<"$before")" ] &&
-			grep -qx 'Include = /etc/pacman.d/wallarium.conf' /etc/pacman.conf && pass "  only the line was added" || { config_state >/tmp/log; fail "  only the line was added"; }
+			grep -qxF 'Include = /etc/pacman.d/wallarium.conf' /etc/pacman.conf && pass "  only the line was added" || { config_state >/tmp/log; fail "  only the line was added"; }
 		check "pacman.conf is a link, $mode: --remove" as_admin --remove
 		[ "$(config_state)" = "$before" ] && none && ! trusted && [ ! -e /etc/pacman.d/wallarium.conf ] && pass "  pacman.conf is as before" || { config_state >/tmp/log; fail "  pacman.conf is as before"; }
 		# The next check starts from a good file, whatever this one left.
@@ -178,31 +186,40 @@ if [ -e /etc/pacman.conf ]; then
 	recipe wallarium-bin 0.1.0-1
 	recipe wallarium-cef158-bin 158.0.7-1
 	check "from the recipes to the repository with --no-web" as_admin --no-web
-	[ -n "$(version wallarium)" ] && ! pacman -Qq | grep -q 'wallarium-' && pass "  only the program is there" || fail "  only the program is there"
+	[ -n "$(version wallarium)" ] && [ -z "$(pacman -Qq | grep 'wallarium-' | grep -v repository)" ] && pass "  only the program is there" || fail "  only the program is there"
 	check "  --remove" as_admin --remove
 fi
 
 # A full disk. The script may stop at any step; the package manager has to work after it, and a second
 # attempt with enough space has to finish the job.
+# The many installations that follow keep the packages of the system.
+[ ! -e /etc/dnf/dnf.conf ] || echo 'clean_requirements_on_remove=False' >>/etc/dnf/dnf.conf
 case $config in
 *pacman*)
-	parts="/etc/pacman.conf /etc/pacman.d"
+	parts="/etc/pacman.conf /etc/pacman.d/gnupg"
+	source=/etc/pacman.d/wallarium.conf
 	named() { grep -qxF 'Include = /etc/pacman.d/wallarium.conf' /etc/pacman.conf; }
-	complete() { [ -s /etc/pacman.d/wallarium.conf ] && trusted; }
+	complete() { [ -s $source ] && { trusted || trusted "$next"; }; }
 	refresh() { pacman -Sy; }
+	remove_by_hand() { pacman -R --noconfirm "$1"; }
 	;;
 *yum*)
 	parts="/etc/yum.repos.d /etc/pki/rpm-gpg"
 	named() { [ -e /etc/yum.repos.d/wallarium.repo ]; }
 	complete() { grep -q '^gpgkey' /etc/yum.repos.d/wallarium.repo && grep -q 'END PGP' /etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium; }
-	refresh() { dnf -y makecache; }
+	source=/etc/yum.repos.d/wallarium.repo
+	# shellcheck disable=SC2046
+	refresh() { dnf -y $(! named || echo --setopt=wallarium.skip_if_unavailable=False) makecache; }
+	remove_by_hand() { dnf -y remove "$1"; }
 	;;
 *)
 	mkdir -p /etc/apt/keyrings
 	parts="/etc/apt/sources.list.d /etc/apt/keyrings"
 	named() { [ -e /etc/apt/sources.list.d/wallarium.sources ]; }
 	complete() { grep -q '^Signed-By' /etc/apt/sources.list.d/wallarium.sources && grep -q 'END PGP' /etc/apt/keyrings/wallarium.asc; }
+	source=/etc/apt/sources.list.d/wallarium.sources
 	refresh() { apt-get update; }
+	remove_by_hand() { apt-get remove -y "$1"; }
 	;;
 esac
 # DIRECTORY KIB: fills its file system and leaves so much free.
@@ -213,7 +230,7 @@ fill() {
 }
 release() { rm -f /full-tmp/filler /full-etc/filler; }
 works() { { ! named || complete; } && forget >/dev/null 2>&1 && refresh; }
-gone() { none && ! named && ! trusted; }
+gone() { none && ! named && ! trusted && ! trusted "$next" && [ -z "$(version wallarium-repository)" ]; }
 # NAME: after an attempt that ended with $status, on the disk that is still full.
 after_attempt() {
 	cp /tmp/log /tmp/attempt
@@ -250,14 +267,16 @@ attempt /tmp --remove
 after_attempt "--remove with a full /etc" remove
 if [ -d /etc/pacman.d/gnupg ]; then
 	# The keys on another disk: they could be deleted while pacman.conf cannot be changed.
-	mv /etc/pacman.d/gnupg /etc/pacman-keys
-	ln -s /etc/pacman-keys /etc/pacman.d/gnupg
+	rm /etc/pacman.d/gnupg
+	mv /etc/pacman.d/gnupg.before /etc/pacman.d/gnupg
 	check "installation before /etc is full, keys elsewhere" script --no-web
 	fill /full-etc 0
 	attempt /tmp --remove
 	after_attempt "--remove with a full /etc, keys elsewhere" remove
-	rm /etc/pacman.d/gnupg
-	mv /etc/pacman-keys /etc/pacman.d/gnupg
+	mv /etc/pacman.d/gnupg /etc/pacman.d/gnupg.before
+	rm -rf /full-etc/gnupg
+	cp -a /etc/pacman.d/gnupg.before /full-etc/gnupg
+	ln -s /full-etc/gnupg /etc/pacman.d/gnupg
 fi
 for free in 0 4 8 12 24 48 100; do
 	fill /full-etc $free
@@ -313,6 +332,54 @@ for how in -eq -ge; do
 	done
 	check "  --remove" script --remove
 done
+
+# The way to another key and another address, by ordinary updates only.
+publication 1
+forget >/dev/null 2>&1
+check "installation before the change of the key" script --no-web
+step() { publication "$1"; forget >/dev/null 2>&1; update >/tmp/log 2>&1 </dev/null; }
+is() { [[ $(version "$1") = *"$2" ]]; }
+step both && is wallarium-repository 2-1 && trusted && trusted "$next" && pass "update: both keys are trusted" || fail "update: both keys are trusted"
+step taken-over && is wallarium-repository 3-1 && is wallarium -2 && pass "update: the new key signs" || fail "update: the new key signs"
+step moved && is wallarium-repository 4-1 && grep -q new.wallarium.test $source && pass "update: another address" || fail "update: another address"
+# rpm keeps a key until somebody removes it; dnf does not use it for lists any more.
+[ "$config" = /etc/yum.repos.d ] || { trusted && fail "  the old key is not trusted any more" || pass "  the old key is not trusted any more"; }
+publication moved+moved
+check "  the new address works without the old one" works
+publication moved
+check "--remove" script --remove
+gone && pass "  nothing left" || fail "  nothing left"
+
+publication 1
+forget >/dev/null 2>&1
+check "installation before a change of the key that is missed" script --no-web
+step taken-over
+is wallarium -1 && pass "update refused: only the unknown new key signs" || fail "update refused: only the unknown new key signs"
+check "  the same command again" script
+is wallarium -2 && is wallarium-repository 3-1 && trusted "$next" && pass "  brings the new key and the update" || fail "  brings the new key and the update"
+check "--remove" script --remove
+gone && pass "  nothing left" || fail "  nothing left"
+
+# A source that the user changed.
+publication 1
+forget >/dev/null 2>&1
+check "installation before the user changes the source" script --no-web
+echo '# mine' >>$source
+[ -z "${tool:-}" ] || update() { apt-get update && apt-get upgrade -y -o Dpkg::Options::=--force-confold; }
+step both && step taken-over && step moved && is wallarium-repository 4-1 && tail -n 1 $source | grep -qx '# mine' && ls $source.* >/tmp/log 2>&1 &&
+	pass "update: the changed source stays, the new one lies next to it" || fail "update: the changed source stays, the new one lies next to it"
+check "  the same command again" script
+tail -n 1 $source | grep -qx '# mine' && pass "  it stays" || fail "  it stays"
+rm $source
+check "the same command after the source was deleted" script
+[ -s $source ] && works >/tmp/log 2>&1 && pass "  it is back" || fail "  it is back"
+
+# Without the script.
+check "wallarium-repository removed with the package manager" remove_by_hand wallarium-repository
+check "  the package manager works" works
+publication moved
+check "--remove" script --remove
+gone && pass "  nothing left" || fail "  nothing left"
 
 # Without root and without sudo the archive is chosen; the container has no session to install it in.
 useradd -m someone 2>/dev/null

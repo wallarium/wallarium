@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks the repositories and install.sh in clean containers, with a throwaway key and a local server in
+# Checks the repositories and install.sh in clean containers, with throwaway keys and a local server in
 # the place of GitHub; nothing leaves this machine:
 #   run.sh --files DIR --next-files DIR [--out DIR] [IMAGE...]
 # The two directories hold two releases for publish.sh, for example the same archive packed with
@@ -30,48 +30,88 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Two keys: the right one and somebody else's.
-for name in key foreign; do
+# The key of the repository, the one that takes over from it, and somebody else's.
+for name in key next foreign; do
 	mkdir -m 0700 "$out/$name"
 	gpg --homedir "$out/$name" --batch --quiet --passphrase '' --quick-generate-key "Check $name" rsa4096 sign never
 	gpg --homedir "$out/$name" --armor --export >"$out/$name.asc"
 	gpgconf --homedir "$out/$name" --kill all
 done
+cat "$out/key.asc" "$out/next.asc" >"$out/key-next.asc"
+cat "$out/next.asc" "$out/key.asc" >"$out/next-key.asc"
 
-# PUBLICATION FILES KEY: prepares it; the site is committed only by the caller.
+# NAME VERSION [SED EXPRESSION...]: repository.conf with other values.
+config() {
+	local name=$1 version=$2 expressions=()
+	shift 2
+	for expression in "$@"; do expressions+=(-e "$expression"); done
+	sed -e "s|^REPOSITORY_VERSION=.*|REPOSITORY_VERSION=$version|" "${expressions[@]}" "$here/../repository.conf" >"$out/$name.conf"
+}
+config first 1
+config both 2
+config taken-over 3
+config moved 4 's|^SITE_URL=.*|SITE_URL=https://new.wallarium.test/site|' \
+	's|^PACKAGES_URL=.*|PACKAGES_URL=https://new.wallarium.test/files|' \
+	"s|^RETIRED_KEYS=.*|RETIRED_KEYS=$(gpg --with-colons --show-keys "$out/key.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')|"
+
+# PUBLICATION FILES GNUPG_HOME PUBLIC_KEYS CONFIGURATION: prepares it after the last one that was published.
+mkdir "$out/published"
 prepare() {
-	mkdir -p "$out/www/$1" "$out/www/1/packages"
-	"$here/../publish.sh" prepare --files "$2" --gnupg-home "$out/$3" --key "$out/$3.asc" --out "$out/work" \
-		--remote "$out/remote.git" --published "$out/www/1/packages"
-	cp -R "$out/work/site" "$out/work/packages" "$out/www/$1/"
+	"$here/../publish.sh" prepare --files "$2" --gnupg-home "$out/$3" --key "$out/$4.asc" --config "$out/$5.conf" \
+		--out "$out/work" --remote "$out/remote.git" --published "$out/published"
+	mkdir "$out/www/$1"
+	cp -Rl "$out/work/site" "$out/work/packages" "$out/www/$1/"
+}
+publish() {
+	find "$out/work/current" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+	cp -R "$out/work/site/." "$out/work/current/"
+	git -C "$out/work/current" add -A
+	git -C "$out/work/current" -c user.name=check -c user.email=check@localhost commit --quiet -m check
+	git -C "$out/work/current" push --quiet origin HEAD:refs/heads/gh-pages
+	cp -Rlf "$out/work/packages/." "$out/published/"
 }
 git init --quiet --bare "$out/remote.git"
-prepare foreign "${files[2]}" foreign
-prepare 1 "${files[1]}" key
-cp -R "$out/work/site/." "$out/work/current/"
-git -C "$out/work/current" add -A
-git -C "$out/work/current" -c user.name=check -c user.email=check@localhost commit --quiet -m 1
-git -C "$out/work/current" push --quiet origin HEAD:refs/heads/gh-pages
-prepare 2 "${files[2]}" key
-# The script with the right key meets repositories signed with the other one.
-cp "$out/www/2/site/install.sh" "$out/www/foreign/site/"
+prepare foreign "${files[2]}" foreign foreign first
+prepare 1 "${files[1]}" key key first
+publish
+prepare 2 "${files[2]}" key key first
 
-# Signed lists that somebody changed, and the right lists with changed package files.
-cp -R "$out/www/2" "$out/www/lists"
+# The way from one key to another and to another address: both keys are trusted; the new one signs; the old one is
+# retired and the address changes.
+prepare both "${files[1]}" key key-next both
+publish
+prepare taken-over "${files[2]}" next next-key taken-over
+publish
+prepare moved "${files[2]}" next next moved
+
+# FILE...: changes one byte in the middle.
+damage() {
+	for file in "$@"; do
+		cp "$file" "$file.new"
+		mv "$file.new" "$file"
+		printf 'X' | dd of="$file" bs=1 seek=$(($(stat -c %s "$file") / 2)) conv=notrunc status=none
+	done
+}
+# The right script meets lists signed with another key.
+cp --remove-destination "$out/www/2/site/install.sh" "$out/www/foreign/site/"
+cp --remove-destination "$out"/www/2/packages/wallarium-repository* "$out/www/foreign/packages/"
+# Signed lists that somebody changed.
+cp -Rl "$out/www/2" "$out/www/lists"
 sed -i 's/^Description: .*/Description: changed/' "$out/www/lists/site/apt/dists/stable/InRelease"
 sed -i 's|</repomd>|<!-- changed --></repomd>|' "$out"/www/lists/site/rpm/*/repodata/repomd.xml
-cp "$out/www/1/site/pacman/x86_64/wallarium.db" "$out/www/lists/site/pacman/x86_64/wallarium.db"
-cp -R "$out/www/2" "$out/www/packages"
-for file in "$out"/www/packages/packages/*; do
-	printf 'X' | dd of="$file" bs=1 seek=$(($(stat -c %s "$file") / 2)) conv=notrunc status=none
-done
+cp --remove-destination "$out/www/1/site/pacman/x86_64/wallarium.db" "$out/www/lists/site/pacman/x86_64/wallarium.db"
+# The right lists with changed packages, and a changed package that adds the repository.
+cp -Rl "$out/www/2" "$out/www/packages"
+cp -Rl "$out/www/2" "$out/www/repository"
+damage "$out"/www/packages/packages/wallarium[_-][0-9cw]* "$out"/www/repository/packages/wallarium-repository*
 cp "${files[2]}"/wallarium-*-x86_64-linux.tar.zst "$out/www/archives/"
 
-hosts=(wallarium.github.io github.com release-assets.githubusercontent.com)
+hosts=(wallarium.github.io github.com release-assets.githubusercontent.com new.wallarium.test)
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=wallarium check" -keyout "$out/tls/key.pem" -out "$out/tls/ca.pem" \
-	-addext "subjectAltName=DNS:${hosts[0]},DNS:${hosts[1]},DNS:${hosts[2]}" 2>/dev/null
+	-addext "subjectAltName=DNS:${hosts[0]},DNS:${hosts[1]},DNS:${hosts[2]},DNS:${hosts[3]}" 2>/dev/null
 mkdir "$out/client"
-cp "$out/tls/ca.pem" "$out/client/"
+cp "$out/tls/ca.pem" "$out/key.asc" "$out/next.asc" "$out/client/"
+gpg --with-colons --show-keys "$out/next.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }' >"$out/client/next.fingerprint"
 podman network create "$network" >/dev/null
 snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' "$root/packaging/linux/build/Containerfile")
 podman run -d --name "$network" --network "$network" --security-opt label=disable -v "$here/serve.py:/serve.py:ro" \

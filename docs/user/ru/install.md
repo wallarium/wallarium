@@ -84,62 +84,40 @@ Wallarium и сохраняет ваш выбор. Без терминала (в
 
 ## Подключение репозитория вручную
 
-То же самое делает команда. Ключ лежит в скрипте между строками `BEGIN PGP` и `END PGP`; сохраните его как
-`wallarium.asc`.
+То же самое делает команда. Пакет `wallarium-repository` добавляет адрес репозитория и ключ, которым тот
+подписан; если что-то из этого изменится, оно придёт обновлением этого пакета.
 
-**Ubuntu, Debian:** положите ключ в `/etc/apt/keyrings/wallarium.asc`, а в
-`/etc/apt/sources.list.d/wallarium.sources` запишите:
-
-```
-Types: deb
-URIs: mirror+https://wallarium.github.io/wallarium/apt/mirrors.txt
-Suites: stable
-Components: main
-Architectures: amd64
-Signed-By: /etc/apt/keyrings/wallarium.asc
-```
+**Ubuntu, Debian:**
 
 ```sh
+wget https://wallarium.github.io/wallarium/wallarium-repository.deb
+sudo apt install ./wallarium-repository.deb
 sudo apt update && sudo apt install wallarium wallarium-web
 ```
 
-**Fedora:** положите ключ в `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium`, а в
-`/etc/yum.repos.d/wallarium.repo` запишите:
-
-```ini
-[wallarium]
-name=Wallarium
-mirrorlist=https://wallarium.github.io/wallarium/rpm/mirrorlist
-enabled=1
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium
-metadata_expire=6h
-skip_if_unavailable=1
-```
+**Fedora:**
 
 ```sh
+sudo dnf install https://wallarium.github.io/wallarium/wallarium-repository.rpm
 sudo dnf install wallarium wallarium-web
 ```
 
-**Arch, CachyOS и другие с pacman 6.1 или новее:** добавьте ключ командами
-`sudo pacman-key --add wallarium.asc` и `sudo pacman-key --lsign-key ОТПЕЧАТОК` (отпечаток назван в
-[README](../../../README.ru.md#быстрый-старт)). В `/etc/pacman.d/wallarium.conf` запишите текст ниже, а в конец
-`/etc/pacman.conf` — строку `Include = /etc/pacman.d/wallarium.conf`:
+Прежде чем принять ключ, dnf его покажет: сравните отпечаток с названным в
+[README](../../../README.ru.md#быстрый-старт).
 
-```ini
-[wallarium]
-SigLevel = Required PackageOptional
-Server = https://wallarium.github.io/wallarium/pacman/$arch
-CacheServer = https://github.com/wallarium/wallarium/releases/download/packages
-```
+**Arch, CachyOS и другие с pacman 6.1 или новее:** установите пакет, допишите в конец `/etc/pacman.conf` строку
+`Include = /etc/pacman.d/wallarium.conf` и установите Wallarium:
 
 ```sh
+sudo pacman -U https://wallarium.github.io/wallarium/wallarium-repository.pkg.tar.zst
 sudo pacman -Syu wallarium wallarium-web
 ```
 
-База данных подписана, в ней лежит подпись каждого пакета, и pacman проверяет обе.
-`PackageOptional` относится только к отдельным файлам `.sig`: с GitHub pacman их скачать не может.
+База репозитория подписана, в ней лежит подпись каждого пакета, и pacman проверяет обе.
+
+Файл источника (`/etc/apt/sources.list.d/wallarium.sources`, `/etc/yum.repos.d/wallarium.repo` или
+`/etc/pacman.d/wallarium.conf`) можно менять: обновления оставят ваш вариант и положат новый рядом. Если
+обновления Wallarium перестали приходить, поищите там новый адрес.
 
 `wallarium-web` нужен для веб-обоев; если они не нужны, не ставьте его. Он приносит браузерную среду,
 подходящую установленной версии, — и тогда, когда следующей версии понадобится другая.
@@ -505,10 +483,11 @@ NoDisplay=true
   центр приложений). Служба обоев, если она работает, перезапускается сама. Значок в трее и открытое окно
   выбора остаются прежней версии, пока вы не запустите их заново или не войдёте в сеанс снова.
   В Arch вскоре после выхода новой версии Wallarium `pacman -Syu` может остановиться с сообщением
-  `wallarium: signature from … is invalid`. База и её подпись — два файла, и до десяти минут серверы GitHub могут
-  отдавать один новый, а другой старый. Тогда pacman останавливает **всё** обновление, а не только Wallarium, и
-  ничего не меняет. Повторите через несколько минут. Если ждать нельзя, на время обновления поставьте `#` перед
-  строкой `Include = /etc/pacman.d/wallarium.conf` в `/etc/pacman.conf`.
+  `wallarium: signature from … is invalid`. База и её подпись — два файла, и GitHub разрешает кэшам хранить каждый
+  из них до десяти минут (`max-age=600`), поэтому в это время старый файл может прийти вместе с новым. Тогда
+  pacman останавливает **всё** обновление, а не только Wallarium, и ничего не меняет. Повторите через несколько
+  минут. Если ждать нельзя, на время обновления поставьте `#` перед строкой
+  `Include = /etc/pacman.d/wallarium.conf` в `/etc/pacman.conf`.
 - **Домашний каталог:** выполните [ту же команду](#одна-команда), что и при установке. Установщик остановит
   работающую службу, переключится на новую версию, оставит предыдущую рядом и снова запустит службу, если она
   работала. Вручную: скачайте новый архив и запустите его `install.sh`; чтобы вернуться, запустите
@@ -528,13 +507,11 @@ NoDisplay=true
 1. Уберите добавленные строки автозапуска.
 2. `curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --remove` остановит службу и удалит
    пакеты, репозиторий с его ключом и копию в домашнем каталоге. Настройки и выбранные обои останутся. Вручную:
-   **Ubuntu, Debian:** `sudo apt purge wallarium wallarium-web wallarium-cef158`, затем удалите
-   `/etc/apt/sources.list.d/wallarium.sources` и `/etc/apt/keyrings/wallarium.asc`.
-   **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158`, затем удалите
-   `/etc/yum.repos.d/wallarium.repo` и `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium`.
-   **Arch:** удалите строку `Include` из `/etc/pacman.conf`, потом `/etc/pacman.d/wallarium.conf` и ключ
-   (`sudo pacman-key --delete ОТПЕЧАТОК`), затем
-   `sudo pacman -R wallarium wallarium-web wallarium-cef158` (по рецепту: `wallarium-bin` или `wallarium-git`).
+   **Ubuntu, Debian:** `sudo apt purge wallarium wallarium-web wallarium-cef158 wallarium-repository`.
+   **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158 wallarium-repository`. Ключ остаётся в rpm;
+   его убирает `sudo rpmkeys --delete ОТПЕЧАТОК`.
+   **Arch:** `sudo pacman -Rn wallarium wallarium-web wallarium-cef158 wallarium-repository` (по рецепту:
+   `wallarium-bin` или `wallarium-git`). Строка в `/etc/pacman.conf` уходит вместе с пакетом.
    **Архив релиза:** запустите `./uninstall.sh` из архива. Он остановит службу и удалит выпуски,
    запускатель, юнит, runtime-хранилище, пункты меню, значки и среду CEF. `./uninstall.sh --purge` удалит
    также настройки и сохранённые обои.

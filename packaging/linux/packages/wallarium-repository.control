@@ -1,0 +1,11 @@
+Package: wallarium-repository
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Wallarium <wallarium@users.noreply.github.com>
+Installed-Size: @SIZE@
+Section: misc
+Priority: optional
+Homepage: https://github.com/wallarium/wallarium
+Description: package repository of Wallarium
+ The address of the Wallarium repository for apt and the key it is signed with.
+ A new address or a new key arrives as an update of this package.

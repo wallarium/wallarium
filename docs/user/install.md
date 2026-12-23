@@ -82,62 +82,40 @@ Continue with [First run](#first-run).
 
 ## Adding the repository by hand
 
-This is what the command does. The key is in the script, between the lines `BEGIN PGP` and `END PGP`;
-save it as `wallarium.asc`.
+This is what the command does. The package `wallarium-repository` adds the address of the repository and the key
+it is signed with; a later change of either arrives as an update of this package.
 
-**Ubuntu, Debian:** put the key into `/etc/apt/keyrings/wallarium.asc` and this into
-`/etc/apt/sources.list.d/wallarium.sources`:
-
-```
-Types: deb
-URIs: mirror+https://wallarium.github.io/wallarium/apt/mirrors.txt
-Suites: stable
-Components: main
-Architectures: amd64
-Signed-By: /etc/apt/keyrings/wallarium.asc
-```
+**Ubuntu, Debian:**
 
 ```sh
+wget https://wallarium.github.io/wallarium/wallarium-repository.deb
+sudo apt install ./wallarium-repository.deb
 sudo apt update && sudo apt install wallarium wallarium-web
 ```
 
-**Fedora:** put the key into `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium` and this into
-`/etc/yum.repos.d/wallarium.repo`:
-
-```ini
-[wallarium]
-name=Wallarium
-mirrorlist=https://wallarium.github.io/wallarium/rpm/mirrorlist
-enabled=1
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium
-metadata_expire=6h
-skip_if_unavailable=1
-```
+**Fedora:**
 
 ```sh
+sudo dnf install https://wallarium.github.io/wallarium/wallarium-repository.rpm
 sudo dnf install wallarium wallarium-web
 ```
 
-**Arch, CachyOS and others with pacman 6.1 or newer:** add the key with `sudo pacman-key --add wallarium.asc`
-and `sudo pacman-key --lsign-key FINGERPRINT` (the [README](../../README.md#quick-start) names the
-fingerprint). Put this into `/etc/pacman.d/wallarium.conf`, and the line
-`Include = /etc/pacman.d/wallarium.conf` at the end of `/etc/pacman.conf`:
+dnf shows the key before it accepts it: compare the fingerprint with the one in the
+[README](../../README.md#quick-start).
 
-```ini
-[wallarium]
-SigLevel = Required PackageOptional
-Server = https://wallarium.github.io/wallarium/pacman/$arch
-CacheServer = https://github.com/wallarium/wallarium/releases/download/packages
-```
+**Arch, CachyOS and others with pacman 6.1 or newer:** install the package, add the line
+`Include = /etc/pacman.d/wallarium.conf` at the end of `/etc/pacman.conf`, then install Wallarium:
 
 ```sh
+sudo pacman -U https://wallarium.github.io/wallarium/wallarium-repository.pkg.tar.zst
 sudo pacman -Syu wallarium wallarium-web
 ```
 
-The database is signed and holds the signature of every package, and pacman checks both.
-`PackageOptional` is only about separate `.sig` files, which pacman cannot download from GitHub.
+The database of the repository is signed and holds the signature of every package, and pacman checks both.
+
+You may change the source file (`/etc/apt/sources.list.d/wallarium.sources`, `/etc/yum.repos.d/wallarium.repo`
+or `/etc/pacman.d/wallarium.conf`): updates keep your version and put the new one next to it. If
+updates of Wallarium stop, look there for a new address.
 
 `wallarium-web` is for web wallpapers; leave it out if you do not want them. It brings the browser runtime
 that fits the installed version, also when a later version needs another one.
@@ -503,10 +481,11 @@ still in the application menu.
   `pacman -Syu` or the software center). The wallpaper service restarts by itself if it is running. The tray
   icon and an open picker stay at the old version until you start them again or log in.
   On Arch, `pacman -Syu` may stop with `wallarium: signature from … is invalid` shortly after a new version of
-  Wallarium comes out. The database and its signature are two files, and for up to ten minutes the servers of
-  GitHub may give out a new one with an old one. pacman then stops the **whole** update, not only that of
-  Wallarium, and changes nothing. Run it again a few minutes later. If you cannot wait, put a `#` before
-  `Include = /etc/pacman.d/wallarium.conf` in `/etc/pacman.conf` for the time of the update.
+  Wallarium comes out. The database and its signature are two files, and GitHub lets caches keep each of them
+  for up to ten minutes (`max-age=600`), so for that time an old one may come with a new one. pacman then stops
+  the **whole** update, not only that of Wallarium, and changes nothing. Run it again a few minutes later. If you
+  cannot wait, put a `#` before `Include = /etc/pacman.d/wallarium.conf` in `/etc/pacman.conf` for the time of
+  the update.
 - **Home directory:** run the [same command](#one-command) as for the installation. The installer stops the
   running service, switches to the new version, keeps the previous one next to it and starts the service
   again if it was running. By hand, download the new archive and run its `install.sh`; to go back, run
@@ -527,13 +506,11 @@ Steam library is never touched.
 2. `curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --remove` stops the service and
    removes the packages, the repository with its key and a copy in the home directory. Your settings and
    chosen wallpapers stay. By hand:
-   **Ubuntu, Debian:** `sudo apt purge wallarium wallarium-web wallarium-cef158`, then delete
-   `/etc/apt/sources.list.d/wallarium.sources` and `/etc/apt/keyrings/wallarium.asc`.
-   **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158`, then delete
-   `/etc/yum.repos.d/wallarium.repo` and `/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium`.
-   **Arch:** delete the `Include` line from `/etc/pacman.conf`, then `/etc/pacman.d/wallarium.conf` and the key
-   (`sudo pacman-key --delete FINGERPRINT`), then
-   `sudo pacman -R wallarium wallarium-web wallarium-cef158` (from a recipe: `wallarium-bin` or `wallarium-git`).
+   **Ubuntu, Debian:** `sudo apt purge wallarium wallarium-web wallarium-cef158 wallarium-repository`.
+   **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158 wallarium-repository`. rpm keeps the key;
+   `sudo rpmkeys --delete FINGERPRINT` removes it.
+   **Arch:** `sudo pacman -Rn wallarium wallarium-web wallarium-cef158 wallarium-repository` (from a recipe:
+   `wallarium-bin` or `wallarium-git`). The line in `/etc/pacman.conf` goes with the package.
    **Release archive:** run `./uninstall.sh` from the archive. It stops the service and removes the
    releases, launcher, unit, runtime Store, menu entries, icons and the CEF runtime.
    `./uninstall.sh --purge` removes settings and saved wallpapers too.

@@ -3,7 +3,8 @@
     serve.py CERTIFICATE KEY ROOT
 
 ROOT/<publication>/{site,packages} and ROOT/archives. As on GitHub, a release file is a redirect to another
-host. GET /select/NAME changes the publication for the client that asks; the first one is "1".
+host. GET /select/NAME changes the publication for the client that asks; the first one is "1". The same is also
+at https://new.wallarium.test, the address after a move; NAME+moved is there only.
 """
 import http.server
 import pathlib
@@ -19,8 +20,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def find(self):
         """The file to serve, or the address to go to."""
-        publication = ROOT / selected.get(self.client_address[0], "1")
+        name, _, moved = selected.get(self.client_address[0], "1").partition("+")
+        publication = ROOT / name
         host, path = self.headers["Host"].partition(":")[0], self.path.partition("?")[0]
+        if host == "new.wallarium.test":
+            _, folder, path = path.split("/", 2)
+            return publication / {"files": "packages"}.get(folder, folder) / path
+        if moved:
+            return None
         releases = "/wallarium/wallarium/releases/download/"
         if host == "wallarium.github.io" and path.startswith("/wallarium/"):
             return publication / "site" / path.removeprefix("/wallarium/")

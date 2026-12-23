@@ -14,6 +14,7 @@
 #   --gnupg-home DIR       GnuPG home with the private key; it is only read
 #   --passphrase-file FILE passphrase of the key, if it has one
 #   --key FILE             public key (default: wallarium.asc next to this script)
+#   --config FILE          the addresses (default: repository.conf next to this script)
 #   --remote URL           git repository whose gh-pages branch is the site (default: origin of this checkout)
 #   --published DIR        already published package files are taken from here instead of the network
 # Needs podman, git and gpg; push also needs gh (logged in) and curl.
@@ -21,9 +22,7 @@ set -eu
 umask 022
 
 REPOSITORY=wallarium/wallarium
-SITE_URL=https://wallarium.github.io/wallarium
 RELEASE=packages
-PACKAGES_URL=https://github.com/$REPOSITORY/releases/download/$RELEASE
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'publish.sh: %s\n' "$*" >&2; exit 1; }
@@ -36,7 +35,7 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)
 here=$root/packaging/repository
 command=${1:-}
 [ $# = 0 ] || shift
-files='' gnupg='' passphrase='' key=$here/wallarium.asc out=$root/target/repository published=''
+files='' gnupg='' passphrase='' key=$here/wallarium.asc config=$here/repository.conf out=$root/target/repository published=''
 remote=$(git -C "$root" remote get-url origin 2>/dev/null || true)
 while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || die "$1 needs a value"
@@ -45,6 +44,7 @@ while [ $# -gt 0 ]; do
 	--gnupg-home) gnupg=$(dir "$2") ;;
 	--passphrase-file) passphrase=$(file "$2") ;;
 	--key) key=$(file "$2") ;;
+	--config) config=$(file "$2") ;;
 	--out) mkdir -p "$2"; out=$(dir "$2") ;;
 	--remote) remote=$2 ;;
 	--published) published=$(dir "$2") ;;
@@ -52,6 +52,9 @@ while [ $# -gt 0 ]; do
 	esac
 	shift 2
 done
+
+# shellcheck source=packaging/repository/repository.conf
+. "$config"
 
 # Lines "name sha256" of the package files in the state file $1, part $2.
 listed() {
@@ -117,7 +120,7 @@ prepare() {
 	if [ -f "$out/current/published.json" ]; then
 		listed "$out/current/published.json" packages >"$out/published.list"
 		while read -r name sum; do
-			[ -f "$files/$name" ] || continue
+			case $name in wallarium-repository*) ;; *) [ -f "$files/$name" ] || continue ;; esac
 			if [ -n "$published" ]; then
 				cp "$published/$name" "$out/published/$name"
 			else
@@ -133,13 +136,13 @@ prepare() {
 	image=localhost/wallarium-packages:$snapshot
 	podman build -q --build-arg "BASE=$base" --build-arg "SNAPSHOT=$snapshot" -t "$image" \
 		"$root/packaging/linux/packages" >/dev/null
-	set -- "$image" python3 -I -B /src/build_site.py --files /files --current /out/current --published /out/published \
-		--key /key.asc --gnupg-home /gnupg --keyring /keyring --time "$(date +%s)" --site /out/site --packages /out/packages
+	set -- "$image" python3 -I -B /src/packaging/repository/build_site.py --files /files --current /out/current --published /out/published \
+		--config /repository.conf --key /key.asc --gnupg-home /gnupg --keyring /keyring --time "$(date +%s)" --site /out/site --packages /out/packages
 	if [ -n "$passphrase" ]; then
 		set -- -v "$passphrase:/passphrase:ro" "$@" --passphrase-file /passphrase
 	fi
 	# The copy of the private key is in the memory of the container and goes with it, however it ends.
-	podman run --rm --init --network none --security-opt label=disable --tmpfs /keyring:rw,mode=0700 -v "$here:/src:ro" -v "$files:/files:ro" \
+	podman run --rm --init --network none --security-opt label=disable --tmpfs /keyring:rw,mode=0700 -v "$root:/src:ro" -v "$config:/repository.conf:ro" -v "$files:/files:ro" \
 		-v "$gnupg:/gnupg:ro" -v "$key:/key.asc:ro" -v "$out:/out" "$@"
 	say "prepared: $out/site and $out/packages; publish them with: publish.sh push --out $out"
 }

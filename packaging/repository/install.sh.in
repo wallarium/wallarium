@@ -1,8 +1,8 @@
 #!/bin/sh
 # Installs and updates Wallarium, live wallpapers for Linux: https://github.com/wallarium/wallarium
 #
-#   curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
-#   wget -qO- https://wallarium.github.io/wallarium/install.sh | sh
+#   curl -fsSL @SITE_URL@/install.sh | sh
+#   wget -qO- @SITE_URL@/install.sh | sh
 #
 # On Ubuntu, Debian, Fedora, Arch and systems based on them it adds the signed Wallarium repository and
 # installs the packages, so later versions arrive with the updates of the system. Elsewhere, and
@@ -15,10 +15,19 @@ set -eu
 umask 022
 
 VERSION='@VERSION@'
-SITE=https://wallarium.github.io/wallarium
+SITE=@SITE_URL@
 GITHUB=https://github.com/wallarium/wallarium
+PACKAGES=@PACKAGES_URL@
+ARCHIVES=@ARCHIVES_URL@
+# The key that signs, and all that the repository was ever signed with.
 FINGERPRINT='@FINGERPRINT@'
-KEY='@KEY@'
+ALL_KEYS='@ALL_KEYS@'
+# The package that adds the repository: name and SHA-256 of the file. After it the package manager checks
+# everything with the keys from this package.
+REPOSITORY_VERSION='@REPOSITORY_VERSION@-1'
+REPOSITORY_DEB='@REPOSITORY_DEB@'
+REPOSITORY_RPM='@REPOSITORY_RPM@'
+REPOSITORY_PACMAN='@REPOSITORY_PACMAN@'
 ARCHIVE_SHA256='@ARCHIVE_SHA256@'
 UNINSTALL_SHA256='@UNINSTALL_SHA256@'
 LEFTOVERS_SHA256='@LEFTOVERS_SHA256@'
@@ -26,12 +35,14 @@ GLIBC=2.39
 UNIT=wallarium.service
 GUIDE=$GITHUB/blob/main/docs/user/install.md
 
+REPOSITORY=wallarium-repository
 APT_KEY=/etc/apt/keyrings/wallarium.asc
 APT_SOURCE=/etc/apt/sources.list.d/wallarium.sources
 RPM_KEY=/etc/pki/rpm-gpg/RPM-GPG-KEY-wallarium
 RPM_SOURCE=/etc/yum.repos.d/wallarium.repo
-PACMAN_CONFIG=/etc/pacman.conf
 PACMAN_SOURCE=/etc/pacman.d/wallarium.conf
+# From the package, like the source: adds and removes the line in pacman.conf that includes it.
+PACMAN_INCLUDE=/usr/share/libalpm/scripts/wallarium-repository
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'Warning: %s\n' "$*" >&2; }
@@ -41,8 +52,8 @@ usage() {
 	cat <<'EOF'
 Installs Wallarium, or updates it if it is installed.
 
-  curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
-  curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- OPTIONS
+  curl -fsSL @SITE_URL@/install.sh | sh
+  curl -fsSL @SITE_URL@/install.sh | sh -s -- OPTIONS
 
   --web, --no-web   with or without web wallpapers, which need a browser runtime. Without either, a
                     new installation asks, or takes it when there is no terminal to ask on; an update
@@ -133,19 +144,6 @@ check_temporary() {
 	fi
 }
 
-# FILE TEXT: writes the text to a file of the system. The old file stays until the new one is complete. The text
-# is an argument: a temporary file on a full disk would be an empty one.
-write() {
-	as_root sh -c '
-		mkdir -p "$(dirname "$1")" && new=$(mktemp "$1.XXXXXX") || exit 1
-		if printf "%s\n" "$2" >"$new" && [ "$(cat "$new")" = "$2" ] && chmod 0644 "$new" && mv -f "$new" "$1"; then
-			exit 0
-		fi
-		rm -f "$new"
-		echo "$1 could not be written" >&2
-		exit 1' sh "$1" "$2"
-}
-
 fetch() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 30 ${3:+-sS} -o "$2" "$1"
@@ -166,148 +164,150 @@ fetch_checked() {
 # ------------------------------------------------------------------ the repositories
 
 # The shell does not stop at an error inside a function that is called in a condition, with || or from
-# clean_up. So every step here says itself what follows when it fails. The order keeps the package manager
-# working wherever it stops: the key is there before the repository is named, and goes after it.
+# clean_up. So every step here says itself what follows when it fails.
+#
+# The source and its key are files of one package, so they come, change and go together, and an update of the
+# package brings a new address or a new key.
 
-# add or remove: the line of pacman.conf that includes the repository. All of it as root: the file may be
-# readable by root only. It may also be a link, and its owner and mode are the administrator's.
-edit_pacman_config() {
-	as_root sh -c '
-		line=$3
-		file=$(readlink -f "$2") && [ -s "$file" ] || { echo "$2 is empty or missing" >&2; exit 1; }
-		grep -qxF "$line" "$file"
-		case $1$? in
-		add0 | remove1) exit 0 ;;
-		add1)
-			size=$(stat -c %s "$file") || exit 1
-			if { [ -z "$(tail -c 1 "$file")" ] || echo; } >>"$file" && printf "%s\n" "$line" >>"$file" &&
-				[ "$(tail -n 1 "$file")" = "$line" ]; then
-				exit 0
-			fi
-			truncate -s "$size" "$file"
-			;;
-		remove0)
-			new=$(mktemp "$file.XXXXXX") || exit 1
-			if cp --attributes-only --preserve=all "$file" "$new" && grep -vxF "$line" "$file" >"$new" &&
-				[ "$(grep -vxF "$line" "$file" | cksum)" = "$(cksum <"$new")" ] &&
-				mv -f "$new" "$file" && ! grep -qxF "$line" "$file"; then
-				exit 0
-			fi
-			rm -f "$new"
-			;;
-		esac
-		echo "$file could not be changed" >&2
-		exit 1' sh "$1" "$PACMAN_CONFIG" "Include = $PACMAN_SOURCE"
-}
-
-add_repository() {
+# The version of the installed package that adds the repository.
+repository_version() {
 	case $family in
-	apt)
-		write "$APT_KEY" "$KEY" || return 1
-		write "$APT_SOURCE" "# Wallarium, live wallpapers: $GITHUB
-Types: deb
-URIs: mirror+$SITE/apt/mirrors.txt
-Suites: stable
-Components: main
-Architectures: amd64
-Signed-By: $APT_KEY" || return 1
-		;;
-	dnf)
-		write "$RPM_KEY" "$KEY" || return 1
-		write "$RPM_SOURCE" "# Wallarium, live wallpapers: $GITHUB
-[wallarium]
-name=Wallarium
-mirrorlist=$SITE/rpm/mirrorlist
-enabled=1
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=file://$RPM_KEY
-metadata_expire=6h
-skip_if_unavailable=1" || return 1
-		;;
-	pacman)
-		# Makes the key pacman signs trusted keys with, where there is none yet.
-		as_root pacman-key --init || return 1
-		printf '%s\n' "$KEY" >"$work/key.asc" && [ "$(cat "$work/key.asc")" = "$KEY" ] || return 1
-		as_root pacman-key --add "$work/key.asc" || return 1
-		as_root pacman-key --lsign-key "$FINGERPRINT" || return 1
-		write "$PACMAN_SOURCE" "# Wallarium, live wallpapers: $GITHUB
-[wallarium]
-# The database has to be signed, and it holds the signature of each package, which pacman checks too.
-# \"PackageOptional\" is about a separate .sig file, which pacman cannot get from GitHub.
-SigLevel = Required PackageOptional
-Server = $SITE/pacman/\$arch
-CacheServer = $GITHUB/releases/download/packages" || return 1
-		edit_pacman_config add || return 1
-		;;
+	apt) dpkg-query -W -f '${db:Status-Status} ${Version}\n' "$REPOSITORY" 2>/dev/null | sed -n 's/^installed //p' ;;
+	dnf) rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$REPOSITORY" 2>/dev/null | grep -v ' ' ;;
+	pacman) pacman --config /dev/null -Q "$REPOSITORY" 2>/dev/null | cut -d' ' -f2 ;;
 	esac
 }
 
-# Prints the names of the key among the packages of rpm: "version-release", where the version is the end of the
+add_repository() {
+	now=$(repository_version) || now=''
+	# An installed one stays when it is this one or, with an old copy of this script, a later one.
+	if [ -z "$now" ] || ! source_exists ||
+		{ [ "$now" != "$REPOSITORY_VERSION" ] &&
+			[ "$(printf '%s\n' "$now" "$REPOSITORY_VERSION" | sort -V | tail -n 1)" = "$REPOSITORY_VERSION" ]; }; then
+		case $family in
+		apt) file=$REPOSITORY_DEB ;;
+		dnf) file=$REPOSITORY_RPM ;;
+		pacman) file=$REPOSITORY_PACMAN ;;
+		esac
+		fetch_checked "$PACKAGES/${file% *}" "$work/${file% *}" "${file#* }" quiet
+		file=$work/${file% *}
+		# The package manager reads it as another user.
+		chmod 0755 "$work" && chmod 0644 "$file" || return 1
+		case $family in
+		apt)
+			# A source that the user changed stays; one that the user deleted comes back.
+			as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall \
+				-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+				-o Dpkg::Options::=--force-confmiss "$file" || return 1
+			;;
+		dnf)
+			# No other repository is needed for it, and the one it replaces may be the broken one.
+			action=install
+			[ "$now" != "$REPOSITORY_VERSION" ] || action=reinstall
+			as_root dnf -y --disablerepo='*' "$action" "$file" || return 1
+			;;
+		pacman)
+			# pacman installs nothing while the database of a repository is signed with an unknown key, and
+			# does not even start while the source is missing.
+			[ ! -x "$PACMAN_INCLUDE" ] || as_root "$PACMAN_INCLUDE" remove || return 1
+			# Makes the key pacman signs trusted keys with, where there is none yet.
+			as_root pacman-key --init || return 1
+			as_root pacman -U --noconfirm "$file" || return 1
+			;;
+		esac
+	fi
+	# pacman does not stop when the script of a package fails, and the script gives it the key. The repository is
+	# included after that.
+	source_exists && key_trusted "$FINGERPRINT" || return 1
+	[ "$family" != pacman ] || as_root "$PACMAN_INCLUDE" add
+}
+
+# Prints the names of the keys among the packages of rpm: "version-release", where the version is the end of the
 # fingerprint or all of it.
 rpm_keys() {
 	keys=$(rpm -qa --qf '%{VERSION}-%{RELEASE}\n' 'gpg-pubkey*') || return 1
 	for name in $keys; do
-		case $FINGERPRINT in *"$(printf '%s' "${name%-*}" | tr '[:lower:]' '[:upper:]')") echo "$name" ;; esac
+		for key in $ALL_KEYS; do
+			case $key in *"$(printf '%s' "${name%-*}" | tr '[:lower:]' '[:upper:]')") echo "$name" ;; esac
+		done
 	done
 }
 
-# The package manager trusts the key, as far as that can be seen without root: pacman.conf may be readable by
+# The package manager trusts the key $1, or any key of the repository, as far as that can be seen without root: pacman.conf may be readable by
 # root only, so pacman-key looks in the usual place.
 key_trusted() {
 	case $family in
 	apt) [ -e "$APT_KEY" ] ;;
 	dnf) [ -e "$RPM_KEY" ] || [ -n "$(rpm_keys)" ] ;;
-	pacman) pacman-key --config /dev/null --list-keys "$FINGERPRINT" >/dev/null 2>&1 ;;
+	pacman)
+		for key in ${1:-$ALL_KEYS}; do
+			! pacman-key --config /dev/null --list-keys "$key" >/dev/null 2>&1 || return 0
+		done
+		return 1
+		;;
 	esac
 }
 
-# Succeeds only when the key is known to be gone.
-remove_key() {
+# Ends the trust in the keys where it does not end with the package: rpm keeps the keys it was given, and the
+# script of a package may have failed. Succeeds only when they are known to be gone.
+remove_keys() {
 	case $family in
-	apt) as_root rm -f "$APT_KEY" || return 1 ;;
+	apt) [ ! -e "$APT_KEY" ] ;;
 	dnf)
-		as_root rm -f "$RPM_KEY" || return 1
 		keys=$(rpm_keys) || return 1
 		for name in $keys; do
-			as_root rpmkeys --delete "$FINGERPRINT" >/dev/null 2>&1 || as_root rpm -e "gpg-pubkey-$name" || return 1
+			as_root rpm -e "gpg-pubkey-$name" 2>/dev/null || as_root rpmkeys --delete "${name%-*}" || return 1
 		done
-		keys=$(rpm_keys) && [ -z "$keys" ] || return 1
+		keys=$(rpm_keys) && [ -z "$keys" ]
 		;;
 	pacman)
 		as_root sh -c '
-			pacman-key --list-keys "$1" >/dev/null 2>&1 || exit 0
-			pacman-key --delete "$1" >/dev/null 2>&1
-			! pacman-key --list-keys "$1" >/dev/null 2>&1' sh "$FINGERPRINT" || return 1
+			for key in "$@"; do
+				pacman-key --list-keys "$key" >/dev/null 2>&1 || continue
+				pacman-key --delete "$key" >/dev/null 2>&1
+				! pacman-key --list-keys "$key" >/dev/null 2>&1 || exit 1
+			done' sh $ALL_KEYS
 		;;
 	esac
 }
 
 remove_repository() {
+	now=$(repository_version) || now=''
 	case $family in
 	apt)
-		as_root rm -f "$APT_SOURCE" && [ ! -e "$APT_SOURCE" ] || return 1
-		as_root rm -f /var/lib/apt/lists/wallarium.github.io_* || return 1
+		# Also when only its configuration is left.
+		! dpkg-query -W "$REPOSITORY" >/dev/null 2>&1 || remove_packages "$REPOSITORY" || return 1
+		as_root rm -f /var/lib/apt/lists/*wallarium* || return 1
 		;;
 	dnf)
-		as_root rm -f "$RPM_SOURCE" && [ ! -e "$RPM_SOURCE" ] || return 1
+		[ -z "$now" ] || remove_packages "$REPOSITORY" || return 1
+		as_root rm -f "$RPM_SOURCE.rpmsave" "$RPM_SOURCE.rpmnew" || return 1
 		as_root rm -rf /var/cache/libdnf5/wallarium-* || return 1
 		;;
 	pacman)
-		# pacman does not start when a file that it includes is missing.
-		edit_pacman_config remove || return 1
-		as_root rm -f "$PACMAN_SOURCE" /var/lib/pacman/sync/wallarium.* || return 1
+		# Its hook takes the line out of pacman.conf first. pacman does not run at all when the source is missing.
+		[ -z "$now" ] || source_exists || as_root "$PACMAN_INCLUDE" remove || return 1
+		[ -z "$now" ] || remove_packages "$REPOSITORY" || return 1
+		as_root rm -f "$PACMAN_SOURCE.pacnew" "$PACMAN_SOURCE.pacsave" /var/lib/pacman/sync/wallarium.* || return 1
 		;;
 	esac
-	remove_key
+	! source_exists && remove_keys
 }
 
-repository_exists() {
+# The file that names the repository.
+source_exists() {
 	case $family in
-	apt) [ -f "$APT_SOURCE" ] ;;
-	dnf) [ -f "$RPM_SOURCE" ] ;;
-	pacman) [ -f "$PACMAN_SOURCE" ] || grep -qsxF "Include = $PACMAN_SOURCE" "$PACMAN_CONFIG" ;;
+	apt) [ -e "$APT_SOURCE" ] ;;
+	dnf) [ -e "$RPM_SOURCE" ] ;;
+	pacman) [ -e "$PACMAN_SOURCE" ] ;;
 	esac
+}
+
+repository_installed() { source_exists || [ -n "$(repository_version)" ]; }
+
+# Something of the repository is there, even if only what an attempt that stopped half-way left.
+repository_left() {
+	repository_installed || key_trusted
 }
 
 install_packages() {
@@ -318,7 +318,8 @@ install_packages() {
 			as_root apt-get update -o Dir::Etc::sourcelist="$APT_SOURCE" -o Dir::Etc::sourceparts=- \
 				-o APT::Get::List-Cleanup=0 || return 1
 		# shellcheck disable=SC2086 # package names
-		as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y $packages
+		as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef \
+			-o Dpkg::Options::=--force-confold $packages
 		;;
 	dnf)
 		# "install" leaves an installed package at its version.
@@ -346,7 +347,7 @@ remove_packages() {
 	case $family in
 	apt) as_root env DEBIAN_FRONTEND=noninteractive apt-get purge -y $1 ;;
 	dnf) as_root dnf -y remove $1 ;;
-	pacman) as_root pacman -R --noconfirm $1 ;;
+	pacman) as_root pacman -Rn --noconfirm $1 ;;
 	esac
 }
 
@@ -394,7 +395,7 @@ install_home() {
 	done
 	name=wallarium-$VERSION-x86_64-linux
 	say "Downloading Wallarium $VERSION"
-	fetch_checked "$GITHUB/releases/download/v$VERSION/$name.tar.zst" "$work/$name.tar.zst" "$ARCHIVE_SHA256"
+	fetch_checked "$ARCHIVES/v$VERSION/$name.tar.zst" "$work/$name.tar.zst" "$ARCHIVE_SHA256"
 	tar --zstd -xf "$work/$name.tar.zst" -C "$work"
 	set --
 	[ "$web" = 1 ] || set -- --no-cef
@@ -538,7 +539,7 @@ main() {
 	check_temporary
 	work=$(mktemp -d)
 	[ "$copy" = 0 ] || fetch_uninstaller
-	repository_exists || undo=1
+	repository_installed || undo=1
 	add_repository || die "the repository could not be added, see above"
 	install_packages || die "the packages were not installed or updated, see above"
 	undo=0
@@ -571,20 +572,13 @@ show_plan() {
 	packages=wallarium
 	[ "$web" = 0 ] || packages="wallarium wallarium-web"
 	say "Wallarium will be installed from its package repository, $runtime. As root:"
+	say "  - install $REPOSITORY, which adds the signed repository $SITE"
+	say "    and its key $FINGERPRINT"
 	case $family in
-	apt)
-		say "  - add the repository: $APT_SOURCE"
-		say "    and its key $FINGERPRINT: $APT_KEY"
-		say "  - apt-get update, then apt-get install $packages"
-		;;
-	dnf)
-		say "  - add the repository: $RPM_SOURCE"
-		say "    and its key $FINGERPRINT: $RPM_KEY"
-		say "  - dnf install $packages"
-		;;
+	apt) say "  - apt-get update, then apt-get install $packages" ;;
+	dnf) say "  - dnf install $packages" ;;
 	pacman)
-		say "  - add the repository: $PACMAN_SOURCE, included at the end of $PACMAN_CONFIG"
-		say "    and its key $FINGERPRINT, to the keyring of pacman"
+		say "  - add the line 'Include = $PACMAN_SOURCE' to /etc/pacman.conf"
 		say "  - pacman -Syu $packages: this also updates the rest of the system"
 		;;
 	esac
@@ -599,8 +593,7 @@ show_plan() {
 remove_all() {
 	names=$(printf '%s\n%s\n' "$have_web" "$have" | sed '/^$/d' | sort -u | tr '\n' ' ')
 	repository=0
-	# The key alone may be left when an earlier attempt stopped half-way.
-	! { [ -n "$family" ] && { repository_exists || key_trusted; }; } || repository=1
+	! { [ -n "$family" ] && repository_left; } || repository=1
 	if [ -z "$names" ] && [ "$repository$copy" = 00 ]; then say "Wallarium is not installed."; return; fi
 	say "Wallarium will be removed; settings and chosen wallpapers stay:"
 	[ -z "$names" ] || say "  - as root: remove the packages $names"
