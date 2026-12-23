@@ -92,7 +92,7 @@ pub(super) fn validate(image: &SceneImage) -> Result<(), RenderError> {
         .effects
         .iter()
         .filter(|effect| match effect {
-            ImageEffect::LocalCopy(_) => false,
+            ImageEffect::CopyBackground | ImageEffect::LocalCopy(_) => false,
             ImageEffect::AuthoredPass(pass) => {
                 !matches!(pass.context, PassContext::LocalEffect(local) if local.draw != 0)
             }

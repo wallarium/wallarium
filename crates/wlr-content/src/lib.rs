@@ -424,6 +424,11 @@ impl ImageSource {
 /// Ordered native or explicitly worker-prepared authored image passes.
 #[derive(Debug, Clone)]
 pub enum ImageEffect {
+    /// First effect of a text layer with `copybackground`: the glyphs drawn in
+    /// the layer's colour over the scene behind the layer, keeping only the
+    /// glyph coverage in alpha (decision `text/copy-background-before-effects`).
+    /// The colour is spent here; the final composite does not tint again.
+    CopyBackground,
     /// Ordered typed history copy; does not consume a material override.
     LocalCopy(LocalTargetCopy),
     /// Owned linked authored program, boxed to keep every native effect small.
@@ -444,7 +449,11 @@ impl ImageEffect {
         match self {
             Self::AudioPulse(_) => true,
             Self::AuthoredPass(pass) => pass_reads_audio(pass),
-            Self::LocalCopy(_) | Self::Godrays(_) | Self::Tint(_) | Self::WaterRipple(_) => false,
+            Self::CopyBackground
+            | Self::LocalCopy(_)
+            | Self::Godrays(_)
+            | Self::Tint(_)
+            | Self::WaterRipple(_) => false,
         }
     }
 }

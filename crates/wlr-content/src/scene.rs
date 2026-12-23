@@ -1045,6 +1045,12 @@ fn load_scene_objects(
                         authored_sampling: Some(sampling),
                         effect_plan: effect_preparations(&assets, object, props, name, options)?,
                         direct_draw: None,
+                        copy_background: text_object::copies_background(
+                            object,
+                            props,
+                            name,
+                            groups.group_of(object_index).is_some(),
+                        )?,
                     },
                 )?;
             }
@@ -1886,6 +1892,7 @@ impl ImageObject<'_> {
                 authored_sampling,
                 effect_plan,
                 direct_draw: None,
+                copy_background: false,
             },
         )?;
         // A fullscreen layer is the frame itself; it never moves with the camera.
@@ -2089,6 +2096,7 @@ impl ImageObject<'_> {
                     array(object, "effects", name)?.len()
                 ],
                 direct_draw: Some(&direct_draw),
+                copy_background: false,
             },
         )?;
         if draw {
@@ -2539,6 +2547,8 @@ struct EffectChain<'a> {
     authored_sampling: Option<crate::TextureSampling>,
     effect_plan: Vec<EffectPreparation>,
     direct_draw: Option<&'a shape::DirectDraw>,
+    /// Start the chain from the scene behind the layer.
+    copy_background: bool,
 }
 
 /// Loads one layer's ordered effects: native effects and authored local pass graphs.
@@ -2569,7 +2579,12 @@ fn load_effect_chain(
         .or(authored_extent);
     let mut local_chain = false;
     let mut current_anisotropy = 1;
-    let mut effects = Vec::new();
+    // Seeded first: script and property bindings record positions in the chain.
+    let mut effects: Vec<_> = chain
+        .copy_background
+        .then_some(ImageEffect::CopyBackground)
+        .into_iter()
+        .collect();
     if let Some(values) = chain.object.get("effects") {
         let values = values
             .as_array()
@@ -2748,6 +2763,10 @@ fn load_effect_chain(
             };
             animation_routes.insert(identity, animation_route);
         }
+    }
+    if matches!(effects[..], [ImageEffect::CopyBackground]) {
+        // Without an effect the plain composite gives the same picture.
+        effects.clear();
     }
     Ok(effects)
 }

@@ -146,6 +146,12 @@ impl Scene {
             if image.effects.iter().any(|effect| matches!(effect, crate::ImageEffect::AuthoredPass(pass) if pass.textures.values().any(|t| matches!(t,PassTexture::SceneSnapshot(_))))) {
                 return Err(invalid("scene snapshot","snapshot authority is restricted to the base pass"));
             }
+            if image.copies_background() && (self.draw_order.is_none() || !opaque_clear) {
+                return Err(unsupported(
+                    "text copybackground",
+                    "explicit source order and opaque clear required",
+                ));
+            }
             if let Some(mode) = image.color_blend_mode {
                 if !(1..=32).contains(&mode) {
                     return Err(unsupported(
@@ -232,9 +238,10 @@ impl Scene {
                     if *groups.entry(group).or_insert(false) {
                         return Err(invalid("composition group", "member drawn after its group"));
                     }
-                    if image_passes(&self.images[image])
-                        .flat_map(|pass| pass.textures.values())
-                        .any(|t| matches!(t, PassTexture::SceneSnapshot(_)))
+                    if self.images[image].copies_background()
+                        || image_passes(&self.images[image])
+                            .flat_map(|pass| pass.textures.values())
+                            .any(|t| matches!(t, PassTexture::SceneSnapshot(_)))
                     {
                         return Err(unsupported(
                             "composition group",
@@ -351,9 +358,10 @@ impl Scene {
                             "read must be a nonzero slot of a later image with a 1..8192 extent",
                         ));
                     }
-                    if image_passes(producer)
-                        .flat_map(|pass| pass.textures.values())
-                        .any(|t| matches!(t, PassTexture::SceneSnapshot(_)))
+                    if producer.copies_background()
+                        || image_passes(producer)
+                            .flat_map(|pass| pass.textures.values())
+                            .any(|t| matches!(t, PassTexture::SceneSnapshot(_)))
                     {
                         return Err(unsupported(
                             "layer output",
@@ -364,6 +372,17 @@ impl Scene {
             }
         }
         Ok(producers)
+    }
+}
+
+impl crate::SceneImage {
+    /// Whether the effect chain starts from the scene behind the layer.
+    #[must_use]
+    pub fn copies_background(&self) -> bool {
+        matches!(
+            self.effects.first(),
+            Some(crate::ImageEffect::CopyBackground)
+        )
     }
 }
 

@@ -95,6 +95,23 @@ fn authored_text<'a>(
     fallback.unwrap_or_default().into()
 }
 
+/// Whether the effects of a text layer start from the scene behind it.
+pub(super) fn copies_background(
+    object: &Value,
+    props: &Value,
+    asset: &str,
+    group_member: bool,
+) -> Result<bool, ContentError> {
+    let copies = boolean(object.get("copybackground"), false, props, asset)?;
+    if copies && group_member {
+        crate::warning::warn(
+            asset,
+            "copybackground of a text layer inside a composition group is ignored",
+        );
+    }
+    Ok(copies && !group_member)
+}
+
 /// A text image and the inputs and offset used to rasterize it.
 #[derive(Debug)]
 pub(super) struct LoadedText<'text> {
@@ -124,7 +141,7 @@ pub(super) fn load_configured<'text>(
     }
     // Effects are attached by the scene loader through the image effect chain.
     // Effect-free transparent glyphs composite directly over the preceding
-    // scene. copybackground introduces no additional sample in this profile.
+    // scene, where copybackground changes nothing (see `copies_background`).
     if font_aliases.is_some() && boolean(object.get("opaquebackground"), false, props, scene_asset)?
     {
         return Err(unsupported(scene_asset, "opaque text background"));

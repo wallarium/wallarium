@@ -673,6 +673,8 @@ impl Default for Params {
 impl Params {
     /// Native composite pass selector in scene.wgsl.
     const COLOR_BLEND_COMPOSITE: f32 = 10.;
+    /// Native pass that draws text over the scene behind it.
+    const OVER_SCENE: f32 = 11.;
 
     fn set_direct_source(&mut self, info: &wlr_content::TextureInfo) {
         self.v[0][3] = 1.;
@@ -1053,8 +1055,37 @@ struct ImageDraw {
     puppet: Option<puppet::MeshDraw>,
     /// Placement of a lit base (its light transforms follow live moves).
     lit: Option<LitDraw>,
+    /// Colour of glyphs drawn over the scene behind the layer by the first
+    /// pass ([`ImageEffect::CopyBackground`]); `None` leaves it to the composite.
+    over_scene: Option<OverScene>,
     /// Crop plan of an all-native chain nothing else reads (decision `render/visible-crop-native-chains`).
     crop: Option<visible_crop::ImagePlan>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverScene {
+    /// Index of the native pass in `ImageDraw::passes`.
+    pass: usize,
+    color: [f32; 4],
+}
+
+/// The `OVER_SCENE` pass of `scene.wgsl` for a layer drawn with these composite params: its
+/// quad's UV mapped into the scene prefix, and the glyph colour.
+fn over_scene_params(composite: &Params, scene_size: [u32; 2], color: [f32; 4]) -> Params {
+    let [x, y, width, height] = composite.v[7];
+    let (sin, cos) = composite.v[8][0].sin_cos();
+    let [w, h] = scene_size.map(|side| side as f32);
+    // Scene point of the quad's top-left corner, Y up.
+    let corner = [
+        x - cos * width * 0.5 - sin * height * 0.5,
+        y - sin * width * 0.5 + cos * height * 0.5,
+    ];
+    let mut p = Params::default();
+    p.v[0][0] = Params::OVER_SCENE;
+    p.v[1] = [cos * width / w, sin * height / w, corner[0] / w, 0.];
+    p.v[2] = [-sin * width / h, cos * height / h, 1. - corner[1] / h, 0.];
+    p.v[5] = color;
+    p
 }
 
 #[derive(Debug)]
@@ -1112,6 +1143,7 @@ fn image_composite_params(image: &wlr_content::SceneImage, scene_size: [u32; 2])
     ];
     params.v[9] = match &image.source {
         wlr_content::ImageSource::AuthoredBase(_) => [1.; 4],
+        _ if image.copies_background() => [1.; 4],
         _ => image.color,
     };
     params.v[10] = [1., 1., 0., 0.];
@@ -1148,6 +1180,7 @@ impl ImageDraw {
             live: LiveSource::for_image(image, None, 0, false),
             puppet: None,
             lit: None,
+            over_scene: None,
             crop: None,
         }
     }
@@ -1326,6 +1359,9 @@ impl ImageDraw {
                 let earliest = first_changed.map_or(index, |earlier| earlier.min(index));
                 first_changed = Some(earliest);
             }
+        } else if let Some(over_scene) = &mut self.over_scene {
+            // The pass reads the scene anew in every production.
+            over_scene.color = state.color;
         } else {
             params.v[9] = state.color;
         }
@@ -1727,6 +1763,7 @@ fn image_reservation(
     for effect in &image.effects {
         let bytes = authored::rgba_bytes(extent)?;
         let additional = match effect {
+            ImageEffect::CopyBackground => bytes + std::mem::size_of::<Params>() as u64,
             ImageEffect::LocalCopy(copy) => authored::rgba_bytes(copy.extent)?,
             ImageEffect::AuthoredPass(pass) => {
                 extent = pass.output_extent;
@@ -2198,6 +2235,7 @@ impl ImagePreparation<'_, '_, '_> {
             }
         }
         let mut final_pulse_input = None;
+        let mut over_scene = None;
         for (effect_index, effect) in image.effects.iter().enumerate() {
             let source_sampler = local_chain_sampler
                 .as_ref()
@@ -2207,6 +2245,38 @@ impl ImagePreparation<'_, '_, '_> {
                 targets[current].texture.height(),
             ];
             match effect {
+                ImageEffect::CopyBackground => {
+                    let scene_index = snapshot_target
+                        .ok_or_else(|| RenderError::Input("snapshot target absent".into()))?;
+                    targets.push(authored::new_target(gpu, effect_extent)?);
+                    let out = targets.len() - 1;
+                    let glyphs = &targets[current].view;
+                    let scene_view = &external_targets
+                        .map_or_else(|| &targets[scene_index], |pool| &pool[scene_index])
+                        .view;
+                    over_scene = Some(OverScene {
+                        pass: passes.len(),
+                        color: image.color,
+                    });
+                    // Placement and colour are written with every production.
+                    let pass = make_pass_with_views(
+                        gpu,
+                        layout,
+                        [sampler, repeat, source_sampler],
+                        [glyphs, scene_view, glyphs],
+                        [current; 3],
+                        out,
+                        over_scene_params(
+                            &image_composite_params(image, scene_size),
+                            scene_size,
+                            image.color,
+                        ),
+                    )?;
+                    passes.push(PreparedPass::Native(
+                        pass.with_uniform_dependency(native_uniforms::Dependency::Material),
+                    ));
+                    current = out;
+                }
                 ImageEffect::LocalCopy(copy) => {
                     let (source, destination) = local_targets.copy_indices(copy)?;
                     if source == destination {
@@ -2643,6 +2713,7 @@ impl ImagePreparation<'_, '_, '_> {
                 live,
                 puppet,
                 lit,
+                over_scene,
                 crop,
             },
             cache_layer,
@@ -4001,7 +4072,7 @@ impl SceneRenderer {
                     retired_source_uploads: &mut retired,
                     layer_outputs: &self.layer_outputs,
                     external_targets: Some(&self.targets),
-                    snapshot_target: None,
+                    snapshot_target: self.snapshot.as_ref().map(|snapshot| snapshot.target),
                     blend_prefix_target: old.blend_prefix,
                     group_targets: &BTreeMap::new(),
                     vec3_slots: &mut vec3_slots,
@@ -4861,6 +4932,20 @@ impl SceneRenderer {
                                 );
                             }
                             params.v[7][..2].copy_from_slice(&origin);
+                        }
+                        if let Some(over_scene) = image.over_scene {
+                            let PreparedPass::Native(pass) = &image.passes[over_scene.pass] else {
+                                unreachable!("the scene behind a layer is read by a native pass");
+                            };
+                            gpu.queue.write_buffer(
+                                &pass.uniform,
+                                0,
+                                bytemuck::bytes_of(&over_scene_params(
+                                    &params,
+                                    self.scene_size,
+                                    over_scene.color,
+                                )),
+                            );
                         }
                         if !self.producers[index] {
                             effect_passes += self.encode_image_effect_suffix::<TIMED, false>(

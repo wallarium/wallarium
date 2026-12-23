@@ -283,6 +283,7 @@ impl<'scene> ScenePlan<'scene> {
                 !elided && matches!(&image.source, ImageSource::AuthoredBase(pass)
                     if pass.textures.values().any(|texture| matches!(texture, PassTexture::SceneSnapshot(_))))
             })
+            || images.iter().any(wlr_content::SceneImage::copies_background)
             || particles::requires_snapshot(scene)?;
         let size = [scene.width, scene.height];
         let (composition_format, mut reservation) =
@@ -581,6 +582,10 @@ pub(super) fn report_prepared<'a>(
         };
         for (effect_index, effect) in image.effects.iter().enumerate() {
             match effect {
+                ImageEffect::CopyBackground => {
+                    add(&mut costs.native_targets, authored::rgba_bytes(extent)?)?;
+                    final_target = true;
+                }
                 ImageEffect::AuthoredPass(draw) => {
                     pass(draw, &mut costs, storage, &mut shared, &mut repeated_shared)?;
                     extent = draw.output_extent;

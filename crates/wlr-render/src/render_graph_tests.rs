@@ -508,7 +508,7 @@ fn composition_layer_reads_the_prefix_under_its_own_transformed_quad() {
     // A parallax scene composes the prefix with the production camera, and the
     // layer read moves with its own depth.
     let mut parallax = compose_scene(
-        serde_json::json!({"id": 2, "image": "models/compose.json", "origin": "3 3 0", "size": "2 2", "copybackground": true, "parallaxDepth": "1 1"}),
+        serde_json::json!({"id": 2, "image": "models/compose.json", "origin": "2.5 2.5 0", "size": "2 2", "copybackground": true, "parallaxDepth": "1 1"}),
     );
     // At rest the layer sits twice as far from the centre as authored: at (3, 3).
     parallax["general"]["cameraparallax"] = serde_json::json!(true);
@@ -519,6 +519,96 @@ fn composition_layer_reads_the_prefix_under_its_own_transformed_quad() {
 }
 
 /// Second opaque pattern, distinct from [`pixel`] everywhere.
+/// An effect that widens the alpha of a `copybackground` text layer (a blurred
+/// halo, here all of the quad) shows the scene there, not the glyph colour.
+#[test]
+#[ignore = "requires matched WLR_SHADER_WORKER and Vulkan GPU"]
+fn text_effects_start_from_the_scene_behind_the_layer() {
+    const SIDE: u32 = 64;
+    const QUADRANTS: [[u8; 4]; 4] = [
+        [200, 0, 0, 255],
+        [0, 200, 0, 255],
+        [0, 0, 200, 255],
+        [200, 200, 200, 255],
+    ];
+    let fixture =
+        controls::Fixture::new(&controls::Case::new(controls::Kind::P)).expect("fixture root");
+    let background: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let (x, y) = (i % SIDE, i / SIDE);
+            QUADRANTS[(2 * (y / (SIDE / 2)) + x / (SIDE / 2)) as usize]
+        })
+        .collect();
+    image_fixture(&fixture, "bg", [SIDE; 2], &background);
+    effect_fixture(
+        &fixture,
+        "widen",
+        "vec4(texSample2D(g_Texture0,uv).rgb,1.0)",
+    );
+    fixture
+        .write(
+            "font.ttf",
+            include_bytes!("../../../fixtures/fonts/dejavu-sans/DejaVuSans.ttf"),
+        )
+        .unwrap();
+    for angle in [0., std::f32::consts::FRAC_PI_2] {
+        let scene = load(
+            &fixture,
+            serde_json::json!({
+                "general": {"orthogonalprojection": {"width": SIDE, "height": SIDE}, "clearcolor": "0 0 0"},
+                "objects": [
+                    {"id": 1, "image": "models/bg.json", "origin": "32 32 0", "size": "64 64"},
+                    {"id": 2, "text": ".", "font": "font.ttf", "pointsize": 16, "padding": 16,
+                     "origin": "32 32 0", "angles": [0, 0, angle], "color": "1 1 0", "copybackground": true,
+                     "effects": [{"file": "effects/widen/effect.json", "passes": [{}]}]},
+                ]
+            }),
+        )
+        .unwrap();
+        assert!(scene.images[1].copies_background());
+        let frame = capture(&scene, [SIDE; 2]);
+        let at = |x: u32, y: u32| {
+            let i = ((y * SIDE + x) * 4) as usize;
+            <[u8; 4]>::try_from(&frame[i..i + 4]).unwrap()
+        };
+        assert_eq!(at(32, 32), [255, 255, 0, 255], "the glyph keeps its colour");
+        let quadrants = [at(20, 20), at(44, 20), at(20, 44), at(44, 44)];
+        assert_eq!(quadrants, QUADRANTS, "angle {angle}");
+    }
+}
+
+/// The law itself is `camera::tests::an_off_centre_layer_is_displaced_…`; here
+/// the authored origin reaches it through the loader and the renderer.
+#[test]
+#[ignore = "requires matched WLR_SHADER_WORKER and Vulkan GPU"]
+fn camera_parallax_draws_an_off_centre_layer_away_from_the_centre() {
+    let fixture =
+        controls::Fixture::new(&controls::Case::new(controls::Kind::P)).expect("fixture root");
+    image_fixture(&fixture, "mark", [4, 4], &[255; 64]);
+    let centre_of_mark = |depth: &str| {
+        let scene = load(
+            &fixture,
+            serde_json::json!({
+                "general": {"orthogonalprojection": {"width": 64, "height": 64}, "clearcolor": "0 0 0",
+                    "cameraparallax": true, "cameraparallaxamount": 0.5, "cameraparallaxmouseinfluence": 0.1},
+                "objects": [{"id": 1, "image": "models/mark.json", "origin": "40 20 0", "size": "4 4",
+                    "parallaxDepth": depth}]
+            }),
+        )
+        .unwrap();
+        let frame = capture(&scene, [64; 2]);
+        let lit: Vec<[u32; 2]> = (0..64 * 64)
+            .filter(|i| frame[i * 4] > 128)
+            .map(|i| [i as u32 % 64, i as u32 / 64])
+            .collect();
+        assert_eq!(lit.len(), 16, "depth {depth}");
+        [0, 1].map(|axis| lit.iter().map(|p| p[axis] as f32 + 0.5).sum::<f32>() / 16.)
+    };
+    assert_eq!(centre_of_mark("0 0"), [40., 44.]);
+    // Half of (8, -12) from the centre, Y up.
+    assert_eq!(centre_of_mark("1 1"), [44., 50.]);
+}
+
 fn kid(x: u32, y: u32) -> [u8; 4] {
     [16 + 48 * y as u8, 8 + 32 * x as u8, 120 + 8 * x as u8, 255]
 }

@@ -622,7 +622,7 @@ pub(super) fn history_copy_label(prefix: &str, image: usize, index: usize) -> St
     format!("{prefix}history_copy/img{image}/p{index}")
 }
 
-const NATIVE_LABELS: [&str; 10] = [
+const NATIVE_LABELS: [&str; 12] = [
     "native_other",
     "godrays_downsample",
     "godrays_cast",
@@ -633,6 +633,8 @@ const NATIVE_LABELS: [&str; 10] = [
     "pulse",
     "water_ripple",
     "reflection",
+    "color_blend_composite",
+    "over_scene",
 ];
 
 /// Label of a native scene pass by its `scene.wgsl` mode.
