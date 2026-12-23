@@ -1207,3 +1207,45 @@ fn wire_discards_a_descriptor_on_an_undeclared_frame() {
     drop(reader);
     thread.join().unwrap().unwrap();
 }
+
+/// A command that crosses the end of the process is refused by it. The
+/// receipt still tells why the process ended.
+#[test]
+fn a_refused_command_does_not_cost_the_retirement_receipt() {
+    use std::io::{Read, Write};
+
+    let lost = wlr_platform::PlatformError::WaylandCompositorLost {
+        stage: "dispatch",
+        message: "socket closed".into(),
+    };
+    for (result, cause) in [
+        (Err(lost.into()), serde_json::json!("compositor-lost")),
+        (Ok(()), serde_json::Value::Null),
+    ] {
+        let mut fixture = ControlFixture::new();
+        let command = b"{\"command\":\"activate\",\"sequence\":99}\n";
+        fixture.peer.write_all(command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fixture.control.0.stop.is_stopped() {
+            assert!(
+                Instant::now() < deadline,
+                "the refused command ends the run"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = fixture.control.finish(&result);
+        let mut text = String::new();
+        fixture.peer.read_to_string(&mut text).unwrap();
+        let last = text.lines().last().expect("a receipt");
+        let receipt: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert_eq!(receipt["event"], "retired");
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["cause"], cause);
+        let refused = receipt["error"]
+            .as_str()
+            .unwrap()
+            .contains("activation sequence");
+        assert_eq!(refused, result.is_ok(), "{receipt}");
+        assert!(fixture.thread.take().unwrap().join().unwrap().is_err());
+    }
+}

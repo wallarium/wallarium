@@ -1221,6 +1221,8 @@ struct WorkerState {
     hosted_sound: Mutex<Option<audio_clock_reader::HostedSound>>,
     commit_policy: Arc<CommitPolicy>,
     finished: AtomicBool,
+    /// Why the control thread takes no more commands: the first one refused.
+    refused_command: std::sync::OnceLock<String>,
     exhausted: std::sync::OnceLock<ResourceLimit>,
     /// The source's preparation was cut short: its failure is no verdict
     /// about the wallpaper.
@@ -1857,6 +1859,7 @@ impl WorkerControl {
             hosted_sound: Mutex::new(None),
             commit_policy: Arc::default(),
             finished: AtomicBool::new(false),
+            refused_command: std::sync::OnceLock::new(),
             exhausted: std::sync::OnceLock::new(),
             preparation_interrupted: AtomicBool::new(false),
             owned_work_started: AtomicBool::new(false),
@@ -2485,8 +2488,15 @@ impl WorkerControl {
 
     pub fn finish(&self, result: &Result<()>) -> Result<()> {
         let clean = self.clean();
-        let mut receipt = json!({"event":"retired","clean":clean,"ok":result.is_ok(),
-            "error":result.as_ref().err().map(bounded_error)});
+        // The run's own failure tells more than the command it could not take
+        // any more.
+        let error = result
+            .as_ref()
+            .err()
+            .map(bounded_error)
+            .or_else(|| self.0.refused_command.get().cloned());
+        let mut receipt = json!({"event":"retired","clean":clean,"ok":error.is_none(),
+            "error":error});
         if let Some(cause) = result
             .as_ref()
             .err()
@@ -3299,6 +3309,11 @@ fn worker_wire_loop(
     let waker = &control.0.events.waker;
     let readable = event::PollFlags::IN | event::PollFlags::HUP | event::PollFlags::ERR;
     let mut incoming = IncomingFrame::default();
+    // A command that cannot be taken ends the process, not this thread: the
+    // retirement receipt still has to go out. A process that already ends by
+    // itself, as one that lost its compositor, refuses the command that
+    // crosses its end, and only its receipt says why it ended.
+    let mut refused: Option<anyhow::Error> = None;
     loop {
         // Clear wakes before checking for work so concurrent updates can wake poll
         // (decision `manager/worker-wire-wakes-on-emit`).
@@ -3310,48 +3325,65 @@ fn worker_wire_loop(
             let mut output = serde_json::to_vec(&event)?;
             ensure!(output.len() <= 4096, "worker response exceeds 4096 bytes");
             output.push(b'\n');
-            write_bounded(&stream, &output, Instant::now() + Duration::from_secs(5))?;
+            let written = write_bounded(&stream, &output, Instant::now() + Duration::from_secs(5));
+            if let Err(error) = written {
+                return Err(refused.unwrap_or(error));
+            }
         }
         if finished {
             stream.shutdown(Shutdown::Write)?;
-            return Ok(());
+            return refused.map_or(Ok(()), Err);
         }
         let mut ready = [
-            event::PollFd::new(&stream, event::PollFlags::IN),
             event::PollFd::new(waker, event::PollFlags::IN),
+            event::PollFd::new(&stream, event::PollFlags::IN),
         ];
+        let sources = if refused.is_none() { 2 } else { 1 };
         #[cfg(test)]
         if let Some(probe) = control.0.wire_wait_probe.get() {
             let _ = probe.try_send(());
         }
-        match event::poll(&mut ready, None) {
-            Ok(_) if ready[0].revents().intersects(readable) => {}
+        match event::poll(&mut ready[..sources], None) {
+            Ok(_) if refused.is_none() && ready[1].revents().intersects(readable) => {}
             Ok(_) | Err(Errno::INTR) => continue,
             Err(error) => return Err(std::io::Error::from(error).into()),
         }
-        match incoming.read(&stream) {
+        let taken = match incoming.read(&stream) {
             Ok(Incoming::Closed) => {
                 control.request_source_stop();
                 return Ok(());
             }
-            Ok(Incoming::Partial) => {}
+            Ok(Incoming::Partial) => Ok(()),
             Ok(Incoming::Frame { bytes, start }) => {
-                let command: Value = serde_json::from_slice(&bytes)?;
-                match DescriptorFrame::of(&command) {
-                    Some(frame) => control.show(&command, start.descriptors(frame)?)?,
-                    // An undeclared frame's descriptors close here, unread.
-                    None if command["command"] == "media" => {
-                        media.store(control, &command["media"])?;
-                    }
-                    None => control.command(&command)?,
-                }
+                take_command(control, &mut media, &bytes, start)
             }
             // A handled signal can interrupt the read; ending the thread would
             // close the event channel and lose the clean retirement receipt
             // (decision `manager/eintr-retry`).
-            Err(error) if transient_io(&error) => {}
+            Err(error) if transient_io(&error) => Ok(()),
             Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = taken {
+            let _ = control.0.refused_command.set(bounded_error(&error));
+            control.request_source_stop();
+            refused = Some(error);
         }
+    }
+}
+
+/// Carries out one frame of the manager.
+fn take_command(
+    control: &WorkerControl,
+    media: &mut WireMedia,
+    bytes: &[u8],
+    start: FrameStart,
+) -> Result<()> {
+    let command: Value = serde_json::from_slice(bytes)?;
+    match DescriptorFrame::of(&command) {
+        Some(frame) => control.show(&command, start.descriptors(frame)?),
+        // An undeclared frame's descriptors close here, unread.
+        None if command["command"] == "media" => media.store(control, &command["media"]),
+        None => control.command(&command),
     }
 }
 
