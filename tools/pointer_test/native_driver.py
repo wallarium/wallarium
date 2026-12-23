@@ -18,8 +18,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 # -I deliberately omits script directories. Only this frozen repository's tools are imported.
 sys.path.insert(0, str(ROOT / "tools"))
-import manager_probe as manager
 import audio_daily_probe as safe
+import nested_niri as nested
 
 SPEC = importlib.util.spec_from_file_location("pointer_ledger_model", Path(__file__).with_name("ledger_model.py"))
 model = importlib.util.module_from_spec(SPEC)
@@ -40,14 +40,14 @@ class NotYetLiteral(Exception):
 def binary(value):
     if set(value) != {"path", "sha256"}:
         raise ValueError("exact binary path/hash required")
-    path = manager.absolute(value["path"])
+    path = nested.absolute(value["path"])
     if sha(path) != value["sha256"]:
         raise ValueError("binary hash mismatch")
     return {"path": path, "sha256": value["sha256"]}
 
 
 def inputs(path):
-    data = manager.read_json(path)
+    data = nested.read_json(path)
     keys = {"version", "engine", "helper", "client", "niri", "ffmpeg", "runtime", "assets",
             "protected_state", "fixture", "client_cpu_receipt"}
     if set(data) != keys or data["version"] != 1:
@@ -58,33 +58,33 @@ def inputs(path):
         raise ValueError("shared niri IPC helper PATH differs from pinned executable")
     runtime = data["runtime"]
     if set(runtime) != {"path", "libcef_sha256"}: raise ValueError("runtime path/libcef hash required")
-    data["runtime"] = manager.absolute(runtime["path"])
+    data["runtime"] = nested.absolute(runtime["path"])
     data["runtime_libcef_sha256"] = runtime["libcef_sha256"]
     if sha(data["runtime"] / "libcef.so") != runtime["libcef_sha256"]: raise ValueError("runtime libcef mismatch")
     cpu_input = binary(data["client_cpu_receipt"])
     data["client_cpu_receipt"] = cpu_input["path"]
     data["client_cpu_sha256"] = cpu_input["sha256"]
     for key in ("assets", "protected_state"):
-        data[key] = manager.absolute(data[key])
-    cpu = manager.read_json(data["client_cpu_receipt"])
+        data[key] = nested.absolute(data[key])
+    cpu = nested.read_json(data["client_cpu_receipt"])
     if cpu.get("status") != "FAKE_SERVER_CPU_PASS" or cpu.get("bindings", {}).get("client", {}).get("sha256") != data["client"]["sha256"]:
         raise ValueError("client lacks matching successful fake-server CPU receipt")
     build_binding = cpu.get("bindings", {}).get("build_receipt", {})
-    build_path = manager.absolute(build_binding.get("path", ""))
+    build_path = nested.absolute(build_binding.get("path", ""))
     if build_path != data["client"]["path"].parent / "build-receipt.json" or sha(build_path) != build_binding.get("sha256"):
         raise ValueError("client CPU receipt build binding mismatch")
     data["client_build_receipt"] = build_binding
     fixture = data["fixture"]
     if set(fixture) != {"path", "sha256"} or set(fixture["sha256"]) != {"index.html", "ledger.js", "new.html"}:
         raise ValueError("exact accepted three-file ledger fixture required")
-    fixture["path"] = manager.absolute(fixture["path"])
+    fixture["path"] = nested.absolute(fixture["path"])
     for name, digest in fixture["sha256"].items():
         if sha(fixture["path"] / name) != digest:
             raise ValueError("fixture input hash mismatch")
     return data
 
 
-class PointerProbe(manager.Probe):
+class PointerProbe(nested.Probe):
     def __init__(self, args, data, pipe, interrupts):
         super().__init__(args, data, pipe, interrupts)
         self.engines = {}
@@ -95,7 +95,7 @@ class PointerProbe(manager.Probe):
                               str(Path(model.__file__).resolve()): sha(Path(model.__file__))}
         self.result.update(driver_sha256=sha(Path(__file__)), model_sha256=sha(Path(model.__file__)),
                            reused_helpers={str(Path(module.__file__).resolve()): sha(Path(module.__file__))
-                                           for module in (manager, safe, manager.trial)},
+                                           for module in (nested, safe, nested.trial)},
                            client_sha256=data["client"]["sha256"], stages=[], input_batches=[], captures=[],
                            host_cursor_position="NOT_OBSERVABLE_NO_PASSIVE_NIRI_IPC; not asserted unchanged",
                            ordinary_onpaint_vs_startup_snapshot="NOT_DISCRIMINATED_BY_SCREENSHOT; separate direct API oracle",
@@ -107,10 +107,10 @@ class PointerProbe(manager.Probe):
 
     def tick(self):
         super().tick()
-        if self.niri_pin and not manager.live(*self.niri_pin):
+        if self.niri_pin and not nested.live(*self.niri_pin):
             raise RuntimeError("owned nested compositor lifetime changed")
         for record, fd in self.engines.values():
-            if not manager.live(record, fd):
+            if not nested.live(record, fd):
                 raise RuntimeError("owned engine ended before current stage completed")
         files = [p for p in self.args.output.iterdir() if p.is_file() and p.suffix in (".log", ".png", ".rgba")]
         if len(files) > 200 or sum(p.stat().st_size for p in files) > 256 << 20:
@@ -158,7 +158,7 @@ class PointerProbe(manager.Probe):
         self.tick()
         record, fd = self.engines[engine.pid]
         matches = [row for row in safe.ipc(self.nested, "windows") if row.get("pid") == engine.pid]
-        if len(matches) != 1 or not manager.live(record, fd):
+        if len(matches) != 1 or not nested.live(record, fd):
             raise RuntimeError("exact own Preview window not uniquely mapped")
         return matches[0]
 
@@ -322,7 +322,7 @@ class PointerProbe(manager.Probe):
         if not safe.owned_socket_peer(Path(self.nested["WAYLAND_DISPLAY"]), self.niri_record):
             raise RuntimeError("private Wayland peer changed")
         record, fd = self.niri_pin
-        if not manager.live(record, fd): raise RuntimeError("owned compositor lifetime changed")
+        if not nested.live(record, fd): raise RuntimeError("owned compositor lifetime changed")
         argv = [self.data["client"]["path"], "--socket", self.nested["WAYLAND_DISPLAY"],
                 "--pid", record["pid"], "--start", record["starttime"], "--exe", record["exe"],
                 "--width", size[0], "--height", size[1], "--deadline-ms", "2000", "--events", events]
@@ -392,7 +392,7 @@ class PointerProbe(manager.Probe):
         started = time.monotonic()
         runtime = Path(tempfile.mkdtemp(prefix="wlr-pointer-native-", dir="/tmp")); runtime.chmod(0o700)
         try:
-            self.result["protected_before"] = manager.protected_snapshot(self.data["protected_state"])
+            self.result["protected_before"] = nested.protected_snapshot(self.data["protected_state"])
             roots = [int(pid) for pid in self.result["protected_before"]]
             safe.PROTECTED = tuple(set(roots) | set(safe.descendants(roots)))
             self.project = self.args.output / "private-project"; self.project.mkdir(mode=0o700)
@@ -428,7 +428,7 @@ class PointerProbe(manager.Probe):
             for _, fd in self.engines.values(): os.close(fd)
             if self.niri_pin: os.close(self.niri_pin[1])
             try:
-                self.result["protected_after"] = manager.protected_snapshot(self.data["protected_state"])
+                self.result["protected_after"] = nested.protected_snapshot(self.data["protected_state"])
                 if self.result["protected_after"] != self.result.get("protected_before"):
                     raise RuntimeError("protected host wallpaper/process state changed")
                 for path, digest in self.result["reused_helpers"].items():
@@ -469,7 +469,7 @@ def main():
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--run", action="store_true", help="requires a separately reserved ENV native/input slot")
-    args = parser.parse_args(); data = inputs(manager.absolute(args.inputs))
+    args = parser.parse_args(); data = inputs(nested.absolute(args.inputs))
     if not args.output.is_absolute() or args.output.exists(): parser.error("new absolute output required")
     if not args.run:
         print("DRY RUN only: binary/fixture/CPU receipt inputs checked; native/input NOT_RUN")
@@ -479,12 +479,12 @@ def main():
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         parser.error("pidfd APIs required")
     os.umask(0o077); args.output.mkdir(mode=0o700)
-    roots = [int(pid) for pid in manager.protected_snapshot(data["protected_state"])]
+    roots = [int(pid) for pid in nested.protected_snapshot(data["protected_state"])]
     safe.PROTECTED = tuple(set(roots) | set(safe.descendants(roots)))
     safe.REGISTRY = args.output / "supervisor.json"; safe.save(safe.REGISTRY, {})
     read_fd, write_fd = os.pipe(); pid = os.fork()
     if pid == 0:
-        os.close(write_fd); interrupts = manager.Interrupts()
+        os.close(write_fd); interrupts = nested.Interrupts()
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, interrupts.handle)
         os._exit(PointerProbe(args, data, read_fd, interrupts).run())
     os.close(read_fd)

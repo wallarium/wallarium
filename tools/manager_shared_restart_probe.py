@@ -22,10 +22,15 @@ holds exactly one browser process (wlr-cef-helper without --type=), in a
 the browser is not in or under the root's cgroup (decision
 `web/browser-scope-at-registration`: a Web generation's scope holds its browser,
 not its root); after the final stop no helper and no `web-*` scope is left
-(decision `shared/web-groups`). With --independent (`manager.shared_processes`
-off) the two outputs show in separate processes, each with its own browser in
-its own `web-*` scope, and stop cleanly. The roots of Web processes are not in a
+(decision `shared/web-groups`). The roots of Web processes are not in a
 scope of their own, so two roots may share one cgroup (the manager's).
+
+With --independent (`manager.shared_processes` off) the two outputs show in
+separate processes and the wallpaper is also assigned to a monitor that is not
+there. One process is crashed: it comes back by itself after its backoff, the
+process of the other output and the waiting assignment stay as they were, and
+stop leaves no process. With --web each output has its own browser in its own
+`web-*` scope, before and after the crash, and the waiting one has none.
 """
 import argparse
 import json
@@ -37,11 +42,13 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manager_unit  # noqa: E402
-from manager_unit import process, recovery_message, require, root_pid, stages, wait  # noqa: E402
+from manager_unit import (process, recovery_message, require, root_pid, stages, wait,  # noqa: E402
+                          worker_pid)
 from cef_ab import argv_of  # noqa: E402
 from cef_roles import role  # noqa: E402
 
 OUTPUTS = ["Virtual-0", "Virtual-1"]
+ABSENT = "Unplugged-0"
 WEB_PROJECT = manager_unit.ROOT / "fixtures/web/cadence/static"
 CEF_HELPER = "wlr-cef-helper"
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -64,9 +71,19 @@ def shared_active(status):
 def separate_active(status):
     """Both outputs Active, each in a separate process of its own."""
     processes = [process(status, name) for name in OUTPUTS]
-    return (stages(status) == {name: "active" for name in OUTPUTS}
+    shown = stages(status)
+    return (all(shown.get(name) == "active" for name in OUTPUTS)
             and all(row and row["kind"] == "separate" for row in processes)
-            and len({row["id"] for row in processes}) == len(OUTPUTS))
+            and len({row["id"] for row in processes}) == len(OUTPUTS)
+            and None not in [worker_pid(status, name) for name in OUTPUTS])
+
+
+def document(project, *, web=False, independent=False):
+    """The desired state of a run."""
+    result = manager_unit.desired(project, [*OUTPUTS, ABSENT] if independent else OUTPUTS)
+    if web or independent:
+        result["manager"] = {"shared_processes": not independent}
+    return result
 
 
 def unit_cgroups(unit):
@@ -116,13 +133,15 @@ def web_scope(group):
     return next((part for part in group.parts if part.startswith("web-")), None)
 
 
-def check_browsers(unit, expected):
-    """`expected` browsers, each in its own `web-*` scope; the worker roots outside every
-    `web-*` scope and no browser in or under a root's cgroup."""
+def check_browsers(unit, expected, waiting=0):
+    """`expected` browsers, each in its own `web-*` scope, and as many worker roots and `waiting`
+    ones without a browser; the roots outside every `web-*` scope and no browser in or under a
+    root's cgroup."""
     groups = unit_cgroups(unit)
     found = browsers(groups)
     roots = worker_roots(groups)
-    require(len(roots) == expected, f"{len(roots)} worker roots, expected {expected}")
+    require(len(roots) == expected + waiting,
+            f"{len(roots)} worker roots, expected {expected} and {waiting} waiting")
     require(len(found) == expected, f"{len(found)} browser processes, expected {expected}: {found}")
     scopes = {pid: web_scope(group) for pid, group in found.items()}
     require(all(scopes.values()), f"a browser outside a web-* scope: {found}")
@@ -147,6 +166,50 @@ def check_web_gone(unit):
     wait(gone, 15, "no browser process and no web-* scope after stop")
 
 
+def probe_separate(unit, options, step):
+    """The --independent run: a crash of one process and its neighbours."""
+    crashed, neighbour = OUTPUTS
+
+    def separate():
+        status = unit.status()
+        waits = stages(status).get(ABSENT) == "waiting-for-output"
+        return status if waits and separate_active(status) else None
+
+    def others(status):
+        return {name: (process(status, name), worker_pid(status, name)) for name in (neighbour, ABSENT)}
+
+    before = wait(separate, options.active_timeout, "separate processes Active and one waiting")
+    waiting = int(worker_pid(before, ABSENT) is not None)
+    step("active", processes=[process(before, name) for name in OUTPUTS], waiting_process=bool(waiting))
+    if options.web:
+        step("browsers", **check_browsers(unit, len(OUTPUTS), waiting))
+    pid = worker_pid(before, crashed)
+    os.kill(unit.own(pid), signal.SIGKILL)
+    killed = time.monotonic()
+
+    def restarted():
+        status = unit.status()
+        require(status is None or others(status) == others(before),
+                f"the crash changed another assignment: {others(status)}, was {others(before)}")
+        require(status is None or status["last_error"] is None, "the crash became a manager-wide error")
+        return status if separate_active(status) and worker_pid(status, crashed) != pid else None
+    status = wait(restarted, options.active_timeout, "automatic restart of the separate process",
+                  interval=0.1)
+    elapsed = time.monotonic() - killed
+    failure = manager_unit.output(status, crashed)["last_failure"]
+    step("restarted", seconds=round(elapsed, 2), last_failure=failure)
+    require(elapsed >= 1, "the restart came before its 1 s backoff")
+    require(failure and failure["code"] == "process-exited", f"the crash is not named: {failure}")
+    if options.web:
+        step("browsers", **check_browsers(unit, len(OUTPUTS), waiting))
+    stop = unit.cli("stop")
+    require(stop.returncode == 0, f"stop failed: {stop.stderr}")
+    wait(lambda: not worker_roots(unit_cgroups(unit)), 15, "no worker process after stop")
+    if options.web:
+        check_web_gone(unit)
+    step("stopped")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     manager_unit.add_arguments(parser)
@@ -155,10 +218,9 @@ def main():
     parser.add_argument("--web", action="store_true", help="probe a Web group")
     parser.add_argument("--cef-runtime", help="CEF runtime directory (with --web)")
     parser.add_argument("--independent", action="store_true",
-                        help="with --web: shared processes off, one browser per output")
+                        help="shared processes off: crash one of two separate processes")
     options = parser.parse_args()
-    require(options.web or not (options.independent or options.cef_runtime),
-            "--independent and --cef-runtime need --web")
+    require(options.web or not options.cef_runtime, "--cef-runtime needs --web")
     require(not options.web or options.cef_runtime, "--web needs --cef-runtime")
     options.project = options.project or str(WEB_PROJECT if options.web else scene_project)
     if options.web:
@@ -190,22 +252,9 @@ def main():
         try:
             unit.start()
             wait(unit.status, 30, "manager status")
-            document = manager_unit.desired(options.project, OUTPUTS)
-            if options.web:
-                document["manager"] = {"shared_processes": not options.independent}
-            unit.apply(document)
+            unit.apply(document(options.project, web=options.web, independent=options.independent))
             if options.independent:
-                def separate():
-                    status = unit.status()
-                    return status if separate_active(status) else None
-                status = wait(separate, options.active_timeout,
-                              "separate processes Active on both outputs")
-                step("active", processes=[process(status, name) for name in OUTPUTS])
-                step("browsers", **check_browsers(unit, 2))
-                stop = unit.cli("stop")
-                require(stop.returncode == 0, f"stop failed: {stop.stderr}")
-                check_web_gone(unit)
-                step("stopped")
+                probe_separate(unit, options, step)
                 print(json.dumps({"ok": True, "unit": unit.name}))
                 return
             status = wait(active, options.active_timeout, "Shared process Active on both outputs")

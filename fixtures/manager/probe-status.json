@@ -1,0 +1,186 @@
+{
+ "revision": 5,
+ "durability_unknown": false,
+ "previous_owner_unconfirmed": false,
+ "last_error": null,
+ "desktop_policy": {
+  "mode": "auto"
+ },
+ "outputs": [
+  {
+   "name": "Unplugged-0",
+   "connected": false,
+   "stage": "waiting-for-output",
+   "enabled": true,
+   "paused": {
+    "manual": false,
+    "automatic": false
+   },
+   "confirmed": null,
+   "desired": {
+    "output": "Unplugged-0",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   },
+   "last_failure": null,
+   "recovery": null,
+   "generation": 1,
+   "audio": {
+    "analysis_state": {
+     "type": "not-needed"
+    }
+   }
+  },
+  {
+   "name": "Virtual-0",
+   "connected": true,
+   "description": "Virtual-0",
+   "physical": {
+    "width": 640,
+    "height": 360
+   },
+   "refresh_mhz": 60000,
+   "stage": "active",
+   "enabled": true,
+   "paused": {
+    "manual": false,
+    "automatic": false
+   },
+   "confirmed": {
+    "output": "Virtual-0",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   },
+   "desired": {
+    "output": "Virtual-0",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   },
+   "last_failure": {
+    "code": "process-exited",
+    "message": "active worker control closed without cleanup receipt"
+   },
+   "recovery": null,
+   "generation": 4,
+   "process": {
+    "kind": "separate",
+    "id": "output:Virtual-0",
+    "reason": "disabled"
+   },
+   "power": {
+    "effect": "run",
+    "cap": null,
+    "reasons": [],
+    "summary": "running"
+   },
+   "applied_interval_ms": 33.333334,
+   "applied_hz": 29.999999400000014,
+   "audio": {
+    "analysis_state": {
+     "type": "not-needed"
+    }
+   },
+   "applied_playback_rate": 1.0
+  },
+  {
+   "name": "Virtual-1",
+   "connected": true,
+   "description": "Virtual-1",
+   "physical": {
+    "width": 640,
+    "height": 360
+   },
+   "refresh_mhz": 60000,
+   "stage": "active",
+   "enabled": true,
+   "paused": {
+    "manual": false,
+    "automatic": false
+   },
+   "confirmed": {
+    "output": "Virtual-1",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   },
+   "desired": {
+    "output": "Virtual-1",
+    "project": "/wallpapers/clock",
+    "fps": 30
+   },
+   "last_failure": null,
+   "recovery": null,
+   "generation": 3,
+   "process": {
+    "kind": "separate",
+    "id": "output:Virtual-1",
+    "reason": "disabled"
+   },
+   "power": {
+    "effect": "run",
+    "cap": null,
+    "reasons": [],
+    "summary": "running"
+   },
+   "applied_interval_ms": 33.333334,
+   "applied_hz": 29.999999400000014,
+   "audio": {
+    "analysis_state": {
+     "type": "not-needed"
+    }
+   },
+   "applied_playback_rate": 1.0,
+   "frames": {
+    "fps": 2.0,
+    "discarded_fps": 0.0,
+    "source": "presentation"
+   }
+  }
+ ],
+ "wallpapers": [
+  {
+   "key": "/wallpapers/clock",
+   "audio": {}
+  }
+ ],
+ "settings": {
+  "power": {},
+  "shared_processes": false
+ },
+ "installation": {
+  "source": "/home/u/.local/share/wallarium/install.json",
+  "scene": {
+   "available": true
+  },
+  "web": {
+   "available": false,
+   "code": "path-missing",
+   "reason": "/home/u/.local/share/wallarium/install.json: no workers.cef_helper"
+  }
+ },
+ "diagnostics": {
+  "groups": [],
+  "outputs": [
+   {
+    "output": "Unplugged-0",
+    "worker": {
+     "pid": 3442100,
+     "request": 1
+    }
+   },
+   {
+    "output": "Virtual-0",
+    "worker": {
+     "pid": 3442493,
+     "request": 4
+    }
+   },
+   {
+    "output": "Virtual-1",
+    "worker": {
+     "pid": 3442112,
+     "request": 3
+    }
+   }
+  ]
+ }
+}

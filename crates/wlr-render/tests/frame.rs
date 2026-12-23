@@ -30,7 +30,7 @@ fn frame(
 #[test]
 fn web_gpu_texture_copies_opaque_bgra_into_the_canvas() {
     let instance = Gpu::instance();
-    if pollster::block_on(instance.enumerate_adapters(Gpu::BACKENDS)).is_empty() {
+    if Gpu::default_adapter(&instance, None).is_err() {
         return;
     }
     let gpu = Gpu::new(instance, None).expect("initialize the available adapter");

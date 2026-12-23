@@ -629,7 +629,7 @@ impl Adapter {
         ),
         RenderError,
     > {
-        let sink = crate::output_sink::OutputSink::create(&self.0.instance, target)?;
+        let sink = crate::output_sink::OutputSink::create(&self.0, target)?;
         let caps = super::admit_capabilities(sink.capabilities(&self.0.adapter))?;
         Ok((sink, caps, Arc::clone(&self.0)))
     }

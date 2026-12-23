@@ -1,18 +1,138 @@
 //! The device queue, shared by threads that submit work and threads that replace surfaces.
+//!
+//! wgpu lets anyone who holds an instance create a surface and configure it on
+//! any device of that instance. The raw instance and surfaces therefore never
+//! leave this module: a surface change that skips the lock does not compile.
+//! Buffers and the raw Vulkan device stay reachable; `tools/arch_check.py`
+//! refuses mappings and raw queue calls in the other modules.
 use std::sync::{Arc, PoisonError, RwLock};
 
-/// The queue of one [`crate::Gpu`]: the only way to send it work.
+use crate::{Gpu, RenderError};
+
+/// The graphics instance of a process. It creates no surfaces itself:
+/// [`Gpu::create_surface`] does, on the device that will present them.
+///
+/// ```compile_fail
+/// fn bypass(gpu: &wlr_render::Gpu, target: wgpu::SurfaceTarget<'static>) {
+///     let _ = gpu.instance.create_surface(target);
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuInstance(wgpu::Instance);
+
+impl GpuInstance {
+    pub fn new(descriptor: wgpu::InstanceDescriptor) -> Self {
+        Self(wgpu::Instance::new(descriptor))
+    }
+
+    pub(crate) fn request_adapter(
+        &self,
+        options: &wgpu::RequestAdapterOptions<'_, '_>,
+    ) -> Result<wgpu::Adapter, wgpu::RequestAdapterError> {
+        pollster::block_on(self.0.request_adapter(options))
+    }
+
+    pub(crate) fn adapters(&self, backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
+        pollster::block_on(self.0.enumerate_adapters(backends))
+    }
+}
+
+/// A native surface bound to the device and queue that present it. It is
+/// configured and destroyed only while no thread uses that queue.
+///
+/// ```
+/// fn configure(surface: &wlr_render::GpuSurface, config: &wgpu::SurfaceConfiguration) {
+///     surface.configure(config);
+/// }
+/// ```
+///
+/// A device cannot be named, so neither can a wrong one:
+///
+/// ```compile_fail
+/// fn configure(
+///     gpu: &wlr_render::Gpu,
+///     surface: &wlr_render::GpuSurface,
+///     config: &wgpu::SurfaceConfiguration,
+/// ) {
+///     surface.configure(&gpu.device, config);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct GpuSurface {
+    /// Keeps its target alive. `None` only while dropping.
+    surface: Option<wgpu::Surface<'static>>,
+    device: wgpu::Device,
+    queue: GpuQueue,
+}
+
+impl GpuSurface {
+    fn get(&self) -> &wgpu::Surface<'static> {
+        self.surface
+            .as_ref()
+            .expect("the surface is taken only by drop")
+    }
+
+    /// What the surface supports on `adapter`.
+    pub fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
+        self.get().get_capabilities(adapter)
+    }
+
+    /// Configures the surface while no thread submits. Errors go to the
+    /// caller's error scopes.
+    pub fn configure(&self, config: &wgpu::SurfaceConfiguration) {
+        self.queue
+            .exclusive(|| self.get().configure(&self.device, config));
+    }
+
+    /// Waits for the next image, see [`wgpu::Surface::get_current_texture`].
+    pub fn acquire(&self) -> wgpu::CurrentSurfaceTexture {
+        self.get().get_current_texture()
+    }
+}
+
+impl Drop for GpuSurface {
+    fn drop(&mut self) {
+        let surface = self.surface.take();
+        self.queue.exclusive(|| drop(surface));
+    }
+}
+
+impl Gpu {
+    /// Creates a surface on `target` that this device presents.
+    ///
+    /// # Errors
+    /// The target has no usable native handles or the backend refused them.
+    pub fn create_surface(
+        &self,
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+    ) -> Result<GpuSurface, RenderError> {
+        let surface = self
+            .instance
+            .0
+            .create_surface(target)
+            .map_err(|error| RenderError::Initialization(error.to_string()))?;
+        Ok(GpuSurface {
+            surface: Some(surface),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+        })
+    }
+}
+
+/// The queue of one [`Gpu`]: the only way to send it work.
 ///
 /// Replacing or destroying a swapchain needs the whole device idle. wgpu waits
 /// for the submissions it knew of when the wait began and refuses the surface
 /// (`GpuWaitTimeout`, although nothing timed out) if another thread submitted
 /// meanwhile; Vulkan also forbids queue use during its `vkDeviceWaitIdle`.
-/// Submissions and presents therefore share this lock, and
-/// [`Self::configure_surface`] and [`Self::release_surface`] take it alone.
+/// Submissions and presents therefore share this lock, and a [`GpuSurface`]
+/// takes it alone to be configured or destroyed.
+///
+/// wgpu also submits on its own when it maps a buffer with staged writes, so
+/// buffers are mapped through [`Self::map_read`].
 ///
 /// Callbacks of finished work may run inside any of these calls. They must not
-/// use the queue. wgpu also submits on its own when a buffer with staged writes
-/// is mapped, so only buffers filled by the GPU may be mapped.
+/// use the queue.
 #[derive(Clone, Debug)]
 pub struct GpuQueue {
     queue: wgpu::Queue,
@@ -47,6 +167,16 @@ impl GpuQueue {
         self.shared(|| self.queue.on_submitted_work_done(callback));
     }
 
+    /// Maps `slice` for reading and runs `callback` once it is mapped; submits
+    /// the pending writes if they touch its buffer.
+    pub fn map_read(
+        &self,
+        slice: wgpu::BufferSlice<'_>,
+        callback: impl FnOnce(Result<(), wgpu::BufferAsyncError>) + Send + 'static,
+    ) {
+        self.shared(|| slice.map_async(wgpu::MapMode::Read, callback));
+    }
+
     /// Stages a buffer write for the next submission.
     pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
         self.queue.write_buffer(buffer, offset, data);
@@ -68,22 +198,6 @@ impl GpuQueue {
         self.queue.get_timestamp_period()
     }
 
-    /// Configures `surface` on this queue's `device` while no thread submits.
-    /// Errors go to the caller's error scopes.
-    pub fn configure_surface(
-        &self,
-        device: &wgpu::Device,
-        surface: &wgpu::Surface<'_>,
-        config: &wgpu::SurfaceConfiguration,
-    ) {
-        self.exclusive(|| surface.configure(device, config));
-    }
-
-    /// Destroys a surface configured on this queue while no thread submits.
-    pub fn release_surface(&self, surface: wgpu::Surface<'_>) {
-        self.exclusive(|| drop(surface));
-    }
-
     fn shared<T>(&self, work: impl FnOnce() -> T) -> T {
         let _in_use = self.in_use.read().unwrap_or_else(PoisonError::into_inner);
         work()
@@ -96,46 +210,4 @@ impl GpuQueue {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    use crate::Gpu;
-
-    /// The condition `Surface::configure` checks: a wait for the whole queue
-    /// must find it empty although another thread wants to submit.
-    #[test]
-    #[ignore = "requires an offscreen Vulkan adapter"]
-    fn a_surface_change_finds_the_queue_empty_while_another_thread_submits() {
-        let gpu = Gpu::new(Gpu::instance(), None).expect("offscreen Vulkan device");
-        let (start, started) = mpsc::channel();
-        let (submitted, submission) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let gpu = &gpu;
-            scope.spawn(move || {
-                started.recv().expect("the surface change starts");
-                let encoder = gpu.device.create_command_encoder(&Default::default());
-                let index = gpu.queue.submit([encoder.finish()]);
-                submitted
-                    .send(index)
-                    .expect("the test waits for the submission");
-            });
-            gpu.queue.exclusive(|| {
-                start.send(()).expect("the submitting thread waits");
-                assert!(
-                    submission.recv_timeout(Duration::from_millis(200)).is_err(),
-                    "work reached the queue during a surface change"
-                );
-                assert_eq!(
-                    gpu.device
-                        .poll(wgpu::PollType::wait_indefinitely())
-                        .expect("device wait"),
-                    wgpu::PollStatus::QueueEmpty
-                );
-            });
-            submission
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the submission continues after the surface change");
-        });
-    }
-}
+mod tests;

@@ -530,6 +530,26 @@ fn desired_keeps_an_explicit_default_wallpaper_record() {
     round_trip(&config);
 }
 
+/// `tools/tests/test_manager_unit.py` checks that the probes send these documents and read this
+/// status (`fixtures/manager/README.md`).
+#[test]
+fn the_probes_and_the_protocol_agree() {
+    let documents: Vec<Value> =
+        serde_json::from_str(include_str!("../../../fixtures/manager/probe-desired.json")).unwrap();
+    assert!(!documents.is_empty());
+    for document in documents {
+        assert_eq!(document["version"], DESIRED_VERSION);
+        let frame = json!({"id":1,"request":{"type":"apply","config":document}});
+        if let Err(error) = serde_json::from_value::<ClientFrame>(frame) {
+            panic!("the manager refuses {document}: {error}");
+        }
+    }
+    let wire: Value =
+        serde_json::from_str(include_str!("../../../fixtures/manager/probe-status.json")).unwrap();
+    let status: wlr_control::protocol::Status = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&status).unwrap(), wire);
+}
+
 /// The former per-output `audio` (with `group`) is an unknown field in every
 /// request that carries assignments.
 #[test]

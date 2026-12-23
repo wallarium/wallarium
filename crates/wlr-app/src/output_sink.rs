@@ -1,11 +1,10 @@
 //! Output seam: where a presenter acquires and presents its frame textures.
 //!
-//! Production has exactly one sink, the native `wgpu::Surface` on the
+//! Production has exactly one sink, the native [`GpuSurface`] on the
 //! platform's opaque `NativeTarget`. The `bench` feature adds an offscreen ring driven by a synthetic
 //! vblank display so the offscreen bench runs the real presenters and lanes,
 //! not copies. An enum (not a trait object) keeps production monomorphic: with
 //! the feature off every match has a single arm.
-use std::cell::OnceCell;
 use std::error::Error;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -14,7 +13,7 @@ use std::{sync::Mutex, time::Instant};
 
 use wgpu::wgc::present::ConfigureSurfaceError;
 use wlr_platform::PresentOutcome;
-use wlr_render::{Gpu, GpuQueue, RenderError};
+use wlr_render::{Gpu, GpuQueue, GpuSurface, RenderError};
 
 /// The native or synthetic target handed to a presenter factory.
 pub(crate) enum OutputTarget {
@@ -64,47 +63,9 @@ impl From<Arc<wlr_platform::NativeTarget>> for OutputTarget {
 }
 
 pub(crate) enum OutputSink {
-    Surface(NativeSurface),
+    Surface(GpuSurface),
     #[cfg(feature = "bench")]
     Offscreen(OffscreenRing),
-}
-
-/// A native surface; once configured, it is destroyed under the queue it was
-/// configured on, because that also needs the device idle.
-pub(crate) struct NativeSurface {
-    /// The surface's owned `Arc<NativeTarget>` keeps the native handles alive.
-    /// `None` only while dropping.
-    surface: Option<wgpu::Surface<'static>>,
-    configured_on: OnceCell<GpuQueue>,
-}
-
-impl NativeSurface {
-    fn new(surface: wgpu::Surface<'static>) -> Self {
-        Self {
-            surface: Some(surface),
-            configured_on: OnceCell::new(),
-        }
-    }
-
-    fn get(&self) -> &wgpu::Surface<'static> {
-        self.surface
-            .as_ref()
-            .expect("the surface is taken only by drop")
-    }
-
-    fn configure(&self, gpu: &Gpu, config: &wgpu::SurfaceConfiguration) {
-        self.configured_on
-            .get_or_init(|| gpu.queue.clone())
-            .configure_surface(&gpu.device, self.get(), config);
-    }
-}
-
-impl Drop for NativeSurface {
-    fn drop(&mut self) {
-        if let (Some(surface), Some(queue)) = (self.surface.take(), self.configured_on.get()) {
-            queue.release_surface(surface);
-        }
-    }
 }
 
 /// One acquired output image; dropping it without `present` releases it.
@@ -159,16 +120,10 @@ impl SurfaceState {
 }
 
 impl OutputSink {
-    /// Creates the sink for `target` on `instance`.
-    pub(crate) fn create(
-        instance: &wgpu::Instance,
-        target: OutputTarget,
-    ) -> Result<Self, RenderError> {
+    /// Creates the sink for `target`, presented by `gpu`.
+    pub(crate) fn create(gpu: &Gpu, target: OutputTarget) -> Result<Self, RenderError> {
         match target {
-            OutputTarget::Native(target) => instance
-                .create_surface(target)
-                .map(|surface| Self::Surface(NativeSurface::new(surface)))
-                .map_err(|error| RenderError::Initialization(error.to_string())),
+            OutputTarget::Native(target) => gpu.create_surface(target).map(Self::Surface),
             #[cfg(feature = "bench")]
             OutputTarget::Sim(target) => Ok(Self::Offscreen(OffscreenRing::new(target.0))),
         }
@@ -178,7 +133,7 @@ impl OutputSink {
     /// with FIFO/opaque render-attachment support.
     pub(crate) fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
         match self {
-            Self::Surface(surface) => surface.get().get_capabilities(adapter),
+            Self::Surface(surface) => surface.capabilities(adapter),
             #[cfg(feature = "bench")]
             Self::Offscreen(_) => wgpu::SurfaceCapabilities {
                 formats: vec![
@@ -214,7 +169,7 @@ impl OutputSink {
         gpu.ensure_device_available()?;
         let state = match self {
             Self::Surface(surface) => {
-                checked_surface_configure(&gpu.device, || surface.configure(gpu, config))?
+                checked_surface_configure(&gpu.device, || surface.configure(config))?
             }
             #[cfg(feature = "bench")]
             Self::Offscreen(ring) => {
@@ -231,7 +186,7 @@ impl OutputSink {
     pub(crate) fn acquire(&self, gpu: &Gpu) -> Result<Acquisition, RenderError> {
         gpu.ensure_device_available()?;
         Ok(match self {
-            Self::Surface(surface) => match surface.get().get_current_texture() {
+            Self::Surface(surface) => match surface.acquire() {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                     Acquisition::Ready(SinkFrame::Surface(frame))
