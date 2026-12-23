@@ -10,7 +10,7 @@ use crate::{
     ContentError, Limits, ResolvedProject, Scene, SceneCpuBudget,
     assets::Assets,
     invalid,
-    scene::{BindingResolution, resolve_parameter},
+    scene::{BindingResolution, ShownAtLoad, resolve_parameter},
 };
 
 /// One unchanged authored property program; its index is loader-owned.
@@ -73,14 +73,10 @@ impl SceneTextPlan {
             .as_array()
             .filter(|o| o.len() <= 4096)
             .ok_or_else(|| invalid(project.file(), "bounded objects array required"))?;
+        let shown = ShownAtLoad::plan(objects, project.properties(), project.file())?;
         let mut programs = Vec::new();
         for (object_index, object) in objects.iter().enumerate() {
-            if !crate::scene::boolean(
-                object.get("visible"),
-                true,
-                project.properties(),
-                project.file(),
-            )? {
+            if !shown.shows(object_index, project.properties(), project.file())? {
                 continue;
             }
             if object.get("image").and_then(Value::as_str).is_some() {

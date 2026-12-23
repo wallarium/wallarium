@@ -1,8 +1,8 @@
 //! Which objects of a scene take part in it: the one rule of the loader, its prefetch and the
 //! static analyses (pointer, sound spectrum).
 //!
-//! An object is hidden by its own `visible` with the user properties resolved, by a hidden ancestor
-//! or by a composition group that is not drawn. The loader never reads the files of a hidden object,
+//! An object is hidden by its own `visible` with the user properties resolved or by a hidden ancestor;
+//! a composition group that is not drawn is an ancestor of its members. The loader never reads the files of a hidden object,
 //! unless a shown one samples its output or a script can show it later.
 use serde_json::Value;
 
@@ -79,7 +79,7 @@ impl<'a> PlannedObjects<'a> {
             WorldObjects::resolve(objects, size, props, name)?
         };
         let plan_groups = || {
-            CompositionGroups::plan(world.group_objects(objects), props, name, |object| {
+            CompositionGroups::plan(world.group_objects(objects), name, |object| {
                 composition_group(assets, object, props, name)
             })
         };
@@ -93,7 +93,7 @@ impl<'a> PlannedObjects<'a> {
             None => {
                 let visible = crate::warning::with_speculative(|| {
                     (0..objects.len())
-                        .map(|index| visible(&world, &groups, objects, index, props, name))
+                        .map(|index| visible(&world, objects, index, props, name))
                         .collect::<Result<Vec<_>, ContentError>>()
                 })?;
                 let graph = LayerGraph::plan_with_visibility(
@@ -129,9 +129,7 @@ impl<'a> PlannedObjects<'a> {
         props: &Value,
         name: &str,
     ) -> Result<Presence, ContentError> {
-        if self.graph.offscreen(index)
-            || visible(&self.world, &self.groups, self.objects, index, props, name)?
-        {
+        if self.graph.offscreen(index) || visible(&self.world, self.objects, index, props, name)? {
             return Ok(Presence::Shown);
         }
         let object = &self.objects[index];
@@ -146,14 +144,58 @@ impl<'a> PlannedObjects<'a> {
 
 fn visible(
     world: &WorldObjects,
-    groups: &CompositionGroups,
     objects: &[Value],
     index: usize,
     props: &Value,
     name: &str,
 ) -> Result<bool, ContentError> {
     let object = world.get(objects, index);
-    Ok(boolean(object.get("visible"), true, props, name)? && !groups.hidden_with_group(index))
+    boolean(object.get("visible"), true, props, name)
+}
+
+/// Which objects a scene shows before any script runs, for the readers that need nothing else of it
+/// (sounds, text scripts). A script that drives `visible` of an ancestor counts with its authored
+/// value; on the object itself these readers do not support one.
+pub(crate) struct ShownAtLoad<'a> {
+    objects: &'a [Value],
+    world: WorldObjects,
+}
+
+impl<'a> ShownAtLoad<'a> {
+    /// # Errors
+    /// Invalid parent links, or an unreadable `visible` of an object that has children.
+    pub(crate) fn plan(
+        objects: &'a [Value],
+        props: &Value,
+        name: &str,
+    ) -> Result<Self, ContentError> {
+        let mut authored = objects.to_vec();
+        for object in &mut authored {
+            if let Some(visible) = object.get_mut("visible").and_then(Value::as_object_mut) {
+                visible.remove("script");
+            }
+        }
+        // The loader reports the same defects when it reads the scene.
+        let world =
+            crate::warning::with_speculative(|| WorldObjects::plan_live(&authored, props, name))?;
+        Ok(Self { objects, world })
+    }
+
+    /// Whether object `index` and all its ancestors are visible.
+    ///
+    /// # Errors
+    /// The visibility of the object cannot be resolved.
+    pub(crate) fn shows(
+        &self,
+        index: usize,
+        props: &Value,
+        name: &str,
+    ) -> Result<bool, ContentError> {
+        let own = boolean(self.objects[index].get("visible"), true, props, name)?;
+        Ok(own
+            && (!self.world.linked(index)
+                || visible(&self.world, self.objects, index, props, name)?))
+    }
 }
 
 /// A part of a scene that a static analysis reads.

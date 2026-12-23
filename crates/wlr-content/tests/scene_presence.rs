@@ -37,6 +37,15 @@ fn scene(objects: Value) -> Fixture {
         );
         fixture.write(&format!("shaders/{name}.frag"), shader);
     }
+    // A composition layer without `copybackground` draws its descendants: a group.
+    fixture.write(
+        "models/group.json",
+        br#"{"material":"materials/group.json","passthrough":true}"#,
+    );
+    fixture.write(
+        "materials/group.json",
+        br#"{"passes":[{"shader":"genericimage2","textures":["_rt_FullFrameBuffer"]}]}"#,
+    );
     fixture.scene(objects);
     fixture
 }
@@ -68,6 +77,8 @@ fn an_object_counts_only_while_it_is_shown() {
         let shown = [
             json!([base, {"image": model}]),
             json!([{"image": "models/base.json", "effects": [{"file": effect}]}]),
+            json!([base, {"id": 1, "image": "models/group.json"},
+                   {"id": 2, "parent": 1, "image": model}]),
         ];
         for objects in shown {
             assert_eq!(reads(&scene(objects.clone()).0), expected, "{objects}");
@@ -77,6 +88,9 @@ fn an_object_counts_only_while_it_is_shown() {
             json!([base, {"image": model, "visible": false}]),
             // Hidden with an ancestor.
             json!([base, {"id": 1, "image": "models/base.json", "visible": hidden},
+                   {"id": 2, "parent": 1, "image": model}]),
+            // Hidden with its composition group.
+            json!([base, {"id": 1, "image": "models/group.json", "visible": hidden},
                    {"id": 2, "parent": 1, "image": model}]),
             json!([{"image": "models/base.json", "effects": [{"file": effect, "visible": hidden}]}]),
         ];

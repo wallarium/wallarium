@@ -47,7 +47,7 @@ mod lights;
 #[path = "scene/presence.rs"]
 mod presence;
 use presence::{PlannedObjects, Presence};
-pub(crate) use presence::{ScenePart, find_in_scene};
+pub(crate) use presence::{ScenePart, ShownAtLoad, find_in_scene};
 
 #[path = "scene/shader_prefetch.rs"]
 mod shader_prefetch;
@@ -180,6 +180,7 @@ fn load_sound_objects(
     if objects.len() > 4096 {
         return Err(invalid(name, "more than 4096 objects"));
     }
+    let shown = ShownAtLoad::plan(objects, props, name)?;
     let mut sounds = Vec::new();
     let mut audio_bytes = 0;
     let mut audio_tracks = 0;
@@ -198,7 +199,7 @@ fn load_sound_objects(
         {
             continue;
         }
-        if boolean(object.get("visible"), true, props, name)?
+        if shown.shows(index, props, name)?
             && let Some(sound) = sound(
                 &assets,
                 object,

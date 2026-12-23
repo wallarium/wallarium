@@ -775,3 +775,31 @@ fn nested_false_sound_gate_starts_silent() {
         SoundPlayState::Playing
     );
 }
+
+/// Decision `scene/one-rule-of-object-presence`: a sound is shown under the rule of the scene loader.
+#[test]
+fn a_sound_with_a_hidden_ancestor_does_not_exist() {
+    let fixture = Fixture::new();
+    fixture.write("a.mp3", b"a");
+    fixture.write(
+        "project.json",
+        br#"{"type":"scene","file":"scene.json","general":{"properties":{"player":{"type":"bool","value":false}}}}"#,
+    );
+    let script = |value| json!({"script":"export function update(v){return v}","value":value});
+    let sound = |id: u64, parent: u64| json!({"id":id,"parent":parent,"sound":["a.mp3"]});
+    fixture.scene(json!([
+        {"id":1,"image":"missing-model","visible":{"user":"player","value":true}},
+        {"id":2,"parent":1,"image":"missing-model"},
+        {"id":3,"image":"missing-model"},
+        // What a script starts from.
+        {"id":4,"image":"missing-model","visible":script(false)},
+        {"id":5,"image":"missing-model","visible":script(true)},
+        sound(11, 1), sound(12, 2), sound(13, 3), sound(14, 4), sound(15, 5),
+        {"id":16,"sound":["a.mp3"]}
+    ]));
+    let ids: Vec<_> = sound_layers(&fixture)
+        .iter()
+        .map(|layer| layer.id)
+        .collect();
+    assert_eq!(ids, [13, 15, 16]);
+}
