@@ -221,7 +221,7 @@ the rest. linux-wallpaperengine opens black_clock faster, but costs more on near
 - **Knight** has no readable clock: it is drawn tiny at the bottom, lost among the flowers, instead of at the top.
 - **Hexagon New** is a black screen.
 
-Even so, on a real monitor Wallarium runs these scenes with half to two thirds of its memory, about a tenth of its CPU load and no
+Even so, on a real monitor Wallarium runs these scenes with less than two thirds of its memory, about a tenth of its CPU load and no
 more power. linux-wallpaperengine also redraws the 30 fps video 60 times a second, which is extra work. The video in all three
 matches the file.
 
