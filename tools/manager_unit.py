@@ -152,6 +152,13 @@ def root_pid(status, name):
     return int(group["pid"]) if group else None
 
 
+def worker_pid(status, name):
+    """PID of the separate process that holds output `name`, from the diagnostics, or None."""
+    rows = ((status or {}).get("diagnostics") or {}).get("outputs") or []
+    row = next((row for row in rows if row.get("output") == name), None)
+    return int(row["worker"]["pid"]) if row and row.get("worker") else None
+
+
 def service_recovery(status):
     return status["diagnostics"]["service_recovery"]
 

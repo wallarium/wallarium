@@ -7,10 +7,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import headless_kwin  # noqa: E402
+import manager_shared_restart_probe as shared_restart  # noqa: E402
 import manager_unit  # noqa: E402
-import package_engine  # noqa: E402
+import swap_latency_probe as swap_latency  # noqa: E402
 
 OUTPUTS = ["Virtual-0", "Virtual-1"]
+FIXTURES = manager_unit.ROOT / "fixtures/manager"
 
 
 def setenv(args):
@@ -24,14 +26,15 @@ def properties(args):
 
 
 class ProbeUnit(unittest.TestCase):
-    def test_desired_uses_the_current_version_and_only_assignment_keys(self):
-        document = manager_unit.desired("/p/scene", OUTPUTS, fps=24)
-        self.assertEqual(document["version"], package_engine.wlr_control_desired())
-        self.assertEqual(set(document), {"version", "assignments"})
-        self.assertEqual([item["output"] for item in document["assignments"]], OUTPUTS)
-        for item in document["assignments"]:
-            self.assertLessEqual(set(item), {"output", "project", "fps"})
-            self.assertEqual((item["project"], item["fps"]), ("/p/scene", 24))
+    def test_the_probes_apply_the_documents_the_manager_is_tested_with(self):
+        """`the_probes_and_the_protocol_agree` (wlr-control) decodes the same file: a probe that
+        sends something else, or a new version of the format, fails here until both agree."""
+        project = "/wallpapers/clock"
+        self.assertEqual(json.loads((FIXTURES / "probe-desired.json").read_text()), [
+            manager_unit.desired(project, OUTPUTS, fps=24),
+            swap_latency.document(project, "/assets", 30),
+            shared_restart.document(project, web=True),
+            shared_restart.document(project, independent=True)])
 
     def test_unit_environment_clears_every_live_endpoint(self):
         xdg = {name: f"/tmp/t/xdg/{name.lower()}" for name in headless_kwin.XDG_DIRS}
@@ -84,6 +87,17 @@ class ProbeUnit(unittest.TestCase):
         self.assertIn("engine='/opt/build/wallarium'", text)
         self.assertNotIn("wallarium.service", text)
         self.assertIn("systemctl --user start wlr-x-probe-1.service", text)
+
+    def test_status_readers_on_a_status_of_a_real_manager(self):
+        status = json.loads((FIXTURES / "probe-status.json").read_text())
+        self.assertEqual(manager_unit.stages(status), {
+            "Virtual-0": "active", "Virtual-1": "active", "Unplugged-0": "waiting-for-output"})
+        self.assertTrue(shared_restart.separate_active(status))
+        self.assertFalse(shared_restart.shared_active(status))
+        self.assertEqual([manager_unit.worker_pid(status, name) for name in (*OUTPUTS, "Unplugged-0")],
+                         [3442493, 3442112, 3442100])
+        self.assertEqual(manager_unit.output(status, "Virtual-0")["last_failure"]["code"], "process-exited")
+        self.assertIsNone(manager_unit.recovery_message(status, "Virtual-0"))
 
     def test_status_readers_on_a_wire_status(self):
         restart = {"state": "waiting", "project": "/p/scene", "failures": 2, "limit": 5,

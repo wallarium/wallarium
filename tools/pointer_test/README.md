@@ -90,7 +90,7 @@ cannot count as rejection. Failure receipts preserve completed cases.
 ## Separate native recipe — NOT_RUN, no complete integration runner supplied
 
 1. The caller retains protected host compositor/engine identities, desktop state and
-   host-pointer baseline. Reuse owned nested setup in `tools/manager_probe.py`
+   host-pointer baseline. Reuse owned nested setup in `tools/nested_niri.py`
    and socket ownership checks in `tools/audio_daily_probe.py`, private0700
    runtime/config, no `--session`. Clear inherited WAYLAND_SOCKET, DISPLAY,
    NIRI_SOCKET and NIRI_CONFIG as those helpers prescribe. Retain only this
