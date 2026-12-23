@@ -157,27 +157,6 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
         .unwrap()
         .recycle_paint(first)
         .expect("return first immutable lease");
-    let catchup = next(&mut session, Instant::now() + Duration::from_secs(10));
-    assert!(
-        catchup.sequence > sequence,
-        "Q catch-up must actually arrive"
-    );
-    sequence = catchup.sequence;
-    verify(
-        &catchup,
-        oracle,
-        view,
-        session
-            .view(wlr_web::CefViewId::FIRST)
-            .unwrap()
-            .generation(),
-    );
-    verify_gpu(&gpu, &mut renderer, &catchup);
-    session
-        .view_mut(wlr_web::CefViewId::FIRST)
-        .unwrap()
-        .recycle_paint(catchup)
-        .expect("return startup catch-up lease");
     if resize {
         // Same-size generation changes must invalidate capture identity as well.
         for viewport in [
@@ -208,27 +187,6 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
                 .unwrap()
                 .recycle_paint(first)
                 .expect("return resize lease");
-            let catchup = next(&mut session, Instant::now() + Duration::from_secs(10));
-            assert!(
-                catchup.sequence > sequence,
-                "resize Q catch-up must actually arrive"
-            );
-            sequence = catchup.sequence;
-            verify(
-                &catchup,
-                oracle,
-                viewport,
-                session
-                    .view(wlr_web::CefViewId::FIRST)
-                    .unwrap()
-                    .generation(),
-            );
-            verify_gpu(&gpu, &mut renderer, &catchup);
-            session
-                .view_mut(wlr_web::CefViewId::FIRST)
-                .unwrap()
-                .recycle_paint(catchup)
-                .expect("return resized catch-up lease");
         }
     }
     let until = Instant::now() + Duration::from_millis(700);
@@ -263,7 +221,7 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
     }
     session.stop().expect("bounded close, shutdown, scope reap");
     println!(
-        "STARTUP candidate entry={entry} P/catch-up/GPU/700ms-quiet/stop PASS; deliberate stale injection/navigation/error/presentation-failure paths remain unverified"
+        "STARTUP candidate entry={entry} P/GPU/700ms-quiet/stop PASS; deliberate stale injection/navigation/error/presentation-failure paths remain unverified"
     );
 }
 
@@ -335,34 +293,25 @@ fn fullsize_literal(frame: &OwnedPaint, generation: u64) {
 }
 #[test]
 #[ignore = "coordinated release CEF158/GPU slot; full physical2880x1800 literal oracle"]
-fn production_extent_cold_first_frame_and_catchup_match_every_authored_pixel() {
+fn production_extent_cold_first_frame_matches_every_authored_pixel() {
     let gpu = Gpu::new(Gpu::instance(), None).expect("coordinated GPU slot");
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/readiness");
     let mut session = fullsize_session(&root, "static.html", "UTC");
-    let mut sequence = 0;
-    for phase in ["P", "catch-up"] {
-        let frame = next(&mut session, Instant::now() + Duration::from_secs(10));
-        assert!(frame.sequence > sequence);
-        sequence = frame.sequence;
-        fullsize_literal(
-            &frame,
-            session
-                .view(wlr_web::CefViewId::FIRST)
-                .unwrap()
-                .generation(),
-        );
-        verify_gpu(&gpu, &mut renderer, &frame);
-        println!(
-            "FULLSIZE literal phase={phase} seq={} t={:?} requestedDIP=2304x1440 scale120=150 actual=2880x1800 CEF60 all-authored-pixels/GPU PASS",
-            frame.sequence, frame.timestamp
-        );
+    let frame = next(&mut session, Instant::now() + Duration::from_secs(10));
+    fullsize_literal(
+        &frame,
         session
-            .view_mut(wlr_web::CefViewId::FIRST)
+            .view(wlr_web::CefViewId::FIRST)
             .unwrap()
-            .recycle_paint(frame)
-            .unwrap();
-    }
+            .generation(),
+    );
+    verify_gpu(&gpu, &mut renderer, &frame);
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(frame)
+        .unwrap();
     session.stop().expect("fullsize normal retirement");
 }
 #[test]

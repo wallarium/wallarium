@@ -16,7 +16,7 @@ use rustix::io::FdFlags;
 
 use super::generated::*;
 use super::navigation::Navigation;
-use super::readiness::{Capture, Readiness, Tick};
+use super::readiness::{Readiness, Tick};
 use super::refs::Ref;
 use crate::WebError;
 use crate::cef_damage::Damage;
@@ -181,7 +181,6 @@ struct Paint {
     header: Header,
     pixels: Pixels,
     force_cutoff: u64,
-    revision: u64,
     document: u64,
     properties: u64,
     ready_barrier: bool,
@@ -199,8 +198,6 @@ impl Paint {
 struct Pool {
     free: Vec<Vec<u8>>,
     gpu_free: Vec<u32>,
-    /// The browser is on the DMA-BUF path.
-    gpu_frames: bool,
     gpu_extent: Option<[u32; 2]>,
     pending: Option<Paint>,
     held: Option<Paint>,
@@ -226,9 +223,6 @@ impl Pool {
 
     fn recycle(&mut self, pixels: Pixels) {
         match pixels {
-            // On the DMA-BUF path only a capture is a CPU frame: its buffer stays as a
-            // credit, without the memory of a whole frame.
-            Pixels::Cpu(_) if self.gpu_frames => self.free.push(Vec::new()),
             Pixels::Cpu(buffer) => self.free.push(buffer),
             Pixels::Gpu(gpu) => {
                 self.gpu_free.push(gpu.slot);
@@ -595,7 +589,7 @@ impl View {
         self.generation.store(generation, Ordering::Release);
         self.document_ready.store(false, Ordering::Release);
         // Queue the display update before arming captures for the new generation.
-        // Only the view whose size changed the output retries a cropped capture.
+        // Only the view whose size changed the output retries a capture of the old size.
         let output_changed = self
             .process
             .wayland
@@ -1573,29 +1567,22 @@ unsafe extern "C" fn capture_result(
         {
             return;
         }
-        let activation = view
-            .activation
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .expected(id);
-        if let Some(request) = activation {
-            // SAFETY: same observer callback owns readable result bytes until return.
-            unsafe {
-                activation_result(view, request, success, result, size);
-            }
-            return;
-        }
-        let request = {
+        let expected = {
             let mut readiness = view
                 .readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
             readiness.check_deadline(super::readiness::now());
-            readiness.expected(id)
-        };
-        let Some(request) = request else {
+            readiness.expected(id).is_some()
+        } || view
+            .activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .expected(id)
+            .is_some();
+        if !expected {
             return;
-        };
+        }
         #[cfg(debug_assertions)]
         if view.readiness_fault.kind == ReadinessFaultKind::NoResult
             || (view.readiness_fault.kind == ReadinessFaultKind::ResizeCancel
@@ -1629,128 +1616,55 @@ unsafe extern "C" fn capture_result(
             view.readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
-                .fail("CEF startup capture failed or exceeded result budget");
+                .fail("CEF capture failed or exceeded result budget");
             return;
         }
-        let extent = crate::CefViewport::new(
-            [
-                view.width.load(Ordering::Acquire),
-                view.height.load(Ordering::Acquire),
-            ],
-            view.scale120.load(Ordering::Acquire),
-        )
-        .map(|view| view.physical_size())
-        .unwrap_or_else(|_| std::process::abort());
         // SAFETY: CEF documents size readable result bytes until callback return;
-        // null and the independent JSON/base64/PNG cap were checked above.
+        // null and the size budget were checked above.
         let json = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
-        // Only the Seed's pixels become a frame; the other captures are checked for
-        // their extent alone.
-        let mut bytes = None;
-        let decoded = if request.capture == Capture::Seed {
-            let buffer = view
-                .pool
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .free
-                .pop();
-            let Some(buffer) = buffer else {
-                view.readiness
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort())
-                    .fail("CEF startup capture has no bounded pixel buffer");
-                return;
-            };
-            super::readiness::decode_result(json, extent, bytes.insert(buffer))
-        } else {
-            super::readiness::screenshot(json, extent).map(drop)
-        };
-        let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
-        let mut readiness = view
-            .readiness
-            .lock()
-            .unwrap_or_else(|_| std::process::abort());
-        let now = super::readiness::now();
-        if let Err(error) = decoded {
-            pool.free.extend(bytes);
-            if readiness.capture_decode_failed(id, error, now)
-                && let Some(paint) = pool.held.take()
-            {
-                // A retried Drain gets its own paint floor and must see a new Draw.
-                pool.recycle(paint.pixels);
-            }
-            return;
-        }
-        readiness.check_deadline(now);
-        if readiness.expected(id) != Some(request) {
-            pool.free.extend(bytes);
-            return;
-        }
-        match bytes {
-            Some(bytes) => {
-                let [width, height] = extent;
-                let sequence = view.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                let paint = Paint {
-                    header: Header {
-                        kind: crate::cef_ipc::Kind::Frame,
-                        generation: request.generation,
-                        sequence,
-                        nanos: view
-                            .process
-                            .started
-                            .elapsed()
-                            .as_nanos()
-                            .min(u64::MAX as u128) as u64,
-                        width,
-                        height,
-                        payload: bytes.len() as u32,
-                    },
-                    pixels: Pixels::Cpu(bytes),
-                    revision: request.revision,
-                    document: view.document_revision.load(Ordering::Acquire),
-                    properties: view.property_revision.load(Ordering::Acquire),
-                    ready_barrier: false,
-                    activation: 0,
-                    force_cutoff: view.force_full.load(Ordering::Acquire),
-                };
-                if let Some(old) = pool.pending.replace(paint) {
-                    pool.recycle(old.pixels);
-                }
-                pool.damage = crate::cef_damage::Damage::Full;
-                readiness.seed_queued(id, sequence);
-            }
-            None => {
-                // Q's PNG is validation-only. Using it as the base would place it
-                // ahead of possibly queued OnPaint callbacks again. Use the held
-                // Draw or request one if none was held.
-                complete_startup_drain(view, &mut pool, &mut readiness, id);
-            }
-        }
+        finish_capture(view, id, super::readiness::captured_extent(json));
     });
 }
 
-fn complete_startup_drain(view: &View, pool: &mut Pool, readiness: &mut Readiness, id: i32) {
-    readiness.drain_completed(id);
-    if let Some(paint) = pool.held.take() {
-        if readiness.catchup_queued(paint.revision, paint.header.sequence) {
-            queue_startup_catchup(view, pool, paint);
-        } else {
-            pool.recycle(paint.pixels);
-            readiness.fail("CEF startup capture has no current held Draw");
+/// The capture `id` finished: Chromium has drawn what the page held when it was asked
+/// for. Draws that arrived meanwhile may be older; the next one is not.
+fn finish_capture(view: &View, id: i32, extent: Result<[u32; 2], WebError>) {
+    let mut readiness = view
+        .readiness
+        .lock()
+        .unwrap_or_else(|_| std::process::abort());
+    let physical = view.paint_viewport().map(|view| view.physical_size());
+    match extent {
+        Err(error) => {
+            readiness.fail(match error {
+                WebError::Limit(reason) => reason,
+                _ => "CEF capture failed",
+            });
+            return;
         }
-    } else {
-        view.force_full();
+        Ok(extent) if Some(extent) != physical => {
+            readiness.captured_other_size(id, super::readiness::now());
+            view.activation
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .cancel_view(view.process.started.elapsed());
+            return;
+        }
+        Ok(_) => {}
     }
-}
-
-fn queue_startup_catchup(view: &View, pool: &mut Pool, mut paint: Paint) {
-    paint.ready_barrier = true;
-    view.startup_cutoff
-        .store(paint.force_cutoff, Ordering::Release);
-    if let Some(old) = pool.pending.replace(paint) {
+    readiness.captured(id);
+    drop(readiness);
+    view.activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .captured(id);
+    let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
+    if let Some(old) = pool.held.take() {
         pool.recycle(old.pixels);
     }
-    pool.damage = Damage::Full;
+    drop(pool);
+    // A page that stands still draws again only when asked.
+    view.force_full();
 }
 
 unsafe extern "C" fn view_rect(
@@ -2111,26 +2025,27 @@ fn accept_paint(
         view.force_full();
         return;
     }
-    let (revision, held, waiting_for_draw) = {
+    let (revision, first_draw) = {
         let readiness = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        if !readiness.ready() && readiness.held_draw().is_none() {
+        if !readiness.ready() && !readiness.waiting_for_draw() {
             return;
         }
-        (
-            readiness.revision(),
-            !readiness.ready(),
-            readiness.waiting_for_draw(),
-        )
+        (readiness.revision(), readiness.waiting_for_draw())
     };
-    let held = held
-        || view
+    let (qualifying, holding) = {
+        let activation = view
             .activation
             .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .holding();
+            .unwrap_or_else(|_| std::process::abort());
+        (
+            activation.waiting_for_draw(activation_view(view)),
+            activation.holding(),
+        )
+    };
+    let held = holding && qualifying.is_none();
     if [width, height] != viewport.physical_size() {
         // A future dirty rectangle may depend on this skipped paint.
         view.force_full();
@@ -2169,28 +2084,38 @@ fn accept_paint(
         header.payload = bytes.len() as u32;
     }
     pool.damage.add(damage);
-    let paint = Paint {
+    let mut paint = Paint {
         header,
         pixels,
         force_cutoff,
-        revision,
         document: view.document_revision.load(Ordering::Acquire),
         properties: view.property_revision.load(Ordering::Acquire),
         ready_barrier: false,
         activation: 0,
     };
-    if waiting_for_draw {
+    if first_draw {
         let mut readiness = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
         readiness.check_deadline(super::readiness::now());
-        if readiness.catchup_queued(revision, sequence) {
-            queue_startup_catchup(view, &mut pool, paint);
-        } else {
+        if !readiness.draw_queued(revision, sequence) {
             pool.recycle(paint.pixels);
+            return;
         }
-        return;
+        paint.ready_barrier = true;
+        view.startup_cutoff.store(force_cutoff, Ordering::Release);
+        pool.damage = Damage::Full;
+    }
+    if let Some(request) = qualifying
+        && view
+            .activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .queued(request, sequence)
+    {
+        paint.activation = request.kind;
+        pool.damage = Damage::Full;
     }
     let slot = paint.gpu_slot();
     if let Some(previous) = pool.paint_target(held).replace(paint) {
@@ -3089,7 +3014,6 @@ fn build_view(
             } else {
                 Vec::new()
             },
-            gpu_frames: template.accelerated,
             gpu_extent: None,
             pending: None,
             held: None,
@@ -4102,41 +4026,55 @@ fn activation_published(view: &View, sequence: u64) -> Result<(), WebError> {
     pool.damage = crate::cef_damage::Damage::Full;
     Ok(())
 }
+/// A page already shown gave its settings another answer, as when it registers the
+/// listener late: captures it once more, so a Draw with their effect is named.
 fn tick_activation(
-    _api: &CefApi,
     view: &View,
     sender: &mut crate::cef_frames::FrameSender,
 ) -> Result<(), WebError> {
-    let snapshot = activation_view(view);
-    let ready = view.activity_gate.load(Ordering::Acquire)
-        && view.document_ready.load(Ordering::Acquire)
+    let shown = view.document_ready.load(Ordering::Acquire)
         && view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
-            .ready()
+            .ready();
+    let ready = shown
+        && view.activity_gate.load(Ordering::Acquire)
         && !view.property_fence.load(Ordering::Acquire);
-    let free = view
-        .pool
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .free
-        .len();
-    let activation = view
-        .activation
-        .lock()
-        .unwrap_or_else(|_| std::process::abort());
-    activation.check(view.process.started.elapsed())?;
-    if !activation.needs_capture(snapshot, ready, free) {
-        return Ok(());
+    {
+        let mut activation = view
+            .activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        let now = view.process.started.elapsed();
+        if !shown {
+            activation.covered_by_readiness(now);
+        }
+        activation.check(now)?;
+        if !ready || !activation.needs_capture(activation_view(view)) {
+            return Ok(());
+        }
     }
-    drop(activation);
     let id = view
         .readiness
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .reserve_id()
         .ok_or(WebError::Limit("CEF activation request ID exhausted"))?;
+    begin_activation(view, sender, id)?;
+    if !send_capture(view, id) {
+        return Err(WebError::Limit("CEF activation capture request failed"));
+    }
+    Ok(())
+}
+
+/// Makes capture `id` the one after which a Draw shows the page with its settings.
+fn begin_activation(
+    view: &View,
+    sender: &mut crate::cef_frames::FrameSender,
+    id: i32,
+) -> Result<(), WebError> {
+    let snapshot = activation_view(view);
     let floor = view.sequence.load(Ordering::Acquire);
     let request = view
         .activation
@@ -4144,8 +4082,8 @@ fn tick_activation(
         .unwrap_or_else(|_| std::process::abort())
         .begin(id, snapshot, floor)
         .ok_or(WebError::Limit("CEF activation operation missing"))?;
-    // Old pending ordinary pixels may not replace the exact qualifier; latest
-    // callbacks use the existing single held slot until its FULL publication.
+    // Old pending pixels may not replace the qualifying Draw; later Draws wait in the
+    // held slot until it is published.
     {
         let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
         if let Some(old) = pool.pending.take() {
@@ -4166,175 +4104,21 @@ fn tick_activation(
         "CEF activation capture id={id} kind={} document={} request_after_dispatch=true commit_feedback=unavailable",
         request.kind, snapshot.document
     ));
-    let json = super::readiness::capture_message(id);
+    Ok(())
+}
+
+fn send_capture(view: &View, id: i32) -> bool {
+    let message = super::readiness::capture_message(id);
     let mut sent = false;
     with_host(view, |host| {
-        // SAFETY: live UI-thread host, borrowed bounded message for this call.
+        // SAFETY: live UI-thread host; CEF copies this bounded message during the call.
         unsafe {
             if let Some(send) = (*host).send_dev_tools_message {
-                sent = send(host, json.as_ptr().cast(), json.len()) != 0;
+                sent = send(host, message.as_ptr().cast(), message.len()) != 0;
             }
         }
     });
-    if !sent {
-        return Err(WebError::Limit("CEF activation capture request failed"));
-    }
-    Ok(())
-}
-/// # Safety
-/// Result bytes are readable only for this live CEF UI observer callback.
-unsafe fn activation_result(
-    view: &View,
-    request: super::activation::Request,
-    success: i32,
-    result: *const std::ffi::c_void,
-    size: usize,
-) {
-    let fail = |reason| {
-        view.readiness
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .fail(reason)
-    };
-    let valid = || {
-        let expected = view
-            .activation
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .expected(request.id);
-        let ready = view
-            .readiness
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .ready();
-        expected == Some(request)
-            && activation_view(view) == request.view
-            && view.document_ready.load(Ordering::Acquire)
-            && ready
-            && !view.property_fence.load(Ordering::Acquire)
-            && !view.process.stopping.load(Ordering::Acquire)
-    };
-    if let Err(error) = view
-        .activation
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .check(view.process.started.elapsed())
-    {
-        fail(match error {
-            WebError::Limit(reason) => reason,
-            _ => "CEF activation capture timeout",
-        });
-        return;
-    }
-    if !valid() {
-        return;
-    }
-    if success == 0 || result.is_null() || size > super::readiness::MAX_RESULT_BYTES {
-        fail("CEF activation capture failed or exceeded result budget");
-        return;
-    }
-    let extent = match crate::CefViewport::new(
-        [
-            view.width.load(Ordering::Acquire),
-            view.height.load(Ordering::Acquire),
-        ],
-        view.scale120.load(Ordering::Acquire),
-    ) {
-        Ok(view) => view.physical_size(),
-        Err(_) => {
-            fail("CEF activation viewport invalid");
-            return;
-        }
-    };
-    let buffer = view
-        .pool
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .free
-        .pop();
-    let Some(mut bytes) = buffer else {
-        fail("CEF activation capture has no bounded pixel buffer");
-        return;
-    };
-    // SAFETY: null/length checked, CEF observer retains readable bytes until return.
-    let json = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
-    let decoded = super::readiness::decode_result(json, extent, &mut bytes);
-    let deadline = view
-        .activation
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .check(view.process.started.elapsed());
-    if !valid() || decoded.is_err() || deadline.is_err() {
-        view.pool
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .free
-            .push(bytes);
-        if let Err(error) = decoded.and(deadline) {
-            fail(match error {
-                WebError::Limit(reason) => reason,
-                _ => "CEF activation PNG decode failed",
-            });
-        }
-        return;
-    }
-    let sequence = match next_transport_sequence(view) {
-        Ok(sequence) => sequence,
-        Err(_) => {
-            view.pool
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .free
-                .push(bytes);
-            fail("CEF transport sequence exhausted");
-            return;
-        }
-    };
-    if !view
-        .activation
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .queued(request, sequence)
-    {
-        view.pool
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .free
-            .push(bytes);
-        return;
-    }
-    let paint = Paint {
-        header: Header {
-            kind: crate::cef_ipc::Kind::Frame,
-            generation: request.view.generation,
-            sequence,
-            nanos: view
-                .process
-                .started
-                .elapsed()
-                .as_nanos()
-                .min(u64::MAX as u128) as u64,
-            width: extent[0],
-            height: extent[1],
-            payload: bytes.len() as u32,
-        },
-        pixels: Pixels::Cpu(bytes),
-        force_cutoff: view.force_full.load(Ordering::Acquire),
-        revision: view
-            .readiness
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .revision(),
-        document: request.view.document,
-        properties: request.view.properties,
-        ready_barrier: false,
-        activation: request.kind,
-    };
-    let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
-    if let Some(old) = pool.pending.replace(paint) {
-        pool.recycle(old.pixels);
-    }
-    pool.damage = crate::cef_damage::Damage::Full;
+    sent
 }
 
 fn general_request(
@@ -4351,12 +4135,17 @@ fn general_request(
 }
 
 fn tick_general(api: &CefApi, view: &View) -> Result<(), WebError> {
-    let ready = view.document_ready.load(Ordering::Acquire)
+    // Before the first Draw: one capture then covers the properties and this message.
+    let ready = view
+        .readiness
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .loaded()
         && view
-            .readiness
+            .properties
             .lock()
             .unwrap_or_else(|_| std::process::abort())
-            .ready()
+            .capture_ready()
         && !view.property_fence.load(Ordering::Acquire);
     let ticket = general_request(view, ready, view.process.started.elapsed())?;
     let Some(ticket) = ticket else {
@@ -4866,12 +4655,6 @@ impl ViewLoop {
             }
         }
         let request = {
-            let free_buffers = view
-                .pool
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .free
-                .len();
             let (activity_engaged, paused) = {
                 let activity = view
                     .activity
@@ -4889,13 +4672,19 @@ impl ViewLoop {
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .capture_ready();
+            // A pending pause sends the page no more messages.
+            let general_ready = !view.activity_gate.load(Ordering::Acquire)
+                || view
+                    .activation
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .settings_delivered();
             ready.tick(Tick {
                 paused,
                 activity_engaged,
-                properties_ready,
+                settings_delivered: properties_ready && general_ready,
                 now,
                 paint_floor: view.sequence.load(Ordering::Acquire),
-                free_buffers,
             })
         };
         if let Some(request) = request {
@@ -4910,24 +4699,24 @@ impl ViewLoop {
                 );
             }
             diagnostic(format_args!(
-                "CEF startup capture={:?} id={} revision={} generation={} presentation_feedback=unavailable view={}",
-                request.capture,
+                "CEF startup capture id={} revision={} generation={} presentation_feedback=unavailable view={}",
                 request.id,
                 request.revision,
                 request.generation,
                 view.id.get()
             ));
-            let message = super::readiness::capture_message(request.id);
-            let mut sent = false;
-            with_host(view, |host| {
-                // SAFETY: generated UI-thread host copies this bounded UTF8
-                // message during the call; no pointer/reference escapes it.
-                unsafe {
-                    if let Some(send) = (*host).send_dev_tools_message {
-                        sent = send(host, message.as_ptr().cast(), message.len()) != 0;
-                    }
-                }
-            });
+            let activates = view
+                .activation
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .needs_capture(activation_view(view));
+            if activates
+                && view.activity_gate.load(Ordering::Acquire)
+                && let Err(error) = begin_activation(view, &mut self.frames, request.id)
+            {
+                fault.replace(error);
+            }
+            let sent = send_capture(view, request.id);
             if !sent {
                 view.readiness
                     .lock()
@@ -5253,7 +5042,7 @@ impl ViewLoop {
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .engaged()
-            && let Err(error) = tick_activation(api, view, &mut self.frames)
+            && let Err(error) = tick_activation(view, &mut self.frames)
         {
             fault.replace(error);
         }
@@ -5395,26 +5184,17 @@ impl ViewLoop {
                 pool.take_publication()
             };
             if let Some((paint, damage)) = prepared {
-                let result = if paint.activation == 0 {
-                    sender.begin_view_damage(
-                        paint.header,
-                        paint.pixels,
-                        damage,
-                        paint.document,
-                        paint.properties,
-                        paint.ready_barrier,
-                    )
-                } else if let Pixels::Cpu(bytes) = paint.pixels {
-                    sender.begin_activation(
-                        paint.header,
-                        bytes,
-                        paint.document,
-                        paint.properties,
-                        paint.activation,
-                    )
-                } else {
-                    Err(WebError::Limit("activation requires CPU capture pixels"))
-                };
+                let result = sender.begin_view_damage(
+                    paint.header,
+                    paint.pixels,
+                    damage,
+                    paint.document,
+                    paint.properties,
+                    crate::cef_frames::PublicationFlags {
+                        document_ready: paint.ready_barrier,
+                        activation: paint.activation,
+                    },
+                );
                 if let Err(error) = result {
                     fault.replace(error);
                 }
@@ -6490,7 +6270,6 @@ mod tests {
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 gpu_free: (0..cef_gpu_frames::SLOTS).rev().collect(),
-                gpu_frames: false,
                 gpu_extent: None,
                 pending: None,
                 held: None,
@@ -6521,12 +6300,9 @@ mod tests {
             ready.navigate(Duration::ZERO);
             ready.main_loaded();
             ready.loading(false);
-            let seed = ready.request(Duration::ZERO, 0, 3).unwrap();
-            ready.seed_queued(seed.id, 1);
-            ready.published(1);
-            let drain = ready.request(Duration::ZERO, 1, 3).unwrap();
-            ready.drain_completed(drain.id);
-            assert!(ready.catchup_queued(drain.revision, 2));
+            let capture = ready.request(Duration::ZERO, 1).unwrap();
+            ready.captured(capture.id);
+            assert!(ready.draw_queued(capture.revision, 2));
             assert!(ready.published(2));
         }
         view.sequence.store(2, Ordering::Relaxed);
@@ -6669,7 +6445,10 @@ mod tests {
                 Damage::Full,
                 1,
                 0,
-                true,
+                crate::cef_frames::PublicationFlags {
+                    document_ready: true,
+                    activation: 0,
+                },
             )
             .unwrap();
         sender.tick().unwrap();
@@ -6954,52 +6733,99 @@ mod tests {
         }
     }
 
-    #[test]
-    fn skipped_startup_copy_waits_for_the_next_draw_then_publishes_ready() {
+    /// Startup up to the finished capture `id`, which also covers the general settings.
+    fn capturing_state(outcome: crate::cef_general::Outcome) -> (Arc<View>, i32) {
         let view = state();
-        let drain = {
+        let id = {
             let mut readiness = view.readiness.lock().unwrap();
             readiness.main_loaded();
             readiness.loading(false);
-            let seed = readiness.request(Duration::ZERO, 0, 3).unwrap();
-            readiness.seed_queued(seed.id, 1);
-            readiness.published(1);
-            readiness.request(Duration::ZERO, 1, 3).unwrap()
+            readiness.request(Duration::ZERO, 0).unwrap().id
         };
-        view.sequence.store(1, Ordering::Relaxed);
-        let extent = [1, 1];
-        let cutoff = view.force_full.load(Ordering::Acquire);
-        accept_paint(&view, extent, |pool, held, header| {
-            assert!(held);
-            copy_gpu_paint(&view, pool, held, extent, header.sequence, |_| {
-                CopyOutcome::Skipped
-            })
-        });
-        assert_eq!(view.sequence.load(Ordering::Relaxed), 1);
-        assert_eq!(view.force_full.load(Ordering::Acquire), cutoff + 1);
-        {
-            let mut pool = view.pool.lock().unwrap();
-            assert!(pool.held.is_none() && pool.pending.is_none());
-            let mut readiness = view.readiness.lock().unwrap();
-            complete_startup_drain(&view, &mut pool, &mut readiness, drain.id);
-            assert!(readiness.waiting_for_draw());
-            assert!(readiness.fault().is_none());
-        }
-
-        accept_paint(&view, extent, |pool, held, header| {
-            copy_gpu_paint(&view, pool, held, extent, header.sequence, |_| {
-                CopyOutcome::Copied
-            })
-        });
-        assert!(!view.document_ready.load(Ordering::Acquire));
-        let (paint, damage) = view.pool.lock().unwrap().take_publication().unwrap();
-        assert!(paint.ready_barrier);
-        assert_eq!(damage, Damage::Full);
-        assert_eq!(
-            startup_published(&view, paint.header.sequence),
-            Some(paint.force_cutoff)
+        let snapshot = activation_view(&view);
+        let mut activation = view.activation.lock().unwrap();
+        activation.context(Some((1, 2, snapshot.document)));
+        activation.outcome(
+            crate::cef_general::Ticket {
+                context: 1,
+                process: 2,
+                document: snapshot.document,
+                fps: 30,
+                attempt: 1,
+            },
+            outcome,
+            Duration::ZERO,
         );
-        assert!(view.document_ready.load(Ordering::Acquire));
+        assert!(activation.settings_delivered());
+        assert!(activation.begin(id, snapshot, 0).is_some());
+        drop(activation);
+        (view, id)
+    }
+
+    fn draw(view: &View, outcome: CopyOutcome) -> bool {
+        let mut taken = false;
+        accept_paint(view, [1, 1], |pool, held, header| {
+            taken = true;
+            copy_gpu_paint(view, pool, held, [1, 1], header.sequence, |_| outcome)
+        });
+        taken
+    }
+
+    /// One capture serves the document and its settings; what is drawn before it
+    /// finished, perhaps without them, never leaves the helper.
+    #[test]
+    fn the_first_draw_after_the_capture_shows_the_page_with_its_settings() {
+        for (outcome, kind) in [
+            (crate::cef_general::Outcome::Applied, 1),
+            (crate::cef_general::Outcome::NoListener, 2),
+        ] {
+            let (view, id) = capturing_state(outcome);
+            assert!(!draw(&view, CopyOutcome::Copied), "a Draw of before");
+            let asked = view.force_full.load(Ordering::Acquire);
+            finish_capture(&view, id, Ok([1, 1]));
+            assert!(
+                view.force_full.load(Ordering::Acquire) > asked,
+                "a page that stands still is asked for a Draw"
+            );
+            assert!(view.pool.lock().unwrap().pending.is_none());
+
+            assert!(draw(&view, CopyOutcome::Copied));
+            assert!(!view.document_ready.load(Ordering::Acquire));
+            let (paint, damage) = view.pool.lock().unwrap().take_publication().unwrap();
+            assert!(paint.ready_barrier);
+            assert_eq!(paint.activation, kind);
+            assert_eq!(damage, Damage::Full);
+            let sequence = paint.header.sequence;
+            assert_eq!(startup_published(&view, sequence), Some(paint.force_cutoff));
+            assert!(view.document_ready.load(Ordering::Acquire));
+            assert!(!view.activation.lock().unwrap().quiescent());
+            activation_published(&view, sequence).unwrap();
+            assert!(view.activation.lock().unwrap().quiescent());
+        }
+    }
+
+    #[test]
+    fn a_skipped_first_copy_waits_for_the_next_draw() {
+        let (view, id) = capturing_state(crate::cef_general::Outcome::Applied);
+        finish_capture(&view, id, Ok([1, 1]));
+        let cutoff = view.force_full.load(Ordering::Acquire);
+        assert!(draw(&view, CopyOutcome::Skipped));
+        assert_eq!(view.force_full.load(Ordering::Acquire), cutoff + 1);
+        assert!(view.pool.lock().unwrap().pending.is_none());
+        assert!(view.readiness.lock().unwrap().waiting_for_draw());
+        assert!(draw(&view, CopyOutcome::Copied));
+        let (paint, _) = view.pool.lock().unwrap().take_publication().unwrap();
+        assert!(paint.ready_barrier && paint.activation == 1);
+    }
+
+    #[test]
+    fn a_capture_of_another_size_or_without_an_image_qualifies_no_draw() {
+        for extent in [Ok([2, 1]), Err(WebError::Limit("no image"))] {
+            let (view, id) = capturing_state(crate::cef_general::Outcome::Applied);
+            finish_capture(&view, id, extent);
+            assert!(!draw(&view, CopyOutcome::Copied));
+            assert!(view.readiness.lock().unwrap().fault().is_some());
+        }
     }
 
     #[test]
@@ -7130,12 +6956,9 @@ mod tests {
             ready.navigate(Duration::ZERO);
             ready.main_loaded();
             ready.loading(false);
-            let p = ready.request(Duration::ZERO, 0, 3).unwrap();
-            ready.seed_queued(p.id, 1);
-            ready.published(1);
-            let q = ready.request(Duration::ZERO, 1, 3).unwrap();
-            ready.drain_completed(q.id);
-            assert!(ready.catchup_queued(q.revision, 2));
+            let capture = ready.request(Duration::ZERO, 1).unwrap();
+            ready.captured(capture.id);
+            assert!(ready.draw_queued(capture.revision, 2));
             assert!(ready.published(2));
             assert!(ready.ready());
         }
@@ -7265,7 +7088,6 @@ mod tests {
             },
             pixels: Pixels::Cpu(vec![0; 4]),
             force_cutoff,
-            revision: 0,
             document: 1,
             properties: 0,
             ready_barrier: false,
@@ -7867,8 +7689,6 @@ mod tests {
             ready.main_loaded();
             ready.loading(false);
         }
-        view.pool.lock().unwrap().free = vec![vec![0; 4]; 3];
-
         begin_activity_quiescence(&view);
         assert!(!view.activity_gate.load(Ordering::Acquire));
 
@@ -7882,23 +7702,22 @@ mod tests {
                 assert!(activity.bootstrap_properties_allowed());
                 (activity.paused(), activity.engaged())
             };
-            let free_buffers = view.pool.lock().unwrap().free.len();
             let properties_ready = view.properties.lock().unwrap().capture_ready();
             let mut ready = view.readiness.lock().unwrap();
             assert!(!ready.ready());
             ready.tick(Tick {
                 paused,
                 activity_engaged,
-                properties_ready,
+                settings_delivered: properties_ready,
                 now,
                 paint_floor: view.sequence.load(Ordering::Acquire),
-                free_buffers,
             })
         };
 
-        let request = tick(deadline - Duration::from_nanos(1))
-            .expect("startup capture can start while the pause is pending");
-        assert_eq!(request.capture, Capture::Seed);
+        assert!(
+            tick(deadline - Duration::from_nanos(1)).is_some(),
+            "startup capture can start while the pause is pending"
+        );
         assert!(view.readiness.lock().unwrap().fault().is_none());
         assert!(tick(deadline).is_none());
         assert!(matches!(
@@ -8025,6 +7844,7 @@ mod tests {
                     4,
                 )
                 .unwrap();
+            capture.captured(request.id);
             assert!(capture.queued(request, 6));
             request
         };
@@ -8040,7 +7860,6 @@ mod tests {
             },
             pixels: Pixels::Cpu(vec![1, 2, 3, 255]),
             force_cutoff: 1,
-            revision: 1,
             document: 1,
             properties: 1,
             ready_barrier: false,
@@ -8093,6 +7912,7 @@ mod tests {
                     4,
                 )
                 .unwrap();
+            c.captured(r.id);
             assert!(c.queued(r, 6));
         }
         let paint = Paint {
@@ -8107,7 +7927,6 @@ mod tests {
             },
             pixels: Pixels::Cpu(vec![1, 2, 3, 255]),
             force_cutoff: 1,
-            revision: 1,
             document: 1,
             properties: 0,
             ready_barrier: false,

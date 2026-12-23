@@ -69,10 +69,13 @@ const GPU_FLAG: u32 = 1 << 3;
 const GPU_SLOT_SHIFT: u32 = 4;
 const GPU_SLOT_MASK: u32 = 7 << GPU_SLOT_SHIFT;
 const WORK_TIME: Duration = Duration::from_millis(2);
-#[derive(Clone, Copy)]
-struct PublicationFlags {
-    document_ready: bool,
-    activation: u8,
+/// What a publication proves about its page.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PublicationFlags {
+    /// The first Draw of the document.
+    pub(crate) document_ready: bool,
+    /// The first Draw after the page got its settings: 1 applied them, 2 has no listener.
+    pub(crate) activation: u8,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Notice {
@@ -197,14 +200,13 @@ impl Notice {
                         || gpu.copy_sequence > n.sequence
                         || n.bytes != 0
                         || !n.full
-                        || n.activation != 0
                 }
                 None => flags & GPU_SLOT_MASK != 0 || n.rect.bytes() != n.bytes as usize,
             }
             || u32_at(88) > 1
             || flags & !(7 | GPU_FLAG | GPU_SLOT_MASK) != 0
             || n.activation > 2
-            || (n.activation != 0 && (!n.full || n.ready_barrier))
+            || (n.activation != 0 && !n.full)
             || n.document == 0
             || (n.ready_barrier && !n.full)
             || (n.full && (n.base_sequence != 0 || n.rect != Rect::full(n.width, n.height)))
@@ -613,29 +615,6 @@ impl FrameSender {
         });
         Ok(())
     }
-    pub(crate) fn begin_activation(
-        &mut self,
-        header: Header,
-        pixels: Vec<u8>,
-        document: u64,
-        properties: u64,
-        kind: u8,
-    ) -> Result<(), WebError> {
-        if !(1..=2).contains(&kind) {
-            return Err(WebError::Limit("invalid activation kind"));
-        }
-        self.begin_inner(
-            header,
-            Pixels::Cpu(pixels),
-            Damage::Full,
-            document,
-            properties,
-            PublicationFlags {
-                document_ready: false,
-                activation: kind,
-            },
-        )
-    }
     #[cfg(test)]
     pub(crate) fn begin(&mut self, header: Header, pixels: Vec<u8>) -> Result<(), WebError> {
         self.begin_damage(header, pixels, Damage::Full)
@@ -647,30 +626,16 @@ impl FrameSender {
         pixels: Vec<u8>,
         damage: Damage,
     ) -> Result<(), WebError> {
-        self.begin_view_damage(header, Pixels::Cpu(pixels), damage, 1, 0, false)
-    }
-    pub(crate) fn begin_view_damage(
-        &mut self,
-        header: Header,
-        pixels: Pixels,
-        damage: Damage,
-        document: u64,
-        properties: u64,
-        ready_barrier: bool,
-    ) -> Result<(), WebError> {
-        self.begin_inner(
+        self.begin_view_damage(
             header,
-            pixels,
+            Pixels::Cpu(pixels),
             damage,
-            document,
-            properties,
-            PublicationFlags {
-                document_ready: ready_barrier,
-                activation: 0,
-            },
+            1,
+            0,
+            PublicationFlags::default(),
         )
     }
-    fn begin_inner(
+    pub(crate) fn begin_view_damage(
         &mut self,
         header: Header,
         pixels: Pixels,
@@ -683,6 +648,9 @@ impl FrameSender {
             document_ready: ready_barrier,
             activation,
         } = flags;
+        if activation > 2 {
+            return Err(WebError::Limit("invalid activation kind"));
+        }
         self.document_pending(header.generation, document, properties)?;
         let index = self
             .slots
@@ -699,8 +667,7 @@ impl FrameSender {
             Pixels::Gpu(gpu)
                 if gpu.slot < crate::cef_gpu_frames::SLOTS
                     && (1..=header.sequence).contains(&gpu.copy_sequence)
-                    && header.payload == 0
-                    && activation == 0 =>
+                    && header.payload == 0 =>
             {
                 Some(*gpu)
             }
@@ -797,7 +764,7 @@ impl FrameSender {
             document,
             properties,
         });
-        self.prepared_patch_base = activation == 0 && gpu.is_none();
+        self.prepared_patch_base = gpu.is_none();
         self.last_serial[index] = self.serial;
         self.slots[index] = slot;
         Ok(())
@@ -962,7 +929,7 @@ impl FrameSender {
                         document: notice.document,
                         properties: notice.properties,
                     });
-                    self.published_patch_base = notice.activation == 0 && notice.gpu.is_none();
+                    self.published_patch_base = notice.gpu.is_none();
                     self.metrics.frame(notice.full);
                     self.slots[index] = Slot::InFlight {
                         notice,
@@ -1259,11 +1226,7 @@ impl FrameReceiver {
                 "paint canvas lease owner/epoch/base mismatch",
             ));
         }
-        // Without GPU frames the next CPU frame reuses the canvas. Among GPU frames
-        // only one that later patches build on does; a capture gives its memory back.
-        if let PaintStorage::Cpu(bytes) = storage
-            && (lease.patch_base || self.gpu_slots.is_none())
-        {
+        if let PaintStorage::Cpu(bytes) = storage {
             self.canvas = Some(bytes);
         }
         self.base = lease.patch_base.then_some(lease.id);
@@ -1475,8 +1438,6 @@ impl FrameReceiver {
                 }
                 let Some(file) = file else {
                     self.base = None;
-                    // Only captures use the CPU canvas from here on.
-                    self.canvas = None;
                     let gpu = notice
                         .gpu
                         .ok_or(WebError::Limit("missing GPU publication slot"))?;
@@ -1642,7 +1603,7 @@ impl FrameReceiver {
         let mut pixels = PaintPixels::leased(storage, Arc::clone(&self.lease_state), id, identity);
         if let Some(lease) = pixels.lease.as_mut() {
             lease.activation = receipt.is_some();
-            lease.patch_base = n.activation == 0 && n.gpu.is_none();
+            lease.patch_base = n.gpu.is_none();
             lease.damage = damage;
         }
         self.lent = Some(id);
@@ -1901,7 +1862,10 @@ mod tests {
                 Damage::Full,
                 1,
                 0,
-                true,
+                PublicationFlags {
+                    document_ready: true,
+                    activation: 0,
+                },
             )
             .unwrap();
         sender.tick().unwrap();
@@ -3210,7 +3174,10 @@ mod tests {
                 Damage::Full,
                 document,
                 0,
-                ready,
+                PublicationFlags {
+                    document_ready: ready,
+                    activation: 0,
+                },
             )
             .unwrap();
         let until = Instant::now() + Duration::from_secs(2);
@@ -3460,7 +3427,10 @@ mod tests {
                 Damage::Full,
                 1,
                 0,
-                true,
+                PublicationFlags {
+                    document_ready: true,
+                    activation: 0,
+                },
             )
             .unwrap();
         for _ in 0..256 {
@@ -3584,7 +3554,7 @@ mod tests {
         }
     }
     #[test]
-    fn exact_activation_full_is_coherent_static_receipt_and_never_an_ordinary_patch_base() {
+    fn the_qualifying_draw_has_a_stable_receipt_and_later_patches_build_on_it() {
         let (host, helper) = pair().unwrap();
         let mut sender = OneViewSender::new(helper, 0);
         let mut receiver = OneViewReceiver::new(host, 0);
@@ -3596,7 +3566,17 @@ mod tests {
         sender.tick().unwrap();
         sender.activation_pending(1, 1, 0, 1).unwrap();
         sender
-            .begin_activation(header(2, 2, 2, 1), vec![41; 16], 1, 0, 1)
+            .begin_view_damage(
+                header(2, 2, 2, 1),
+                Pixels::Cpu(vec![41; 16]),
+                Damage::Full,
+                1,
+                0,
+                PublicationFlags {
+                    document_ready: false,
+                    activation: 1,
+                },
+            )
             .unwrap();
         finish_activation_publication(&mut sender);
         let mut capture = complete(&mut receiver, 1, [2, 2]);
@@ -3626,9 +3606,7 @@ mod tests {
             );
         }
         receiver.recycle(capture).unwrap();
-        assert!(receiver.base.is_none());
         sender.tick().unwrap();
-        // Even a mistaken caller-supplied rect must restart FULL after PNG origin.
         sender
             .begin_view_damage(
                 header(2, 2, 3, 1),
@@ -3641,16 +3619,20 @@ mod tests {
                 }),
                 1,
                 0,
-                false,
+                PublicationFlags {
+                    document_ready: false,
+                    activation: 0,
+                },
             )
             .unwrap();
         assert!(sender.slots.iter().any(
-            |slot| matches!(slot,Slot::Preparing{notice,..} if notice.sequence==3 && notice.full)
+            |slot| matches!(slot,Slot::Preparing{notice,..} if notice.sequence==3 && notice.base_sequence==2)
         ));
         finish_activation_publication(&mut sender);
         let ordinary = complete(&mut receiver, 1, [2, 2]);
         assert!(ordinary.activation_receipt().is_none());
-        assert!(ordinary.pixels.iter().all(|v| *v == 59));
+        assert!(ordinary.pixels[..4].iter().all(|v| *v == 59));
+        assert!(ordinary.pixels[4..].iter().all(|v| *v == 41));
         assert_eq!(
             receiver.activation_state(),
             crate::CefActivationState::Captured(receipt)
@@ -3670,7 +3652,17 @@ mod tests {
         sender.tick().unwrap();
         sender.activation_pending(1, 1, 0, 1).unwrap();
         sender
-            .begin_activation(header(2, 2, 2, 1), vec![0; 16], 1, 0, 2)
+            .begin_view_damage(
+                header(2, 2, 2, 1),
+                Pixels::Cpu(vec![0; 16]),
+                Damage::Full,
+                1,
+                0,
+                PublicationFlags {
+                    document_ready: false,
+                    activation: 2,
+                },
+            )
             .unwrap();
         finish_activation_publication(&mut sender);
         let fallback = complete(&mut receiver, 1, [2, 2]);
@@ -3703,7 +3695,17 @@ mod tests {
         sender.tick().unwrap();
         sender.activation_pending(1, 1, 0, 1).unwrap();
         sender
-            .begin_activation(header(2048, 1024, 2, 1), vec![42; 2048 * 1024 * 4], 1, 0, 1)
+            .begin_view_damage(
+                header(2048, 1024, 2, 1),
+                Pixels::Cpu(vec![42; 2048 * 1024 * 4]),
+                Damage::Full,
+                1,
+                0,
+                PublicationFlags {
+                    document_ready: false,
+                    activation: 1,
+                },
+            )
             .unwrap();
         finish_activation_publication(&mut sender);
         assert!(receiver.poll(1, [2048, 1024]).unwrap().is_none());
@@ -3735,18 +3737,16 @@ mod tests {
     }
     #[test]
     fn activation_flags_and_control_require_exact_full_reserved_envelope() {
-        for kind in [1, 2] {
+        for (kind, ready_barrier) in [(1, false), (2, false), (1, true), (2, true)] {
             let mut n = notice();
             n.activation = kind;
+            n.ready_barrier = ready_barrier;
             assert_eq!(Notice::decode(n.encode(false), false).unwrap(), n);
         }
         let mut n = notice();
         n.activation = 3;
         assert!(Notice::decode(n.encode(false), false).is_err());
         n.activation = 1;
-        n.ready_barrier = true;
-        assert!(Notice::decode(n.encode(false), false).is_err());
-        n.ready_barrier = false;
         n.full = false;
         n.sequence = 2;
         n.base_sequence = 1;

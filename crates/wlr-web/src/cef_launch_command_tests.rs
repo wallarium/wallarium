@@ -1113,7 +1113,10 @@ fn queue_startup_paints(
                 crate::cef_damage::Damage::Full,
                 sequence,
                 0,
-                false,
+                crate::cef_frames::PublicationFlags {
+                    document_ready: false,
+                    activation: 0,
+                },
             )
             .unwrap();
         while sender.published_sequence() != Some(sequence) {
@@ -1498,7 +1501,10 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
                 crate::cef_damage::Damage::Full,
                 1,
                 0,
-                true,
+                crate::cef_frames::PublicationFlags {
+                    document_ready: true,
+                    activation: 0,
+                },
             )
             .unwrap();
         send_paint(&mut sender, request.sequence);
@@ -1631,7 +1637,10 @@ fn first_ready_frame_starts_the_activity_ack_clock() {
             crate::cef_damage::Damage::Full,
             1,
             0,
-            true,
+            crate::cef_frames::PublicationFlags {
+                document_ready: true,
+                activation: 0,
+            },
         )
         .unwrap();
     let until = Instant::now() + Duration::from_secs(1);
@@ -2267,7 +2276,10 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
                 crate::cef_damage::Damage::Full,
                 1,
                 0,
-                true,
+                crate::cef_frames::PublicationFlags {
+                    document_ready: true,
+                    activation: 0,
+                },
             )
             .unwrap();
         sender.tick().unwrap();

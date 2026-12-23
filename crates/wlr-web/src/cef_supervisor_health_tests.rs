@@ -256,7 +256,10 @@ fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
             crate::cef_damage::Damage::Full,
             1,
             0,
-            true,
+            crate::cef_frames::PublicationFlags {
+                document_ready: true,
+                activation: 0,
+            },
         )
         .unwrap();
     let until = Instant::now() + Duration::from_secs(2);
@@ -1877,7 +1880,10 @@ fn close_of_a_view_holding_its_paint_is_refused() {
             crate::cef_damage::Damage::Full,
             1,
             0,
-            true,
+            crate::cef_frames::PublicationFlags {
+                document_ready: true,
+                activation: 0,
+            },
         )
         .unwrap();
     let until = Instant::now() + Duration::from_secs(2);
