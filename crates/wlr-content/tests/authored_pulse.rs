@@ -248,7 +248,9 @@ fn explicit_zero_uses_supplied_source_and_preserves_padded_source_copy() {
         let scene = fixture.load().unwrap();
         let pass = pulse(&scene);
         assert_eq!(pass.output_extent, [2, 2]);
-        let copy = pass.source_copy.as_ref().unwrap();
+        let wlr_content::ImageSource::TextureWithInfo { copy, .. } = &scene.images[0].source else {
+            panic!("the layer source owns its copy metadata")
+        };
         assert_eq!(copy.info.storage, [4, 2]);
         assert_eq!(copy.info.logical, [2, 2]);
         assert_eq!(pass.pipeline.combos["AUDIOPROCESSING"], 0);

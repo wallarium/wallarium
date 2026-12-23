@@ -161,7 +161,6 @@ fn procedural_base_is_owned_without_a_texture_and_packs_actual_host_builtins() {
     assert_eq!(base.context, PassContext::Base);
     assert!(base.textures.is_empty());
     assert!(base.pipeline.samplers.is_empty());
-    assert!(base.source_copy.is_none());
     assert_eq!(scalar_values(base, "g_Color", 3), [0.4, 0.2, 0.6]);
     assert_eq!(scalar_values(base, "g_Alpha", 1), [0.25]);
     // Provenance retains the shader metadata; actual upload has host priority.
@@ -362,10 +361,6 @@ fn base_asset_slot_zero_and_model_dimensions_feed_the_following_effect() {
         effect.textures.get(&0),
         Some(PassTexture::CurrentImage(_))
     ));
-    assert!(
-        effect.source_copy.is_none(),
-        "never reset to an original/fake texture"
-    );
     assert_eq!(
         scalar_values(effect, "g_Texture0Resolution", 4),
         [4., 2., 4., 2.]

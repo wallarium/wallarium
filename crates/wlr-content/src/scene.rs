@@ -443,7 +443,7 @@ pub fn load_scene_from_resolved_indexed(
     });
     check_preparation(bounded.as_ref(), "project.json")?;
     let mut bindings = Vec::new();
-    let (scene, _) = load_scene_indexed(
+    let scene = load_scene_indexed(
         &open_scene_assets(resolved.base_root(), assets_dir, resolved.project())?,
         resolved.project(),
         bounded.as_ref(),
@@ -491,7 +491,7 @@ pub(crate) fn load_scene_text(
 pub(crate) type LiveSystemFonts = system_font::SystemFonts;
 
 /// Live text canvas helpers (decision `scenescript/live-text-canvas-grows`).
-pub(crate) use text_object::{CANVAS_MAX_SIDE, place_in_canvas};
+pub(crate) use text_object::{CANVAS_MAX_SIDE, chain_source, place_in_canvas};
 
 /// Host system fonts for a live scene (indexed lazily on the first lookup).
 pub(crate) fn live_system_fonts() -> LiveSystemFonts {
@@ -561,7 +561,7 @@ pub(crate) fn load_scene_scripted(
     options: Option<&crate::SceneLoadOptions<'_>>,
     script: ScriptLoad<'_>,
     image_objects: Option<&mut Vec<Option<ScriptImage>>>,
-) -> Result<(Scene, usize), ContentError> {
+) -> Result<Scene, ContentError> {
     let bounded = options.map(|options| crate::SceneLoadOptions {
         shader_host: options.shader_host,
         deadline: options
@@ -614,7 +614,6 @@ fn load_scene_inner(
         script,
         None,
     )
-    .map(|(scene, _)| scene)
 }
 
 /// The prefetch plan of a scripted scene, read the way the loader reads it.
@@ -644,7 +643,7 @@ fn load_scene_indexed(
     text_inputs: Option<&crate::scene_text::TextSceneInputs<'_>>,
     script: Option<ScriptLoad<'_>>,
     mut image_objects: Option<&mut Vec<Option<ScriptImage>>>,
-) -> Result<(Scene, usize), ContentError> {
+) -> Result<Scene, ContentError> {
     let (props, name) = (metadata.properties(), metadata.file());
     let (assets, data, dynamic_alpha) = read_scene(assets, metadata, budget, text_inputs, script)?;
     let (scene, layers) = scene_layers(&assets, &data, &dynamic_alpha, props, name, script)?;
@@ -816,7 +815,7 @@ fn load_scene_objects(
     text_inputs: Option<&crate::scene_text::TextSceneInputs<'_>>,
     script: Option<ScriptLoad<'_>>,
     mut image_objects: Option<&mut Vec<Option<ScriptImage>>>,
-) -> Result<(Scene, usize), ContentError> {
+) -> Result<Scene, ContentError> {
     let SceneLayers {
         planned,
         dynamic_alpha,
@@ -1000,22 +999,11 @@ fn load_scene_objects(
             image.parallax_depth = parallax.depth;
             image.pivot = parallax.pivot;
             if has_effects {
-                // The glyph raster is the layer's decoded source: one clamped,
-                // linearly filtered level whose logical extent is the raster itself.
+                let crate::ImageSource::Texture(raster) = image.source else {
+                    return Err(invalid(name, "text raster source"));
+                };
+                image.source = text_object::chain_source(raster);
                 let extent = image.source.extent();
-                let sampling = crate::TextureSampling {
-                    address: crate::TextureAddress::ClampToEdge,
-                    mag: crate::TextureFilter::Linear,
-                    min: crate::TextureFilter::Linear,
-                    mip: crate::TextureFilter::Linear,
-                };
-                let info = crate::TextureInfo {
-                    storage: extent,
-                    logical: extent,
-                    flags: TEX_FLAG_CLAMP_UVS,
-                    sampling,
-                    mip_extents: vec![extent],
-                };
                 image.effects = load_effect_chain(
                     &assets,
                     props,
@@ -1033,14 +1021,10 @@ fn load_scene_objects(
                         image_index: scene.images.len(),
                         size: image.size,
                         base_builtins: None,
-                        local_target_sampling: sampling,
-                        authored_source: Some(crate::SourceCopy {
-                            info,
-                            texels: crate::TexelLayout::Rgba8,
-                            additional_mips: Vec::new(),
-                        }),
+                        local_target_sampling: text_object::CHAIN_SAMPLING,
+                        source_extent: Some(extent),
                         authored_extent: None,
-                        authored_sampling: Some(sampling),
+                        authored_sampling: Some(text_object::CHAIN_SAMPLING),
                         effect_plan: effect_preparations(&assets, object, props, name, options)?,
                         direct_draw: None,
                         copy_background: text_object::copies_background(
@@ -1211,7 +1195,7 @@ fn load_scene_objects(
         return Err(invalid(name, "scene contains no supported visible objects"));
     }
     scene.particle_atlases = particle_atlases.into_resources();
-    Ok((scene, budget))
+    Ok(scene)
 }
 
 fn finish_draw_order(
@@ -1622,7 +1606,7 @@ impl ImageObject<'_> {
             opacity: alpha,
         };
         let effect_plan = effect_preparations(assets, object, props, name, options)?;
-        let mut authored_source = None;
+        let mut source_extent = None;
         let (source, default_size, blend_mode, authored_extent, authored_sampling) =
             if let Some(reason) = &authored_base {
                 let options =
@@ -1775,33 +1759,25 @@ impl ImageObject<'_> {
                             )
                         } else {
                             let checkpoint = || check_preparation(options, name);
-                            let (source, default_size) = if options.is_some()
-                                && effect_plan.contains(&EffectPreparation::Authored)
-                            {
-                                // Only visible effects are planned as authored.
-                                // The first authored draw owns this source's copy metadata.
-                                let (image, copy) = decode_layer_source(
-                                    assets,
-                                    &bytes,
-                                    &path,
-                                    budget,
-                                    &checkpoint,
-                                )?;
-                                let size =
-                                    [copy.info.logical[0] as f32, copy.info.logical[1] as f32];
-                                authored_source = Some(copy);
-                                (crate::ImageSource::Texture(image), size)
-                            } else {
-                                load_native_image_source(
-                                    assets,
-                                    &bytes,
-                                    &path,
-                                    budget,
-                                    &checkpoint,
-                                )?
+                            // Only visible effects are planned as authored.
+                            let authored = options.is_some()
+                                && effect_plan.contains(&EffectPreparation::Authored);
+                            let (source, logical) = load_texture_source(
+                                assets,
+                                &bytes,
+                                &path,
+                                authored,
+                                budget,
+                                &checkpoint,
+                            )?;
+                            source_extent = authored.then_some(logical);
+                            let default_size = logical.map(|side| side as f32);
+                            let sampling = match &source {
+                                crate::ImageSource::TextureWithInfo { copy, .. } if authored => {
+                                    Some(copy.info.sampling)
+                                }
+                                _ => None,
                             };
-                            let sampling =
-                                authored_source.as_ref().map(|source| source.info.sampling);
                             (source, default_size, base_blend, None, sampling)
                         }
                     }
@@ -1832,11 +1808,8 @@ impl ImageObject<'_> {
                 _ => no_flags_sampling,
             },
             crate::ImageSource::TextureWithInfo { copy, .. } => copy.info.sampling,
-            crate::ImageSource::Texture(_) => authored_source
-                .as_ref()
-                .map_or(no_flags_sampling, |source| source.info.sampling),
             crate::ImageSource::Video(video) => video.sampling,
-            crate::ImageSource::Raw(_) => no_flags_sampling,
+            crate::ImageSource::Texture(_) | crate::ImageSource::Raw(_) => no_flags_sampling,
         };
         let mut origin = vector(
             object.get("origin"),
@@ -1883,7 +1856,7 @@ impl ImageObject<'_> {
                     crate::ImageSource::AuthoredBase(_) => Some(object_builtins),
                 },
                 local_target_sampling,
-                authored_source,
+                source_extent,
                 authored_extent,
                 authored_sampling,
                 effect_plan,
@@ -2071,7 +2044,7 @@ impl ImageObject<'_> {
                 size: image.size,
                 base_builtins: None,
                 local_target_sampling: shape::TARGET_SAMPLING,
-                authored_source: None,
+                source_extent: None,
                 authored_extent: Some(image.source.extent()),
                 authored_sampling: Some(shape::SOURCE_SAMPLING),
                 effect_plan: vec![
@@ -2519,13 +2492,13 @@ struct EffectChain<'a> {
     own_id: Option<u64>,
     /// Index this layer receives in `Scene::images`.
     image_index: usize,
-    /// Authored quad size; the first authored pass checks it against the source copy.
+    /// Authored quad size; the first authored pass checks it against `source_extent`.
     size: [f32; 2],
     /// Object builtins of an authored base source; decoded and raw sources have none.
     base_builtins: Option<crate::shader::pass::ObjectBuiltins>,
     local_target_sampling: crate::TextureSampling,
-    /// Initial source metadata consumed by the first authored pass.
-    authored_source: Option<crate::SourceCopy>,
+    /// Logical extent of a texture source, which an authored pass draws one to one.
+    source_extent: Option<[u32; 2]>,
     authored_extent: Option<[u32; 2]>,
     authored_sampling: Option<crate::TextureSampling>,
     effect_plan: Vec<EffectPreparation>,
@@ -2549,7 +2522,7 @@ fn load_effect_chain(
     chain: EffectChain<'_>,
 ) -> Result<Vec<ImageEffect>, ContentError> {
     let EffectChain {
-        mut authored_source,
+        mut source_extent,
         mut authored_extent,
         mut authored_sampling,
         ..
@@ -2651,20 +2624,17 @@ fn load_effect_chain(
                     let options = options.ok_or_else(|| unsupported(file, "image effect"))?;
                     let explicit_pulse = pulse_legacy::authored_instance(assets, effect, props)?;
                     let effect = explicit_pulse.as_ref().unwrap_or(effect);
-                    // The first authored pass carries initial source metadata even
-                    // when native effects precede it. Renderer preparation hoists
-                    // that one normalization before all ordered effects; this pass
-                    // always consumes the immediately preceding logical target.
-                    let source_copy = authored_source.take();
-                    let extent = if let Some(copy) = &source_copy {
-                        if chain.size != [copy.info.logical[0] as f32, copy.info.logical[1] as f32]
-                        {
+                    // The renderer normalizes the source before all ordered
+                    // effects, so this pass always consumes the immediately
+                    // preceding logical target.
+                    let extent = if let Some(extent) = source_extent.take() {
+                        if chain.size != extent.map(|side| side as f32) {
                             return Err(unsupported(
                                 file,
                                 "authored pass quad size differs from logical texture extent",
                             ));
                         }
-                        copy.info.logical
+                        extent
                     } else {
                         authored_extent
                             .ok_or_else(|| invalid(file, "missing authored source extent"))?
@@ -2687,7 +2657,6 @@ fn load_effect_chain(
                         // pass context used for the first DIRECTDRAW effect.
                         local_chain || direct_draw.is_some(),
                         local_chain,
-                        source_copy,
                         chain.base_builtins,
                         effect_index as u32,
                         budget,
@@ -3054,21 +3023,30 @@ pub(crate) fn image_alignment(object: &Value, asset: &str) -> Result<[f32; 2], C
     }
 }
 
-fn load_native_image_source(
+/// Loads mip zero of a layer's TEX in its stored layout and charges the retained
+/// bytes to the scene budget. `authored` effects sample the source with its own
+/// flags, so the whole container is validated and the source keeps its metadata.
+fn load_texture_source(
     assets: &Assets,
     bytes: &[u8],
     path: &str,
+    authored: bool,
     budget: &mut usize,
     checkpoint: crate::texture::Checkpoint<'_>,
-) -> Result<(crate::ImageSource, [f32; 2]), ContentError> {
+) -> Result<(crate::ImageSource, [u32; 2]), ContentError> {
     let mut limits = assets.limits;
     limits.decoded_bytes = limits
         .decoded_bytes
         .min(limits.scene_decoded_bytes.saturating_sub(*budget));
-    let texture = crate::texture::decode_texture_source(bytes, path, limits, Some(checkpoint))
-        .map_err(|error| error.with_scene_budget_context(*budget, assets.limits))?;
-    let image = texture
-        .mips
+    let decode = if authored {
+        crate::texture::decode_layer_source_page
+    } else {
+        crate::texture::decode_texture_source
+    };
+    let crate::MaterialTexture { info, texels, mips } =
+        decode(bytes, path, limits, Some(checkpoint))
+            .map_err(|error| error.with_scene_budget_context(*budget, assets.limits))?;
+    let image = mips
         .into_iter()
         .next()
         .ok_or_else(|| invalid(path, "missing decoded mip zero"))?;
@@ -3076,60 +3054,17 @@ fn load_native_image_source(
         .checked_add(image.bytes.len())
         .filter(|total| *total <= limits.scene_decoded_bytes)
         .ok_or_else(|| invalid(path, "scene image budget exceeded"))?;
-    let size = [
-        texture.info.logical[0] as f32,
-        texture.info.logical[1] as f32,
-    ];
-    let source =
-        if texture.texels.is_block_compressed() || texture.info.logical != texture.info.storage {
-            crate::ImageSource::TextureWithInfo {
-                image,
-                copy: crate::SourceCopy {
-                    info: texture.info,
-                    texels: texture.texels,
-                    additional_mips: Vec::new(),
-                },
-            }
-        } else {
-            crate::ImageSource::Texture(image.into_rgba(texture.texels, path)?)
-        };
+    let logical = info.logical;
+    let source = if authored || texels.is_block_compressed() || logical != info.storage {
+        crate::ImageSource::TextureWithInfo {
+            image,
+            copy: crate::SourceCopy { info, texels },
+        }
+    } else {
+        crate::ImageSource::Texture(image.into_rgba(texels, path)?)
+    };
     *budget = charged;
-    Ok((source, size))
-}
-
-/// Decodes an authored-chain layer source (mip zero only, decision `scene/image-source-mip0-only`) and
-/// charges the retained level to the scene budget.
-fn decode_layer_source(
-    assets: &Assets,
-    bytes: &[u8],
-    path: &str,
-    budget: &mut usize,
-    checkpoint: crate::texture::Checkpoint<'_>,
-) -> Result<(DecodedImage, crate::SourceCopy), ContentError> {
-    let mut limits = assets.limits;
-    limits.decoded_bytes = limits
-        .decoded_bytes
-        .min(limits.scene_decoded_bytes.saturating_sub(*budget));
-    let mut texture =
-        crate::texture::decode_layer_source_page(bytes, path, limits, Some(checkpoint))
-            .map_err(|error| error.with_scene_budget_context(*budget, assets.limits))?;
-    let total = texture.mips.iter().try_fold(*budget, |n, mip| {
-        n.checked_add(mip.bytes.len())
-            .ok_or_else(|| invalid(path, "scene mip budget overflow"))
-    })?;
-    if total > limits.scene_decoded_bytes {
-        return Err(invalid(path, "scene decoded mip budget exceeded"));
-    }
-    let image = texture.take_first_rgba_mip(path)?;
-    *budget = total;
-    Ok((
-        image,
-        crate::SourceCopy {
-            info: texture.info,
-            texels: crate::TexelLayout::Rgba8,
-            additional_mips: texture.mips,
-        },
-    ))
+    Ok((source, logical))
 }
 
 fn load_texture(

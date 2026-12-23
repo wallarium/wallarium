@@ -23,10 +23,7 @@ fn linear(address: TextureAddress) -> TextureSampling {
 fn copy_info(image: &SceneImage) -> Option<&wlr_content::TextureInfo> {
     match &image.source {
         ImageSource::TextureWithInfo { copy, .. } => Some(&copy.info),
-        _ => image.effects.iter().find_map(|effect| match effect {
-            ImageEffect::AuthoredPass(pass) => pass.source_copy.as_ref().map(|copy| &copy.info),
-            _ => None,
-        }),
+        _ => None,
     }
 }
 fn ingress(image: &SceneImage) -> Version {

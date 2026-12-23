@@ -120,9 +120,12 @@ fn refill_cursor_geometry_reuses_layer_and_clip_buffers() {
 
     let project = clipped_cursor_project();
     let (mut scene, mut live) = load_live_with(&project, Some(&shader_worker()));
-    live.prepare_scene(&mut scene);
     let gpu = gpu();
-    let mut renderer = SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut renderer = live
+        .prepare_scene(&mut scene, |scene| {
+            SceneRenderer::new(&gpu, scene, wgpu::TextureFormat::Rgba8Unorm)
+        })
+        .unwrap();
     let mut geometry = CursorGeometry::default();
     live.refill_cursor_geometry(&renderer, &mut geometry);
     let capacities = geometry.capacities();
@@ -167,9 +170,12 @@ fn group_clip_limits_hover_but_preserves_capture_coordinates() {
 
     let project = clipped_cursor_project();
     let (mut scene, mut live) = load_live_with(&project, Some(&shader_worker()));
-    live.prepare_scene(&mut scene);
     let gpu = gpu();
-    let mut renderer = SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut renderer = live
+        .prepare_scene(&mut scene, |scene| {
+            SceneRenderer::new(&gpu, scene, wgpu::TextureFormat::Rgba8Unorm)
+        })
+        .unwrap();
     let frame = renderer.capture(&gpu, SIZE, Duration::ZERO, 0).unwrap();
     let rgba = |x, y| {
         let start = ((SIZE[1] as usize - 1 - y) * SIZE[0] as usize + x) * 4;

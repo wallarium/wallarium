@@ -149,18 +149,19 @@ impl SceneProducer {
         let mut live = scripts
             .lease_live()
             .map_err(|error| Cleanup::confirmed(RenderError::Input(error.to_string())))?;
-        let script_reads_media = if let Some(lease) = &mut live {
-            let live = lease.get();
-            live.prepare_scene(scene);
-            live.reads_media()
-        } else {
-            false
+        let new_renderer = |scene: &wlr_content::Scene| {
+            SceneRenderer::new_with_reserved(gpu, scene, format, reserved_bytes)
         };
-        let mut renderer = SceneRenderer::new_with_reserved(gpu, scene, format, reserved_bytes)
-            .map_err(Cleanup::confirmed)?;
-        if let Some(lease) = &mut live {
-            lease.get().attach_renderer(&renderer);
+        let mut renderer = match &mut live {
+            Some(lease) => {
+                let live = lease.get();
+                live.prepare_scene(scene, new_renderer)
+                    .inspect(|renderer| live.attach_renderer(renderer))
+            }
+            None => new_renderer(scene),
         }
+        .map_err(Cleanup::confirmed)?;
+        let script_reads_media = live.as_mut().is_some_and(|lease| lease.get().reads_media());
         let reads_thumbnails = renderer.has_media_thumbnail_slots();
         let media_control = management
             .filter(|_| script_reads_media || reads_thumbnails)

@@ -177,7 +177,6 @@ fn prepare(dir: &Path, worker: &Path) -> Result<Suite, String> {
             .enumerate()
         {
             assert_eq!(pass.output_extent, [BUDGET_SIDE; 2]);
-            assert!(pass.source_copy.is_none());
             assert!(
                 pass.textures
                     .values()

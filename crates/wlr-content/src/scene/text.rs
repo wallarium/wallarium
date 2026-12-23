@@ -384,6 +384,33 @@ pub(super) fn has_effects(object: &Value) -> bool {
         .is_some_and(|effects| !effects.as_array().is_some_and(Vec::is_empty))
 }
 
+/// How an effect chain samples a glyph raster.
+pub(super) const CHAIN_SAMPLING: crate::TextureSampling = crate::TextureSampling {
+    address: crate::TextureAddress::ClampToEdge,
+    mag: crate::TextureFilter::Linear,
+    min: crate::TextureFilter::Linear,
+    mip: crate::TextureFilter::Linear,
+};
+
+/// The glyph raster as the source of an effect chain: one level whose logical
+/// extent is the raster itself.
+pub(crate) fn chain_source(raster: crate::DecodedImage) -> crate::ImageSource {
+    let extent = [raster.width, raster.height];
+    crate::ImageSource::TextureWithInfo {
+        image: raster.into(),
+        copy: crate::SourceCopy {
+            info: crate::TextureInfo {
+                storage: extent,
+                logical: extent,
+                flags: super::TEX_FLAG_CLAMP_UVS,
+                sampling: CHAIN_SAMPLING,
+                mip_extents: vec![extent],
+            },
+            texels: crate::TexelLayout::Rgba8,
+        },
+    }
+}
+
 /// Pads the first raster symmetrically around its existing quad centre and
 /// returns the margin to reserve on growth (decision `scenescript/live-text-canvas-grows`).
 pub(super) fn live_canvas(
@@ -1370,7 +1397,6 @@ mod tests {
             assert_eq!(moved.context, expected.context);
             assert_eq!(moved.output_extent, expected.output_extent);
             assert_eq!(moved.output_scale, expected.output_scale);
-            assert_eq!(moved.source_copy, expected.source_copy);
             assert_eq!(moved.geometry, expected.geometry);
             assert_eq!(moved.uniforms, expected.uniforms);
             assert_eq!(

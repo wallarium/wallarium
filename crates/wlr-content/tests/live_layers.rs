@@ -83,16 +83,51 @@ impl Drop for Fixture {
 }
 
 fn white_tex() -> Vec<u8> {
+    rgba_tex(2, 2)
+}
+
+fn rgba_tex(width: u32, height: u32) -> Vec<u8> {
+    let bytes = width * height * 4;
     let mut out = b"TEXV0005\0TEXI0001\0".to_vec();
-    for n in [0u32, 2, 2, 2, 2, 2, 0] {
+    for n in [0u32, 2, width, height, width, height, 0] {
         out.extend_from_slice(&n.to_le_bytes());
     }
     out.extend_from_slice(b"TEXB0001\0");
-    for n in [1u32, 1, 2, 2, 16] {
+    for n in [1u32, 1, width, height, bytes] {
         out.extend_from_slice(&n.to_le_bytes());
     }
-    out.extend_from_slice(&[255; 16]);
+    out.resize(out.len() + bytes as usize, 255);
     out
+}
+
+/// The text raster of a layer source, with or without an effect chain.
+fn text_pixels(source: &wlr_content::ImageSource) -> wlr_content::DecodedImage {
+    match source {
+        wlr_content::ImageSource::Texture(raster) => raster.clone(),
+        wlr_content::ImageSource::TextureWithInfo { image, .. } => wlr_content::DecodedImage {
+            width: image.width,
+            height: image.height,
+            rgba: image.bytes.clone(),
+        },
+        other => panic!("not a text raster: {other:?}"),
+    }
+}
+
+/// The first image's text as a new renderer would get it, checking that the
+/// scene keeps its loaded picture.
+fn reconnected_text(
+    live: &mut LiveScene,
+) -> Result<wlr_content::DecodedImage, wlr_content::ContentError> {
+    let loaded = text_pixels(&live.scene.images[0].source);
+    let shown = live
+        .layers
+        .with_applied_text(&mut live.scene, |scene, mut errors| {
+            errors
+                .remove(&0)
+                .map_or_else(|| Ok(text_pixels(&scene.images[0].source)), Err)
+        });
+    assert_eq!(text_pixels(&live.scene.images[0].source), loaded);
+    shown
 }
 
 fn render(change: LayerChange) -> wlr_content::LiveLayerUpdate {
@@ -419,8 +454,7 @@ fn text_is_rasterized_only_when_the_string_changes() {
     let applied = rebuilt.state.clone();
     live.layers.acknowledge(rebuilt);
     assert_eq!(live.layers.states().next().unwrap(), (0, &applied));
-    assert!(live.layers.prepare_scene(&mut live.scene).is_empty());
-    assert_eq!(live.scene.images[0].source.as_texture(), Some(&pixels));
+    assert_eq!(reconnected_text(&mut live).unwrap(), pixels);
     let empty = LayerChanges {
         text: Some(String::new()),
         ..longer
@@ -459,8 +493,7 @@ fn text_pointsize_rebuilds_the_raster_and_is_restored_after_acknowledgement() {
     assert!(update.texture.is_none());
     assert_eq!(update.state.size, sides.map(|side| side as f32));
     live.layers.acknowledge(update);
-    assert!(live.layers.prepare_scene(&mut live.scene).is_empty());
-    assert_eq!(live.scene.images[0].source.as_texture(), Some(&pixels));
+    assert_eq!(reconnected_text(&mut live).unwrap(), pixels);
 
     let hidden = LayerChanges {
         text: Some(String::new()),
@@ -577,7 +610,7 @@ fn undrawable_init_pointsize_keeps_authored_text_and_other_layers() {
     let [authored_text, other, _] = authored.scene.images.as_slice() else {
         panic!("all three authored layers must draw");
     };
-    let authored_texture = authored_text.source.as_texture().unwrap();
+    let authored_texture = text_pixels(&authored_text.source);
     let other_texture = other.source.as_texture().unwrap();
     let expected_draws = [
         wlr_content::SceneDraw::Image(0),
@@ -599,10 +632,7 @@ fn undrawable_init_pointsize_keeps_authored_text_and_other_layers() {
             live.scene.draw_order.as_deref(),
             Some(expected_draws.as_slice())
         );
-        assert_eq!(
-            live.scene.images[0].source.as_texture(),
-            Some(authored_texture)
-        );
+        assert_eq!(text_pixels(&live.scene.images[0].source), authored_texture);
         assert_eq!(
             live.scene.images[1].source.as_texture(),
             Some(other_texture)
@@ -712,8 +742,41 @@ fn text_pointsize_grows_the_effect_canvas_and_replays_the_applied_size() {
     };
     let pending = render(live.layers.update(0, &smaller, &mut Vec::new()).unwrap());
     assert_eq!(pending.canvas, Some(grown), "smaller text keeps the canvas");
-    assert!(live.layers.prepare_scene(&mut live.scene).is_empty());
-    assert_eq!(live.scene.images[0].source.as_texture(), Some(&pixels));
+    assert_eq!(reconnected_text(&mut live).unwrap(), pixels);
+}
+
+#[test]
+fn growing_text_does_not_compete_with_loaded_pictures() {
+    let fixture = Fixture::new(json!([
+        {
+            "text":{"value":"12:00","script":UPDATE},"font":"font.ttf","pointsize":12,
+            "effects":[{"file":"unused.json","visible":false}]
+        },
+        {"image":"models/big.json","visible":false}
+    ]));
+    fixture.write("models/big.json", br#"{"material":"materials/big.json"}"#);
+    fixture.write(
+        "materials/big.json",
+        br#"{"passes":[{"shader":"genericimage2","blending":"translucent","textures":["big"]}]}"#,
+    );
+    fixture.write("materials/big.tex", &rgba_tex(1000, 900));
+    let resolved =
+        wlr_content::resolve_project(fixture.path(), &std::collections::BTreeMap::new()).unwrap();
+    let plan = SceneScriptPlan::read(&resolved, None).unwrap().unwrap();
+    let outcome = plan.authored_outcome();
+    // The hidden picture leaves less than the grown text takes. Its pixels go to
+    // the GPU, so the budget of loaded pictures does not limit them.
+    let budget = SceneCpuBudget::from_mib(4).unwrap();
+    let mut live = plan
+        .load_live(&resolved, None, &outcome, budget, None)
+        .unwrap();
+    let larger = LayerChanges {
+        pointsize: Some(72.0),
+        ..LayerChanges::default()
+    };
+    let update = render(live.layers.update(0, &larger, &mut Vec::new()).unwrap());
+    assert!(update.canvas.is_some());
+    assert_eq!(live.scene.images.len(), 2);
 }
 
 #[test]
@@ -848,9 +911,9 @@ fn spaced_day_grows_about_its_loaded_centre_and_restores_the_applied_canvas() {
             assert_eq!(&canvas.rgba[start..start + expected.len()], expected);
         }
 
-        assert!(live.layers.prepare_scene(&mut live.scene).is_empty());
+        let pending = reconnected_text(&mut live).unwrap();
         assert_eq!(
-            live.scene.images[0].source.extent(),
+            [pending.width, pending.height],
             before,
             "pending updates are absent from restore"
         );
@@ -866,14 +929,12 @@ fn spaced_day_grows_about_its_loaded_centre_and_restores_the_applied_canvas() {
             Some(grown),
             "a shorter line keeps the grown extent"
         );
-        assert!(live.layers.prepare_scene(&mut live.scene).is_empty());
-        assert_eq!(live.scene.images[0].source.extent(), grown);
-        assert_eq!(live.scene.images[0].source.as_texture(), Some(&applied));
+        assert_eq!(reconnected_text(&mut live).unwrap(), applied);
 
         // The only CPU upload source after acknowledge is the string: restore
         // must read the font again even though the old renderer had its pixels.
         std::fs::remove_file(fixture.path().join("font.ttf")).unwrap();
-        assert!(live.layers.prepare_scene(&mut live.scene).contains_key(&0));
+        assert!(reconnected_text(&mut live).is_err());
     }
 }
 
@@ -1312,8 +1373,7 @@ fn text_rebuilt_after_the_load_reads_the_font_of_that_moment() {
     let mut update = render(live.layers.update(0, &changes, &mut Vec::new()).unwrap());
     let applied = update.texture.take().unwrap();
     live.layers.acknowledge(update);
-    assert!(live.layers.prepare_scene(&mut live.scene).is_empty());
-    assert_eq!(live.scene.images[0].source.as_texture(), Some(&applied));
+    assert_eq!(reconnected_text(&mut live).unwrap(), applied);
 
     // The same outlines with twice the units per em draw glyphs of half the size.
     let mut font = std::fs::read(fixture.path().join("font.ttf")).unwrap();
@@ -1326,9 +1386,7 @@ fn text_rebuilt_after_the_load_reads_the_font_of_that_moment() {
     let em = u16::from_be_bytes([font[units], font[units + 1]]);
     font[units..units + 2].copy_from_slice(&(em * 2).to_be_bytes());
     fixture.write("font.ttf", &font);
-    let errors = live.layers.prepare_scene(&mut live.scene);
-    assert!(errors.is_empty(), "{errors:?}");
-    let rebuilt = live.scene.images[0].source.as_texture().unwrap();
+    let rebuilt = reconnected_text(&mut live).unwrap();
     assert!(
         rebuilt.width < applied.width,
         "{} is not narrower than {}",

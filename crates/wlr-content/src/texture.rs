@@ -368,7 +368,7 @@ fn read_header_with_layout(
     if flags & FLAG_IS_GIF == 0
         && matches!(
             profile,
-            DecodeProfile::NativeSource | DecodeProfile::MaterialPage
+            DecodeProfile::NativeSource | DecodeProfile::LayerSource | DecodeProfile::MaterialPage
         )
         && let Some(format) = bc::Format::from_tex_id(format)
     {
@@ -505,8 +505,8 @@ pub(crate) fn decode_material_page(
 
 /// Image-layer source of an authored effect chain: the TEX is validated as a
 /// material page (sampler flags, whole mip chain), but only mip zero is decoded
-/// and retained as RGBA8. The renderer normalizes the layer from explicit LOD0 into a
-/// one-level copy target, so lower levels have no consumer (decision `scene/image-source-mip0-only`);
+/// and retained; BC levels stay in blocks. The chain reads explicit LOD0 (directly or
+/// through a one-level copy target), so lower levels have no consumer (decision `scene/image-source-mip0-only`);
 /// `info.mip_extents` therefore lists the single retained level.
 /// # Errors
 /// As [`decode_material_texture`], except that lower mip payloads are not decoded.

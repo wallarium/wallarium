@@ -940,10 +940,6 @@ fn verify_observer(case: &Case, pass: &AuthoredPass) -> Result<(), String> {
         case.extent(),
         "observer must preserve extent"
     );
-    assert!(
-        pass.source_copy.is_none(),
-        "observer must consume the preceding pass"
-    );
     assert!(pass.pipeline.uniform_blocks.is_empty());
     assert!(pass.uniforms.is_empty());
     assert_eq!(pass.pipeline.samplers.len(), 1);

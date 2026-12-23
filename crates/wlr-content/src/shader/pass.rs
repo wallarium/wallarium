@@ -12,8 +12,8 @@ use super::model::{
 use crate::assets::Assets;
 use crate::{
     AuthoredPass, BlendMode, ContentError, LocalPass, MaterialTexture, PassAttribute, PassContext,
-    PassGeometry, PassTexture, PreparedUniform, RawImageSource, SceneLoadOptions, SourceCopy,
-    invalid, unsupported,
+    PassGeometry, PassTexture, PreparedUniform, RawImageSource, SceneLoadOptions, invalid,
+    unsupported,
 };
 
 pub(crate) fn load_texture(
@@ -259,7 +259,6 @@ struct Preparation<'plan> {
     // None preserves the Texture-origin Effect packing and final object tint.
     color: Option<ObjectBuiltins>,
     current_sampling: Option<crate::TextureSampling>,
-    source_copy: Option<SourceCopy>,
     local: Option<&'plan local::Inputs<'plan>>,
     snapshot: Option<BaseSnapshot>,
     lighting: Option<BaseLighting<'plan>>,
@@ -322,7 +321,6 @@ pub(crate) fn load_base_with_scene_snapshot(
             current_extent: extent,
             color: Some(object_rgba),
             current_sampling: None,
-            source_copy: None,
             local: None,
             snapshot,
             lighting,
@@ -520,7 +518,6 @@ fn prepare(
         geometry,
         output_extent: preparation.extent,
         output_scale: None,
-        source_copy: preparation.source_copy,
     })
 }
 
@@ -542,11 +539,6 @@ pub(crate) fn resize_text_effects(
         match effect {
             ImageEffect::AuthoredPass(pass) => {
                 let asset = pass.pipeline.label.as_str();
-                if let Some(copy) = &mut pass.source_copy {
-                    copy.info.logical = extent;
-                    copy.info.storage = extent;
-                    copy.info.mip_extents = vec![extent];
-                }
                 let output = pass.output_scale.map_or(Ok(extent), |scale| {
                     local::target_extent(extent, scale, asset)
                 })?;

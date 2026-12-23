@@ -7,10 +7,10 @@ use std::{
 };
 
 use wlr_content::{
-    AuthoredPass, DecodedImage, ImageEffect, ImageSource, LocalHistoryId, LocalTargetId,
-    MaterialLevel, MaterialTexture, MediaThumbnailKind, PassAttribute, PassContext, PassTexture,
-    RawImageSource, SceneImage, SourceCopy, TexelLayout, TextureAddress, TextureFilter,
-    TextureInfo, TextureSampling,
+    AuthoredPass, ImageEffect, ImageSource, LocalHistoryId, LocalTargetId, MaterialLevel,
+    MaterialTexture, MediaThumbnailKind, PassAttribute, PassContext, PassTexture, RawImageSource,
+    SceneImage, SourceCopy, TexelLayout, TextureAddress, TextureFilter, TextureInfo,
+    TextureSampling,
     shader::{
         compiler,
         model::{
@@ -68,10 +68,6 @@ pub(super) fn texture_level_bytes(
     Ok(u64::from(size[0].div_ceil(block_width))
         * u64::from(size[1].div_ceil(block_height))
         * u64::from(block_bytes))
-}
-
-fn rgba_level(image: &DecodedImage) -> ([u32; 2], &[u8]) {
-    ([image.width, image.height], &image.rgba)
 }
 
 pub(super) fn material_level(mip: &MaterialLevel) -> ([u32; 2], &[u8]) {
@@ -150,63 +146,23 @@ fn mip_chain_bytes<'a>(
     Ok(bytes)
 }
 
-fn rgba_source_level<'a>(
-    image: &'a DecodedImage,
-    copy: &SourceCopy,
-) -> Result<([u32; 2], &'a [u8]), RenderError> {
-    if copy.texels != TexelLayout::Rgba8 {
-        return Err(input("decoded source copy requires RGBA8 mip layout"));
-    }
-    Ok(rgba_level(image))
-}
-
-pub(super) fn source_level<'a>(
-    source: &'a ImageSource,
-    copy: &SourceCopy,
-) -> Result<([u32; 2], &'a [u8]), RenderError> {
+pub(super) fn source_level(source: &ImageSource) -> Result<([u32; 2], &[u8]), RenderError> {
     match source {
-        ImageSource::Texture(image) => rgba_source_level(image, copy),
         ImageSource::TextureWithInfo { image, .. } => Ok(material_level(image)),
-        ImageSource::Raw(_) | ImageSource::AuthoredBase(_) | ImageSource::Video(_) => {
-            Err(input("source copy requires an immutable texture"))
-        }
+        ImageSource::Texture(_)
+        | ImageSource::Raw(_)
+        | ImageSource::AuthoredBase(_)
+        | ImageSource::Video(_) => Err(input("source copy requires texture metadata")),
     }
 }
 
-pub(super) fn source_bytes(
-    level: ([u32; 2], &[u8]),
-    copy: &SourceCopy,
-    bc: bool,
-) -> Result<u64, RenderError> {
-    mip_chain_bytes(
-        &copy.info,
-        std::iter::once(level).chain(copy.additional_mips.iter().map(material_level)),
-        copy.texels,
-        false,
-        bc,
-    )
-}
-
-/// Initial source sampling uses explicit LOD0. Validate all retained CPU levels
-/// and charge only the level sampled by the layer.
+/// Bytes the layer's single source level takes once uploaded.
 pub(super) fn source_upload_bytes(
     level: ([u32; 2], &[u8]),
     copy: &SourceCopy,
     bc: bool,
 ) -> Result<u64, RenderError> {
-    Ok(source_upload_sizes(level, copy, bc)?.1)
-}
-
-fn source_upload_sizes(
-    level: ([u32; 2], &[u8]),
-    copy: &SourceCopy,
-    bc: bool,
-) -> Result<(u64, u64), RenderError> {
-    let full = source_bytes(level, copy, bc)?;
-    let mip0 = upload_texels(copy.texels, copy.info.storage, false, bc)
-        .level_bytes(level.0)
-        .ok_or_else(|| input("authored source upload byte count overflow"))?;
-    Ok((full, mip0))
+    mip_chain_bytes(&copy.info, std::iter::once(level), copy.texels, false, bc)
 }
 
 const COPY_UNIFORM_BYTES: u64 = std::mem::size_of::<[f32; 4]>() as u64;
@@ -221,9 +177,7 @@ pub(super) fn copy_bytes(copy: &SourceCopy) -> Result<u64, RenderError> {
 /// Layout metadata for a native source that already matches its logical canvas.
 pub(super) fn identity_source(image: &SceneImage) -> Option<&SourceCopy> {
     match &image.source {
-        ImageSource::TextureWithInfo { copy, .. }
-            if copy.info.logical == copy.info.storage && copy.additional_mips.is_empty() =>
-        {
+        ImageSource::TextureWithInfo { copy, .. } if copy.info.logical == copy.info.storage => {
             Some(copy)
         }
         _ => None,
@@ -266,10 +220,7 @@ impl<'a> ImagePlan<'a> {
                 } else {
                     SourcePath::Normalize {
                         copy,
-                        initialize: matches!(
-                            &image.source,
-                            ImageSource::Texture(_) | ImageSource::TextureWithInfo { .. }
-                        ) && scratch.as_ref().is_some_and(ScratchPlan::copy_retained),
+                        initialize: scratch.as_ref().is_some_and(ScratchPlan::copy_retained),
                     }
                 }
             })
@@ -301,17 +252,16 @@ impl<'a> SourcePath<'a> {
         bc: bool,
     ) -> Result<SourceReservation, RenderError> {
         let copy = self.metadata();
-        let (full, mip0) = source_upload_sizes(source_level(source, copy)?, copy, bc)?;
+        let upload = source_upload_bytes(source_level(source)?, copy, bc)?;
         let mut bytes = SourceReservation {
-            upload: mip0,
-            unused_mips: full - mip0,
+            upload,
             ..Default::default()
         };
         if let Self::Normalize { copy, initialize } = self {
             bytes.target = copy_bytes(copy)? - COPY_UNIFORM_BYTES;
             if initialize {
                 bytes.upload = 0;
-                bytes.retired_upload = mip0;
+                bytes.retired_upload = upload;
             } else {
                 bytes.copy_uniform = COPY_UNIFORM_BYTES;
             }
@@ -326,7 +276,6 @@ pub(super) struct SourceReservation {
     pub upload: u64,
     pub target: u64,
     pub retired_upload: u64,
-    pub unused_mips: u64,
     copy_uniform: u64,
 }
 
@@ -368,37 +317,41 @@ pub(super) fn reads_reflection(pass: &AuthoredPass) -> bool {
         .any(|t| matches!(t, PassTexture::SceneSnapshot(read) if read.layer_reflection))
 }
 
+/// The normalization a source needs before every ordered effect, if its
+/// storage is larger than its logical canvas.
 pub(super) fn initial_copy(image: &SceneImage) -> Result<Option<&SourceCopy>, RenderError> {
     local_targets::validate(image)?;
-    let mut first = None;
-    let identity = identity_source(image);
-    let logical_extent = match &image.source {
-        ImageSource::Raw(source) => Some(source.extent()),
-        ImageSource::Video(binding) => Some(binding.extent()),
-        _ => identity.map(|copy| copy.info.logical),
-    };
-    let has_base = match &image.source {
-        ImageSource::Texture(_) | ImageSource::Raw(_) | ImageSource::Video(_) => false,
-        ImageSource::TextureWithInfo { copy, .. } => {
-            if identity.is_none() {
-                first = Some(copy);
-            }
-            false
-        }
+    let (copy, logical_extent) = match &image.source {
+        ImageSource::TextureWithInfo { copy, .. } => (
+            identity_source(image).is_none().then_some(copy),
+            Some(copy.info.logical),
+        ),
+        ImageSource::Raw(source) => (None, Some(source.extent())),
+        ImageSource::Video(binding) => (None, Some(binding.extent())),
+        ImageSource::Texture(_) => (None, None),
         ImageSource::AuthoredBase(base) => {
-            if base.context != PassContext::Base || base.source_copy.is_some() {
-                return Err(input(
-                    "invalid authored base resource context or source reset",
-                ));
+            if base.context != PassContext::Base {
+                return Err(input("invalid authored base resource context"));
             }
-            true
+            return validate_effect_contexts(image).map(|_| None);
         }
     };
-    let mut seen_authored = has_base;
-    for effect in &image.effects {
-        if matches!(effect, ImageEffect::Tint(tint) if !tint.enabled) {
-            continue;
+    if let Some(first) = validate_effect_contexts(image)? {
+        let logical = logical_extent
+            .ok_or_else(|| input("initial authored pass lacks explicit source metadata"))?;
+        if logical != ingress_extent(first) {
+            return Err(input(
+                "initial authored ingress must match logical source extent",
+            ));
         }
+    }
+    Ok(copy)
+}
+
+/// The first authored effect pass; each of them requires an effect context.
+fn validate_effect_contexts(image: &SceneImage) -> Result<Option<&AuthoredPass>, RenderError> {
+    let mut first = None;
+    for effect in &image.effects {
         let ImageEffect::AuthoredPass(pass) = effect else {
             continue;
         };
@@ -410,45 +363,7 @@ pub(super) fn initial_copy(image: &SceneImage) -> Result<Option<&SourceCopy>, Re
                 "ordered image effect requires Effect resource context",
             ));
         }
-        if logical_extent.is_some() && pass.source_copy.is_some() {
-            let reason = if identity.is_some() {
-                "initial source metadata must not be copied twice"
-            } else {
-                "raw image is already logical; source copy would reset/crop it"
-            };
-            return Err(input(reason));
-        }
-        if !seen_authored {
-            // A late-attached SourceCopy is initial preparation metadata, not
-            // an operation at this effect's position. The caller inserts this
-            // normalization before every native/authored effect exactly once.
-            let copy = match (first, pass.source_copy.as_ref()) {
-                (Some(_), Some(_)) => {
-                    return Err(input("initial source metadata must not be copied twice"));
-                }
-                (Some(copy), None) | (None, Some(copy)) => copy,
-                (None, None) if logical_extent == Some(ingress_extent(pass)) => {
-                    seen_authored = true;
-                    continue;
-                }
-                (None, None) => {
-                    return Err(input(
-                        "initial authored pass lacks explicit source metadata",
-                    ));
-                }
-            };
-            if copy.info.logical != ingress_extent(pass) {
-                return Err(input(
-                    "initial authored ingress must match logical source extent",
-                ));
-            }
-            first = Some(copy);
-        } else if pass.source_copy.is_some() {
-            return Err(input(
-                "a later authored pass must not reset the preceding target",
-            ));
-        }
-        seen_authored = true;
+        first.get_or_insert(&**pass);
     }
     Ok(first)
 }
@@ -564,9 +479,6 @@ fn texture_resolution_slot(member: &ReflectedMember) -> Option<u32> {
 /// Driver-free validation and reservation, called for the whole scene before
 /// any renderer resource is allocated. No shader frontend is invoked here.
 pub(super) fn reserve(pass: &AuthoredPass, bc: bool) -> Result<u64, RenderError> {
-    if pass.context == PassContext::Base && pass.source_copy.is_some() {
-        return Err(input("authored base must not copy a preceding target"));
-    }
     if pass.program.route != CompilerRoute::NagaGlsl {
         return Err(input("production authored renderer admits routeA only"));
     }
@@ -1097,22 +1009,7 @@ pub(super) fn upload_source(
     source: &ImageSource,
     copy: &SourceCopy,
 ) -> Result<ImageTarget, RenderError> {
-    upload_source_level(gpu, source_level(source, copy)?, copy)
-}
-
-pub(super) fn upload_rgba_source(
-    gpu: &Gpu,
-    image: &DecodedImage,
-    copy: &SourceCopy,
-) -> Result<ImageTarget, RenderError> {
-    upload_source_level(gpu, rgba_source_level(image, copy)?, copy)
-}
-
-fn upload_source_level(
-    gpu: &Gpu,
-    level: ([u32; 2], &[u8]),
-    copy: &SourceCopy,
-) -> Result<ImageTarget, RenderError> {
+    let level = source_level(source)?;
     source_upload_bytes(level, copy, gpu.bc_textures())?;
     checked(gpu, || {
         upload_level_bytes(gpu, &copy.info, std::iter::once(level), copy.texels, false)
@@ -2530,59 +2427,9 @@ pub(super) mod tests {
         let copy = SourceCopy {
             texels: TexelLayout::Rgba8,
             info: texture.info,
-            additional_mips: Vec::new(),
         };
         assert_eq!(copy_bytes(&copy).unwrap(), 7 * 3 * 4 + 16);
-        assert!(source_bytes(material_level(&texture.mips[0]), &copy, false).is_err());
-    }
-
-    #[test]
-    fn static_copy_uploads_only_lod0_but_validates_entire_retained_chain() {
-        let metadata = info();
-        let mut levels: Vec<_> = metadata
-            .mip_extents
-            .iter()
-            .map(|&[width, height]| MaterialLevel {
-                width,
-                height,
-                bytes: vec![37; (width * height * 4) as usize],
-            })
-            .collect();
-        let mip_zero = levels.remove(0);
-        let source = material_level(&mip_zero);
-        let mut copy = SourceCopy {
-            texels: TexelLayout::Rgba8,
-            info: metadata,
-            additional_mips: levels,
-        };
-        assert_eq!(source_bytes(source, &copy, false).unwrap(), 168);
-        assert_eq!(source_upload_bytes(source, &copy, false).unwrap(), 128);
-        assert_eq!(copy_bytes(&copy).unwrap(), 100);
-        assert_eq!(copy.info.mip_extents, [[8, 4], [4, 2], [2, 1]]);
-        assert_eq!(copy.additional_mips.len(), 2, "CPU ownership is unchanged");
-        // Full-mip authored material policy stays intact, independently of COPY.
-        assert_eq!(
-            mip_chain_bytes(
-                &copy.info,
-                std::iter::once(source).chain(copy.additional_mips.iter().map(material_level)),
-                TexelLayout::Rgba8,
-                false,
-                false,
-            )
-            .unwrap(),
-            168
-        );
-        copy.additional_mips[1].bytes.pop();
-        assert!(
-            source_upload_bytes(source, &copy, false).is_err(),
-            "unused GPU mip is still validated"
-        );
-        copy.additional_mips[1].bytes.push(37);
-        copy.info.logical[0] = 9;
-        assert!(
-            source_upload_bytes(source, &copy, false).is_err(),
-            "logical bounds unchanged"
-        );
+        assert!(source_upload_bytes(material_level(&texture.mips[0]), &copy, false).is_err());
     }
 
     #[test]
@@ -2694,7 +2541,6 @@ pub(super) mod tests {
             },
             output_extent: [7, 3],
             output_scale: None,
-            source_copy: None,
         }
     }
 
@@ -2977,7 +2823,6 @@ pub(super) mod tests {
 
     #[test]
     fn source_metadata_and_authored_effect_share_exactly_one_initial_copy() {
-        let mut pass = ready();
         let mut metadata = info();
         metadata.mip_extents = vec![[8, 4]];
         let mut image = SceneImage {
@@ -2991,8 +2836,7 @@ pub(super) mod tests {
                 },
                 copy: SourceCopy {
                     texels: TexelLayout::Rgba8,
-                    info: metadata.clone(),
-                    additional_mips: Vec::new(),
+                    info: metadata,
                 },
             },
             origin: [0.; 3],
@@ -3009,22 +2853,9 @@ pub(super) mod tests {
             mesh: None,
         };
         assert!(initial_copy(&image).unwrap().is_some());
-        pass.source_copy = Some(SourceCopy {
-            texels: TexelLayout::Rgba8,
-            info: metadata,
-            additional_mips: Vec::new(),
-        });
         image
             .effects
-            .push(ImageEffect::AuthoredPass(Box::new(pass)));
-        assert!(
-            initial_copy(&image).is_err(),
-            "two source copies would crop twice"
-        );
-        let ImageEffect::AuthoredPass(pass) = &mut image.effects[0] else {
-            unreachable!()
-        };
-        pass.source_copy = None;
+            .push(ImageEffect::AuthoredPass(Box::new(ready())));
         assert!(initial_copy(&image).unwrap().is_some());
         image.effects.insert(
             0,
@@ -3044,18 +2875,12 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn mixed_order_does_not_admit_raw_crop_or_later_source_resets() {
-        let mut pass = ready();
-        pass.source_copy = Some(SourceCopy {
-            texels: TexelLayout::Rgba8,
-            info: info(),
-            additional_mips: Vec::new(),
-        });
-        let mut image = SceneImage {
+    fn raw_canvas_enters_its_effects_without_a_copy() {
+        let image = SceneImage {
             pivot: [0.; 2],
             initially_visible: true,
             source: ImageSource::Raw(wlr_content::RawImageSource::new(
-                wlr_content::RawImage::Static(DecodedImage {
+                wlr_content::RawImage::Static(wlr_content::DecodedImage {
                     width: 7,
                     height: 3,
                     rgba: vec![0; 7 * 3 * 4],
@@ -3071,52 +2896,33 @@ pub(super) mod tests {
             color: [1.; 4],
             blend_mode: wlr_content::BlendMode::Opaque,
             color_blend_mode: None,
-            effects: vec![ImageEffect::AuthoredPass(Box::new(pass))],
+            effects: vec![ImageEffect::AuthoredPass(Box::new(ready()))],
             puppet: None,
             mesh: None,
         };
-        assert!(
-            initial_copy(&image).is_err(),
-            "Raw canvas must never be cropped/reset"
-        );
-        let ImageEffect::AuthoredPass(pass) = &mut image.effects[0] else {
-            unreachable!()
-        };
-        pass.source_copy = None;
         assert!(initial_copy(&image).unwrap().is_none());
-        let mut later = ready();
-        later.source_copy = Some(SourceCopy {
-            texels: TexelLayout::Rgba8,
-            info: info(),
-            additional_mips: Vec::new(),
-        });
-        image
-            .effects
-            .push(ImageEffect::AuthoredPass(Box::new(later)));
-        assert!(
-            initial_copy(&image).is_err(),
-            "later source metadata remains a reset"
-        );
     }
 
     #[test]
     fn enabled_and_disabled_tint_preserve_one_hoisted_initial_copy() {
-        let mut pass = ready();
-        pass.source_copy = Some(SourceCopy {
-            texels: TexelLayout::Rgba8,
-            info: info(),
-            additional_mips: Vec::new(),
-        });
+        let mut metadata = info();
+        metadata.mip_extents = vec![[8, 4]];
         let mut image = SceneImage {
             pivot: [0.; 2],
             initially_visible: true,
             parallax_depth: [0.; 2],
             perspective: false,
-            source: ImageSource::Texture(DecodedImage {
-                width: 8,
-                height: 4,
-                rgba: vec![0; 128],
-            }),
+            source: ImageSource::TextureWithInfo {
+                image: MaterialLevel {
+                    width: 8,
+                    height: 4,
+                    bytes: vec![0; 128],
+                },
+                copy: SourceCopy {
+                    texels: TexelLayout::Rgba8,
+                    info: metadata,
+                },
+            },
             origin: [0.; 3],
             size: [7., 3.],
             scale: [1.; 3],
@@ -3133,7 +2939,7 @@ pub(super) mod tests {
                     enabled: false,
                     blend_mode: 0,
                 }),
-                ImageEffect::AuthoredPass(Box::new(pass)),
+                ImageEffect::AuthoredPass(Box::new(ready())),
             ],
             puppet: None,
             mesh: None,
@@ -3219,7 +3025,6 @@ pub(super) mod tests {
                 copy: SourceCopy {
                     texels: TexelLayout::Rgba8,
                     info: metadata,
-                    additional_mips: Vec::new(),
                 },
             },
             origin: [0.; 3],

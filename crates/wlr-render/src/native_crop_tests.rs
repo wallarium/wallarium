@@ -68,7 +68,6 @@ fn source(storage: [u32; 2]) -> ImageSource {
         copy: SourceCopy {
             texels: wlr_content::TexelLayout::Rgba8,
             info: info(storage),
-            additional_mips: Vec::new(),
         },
     }
 }
@@ -194,15 +193,15 @@ fn native_source_copy_reserves_logical_target_and_rejects_invalid_metadata_befor
         unreachable!()
     };
     assert_eq!(
-        authored::source_bytes(authored::material_level(image), copy, false).unwrap(),
+        authored::source_upload_bytes(authored::material_level(image), copy, false).unwrap(),
         11 * 9 * 4
     );
     assert_eq!(authored::copy_bytes(copy).unwrap(), 7 * 5 * 4 + 16);
     copy.info.logical = [12, 5];
-    assert!(authored::source_bytes(authored::material_level(image), copy, false).is_err());
+    assert!(authored::source_upload_bytes(authored::material_level(image), copy, false).is_err());
     copy.info.logical = LOGICAL;
     image.bytes.pop();
-    assert!(authored::source_bytes(authored::material_level(image), copy, false).is_err());
+    assert!(authored::source_upload_bytes(authored::material_level(image), copy, false).is_err());
 }
 
 #[test]

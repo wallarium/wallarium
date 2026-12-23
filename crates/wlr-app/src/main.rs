@@ -1482,17 +1482,20 @@ fn run_wallpaper_group(
             .context("scene script factory missing")?;
         factory.restore(&mut scene)?;
         let mut live = factory.lease_live()?;
-        if let Some(lease) = &mut live {
-            lease.get().prepare_scene(&mut scene);
-        }
         let size = size.unwrap_or([scene.width, scene.height]);
         let capture_bytes = wlr_render::SceneRenderer::capture_gpu_bytes(size);
-        let mut renderer = wlr_render::SceneRenderer::new_with_reserved(
-            &gpu,
-            &scene,
-            wgpu::TextureFormat::Rgba8Unorm,
-            capture_bytes,
-        )?;
+        let new_renderer = |scene: &wlr_content::Scene| {
+            wlr_render::SceneRenderer::new_with_reserved(
+                &gpu,
+                scene,
+                wgpu::TextureFormat::Rgba8Unorm,
+                capture_bytes,
+            )
+        };
+        let mut renderer = match &mut live {
+            Some(lease) => lease.get().prepare_scene(&mut scene, new_renderer),
+            None => new_renderer(&scene),
+        }?;
         renderer.set_placement(placement);
         let mut videos = scene_video::SceneVideos::open(
             &scene,
