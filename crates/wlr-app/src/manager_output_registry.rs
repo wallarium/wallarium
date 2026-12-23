@@ -422,25 +422,28 @@ impl super::Server {
         !self.output_source.usable()
     }
 
-    /// A command wants wallpapers shown. After the session ended the next one
-    /// often takes the same display name, so the command connects again; the
-    /// display is then as good as at the manager's start, for this change and
-    /// for every launch that waited.
-    ///
-    /// # Errors
-    /// The session is over and no display answers under its name.
-    pub(crate) fn reach_display(&mut self) -> Result<(), wlr_platform::OutputsError> {
-        if !self.output_source.session_over() {
-            return Ok(());
+    /// The command being accepted owes its changes. After the session ended
+    /// the next one often takes the same display name, so the command
+    /// connects again; the display is then as good as at the manager's start,
+    /// for these changes and for every launch that waited. If none answers,
+    /// the changes end `failed` at once: their assignments stay desired and
+    /// their launches wait.
+    pub(crate) fn reach_display(&mut self) {
+        if !self.output_source.session_over() || !self.rejections.waiting() {
+            return;
         }
-        self.output_source.connect(&self.waker)?;
+        if let Err(error) = self.output_source.connect(&self.waker) {
+            self.fail_waiting_transactions(&format!(
+                "the desktop session ended and no other display answers: {error}"
+            ));
+            return;
+        }
         eprintln!("manager: a display answers again after the session ended");
         // It followed the ended session too; the other sources connect again
         // by themselves.
         if let Err(error) = self.signals.restart_idle(&self.waker) {
             eprintln!("manager: restarting the idle source: {error:#}");
         }
-        Ok(())
     }
 
     /// The `list-outputs` lister of `serve`: every answer also reaches the

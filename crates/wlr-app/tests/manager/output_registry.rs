@@ -53,29 +53,43 @@ pub(in crate::manager_runtime) mod played {
         server.poll_outputs().unwrap();
     }
 
-    /// [`report`], left to the next poll of the manager; `read` runs then.
+    /// A watch that calls `read` each time the manager looks at it.
+    struct Noticed<F>(Played, std::sync::Mutex<F>);
+
+    impl<F: FnMut() + Send> LiveOutputs for Noticed<F> {
+        fn snapshot(&self) -> OutputsSnapshot {
+            (self.1.lock().unwrap())();
+            self.0.snapshot()
+        }
+    }
+
+    /// [`report`], left to the next poll of the manager.
     pub(in crate::manager_runtime) fn report_later(
         server: &mut Server,
         outputs: WatchedOutputs,
-        read: impl Fn() + Send + 'static,
+        read: impl FnMut() + Send + 'static,
     ) {
-        struct Noticed<F>(Played, F);
-        impl<F: Fn() + Send> LiveOutputs for Noticed<F> {
-            fn snapshot(&self) -> OutputsSnapshot {
-                self.1();
-                self.0.snapshot()
-            }
-        }
         let watched = server.output_source.watched.as_mut().unwrap();
         let revision = watched.revision + 1;
         let latest = Played(OutputsSnapshot { revision, outputs });
-        watched.live = Box::new(Noticed(latest, read));
+        watched.live = Box::new(Noticed(latest, read.into()));
     }
 
     /// A display answers under the name in the environment from now on: a new
     /// watch of it starts with `first`.
     pub(in crate::manager_runtime) fn display_answers(server: &mut Server, first: OutputsSnapshot) {
         server.output_source.connect = Box::new(move |_| Ok(Box::new(Played(first.clone()))));
+    }
+
+    /// [`display_answers`] with a watch that calls `read` when looked at.
+    pub(in crate::manager_runtime) fn display_answers_noticed(
+        server: &mut Server,
+        read: impl Fn() + Clone + Send + 'static,
+    ) {
+        server.output_source.connect = Box::new(move |_| {
+            let nothing = Played(OutputsSnapshot::default());
+            Ok(Box::new(Noticed(nothing, read.clone().into())))
+        });
     }
 
     /// Nobody listens under the display's name from now on.

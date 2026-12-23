@@ -6,7 +6,7 @@
 use super::*;
 use group_runtime::transitions::seam;
 use output_registry::server_tests::played::{
-    display_answers, no_display, report as watch, report_later,
+    display_answers, display_answers_noticed, no_display, report as watch, report_later,
 };
 use wlr_control::protocol::{Event, ProblemCode, Stage as WireStage, TransactionPhase};
 use wlr_platform::{OutputsSnapshot, WatchedOutputs};
@@ -177,29 +177,38 @@ fn start_while_the_compositor_is_away_waits_for_it() {
     assert_eq!(starts(server, due), ["A"]);
 }
 
-/// The loop learns of the new compositor before it looks for launches: the
-/// pass that the watch wakes starts them, no later one has to.
-#[test]
-fn the_pass_that_sees_the_compositor_starts_what_waited() {
-    let mut fixture = desk();
-    let server = &mut fixture.server;
-    compositor_gone(server);
-    start(server, "A").unwrap();
-    assert!(starts(server, Instant::now()).is_empty());
-
-    // The loop ends after the pass in which it reads the watch.
-    let stop = wlr_platform::StopToken::default();
-    let seen = stop.clone();
-    report_later(server, WatchedOutputs::Connected(Vec::new()), move || {
-        seen.stop();
-    });
-    let (_sender, requests) = std::sync::mpsc::sync_channel(1);
+/// Queues `request` as a client does and runs the manager loop until the
+/// watch asks `stop` to end it.
+fn run_loop(server: &mut Server, request: Request, stop: &wlr_platform::StopToken) {
+    let (queue, requests) = std::sync::mpsc::sync_channel(1);
     let receiver = ControlReceiver {
         receiver: requests,
         max_wait: ControlQueue::MANAGER.max_wait,
         waker: server.waker.clone(),
         clock: server.latency.clock.clone(),
     };
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let client = thread::spawn(move || {
+        let mut reader = FrameReader::new(peer);
+        while let Some(frame) = reader.read::<ServerFrame>().unwrap() {
+            if let ServerFrame::Offer { id, offer } = frame {
+                let token = offer.token;
+                write_frame(reader.get_mut(), &ClientFrame::Accept { id, token }).unwrap();
+            }
+        }
+    });
+    let incoming = control::Incoming::Request {
+        id: 1,
+        request,
+        real_since: Instant::now(),
+    };
+    let since = server.latency.clock.now();
+    let queued = Queued {
+        stream,
+        since,
+        incoming,
+    };
+    assert!(queue.send(queued).is_ok());
     let mut inputs = event_loop::LoopInputs {
         receiver: &receiver,
         signals: None,
@@ -209,9 +218,37 @@ fn the_pass_that_sees_the_compositor_starts_what_waited() {
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(server)));
     let mut publisher = control::Publisher::new(hub);
     let passes = std::sync::atomic::AtomicU64::new(0);
-    event_loop::run(server, &mut inputs, &mut publisher, &stop, &passes).unwrap();
-    assert_eq!(passes.into_inner(), 1);
-    assert_eq!(seam::separate_starts().len(), 1);
+    event_loop::run(server, &mut inputs, &mut publisher, stop, &passes).unwrap();
+    client.join().unwrap();
+}
+
+/// The session ended and the next one answers, but the manager has not read
+/// the end when the command comes: the command belongs to the next session.
+#[test]
+fn a_command_does_not_overtake_the_end_of_the_session() {
+    let mut fixture = desk_of(&["A", "B"]);
+    let server = &mut fixture.server;
+    let stop = wlr_platform::StopToken::default();
+    // The first pass reads the end. The loop ends at the next look at either
+    // watch, that of the next session or, if the command came first, the old.
+    let (seen, mut looks) = (stop.clone(), 0);
+    report_later(server, WatchedOutputs::SessionOver, move || {
+        looks += 1;
+        if looks == 2 {
+            seen.stop();
+        }
+    });
+    let seen = stop.clone();
+    display_answers_noticed(server, move || seen.stop());
+    let request = Request::Start {
+        outputs: outputs(Some("A")),
+    };
+    run_loop(server, request, &stop);
+    assert_eq!(failures(server), []);
+    assert!(server.rejections.owes("A"));
+    assert!(!server.launches_wait_for_display());
+    let started = seam::separate_starts().into_iter().map(|(name, _)| name);
+    assert_eq!(started.collect::<Vec<_>>(), ["A"]);
 }
 
 /// The service outlived its session: nothing returns by itself. A command of

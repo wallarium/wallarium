@@ -258,13 +258,35 @@ fn b_with_another_wallpaper_leaves_the_shared_process_and_a_is_not_restarted() {
 #[test]
 fn an_output_leaving_the_shared_process_waits_for_a_display() {
     use wlr_platform::WatchedOutputs;
+    leaves_without_a_display(WatchedOutputs::CompositorLost, |server| {
+        crate::manager_runtime::output_registry::server_tests::played::report(
+            server,
+            WatchedOutputs::Connected(Vec::new()),
+        );
+    });
+}
+
+/// After the end of the session the launch waits for the next command.
+#[test]
+fn an_output_leaving_the_shared_process_after_the_session_waits_for_a_command() {
+    use crate::manager_runtime::output_registry::server_tests::played::display_answers;
+    use wlr_platform::{OutputsSnapshot, WatchedOutputs};
+    leaves_without_a_display(WatchedOutputs::SessionOver, |server| {
+        display_answers(server, OutputsSnapshot::default());
+        server.owe_transactions(&["B".to_owned()].into());
+        server.reach_display();
+    });
+}
+
+/// B leaves "desk" while the display is `gone`; `back` brings one.
+fn leaves_without_a_display(gone: wlr_platform::WatchedOutputs, back: impl FnOnce(&mut Server)) {
     let report = crate::manager_runtime::output_registry::server_tests::played::report;
 
     let mut fixture = running();
     let mut next = fixture.base.assignment("B");
     next.fps = 24;
     let _peer = hand_in(&mut fixture, "B");
-    report(&mut fixture.base.server, WatchedOutputs::CompositorLost);
+    report(&mut fixture.base.server, gone);
     let target = TopologyPlan {
         processes: vec![
             shared("desk", &["A"]),
@@ -287,7 +309,7 @@ fn an_output_leaving_the_shared_process_waits_for_a_display() {
     server.launch_owed(false).unwrap();
     assert!(server.launch_owed_for("B"));
 
-    report(server, WatchedOutputs::Connected(Vec::new()));
+    back(server);
     server.launch_owed(false).unwrap();
     assert!(server.candidates.contains_key("B"));
     assert!(!server.launch_owed_for("B"));

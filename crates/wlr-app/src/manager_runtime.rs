@@ -4651,6 +4651,7 @@ impl Server {
             // End any superseded change before owing the new revision for
             // each output (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&touched);
+            self.reach_display();
             let mut revoked = Vec::new();
             if activation == Some(Activation::Apply) {
                 for name in touched {

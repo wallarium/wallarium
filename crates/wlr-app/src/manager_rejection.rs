@@ -281,6 +281,11 @@ impl Rejections {
         self.owed.get(output).map(|debt| debt.revision)
     }
 
+    /// Some accepted change waits to be shown.
+    pub(super) fn waiting(&self) -> bool {
+        !self.owed.is_empty()
+    }
+
     pub(super) fn cleanup_deadline(&self) -> Option<Instant> {
         self.owed
             .values()
@@ -644,22 +649,9 @@ impl Server {
 
     /// The accepted command wants the `touched` outputs shown: each owes
     /// one terminal `transaction` event for the current (accepted) revision,
-    /// whatever process shows it. Without a display to show it on, the change
-    /// ends at once; its assignment stays desired and its launch waits.
+    /// whatever process shows it. After saving the intent, end any older
+    /// debt before recording the new one.
     pub(super) fn owe_transactions(&mut self, touched: &BTreeSet<String>) {
-        self.record_transactions(touched);
-        if !touched.is_empty()
-            && let Err(error) = self.reach_display()
-        {
-            self.fail_waiting_transactions(&format!(
-                "the desktop session ended and no other display answers: {error}"
-            ));
-        }
-    }
-
-    /// After saving the intent, ends any older debt before recording the new
-    /// one.
-    fn record_transactions(&mut self, touched: &BTreeSet<String>) {
         for name in touched {
             self.launch_budgets.remove(name);
             self.supersede_transaction(name);
@@ -757,7 +749,7 @@ impl Server {
     }
 
     pub(super) fn fail_blocked_wallpaper_outputs(&mut self, blocked: &BTreeSet<String>) {
-        self.record_transactions(blocked);
+        self.owe_transactions(blocked);
         for name in blocked {
             self.fail_recovery_blocked_launch(&Launch::Output(name.clone()));
         }
