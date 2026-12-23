@@ -86,6 +86,9 @@ struct State {
     next_frame: Option<u64>,
     running: bool,
     underruns: u64,
+    /// Ran dry; plays again with the next consumption that finds enough.
+    starved: bool,
+    reopened: u32,
 }
 
 /// A bounded queue the test drains; clones share it.
@@ -120,7 +123,9 @@ impl TestOutput {
     fn snapshot(&self) -> PlaybackSnapshot {
         let state = self.state();
         PlaybackSnapshot {
-            state: if state.running {
+            state: if state.running && state.starved {
+                PlaybackState::Underrun
+            } else if state.running {
                 PlaybackState::Playing
             } else {
                 PlaybackState::Ready
@@ -137,6 +142,19 @@ impl TestOutput {
             ..PlaybackSnapshot::default()
         }
     }
+    /// A new stream on the same server, as after a recovery.
+    pub(crate) fn reopen(&self) {
+        let mut state = self.state();
+        *state = State {
+            capacity: state.capacity,
+            reopened: state.reopened + 1,
+            ..State::default()
+        };
+    }
+    /// Streams opened so far.
+    pub(crate) fn opened(&self) -> u32 {
+        self.state().reopened + 1
+    }
     /// Frames accepted and not yet consumed.
     pub(crate) fn queued(&self) -> u64 {
         self.state().queued
@@ -152,8 +170,10 @@ impl TestOutput {
         let mut state = self.state();
         if state.queued < frames {
             state.underruns += 1;
+            state.starved = true;
             return false;
         }
+        state.starved = false;
         state.queued -= frames;
         state.consumed += frames;
         true
