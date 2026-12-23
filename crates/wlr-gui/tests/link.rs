@@ -54,7 +54,7 @@ fn serve(listener: UnixListener, stop: mpsc::Receiver<()>) {
                 write_frame(
                     &mut writer,
                     &ServerFrame::Hello(ServerHello {
-                        protocol: wlr_control::protocol::PROTOCOL_VERSION,
+                        contract: wlr_control::protocol::Contract::PROTOCOL,
                         server: "scripted/1".into(),
                         capabilities: REQUIRED_CAPABILITIES.to_vec(),
                     }),
@@ -65,7 +65,7 @@ fn serve(listener: UnixListener, stop: mpsc::Receiver<()>) {
                     continue;
                 };
                 let frame = match request {
-                    Request::Subscribe {} => {
+                    Request::Subscribe { .. } => {
                         write_frame(
                             &mut writer,
                             &ServerFrame::Event(Event::Snapshot {
@@ -230,7 +230,7 @@ fn an_undecodable_handshake_reads_as_a_manager_of_another_version() {
 
 #[test]
 fn hello_without_a_required_capability_never_goes_online() {
-    use wlr_control::protocol::{ErrorCode, PROTOCOL_VERSION};
+    use wlr_control::protocol::ErrorCode;
     use wlr_gui::link::Offline;
 
     let socket = std::env::temp_dir().join(format!(
@@ -248,7 +248,7 @@ fn hello_without_a_required_capability_never_goes_online() {
         write_frame(
             &mut stream,
             &ServerFrame::Hello(ServerHello {
-                protocol: PROTOCOL_VERSION,
+                contract: wlr_control::protocol::Contract::PROTOCOL,
                 server: "incomplete/2".into(),
                 capabilities: REQUIRED_CAPABILITIES
                     .into_iter()

@@ -26,8 +26,8 @@ use slint::{
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
-        Assignment, ClientFrame, Event, Inspect, Offer, OutputInfo, OutputStatus, PROTOCOL_VERSION,
-        PropertyOutcome, PropertyValue, Reply, Request, ServerFrame, ServerHello, Stage, Status,
+        Assignment, ClientFrame, Event, Inspect, Offer, OutputInfo, OutputStatus, PropertyOutcome,
+        PropertyValue, Reply, Request, ServerFrame, ServerHello, Stage, Status,
     },
 };
 use wlr_gui::{
@@ -114,7 +114,7 @@ fn serve(stream: UnixStream, manager: &Mutex<Manager>) -> Option<()> {
     let mut reader = FrameReader::new(stream);
     reader.read::<ClientFrame>().ok()??;
     let hello = ServerHello {
-        protocol: PROTOCOL_VERSION,
+        contract: wlr_control::protocol::Contract::PROTOCOL,
         server: "scripted/1".into(),
         capabilities: REQUIRED_CAPABILITIES.to_vec(),
     };
@@ -135,7 +135,7 @@ fn serve(stream: UnixStream, manager: &Mutex<Manager>) -> Option<()> {
     }
     let mut manager = manager.lock().expect("the manager");
     let reply = match &request {
-        Request::Subscribe {} => {
+        Request::Subscribe { .. } => {
             let snapshot = Event::Snapshot {
                 seq: 1,
                 status: manager.status(),

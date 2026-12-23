@@ -436,7 +436,7 @@ fn reprepare_commit_and_preset_selection_go_through_the_apply_transaction() {
     let mut events = Raw::hello(&harness.socket);
     events.send(&ClientFrame::Request {
         id: 1,
-        request: Request::Subscribe {},
+        request: Request::Subscribe { pictures: false },
     });
     assert!(matches!(
         events.frame(),
@@ -792,6 +792,7 @@ fn previews_of_one_output_coalesce_until_another_command_seals_them() {
                     stream: ordinary,
                     since: Instant::now(),
                     incoming: control::Incoming::Request {
+                        contract: wlr_control::protocol::Contract::PROTOCOL,
                         id: 5,
                         real_since: Instant::now(),
                         request: Request::RevertPreview {

@@ -32,9 +32,9 @@ use wlr_control::protocol;
 use super::super::properties::PropertyPreview;
 use super::super::rejection::process_changes;
 use super::{
-    ApplyOrigin, ControlConn, ControlSender, ErrorCode, Event, Incoming, ManagerCommand, Queued,
-    Refusal, Reply, ReplyKind, Request, Server, WIRE_VERSION, WRITE_WAIT, refuse_busy, write_error,
-    write_reply,
+    ApplyOrigin, ControlConn, ControlSender, ErrorCode, Event, Incoming, ManagerCommand, Peer,
+    Queued, Refusal, Reply, ReplyKind, Request, Server, WIRE_VERSION, WRITE_WAIT, refuse_busy,
+    write_error, write_reply,
 };
 use crate::config::{self, Assignment};
 
@@ -54,7 +54,11 @@ impl ControlConn<'_> {
         revisions: BTreeMap<String, u64>,
     ) -> Result<()> {
         let (stream, id) = self.peer()?;
-        write_reply(stream, id, Reply::Property { outcome, revisions })
+        write_reply(
+            Peer::release(stream),
+            id,
+            Reply::Property { outcome, revisions },
+        )
     }
 }
 
@@ -536,7 +540,7 @@ impl Server {
         if stream.set_write_timeout(Some(WRITE_WAIT)).is_err() {
             return;
         }
-        let mut conn = ControlConn::with_kind(&stream, id, ReplyKind::Property);
+        let mut conn = ControlConn::with_kind(Peer::release(&stream), id, ReplyKind::Property);
         let request = Request::SetProperty {
             outputs,
             values,
@@ -866,7 +870,7 @@ impl Previews {
             let replaced_id = std::mem::replace(&mut pending.id, id);
             drop(state);
             let _ = write_reply(
-                &replaced,
+                Peer::release(&replaced),
                 replaced_id,
                 Reply::Property {
                     outcome: protocol::PropertyOutcome::Superseded,
@@ -880,7 +884,7 @@ impl Previews {
             Err(error) => {
                 drop(state);
                 write_error(
-                    &stream,
+                    Peer::release(&stream),
                     Some(id),
                     protocol::ErrorBody::new(ErrorCode::Internal, format!("socket clone: {error}")),
                 );
@@ -899,7 +903,11 @@ impl Previews {
         };
         if queue.try_send(queued).is_err() {
             drop(state);
-            refuse_busy(&stream, id, "manager busy: control queue is full");
+            refuse_busy(
+                Peer::release(&stream),
+                id,
+                "manager busy: control queue is full",
+            );
             return;
         }
         // Dispatch takes the same lock before looking up the marker's ticket.

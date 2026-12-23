@@ -42,6 +42,8 @@ pub enum Capability {
     /// Every accepted change ends in one terminal `transaction` event;
     /// `failed` carries `code`, `committed` carries `applied`.
     TransactionTerminal,
+    /// `pictures` in `subscribe`: `wallpaper-shown` events.
+    Pictures,
 }
 
 closed_code_enum!(Capability {
@@ -61,6 +63,7 @@ closed_code_enum!(Capability {
     Fit => "fit",
     AssignmentPrecondition => "assignment-precondition",
     TransactionTerminal => "transaction-terminal",
+    Pictures => "pictures",
 });
 
 impl Capability {

@@ -23,6 +23,7 @@ pub mod errors;
 pub mod fit;
 pub mod frames;
 pub mod grid;
+pub mod headless;
 pub mod i18n;
 pub mod inflight;
 pub mod instance;
@@ -36,6 +37,7 @@ pub mod multi_knob;
 #[cfg(target_os = "linux")]
 pub mod niri;
 pub mod onboarding;
+pub mod outcome;
 pub mod paths;
 pub mod plasma;
 pub mod playback;

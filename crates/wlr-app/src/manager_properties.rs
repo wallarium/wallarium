@@ -20,7 +20,7 @@ use wlr_content::{
 };
 
 /// Bound on the worker command send; the worker applies it at its next frame.
-const PROPERTY_SEND: Duration = Duration::from_millis(100);
+pub(super) const PROPERTY_SEND: Duration = Duration::from_millis(100);
 static PROPERTY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Values sent to workers remembered for their `property-applied` event.

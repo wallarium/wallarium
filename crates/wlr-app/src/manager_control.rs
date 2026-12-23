@@ -38,9 +38,10 @@ use serde_json::{Value, json};
 use wlr_control::{
     framing::{self, FrameError, FrameReader},
     protocol::{
-        self, Capability, ClientFrame, ClientHello, ErrorBody, ErrorCode, Event, OutputInfo,
-        PROTOCOL_VERSION, ProblemCode, ProtocolRange, Reply, Request, ServerFrame, ServerHello,
-        Status,
+        self, CORE_VERSION, Capability, ClientFrame, ClientHello, Contract, ErrorBody, ErrorCode,
+        Event, OutputInfo, PROTOCOL_VERSION, ProblemCode, ProtocolRange, Reply, Request,
+        ServerFrame, ServerHello, Status,
+        core::{CoreClientFrame, CoreEvent, CoreFrame, CoreState},
     },
 };
 
@@ -84,6 +85,12 @@ const CAPABILITIES: [Capability; 15] = [
     // Sound belongs to the wallpaper (decision `audio/sound-belongs-to-wallpaper`).
     Capability::WallpaperAudio,
 ];
+/// What a connection over the core can do beyond `pause` and `resume`.
+const CORE_CAPABILITIES: [Capability; 3] = [
+    Capability::Subscribe,
+    Capability::Pictures,
+    Capability::WallpaperAudio,
+];
 
 /// Concurrent connections whose hello or request is being read.
 /// Beyond it a connection is closed unread so the client can retry.
@@ -113,8 +120,6 @@ const INSPECT_WAIT: Duration = Duration::from_secs(10);
 pub(super) const DIAGNOSTICS_REFRESH: Duration = Duration::from_secs(1);
 /// Diagnostics are dropped from a snapshot whose JSON would exceed this.
 const SNAPSHOT_BYTES: usize = 768 * 1024;
-/// How often an idle subscriber checks for a closed peer and shutdown.
-const SUBSCRIBER_IDLE: Duration = Duration::from_millis(250);
 /// Minimum time subscription writers get after the final events are queued,
 /// even when the worker shutdown used up `SHUTDOWN_GRACE`.
 pub(super) const SHUTDOWN_SUBSCRIPTION_DRAIN: Duration = Duration::from_millis(500);
@@ -240,6 +245,39 @@ impl ReplyKind {
     }
 }
 
+/// The other end of a connection and what it speaks: every frame is written
+/// through it, so that a program outside this release is told only what the
+/// core promises.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Peer<'a> {
+    stream: &'a UnixStream,
+    contract: Contract,
+}
+
+impl<'a> Peer<'a> {
+    pub(super) fn new(stream: &'a UnixStream, contract: Contract) -> Self {
+        Self { stream, contract }
+    }
+
+    /// A program of this release.
+    pub(super) fn release(stream: &'a UnixStream) -> Self {
+        Self::new(stream, Contract::PROTOCOL)
+    }
+
+    fn encode(self, frame: &ServerFrame) -> Result<Vec<u8>> {
+        Ok(match self.contract {
+            Contract::Protocol(_) => framing::encode_frame(frame)?,
+            Contract::Core(_) => {
+                let frame = anyhow::Context::context(
+                    CoreFrame::of(frame),
+                    "the core of the protocol has no such frame",
+                )?;
+                framing::encode_frame(&frame)?
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Exchange {
     id: u64,
@@ -248,7 +286,7 @@ struct Exchange {
 
 /// A queued command's exchange over the control protocol, or an in-process command with no peer.
 pub(super) struct ControlConn<'a> {
-    exchange: Option<(&'a UnixStream, Exchange)>,
+    exchange: Option<(Peer<'a>, Exchange)>,
     accepted_offer: Option<u64>,
     /// Enabled outputs a `set-wallpaper-audio` change applies to.
     wallpaper_outputs: Vec<String>,
@@ -257,9 +295,9 @@ pub(super) struct ControlConn<'a> {
 }
 
 impl<'a> ControlConn<'a> {
-    fn with_kind(stream: &'a UnixStream, id: u64, kind: ReplyKind) -> Self {
+    fn with_kind(peer: Peer<'a>, id: u64, kind: ReplyKind) -> Self {
         Self {
-            exchange: Some((stream, Exchange { id, kind })),
+            exchange: Some((peer, Exchange { id, kind })),
             accepted_offer: None,
             wallpaper_outputs: Vec::new(),
             deferred_property_revisions: None,
@@ -270,7 +308,7 @@ impl<'a> ControlConn<'a> {
     /// A connection answering `request` with id `id`.
     #[cfg(test)]
     pub(super) fn for_request(stream: &'a UnixStream, id: u64, request: &Request) -> Self {
-        Self::with_kind(stream, id, ReplyKind::of(request))
+        Self::with_kind(Peer::release(stream), id, ReplyKind::of(request))
     }
 
     /// Startup restore runs the regular command path and accepts its own offers.
@@ -304,7 +342,7 @@ impl<'a> ControlConn<'a> {
     /// The socket and request id, including for peer checks before quiesce.
     pub(super) fn peer(&self) -> Result<(&UnixStream, u64)> {
         self.exchange
-            .map(|(stream, exchange)| (stream, exchange.id))
+            .map(|(peer, exchange)| (peer.stream, exchange.id))
             .ok_or_else(|| anyhow::anyhow!("an internal manager request has no peer"))
     }
 
@@ -339,14 +377,14 @@ impl<'a> ControlConn<'a> {
         stop: &wlr_platform::StopToken,
         exchange_deadline: Option<Instant>,
     ) -> Result<bool> {
-        let Some((stream, exchange)) = self.exchange else {
+        let Some((peer, exchange)) = self.exchange else {
             if let Some(marks) = self.latency_marks {
                 marks.accept(revision);
             }
             return Ok(true);
         };
         write_until(
-            stream,
+            peer,
             &ServerFrame::Offer {
                 id: exchange.id,
                 offer: protocol::Offer {
@@ -359,7 +397,7 @@ impl<'a> ControlConn<'a> {
         .inspect_err(|_| self.record_reply(latency::ReplyDelivery::Lost))?;
         let mut reader = FrameReader::with_limit(
             Deadline::new(
-                stream,
+                peer.stream,
                 exchange_deadline.unwrap_or_else(|| Instant::now() + ACCEPT_WAIT),
                 Some(stop),
             ),
@@ -434,7 +472,7 @@ impl<'a> ControlConn<'a> {
         accepted_revision: u64,
         revisions: BTreeMap<String, u64>,
     ) -> Result<()> {
-        let Some((stream, exchange)) = self.exchange else {
+        let Some((peer, exchange)) = self.exchange else {
             return Ok(());
         };
         let mut status = server.wire_status(&mut WireCache::default());
@@ -465,7 +503,7 @@ impl<'a> ControlConn<'a> {
                 status,
             },
         };
-        write_reply(stream, exchange.id, reply)
+        write_reply(peer, exchange.id, reply)
     }
 
     fn record_reply(&self, delivery: latency::ReplyDelivery) {
@@ -484,14 +522,14 @@ impl<'a> ControlConn<'a> {
         // partially written, so there is no second reply on delivery failure.
         let body = error_body(error, uncertain);
         let code = body.code;
-        if let Some((stream, exchange)) = self.exchange
+        if let Some((peer, exchange)) = self.exchange
             && !error.is::<ReplyWriteFailed>()
         {
             let frame = ServerFrame::Error {
                 id: Some(exchange.id),
                 error: body,
             };
-            let delivery = if write_until(stream, &frame, Instant::now() + wait).is_ok() {
+            let delivery = if write_until(peer, &frame, Instant::now() + wait).is_ok() {
                 latency::ReplyDelivery::Sent
             } else {
                 latency::ReplyDelivery::Lost
@@ -515,17 +553,20 @@ pub(super) fn quiesce_reply(
             error,
         },
     };
-    write_until(stream, &frame, Instant::now() + QUIESCE_REPLY_WAIT)
+    write_until(
+        Peer::release(stream),
+        &frame,
+        Instant::now() + QUIESCE_REPLY_WAIT,
+    )
 }
 
 /// Writes one control frame, with the newline last and a deadline for the entire frame.
-fn write(stream: &UnixStream, frame: &ServerFrame) -> Result<()> {
-    write_until(stream, frame, Instant::now() + WRITE_WAIT)
+fn write(peer: Peer<'_>, frame: &ServerFrame) -> Result<()> {
+    write_until(peer, frame, Instant::now() + WRITE_WAIT)
 }
 
-fn write_until(stream: &UnixStream, frame: &ServerFrame, deadline: Instant) -> Result<()> {
-    let bytes = framing::encode_frame(frame)?;
-    crate::manager::write_bounded(stream, &bytes, deadline)
+fn write_until(peer: Peer<'_>, frame: &ServerFrame, deadline: Instant) -> Result<()> {
+    crate::manager::write_bounded(peer.stream, &peer.encode(frame)?, deadline)
 }
 
 /// Marks the delivery failure of a result produced by an executed command.
@@ -538,37 +579,37 @@ impl fmt::Display for ReplyWriteFailed {
     }
 }
 
-fn write_reply(stream: &UnixStream, id: u64, reply: Reply) -> Result<()> {
+fn write_reply(peer: Peer<'_>, id: u64, reply: Reply) -> Result<()> {
     anyhow::Context::context(
-        write(stream, &ServerFrame::Result { id, reply }),
+        write(peer, &ServerFrame::Result { id, reply }),
         ReplyWriteFailed,
     )
 }
 
-fn write_error(stream: &UnixStream, id: Option<u64>, error: ErrorBody) {
-    let _ = write(stream, &ServerFrame::Error { id, error });
+fn write_error(peer: Peer<'_>, id: Option<u64>, error: ErrorBody) {
+    let _ = write(peer, &ServerFrame::Error { id, error });
 }
 
 /// Non-blocking `busy` for a request that was not executed.
-pub(super) fn refuse_busy(stream: &UnixStream, id: u64, reason: &str) {
-    refuse_now(stream, id, ErrorCode::Busy, reason);
+pub(super) fn refuse_busy(peer: Peer<'_>, id: u64, reason: &str) {
+    refuse_now(peer, id, ErrorCode::Busy, reason);
 }
 
-fn refuse_now(stream: &UnixStream, id: u64, code: ErrorCode, reason: &str) {
+fn refuse_now(peer: Peer<'_>, id: u64, code: ErrorCode, reason: &str) {
     let frame = ServerFrame::Error {
         id: Some(id),
         error: ErrorBody::new(code, reason),
     };
-    if let Ok(bytes) = framing::encode_frame(&frame) {
-        let _ = rustix::net::send(stream, &bytes, crate::control_transport::SEND_NOW);
+    if let Ok(bytes) = peer.encode(&frame) {
+        let _ = rustix::net::send(peer.stream, &bytes, crate::control_transport::SEND_NOW);
     }
 }
 
 /// `terminating` for a queued request dequeued during shutdown.
-pub(super) fn refuse_terminating(stream: &UnixStream, id: u64) {
+pub(super) fn refuse_terminating(peer: Peer<'_>, id: u64) {
     // A queued client with a full receive buffer cannot delay worker reaping.
     refuse_now(
-        stream,
+        peer,
         id,
         ErrorCode::Terminating,
         "manager is terminating; owned work is being retired; mutations refused",
@@ -632,6 +673,8 @@ pub(super) enum Incoming {
     Request {
         id: u64,
         request: Request,
+        /// What the connection speaks.
+        contract: Contract,
         real_since: Instant,
     },
     /// Coalesced `set-property` previews of one output; the queued stream is
@@ -646,10 +689,12 @@ impl Incoming {
     /// Refuses a request that waited too long in the queue.
     pub(super) fn refuse_busy(&self, stream: &UnixStream, reason: &str) {
         match self {
-            Self::Request { id, .. } => refuse_busy(stream, *id, reason),
+            Self::Request { id, contract, .. } => {
+                refuse_busy(Peer::new(stream, *contract), *id, reason);
+            }
             Self::Preview { previews, ticket } => {
                 if let Some(pending) = previews.take(*ticket) {
-                    refuse_busy(&pending.stream, pending.id, reason);
+                    refuse_busy(Peer::release(&pending.stream), pending.id, reason);
                 }
             }
         }
@@ -679,7 +724,12 @@ impl Server {
         let configured = stream.set_read_timeout(Some(WRITE_WAIT)).is_ok()
             && stream.set_write_timeout(Some(WRITE_WAIT)).is_ok();
         match incoming {
-            Incoming::Request { id, request, .. } => {
+            Incoming::Request {
+                id,
+                request,
+                contract,
+                ..
+            } => {
                 let mut trace = latency::Trace::new(id, request.kind(), since, dequeued);
                 if !configured {
                     trace.request_failed(ErrorCode::Internal);
@@ -690,7 +740,11 @@ impl Server {
                 // after shutdown is not part of the request latency.
                 self.latency.executing = Some(trace);
                 let marks = latency::ExchangeMarks::new(self.latency.clock.clone());
-                let mut conn = ControlConn::with_kind(&stream, id, ReplyKind::of(&request));
+                let mut conn = ControlConn::with_kind(
+                    Peer::new(&stream, contract),
+                    id,
+                    ReplyKind::of(&request),
+                );
                 conn.latency_marks = Some(&marks);
                 let refusal_wait = if matches!(request, Request::Quiesce {}) {
                     QUIESCE_REPLY_WAIT
@@ -1550,12 +1604,9 @@ impl Server {
                 } else if state.is_some_and(|state| state.recovery_required.is_some()) {
                     // While the group's own restart is under way the member
                     // has failed, it does not need `recover` (decision `groups/auto-restart-outputs-failed`).
-                    // So does a separate output waiting for its one retry after
-                    // a destructive failure (decision
-                    // `manager/retry-once-after-destructive-retirement`).
-                    if self.group_restart_pending(name)
-                        || self.recovery.retry_after_retirement_pending(name)
-                    {
+                    // So does a separate output whose process the manager
+                    // starts again by itself.
+                    if self.group_restart_pending(name) || self.recovery.retry_pending(name) {
                         protocol::Stage::Failed
                     } else {
                         protocol::Stage::RecoveryRequired
@@ -1736,6 +1787,7 @@ impl Publisher {
         for event in server.events.pending.drain(..) {
             self.hub.emit(event);
         }
+        self.hub.show(server.pictures.shown());
     }
 
     pub(super) fn close(&mut self, server: &mut Server) {
@@ -1823,13 +1875,20 @@ pub(super) struct Hub {
 struct HubState {
     seq: u64,
     latest: Arc<Status>,
+    /// The `wallpaper-shown` event in force for each output.
+    shown: BTreeMap<String, Arc<Event>>,
+    /// Subscriptions that ever asked for pictures.
+    pictures_asked: u64,
     subscribers: Vec<Arc<Subscriber>>,
     closed: bool,
 }
 
 struct Subscriber {
     queue: Mutex<Pending>,
-    ready: Condvar,
+    /// Raised with every queued event and at the close.
+    ready: crate::wake::Waker,
+    /// It asked for `wallpaper-shown`.
+    pictures: bool,
 }
 
 #[derive(Default)]
@@ -1859,6 +1918,8 @@ impl Hub {
             state: Mutex::new(HubState {
                 seq: 1,
                 latest: Arc::new(initial),
+                shown: BTreeMap::new(),
+                pictures_asked: 0,
                 subscribers: Vec::new(),
                 closed: false,
             }),
@@ -1888,7 +1949,7 @@ impl Hub {
         state.seq += 1;
         state.latest = Arc::new(status);
         let (seq, latest) = (state.seq, Arc::clone(&state.latest));
-        Self::deliver(&state, || HubItem::Changed(seq, Arc::clone(&latest)));
+        Self::deliver(&state, |_| Some(HubItem::Changed(seq, Arc::clone(&latest))));
         true
     }
 
@@ -1897,14 +1958,44 @@ impl Hub {
     pub(super) fn emit(&self, event: Event) {
         let state = self.lock();
         let event = Arc::new(event);
-        Self::deliver(&state, || HubItem::Other(Arc::clone(&event)));
+        Self::deliver(&state, |_| Some(HubItem::Other(Arc::clone(&event))));
     }
 
-    fn deliver(state: &HubState, event: impl Fn() -> HubItem) {
+    /// While anybody wants pictures of the wallpapers: how many subscriptions
+    /// have asked for them so far, so that a new one is noticed.
+    pub(super) fn pictures_asked(&self) -> Option<u64> {
+        let state = self.lock();
+        let wanted = state.subscribers.iter().any(|known| known.pictures);
+        wanted.then_some(state.pictures_asked)
+    }
+
+    /// Takes the pictures in force; those that are new go to the subscribers
+    /// that asked for them.
+    pub(super) fn show(&self, shown: BTreeMap<String, Event>) {
+        let mut state = self.lock();
+        state.shown.retain(|output, _| shown.contains_key(output));
+        for (output, event) in shown {
+            if state.shown.get(&output).is_some_and(|old| **old == event) {
+                continue;
+            }
+            let event = Arc::new(event);
+            state.shown.insert(output, Arc::clone(&event));
+            Self::deliver(&state, |subscriber| {
+                subscriber
+                    .pictures
+                    .then(|| HubItem::Other(Arc::clone(&event)))
+            });
+        }
+    }
+
+    fn deliver(state: &HubState, event: impl Fn(&Subscriber) -> Option<HubItem>) {
         if state.closed {
             return;
         }
         for subscriber in &state.subscribers {
+            let Some(event) = event(subscriber) else {
+                continue;
+            };
             let mut pending = subscriber.lock();
             if pending.lagged {
                 // The writer sends a fresh snapshot after `lagged` anyway.
@@ -1912,14 +2003,14 @@ impl Hub {
                 pending.events.clear();
                 pending.lagged = true;
             } else {
-                pending.events.push_back(event());
+                pending.events.push_back(event);
             }
-            subscriber.ready.notify_one();
+            subscriber.ready.wake();
         }
     }
 
     /// Registers a subscriber while the hub is open and has room.
-    fn subscribe(self: &Arc<Self>) -> Result<Subscription, ErrorBody> {
+    pub(super) fn subscribe(self: &Arc<Self>, pictures: bool) -> Result<Subscription, ErrorBody> {
         let mut state = self.lock();
         if state.closed {
             return Err(ErrorBody::new(
@@ -1933,15 +2024,19 @@ impl Hub {
                 "manager busy: subscriber limit reached",
             ));
         }
+        let ready = crate::wake::Waker::new()
+            .map_err(|error| ErrorBody::new(ErrorCode::Internal, error.to_string()))?;
         let subscriber = Arc::new(Subscriber {
             queue: Mutex::new(Pending::default()),
-            ready: Condvar::new(),
+            ready,
+            pictures,
         });
         state.subscribers.push(Arc::clone(&subscriber));
+        state.pictures_asked += u64::from(pictures);
         Ok(Subscription {
             hub: Arc::clone(self),
             subscriber,
-            initial: (state.seq, Arc::clone(&state.latest)),
+            initial: state.current(pictures),
             last_status_seq: state.seq,
         })
     }
@@ -1961,7 +2056,7 @@ impl Hub {
                     .map(|event| HubItem::Other(Arc::clone(event))),
             );
             pending.closed = true;
-            subscriber.ready.notify_one();
+            subscriber.ready.wake();
         }
     }
 
@@ -1996,6 +2091,38 @@ impl Hub {
     }
 }
 
+/// The whole current state for one subscriber.
+struct Current {
+    seq: u64,
+    status: Arc<Status>,
+    /// Its `wallpaper-shown` events; empty unless it asked for them.
+    shown: Vec<Arc<Event>>,
+}
+
+impl HubState {
+    fn current(&self, pictures: bool) -> Current {
+        Current {
+            seq: self.seq,
+            status: Arc::clone(&self.latest),
+            shown: if pictures {
+                self.shown.values().cloned().collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+impl Current {
+    fn events(&self) -> impl Iterator<Item = Event> {
+        std::iter::once(Event::Snapshot {
+            seq: self.seq,
+            status: Status::clone(&self.status),
+        })
+        .chain(self.shown.iter().map(|event| Event::clone(event)))
+    }
+}
+
 impl Subscriber {
     fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
         self.queue
@@ -2004,40 +2131,33 @@ impl Subscriber {
     }
 }
 
-struct Subscription {
+pub(super) struct Subscription {
     hub: Arc<Hub>,
     subscriber: Arc<Subscriber>,
-    initial: (u64, Arc<Status>),
+    initial: Current,
     last_status_seq: u64,
 }
 
 impl Subscription {
-    fn resync(&mut self) -> (u64, Arc<Status>) {
-        let snapshot = self.hub.latest();
-        self.last_status_seq = snapshot.0;
-        snapshot
+    fn resync(&mut self) -> Current {
+        let current = self.hub.lock().current(self.subscriber.pictures);
+        self.last_status_seq = current.seq;
+        current
     }
 
-    fn next(&mut self, wait: Duration) -> Next {
-        let pending = self.subscriber.lock();
-        let (mut pending, _) = self
-            .subscriber
-            .ready
-            .wait_timeout_while(pending, wait, |pending| {
-                if pending.lagged {
-                    return false;
-                }
-                // The lagged snapshot is taken after clearing the queue, so
-                // changes queued in the meantime can already be in the snapshot.
-                while matches!(
-                    pending.events.front(),
-                    Some(HubItem::Changed(seq, _)) if *seq <= self.last_status_seq
-                ) {
-                    let _ = pending.events.pop_front();
-                }
-                !pending.closed && pending.events.is_empty()
-            })
-            .expect("subscriber queue holders never panic while holding the lock");
+    /// The next thing to write, without waiting.
+    fn next(&mut self) -> Next {
+        let mut pending = self.subscriber.lock();
+        // The lagged snapshot is taken after clearing the queue, so changes
+        // queued in the meantime can already be in the snapshot.
+        while !pending.lagged
+            && matches!(
+                pending.events.front(),
+                Some(HubItem::Changed(seq, _)) if *seq <= self.last_status_seq
+            )
+        {
+            let _ = pending.events.pop_front();
+        }
         if pending.lagged {
             pending.lagged = false;
             // A closed queue holds the final shutdown batch after the lag.
@@ -2162,7 +2282,7 @@ impl Front {
             Ok(bytes) => bytes,
             Err(error) => {
                 write_error(
-                    &stream,
+                    Peer::release(&stream),
                     None,
                     ErrorBody::new(ErrorCode::InvalidRequest, bounded(&error)),
                 );
@@ -2171,7 +2291,7 @@ impl Front {
         };
         match serde_json::from_slice::<ClientFrame>(&bytes) {
             Ok(ClientFrame::Hello(hello)) => self.serve(stream, &hello, queue, permit),
-            Ok(_) => refuse_protocol(&stream, "expected hello as the first frame"),
+            Ok(_) => refuse_protocol(Peer::release(&stream), "expected hello as the first frame"),
             Err(error) => {
                 // A JSON object without hello is a protocol refusal. Hello validation
                 // uses the original bytes above so duplicate fields are still visible.
@@ -2181,10 +2301,10 @@ impl Front {
                         .is_some_and(|object| !object.contains_key("hello"))
                 });
                 if missing_hello {
-                    refuse_protocol(&stream, "expected hello as the first frame");
+                    refuse_protocol(Peer::release(&stream), "expected hello as the first frame");
                 } else {
                     write_error(
-                        &stream,
+                        Peer::release(&stream),
                         None,
                         ErrorBody::new(
                             ErrorCode::InvalidRequest,
@@ -2203,19 +2323,25 @@ impl Front {
         queue: &ControlSender,
         permit: Permit,
     ) {
-        if hello.protocol != PROTOCOL_VERSION {
-            refuse_protocol(
-                &stream,
-                format!("protocol {} is not supported", hello.protocol),
-            );
-            return;
-        }
-        let server_hello = ServerHello {
-            protocol: PROTOCOL_VERSION,
-            server: SERVER_NAME.to_owned(),
-            capabilities: CAPABILITIES.to_vec(),
+        let peer = Peer::new(&stream, hello.contract);
+        let capabilities: &[Capability] = match hello.contract {
+            Contract::PROTOCOL => &CAPABILITIES,
+            Contract::CORE => &CORE_CAPABILITIES,
+            other => {
+                let spoken = match other {
+                    Contract::Protocol(_) => PROTOCOL_VERSION,
+                    Contract::Core(_) => CORE_VERSION,
+                };
+                refuse_version(peer, format!("{other} is not supported"), spoken);
+                return;
+            }
         };
-        if write(&stream, &ServerFrame::Hello(server_hello)).is_err() {
+        let server_hello = ServerHello {
+            contract: hello.contract,
+            server: SERVER_NAME.to_owned(),
+            capabilities: capabilities.to_vec(),
+        };
+        if write(peer, &ServerFrame::Hello(server_hello)).is_err() {
             return;
         }
         let read = FrameReader::new(Deadline::new(
@@ -2231,7 +2357,7 @@ impl Front {
             Err(FrameError::TooLarge { limit }) => {
                 let message = format!("request frame exceeds {limit} bytes");
                 write_error(
-                    &stream,
+                    peer,
                     None,
                     ErrorBody::new(ErrorCode::InvalidRequest, message),
                 );
@@ -2240,59 +2366,45 @@ impl Front {
             Err(error) => {
                 let message = format!("no complete request after hello: {error}");
                 write_error(
-                    &stream,
+                    peer,
                     None,
                     ErrorBody::new(ErrorCode::InvalidRequest, message),
                 );
                 return;
             }
         };
-        match serde_json::from_slice::<ClientFrame>(&bytes) {
-            Ok(ClientFrame::Request { id, request }) => {
-                self.route(stream, id, request, queue, permit);
+        let request = if hello.contract == Contract::CORE {
+            CoreClientFrame::parse(&bytes).map(|frame| {
+                let (_, status) = self.hub.latest();
+                (frame.id, frame.request.into_request(&status))
+            })
+        } else {
+            release_request(&bytes)
+        };
+        match request {
+            Ok((id, request)) => {
+                let contract = hello.contract;
+                self.route(stream, contract, id, request, queue, permit);
             }
-            Ok(ClientFrame::Hello(_) | ClientFrame::Accept { .. }) => write_error(
-                &stream,
-                frame_id(&bytes),
-                ErrorBody::new(ErrorCode::InvalidRequest, "expected a request after hello"),
-            ),
-            Err(error) => write_error(
-                &stream,
-                frame_id(&bytes),
-                ErrorBody::new(
-                    ErrorCode::InvalidRequest,
-                    format!("invalid request: {error}"),
-                ),
-            ),
+            Err(error) => write_error(peer, frame_id(&bytes), error),
         }
     }
 
     fn route(
         &self,
         stream: UnixStream,
+        contract: Contract,
         id: u64,
         request: Request,
         queue: &ControlSender,
         permit: Permit,
     ) {
-        if let Some(capability) = request.required_capability()
-            && !CAPABILITIES.contains(&capability)
-        {
-            write_error(
-                &stream,
-                Some(id),
-                ErrorBody::new(
-                    ErrorCode::NotSupported,
-                    format!("this manager does not support {capability}"),
-                ),
-            );
-            return;
-        }
+        let peer = Peer::new(&stream, contract);
         match request {
             Request::Status {} | Request::ListOutputs {} | Request::Inspect { .. } => {
                 let Some(_slot) = Permit::acquire(&self.pool, OUT_OF_QUEUE) else {
                     write_error(
-                        &stream,
+                        peer,
                         Some(id),
                         ErrorBody::new(
                             ErrorCode::Busy,
@@ -2308,20 +2420,20 @@ impl Front {
                         error,
                     },
                 };
-                let _ = write(&stream, &frame);
+                let _ = write(peer, &frame);
             }
-            Request::Subscribe {} => {
+            Request::Subscribe { pictures } => {
                 drop(permit);
-                self.subscribe(&stream, id);
+                self.subscribe(peer, id, pictures, queue);
             }
             request => {
                 if let Err(error) = validate(&request) {
-                    write_error(&stream, Some(id), error);
+                    write_error(peer, Some(id), error);
                     return;
                 }
                 if self.terminating.load(Ordering::Acquire) || self.stop.is_stopped() {
                     write_error(
-                        &stream,
+                        peer,
                         Some(id),
                         ErrorBody::new(
                             ErrorCode::Terminating,
@@ -2348,11 +2460,16 @@ impl Front {
                     incoming: Incoming::Request {
                         id,
                         request,
+                        contract,
                         real_since,
                     },
                 };
                 if let Some(queued) = self.previews.enqueue(queue, queued) {
-                    refuse_busy(&queued.stream, id, "manager busy: control queue is full");
+                    refuse_busy(
+                        Peer::new(&queued.stream, contract),
+                        id,
+                        "manager busy: control queue is full",
+                    );
                 }
             }
         }
@@ -2419,27 +2536,30 @@ impl Front {
             .map_err(|error| ErrorBody::new(ErrorCode::Internal, format!("{error:#}")))
     }
 
-    fn subscribe(&self, stream: &UnixStream, id: u64) {
-        let mut subscription = match self.hub.subscribe() {
+    fn subscribe(&self, peer: Peer<'_>, id: u64, pictures: bool, queue: &ControlSender) {
+        let mut subscription = match self.hub.subscribe(pictures) {
             Ok(subscription) => subscription,
             Err(error) => {
-                write_error(stream, Some(id), error);
+                write_error(peer, Some(id), error);
                 return;
             }
         };
-        let (seq, status) = &subscription.initial;
-        let snapshot = Event::Snapshot {
-            seq: *seq,
-            status: Status::clone(status),
-        };
-        if write(stream, &ServerFrame::Event(snapshot)).is_err() {
-            return;
+        if pictures {
+            // The dispatch loop sleeps; it takes the pictures nobody wanted so far.
+            queue.waker.wake();
+        }
+        let mut told = Told::default();
+        for event in subscription.initial.events() {
+            if told.tell(peer, event).is_err() {
+                return;
+            }
         }
         loop {
-            let events = match subscription.next(SUBSCRIBER_IDLE) {
+            subscription.subscriber.ready.drain();
+            let events = match subscription.next() {
                 Next::Closed => return,
                 Next::Idle => {
-                    if peer_closed(stream) {
+                    if !wait_for_event(&subscription.subscriber.ready, peer.stream) {
                         return;
                     }
                     continue;
@@ -2449,19 +2569,12 @@ impl Front {
                     status: Status::clone(&status),
                 }],
                 Next::Event(HubItem::Other(event)) => vec![Event::clone(&event)],
-                Next::Lagged => {
-                    let (seq, status) = subscription.resync();
-                    vec![
-                        Event::Lagged {},
-                        Event::Snapshot {
-                            seq,
-                            status: Status::clone(&status),
-                        },
-                    ]
-                }
+                Next::Lagged => std::iter::once(Event::Lagged {})
+                    .chain(subscription.resync().events())
+                    .collect(),
             };
             for event in events {
-                if write(stream, &ServerFrame::Event(event)).is_err() {
+                if told.tell(peer, event).is_err() {
                     return;
                 }
             }
@@ -2469,7 +2582,71 @@ impl Front {
     }
 }
 
-/// A subscriber's peer closed the connection or sent data it must not send.
+/// What a subscriber has been told: over the core a change of the status that
+/// changes nothing promised is no event, or a program would be woken every
+/// second by measurements it does not see.
+#[derive(Default)]
+struct Told(Option<CoreState>);
+
+impl Told {
+    fn tell(&mut self, peer: Peer<'_>, event: Event) -> Result<()> {
+        if peer.contract == Contract::CORE {
+            match CoreEvent::of(&event) {
+                None => return Ok(()),
+                Some(CoreEvent::StatusChanged { status }) if self.0.as_ref() == Some(&status) => {
+                    return Ok(());
+                }
+                Some(CoreEvent::Snapshot { status } | CoreEvent::StatusChanged { status }) => {
+                    self.0 = Some(status);
+                }
+                Some(CoreEvent::WallpaperShown { .. } | CoreEvent::Lagged {}) => {}
+            }
+        }
+        write(peer, &ServerFrame::Event(event))
+    }
+}
+
+/// A request of a program of this release, or why it is refused.
+fn release_request(bytes: &[u8]) -> Result<(u64, Request), ErrorBody> {
+    let (id, request) = match serde_json::from_slice::<ClientFrame>(bytes) {
+        Ok(ClientFrame::Request { id, request }) => (id, request),
+        Ok(ClientFrame::Hello(_) | ClientFrame::Accept { .. }) => {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                "expected a request after hello",
+            ));
+        }
+        Err(error) => {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                format!("invalid request: {error}"),
+            ));
+        }
+    };
+    match request.required_capability() {
+        Some(capability) if !CAPABILITIES.contains(&capability) => Err(ErrorBody::new(
+            ErrorCode::NotSupported,
+            format!("this manager does not support {capability}"),
+        )),
+        _ => Ok((id, request)),
+    }
+}
+
+/// Sleeps until `ready` is raised. `false`: the peer closed the connection or
+/// sent data it must not send. Nothing wakes a subscriber's thread in between.
+fn wait_for_event(ready: &crate::wake::Waker, stream: &UnixStream) -> bool {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let mut fds = [
+        PollFd::new(ready, PollFlags::IN),
+        PollFd::new(stream, PollFlags::IN),
+    ];
+    match poll(&mut fds, None) {
+        Ok(_) => fds[1].revents().is_empty() || !peer_closed(stream),
+        Err(rustix::io::Errno::INTR) => true,
+        Err(_) => false,
+    }
+}
+
 fn peer_closed(stream: &UnixStream) -> bool {
     let mut byte = [0_u8; 1];
     match rustix::net::recv(
@@ -2482,13 +2659,18 @@ fn peer_closed(stream: &UnixStream) -> bool {
     }
 }
 
-fn refuse_protocol(stream: &UnixStream, message: impl Into<String>) {
+fn refuse_protocol(peer: Peer<'_>, message: impl Into<String>) {
+    refuse_version(peer, message, PROTOCOL_VERSION);
+}
+
+/// Refuses a hello, naming the one version of its contract spoken here.
+fn refuse_version(peer: Peer<'_>, message: impl Into<String>, spoken: u32) {
     let mut error = ErrorBody::new(ErrorCode::UnsupportedProtocol, message);
     error.supported = Some(ProtocolRange {
-        min: PROTOCOL_VERSION,
-        max: PROTOCOL_VERSION,
+        min: spoken,
+        max: spoken,
     });
-    write_error(stream, None, error);
+    write_error(peer, None, error);
 }
 
 /// The `id` of a malformed frame, when it has a usable one.

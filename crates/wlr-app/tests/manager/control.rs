@@ -3,7 +3,7 @@
 //! in front of a CPU-only `Server`. Clients are `wlr_control::client` or raw
 //! frames. No GPU or compositor; display and admission workers are test doubles.
 
-use super::control::{Front, Hub, Lister, Publisher, WireCache};
+use super::control::{Front, Hub, Lister, MAX_SUBSCRIBERS, Publisher, WireCache};
 use super::tests::{Fixture, memory_roots};
 use super::*;
 use std::{
@@ -177,6 +177,12 @@ impl Raw {
         assert!(matches!(raw.frame(), Some(ServerFrame::Hello(_))));
         raw
     }
+    fn core(socket: &Path) -> Self {
+        let mut raw = Self::connect(socket);
+        raw.send(&json!({"hello":{"core":1,"client":"stranger"}}));
+        assert!(matches!(raw.frame(), Some(ServerFrame::Hello(_))));
+        raw
+    }
     fn send<T: serde::Serialize>(&mut self, value: &T) {
         let mut bytes = serde_json::to_vec(value).unwrap();
         bytes.push(b'\n');
@@ -188,6 +194,10 @@ impl Raw {
             Ok(0) | Err(_) => None,
             Ok(_) => Some(line),
         }
+    }
+    /// The next frame as a program without our types reads it.
+    fn json(&mut self) -> serde_json::Value {
+        serde_json::from_str(&self.line().expect("a frame")).unwrap()
     }
     fn frame(&mut self) -> Option<ServerFrame> {
         self.line()
@@ -204,7 +214,7 @@ fn handshake_announces_only_implemented_capabilities() {
     let mut fixture = Fixture::new();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let hello = harness.client().hello().unwrap();
-    assert_eq!(hello.protocol, 3);
+    assert_eq!(hello.contract, wlr_control::protocol::Contract::Protocol(3));
     assert!(hello.server.starts_with("wallarium/"));
     for capability in [
         Capability::AssignmentPrecondition,
@@ -904,6 +914,140 @@ fn subscription_streams_snapshot_changes_and_lagged() {
     );
     assert!(seen_lagged, "overflow produced lagged");
     drop(events);
+    restore(&mut fixture, harness);
+}
+
+/// The core has a version of its own and only its own requests; the status it
+/// carries has the fields promised in `docs/user/control-socket.md`.
+#[test]
+fn the_core_is_spoken_beside_the_protocol() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    let project = assignment.project.clone();
+    fixture.install(vec![assignment]);
+    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
+
+    let mut raw = Raw::connect(&harness.socket);
+    raw.send(&json!({"hello":{"core":2,"client":"from-the-future"}}));
+    let Some(ServerFrame::Error { error, .. }) = raw.frame() else {
+        panic!("a refusal");
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedProtocol);
+    assert_eq!(
+        error.supported.map(|range| (range.min, range.max)),
+        Some((1, 1))
+    );
+
+    let refusal = |mut raw: Raw, request: serde_json::Value| {
+        raw.send(&json!({"id":1,"request":request}));
+        raw.json()["error"]["code"].take()
+    };
+    let status = json!({"type":"status"});
+    assert_eq!(refusal(Raw::core(&harness.socket), status), "not-supported");
+    // Programs of one release do not learn of pictures: 0.1.0 refuses a hello
+    // that announces what it does not know.
+    let pictures = json!({"type":"subscribe","pictures":true});
+    assert_eq!(
+        refusal(Raw::hello(&harness.socket), pictures),
+        "not-supported"
+    );
+
+    let mut follower = Raw::core(&harness.socket);
+    follower.send(&json!({"id":1,"request":{"type":"subscribe"}}));
+    let first = follower.json();
+    assert_eq!(first["event"]["type"], "snapshot");
+    assert_eq!(
+        first["event"]["status"]["outputs"][0]["paused"]["manual"],
+        false
+    );
+
+    // Nothing promised changes: no event. An event the core does not have
+    // stays with the release. What comes next is the pause.
+    let mut status = Status::clone(&harness.hub.latest().1);
+    status.diagnostics = Some(json!({"measured":1}));
+    assert!(harness.hub.publish(status));
+    harness.hub.emit(Event::OutputsChanged {
+        outputs: Vec::new(),
+    });
+    let mut raw = Raw::core(&harness.socket);
+    raw.send(&json!({"id":1,"request":{"type":"pause","outputs":["A"]}}));
+    let state = raw.json()["result"]["status"].take();
+    let output = &state["outputs"][0];
+    assert_eq!(output["name"], "A");
+    assert_eq!(output["desired"], json!({"project":project}));
+    assert_eq!(output["paused"], json!({"manual":true}));
+    assert_eq!(
+        state["wallpapers"][0]["audio"],
+        json!({"volume":0,"mute":false})
+    );
+    let next = follower.json();
+    assert_eq!(next["event"]["type"], "status-changed");
+    assert_eq!(next["event"]["status"], state);
+
+    // A saved change: offer, accept, result. Only the volume is named.
+    let mut raw = Raw::core(&harness.socket);
+    raw.send(
+        &json!({"id":1,"request":{"type":"set-wallpaper-audio","wallpaper":project,
+        "audio":{"volume":40}}}),
+    );
+    let offer = raw.json();
+    raw.send(&json!({"id":1,"accept":offer["offer"]["token"]}));
+    let state = raw.json()["result"]["status"].take();
+    assert_eq!(
+        state["wallpapers"][0]["audio"],
+        json!({"volume":40,"mute":false})
+    );
+    drop(follower);
+    restore(&mut fixture, harness);
+}
+
+/// The socket is a public contract: strangers that say nothing, read nothing or
+/// send garbage lose their own connection. The manager serves the others and
+/// their slots come back.
+#[test]
+fn strangers_on_the_socket_disturb_nobody() {
+    let mut fixture = Fixture::new();
+    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&harness.socket), 0o600);
+    let client = harness.client();
+    let answers = |what: &str| {
+        assert!(
+            matches!(client.request(Request::Status {}), Ok(Reply::Status(_))),
+            "{what}"
+        );
+    };
+    let subscribe = json!({"id":1,"request":{"type":"subscribe","pictures":true}});
+
+    let silent: Vec<_> = (0..4).map(|_| Raw::connect(&harness.socket)).collect();
+    answers("silent connections");
+    for garbage in ["{}", "\u{1}\u{2}", "[1,2", "\"hello\""] {
+        let mut raw = Raw::connect(&harness.socket);
+        raw.stream
+            .write_all(format!("{garbage}\n").as_bytes())
+            .unwrap();
+        while raw.line().is_some() {}
+        answers(garbage);
+    }
+    // More subscribers than there are slots, one after another: each sends
+    // something it must not, or just leaves.
+    for index in 0..2 * MAX_SUBSCRIBERS {
+        let mut raw = Raw::core(&harness.socket);
+        raw.send(&subscribe);
+        assert_eq!(raw.json()["event"]["type"], "snapshot", "{index}");
+        if index % 2 == 0 {
+            raw.send(&json!({"id":2,"request":{"type":"status"}}));
+            while raw.line().is_some() {}
+        }
+        drop(raw);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.hub.pictures_asked().is_some() {
+            assert!(Instant::now() < deadline, "the slot is not freed");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    answers("after them all");
+    drop(silent);
     restore(&mut fixture, harness);
 }
 

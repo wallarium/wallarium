@@ -222,3 +222,25 @@ wallarium manager apply  --config desired.json   # применить назна
 ```sh
 wallarium-picker --select "Winter Comfy" --apply --all-monitors
 ```
+
+### Следить за обоями из скрипта
+
+`wallarium manager watch` печатает события службы, по одному JSON-объекту в строке, и продолжает работать.
+С `--pictures` он отдаёт и картинку каждых обоев, когда они устоялись на экране: по ней другие программы
+могут подобрать цвета. Если служба не запущена, команда её ждёт, после перезапуска подключается снова;
+опроса нет.
+
+```sh
+# вся система следует за цветами живых обоев (нужны jq и matugen)
+wallarium manager watch --pictures |
+  jq --unbuffered -r 'select(.type == "wallpaper-shown" and .output == "DP-1") | .picture // empty' |
+  while IFS= read -r picture; do
+    [ "$picture" = "$last" ] || matugen image "$picture"
+    last=$picture
+  done
+```
+
+После перезапуска службы та же картинка приходит снова, поэтому скрипт её пропускает. Для pywal замените
+`matugen image` на `wal -n -i`. Если монитор один, уберите `and .output == "DP-1"`. Запускайте скрипт вместе с сеансом, например через `spawn-at-startup` в niri.
+
+Программе, которая сама умеет открыть сокет, команда не нужна, см. [управляющий сокет](control-socket.md).

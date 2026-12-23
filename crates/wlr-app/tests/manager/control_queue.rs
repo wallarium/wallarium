@@ -14,7 +14,7 @@ use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
         ClientFrame, ClientHello, DesktopMode, DesktopPolicyStatus, ErrorBody, Offer, OutputSet,
-        PROTOCOL_VERSION, Reply, Request, ServerFrame, ServerHello, Status,
+        Reply, Request, ServerFrame, ServerHello, Status,
     },
 };
 
@@ -413,7 +413,7 @@ fn accept_request(listener: &UnixListener) -> (FrameReader<UnixStream>, u64, Req
     write_frame(
         peer.get_mut(),
         &ServerFrame::Hello(ServerHello {
-            protocol: PROTOCOL_VERSION,
+            contract: wlr_control::protocol::Contract::PROTOCOL,
             server: "queue-script/1".into(),
             capabilities: Vec::new(),
         }),

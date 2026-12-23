@@ -182,15 +182,13 @@ pub fn file() -> Option<PathBuf> {
 }
 
 impl Prefs {
-    /// Loads preferences for the read-only tray, falling back to defaults.
+    /// Loads preferences for a reader that never writes them (the tray, the
+    /// picker's commands without a window), falling back to defaults.
     pub fn load(path: &Path) -> Self {
         match Self::read_file(path) {
             Ok(prefs) => prefs.unwrap_or_default(),
             Err(error) => {
-                eprintln!(
-                    "wallarium-tray: {}: {error}; using defaults",
-                    path.display()
-                );
+                eprintln!("{}: {error}; using defaults", path.display());
                 Self::default()
             }
         }

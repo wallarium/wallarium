@@ -23,8 +23,9 @@ use wlr_gui::{
     assign::{self, ApplyChoice, Settings},
     capability,
     catalog::{
-        cache::{self, VerdictCache},
+        cache::VerdictCache,
         compat::{self, Compat},
+        library::{self, Library},
         project::ProjectType,
         query::{self, KindFilter, Query, RatingFilter, Sort, SupportFilter},
         scan::{self, CatalogEntry},
@@ -877,7 +878,7 @@ pub struct App {
     prefs_path: Option<PathBuf>,
     /// Home directory, shown as `~` in paths.
     home: Option<PathBuf>,
-    index_path: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     verdicts_path: Option<PathBuf>,
     /// Failed writes of `gui.json` and the verdicts (decision `gui/write-errors-reported`).
     save_errors: SaveErrors,
@@ -1069,7 +1070,7 @@ impl App {
             prefs,
             prefs_path,
             home: wlr_gui::paths::home(),
-            index_path: cache_dir.as_ref().map(|dir| dir.join("index-v1.json")),
+            cache_dir: cache_dir.clone(),
             verdicts_path,
             save_errors: SaveErrors::default(),
             pending_select,
@@ -1194,66 +1195,16 @@ impl App {
 
     // ----- Catalog ---------------------------------------------------------------
 
-    /// Sources the catalog scans: the Steam ones the user did not switch off
-    /// and the own folders.
-    fn sources(&self) -> Vec<Source> {
-        let mut sources: Vec<Source> = self
-            .steam
-            .sources
-            .iter()
-            .filter(|source| self.prefs.source_enabled(&source.path))
-            .cloned()
-            .collect();
-        sources.extend(self.prefs.library_folders.iter().map(|path| Source {
-            kind: SourceKind::UserFolder,
-            path: path.clone(),
-        }));
-        sources
-    }
-
     fn start_scan(&self) {
         self.backend(|b| b.set_scanning(true));
-        let folders = self.prefs.library_folders.clone();
-        let disabled = self.prefs.disabled_sources.clone();
-        let index_path = self.index_path.clone();
+        let prefs = self.prefs.clone();
+        let cache_dir = self.cache_dir.clone();
         let spawned = std::thread::Builder::new()
             .name("wlr-gui-scan".into())
             .spawn(move || {
-                let roots = wlr_gui::paths::home()
-                    .map(|home| wlr_gui::catalog::steam::steam_roots(&home))
-                    .unwrap_or_default();
-                let steam = wlr_gui::catalog::steam::discover(&roots);
-                let mut sources: Vec<Source> = steam
-                    .sources
-                    .iter()
-                    .filter(|source| !disabled.contains(&source.path))
-                    .cloned()
-                    .collect();
-                sources.extend(folders.into_iter().map(|path| Source {
-                    kind: SourceKind::UserFolder,
-                    path,
-                }));
-                let (cached, index_path) =
-                    match index_path.as_deref().map(cache::load_index).transpose() {
-                        Ok(index) => (index.unwrap_or_default(), index_path),
-                        Err(error) => {
-                            eprintln!("wallarium-picker: {error}; using an empty catalog index");
-                            (Vec::new(), None)
-                        }
-                    };
-                let result = scan::scan(&sources, &cached);
-                if (result.parsed > 0 || result.entries.len() != cached.len())
-                    && let Some(path) = &index_path
-                {
-                    // A cache: logged only (decision `gui/write-errors-reported`).
-                    if let Err(error) = cache::save_index(path, &result.entries) {
-                        eprintln!(
-                            "wallarium-picker: could not save the catalog index {}: {error}",
-                            path.display()
-                        );
-                    }
-                }
-                post(move |app| app.on_scanned(steam, result.entries));
+                let home = wlr_gui::paths::home();
+                let library = library::read(&prefs, home.as_deref(), cache_dir.as_deref());
+                post(move |app| app.on_scanned(library));
             });
         if spawned.is_err() {
             self.backend(|b| b.set_scanning(false));
@@ -1264,9 +1215,9 @@ impl App {
         }
     }
 
-    fn on_scanned(&mut self, steam: SteamLibraries, mut entries: Vec<CatalogEntry>) {
+    fn on_scanned(&mut self, library: Library) {
+        let Library { steam, entries } = library;
         self.catalog_scanned = true;
-        entries.sort_by(|a, b| a.dir.cmp(&b.dir));
         let previous_selection = self
             .selected
             .and_then(|i| self.entries.get(i))
@@ -3208,27 +3159,11 @@ impl App {
             .filter(|v| self.targets.contains(&v.name))
             .map(|v| v.name.clone())
             .collect();
-        let dependencies = scan::dependencies_of(entry, &self.entries);
-        // A preset goes over its installed base project.
-        let base = (entry.meta.kind == ProjectType::Preset)
-            .then_some(entry.meta.dependency.as_deref())
-            .flatten()
-            .and_then(|id| scan::find_dependency(&self.entries, id));
-        let (project, preset) = match base {
-            Some(base) => (base.dir.clone(), Some(entry.dir.clone())),
-            None => (entry.dir.clone(), None),
-        };
         let label = format!("{} → {}", entry.meta.title, outputs.join(", "));
-        let choice = ApplyChoice {
-            project,
-            preset,
-            dependencies,
-            assets: self.assets(),
-            outputs,
-            content: self
-                .selected_inspection(&entry.dir)
-                .map(assign::Content::of),
-        };
+        let content = self
+            .selected_inspection(&entry.dir)
+            .map(assign::Content::of);
+        let choice = ApplyChoice::of(entry, &self.entries, self.assets(), outputs, content);
         Some((choice, label))
     }
 

@@ -421,10 +421,10 @@ fn hub_publishes_only_changes_and_marks_a_full_subscriber_lagged() {
         !hub.publish(status(0)),
         "an equal snapshot is not republished"
     );
-    let mut subscription = hub.subscribe().unwrap();
-    assert_eq!(subscription.initial.0, 1);
+    let mut subscription = hub.subscribe(false).unwrap();
+    assert_eq!(subscription.initial.seq, 1);
     assert!(hub.publish(status(1)));
-    match subscription.next(Duration::ZERO) {
+    match subscription.next() {
         Next::Event(HubItem::Changed(seq, status)) => {
             assert_eq!(seq, 2);
             assert_eq!(status.revision, 1);
@@ -434,36 +434,36 @@ fn hub_publishes_only_changes_and_marks_a_full_subscriber_lagged() {
     for revision in 2..(2 + SUBSCRIBER_BUFFER as u64 + 1) {
         hub.publish(status(revision));
     }
-    assert!(matches!(subscription.next(Duration::ZERO), Next::Lagged));
-    assert!(matches!(subscription.next(Duration::ZERO), Next::Idle));
+    assert!(matches!(subscription.next(), Next::Lagged));
+    assert!(matches!(subscription.next(), Next::Idle));
     let others: Vec<_> = (1..MAX_SUBSCRIBERS)
-        .map(|_| hub.subscribe().unwrap())
+        .map(|_| hub.subscribe(false).unwrap())
         .collect();
-    assert!(matches!(hub.subscribe(), Err(error) if error.code == ErrorCode::Busy));
+    assert!(matches!(hub.subscribe(false), Err(error) if error.code == ErrorCode::Busy));
     drop(others);
     assert!(
-        hub.subscribe().is_ok(),
+        hub.subscribe(false).is_ok(),
         "dropped subscriptions free their slots"
     );
     hub.publish(status(42));
     hub.close_all(Vec::new());
-    assert!(matches!(hub.subscribe(), Err(error) if error.code == ErrorCode::Terminating));
+    assert!(matches!(hub.subscribe(false), Err(error) if error.code == ErrorCode::Terminating));
     assert!(matches!(
-        subscription.next(Duration::ZERO),
+        subscription.next(),
         Next::Event(HubItem::Changed(_, status)) if status.revision == 42
     ));
-    assert!(matches!(subscription.next(Duration::ZERO), Next::Closed));
+    assert!(matches!(subscription.next(), Next::Closed));
 }
 
 #[test]
 fn lagged_resync_skips_status_changes_covered_by_the_snapshot() {
     let hub = Arc::new(Hub::new(status(0)));
-    let mut subscription = hub.subscribe().unwrap();
+    let mut subscription = hub.subscribe(false).unwrap();
     let overflow_revision = SUBSCRIBER_BUFFER as u64 + 1;
     for revision in 1..=overflow_revision {
         assert!(hub.publish(status(revision)), "publish revision {revision}");
     }
-    assert!(matches!(subscription.next(Duration::ZERO), Next::Lagged));
+    assert!(matches!(subscription.next(), Next::Lagged));
 
     let snapshot_revision = overflow_revision + 2;
     assert!(
@@ -477,11 +477,15 @@ fn lagged_resync_skips_status_changes_covered_by_the_snapshot() {
         hub.publish(status(snapshot_revision)),
         "publish the resync revision"
     );
-    let (snapshot_seq, snapshot) = subscription.resync();
-    assert_eq!(snapshot_seq, subscription.initial.0 + snapshot_revision);
+    let Current {
+        seq: snapshot_seq,
+        status: snapshot,
+        ..
+    } = subscription.resync();
+    assert_eq!(snapshot_seq, subscription.initial.seq + snapshot_revision);
     assert_eq!(snapshot.revision, snapshot_revision);
 
-    let Next::Event(HubItem::Other(event)) = subscription.next(Duration::ZERO) else {
+    let Next::Event(HubItem::Other(event)) = subscription.next() else {
         panic!("the outputs-changed event must survive an older queued status");
     };
     assert_eq!(
@@ -491,7 +495,7 @@ fn lagged_resync_skips_status_changes_covered_by_the_snapshot() {
         }
     );
     assert!(
-        matches!(subscription.next(Duration::ZERO), Next::Idle),
+        matches!(subscription.next(), Next::Idle),
         "the queued status with the snapshot sequence must be skipped"
     );
 
@@ -500,7 +504,7 @@ fn lagged_resync_skips_status_changes_covered_by_the_snapshot() {
         "publish a newer revision"
     );
     assert!(matches!(
-        subscription.next(Duration::ZERO),
+        subscription.next(),
         Next::Event(HubItem::Changed(seq, _)) if seq == snapshot_seq + 1
     ));
 }
@@ -508,12 +512,12 @@ fn lagged_resync_skips_status_changes_covered_by_the_snapshot() {
 #[test]
 fn closing_hub_skips_status_changes_covered_by_lagged_resync() {
     let hub = Arc::new(Hub::new(status(0)));
-    let mut subscription = hub.subscribe().unwrap();
+    let mut subscription = hub.subscribe(false).unwrap();
     let overflow_revision = SUBSCRIBER_BUFFER as u64 + 1;
     for revision in 1..=overflow_revision {
         assert!(hub.publish(status(revision)));
     }
-    assert!(matches!(subscription.next(Duration::ZERO), Next::Lagged));
+    assert!(matches!(subscription.next(), Next::Lagged));
 
     let revision = overflow_revision + 1;
     assert!(hub.publish(status(revision)));
@@ -526,15 +530,65 @@ fn closing_hub_skips_status_changes_covered_by_lagged_resync() {
         applied: None,
     };
     hub.close_all(vec![terminal.clone()]);
-    let (snapshot_seq, snapshot) = subscription.resync();
-    assert_eq!(snapshot_seq, subscription.initial.0 + revision);
+    let Current {
+        seq: snapshot_seq,
+        status: snapshot,
+        ..
+    } = subscription.resync();
+    assert_eq!(snapshot_seq, subscription.initial.seq + revision);
     assert_eq!(snapshot.revision, revision);
 
     assert!(matches!(
-        subscription.next(Duration::ZERO),
+        subscription.next(),
         Next::Event(HubItem::Other(event)) if *event == terminal
     ));
-    assert!(matches!(subscription.next(Duration::ZERO), Next::Closed));
+    assert!(matches!(subscription.next(), Next::Closed));
+}
+
+/// Pictures go only to subscribers that ask. A new one gets those in force
+/// with its snapshot, a lagged one with the next; the same picture is not sent
+/// twice, one taken anew after it had gone is.
+#[test]
+fn pictures_reach_those_who_ask_and_come_with_every_snapshot() {
+    let shown = |path: &str| Event::WallpaperShown {
+        output: "A".into(),
+        project: "/w/a".into(),
+        preset: None,
+        picture: Some(path.into()),
+        reason: None,
+    };
+    let of = |event: &Event| BTreeMap::from([("A".to_owned(), event.clone())]);
+    let hub = Arc::new(Hub::new(status(0)));
+    let mut plain = hub.subscribe(false).unwrap();
+    assert_eq!(hub.pictures_asked(), None);
+    let mut asking = hub.subscribe(true).unwrap();
+    assert_eq!(hub.pictures_asked(), Some(1));
+    assert_eq!(asking.initial.events().count(), 1, "nothing in force yet");
+
+    let first = shown("/s/1.jpg");
+    hub.show(of(&first));
+    hub.show(of(&first));
+    assert!(matches!(asking.next(), Next::Event(HubItem::Other(event)) if *event == first));
+    assert!(matches!(asking.next(), Next::Idle));
+    assert!(matches!(plain.next(), Next::Idle));
+    let late = hub.subscribe(true).unwrap();
+    assert_eq!(late.initial.events().nth(1), Some(first.clone()));
+    assert_eq!(hub.pictures_asked(), Some(2), "another one asked");
+    drop(late);
+
+    hub.show(BTreeMap::new());
+    hub.show(of(&first));
+    assert!(matches!(asking.next(), Next::Event(HubItem::Other(event)) if *event == first));
+
+    for revision in 1..=SUBSCRIBER_BUFFER as u64 + 1 {
+        hub.publish(status(revision));
+    }
+    let second = shown("/s/2.jpg");
+    hub.show(of(&second));
+    assert!(matches!(asking.next(), Next::Lagged));
+    assert_eq!(asking.resync().events().nth(1), Some(second));
+    drop(asking);
+    assert_eq!(hub.pictures_asked(), None);
 }
 
 #[test]

@@ -473,6 +473,16 @@ impl GroupProducer {
         }
     }
 
+    /// The production `canvas` can still be composed from, also while the
+    /// source is paused and no output presents it; `None` before the first.
+    pub(super) fn publication(&self, canvas: CanvasId) -> Option<Publication> {
+        match self {
+            Self::Scene(producer) => producer.current_publication(),
+            Self::Video(producer) => producer.publication(),
+            Self::Web(producer) => producer.publication(canvas),
+        }
+    }
+
     pub(super) fn production_statistics(&self) -> Option<ProductionStatistics> {
         match self {
             Self::Scene(producer) => producer.production_statistics(),

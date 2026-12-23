@@ -269,6 +269,7 @@ More symptoms and fixes: [docs/user/troubleshooting.md](docs/user/troubleshootin
 
 - [Installation](docs/user/install.md): release archive, AUR, deb and rpm, web runtime, autostart, uninstall.
 - [Usage](docs/user/usage.md): the picker, the tray and the command line.
+- [The control socket](docs/user/control-socket.md): for programs that follow or control the wallpaper.
 - [Configuration](docs/user/configuration.md): frame rate, power policies, sound, where files live.
 - [Supported features](docs/user/features.md): a checklist of the scene, video and web features.
 - [Compatibility](docs/user/compatibility.md): what plays and what does not.

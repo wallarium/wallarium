@@ -48,6 +48,14 @@ impl Budget {
         Ok(())
     }
 
+    /// Whether `bytes` more fit for a moment, beside everything reserved.
+    pub(super) fn has_room(&self, bytes: u64) -> bool {
+        self.scene
+            .saturating_add(self.surface_bytes())
+            .saturating_add(bytes)
+            <= SCENE_GPU_PROFILE_BYTES
+    }
+
     fn total(&self, scene: u64, surfaces: [u64; 4]) -> Result<u64, RenderError> {
         let total = surfaces.into_iter().try_fold(scene, |total, bytes| {
             total

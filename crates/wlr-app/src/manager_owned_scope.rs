@@ -605,13 +605,6 @@ impl Recovery {
             .get(name)
             .is_some_and(|episode| episode.retry_after_retirement && episode.auto_retry)
     }
-    /// The armed retry after a destructive failure still waits for its
-    /// launch: the output has failed, `recover` is not needed.
-    pub(super) fn retry_after_retirement_pending(&self, name: &str) -> bool {
-        self.episodes
-            .get(name)
-            .is_some_and(|episode| episode.retry_after_retirement && episode.retry_pending())
-    }
     /// Blocks the armed retry of `name`: the failed worker's cleanup was not
     /// confirmed. Nothing happens when no retry is armed.
     pub(super) fn block_retry_after_retirement(&mut self, name: &str) {

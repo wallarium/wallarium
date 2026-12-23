@@ -163,6 +163,15 @@ impl Member {
         Some((!stop.is_stopped()).then_some(event))
     }
 
+    /// The output this member shows on, for a source with several; `None`: it
+    /// is the only surface of its process.
+    fn output(&self) -> Option<String> {
+        match self.control.as_ref()? {
+            OutputControl::Group { control, index } => Some(control.member_output(*index)),
+            OutputControl::Single(_) => None,
+        }
+    }
+
     pub(super) fn identity(&self) -> (u64, u64) {
         (self.lifetime, self.generation)
     }
@@ -844,6 +853,38 @@ impl SharedOutputPresenter {
         })
     }
 
+    /// Serves a picture request of the manager for this output. The
+    /// composition and the copy are submitted here; a thread reads, encodes
+    /// and writes them. Without a drawn frame the request waits for one. A
+    /// refusal concerns the picture alone, never the wallpaper.
+    fn serve_still(&mut self) {
+        let Some(control) = self.member.management.clone() else {
+            return;
+        };
+        if control.stills().owes_nothing() {
+            return;
+        }
+        let Some(request) = control.stills().take(self.member.output().as_deref()) else {
+            return;
+        };
+        let size = [self.config.width, self.config.height];
+        let composed = self.source.lock().still(self.member.index, &self.gpu, size);
+        let id = request.id;
+        let refused = match composed {
+            Ok(None) => return control.stills().put_back(request),
+            Ok(Some(still)) => {
+                let gpu = Arc::clone(&self.gpu);
+                let saving = control.stills().save(still, request, gpu, control.clone());
+                match saving {
+                    Ok(()) => return,
+                    Err(error) => error.into(),
+                }
+            }
+            Err(error) => error.into(),
+        };
+        control.still_outcome(id, &Err(refused));
+    }
+
     fn skip(&self, outcome: PresentOutcome) -> Result<PresentOutcome, RenderError> {
         if outcome == PresentOutcome::Skipped {
             self.member.count(|counts| &mut counts.dropped);
@@ -1091,6 +1132,7 @@ impl Presenter for SharedOutputPresenter {
         if self.surface_state == SurfaceState::Lost {
             return Ok(());
         }
+        self.serve_still();
         let policy_changed = self.member.observe_policy();
         // A busy source is being serviced or composed by another participant,
         // so a routine update skips it. It waits instead when this loop woke
@@ -1338,6 +1380,8 @@ impl Presenter for SharedOutputPresenter {
         if let Some(images) = &self.images {
             images.store_waiting();
         }
+        // A request that came before the first frame has one now.
+        self.serve_still();
         self.held_ready = held_ready;
         self.native_completion = Some(completed);
         Ok(PresentOutcome::Presented)

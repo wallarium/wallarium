@@ -543,6 +543,16 @@ impl Control {
         *current = (revision, desired, caps);
         Ok(())
     }
+    /// The output member `index` shows on.
+    pub(crate) fn member_output(&self, index: usize) -> String {
+        self.members[index]
+            .lock()
+            .expect("member poisoned")
+            .expected
+            .address
+            .output
+            .clone()
+    }
     pub(crate) fn commit_policy(&self, index: usize) -> Arc<crate::manager::CommitPolicy> {
         Arc::clone(
             &self.members[index]
@@ -2766,6 +2776,30 @@ impl Server {
             .filter(|member| !released_to_independent(member, &self.active, &self.candidates))
             .find(|member| member.expected.address.output == name)
     }
+    /// The launch of the Shared process that shows `name`.
+    pub(super) fn group_ticket_of(&self, name: &str) -> Option<Ticket> {
+        self.group_member_on(name)?;
+        self.groups
+            .values()
+            .find(|group| {
+                group.members.iter().any(|member| {
+                    member.expected.address.output == name && !member_detached(member)
+                })
+            })
+            .map(|group| group.worker.ticket)
+    }
+    /// The process of the Shared member on `name`.
+    pub(super) fn group_worker_of(&mut self, name: &str) -> Option<&mut Worker> {
+        self.group_member_on(name)?;
+        self.groups
+            .values_mut()
+            .find(|group| {
+                group.members.iter().any(|member| {
+                    member.expected.address.output == name && !member_detached(member)
+                })
+            })
+            .map(|group| &mut group.worker)
+    }
     /// Whether the Shared member on `name` waits for its monitor; `None`
     /// without a member there. An `Active` member whose surface is not
     /// bound yet does not wait: the binding is not the connection (report
@@ -4877,6 +4911,8 @@ impl Server {
                 Ok(result) => self.on_worker_property_result(&key, result),
                 Err(error) => eprintln!("manager property on {key}: {error:#}"),
             }
+        } else if event["event"] == "still" {
+            self.on_worker_still(&event);
         } else if event["event"] == "audio-analysis" {
             // One capture for the whole group (decision `audio/analysis-enabled-by-default`).
             super::record_analysis(&mut group.worker, &event);

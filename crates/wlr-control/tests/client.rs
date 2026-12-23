@@ -337,8 +337,7 @@ fn unsupported_protocol_and_missing_capability() {
     assert_eq!(server.finish(), 2);
 }
 
-/// A hello reply the client cannot decode (here a capability of another
-/// release) is an unsupported protocol. After the request is sent, a decode
+/// A hello reply the client cannot decode is an unsupported protocol. After the request is sent, a decode
 /// failure is a frame error.
 #[test]
 fn undecodable_hello_is_unsupported_and_undecodable_reply_is_a_frame_error() {
@@ -348,7 +347,7 @@ fn undecodable_hello_is_unsupported_and_undecodable_reply_is_a_frame_error() {
             assert!(matches!(peer.read(), Some(ClientFrame::Hello(_))));
             peer.reader
                 .get_mut()
-                .write_all(b"{\"hello\":{\"protocol\":3,\"server\":\"m\",\"capabilities\":[\"future\"]}}\n")
+                .write_all(b"{\"hello\":{\"protocol\":3,\"server\":\"m\",\"capabilities\":7}}\n")
                 .unwrap();
             assert!(
                 peer.read().is_none(),
@@ -391,7 +390,7 @@ fn hello_with_another_protocol_version_is_unsupported() {
     let server = TestServer::spawn(1, |_, peer| {
         assert!(matches!(peer.read(), Some(ClientFrame::Hello(_))));
         peer.send(&ServerFrame::Hello(ServerHello {
-            protocol: 2,
+            contract: wlr_control::protocol::Contract::Protocol(2),
             server: "test-manager/1".into(),
             capabilities: vec![Capability::Status],
         }));
@@ -430,7 +429,7 @@ fn subscription_reports_lagged_then_snapshot_and_ends_on_close() {
     let server = TestServer::spawn(1, |_, peer| {
         peer.handshake(&[Capability::Subscribe]);
         let (_, request) = peer.request();
-        assert_eq!(request, Request::Subscribe {});
+        assert_eq!(request, Request::Subscribe { pictures: false });
         for event in [
             Event::Snapshot {
                 seq: 1,
@@ -468,6 +467,47 @@ fn subscription_reports_lagged_then_snapshot_and_ends_on_close() {
     assert_eq!(server.finish(), 1);
 }
 
+/// A newer manager of the same protocol: what this release does not know is
+/// skipped, the rest works.
+#[test]
+fn a_newer_manager_is_understood_as_far_as_it_is_known() {
+    use std::io::Write as _;
+    let server = TestServer::spawn(1, |_, peer| {
+        assert!(matches!(peer.read(), Some(ClientFrame::Hello(_))));
+        let mut raw = |line: &str| {
+            let stream = peer.reader.get_mut();
+            stream.write_all(format!("{line}\n").as_bytes()).unwrap();
+        };
+        raw(
+            r#"{"hello":{"protocol":3,"server":"m/2","capabilities":["mind-reading","subscribe"]}}"#,
+        );
+        let _ = peer.request();
+        let snapshot = |seq| {
+            ServerFrame::Event(Event::Snapshot {
+                seq,
+                status: status(seq),
+            })
+        };
+        peer.send(&snapshot(1));
+        let stream = peer.reader.get_mut();
+        stream
+            .write_all(b"{\"event\":{\"type\":\"weather-changed\",\"sky\":{\"clouds\":3}}}\n")
+            .unwrap();
+        peer.send(&snapshot(2));
+    });
+    let client = Client::new(&server.socket, options());
+    let seqs: Vec<_> = client
+        .subscribe()
+        .unwrap()
+        .map(|event| match event.unwrap() {
+            Event::Snapshot { seq, .. } => seq,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(seqs, [1, 2]);
+    assert_eq!(server.finish(), 1);
+}
+
 #[test]
 fn subscription_closer_ends_iteration_from_another_thread() {
     let server = TestServer::spawn(1, |_, peer| {
@@ -500,7 +540,7 @@ fn subscription_closer_ends_iteration_from_another_thread() {
 fn subscribe_through_begin_is_refused() {
     let client = Client::new("/nonexistent/manager.sock", options());
     assert!(matches!(
-        client.begin(Request::Subscribe {}),
+        client.begin(Request::Subscribe { pictures: false }),
         Err(ClientError::UseSubscribe)
     ));
 }

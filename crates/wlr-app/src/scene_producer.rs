@@ -746,6 +746,10 @@ impl SceneProducer {
         }
         Ok(())
     }
+    /// The production [`Self::compose_current`] takes, if there is one.
+    pub(crate) fn current_publication(&self) -> Option<Publication> {
+        self.renderer.current_publication()
+    }
     /// Work counts of the current production, `None` when none is current.
     pub(crate) fn production_statistics(&self) -> Option<ProductionStatistics> {
         self.renderer.production_statistics()

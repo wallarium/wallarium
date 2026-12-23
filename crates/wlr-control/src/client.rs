@@ -49,6 +49,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
 mod quiesce;
 pub use quiesce::Quiescence;
 
@@ -56,8 +59,8 @@ use crate::{
     discovery::{self, DiscoveryError},
     framing::{FrameError, FrameReader, encode_frame},
     protocol::{
-        Capability, ClientFrame, ClientHello, ErrorBody, ErrorCode, Event, Execution, Offer,
-        PROTOCOL_VERSION, ProtocolRange, Reply, Request, ServerFrame, ServerHello,
+        Capability, ClientFrame, ClientHello, Contract, ErrorBody, ErrorCode, Event, Execution,
+        Offer, PROTOCOL_VERSION, ProtocolRange, Reply, Request, ServerFrame, ServerHello,
     },
     transport::{self, Stream},
 };
@@ -389,7 +392,8 @@ impl Client {
     ///
     /// Connection, peer, handshake and retry-exhaustion errors.
     pub fn hello(&self) -> Result<ServerHello, ClientError> {
-        let (_connection, hello, ()) = self.with_retry(|| self.open(None, |_| Ok(())))?;
+        let (_connection, hello, ()) =
+            self.with_retry(|| self.open(Contract::PROTOCOL, None, |_| Ok(())))?;
         Ok(hello)
     }
 
@@ -418,7 +422,7 @@ impl Client {
     /// [`ClientError::Timeout`], [`ClientError::Protocol`],
     /// [`ClientError::UseSubscribe`] for `subscribe`, and connection errors.
     pub fn begin(&self, request: Request) -> Result<Exchange, ClientError> {
-        if matches!(request, Request::Subscribe {}) {
+        if matches!(request, Request::Subscribe { .. }) {
             return Err(ClientError::UseSubscribe);
         }
         let wait = match request {
@@ -477,7 +481,7 @@ impl Client {
     ///
     /// As [`Client::begin`]; `busy` (subscriber limit) is retried within the budget.
     pub fn subscribe(&self) -> Result<Subscription, ClientError> {
-        let (id, request, frame) = self.encode(Request::Subscribe {})?;
+        let (id, request, frame) = self.encode(Request::Subscribe { pictures: false })?;
         let (mut connection, first) =
             self.with_retry(|| self.attempt(id, &request, &frame, self.options.reply_wait))?;
         match first {
@@ -493,6 +497,46 @@ impl Client {
                 "subscription must start with a snapshot event",
             )),
         }
+    }
+
+    /// Subscribes as a program outside this release does: over the core, with
+    /// events left as the manager wrote them. Returns the manager's name too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::subscribe`]. A manager from before the core refuses the
+    /// hello with `invalid-request`, as any manager does a hello that came late.
+    pub fn subscribe_core(&self, pictures: bool) -> Result<(String, CoreEvents), ClientError> {
+        let (_, request, frame) = self.encode(Request::Subscribe { pictures })?;
+        self.with_retry(|| {
+            let (mut connection, hello, ()) = match self.open(Contract::CORE, None, |_| Ok(()))? {
+                Attempt::Done(opened) => opened,
+                Attempt::Retry(cause) => return Ok(Attempt::Retry(cause)),
+            };
+            if let Some(capability) = request.required_capability()
+                && !hello.supports(&capability)
+            {
+                return Err(ClientError::MissingCapability { capability });
+            }
+            if let Err(error) = connection.send(&frame) {
+                return Ok(Attempt::Retry(error));
+            }
+            connection.expect_reply(&ReplyWait::For(self.options.reply_wait));
+            let mut events = CoreEvents {
+                connection,
+                pending: None,
+            };
+            match events.next() {
+                Some(Ok(first)) => events.pending = Some(first),
+                Some(Err(ClientError::Refused(error))) if error.code == ErrorCode::Busy => {
+                    return Ok(Attempt::Retry(ClientError::Refused(error)));
+                }
+                Some(Err(error)) => return Err(error),
+                None => return Ok(Attempt::Retry(ClientError::ClosedBeforeReply)),
+            }
+            events.connection.expect_by_never();
+            Ok(Attempt::Done((hello.server, events)))
+        })
     }
 
     fn encode(&self, request: Request) -> Result<(u64, Request, Vec<u8>), ClientError> {
@@ -556,6 +600,7 @@ impl Client {
     /// If set, `deadline` caps both the send and the wait for the hello.
     fn open<P>(
         &self,
+        contract: Contract,
         deadline: Option<Instant>,
         pin: impl FnOnce(&Stream) -> Result<P, ClientError>,
     ) -> Result<Attempt<(Connection, ServerHello, P)>, ClientError> {
@@ -569,7 +614,8 @@ impl Client {
         transport::check_peer(&stream)?;
         let pinned = pin(&stream)?;
         let mut connection = Connection::new(stream);
-        let hello = encode_frame(&ClientFrame::Hello(ClientHello::new(
+        let hello = encode_frame(&ClientFrame::Hello(ClientHello::speaking(
+            contract,
             self.options.client.clone(),
         )))?;
         self.set_write_timeout(connection.stream(), deadline)?;
@@ -594,7 +640,7 @@ impl Client {
         match reply {
             // Nothing can have executed before the handshake completed.
             None => Ok(Attempt::Retry(ClientError::ClosedBeforeReply)),
-            Some(ServerFrame::Hello(hello)) if hello.protocol == PROTOCOL_VERSION => {
+            Some(ServerFrame::Hello(hello)) if hello.contract == contract => {
                 Ok(Attempt::Done((connection, hello, pinned)))
             }
             Some(ServerFrame::Hello(_)) => {
@@ -662,7 +708,7 @@ impl Client {
             ReplyWait::For(_) => None,
             ReplyWait::Until(deadline) => Some(deadline),
         };
-        let (mut connection, hello, pinned) = match self.open(deadline, pin)? {
+        let (mut connection, hello, pinned) = match self.open(Contract::PROTOCOL, deadline, pin)? {
             Attempt::Done(opened) => opened,
             Attempt::Retry(cause) => return Ok(Attempt::Retry(cause)),
         };
@@ -737,7 +783,13 @@ impl Iterator for Subscription {
         if self.finished {
             return None;
         }
-        let item = match self.connection.read() {
+        let frame = loop {
+            match self.connection.read() {
+                Ok(Some(ServerFrame::Event(Event::Unknown))) => {}
+                frame => break frame,
+            }
+        };
+        let item = match frame {
             Ok(Some(ServerFrame::Event(event))) => return Some(Ok(event)),
             Ok(None) => None,
             Ok(Some(ServerFrame::Error { error, .. })) => Some(Err(ClientError::Refused(error))),
@@ -748,6 +800,36 @@ impl Iterator for Subscription {
         };
         self.finished = true;
         item
+    }
+}
+
+/// Events of [`Client::subscribe_core`]: JSON objects with a `type`, until the
+/// manager closes the connection.
+#[derive(Debug)]
+pub struct CoreEvents {
+    connection: Connection,
+    /// The first event, read to know that the subscription stands.
+    pending: Option<Value>,
+}
+
+impl Iterator for CoreEvents {
+    type Item = Result<Value, ClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(event) = self.pending.take() {
+            return Some(Ok(event));
+        }
+        let mut frame = match self.connection.read::<Value>().transpose()? {
+            Ok(frame) => frame,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Some(event) = frame.get_mut("event") {
+            return Some(Ok(event.take()));
+        }
+        Some(Err(match serde_json::from_value(frame) {
+            Ok(ServerFrame::Error { error, .. }) => ClientError::Refused(error),
+            _ => ClientError::Protocol("unexpected frame in a subscription"),
+        }))
     }
 }
 
@@ -825,8 +907,8 @@ impl Connection {
     }
 
     /// The next frame, `None` when the peer closed (or reset) before any byte of it.
-    fn read(&mut self) -> Result<Option<ServerFrame>, ClientError> {
-        match self.reader.read::<ServerFrame>() {
+    fn read<T: DeserializeOwned>(&mut self) -> Result<Option<T>, ClientError> {
+        match self.reader.read() {
             Ok(frame) => Ok(frame),
             Err(FrameError::Io(error))
                 if error.kind() == io::ErrorKind::ConnectionReset

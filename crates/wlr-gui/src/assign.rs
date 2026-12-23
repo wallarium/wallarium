@@ -15,7 +15,13 @@ use wlr_control::protocol::{
     PresentationMode, Request, Status, VideoColor,
 };
 
-use crate::limits::clamp_fps;
+use crate::{
+    catalog::{
+        project::ProjectType,
+        scan::{self, CatalogEntry},
+    },
+    limits::clamp_fps,
+};
 
 /// A wallpaper the user wants on some outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +38,35 @@ pub struct ApplyChoice {
     pub outputs: Vec<String>,
     /// What the engine reported about the wallpaper (`inspect`), when known.
     pub content: Option<Content>,
+}
+
+impl ApplyChoice {
+    /// The catalog's `entry` for `outputs`. A preset goes over its installed
+    /// base project; `entries` is the catalog it is looked up in.
+    pub fn of(
+        entry: &CatalogEntry,
+        entries: &[CatalogEntry],
+        assets: Option<PathBuf>,
+        outputs: Vec<String>,
+        content: Option<Content>,
+    ) -> Self {
+        let base = (entry.meta.kind == ProjectType::Preset)
+            .then_some(entry.meta.dependency.as_deref())
+            .flatten()
+            .and_then(|id| scan::find_dependency(entries, id));
+        let (project, preset) = match base {
+            Some(base) => (base.dir.clone(), Some(entry.dir.clone())),
+            None => (entry.dir.clone(), None),
+        };
+        Self {
+            project,
+            preset,
+            dependencies: scan::dependencies_of(entry, entries),
+            assets,
+            outputs,
+            content,
+        }
+    }
 }
 
 /// The parts of `inspect` that decide which assignment fields apply.

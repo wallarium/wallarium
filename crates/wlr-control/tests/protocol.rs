@@ -939,7 +939,7 @@ fn every_request_round_trips() {
             }],
             assets: Some("/a".into()),
         },
-        Request::Subscribe {},
+        Request::Subscribe { pictures: false },
         Request::Apply {
             config: DesiredConfig {
                 assignments: vec![full_assignment()],
@@ -1472,7 +1472,7 @@ fn frames_round_trip_with_exact_envelopes() {
     );
     exact(
         &ServerFrame::Hello(ServerHello {
-            protocol: 3,
+            contract: wlr_control::protocol::Contract::PROTOCOL,
             server: "m/1".into(),
             capabilities: vec![Capability::Status, Capability::OutputEvents],
         }),
@@ -2201,5 +2201,38 @@ fn pointer_toggle_round_trips_false_and_canonicalizes_assignment_true() {
             },
             json!({"id":1,"request":{"type":"set-settings","manager":{"pointer":pointer}}}),
         );
+    }
+}
+
+/// A newer manager announces more and sends more: this release keeps working
+/// with what it knows.
+#[test]
+fn unknown_capabilities_and_events_are_skipped() {
+    let hello = json!({"hello":{"protocol":3,"server":"m/2","later":1,
+        "capabilities":["status","mind-reading","subscribe"]}});
+    let Ok(ServerFrame::Hello(hello)) = serde_json::from_value(hello) else {
+        panic!("hello");
+    };
+    assert_eq!(
+        hello.capabilities,
+        [Capability::Status, Capability::Subscribe]
+    );
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(
+            json!({"event":{"type":"weather-changed","sky":{"clouds":3}}})
+        )
+        .unwrap(),
+        ServerFrame::Event(Event::Unknown)
+    );
+    let damaged = json!({"event":{"type":"wallpaper-shown","output":7}});
+    assert!(
+        serde_json::from_value::<ServerFrame>(damaged).is_err(),
+        "a known event with a wrong shape is an error, not an unknown one"
+    );
+    for hello in [
+        json!({"client":"x"}),
+        json!({"client":"x","core":1,"protocol":3}),
+    ] {
+        assert!(serde_json::from_value::<ClientFrame>(json!({"hello":hello})).is_err());
     }
 }

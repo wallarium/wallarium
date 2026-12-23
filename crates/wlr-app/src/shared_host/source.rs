@@ -51,6 +51,9 @@ const NO_SERVICE: u64 = u64::MAX;
 /// is blocked (acquire stuck, no callbacks) and stops counting as the fastest.
 const BLOCKED_INTERVALS: u32 = 3;
 
+/// The smallest side a picture of the wallpaper shrinks to for lack of GPU memory.
+const MIN_STILL_SIDE: u32 = 256;
+
 const POISONED: &str = "shared source poisoned: an output thread panicked while it held the \
      source, so production state may be torn; the group stops (решение `shared/poisoned-lock-panics`)";
 
@@ -1237,6 +1240,56 @@ impl SourceCore {
             demand: slot.progress.demand(),
             is_scene,
             measured,
+        }))
+    }
+
+    /// Composes what participant `index` shows now once more, into a picture
+    /// of `size`, and submits its copy; `None` before the first production.
+    /// The source does not advance and no participant owes a present for it.
+    /// A picture that does not fit beside the scene is halved until it does.
+    pub(super) fn still(
+        &mut self,
+        index: usize,
+        gpu: &Gpu,
+        mut size: [u32; 2],
+    ) -> Result<Option<crate::still::Still>, RenderError> {
+        let (Some(producer), Some(format), Some(canvas)) =
+            (self.producer.as_mut(), self.format, self.canvases.of(index))
+        else {
+            return Ok(None);
+        };
+        // The producer's own answer: a pause ends the frame the outputs
+        // reuse, not the production they last composed.
+        let Some(publication) = producer.publication(canvas) else {
+            return Ok(None);
+        };
+        if let Some(budget) = &self.gpu_budget {
+            let budget = budget.lock().expect("GPU reservation poisoned");
+            while !budget.has_room(wlr_render::FrameReadback::gpu_bytes(size)) {
+                size = size.map(|side| side / 2);
+                if size.iter().any(|&side| side < MIN_STILL_SIDE) {
+                    return Err(invalid("no GPU memory for a picture of the wallpaper"));
+                }
+            }
+        }
+        let picture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wallpaper-still"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        producer.compose_current(gpu, &picture, publication, None, canvas)?;
+        Ok(Some(crate::still::Still {
+            readback: wlr_render::FrameReadback::submit(gpu, &picture)?,
+            size,
         }))
     }
 

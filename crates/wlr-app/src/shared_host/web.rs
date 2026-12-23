@@ -965,6 +965,13 @@ impl WebProducer {
         Ok(())
     }
 
+    /// The upload of `canvas`'s view [`Self::compose`] takes, if there is one.
+    pub(super) fn publication(&self, canvas: CanvasId) -> Option<Publication> {
+        self.views[self.view_index(canvas).ok()?]
+            .renderer
+            .publication()
+    }
+
     /// Composes the canvas of `canvas`'s view into `output` at its own extent.
     pub(super) fn compose(
         &mut self,

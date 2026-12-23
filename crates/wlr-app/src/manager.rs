@@ -1261,7 +1261,9 @@ struct WorkerState {
     /// next sound starts from it.
     picture_time: AtomicU64,
     properties: Mutex<crate::live_properties::PropertyInbox>,
-    /// Woken after a `set-property` is queued: a Shared group source applies
+    /// Pictures the manager asked for (`save-still`).
+    stills: Mutex<crate::still::Stills>,
+    /// Woken after a `set-property` or `save-still` is queued: a Shared group source applies
     /// changes on its participants' loops, which may sleep until a deadline.
     property_waker: Mutex<Option<std::task::Waker>>,
     /// The independent surface owns the strong reference for its lifetime.
@@ -1595,6 +1597,33 @@ impl WorkerControl {
         drop(previous);
     }
 
+    /// Wakes the source for a queued property change or picture request.
+    fn wake_source(&self) {
+        let waker = self
+            .0
+            .property_waker
+            .lock()
+            .expect("property waker poisoned")
+            .clone();
+        // Woken outside the slot lock: a waker may re-enter this control.
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// The pictures this process owes and saves.
+    pub(crate) fn stills(&self) -> MutexGuard<'_, crate::still::Stills> {
+        self.0.stills.lock().expect("still requests poisoned")
+    }
+
+    /// Reports a requested picture as saved or refused (`still` event).
+    pub(crate) fn still_outcome(&self, id: u64, saved: &Result<()>) {
+        let error = saved.as_ref().err().map(bounded_error);
+        if let Err(error) = self.emit(json!({"event":"still","id":id,"error":error})) {
+            eprintln!("still outcome not reported: {error:#}");
+        }
+    }
+
     /// Installs a wake target for the independent surface's presentation policy.
     pub(crate) fn register_presentation_waker(
         &self,
@@ -1886,6 +1915,7 @@ impl WorkerControl {
             audio_clock: Mutex::new(crate::managed_audio::clock::MediaClock::default()),
             picture_time: AtomicU64::new(0),
             properties: Mutex::new(crate::live_properties::PropertyInbox::default()),
+            stills: Mutex::default(),
             property_waker: Mutex::new(None),
             presentation_waker: Mutex::new(Weak::new()),
         }));
@@ -2614,16 +2644,13 @@ impl WorkerControl {
                 .lock()
                 .expect("property inbox poisoned")
                 .push(&command["property"])?;
-            let waker = self
-                .0
-                .property_waker
-                .lock()
-                .expect("property waker poisoned")
-                .clone();
-            // Woken outside the slot lock: a waker may re-enter this control.
-            if let Some(waker) = waker {
-                waker.wake();
-            }
+            self.wake_source();
+            return Ok(());
+        }
+        if action == "save-still" {
+            let request = crate::still::StillRequest::parse(&command["still"])?;
+            self.stills().ask(request);
+            self.wake_source();
             return Ok(());
         }
         if action == "shared-stop-member" {

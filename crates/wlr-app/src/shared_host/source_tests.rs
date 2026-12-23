@@ -1056,6 +1056,24 @@ fn a_queued_property_change_wakes_the_group_participants() {
     assert!(!signals.take_stale(0), "uninstalled");
 }
 
+/// A picture request wakes the source like a property change does.
+#[test]
+fn a_picture_request_wakes_the_source() {
+    let (control, _events) = property_control();
+    let signals = Arc::new(SourceSignals::default());
+    control.set_property_waker(Some(Waker::from(Arc::clone(&signals))));
+    let request = crate::still::StillRequest {
+        id: 1,
+        output: "DP-2".into(),
+        path: "/cache/still.jpg".into(),
+    };
+    control
+        .command_for_test(&serde_json::json!({"command":"save-still","still":request.command()}))
+        .unwrap();
+    assert!(signals.take_stale(0) && signals.take_stale(1));
+    assert_eq!(control.stills().take(Some("DP-2")), Some(request));
+}
+
 /// The reuse window of a canvas follows the fastest active output composing
 /// that canvas, not a faster output of another canvas.
 #[test]
@@ -2133,6 +2151,54 @@ mod gpu {
                 assert!(control.desktop_muted());
             }
         }
+        presenter.shutdown().expect("detach offscreen output");
+        source.leave(0).expect("retire the source");
+    }
+
+    /// The picture is the frame on screen, pixel for pixel, and costs the
+    /// output nothing: no present is owed for it and the next one is ordinary.
+    #[test]
+    #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
+    fn a_still_is_the_presented_frame_and_owes_no_present() {
+        use wlr_platform::{PresentOutcome, Presenter};
+
+        let (mut presenter, source, gpu, display) = static_output(None, vec![60]);
+        assert!(
+            source.lock().still(0, &gpu, SIZE).unwrap().is_none(),
+            "nothing is drawn yet"
+        );
+        assert_eq!(
+            presenter.present(Duration::ZERO).unwrap(),
+            PresentOutcome::Presented
+        );
+        let mut shown = readback(&gpu, &presenter.presented_frame().expect("presented"));
+        for pixel in shown.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let still = source.lock().still(0, &gpu, SIZE).unwrap().expect("drawn");
+        assert_eq!(still.size, SIZE);
+        assert!(
+            shown.iter().any(|&byte| byte != shown[0]),
+            "not a flat frame"
+        );
+        assert!(
+            still.readback.rgba(&gpu).unwrap() == shown,
+            "the same pixels"
+        );
+        presenter.update(Duration::ZERO).unwrap();
+        assert!(!presenter.frame_pending());
+        assert_eq!(display.stats().presents, 1);
+
+        // A pause edge ends the frame the outputs reuse, not the picture.
+        source
+            .lock()
+            .canvases
+            .get_mut(CanvasId::SOLE)
+            .unwrap()
+            .current = None;
+        let paused = source.lock().still(0, &gpu, SIZE).unwrap().expect("kept");
+        assert!(paused.readback.rgba(&gpu).unwrap() == shown, "still them");
+
         presenter.shutdown().expect("detach offscreen output");
         source.leave(0).expect("retire the source");
     }
