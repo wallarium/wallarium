@@ -469,9 +469,9 @@ pub(crate) fn capture_owned_controlled(
 fn refusal(diagnostics: &[u8], code: Option<i32>) -> VideoError {
     let text = String::from_utf8_lossy(diagnostics);
     if let Some((format, allowed)) = text.lines().find_map(refused_format) {
-        return VideoError::Unreadable(
-            format!("format {format} is not supported here, only {allowed}").into(),
-        );
+        return VideoError::Unreadable(bounded(&format!(
+            "format {format} is not supported here, only {allowed}"
+        )));
     }
     said(text.lines()).map_or(VideoError::Backend("ffprobe", code), VideoError::Unreadable)
 }
@@ -506,12 +506,10 @@ fn decode_failure(log: &[u8]) -> Option<Box<str>> {
 }
 
 /// FFmpeg's words in one line: without the reporting components' addresses and the
-/// descriptor path. They can quote the file, so control characters are dropped and the text
-/// is bounded.
+/// descriptor path.
 fn said<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Box<str>> {
-    const MAX_CHARS: usize = 240;
     let input = crate::ffmpeg_input::stdin_path().unwrap_or("stdin");
-    let said: String = lines
+    let said = lines
         .map(|mut line| {
             while let Some((_, rest)) = line
                 .strip_prefix('[')
@@ -524,12 +522,20 @@ fn said<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Box<str>> {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("; ")
-        .replace(&format!("{input}: "), "")
+        .replace(&format!("{input}: "), "");
+    let said = bounded(&said);
+    (!said.is_empty()).then_some(said)
+}
+
+/// Words of a tool can quote the file: no control characters, bounded length.
+fn bounded(words: &str) -> Box<str> {
+    const MAX_CHARS: usize = 240;
+    words
         .chars()
         .filter(|character| !character.is_control())
         .take(MAX_CHARS)
-        .collect();
-    (!said.is_empty()).then(|| said.into())
+        .collect::<String>()
+        .into()
 }
 fn capture_owned_process(
     mut process: Process,
@@ -550,7 +556,9 @@ fn capture_owned_process(
             ))?;
             if let Some(count) = read_available(&mut process.stdout, &mut buffer)? {
                 stdout_eof |= count == 0;
-                control.progress();
+                if count > 0 {
+                    control.progress();
+                }
                 if output.len() + count > MAX_PROBE_BYTES {
                     return Err(VideoError::Limit("probe output"));
                 }
@@ -637,6 +645,15 @@ mod tests {
         assert_eq!(
             refusal(said, Some(1)).to_string(),
             "the media file cannot be read: format gif is not supported here, only mov,avi"
+        );
+        let forged = format!(
+            "[g\x1b[31mif{} @ 0x5] Format not on whitelist 'mov'\n",
+            "x".repeat(5000)
+        );
+        let refused = refusal(forged.as_bytes(), Some(1)).to_string();
+        assert!(
+            !refused.contains('\x1b') && refused.len() < 300,
+            "{refused}"
         );
     }
 
@@ -980,6 +997,19 @@ mod tests {
         assert!(matches!(result, Err(VideoError::Cancelled)), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(1));
         probe.assert_reaped();
+    }
+
+    /// The end of a stream reads as zero bytes again and again; that is no progress.
+    #[test]
+    fn a_probe_that_hangs_after_its_output_ended_is_stalled() {
+        let started = Instant::now();
+        let result = capture_controlled(
+            Command::new("/bin/sh").args(["-c", "exec /bin/sleep 30 >&-"]),
+            &File::open("/dev/null").unwrap(),
+            &PrepareCancel::with_limits(Duration::from_millis(300), Duration::from_secs(20)),
+        );
+        assert!(matches!(result, Err(VideoError::Timeout(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

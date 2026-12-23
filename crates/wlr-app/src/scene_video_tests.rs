@@ -30,20 +30,50 @@ fn children() -> Vec<u32> {
         .collect()
 }
 
+/// Freezes the next `probes` ffprobe processes of this test and then asks `stop` to stop;
+/// returns when it asked.
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_during_hung_probes(
+    stop: &wlr_platform::StopToken,
+    probes: usize,
+) -> std::thread::JoinHandle<Instant> {
+    use rustix::process::{Pid, Signal, kill_process};
+    let stop = stop.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut hung = std::collections::BTreeSet::new();
+        while hung.len() < probes {
+            assert!(Instant::now() < deadline, "no ffprobe to freeze");
+            for pid in children() {
+                let name = std::fs::read_to_string(format!("/proc/{pid}/comm"));
+                if name.is_ok_and(|name| name == "ffprobe\n") && !hung.contains(&pid) {
+                    let id = Pid::from_raw(pid.cast_signed()).expect("child pid");
+                    kill_process(id, Signal::STOP).expect("freeze ffprobe");
+                    hung.insert(pid);
+                }
+            }
+            std::thread::yield_now();
+        }
+        let requested = Instant::now();
+        stop.stop();
+        requested
+    })
+}
+
 fn prepare(
     gpu: &wlr_render::Gpu,
     scene: &mut wlr_content::Scene,
 ) -> Result<SceneProducer, crate::cleanup::Cleanup> {
-    prepare_managed(gpu, scene, None)
+    prepare_managed(gpu, scene, None, &wlr_platform::StopToken::default())
 }
 
 fn prepare_managed(
     gpu: &wlr_render::Gpu,
     scene: &mut wlr_content::Scene,
     management: Option<&crate::manager::WorkerControl>,
+    stop: &wlr_platform::StopToken,
 ) -> Result<SceneProducer, crate::cleanup::Cleanup> {
     let mut scripts = crate::scene_script_host::Factory::new(None, 60, None).unwrap();
-    let stop = wlr_platform::StopToken::default();
     SceneProducer::prepare(
         gpu,
         FORMAT,
@@ -51,7 +81,7 @@ fn prepare_managed(
             scene,
             scripts: &mut scripts,
             management,
-            stop: &stop,
+            stop,
             monitor: None,
             sound: None,
             placement: wlr_render::Placement::default(),
@@ -188,8 +218,8 @@ fn scene_video_on_a_hosted_clock_starts_at_its_first_frame_when_shown_late() {
     let fixture = fixture::VideoScene::new();
     let mut scene = load(&fixture);
     let gpu = gpu();
-    let mut producer =
-        prepare_managed(&gpu, &mut scene, Some(&control)).expect("video scene producer");
+    let mut producer = prepare_managed(&gpu, &mut scene, Some(&control), &control.stop_token())
+        .expect("video scene producer");
     let ms = Duration::from_millis;
     let start = ms(100_100);
     activate(&mut producer, start);
@@ -219,6 +249,25 @@ fn scene_video_first_frame_decoded_before_a_late_service_counts_after_the_deadli
         .expect("a frame decoded within the deadline is not refused");
     assert!(videos.ready());
     videos.stop().expect("clean stop");
+    assert_eq!(children(), Vec::<u32>::new());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires FFmpeg with libx264 and Vulkan; stop while a probe hangs"]
+fn scene_video_stop_request_ends_a_preparation_whose_probe_hangs() {
+    let fixture = fixture::VideoScene::new();
+    let mut scene = load(&fixture);
+    let gpu = gpu();
+    let stop = wlr_platform::StopToken::default();
+    let requested = stop_during_hung_probes(&stop, 1);
+    let refused = prepare_managed(&gpu, &mut scene, None, &stop)
+        .err()
+        .expect("a stopped preparation");
+    let took = requested.join().expect("stop request").elapsed();
+    eprintln!("stop with a hung probe of a scene video: {took:?}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(refused.confirmed, "{}", refused.error);
     assert_eq!(children(), Vec::<u32>::new());
 }
 

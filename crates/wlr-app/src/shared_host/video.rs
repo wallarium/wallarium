@@ -72,13 +72,20 @@ impl VideoProducer {
             sound,
             placement,
             management,
-            ..
+            stop,
         } = start;
         renderer.set_placement(placement);
         let output = crate::video::renderable_output(output, gpu);
         let playback = match sound {
-            Some((options, group)) => LiveVideoPlayback::new_grouped(input, options, group, output),
-            None => LiveVideoPlayback::new_with_output(input, None, output),
+            Some((options, group)) => {
+                LiveVideoPlayback::new_grouped(input, options, group, output, stop)
+            }
+            None => LiveVideoPlayback::new_with_output(
+                input,
+                None,
+                output,
+                &wlr_video::PrepareCancel::stopped_by(stop.shared_flag()),
+            ),
         }
         .map_err(|error| Cleanup::of_preparation(&error))?;
         let mut producer = Self::new(renderer, playback);

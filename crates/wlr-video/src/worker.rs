@@ -404,7 +404,7 @@ impl VideoDecoder {
     /// NO_SYMLINKS. Each tool gets its own description of the retained file as stdin
     /// (`ffmpeg_input::independent`) and opens only the fixed stdin path
     /// (`ffmpeg_input::stdin_path`), so probe, video and audio never share an offset.
-    /// Probe waits at most five seconds. Read-ahead is at most 16 frames / 64 MiB,
+    /// Probing ends by the limits of [`crate::PrepareCancel`]. Read-ahead is at most 16 frames / 64 MiB,
     /// plus one worker-held frame and one partial frame. A full queue sleeps until
     /// consumption or cancellation, without expiring the native progress deadline.
     ///

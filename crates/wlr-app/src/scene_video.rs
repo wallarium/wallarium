@@ -29,9 +29,9 @@ use crate::{
 /// A scene without video textures holds an empty set.
 pub(crate) struct SceneVideos {
     videos: Vec<SceneVideo>,
-    /// The scene preparation's five-second deadline; bounds the spool copy
-    /// and the wait for the first frames. Nothing cancels it: preparation runs
-    /// on the presenting thread, which ends it by dropping the producer.
+    /// One budget of all the videos: the spool copy, every probe and the wait for the
+    /// first frames. The stop request of the source ends it, for the copy and the probes
+    /// block the presenting thread.
     preparation: PrepareCancel,
 }
 
@@ -100,7 +100,7 @@ impl SceneVideos {
                 .check(PrepareStage::Snapshot)
                 .map_err(anyhow::Error::from)
                 .and_then(|()| batch.snapshot(&texture.source, control))
-                .and_then(|file| SceneVideo::open(texture, file))
+                .and_then(|file| SceneVideo::open(texture, file, control))
                 .with_context(|| format!("scene video texture {}", texture.name));
             match video {
                 Ok(video) => {
@@ -256,11 +256,12 @@ fn loop_duration(texture: &SceneVideoTexture, info: &wlr_video::VideoInfo) -> Re
 }
 
 impl SceneVideo {
-    fn open(texture: &SceneVideoTexture, file: File) -> Result<Self> {
+    fn open(texture: &SceneVideoTexture, file: File, control: &PrepareCancel) -> Result<Self> {
         let mut playback = VideoPlayback::new_with_output(
             file,
             VideoOutput::RgbaSrgb,
             VideoDecodePolicy::Software,
+            control,
         )?;
         let duration = match loop_duration(texture, playback.info()) {
             Ok(duration) => duration,
@@ -319,4 +320,4 @@ pub(crate) mod fixture;
 
 #[cfg(test)]
 #[path = "scene_video_tests.rs"]
-mod tests;
+pub(crate) mod tests;

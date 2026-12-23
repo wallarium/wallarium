@@ -1488,8 +1488,11 @@ fn run_wallpaper_group(
             capture_bytes,
         )?;
         renderer.set_placement(placement);
-        let mut videos =
-            scene_video::SceneVideos::open(&scene, &renderer, wlr_video::PrepareCancel::new())?;
+        let mut videos = scene_video::SceneVideos::open(
+            &scene,
+            &renderer,
+            wlr_video::PrepareCancel::stopped_by(worker_stop.shared_flag()),
+        )?;
         let mut scripts = match factory.launch(&mut scene, management.as_ref(), &worker_stop) {
             Ok(scripts) => scripts,
             Err(primary) => return web::finish(Err(primary), videos.stop()),
@@ -1529,6 +1532,7 @@ fn run_wallpaper_group(
             wlr_content::open_project_file(project, metadata.file())?,
             video::renderable_output(video_output, &gpu),
             wlr_video::VideoDecodePolicy::Software,
+            &wlr_video::PrepareCancel::stopped_by(worker_stop.shared_flag()),
         )?;
         let result = (|| -> Result<_> {
             let frame = video.capture_output(Duration::from_secs_f64(time))?;

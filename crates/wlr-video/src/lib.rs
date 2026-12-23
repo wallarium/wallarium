@@ -326,7 +326,7 @@ impl Decoder {
     /// NO_SYMLINKS). Each spawn gets its own description of the retained file as stdin
     /// (`ffmpeg_input::independent`); FFmpeg opens only the fixed per-OS stdin path
     /// (`ffmpeg_input::stdin_path`), preserving seekability without reopening a wallpaper path.
-    /// Probe waits at most five seconds. Decode uses nonblocking pipes; call [`Self::stop`]
+    /// Probing ends by the limits of [`crate::PrepareCancel`]. Decode uses nonblocking pipes; call [`Self::stop`]
     /// before dropping an active decoder to ensure bounded child reaping.
     ///
     /// # Errors

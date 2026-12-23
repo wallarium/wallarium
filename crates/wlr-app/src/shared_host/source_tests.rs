@@ -3415,8 +3415,52 @@ mod video_gpu {
             std::fs::File::open(path).expect("clip"),
             None,
             wlr_video::VideoOutput::RgbaSrgb,
+            &wlr_video::PrepareCancel::new(),
         )
         .expect("decoder")
+    }
+
+    /// A worker asked to stop while ffprobe hangs is gone long before the service's grace
+    /// period ends, with and without sound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and Vulkan; stop while a probe hangs"]
+    fn a_stop_request_ends_a_video_preparation_whose_probe_hangs() {
+        use crate::scene_video::tests::stop_during_hung_probes;
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = clip(dir.path());
+        let gpu = Gpu::new(Gpu::instance(), None).expect("offscreen Vulkan device");
+        let policy = crate::audio::GroupPolicy::new(dir.path(), None).expect("sound group");
+        for sound in [false, true] {
+            let stop = wlr_platform::StopToken::default();
+            let requested = stop_during_hung_probes(&stop, 1 + usize::from(sound));
+            let start = crate::shared_host::VideoStart {
+                input: std::fs::File::open(&path).expect("clip"),
+                output: wlr_video::VideoOutput::RgbaSrgb,
+                sound: sound.then(|| {
+                    let options = wlr_audio::PlaybackOptions {
+                        sink: None,
+                        volume: 1.,
+                        muted: false,
+                    };
+                    (options, policy.client())
+                }),
+                management: None,
+                stop: &stop,
+                placement: wlr_render::Placement::default(),
+            };
+            let refused = crate::shared_host::video::VideoProducer::prepare(
+                &gpu,
+                wgpu::TextureFormat::Rgba8Unorm,
+                start,
+            )
+            .err()
+            .expect("a stopped preparation");
+            let took = requested.join().expect("stop request").elapsed();
+            eprintln!("stop with a hung probe, sound {sound}: {took:?}");
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert!(refused.confirmed, "{}", refused.error);
+        }
     }
 
     fn staged(core: &SourceCore) -> Option<Duration> {

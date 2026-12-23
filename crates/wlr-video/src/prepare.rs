@@ -45,6 +45,8 @@ impl PrepareStage {
 #[derive(Debug, Clone)]
 pub struct PrepareCancel {
     cancelled: Arc<AtomicBool>,
+    /// The stop request of the whole process or group, which its owner sets.
+    stop: Option<Arc<AtomicBool>>,
     started: Instant,
     /// Nanoseconds from `started` to the last progress of any clone.
     progress: Arc<AtomicU64>,
@@ -56,6 +58,14 @@ impl PrepareCancel {
     pub fn new() -> Self {
         Self::with_limits(STALL_LIMIT, TOTAL_LIMIT)
     }
+    /// [`Self::new`] that also ends as cancelled once `stop` is set: a probe blocks the
+    /// thread that would otherwise notice the request.
+    pub fn stopped_by(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop: Some(stop),
+            ..Self::new()
+        }
+    }
     /// Start one budget of `budget` in all, whatever the progress.
     pub fn within(budget: Duration) -> Self {
         Self::with_limits(budget, budget)
@@ -63,6 +73,7 @@ impl PrepareCancel {
     pub(crate) fn with_limits(stall: Duration, total: Duration) -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            stop: None,
             started: Instant::now(),
             progress: Arc::new(AtomicU64::new(0)),
             stall,
@@ -129,7 +140,10 @@ impl PrepareCancel {
     /// # Errors
     /// Explicit cancellation, or a timeout that names `stage`.
     pub fn check(&self, stage: PrepareStage) -> Result<(), VideoError> {
-        if self.cancelled.load(Ordering::Acquire) {
+        let stop = self.stop.as_deref();
+        if self.cancelled.load(Ordering::Acquire)
+            || stop.is_some_and(|stop| stop.load(Ordering::Acquire))
+        {
             return Err(VideoError::Cancelled);
         }
         let progress = Duration::from_nanos(self.progress.load(Ordering::Acquire));
@@ -305,6 +319,21 @@ mod tests {
         ));
         assert!(!failure.retirement_pending());
         assert!(shared.check(PrepareStage::Sound).is_err());
+    }
+
+    #[test]
+    fn the_stop_request_of_the_source_cancels_and_a_cancel_leaves_it_alone() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = PrepareCancel::stopped_by(Arc::clone(&stop));
+        cancelled.cancel();
+        assert!(!stop.load(Ordering::Acquire));
+        let stopped = PrepareCancel::stopped_by(Arc::clone(&stop)).clone();
+        stopped.check(PrepareStage::Probe).expect("not stopped yet");
+        stop.store(true, Ordering::Release);
+        assert!(matches!(
+            stopped.check(PrepareStage::Probe),
+            Err(VideoError::Cancelled)
+        ));
     }
 
     #[test]
