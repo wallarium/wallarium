@@ -109,11 +109,46 @@ fn output_watch_knows_of_the_loss_before_its_thread() {
     assert_eq!(watch.snapshot(), shown);
     drop(server);
     let lost = OutputsSnapshot {
-        revision: 2,
+        revision: 1,
         outputs: WatchedOutputs::CompositorLost,
     };
     assert_eq!(watch.snapshot(), lost);
-    assert_eq!(watch.snapshot(), lost, "one change");
+    let stored = watch.latest.lock().unwrap().snapshot.clone();
+    assert_eq!(stored, shown, "the change is left to the thread");
+}
+
+/// Whoever asks first does not take the wake away: the thread still publishes
+/// the loss and wakes the manager for it.
+#[test]
+fn output_watch_wakes_for_a_loss_that_was_asked_about_first() {
+    struct Wakes(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for Wakes {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let display = Display::new("output-watch-asked");
+    let wakes = std::sync::Arc::new(Wakes(0.into()));
+    let waker = std::task::Waker::from(std::sync::Arc::clone(&wakes));
+    let watch = OutputWatch::watch(display.session(), Some(waker)).expect("watch");
+    let mut compositor = display.accept();
+    announce(&mut compositor, "DP-1");
+    wait_for(&watch, "DP-1");
+    let count = || wakes.0.load(std::sync::atomic::Ordering::SeqCst);
+    eventually("the outputs wake", || (count() == 1).then_some(()));
+    // The lock holds the thread back until the question is answered.
+    let held = watch.latest.lock().unwrap();
+    drop(compositor);
+    let connection = held.connection.clone().unwrap();
+    eventually("the kernel knows", || {
+        crate::wayland_watch::hung_up(&connection).then_some(())
+    });
+    assert_eq!(held.now().outputs, WatchedOutputs::CompositorLost);
+    drop(held);
+    eventually("the loss wakes", || (count() == 2).then_some(()));
+    let published = watch.latest.lock().unwrap().snapshot.clone();
+    assert_eq!(published.outputs, WatchedOutputs::CompositorLost);
+    assert_eq!(published.revision, 2);
 }
 
 #[test]

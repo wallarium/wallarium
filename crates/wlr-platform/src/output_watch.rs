@@ -88,6 +88,26 @@ struct Latest {
     connection: Option<Connection>,
 }
 
+#[cfg(target_os = "linux")]
+impl Latest {
+    /// The answer at this moment. A compositor that has closed the connection
+    /// is lost even if the thread has not come to read that yet: whoever asks
+    /// because another client of it has just ended gets the answer that the
+    /// end already implies. Only the answer says so. The change itself, with
+    /// its revision and its wake, stays the thread's to publish.
+    fn now(&self) -> OutputsSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        let closed = || {
+            let connection = self.connection.as_ref();
+            connection.is_some_and(crate::wayland_watch::hung_up)
+        };
+        if matches!(snapshot.outputs, WatchedOutputs::Connected(_)) && closed() {
+            snapshot.outputs = WatchedOutputs::CompositorLost;
+        }
+        snapshot
+    }
+}
+
 /// No output watch on this OS.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub struct OutputWatch {
@@ -156,24 +176,10 @@ impl OutputWatch {
         })
     }
 
-    /// The snapshot as of now. A compositor that has closed the connection is
-    /// lost even if the thread has not come to read that yet: whoever asks
-    /// because another client of it has just ended gets the answer that the
-    /// end already implies. The thread tells later whether the session is over.
+    /// The snapshot as of now: a compositor that has closed the connection is
+    /// lost even before the change is published.
     pub fn snapshot(&self) -> OutputsSnapshot {
-        let mut latest = self.latest.lock().expect("output snapshot poisoned");
-        let Latest {
-            snapshot,
-            connection,
-        } = &mut *latest;
-        if matches!(snapshot.outputs, WatchedOutputs::Connected(_))
-            && connection
-                .as_ref()
-                .is_some_and(crate::wayland_watch::hung_up)
-        {
-            output_watch_rules::publish(snapshot, WatchedOutputs::CompositorLost);
-        }
-        snapshot.clone()
+        self.latest.lock().expect("output snapshot poisoned").now()
     }
 }
 

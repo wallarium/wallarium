@@ -331,7 +331,6 @@ fn drain(connection: &Connection) -> WaylandError {
     }
 }
 
-/// Whether the compositor closed its end of the connection.
 /// The first connect never reports `WaylandCompositorLost`: a missing or wrong
 /// socket there is a setup error, not the loss of an established connection.
 fn connect_error(error: ConnectError) -> PlatformError {
