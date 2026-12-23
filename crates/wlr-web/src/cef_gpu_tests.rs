@@ -717,15 +717,15 @@ fn icd_driver_must_match_the_expected_vendor_drivers() {
     );
 }
 #[test]
-fn production_icd_handoff_reopens_independent_zero_offset_for_every_launch() {
+fn production_config_handoff_reopens_independent_zero_offset_for_every_launch() {
     let fixture = Fixture::new();
     let mut retained = fixture.open("valid.json").unwrap();
     let mut expected = Vec::new();
     retained.read_to_end(&mut expected).unwrap();
     assert!(!expected.is_empty());
     let retained_at_end = retained.stream_position().unwrap();
-    let mut first = icd_handoff(&retained).unwrap();
-    let mut second = icd_handoff(&retained).unwrap();
+    let mut first = config_handoff(&retained).unwrap();
+    let mut second = config_handoff(&retained).unwrap();
     assert_eq!(first.stream_position().unwrap(), 0);
     assert_eq!(second.stream_position().unwrap(), 0);
     let mut prefix = [0; 7];
@@ -739,7 +739,7 @@ fn production_icd_handoff_reopens_independent_zero_offset_for_every_launch() {
     let mut rest = Vec::new();
     first.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, expected[7..]);
-    let mut recovery = icd_handoff(&retained).unwrap();
+    let mut recovery = config_handoff(&retained).unwrap();
     drop(retained);
     assert_eq!(recovery.stream_position().unwrap(), 0);
     let mut recovered = Vec::new();
@@ -768,7 +768,17 @@ fn accelerated_browser_entry_requires_exact_wayland_profile_and_path_switch() {
     assert!(validate(accelerated.clone()).is_err(), "missing path");
     accelerated.push(path.into());
     assert_eq!(validate(accelerated.clone()).unwrap(), Some(identity()));
+    let mut gl = args(&ACCELERATED_GL_FLAGS);
+    assert!(validate(gl.clone()).is_err(), "GL without the DMA-BUF path");
+    gl.push(path.into());
+    assert_eq!(validate(gl.clone()).unwrap(), Some(identity()));
+    assert_eq!(Angle::of_launch(&gl), Some(Angle::Gl));
+    assert_eq!(Angle::of_launch(&accelerated), Some(Angle::Vulkan));
+    assert_eq!(Angle::of_launch(&args(&HARDWARE_FLAGS)), None);
+    gl.push("--use-angle=vulkan".into());
+    assert!(validate(gl).is_err(), "two ANGLE backends");
     for flag in [
+        "--use-angle=gl-egl",
         "--disable-gpu-compositing",
         "--ozone-platform=headless",
         "--disable-gpu",
@@ -795,7 +805,7 @@ fn browser_profile_selects_flags_scope_and_frames() {
     use crate::sandbox::ScopeProfile;
     for (dmabuf_frames, hardware, profile, flags, scope, memory_max, arg, frames) in [
         (
-            false,
+            None,
             false,
             BrowserProfile::Cpu,
             CPU_FLAGS.as_slice(),
@@ -805,7 +815,7 @@ fn browser_profile_selects_flags_scope_and_frames() {
             "shared-memory",
         ),
         (
-            false,
+            None,
             true,
             BrowserProfile::GpuSharedMemory,
             HARDWARE_FLAGS.as_slice(),
@@ -815,9 +825,9 @@ fn browser_profile_selects_flags_scope_and_frames() {
             "shared-memory",
         ),
         (
-            true,
+            Some(Angle::Vulkan),
             false,
-            BrowserProfile::GpuDmabuf,
+            BrowserProfile::GpuDmabuf(Angle::Vulkan),
             ACCELERATED_FLAGS.as_slice(),
             ScopeProfile::GpuComposited,
             1792 * 1024 * 1024,
@@ -825,10 +835,20 @@ fn browser_profile_selects_flags_scope_and_frames() {
             "dmabuf",
         ),
         (
+            Some(Angle::Vulkan),
             true,
-            true,
-            BrowserProfile::GpuDmabuf,
+            BrowserProfile::GpuDmabuf(Angle::Vulkan),
             ACCELERATED_FLAGS.as_slice(),
+            ScopeProfile::GpuComposited,
+            1792 * 1024 * 1024,
+            "--wlr-scope-profile=gpu",
+            "dmabuf",
+        ),
+        (
+            Some(Angle::Gl),
+            true,
+            BrowserProfile::GpuDmabuf(Angle::Gl),
+            ACCELERATED_GL_FLAGS.as_slice(),
             ScopeProfile::GpuComposited,
             1792 * 1024 * 1024,
             "--wlr-scope-profile=gpu",
@@ -836,7 +856,7 @@ fn browser_profile_selects_flags_scope_and_frames() {
         ),
     ] {
         let selected = BrowserProfile::select(dmabuf_frames, hardware);
-        let case = format!("dmabuf_frames={dmabuf_frames} hardware={hardware}");
+        let case = format!("dmabuf_frames={dmabuf_frames:?} hardware={hardware}");
         assert_eq!(selected, profile, "{case}");
         assert_eq!(selected.flags(), flags, "{case}");
         assert_eq!(selected.scope(), scope, "{case}");
@@ -849,4 +869,71 @@ fn browser_profile_selects_flags_scope_and_frames() {
         assert_eq!(ScopeProfile::from_bootstrap_arg(arg), Some(scope), "{case}");
         assert_eq!(selected.frames_label(), frames, "{case}");
     }
+}
+
+#[test]
+fn the_gpu_is_listed_on_the_sandbox_pci_bus_by_a_link_to_its_bound_directory() {
+    let device = Path::new("/sys/devices/pci0000:20/0000:20:03.1/0000:26:00.0");
+    let mut command = Command::new("bwrap");
+    list_on_pci_bus(&mut command, device, "0000:26:00.0");
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "--dir",
+            "/sys/bus/pci/devices",
+            "--symlink",
+            "/sys/devices/pci0000:20/0000:20:03.1/0000:26:00.0",
+            "/sys/bus/pci/devices/0000:26:00.0",
+        ]
+    );
+}
+
+#[test]
+fn angle_uses_gl_only_on_nvidia_with_its_egl_installed() {
+    let fixture = Fixture::new();
+    let egl = fixture.libraries.join("libEGL.so.1");
+    let vendor = fixture.libraries.join("libEGL_nvidia.so.0");
+    let choose = |nvidia| nvidia_egl(&fixture.layout(), nvidia);
+    assert_eq!(choose(true), None, "no EGL");
+    std::fs::write(&egl, elf(true)).unwrap();
+    assert_eq!(choose(true), None, "no EGL of the driver");
+    std::fs::write(&vendor, elf(true)).unwrap();
+    assert_eq!(choose(true), Some(vendor.canonicalize().unwrap()));
+    assert_eq!(choose(false), None, "another driver");
+    std::fs::write(&vendor, b"not an object").unwrap();
+    assert_eq!(choose(true), None, "an unusable library");
+}
+
+/// Debian links the library through `/etc/alternatives`, which the sandbox lacks.
+#[test]
+fn the_egl_vendor_names_the_library_behind_alternatives() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.libraries.join("libEGL.so.1"), elf(true)).unwrap();
+    let current = fixture.libraries.join("nvidia/current");
+    std::fs::create_dir_all(&current).unwrap();
+    let library = current.join("libEGL_nvidia.so.550.163.01");
+    std::fs::write(&library, elf(true)).unwrap();
+    let alternatives = fixture.root.join("etc/alternatives");
+    std::fs::create_dir_all(&alternatives).unwrap();
+    let alternative = alternatives.join("glx--libEGL_nvidia.so.0");
+    symlink(&library, &alternative).unwrap();
+    symlink(&alternative, fixture.libraries.join("libEGL_nvidia.so.0")).unwrap();
+    assert_eq!(
+        nvidia_egl(&fixture.layout(), true),
+        Some(library.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn only_the_zygote_of_the_gpu_process_changes_its_heap() {
+    assert!(forks_gpu_process(&args(&[
+        "--type=zygote",
+        "--no-zygote-sandbox"
+    ])));
+    assert!(!forks_gpu_process(&args(&["--type=zygote"])));
+    assert!(!forks_gpu_process(&args(&["--no-zygote-sandbox"])));
 }

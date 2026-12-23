@@ -167,13 +167,28 @@ impl Record {
             StopCause::ChildExit if self.exited_cleanly() => {
                 Some(crate::CefRecoveryReason::TransportDisconnected)
             }
-            StopCause::ChildExit if !signal && matches!(status, 134 | 137 | 139) => {
+            StopCause::ChildExit if !signal && status == 137 => {
                 Some(crate::CefRecoveryReason::ProcessExited)
             }
-            StopCause::ChildSignal if signal && matches!(status, 6 | 9 | 11) => {
+            StopCause::ChildSignal if signal && status == 9 => {
                 Some(crate::CefRecoveryReason::ProcessExited)
             }
-            _ => None,
+            _ => self
+                .crashed()
+                .then_some(crate::CefRecoveryReason::ProcessExited),
+        }
+    }
+
+    /// The browser ended itself: a fault, or Chromium's own fatal check, which
+    /// traps. bwrap reports the signal as 128 + its number.
+    fn crashed(self) -> bool {
+        let Phase::Final { signal, status, .. } = self.phase else {
+            return false;
+        };
+        match self.cause {
+            StopCause::ChildExit => !signal && matches!(status, 133 | 134 | 139),
+            StopCause::ChildSignal => signal && matches!(status, 5 | 6 | 11),
+            _ => false,
         }
     }
 
@@ -401,6 +416,9 @@ impl Observed {
     }
     pub(crate) fn frame_path_failed(&self) -> bool {
         self.final_record.is_some_and(Record::frame_path_failed)
+    }
+    pub(crate) fn crashed(&self) -> bool {
+        self.final_record.is_some_and(Record::crashed)
     }
     pub(crate) fn closing(&self) -> bool {
         self.closing.is_some()

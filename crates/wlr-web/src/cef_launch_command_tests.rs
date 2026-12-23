@@ -5,7 +5,9 @@
 //! The expected argv is fixed here. Renderer projections owned by `cef_gpu`
 //! (runtime, GPU node) are taken from their own `mount` calls.
 use super::*;
-use crate::cef_gpu::{ACCELERATED_FLAGS, CPU_FLAGS, HARDWARE_FLAGS, Hardware, SoftwareRenderer};
+use crate::cef_gpu::{
+    ACCELERATED_FLAGS, BrowserProfile, CPU_FLAGS, HARDWARE_FLAGS, Hardware, SoftwareRenderer,
+};
 use crate::{GpuSelection, Viewport};
 
 struct Runtime(PathBuf);
@@ -264,7 +266,7 @@ impl Expected<'_> {
         }
         argv.extend(strings(&["/usr/test/sh", "-c"]));
         argv.push(format!(
-            "ulimit -c 0 && exec /app/wlr-cef-helper {} --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-extensions --disable-dev-shm-usage --lang=en-US \"$@\" 3<&0 4>&1 0</dev/null 1>/dev/null",
+            "ulimit -c 0 && exec /app/wlr-cef-helper {} --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-extensions --disable-component-extensions-with-background-pages --disable-dev-shm-usage --lang=en-US \"$@\" 3<&0 4>&1 0</dev/null 1>/dev/null",
             self.flags.join(" ")
         ));
         argv.extend(strings(&[
@@ -500,7 +502,7 @@ fn hardware_launch_with_sink_adds_wayland_and_the_second_socket() {
             timeout: None,
             runtime: segment(|command| hardware.mount_runtime(command, &runtime.runtime())),
             gpu: segment(|command| hardware.mount(command)),
-            flags: &ACCELERATED_FLAGS,
+            flags: BrowserProfile::GpuDmabuf(hardware.angle()).flags(),
             accelerated: true,
             gpu_composited: true,
             session_ms: "0",
@@ -637,6 +639,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
     for (ready, fault) in [
         (false, cef_gpu_frames::CopyFault::Startup),
         (true, cef_gpu_frames::CopyFault::Timeout),
+        (true, cef_gpu_frames::CopyFault::SoftwareFrame),
     ] {
         // A clean ChildExit/86 Final authorizes recovery. No Final, a denied
         // first cause, or exhausted resources must leave the owner terminal.
@@ -2056,6 +2059,135 @@ fn status_hangup_with_queued_final_starts_a_window_after_the_startup_budget() {
         .note_frame_path_failure(&mut owner.views, &error);
     assert!(config.gpu_frames.sink(true).is_none());
     owner.stop().unwrap();
+}
+
+/// A driver that cannot start leaves Chromium without a GPU: it ends itself or draws in
+/// software. Neither may reach the desktop as a frame of the DMA-BUF path.
+#[test]
+#[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and a GPU; browser with a broken driver"]
+fn a_browser_with_a_broken_driver_never_stays_on_the_dmabuf_path() {
+    use crate::{CefRecovery, CefRecoveryPoll, Viewport};
+    let helper = std::env::var_os("WLR_CEF_HELPER").expect("WLR_CEF_HELPER");
+    let runtime = std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
+    for (run, angle) in [Angle::Gl, Angle::Gl, Angle::Gl, Angle::Vulkan]
+        .into_iter()
+        .enumerate()
+    {
+        let mut config = gpu_frames(
+            CefConfig::new(Path::new(&helper), Path::new(&runtime)).unwrap(),
+            Arc::new(Sink),
+        );
+        let hardware = Hardware::open_system(&GpuSelection::default()).unwrap();
+        config.hardware = Some(Arc::new(hardware.with_broken_driver(angle)));
+        let mut owner = Some(
+            CefInstance::launch_project(
+                &config,
+                crate::WebAssets::open(&root, "index.html").unwrap(),
+                Viewport::new(128, 96).unwrap(),
+            )
+            .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(15);
+        let session = owner.as_mut().unwrap();
+        let error = loop {
+            assert!(
+                Instant::now() < until,
+                "run {run}: {}",
+                session.diagnostics()
+            );
+            match session
+                .view_mut(crate::CefViewId::FIRST)
+                .unwrap()
+                .poll_frame()
+            {
+                Ok(CefPoll::Frame(_)) => panic!("run {run} {angle:?}: a frame without a GPU"),
+                Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            cef_gpu_frames::failure_reason(&error).is_some(),
+            "run {run} {angle:?}: {error}"
+        );
+        assert!(config.gpu_frames.sink(true).is_none());
+        if angle == Angle::Vulkan {
+            continue; // Shared memory needs the same driver.
+        }
+        let mut recovery = CefRecovery::recreate(&mut owner).unwrap();
+        let mut session = loop {
+            assert!(Instant::now() < until, "run {run}: bounded recreation");
+            match recovery.poll().unwrap() {
+                CefRecoveryPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
+                CefRecoveryPoll::Ready(session) => break *session,
+                other => panic!("run {run}: {other:?}; {:?}", recovery.failure()),
+            }
+        };
+        loop {
+            assert!(
+                Instant::now() < until,
+                "run {run}: {}",
+                session.diagnostics()
+            );
+            let mut view = session.view_mut(crate::CefViewId::FIRST).unwrap();
+            if let CefPoll::Frame(paint) = view.poll_frame().unwrap() {
+                view.recycle_paint(paint).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        session.stop().unwrap();
+    }
+}
+
+/// Chromium traps when no GPU process starts. Before the first paint that ends the
+/// DMA-BUF path; later, or without a word about the GPU process, the same browser is
+/// started again.
+#[test]
+fn a_browser_crash_before_the_first_paint_falls_back_to_shared_memory() {
+    for (painted, gpu_exits) in [(false, 1), (false, 0), (true, 1)] {
+        let falls_back = !painted && gpu_exits > 0;
+        let runtime = Runtime::new();
+        let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
+        resource_counters(&mut owner, false);
+        let pid = 123;
+        owner.instance.supervisor.bind(pid);
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        owner.instance.output = File::from(OwnedFd::from(reader));
+        let mut status = File::from(OwnedFd::from(writer));
+        status
+            .write_all(&child_exit_final(pid, 133, 1).encode())
+            .unwrap();
+        rustix::net::shutdown(&status, rustix::net::Shutdown::Write).unwrap();
+        owner.instance.diagnostics =
+            b"[2:2:FATAL:a.cc:385] GPU process isn't usable. Goodbye.\n\nWLR_CAPS_STOP1 {}\n"
+                .to_vec();
+        owner.instance.gpu_exits = gpu_exits;
+        owner.instance.first_paint = painted.then(Instant::now);
+
+        let error = loop {
+            if let Err(error) = owner.instance.health(&mut owner.views) {
+                break error;
+            }
+        };
+        assert_eq!(
+            owner.recovery_reason(),
+            Some(CefRecoveryReason::ProcessExited)
+        );
+        assert_eq!(
+            cef_gpu_frames::failure_reason(&error),
+            falls_back.then_some(
+                "the browser crashed before its first paint: GPU process isn't usable. Goodbye."
+            ),
+            "{error}"
+        );
+        owner
+            .instance
+            .note_frame_path_failure(&mut owner.views, &error);
+        assert_eq!(config.gpu_frames.sink(true).is_none(), falls_back);
+        owner.stop().unwrap();
+    }
 }
 
 fn gpu_copy_request() -> cef_gpu_frames::Request {

@@ -199,6 +199,8 @@ impl Paint {
 struct Pool {
     free: Vec<Vec<u8>>,
     gpu_free: Vec<u32>,
+    /// The browser is on the DMA-BUF path.
+    gpu_frames: bool,
     gpu_extent: Option<[u32; 2]>,
     pending: Option<Paint>,
     held: Option<Paint>,
@@ -224,8 +226,13 @@ impl Pool {
 
     fn recycle(&mut self, pixels: Pixels) {
         match pixels {
+            // On the DMA-BUF path only a capture is a CPU frame: its buffer stays as a
+            // credit, without the memory of a whole frame.
+            Pixels::Cpu(_) if self.gpu_frames => self.free.push(Vec::new()),
             Pixels::Cpu(buffer) => self.free.push(buffer),
-            Pixels::Gpu(gpu) => self.gpu_free.push(gpu.slot),
+            Pixels::Gpu(gpu) => {
+                self.gpu_free.push(gpu.slot);
+            }
         }
     }
     fn take_gpu_slot(&mut self, extent: [u32; 2]) -> Option<u32> {
@@ -1609,6 +1616,15 @@ unsafe extern "C" fn capture_result(
         if view.process.stopping.load(Ordering::Acquire) {
             return;
         }
+        // The browser cannot read its own surface, as when its GPU process keeps
+        // ending: shared memory with Vulkan may still work. This holds for every
+        // capture the page waits for, also after a navigation or a new size; without
+        // the other path the same failure ends the browser for good.
+        if success == 0
+            && let Some(capture) = &view.process.gpu_capture
+        {
+            capture.fail(CopyFault::Startup);
+        }
         if success == 0 || result.is_null() || size > super::readiness::MAX_RESULT_BYTES {
             view.readiness
                 .lock()
@@ -1817,6 +1833,15 @@ unsafe extern "C" fn on_paint(
         };
         // SAFETY: CEF holds this callback handler reference throughout this call.
         let view = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.view;
+        // Chromium draws without a GPU after its GPU process failed three times, and
+        // may still end itself later. The display process starts the browser again on
+        // shared memory, where WebGL and composition have the GPU.
+        if let Some(capture) = &view.process.gpu_capture {
+            if !view.process.stopping.load(Ordering::Acquire) {
+                capture.fail(CopyFault::SoftwareFrame);
+            }
+            return;
+        }
         accept_paint(view, [width as u32, height as u32], |pool, held, header| {
             let target = if held {
                 &mut pool.held
@@ -2538,6 +2563,8 @@ pub(crate) fn run() -> Result<(), WebError> {
     } else {
         None
     };
+    #[cfg(target_env = "gnu")]
+    crate::cef_gpu::return_driver_heap(&arguments);
     let outcome = run_cef(&arguments, abi_only, browser_process);
     if let Err(error) = &outcome {
         super::diagnostic::report_exit_error(diagnostics, error);
@@ -2569,9 +2596,13 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         // GPU and differ in how frames reach the host (decision
         // `web/shm-frames-gpu-compositing`).
         let hardware = true;
-        let frames = crate::cef_gpu::BrowserProfile::select(accelerated, hardware).frames_label();
+        let profile = crate::cef_gpu::BrowserProfile::select(
+            crate::cef_gpu::Angle::of_launch(arguments),
+            hardware,
+        );
+        let (backend, frames) = (profile.backend_label(), profile.frames_label());
         diagnostic(format_args!(
-            "CEF hardware policy verified backend=angle-vulkan software_rasterizer=disabled compositing=gpu frames={frames} {}",
+            "CEF hardware policy verified backend={backend} software_rasterizer=disabled compositing=gpu frames={frames} {}",
             identity.label()
         ));
     }
@@ -3058,6 +3089,7 @@ fn build_view(
             } else {
                 Vec::new()
             },
+            gpu_frames: template.accelerated,
             gpu_extent: None,
             pending: None,
             held: None,
@@ -6458,6 +6490,7 @@ mod tests {
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 gpu_free: (0..cef_gpu_frames::SLOTS).rev().collect(),
+                gpu_frames: false,
                 gpu_extent: None,
                 pending: None,
                 held: None,
