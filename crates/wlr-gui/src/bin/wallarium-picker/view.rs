@@ -107,6 +107,7 @@ pub fn compat_note(compat: &Compat) -> (i32, String) {
             UnsupportedReason::Application => (1, String::new()),
             UnsupportedReason::UnknownType => (2, String::new()),
             UnsupportedReason::MissingDependency { id } => (3, id.clone()),
+            UnsupportedReason::BrowserPackage => (5, String::new()),
             UnsupportedReason::Engine { reason, .. } => (0, reason.clone()),
         },
         Compat::Unknown | Compat::Supported => (0, String::new()),
@@ -119,6 +120,7 @@ pub fn unsupported_detail(compat: &Compat) -> (i32, String) {
             UnsupportedReason::Application => (1, String::new()),
             UnsupportedReason::UnknownType => (2, String::new()),
             UnsupportedReason::MissingDependency { id } => (3, id.clone()),
+            UnsupportedReason::BrowserPackage => (5, String::new()),
             UnsupportedReason::Engine { reason, .. } => (4, reason.clone()),
         },
         _ => (0, String::new()),
@@ -172,6 +174,8 @@ pub struct MonitorMarks<'a> {
     pub selected: bool,
     /// Its rejected assignment and the wallpaper's library title, if known.
     pub rejected: Option<(&'a Rejection, Option<&'a str>)>,
+    /// Its wallpaper is a Web one and the browser package is missing.
+    pub needs_browser: bool,
     /// Palette index ([`wlr_gui::knobs::colors`]).
     pub color: usize,
 }
@@ -219,7 +223,14 @@ pub fn monitor(
     let power = power_codes(view.power());
     let (error_key, error) = view.problem_shown().map_or_else(
         || (ErrorKey::None.index(), SharedString::default()),
-        |shown| (shown.key.index(), shown.detail.into()),
+        |shown| {
+            let key = if marks.needs_browser {
+                shown.key.without_browser_package()
+            } else {
+                shown.key
+            };
+            (key.index(), shown.detail.into())
+        },
     );
     let fps = wlr_gui::frames::tile(view);
     MonitorData {
@@ -673,6 +684,7 @@ mod monitor_tests {
                 MonitorMarks {
                     selected: false,
                     rejected: None,
+                    needs_browser: false,
                     color: 0,
                 },
                 None,
@@ -721,12 +733,51 @@ mod monitor_tests {
                 MonitorMarks {
                     selected: true,
                     rejected: None,
+                    needs_browser: false,
                     color: 0,
                 },
                 None,
             );
             assert_eq!(row.error_key, ErrorKey::AudioDisabled.index());
             assert_eq!(row.error.as_str(), message.unwrap_or_default());
+        }
+    }
+
+    #[test]
+    fn a_saved_web_wallpaper_without_the_browser_package_says_so() {
+        let view = OutputView {
+            name: "DP-1".into(),
+            info: None,
+            status: Some(OutputStatus {
+                stage: Stage::Failed,
+                last_failure: Some(Problem {
+                    code: ProblemCode::RestoreFailed,
+                    message: None,
+                }),
+                ..OutputStatus::default()
+            }),
+        };
+        for (needs_browser, key) in [
+            (true, ErrorKey::BrowserPackageMissing),
+            (false, ErrorKey::RestoreFailed),
+        ] {
+            let row = monitor(
+                &view,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                },
+                MonitorMarks {
+                    selected: true,
+                    rejected: None,
+                    needs_browser,
+                    color: 0,
+                },
+                None,
+            );
+            assert_eq!(row.error_key, key.index());
         }
     }
 }

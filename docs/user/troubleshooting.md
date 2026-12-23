@@ -75,6 +75,9 @@ the picker, the tray and the service must come from the same release.
 
 ## Web wallpapers do not work
 
+- **Web wallpapers are marked Unavailable, "Browser package needed".** The browser runtime is not
+  installed or is from another version of Wallarium. Install it as described in
+  [the CEF runtime](install.md#web-wallpapers-the-cef-runtime), then restart the wallpaper service.
 - **"web wallpapers are unavailable".** The CEF 158 runtime is not installed or not listed in
   `install.json`. See [the CEF runtime](install.md#web-wallpapers-the-cef-runtime).
 - **"wrong-version".** `install.json` still names the browser runtime of an earlier Wallarium, for example

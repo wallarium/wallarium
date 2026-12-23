@@ -61,6 +61,11 @@ impl Sent {
         (!assignments.is_empty()).then_some(Self { assignments })
     }
 
+    /// What the request assigns.
+    pub fn assignments(&self) -> impl Iterator<Item = &Assignment> {
+        self.assignments.values()
+    }
+
     /// The outputs the request changes.
     pub fn outputs(&self) -> impl Iterator<Item = &String> {
         self.assignments.keys()

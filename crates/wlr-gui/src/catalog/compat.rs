@@ -1,11 +1,11 @@
 //! Whether the engine can show a project: from the catalog alone or from `inspect`.
 
 use serde::{Deserialize, Serialize};
-use wlr_control::protocol::Verdict;
+use wlr_control::protocol::{KindStatus, UnavailableCode, Verdict};
 
 use super::{
     project::ProjectType,
-    scan::{CatalogEntry, find_dependency},
+    scan::{CatalogEntry, engine_kind, find_dependency},
 };
 
 /// Support verdict shown on cards and in the details panel.
@@ -41,6 +41,8 @@ pub enum UnsupportedReason {
         /// Workshop id of the base project.
         id: String,
     },
+    /// A Web wallpaper without the browser package the engine works with.
+    BrowserPackage,
     /// The engine refused it (`inspect` verdict).
     Engine {
         /// Machine-readable category.
@@ -91,6 +93,43 @@ pub fn static_verdict(entry: &CatalogEntry, all: &[CatalogEntry]) -> Compat {
         },
         ProjectType::Scene | ProjectType::Video | ProjectType::Web => Compat::Unknown,
     }
+}
+
+/// Whether Web wallpapers lack the browser package: it is not installed or is another build. Any
+/// other code is a fault of the installation itself.
+pub fn needs_browser_package(web: &KindStatus) -> bool {
+    !web.available
+        && matches!(
+            web.code,
+            Some(
+                UnavailableCode::PathMissing
+                    | UnavailableCode::NotFound
+                    | UnavailableCode::WrongVersion
+            )
+        )
+}
+
+/// Why the installation cannot run `entry` whatever the project holds, from the manager's `web`
+/// status. `inspect` reads only the project, so its verdict does not say this.
+pub fn installation_verdict(
+    entry: &CatalogEntry,
+    all: &[CatalogEntry],
+    web: &KindStatus,
+) -> Option<Compat> {
+    if engine_kind(entry, all) != ProjectType::Web {
+        return None;
+    }
+    let reason = if needs_browser_package(web) {
+        UnsupportedReason::BrowserPackage
+    } else if web.code == Some(UnavailableCode::Untrusted) {
+        UnsupportedReason::Engine {
+            code: "untrusted".into(),
+            reason: web.reason.clone().unwrap_or_default(),
+        }
+    } else {
+        return None;
+    };
+    Some(Compat::Unsupported { reason })
 }
 
 #[cfg(test)]
@@ -146,6 +185,52 @@ mod tests {
                 reason: UnsupportedReason::MissingDependency { id: "99".into() }
             }
         );
+    }
+
+    #[test]
+    fn only_web_wallpapers_need_the_browser_package() {
+        let web = entry("20", r#"{"type":"web"}"#);
+        let scene = entry("21", r#"{"type":"scene"}"#);
+        let video = entry("22", r#"{"type":"video"}"#);
+        let web_preset = entry("23", r#"{"dependency":"20"}"#);
+        let all = [web, scene, video, web_preset];
+        let status = |available, code| KindStatus {
+            available,
+            code,
+            reason: Some("install.json: no cef_runtime".into()),
+        };
+        let verdicts = |status: &KindStatus| {
+            all.iter()
+                .map(|entry| installation_verdict(entry, &all, status))
+                .collect::<Vec<_>>()
+        };
+        let missing = Some(Compat::Unsupported {
+            reason: UnsupportedReason::BrowserPackage,
+        });
+        for code in [
+            UnavailableCode::PathMissing,
+            UnavailableCode::NotFound,
+            UnavailableCode::WrongVersion,
+        ] {
+            assert_eq!(
+                verdicts(&status(false, Some(code))),
+                [missing.clone(), None, None, missing.clone()],
+                "{code:?}"
+            );
+        }
+        assert_eq!(verdicts(&status(true, None)), [None, None, None, None]);
+        // Installing the package does not help here: the manager's reason names the path.
+        let untrusted = verdicts(&status(false, Some(UnavailableCode::Untrusted)));
+        assert_eq!(
+            untrusted[0],
+            Some(Compat::Unsupported {
+                reason: UnsupportedReason::Engine {
+                    code: "untrusted".into(),
+                    reason: "install.json: no cef_runtime".into(),
+                }
+            })
+        );
+        assert_eq!(untrusted[1], None);
     }
 
     #[test]

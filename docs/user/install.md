@@ -156,7 +156,8 @@ launcher by its full path.
 
 Scenes and videos work without it. Web wallpapers run in Chromium Embedded Framework, exactly
 version **CEF 158.0.7** (the system `cef` package of your distribution is a different version and
-will not work). If it is missing, the picker marks web wallpapers as unavailable and says why.
+will not work). If it is missing, the picker marks web wallpapers
+as **Unavailable** and says which package to install; restart the wallpaper service after installing it.
 
 - **AUR:** install the optional CEF runtime package that pacman suggests for `wallarium-bin` or
   `wallarium-git`.

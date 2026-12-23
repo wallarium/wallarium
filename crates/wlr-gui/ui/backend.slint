@@ -13,7 +13,7 @@ export struct CardData {
     loaded: bool,
     animated: bool,
     compat: int,
-    // 0 engine text in compat-note, 1 application, 2 unknown type, 3 missing dependency (id in compat-note).
+    // 0 engine text in compat-note, 1 application, 2 unknown type, 3 missing dependency (id in compat-note), 5 no browser package.
     reason-code: int,
     compat-note: string,
     // Outputs currently showing this wallpaper ("eDP-1, HDMI-A-1").
@@ -51,7 +51,8 @@ export struct DetailsData {
     compat: int,
     // Partial: engine reasons; unsupported: one reason.
     compat-reasons: [string],
-    // 0 none, 1 application, 2 unknown type, 3 missing dependency, 4 engine.
+    // 0 none, 1 application, 2 unknown type, 3 missing dependency, 4 engine,
+    // 5 no browser package.
     unsupported-code: int,
     unsupported-detail: string,
     inspecting: bool,
@@ -206,7 +207,7 @@ export global Backend {
     in property <float> map-aspect: 0.42;
     // Why applying is blocked: 0 not blocked, 1 offline, 2 no monitor selected,
     // 3 unsupported wallpaper, 4 request in flight, 5 no monitors known,
-    // 6 waiting for the first monitor status.
+    // 6 waiting for the first monitor status, 7 no browser package.
     in property <int> apply-block: 0;
     in property <int> selected-monitor-count: 0;
     in property <string> selected-monitor-names;

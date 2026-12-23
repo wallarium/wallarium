@@ -152,12 +152,15 @@ pub enum ErrorKey {
     ResourceExhausted,
     /// [`ErrorCode::DesktopUnsupported`].
     DesktopUnsupported,
+    /// A Web wallpaper without the browser package: the manager says only that the
+    /// wallpaper failed, its `installation` status says why.
+    BrowserPackageMissing,
 }
 
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 58] = [
+    pub const ALL: [Self; 59] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -216,11 +219,22 @@ impl ErrorKey {
         Self::CommandTimedOut,
         Self::ResourceExhausted,
         Self::DesktopUnsupported,
+        Self::BrowserPackageMissing,
     ];
 
     /// The index the UI table is keyed by.
     pub fn index(self) -> i32 {
         self as i32
+    }
+
+    /// The key for a failure of a wallpaper that lacks the browser package: the texts of a
+    /// failed check or restore blame the project.
+    #[must_use]
+    pub fn without_browser_package(self) -> Self {
+        match self {
+            Self::PreflightFailed | Self::RestoreFailed => Self::BrowserPackageMissing,
+            other => other,
+        }
     }
 }
 
@@ -439,7 +453,7 @@ mod tests {
         let what = ui_indices("what");
         let todo = ui_indices("todo");
         assert_eq!(
-            ErrorKey::DesktopUnsupported.index() + 1,
+            ErrorKey::BrowserPackageMissing.index() + 1,
             ErrorKey::ALL.len() as i32,
             "ALL ends with the last variant"
         );
