@@ -2158,12 +2158,12 @@ fn a_browser_with_a_broken_driver_never_stays_on_the_dmabuf_path() {
 }
 
 /// Chromium traps when no GPU process starts. Before the first paint that ends the
-/// DMA-BUF path; later, or without a word about the GPU process, the same browser is
+/// DMA-BUF path; later, or while the first GPU process lasted, the same browser is
 /// started again.
 #[test]
 fn a_browser_crash_before_the_first_paint_falls_back_to_shared_memory() {
-    for (painted, gpu_exits) in [(false, 1), (false, 0), (true, 1)] {
-        let falls_back = !painted && gpu_exits > 0;
+    for (painted, gpu_launches) in [(false, 2), (false, 4), (false, 1), (true, 2)] {
+        let falls_back = !painted && gpu_launches > 1;
         let runtime = Runtime::new();
         let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
         resource_counters(&mut owner, false);
@@ -2174,13 +2174,15 @@ fn a_browser_crash_before_the_first_paint_falls_back_to_shared_memory() {
         owner.instance.output = File::from(OwnedFd::from(reader));
         let mut status = File::from(OwnedFd::from(writer));
         status
+            .write_all(&cef_ipc::gpu_launched_status(gpu_launches).encode())
+            .unwrap();
+        status
             .write_all(&child_exit_final(pid, 133, 1).encode())
             .unwrap();
         rustix::net::shutdown(&status, rustix::net::Shutdown::Write).unwrap();
         owner.instance.diagnostics =
             b"[2:2:FATAL:a.cc:385] GPU process isn't usable. Goodbye.\n\nWLR_CAPS_STOP1 {}\n"
                 .to_vec();
-        owner.instance.gpu_exits = gpu_exits;
         owner.instance.first_paint = painted.then(Instant::now);
 
         let error = loop {
@@ -2205,6 +2207,76 @@ fn a_browser_crash_before_the_first_paint_falls_back_to_shared_memory() {
         assert_eq!(config.gpu_frames.sink(true).is_none(), falls_back);
         owner.stop().unwrap();
     }
+}
+
+/// CEF tells of every GPU process it starts, also of one that takes the place of another.
+/// Without that the engine would not notice a page that lost WebGL.
+#[test]
+#[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME, user scope and sandbox"]
+fn the_browser_tells_of_every_gpu_process_it_starts() {
+    use crate::{CefBrowserActivity, CefBrowserActivityStatus, CefViewId, Viewport};
+    let helper = std::env::var_os("WLR_CEF_HELPER").expect("WLR_CEF_HELPER");
+    let runtime = std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME");
+    let root = std::env::temp_dir().join(format!("wlr-gpu-launches-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        r#"<!doctype html><canvas></canvas><script>
+        const gl = document.querySelector('canvas').getContext('webgl');
+        (function draw(time) {
+          gl.clearColor((time % 1000) / 1000, 0.5, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          requestAnimationFrame(draw);
+        })(0);
+        </script>"#,
+    )
+    .unwrap();
+    let config = CefConfig::new(Path::new(&helper), Path::new(&runtime))
+        .unwrap()
+        .with_lifetime(CefLifetime::Continuous)
+        .unwrap();
+    let mut session = CefInstance::launch_project(
+        &config,
+        crate::WebAssets::open(&root, "index.html").unwrap(),
+        Viewport::new(128, 96).unwrap(),
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    let serve = |session: &mut CefInstance, done: &dyn Fn(&CefInstance) -> bool| {
+        while !done(session) {
+            assert!(Instant::now() < until, "{}", session.diagnostics());
+            let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+            if let CefPoll::Frame(frame) = view.poll_frame().expect("the browser stays") {
+                view.recycle_paint(frame).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    serve(&mut session, &|session| {
+        session.instance.first_paint.is_some() && session.instance.gpu_launches > 0
+    });
+    assert_eq!(session.instance.gpu_launches, 1);
+    assert!(!session.page_graphics_lost());
+
+    session.instance.priority.restart_gpu();
+    session.instance.flush_priority(&mut session.views).unwrap();
+    serve(&mut session, &|session| session.page_graphics_lost());
+    assert_eq!(session.instance.gpu_launches, 2);
+
+    // A page nobody sees stands still, and its browser tells it all the same.
+    let paused = |session: &CefInstance| {
+        let activity = session.view(CefViewId::FIRST).unwrap().browser_activity();
+        activity.unwrap() == CefBrowserActivityStatus::Paused
+    };
+    let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+    view.request_browser_activity(CefBrowserActivity::Paused)
+        .unwrap();
+    serve(&mut session, &paused);
+    session.instance.priority.restart_gpu();
+    session.instance.flush_priority(&mut session.views).unwrap();
+    serve(&mut session, &|session| session.instance.gpu_launches == 3);
+    session.stop().unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 fn gpu_copy_request() -> cef_gpu_frames::Request {

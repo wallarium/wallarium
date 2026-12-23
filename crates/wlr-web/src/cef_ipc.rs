@@ -296,6 +296,9 @@ pub(crate) enum Kind {
     SoundMoved(CefViewId),
     /// 13: the page of a view lost its WebGL context and does not restore it.
     GraphicsLost(CefViewId),
+    /// 14: the browser starts its GPU process for the `sequence`-th time: with the second
+    /// one the first is gone.
+    GpuLaunched,
     /// 15: a page has a problem (its kind in bytes 32..40), told in the UTF-8 text that
     /// follows the header. The views of an instance show one project: no view is named.
     PageProblem(CefPageProblemKind),
@@ -317,6 +320,7 @@ impl Kind {
             Self::RendererTerminated(..) => 11,
             Self::SoundMoved(_) => 12,
             Self::GraphicsLost(_) => 13,
+            Self::GpuLaunched => 14,
             Self::PageProblem(_) => 15,
         }
     }
@@ -351,6 +355,7 @@ impl Kind {
             11 => Self::RendererTerminated(addressed()?, RendererTermination::from_code(nanos)?),
             12 => Self::SoundMoved(addressed()?),
             13 => Self::GraphicsLost(addressed()?),
+            14 => Self::GpuLaunched,
             15 => Self::PageProblem(CefPageProblemKind::from_code(nanos)?),
             _ => return None,
         })
@@ -499,6 +504,16 @@ impl Header {
                     && header.generation == 0
                     && header.sequence == 0
                     && u32_at(48) == 0
+                    && u32_at(60) == 0 => {}
+            Kind::GpuLaunched
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height == 0
+                    && header.generation == 0
+                    && header.sequence != 0
+                    && header.nanos == 0
+                    && u32_at(48) == 0
+                    && u32_at(56) == 0
                     && u32_at(60) == 0 => {}
             Kind::PageProblem(_)
                 if (1..=MAX_PROBLEM_BYTES).contains(&(header.payload as usize))
@@ -804,6 +819,19 @@ pub(crate) fn requested_frame_rate(control: &[u8]) -> Result<Option<u32>, WebErr
         return Err(WebError::Limit("invalid CEF frame rate control"));
     };
     crate::cef_session::validate_frame_rate(u32::from_le_bytes(rate)).map(Some)
+}
+
+/// The status that the browser starts its GPU process for the `number`-th time.
+pub(crate) fn gpu_launched_status(number: u32) -> Header {
+    Header {
+        kind: Kind::GpuLaunched,
+        generation: 0,
+        sequence: u64::from(number),
+        nanos: 0,
+        width: 0,
+        height: 0,
+        payload: 0,
+    }
 }
 
 /// The status record of a problem of a page.
@@ -1520,6 +1548,16 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu_launched_status_carries_its_number() {
+        let status = gpu_launched_status(3);
+        assert_eq!(Header::decode(&status.encode()).unwrap(), status);
+        assert!(Header::decode(&gpu_launched_status(0).encode()).is_err());
+        let mut addressed = status.encode();
+        addressed[56] = 1;
+        assert!(Header::decode(&addressed).is_err());
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn page_problem_status_carries_its_kind_and_a_bounded_text() {

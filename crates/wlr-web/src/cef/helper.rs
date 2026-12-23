@@ -5818,6 +5818,7 @@ fn run_process(
     let mut last_control = started;
     let mut last_heartbeat = started;
     let mut last_transfer_report = started;
+    let mut gpu_told = 0;
     let mut phases = UiPhases::new(process.transfer_trace, process.started);
     let mut pcm_reports = PcmReports::default();
     loop {
@@ -5910,6 +5911,7 @@ fn run_process(
             send_graphics_lost(output, &page.view, &mut fault);
         }
         send_page_problems(output, process, &mut fault);
+        send_gpu_launched(output, &mut gpu_told, &mut fault);
         send_renderer_terminated(output, &mut terminated, &mut fault);
         if process.stopping.load(Ordering::Acquire) {
             views.close_all(&mut fault);
@@ -5965,6 +5967,20 @@ fn send_graphics_lost(status: &mut File, view: &View, fault: &mut LoopFault<'_>)
         Ok(64) => view.graphics_lost.store(false, Ordering::Release),
         Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
         _ => fault.replace(WebError::Limit("graphics lost status channel failed")),
+    }
+}
+
+/// Writes that the browser started another GPU process than the one told last; a full pipe
+/// retries next turn.
+fn send_gpu_launched(status: &mut File, told: &mut u32, fault: &mut LoopFault<'_>) {
+    let launches = super::browser_process::gpu_launches();
+    if launches == *told {
+        return;
+    }
+    match status.write(&cef_ipc::gpu_launched_status(launches).encode()) {
+        Ok(64) => *told = launches,
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+        _ => fault.replace(WebError::Limit("GPU launch status channel failed")),
     }
 }
 

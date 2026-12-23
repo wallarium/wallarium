@@ -119,7 +119,7 @@ pub(super) unsafe fn report(api: &CefApi, arguments: &[Option<Ref<cef_v8_value_t
 
 /// # Safety
 /// `value` is null or a userfree string this call owns.
-unsafe fn taken(
+pub(super) unsafe fn taken(
     free: unsafe extern "C" fn(cef_string_userfree_utf16_t),
     value: cef_string_userfree_utf16_t,
 ) -> String {

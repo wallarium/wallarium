@@ -605,9 +605,10 @@ struct Instance {
     gpu_worker: Option<CopyWorker>,
     gpu_fallback_selected: bool,
     gpu_fault: Option<String>,
-    /// Ends of the browser's GPU process so far.
-    gpu_exits: u32,
-    gpu_ended: Option<Instant>,
+    /// GPU processes the browser has started so far, and when one last took the place of
+    /// another: the old one is gone, and what it held for the pages with it.
+    gpu_launches: u64,
+    gpu_replaced_at: Option<Instant>,
     /// The host asked for the next end of the GPU process.
     gpu_restart_asked: bool,
     wear: crate::cef_wear::Wear,
@@ -856,20 +857,7 @@ fn error_context(
 const MAX_PAGE_PROBLEMS: usize = 64;
 
 /// How many ends of its GPU process one browser may report in the journal.
-const REPORTED_GPU_EXITS: u32 = 8;
-
-/// Appends `bytes` to the retained stderr and counts the GPU process ends in them:
-/// Chromium starts the process again by itself and says so nowhere else. A message
-/// split between two reads is counted with the second.
-fn append_counting_gpu_exits(diagnostics: &mut Vec<u8>, bytes: &[u8]) -> usize {
-    const MESSAGE: &[u8] = b"GPU process exited unexpectedly";
-    let from = diagnostics.len().saturating_sub(MESSAGE.len() - 1);
-    diagnostics.extend_from_slice(bytes);
-    diagnostics[from..]
-        .windows(MESSAGE.len())
-        .filter(|window| *window == MESSAGE)
-        .count()
-}
+const REPORTED_GPU_EXITS: u64 = 8;
 
 /// The last thing Chromium said about its GPU process.
 fn last_gpu_process_line(raw: &[u8]) -> String {
@@ -1162,8 +1150,8 @@ impl CefInstance {
                 gpu_worker,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
-                gpu_exits: 0,
-                gpu_ended: None,
+                gpu_launches: 0,
+                gpu_replaced_at: None,
                 gpu_restart_asked: false,
                 page_problems: Vec::new(),
                 wear: crate::cef_wear::Wear::default(),
@@ -1796,8 +1784,12 @@ impl CefInstance {
                 return Ok(false);
             }
         };
-        let gpu_ended = self.instance.gpu_ended;
-        match self.instance.wear.observe(level, hidden, gpu_ended, now) {
+        let gpu_replaced_at = self.instance.gpu_replaced_at;
+        match self
+            .instance
+            .wear
+            .observe(level, hidden, gpu_replaced_at, now)
+        {
             None => Ok(false),
             Some(Relief::NewBrowser) => Ok(true),
             Some(Relief::RestartGpu) => {
@@ -1816,11 +1808,11 @@ impl CefInstance {
     /// restore it: the browser lives, the wallpaper does not. Only a new browser draws
     /// it again.
     pub fn page_graphics_lost(&self) -> bool {
-        self.instance.gpu_ended.is_some_and(|ended| {
+        self.instance.gpu_replaced_at.is_some_and(|replaced| {
             self.views
                 .open
                 .iter()
-                .any(|view| view.graphics.broken_by(ended))
+                .any(|view| view.graphics.broken_by(replaced))
         })
     }
     /// Moves out what the pages had trouble with since the last call. None of it ends
@@ -2734,10 +2726,10 @@ impl Instance {
         self.gpu_worker.is_some()
             && (self.supervisor.frame_path_failed() || self.crashed_before_paint())
     }
-    /// Chromium said its GPU process ended, then crashed itself. A crash without that
-    /// is not about the frame path, and the same browser is started again.
+    /// The first GPU process did not last, then the browser crashed itself. A crash with
+    /// one GPU process is not about the frame path, and the same browser is started again.
     fn crashed_before_paint(&self) -> bool {
-        self.first_paint.is_none() && self.gpu_exits > 0 && self.supervisor.crashed()
+        self.first_paint.is_none() && self.gpu_launches > 1 && self.supervisor.crashed()
     }
     fn gpu_exit_error(&self) -> WebError {
         match &self.gpu_fault {
@@ -2781,20 +2773,7 @@ impl Instance {
                         self.helper_snapshots.feed(&bytes[..count]);
                     }
                     observe(&bytes[..count]);
-                    let exits = append_counting_gpu_exits(&mut self.diagnostics, &bytes[..count]);
-                    for _ in 0..exits {
-                        self.gpu_exits += 1;
-                        self.gpu_ended = Some(Instant::now());
-                        if std::mem::take(&mut self.gpu_restart_asked) {
-                            continue;
-                        }
-                        if self.gpu_exits <= REPORTED_GPU_EXITS {
-                            eprintln!(
-                                "web: the GPU process of the browser ended unexpectedly (time {} of this browser)",
-                                self.gpu_exits
-                            );
-                        }
-                    }
+                    self.diagnostics.extend_from_slice(&bytes[..count]);
                     if self.diagnostics.len() > 65536 {
                         let discarded = self.diagnostics.len() - 65536;
                         self.diagnostic_tail_discarded = self
@@ -3126,6 +3105,23 @@ impl Instance {
                     if self.page_problems.len() < MAX_PAGE_PROBLEMS {
                         self.page_problems
                             .push(crate::CefPageProblem { kind, text });
+                    }
+                }
+                Kind::GpuLaunched => {
+                    if header.sequence <= self.gpu_launches {
+                        return Err(WebError::Limit("stale CEF GPU launch status"));
+                    }
+                    self.gpu_launches = header.sequence;
+                    if header.sequence > 1 {
+                        self.gpu_replaced_at = Some(now);
+                        let ends = header.sequence - 1;
+                        if !std::mem::take(&mut self.gpu_restart_asked)
+                            && ends <= REPORTED_GPU_EXITS
+                        {
+                            eprintln!(
+                                "web: the GPU process of the browser ended unexpectedly (time {ends} of this browser)"
+                            );
+                        }
                     }
                 }
                 Kind::Heartbeat
@@ -4050,18 +4046,6 @@ mod tests {
             assert!(context.starts_with("CEF trace-error-context"), "{context}");
         } else {
             assert!(context.contains(&warning.repeat(128)), "{context}");
-        }
-    }
-
-    #[test]
-    fn gpu_process_ends_are_counted_once_across_reads() {
-        let line = b"[2:2:ERROR] GPU process exited unexpectedly: exit_code=133\n";
-        for split in 0..=line.len() {
-            let mut kept = Vec::new();
-            let first = append_counting_gpu_exits(&mut kept, &line[..split]);
-            let second = append_counting_gpu_exits(&mut kept, &line[split..]);
-            assert_eq!(first + second, 1, "split at {split}");
-            assert_eq!(append_counting_gpu_exits(&mut kept, b"other\n"), 0);
         }
     }
 
@@ -5526,8 +5510,8 @@ impl CefInstance {
                 gpu_worker: None,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
-                gpu_exits: 0,
-                gpu_ended: None,
+                gpu_launches: 0,
+                gpu_replaced_at: None,
                 gpu_restart_asked: false,
                 page_problems: Vec::new(),
                 wear: crate::cef_wear::Wear::default(),

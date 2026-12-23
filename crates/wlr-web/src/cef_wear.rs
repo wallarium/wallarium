@@ -80,13 +80,13 @@ impl Wear {
         due
     }
 
-    /// Takes a measurement; `hidden` while nobody sees the wallpaper, `gpu_ended` when
-    /// the GPU process ended last. Growth waits until Chromium forgave that end.
+    /// Takes a measurement; `hidden` while nobody sees the wallpaper, `gpu_replaced_at` when
+    /// a GPU process last took the place of another. Growth waits until Chromium forgave that end.
     pub(crate) fn observe(
         &mut self,
         level: Level,
         hidden: bool,
-        gpu_ended: Option<Instant>,
+        gpu_replaced_at: Option<Instant>,
         now: Instant,
     ) -> Option<Relief> {
         if self.recent.len() == WINDOW {
@@ -103,7 +103,7 @@ impl Wear {
         }
         if grown < if hidden { HIDDEN } else { SHOWN }
             || self.rests_until.is_some_and(|until| now < until)
-            || gpu_ended.is_some_and(|ended| now.saturating_duration_since(ended) < FORGIVEN)
+            || gpu_replaced_at.is_some_and(|ended| now.saturating_duration_since(ended) < FORGIVEN)
         {
             return None;
         }
@@ -125,14 +125,14 @@ mod tests {
     /// One measurement a minute from the end of the warm-up.
     struct Run {
         wear: Wear,
-        gpu_ended: Option<Instant>,
+        gpu_replaced_at: Option<Instant>,
         now: Instant,
     }
     impl Run {
         fn new() -> Self {
             let mut run = Self {
                 wear: Wear::default(),
-                gpu_ended: None,
+                gpu_replaced_at: None,
                 now: Instant::now(),
             };
             assert!(!run.wear.due(1, run.now));
@@ -144,7 +144,8 @@ mod tests {
                 .filter_map(|_| {
                     self.now += EVERY;
                     assert!(self.wear.due(1, self.now));
-                    self.wear.observe(level, hidden, self.gpu_ended, self.now)
+                    self.wear
+                        .observe(level, hidden, self.gpu_replaced_at, self.now)
                 })
                 .collect()
         }
@@ -205,7 +206,7 @@ mod tests {
     fn growth_waits_until_chromium_forgave_a_crash_of_the_gpu_process() {
         let mut run = Run::new();
         run.minutes(10, memory(200), true);
-        run.gpu_ended = Some(run.now);
+        run.gpu_replaced_at = Some(run.now);
         assert_eq!(run.minutes(14, memory(900), true), []);
         assert_eq!(run.minutes(1, memory(900), true), [Relief::RestartGpu]);
     }

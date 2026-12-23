@@ -93,7 +93,8 @@ struct Root<T> {
     table: T,
     references: AtomicUsize,
     api: *const CefApi,
-    other: *mut cef_base_ref_counted_t,
+    /// The roots its getters give out: of the app, its renderer and browser handlers.
+    others: [*mut cef_base_ref_counted_t; 2],
 }
 unsafe extern "C" fn retain<T>(base: *mut cef_base_ref_counted_t) {
     // SAFETY: callback is registered only for this exact stable Root<T>, whose table
@@ -149,6 +150,7 @@ fn base<T>() -> cef_base_ref_counted_t {
 /// Their destruction checks the callback barrier before dropping the loaded library.
 pub(super) struct Renderer<'a> {
     app: *mut Root<cef_app_t>,
+    browser: *mut Root<cef_browser_process_handler_t>,
     render: *mut Root<cef_render_process_handler_t>,
     handler: *mut Root<cef_v8_handler_t>,
     _api: &'a CefApi,
@@ -157,13 +159,17 @@ impl<'a> Renderer<'a> {
     pub fn new(api: &'a CefApi) -> Self {
         // SAFETY: generated C callback tables have valid all-null defaults; required
         // bases and callbacks are installed before the immutable tables are published.
-        let (mut app, mut render, mut handler): (
+        let (mut app, mut browser, mut render, mut handler): (
             cef_app_t,
+            cef_browser_process_handler_t,
             cef_render_process_handler_t,
             cef_v8_handler_t,
-        ) = unsafe { (mem::zeroed(), mem::zeroed(), mem::zeroed()) };
+        ) = unsafe { (mem::zeroed(), mem::zeroed(), mem::zeroed(), mem::zeroed()) };
         app.base = base::<cef_app_t>();
         app.get_render_process_handler = Some(get_handler);
+        app.get_browser_process_handler = Some(get_browser_handler);
+        browser.base = base::<cef_browser_process_handler_t>();
+        browser.on_before_child_process_launch = Some(super::browser_process::before_child_launch);
         render.base = base::<cef_render_process_handler_t>();
         render.on_context_created = Some(context_created);
         render.on_context_released = Some(context_released);
@@ -175,22 +181,29 @@ impl<'a> Renderer<'a> {
             table: handler,
             references: AtomicUsize::new(1),
             api,
-            other: ptr::null_mut(),
+            others: [ptr::null_mut(); 2],
         }));
         let render = Box::into_raw(Box::new(Root {
             table: render,
             references: AtomicUsize::new(1),
             api,
-            other: handler.cast(),
+            others: [handler.cast(), ptr::null_mut()],
+        }));
+        let browser = Box::into_raw(Box::new(Root {
+            table: browser,
+            references: AtomicUsize::new(1),
+            api,
+            others: [ptr::null_mut(); 2],
         }));
         let app = Box::into_raw(Box::new(Root {
             table: app,
             references: AtomicUsize::new(1),
             api,
-            other: render.cast(),
+            others: [render.cast(), browser.cast()],
         }));
         Self {
             app,
+            browser,
             render,
             handler,
             _api: api,
@@ -213,6 +226,7 @@ impl Drop for Renderer<'_> {
         // no callback barrier, so abort instead of unloading the native library.
         unsafe {
             if (*self.app).references.load(Ordering::Acquire) != 1
+                || (*self.browser).references.load(Ordering::Acquire) != 1
                 || (*self.render).references.load(Ordering::Acquire) != 1
                 || (*self.handler).references.load(Ordering::Acquire) != 1
                 || REGISTRATIONS.with(|state| !state.borrow().0.is_empty())
@@ -220,6 +234,7 @@ impl Drop for Renderer<'_> {
                 std::process::abort();
             }
             release::<cef_app_t>(self.app.cast());
+            release::<cef_browser_process_handler_t>(self.browser.cast());
             release::<cef_render_process_handler_t>(self.render.cast());
             release::<cef_v8_handler_t>(self.handler.cast());
         }
@@ -230,10 +245,35 @@ unsafe extern "C" fn get_handler(this: *mut cef_app_t) -> *mut cef_render_proces
         // SAFETY: stable app root and stable render root survive all native callbacks.
         unsafe {
             let root = &*this.cast::<Root<cef_app_t>>();
-            retain::<cef_render_process_handler_t>(root.other);
-            root.other.cast()
+            retain::<cef_render_process_handler_t>(root.others[0]);
+            root.others[0].cast()
         }
     })
+}
+unsafe extern "C" fn get_browser_handler(
+    this: *mut cef_app_t,
+) -> *mut cef_browser_process_handler_t {
+    callback(|| {
+        // SAFETY: stable app root and stable browser root survive all native callbacks.
+        unsafe {
+            let root = &*this.cast::<Root<cef_app_t>>();
+            retain::<cef_browser_process_handler_t>(root.others[1]);
+            root.others[1].cast()
+        }
+    })
+}
+/// The release of strings CEF gives to a callback of the browser handler.
+///
+/// # Safety
+/// `this` is the live handler root of [`Renderer`].
+pub(super) unsafe fn free_string(
+    this: *mut cef_browser_process_handler_t,
+) -> unsafe extern "C" fn(cef_string_userfree_utf16_t) {
+    // SAFETY: the root and the API it points to outlive every native callback.
+    unsafe {
+        let root = &*this.cast::<Root<cef_browser_process_handler_t>>();
+        (*root.api).cef_string_userfree_utf16_free
+    }
 }
 unsafe extern "C" fn context_created(
     this: *mut cef_render_process_handler_t,
@@ -268,10 +308,11 @@ unsafe extern "C" fn context_created(
                 return;
             };
             let (_name_buffer, name) = text("wallpaperRegisterAudioListener");
-            retain::<cef_v8_handler_t>(root.other);
-            let Some(function) =
-                Ref::owned((api.cef_v8_value_create_function)(&name, root.other.cast()))
-            else {
+            retain::<cef_v8_handler_t>(root.others[0]);
+            let Some(function) = Ref::owned((api.cef_v8_value_create_function)(
+                &name,
+                root.others[0].cast(),
+            )) else {
                 return;
             };
             let Some(set) = global.set_value_bykey else {
@@ -282,10 +323,11 @@ unsafe extern "C" fn context_created(
             }
             for kind in MediaKind::ALL {
                 let (_buffer, name) = text(kind.name());
-                retain::<cef_v8_handler_t>(root.other);
-                if let Some(function) =
-                    Ref::owned((api.cef_v8_value_create_function)(&name, root.other.cast()))
-                {
+                retain::<cef_v8_handler_t>(root.others[0]);
+                if let Some(function) = Ref::owned((api.cef_v8_value_create_function)(
+                    &name,
+                    root.others[0].cast(),
+                )) {
                     set(global.ptr(), &name, function.transfer(), 0);
                 }
             }
@@ -301,20 +343,20 @@ unsafe extern "C" fn context_created(
             // runs here, before registering a context for property invocation.
             let import_bridge_ready = super::import_image::install(api, &context_ref).is_ok();
             let activity_witness = super::activity_v8::install(&context_ref).ok();
-            retain::<cef_v8_handler_t>(root.other);
+            retain::<cef_v8_handler_t>(root.others[0]);
             let _ = super::trusted_listener::install(
                 api,
                 &context_ref,
-                root.other.cast(),
+                root.others[0].cast(),
                 super::graphics_v8::REPORT,
                 super::graphics_v8::SOURCE,
                 "wlr-internal:graphics-lost-v1",
             );
-            retain::<cef_v8_handler_t>(root.other);
+            retain::<cef_v8_handler_t>(root.others[0]);
             let _ = super::trusted_listener::install(
                 api,
                 &context_ref,
-                root.other.cast(),
+                root.others[0].cast(),
                 super::page_call::REPORT,
                 include_str!("page_problems.js"),
                 "wlr-internal:page-problems-v1",

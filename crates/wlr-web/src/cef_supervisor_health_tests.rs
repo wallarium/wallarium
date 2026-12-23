@@ -2262,18 +2262,39 @@ fn graphics_lost_with_the_gpu_process_breaks_the_page_and_alone_does_not() {
     peer.health(0).unwrap();
     assert!(!peer.owner.page_graphics_lost());
     let lost = peer.time;
-    peer.owner.instance.gpu_ended = lost.checked_sub(Duration::from_secs(31));
+    peer.owner.instance.gpu_replaced_at = lost.checked_sub(Duration::from_secs(31));
     assert!(
         !peer.owner.page_graphics_lost(),
         "an old end is another matter"
     );
-    peer.owner.instance.gpu_ended = Some(lost + Duration::from_secs(1));
+    peer.owner.instance.gpu_replaced_at = Some(lost + Duration::from_secs(1));
     assert!(peer.owner.page_graphics_lost(), "the pipes keep no order");
     assert_eq!(
         peer.owner.recovery_reason(),
         None,
         "the browser itself lives"
     );
+    peer.retire();
+}
+
+/// The number of a GPU process tells the end of the one before it; a restart the host
+/// asked for is the same event.
+#[test]
+fn another_gpu_process_means_the_end_of_the_last_one() {
+    let mut peer = Peer::new();
+    peer.send(cef_ipc::gpu_launched_status(1));
+    peer.health(0).unwrap();
+    assert_eq!(peer.owner.instance.gpu_replaced_at, None, "the first one");
+    peer.send(cef_ipc::graphics_lost_status(crate::CefViewId::FIRST));
+    peer.owner.instance.gpu_restart_asked = true;
+    // Two launches between two turns of the helper are told as the later one.
+    peer.send(cef_ipc::gpu_launched_status(3));
+    peer.health(0).unwrap();
+    assert!(!peer.owner.instance.gpu_restart_asked, "it was this one");
+    assert_eq!(peer.owner.instance.gpu_launches, 3);
+    assert!(peer.owner.page_graphics_lost());
+    peer.send(cef_ipc::gpu_launched_status(3));
+    assert!(peer.health(0).is_err(), "a number never comes twice");
     peer.retire();
 }
 

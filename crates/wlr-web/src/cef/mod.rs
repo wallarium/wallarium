@@ -4,6 +4,7 @@ mod activation;
 mod activity;
 mod activity_ipc;
 mod activity_v8;
+mod browser_process;
 pub(crate) mod diagnostic;
 mod general_ipc;
 #[allow(
