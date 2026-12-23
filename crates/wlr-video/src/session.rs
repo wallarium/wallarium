@@ -208,6 +208,7 @@ impl PreparedVideoAudio {
             started: false,
             last_clock: Duration::ZERO,
             starved: None,
+            standing: None,
             fallback: None,
             audio_return: AudioReturn::default(),
             retirement_fault: None,
@@ -347,6 +348,8 @@ pub struct VideoAudioSession {
     last_clock: Duration,
     /// Since when this host has seen the stream dry.
     starved: Option<Instant>,
+    /// Audible position of the running stream and since when it stands there.
+    standing: Option<(Duration, Instant)>,
     fallback: Option<(Instant, Duration)>,
     audio_return: AudioReturn,
     retirement_fault: Option<std::sync::Arc<str>>,
@@ -1401,25 +1404,41 @@ impl VideoAudioSession {
                             self.block_used = 0;
                         }
                     }
-                    self.start_when_filled();
                 }
             }
         }
-        // A helper waiting for staged surfaces cannot extend the prefill until
-        // the audio clock advances and presentation starts releasing them.
-        if self.running
-            && !self.started
-            && self.playback.has_submitted()
-            && self.video.waiting_for_surface_release()
-        {
-            self.start_playback();
+        // Every tick, not only with a submission: a pause can leave the queue full, and
+        // then nothing more is accepted until the stream runs.
+        if self.playback.has_submitted() {
+            self.start_when_filled();
         }
         Ok(due)
     }
     /// A dry stream keeps its place: the clock, and with it the picture, waits for the PCM
     /// this session goes on submitting. Past [`STARVATION_BOUND`] the wait shows, so the
     /// session returns to its own clock and reopens the stream.
+    ///
+    /// A server that stopped serving reports no such thing: the stream stays `Playing` with a
+    /// full queue while its position stands still.
     fn watch_starvation(&mut self, snapshot: &PlaybackSnapshot) -> Result<(), VideoAudioError> {
+        let full = snapshot.queued_frames + wlr_audio::BLOCK_FRAMES > wlr_audio::QUEUE_FRAMES;
+        self.standing = snapshot
+            .played
+            .filter(|_| self.running && full && snapshot.state == PlaybackState::Playing)
+            .map(|played| match self.standing {
+                Some((at, since)) if at == played => (at, since),
+                _ => (played, Instant::now()),
+            });
+        let stands = self
+            .standing
+            .is_some_and(|(_, since)| since.elapsed() >= STARVATION_BOUND);
+        if stands {
+            self.standing = None;
+            return Err(wlr_audio::AudioError::Backend(
+                "playback position stands still; restart required".into(),
+            )
+            .into());
+        }
         if snapshot.state != PlaybackState::Underrun {
             if let Some(since) = self.starved.take() {
                 eprintln!("video audio ran dry; resumed after {:?}", since.elapsed());
@@ -1430,6 +1449,7 @@ impl VideoAudioSession {
             return Ok(());
         }
         self.starved = None;
+        self.standing = None;
         Err(wlr_audio::AudioError::Backend("playback stayed dry; restart required".into()).into())
     }
     /// One submission through the playback rate: stretched audio left from a
@@ -1470,31 +1490,26 @@ impl VideoAudioSession {
                 if let Some(played) = self.playback.snapshot().played {
                     self.tempo.forget_before(saturating_frames(played));
                 }
-                self.start_when_filled();
                 Ok(true)
             }
         }
     }
 
-    /// Starts the stream once enough is queued.
+    /// Starts the stream once enough is queued. A helper waiting for staged surfaces cannot
+    /// extend the prefill until the audio clock advances and presentation releases them.
     fn start_when_filled(&mut self) {
         if self.running
             && (self.started
                 || self.cursor >= 4800
+                || self.video.waiting_for_surface_release()
                 || self.frames.len() >= 64
                 || self.frame_bytes
                     + self.video.info().width as usize * self.video.info().height as usize * 4
                     > 64 << 20)
         {
-            self.start_playback();
-        }
-    }
-
-    fn start_playback(&mut self) {
-        if !self.started {
             self.started = true;
+            self.playback.start();
         }
-        self.playback.start();
     }
 
     /// Start the standby by the lead before the end of the audio cycle and,
@@ -2274,6 +2289,39 @@ mod tests {
         }
     }
 
+    /// A second pause while the sound is still returning from a long one: the queue of the
+    /// new stream fills up, and the resume has to start it all the same.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_pause_during_the_return_of_the_sound_does_not_silence_it() {
+        let (dir, mut session, output, length) = looping_session("second-pause");
+        let clock = std::sync::atomic::AtomicU64::new(0);
+        play_loops(&mut session, &output, &clock, 1, Duration::ZERO);
+        // The new stream opens before its decoder delivers anything.
+        session
+            .inject_next_resync_audio_delay(Duration::from_millis(300))
+            .unwrap();
+        session.seek_to_media(frame_time(length / 4)).unwrap();
+        let tick_until = |session: &mut VideoAudioSession, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                session.tick_output().unwrap();
+                assert!(Instant::now() < deadline, "no progress");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        tick_until(&mut session, &|| output.opened() == 2);
+        session.pause();
+        tick_until(&mut session, &|| output.queued() + 480 > output.capacity());
+        assert!(!output.running(), "paused");
+        session.start();
+        session.tick_output().unwrap();
+        assert!(output.running(), "resumed with a full queue");
+        play_loops(&mut session, &output, &clock, 1, Duration::ZERO);
+        session.stop().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The server ran dry for a moment: sound and picture wait and go on from the same
     /// place on the same stream.
     #[test]
@@ -2317,6 +2365,25 @@ mod tests {
             session.recovery_snapshot().reason,
             Some(wlr_audio::PlaybackRecoveryReason::Underrun)
         );
+        assert!(session.recovery_snapshot().media_position > held);
+        session.stop().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The server stops serving without a word: the position stands, nothing runs dry.
+    #[test]
+    fn a_position_that_stands_still_returns_the_picture_to_its_own_clock() {
+        let (dir, mut session, output, _) = looping_session("standing");
+        let clock = std::sync::atomic::AtomicU64::new(0);
+        play_loops(&mut session, &output, &clock, 1, Duration::ZERO);
+        let held = session.recovery_snapshot().media_position;
+        let started = Instant::now();
+        while output.opened() == 1 {
+            session.tick_output().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10), "no new stream");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.elapsed() >= STARVATION_BOUND);
         assert!(session.recovery_snapshot().media_position > held);
         session.stop().unwrap();
         std::fs::remove_dir_all(dir).unwrap();

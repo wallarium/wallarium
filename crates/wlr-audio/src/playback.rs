@@ -403,8 +403,6 @@ impl Playback {
             UnderrunPolicy::Retire,
         )
     }
-    /// Grouped playback with explicit buffering and underrun policy; see
-    /// [`crate::AudioOutput::open`].
     /// Connect with an explicit buffer and underrun policy, in `group` when given.
     ///
     /// # Errors
