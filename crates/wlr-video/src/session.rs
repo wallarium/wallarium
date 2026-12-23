@@ -208,6 +208,7 @@ impl PreparedVideoAudio {
             started: false,
             last_clock: Duration::ZERO,
             starved: None,
+            standing: None,
             fallback: None,
             audio_return: AudioReturn::default(),
             retirement_fault: None,
@@ -347,6 +348,8 @@ pub struct VideoAudioSession {
     last_clock: Duration,
     /// Since when this host has seen the stream dry.
     starved: Option<Instant>,
+    /// Audible position of the running stream and since when it stands there.
+    standing: Option<(Duration, Instant)>,
     fallback: Option<(Instant, Duration)>,
     audio_return: AudioReturn,
     retirement_fault: Option<std::sync::Arc<str>>,
@@ -1414,7 +1417,28 @@ impl VideoAudioSession {
     /// A dry stream keeps its place: the clock, and with it the picture, waits for the PCM
     /// this session goes on submitting. Past [`STARVATION_BOUND`] the wait shows, so the
     /// session returns to its own clock and reopens the stream.
+    ///
+    /// A server that stopped serving reports no such thing: the stream stays `Playing` with a
+    /// full queue while its position stands still.
     fn watch_starvation(&mut self, snapshot: &PlaybackSnapshot) -> Result<(), VideoAudioError> {
+        let full = snapshot.queued_frames + wlr_audio::BLOCK_FRAMES > wlr_audio::QUEUE_FRAMES;
+        self.standing = snapshot
+            .played
+            .filter(|_| self.running && full && snapshot.state == PlaybackState::Playing)
+            .map(|played| match self.standing {
+                Some((at, since)) if at == played => (at, since),
+                _ => (played, Instant::now()),
+            });
+        let stands = self
+            .standing
+            .is_some_and(|(_, since)| since.elapsed() >= STARVATION_BOUND);
+        if stands {
+            self.standing = None;
+            return Err(wlr_audio::AudioError::Backend(
+                "playback position stands still; restart required".into(),
+            )
+            .into());
+        }
         if snapshot.state != PlaybackState::Underrun {
             if let Some(since) = self.starved.take() {
                 eprintln!("video audio ran dry; resumed after {:?}", since.elapsed());
@@ -1425,6 +1449,7 @@ impl VideoAudioSession {
             return Ok(());
         }
         self.starved = None;
+        self.standing = None;
         Err(wlr_audio::AudioError::Backend("playback stayed dry; restart required".into()).into())
     }
     /// One submission through the playback rate: stretched audio left from a
@@ -2340,6 +2365,25 @@ mod tests {
             session.recovery_snapshot().reason,
             Some(wlr_audio::PlaybackRecoveryReason::Underrun)
         );
+        assert!(session.recovery_snapshot().media_position > held);
+        session.stop().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The server stops serving without a word: the position stands, nothing runs dry.
+    #[test]
+    fn a_position_that_stands_still_returns_the_picture_to_its_own_clock() {
+        let (dir, mut session, output, _) = looping_session("standing");
+        let clock = std::sync::atomic::AtomicU64::new(0);
+        play_loops(&mut session, &output, &clock, 1, Duration::ZERO);
+        let held = session.recovery_snapshot().media_position;
+        let started = Instant::now();
+        while output.opened() == 1 {
+            session.tick_output().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10), "no new stream");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.elapsed() >= STARVATION_BOUND);
         assert!(session.recovery_snapshot().media_position > held);
         session.stop().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
