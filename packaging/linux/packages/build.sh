@@ -1,7 +1,8 @@
 #!/bin/bash
 # Runs in the container of packaging/linux/build-packages.sh:
-#   build.sh ARCHIVE RELEASE WITH_CEF
-# /src is the checkout, /sources keeps the downloaded CEF archive, /out gets the packages.
+#   build.sh ARCHIVE RELEASE WITH_CEF [CEF_ARCHIVE]
+# /src is the checkout, /out gets the packages. Without CEF_ARCHIVE the CEF archive is downloaded once
+# and kept in /sources.
 set -euo pipefail
 umask 022
 
@@ -99,14 +100,14 @@ make_rpm wallarium "$work/stage" "$version"
 recipe=$aur/wallarium-cef158-bin
 # shellcheck source=/dev/null disable=SC2154,SC2034
 { read -r version; read -r source; read -r sum; } < <(. "$recipe/PKGBUILD"; printf '%s\n' "$pkgver" "${source[0]}" "${sha256sums[0]}")
-name=${source%%::*} cef_source=${source#*::}
-if ! echo "$sum  /sources/$name" | sha256sum --status -c - 2>/dev/null; then
+name=${source%%::*} cef_source=${source#*::} cef_archive=${4:-/sources/${source%%::*}}
+if [ $# -lt 4 ] && ! echo "$sum  $cef_archive" | sha256sum --status -c - 2>/dev/null; then
 	echo "downloading $name"
-	curl -sSfL --retry 3 --connect-timeout 30 --speed-time 60 --speed-limit 1000 -o "/sources/$name" "$cef_source"
-	echo "$sum  /sources/$name" | sha256sum -c -
+	curl -sSfL --retry 3 --connect-timeout 30 --speed-time 60 --speed-limit 1000 -o "$cef_archive" "$cef_source"
 fi
+echo "$sum  $cef_archive" | sha256sum -c -
 mkdir "$work/cef"
-tar -xf "/sources/$name" --no-same-owner -C "$work/cef"
+tar -xf "$cef_archive" --no-same-owner -C "$work/cef"
 SOURCE_DATE_EPOCH=$(stat -c %Y "$work/cef/${name%.tar.bz2}/LICENSE.txt")
 bash "$here/stage.sh" "$recipe" "$work/cef" "$work/cef-stage" wallarium-cef158
 rm -rf "$work/cef"
@@ -118,5 +119,6 @@ id=$(readelf -n "$work/cef-stage/usr/lib/wallarium/cef158/libcef.so" | sed -n 's
 expected=$(sed -n '/^const BUILD_ID/,/^];/p' /src/crates/wlr-app/src/manager_cef_runtime.rs |
 	grep -o '0x[0-9a-f]\{2\}' | sed 's/^0x//' | tr -d '\n')
 [ "$id" = "$expected" ] || { echo "libcef.so has build ID $id, manager_cef_runtime.rs expects $expected" >&2; exit 1; }
+echo "libcef.so has the build ID the manager expects: $id"
 make_deb wallarium-cef158 "$work/cef-stage" "$version"
 make_rpm wallarium-cef158 "$work/cef-stage" "$version"

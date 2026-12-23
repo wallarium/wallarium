@@ -179,6 +179,7 @@ check_dependencies() {
 	fi
 	if [ "$with_cef" = 1 ]; then
 		command -v bzip2 >/dev/null 2>&1 || need "bzip2: unpacks the browser runtime (or pass --no-cef)"
+		command -v strip >/dev/null 2>&1 || need "strip: removes 1.2 GB of symbols from the browser runtime, which does not start with them (package binutils, or pass --no-cef)"
 	fi
 	command -v sha256sum >/dev/null 2>&1 || need "sha256sum (coreutils)"
 
@@ -271,12 +272,11 @@ install_cef() {
 		LICENSE.txt CREDITS.html; do
 		cp "$from/$file" "$stage/" && chmod 0644 "$stage/$(basename "$file")"
 	done
-	# The upstream libraries carry about 1.2 GB of symbols; drop it when binutils is there.
-	if command -v strip >/dev/null 2>&1; then
-		for file in libcef.so libvk_swiftshader.so; do
-			strip --strip-unneeded "$stage/$file" || warn "strip --strip-unneeded $file failed; kept as it is"
-		done
-	fi
+	# The upstream libraries carry about 1.2 GB of symbols, and the engine refuses a runtime file above
+	# 512 MiB.
+	for file in libcef.so libvk_swiftshader.so; do
+		strip --strip-unneeded "$stage/$file" || die "cannot remove the symbols of $file"
+	done
 	cp "$from"/Resources/locales/*.pak "$stage/locales/"
 	chmod 0644 "$stage"/locales/*.pak
 	printf '%s\n' "$CEF_SHA256" >"$stage/$CEF_MARKER"

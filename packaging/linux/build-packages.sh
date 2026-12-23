@@ -30,7 +30,6 @@ case $release in '' | 0* | *[!0-9]*) die "--release needs a positive number" ;; 
 in=$(dirname "$archive")
 sources=$root/target/packages
 mkdir -p "$sources"
-[ -z "$cef_archive" ] || cp -- "$cef_archive" "$sources/"
 
 # The base image and the package snapshot are those of the binaries.
 base=$(sed -n 's/^FROM //p' "$root/packaging/linux/build/Containerfile")
@@ -38,6 +37,7 @@ snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' "$root/packaging/linux/build/Containerfi
 image=localhost/wallarium-packages:$snapshot
 podman build --build-arg "BASE=$base" --build-arg "SNAPSHOT=$snapshot" -t "$image" "$root/packaging/linux/packages"
 # --init: a stopped script stops the container.
+set -- "$image" bash /src/packaging/linux/packages/build.sh "/in/$(basename "$archive")" "$release" "$cef"
+[ -z "$cef_archive" ] || set -- -v "$cef_archive:/cef.tar.bz2:ro" "$@" /cef.tar.bz2
 exec podman run --rm --init --security-opt label=disable \
-	-v "$root:/src:ro" -v "$in:/in:ro" -v "${out:-$in}:/out" -v "$sources:/sources" \
-	"$image" bash /src/packaging/linux/packages/build.sh "/in/$(basename "$archive")" "$release" "$cef"
+	-v "$root:/src:ro" -v "$in:/in:ro" -v "${out:-$in}:/out" -v "$sources:/sources" "$@"

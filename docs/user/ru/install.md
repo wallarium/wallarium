@@ -33,8 +33,8 @@
    | Дистрибутив | Пакеты |
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, драйвер Vulkan (`vulkan-intel`, `vulkan-radeon` или `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (пакет из AUR подтягивает их сам) |
-   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs`, `bzip2` |
+   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2`, `binutils` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs`, `bzip2`, `binutils` |
 
    Wallarium ищет `ffmpeg`, `ffprobe` и `bwrap` только в системных каталогах (`/usr/bin` и
    подобных), и владельцем файлов должен быть root. Копия в домашнем каталоге не используется.
@@ -129,8 +129,9 @@ cd wallarium-0.1.0-x86_64-linux
 ```
 
 Установщик работает в домашнем каталоге без прав root. Для установки требуется абсолютный
-`XDG_RUNTIME_DIR`. Ему нужен `python3`, а для браузерной среды — `bzip2` и `curl` или `wget`. Сначала
-установщик проверяет их и остальные системные зависимости и перечисляет всё, чего не хватает, а затем:
+`XDG_RUNTIME_DIR`. Ему нужен `python3`, а для браузерной среды — `bzip2`, `strip` (binutils)
+и `curl` или `wget`. Сначала установщик проверяет их и остальные системные зависимости и перечисляет
+всё, чего не хватает, а затем:
 
 - скачивает браузерную среду CEF 158.0.7 для веб-обоев (около 340 МБ), проверяет её SHA-256 и
   распаковывает в `~/.local/share/wallarium/runtime/` (пропустить — `--no-cef`);
