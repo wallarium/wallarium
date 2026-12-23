@@ -70,6 +70,24 @@ fn output_watch_connects_again_to_a_compositor_started_again() {
     drop(watch);
 }
 
+/// A compositor that ends right after every start: the watch reaches the
+/// listener at once, but does not speak on the new connection for a while.
+#[test]
+fn output_watch_pauses_between_short_connections() {
+    let display = Display::new("output-watch-pause");
+    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    drop(display.accept());
+    let mut next = display.accept();
+    next.0
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .expect("read timeout");
+    let error = std::io::Read::read(&mut next.0, &mut [0]).expect_err("the watch pauses");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    next.0.set_read_timeout(Some(WAIT)).expect("read timeout");
+    announce(&mut next, "DP-1");
+    wait_for(&watch, "DP-1");
+}
+
 #[test]
 fn output_watch_ends_with_the_session() {
     let mut display = Display::new("output-watch-end");

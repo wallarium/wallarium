@@ -53,6 +53,25 @@ pub(in crate::manager_runtime) mod played {
         server.poll_outputs().unwrap();
     }
 
+    /// [`report`], left to the next poll of the manager; `read` runs then.
+    pub(in crate::manager_runtime) fn report_later(
+        server: &mut Server,
+        outputs: WatchedOutputs,
+        read: impl Fn() + Send + 'static,
+    ) {
+        struct Noticed<F>(Played, F);
+        impl<F: Fn() + Send> LiveOutputs for Noticed<F> {
+            fn snapshot(&self) -> OutputsSnapshot {
+                self.1();
+                self.0.snapshot()
+            }
+        }
+        let watched = server.output_source.watched.as_mut().unwrap();
+        let revision = watched.revision + 1;
+        let latest = Played(OutputsSnapshot { revision, outputs });
+        watched.live = Box::new(Noticed(latest, read));
+    }
+
     /// A display answers under the name in the environment from now on: a new
     /// watch of it starts with `first`.
     pub(in crate::manager_runtime) fn display_answers(server: &mut Server, first: OutputsSnapshot) {

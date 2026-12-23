@@ -5,7 +5,9 @@
 
 use super::*;
 use group_runtime::transitions::seam;
-use output_registry::server_tests::played::{display_answers, no_display, report as watch};
+use output_registry::server_tests::played::{
+    display_answers, no_display, report as watch, report_later,
+};
 use wlr_control::protocol::{Event, ProblemCode, Stage as WireStage, TransactionPhase};
 use wlr_platform::{OutputsSnapshot, WatchedOutputs};
 
@@ -173,6 +175,43 @@ fn start_while_the_compositor_is_away_waits_for_it() {
     assert!(starts(server, due).is_empty());
     compositor_back(server);
     assert_eq!(starts(server, due), ["A"]);
+}
+
+/// The loop learns of the new compositor before it looks for launches: the
+/// pass that the watch wakes starts them, no later one has to.
+#[test]
+fn the_pass_that_sees_the_compositor_starts_what_waited() {
+    let mut fixture = desk();
+    let server = &mut fixture.server;
+    compositor_gone(server);
+    start(server, "A").unwrap();
+    assert!(starts(server, Instant::now()).is_empty());
+
+    // The loop ends after the pass in which it reads the watch.
+    let stop = wlr_platform::StopToken::default();
+    let seen = stop.clone();
+    report_later(server, WatchedOutputs::Connected(Vec::new()), move || {
+        seen.stop();
+    });
+    let (_sender, requests) = std::sync::mpsc::sync_channel(1);
+    let receiver = ControlReceiver {
+        receiver: requests,
+        max_wait: ControlQueue::MANAGER.max_wait,
+        waker: server.waker.clone(),
+        clock: server.latency.clock.clone(),
+    };
+    let mut inputs = event_loop::LoopInputs {
+        receiver: &receiver,
+        signals: None,
+        accept: None,
+        endpoint: None,
+    };
+    let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(server)));
+    let mut publisher = control::Publisher::new(hub);
+    let passes = std::sync::atomic::AtomicU64::new(0);
+    event_loop::run(server, &mut inputs, &mut publisher, &stop, &passes).unwrap();
+    assert_eq!(passes.into_inner(), 1);
+    assert_eq!(seam::separate_starts().len(), 1);
 }
 
 /// The service outlived its session: nothing returns by itself. A command of
