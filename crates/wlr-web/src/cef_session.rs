@@ -1795,7 +1795,8 @@ impl CefInstance {
             return Ok(false);
         }
         let level = self.instance.scope_level()?;
-        match self.instance.wear.observe(level, hidden, now) {
+        let gpu_ended = self.instance.graphics_loss.gpu_ended;
+        match self.instance.wear.observe(level, hidden, gpu_ended, now) {
             None => Ok(false),
             Some(Relief::NewBrowser) => Ok(true),
             Some(Relief::RestartGpu) => {

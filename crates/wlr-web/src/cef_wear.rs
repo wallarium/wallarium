@@ -9,9 +9,12 @@ const WARM_UP: Duration = Duration::from_secs(10 * 60);
 const EVERY: Duration = Duration::from_secs(60);
 /// The level is the lowest of this many measurements: a passing peak is not growth.
 const WINDOW: usize = 10;
-/// Chromium takes the end of its GPU process for a crash and gives hardware drawing up
-/// after three of them, forgiving one in five minutes.
+/// Between two restarts of the GPU process for growth.
 const REST: Duration = Duration::from_secs(60 * 60);
+/// Chromium takes every end of its GPU process for a crash and gives hardware drawing up
+/// after three of them, forgiving one in five minutes: after this all are forgiven, and
+/// a restart cannot be the last straw.
+const FORGIVEN: Duration = Duration::from_secs(3 * 5 * 60);
 /// Share of the room above the settled level, in thousandths, that growth may take
 /// while the wallpaper is shown, and while nobody sees it.
 const SHOWN: u32 = 750;
@@ -77,8 +80,15 @@ impl Wear {
         due
     }
 
-    /// Takes a measurement; `hidden` while nobody sees the wallpaper.
-    pub(crate) fn observe(&mut self, level: Level, hidden: bool, now: Instant) -> Option<Relief> {
+    /// Takes a measurement; `hidden` while nobody sees the wallpaper, `gpu_ended` when
+    /// the GPU process ended last. Growth waits until Chromium forgave that end.
+    pub(crate) fn observe(
+        &mut self,
+        level: Level,
+        hidden: bool,
+        gpu_ended: Option<Instant>,
+        now: Instant,
+    ) -> Option<Relief> {
         if self.recent.len() == WINDOW {
             self.recent.pop_front();
         }
@@ -93,6 +103,7 @@ impl Wear {
         }
         if grown < if hidden { HIDDEN } else { SHOWN }
             || self.rests_until.is_some_and(|until| now < until)
+            || gpu_ended.is_some_and(|ended| now.saturating_duration_since(ended) < FORGIVEN)
         {
             return None;
         }
@@ -114,12 +125,14 @@ mod tests {
     /// One measurement a minute from the end of the warm-up.
     struct Run {
         wear: Wear,
+        gpu_ended: Option<Instant>,
         now: Instant,
     }
     impl Run {
         fn new() -> Self {
             let mut run = Self {
                 wear: Wear::default(),
+                gpu_ended: None,
                 now: Instant::now(),
             };
             assert!(!run.wear.due(1, run.now));
@@ -131,7 +144,7 @@ mod tests {
                 .filter_map(|_| {
                     self.now += EVERY;
                     assert!(self.wear.due(1, self.now));
-                    self.wear.observe(level, hidden, self.now)
+                    self.wear.observe(level, hidden, self.gpu_ended, self.now)
                 })
                 .collect()
         }
@@ -186,6 +199,15 @@ mod tests {
         run.minutes(10, memory(200), false);
         assert_eq!(run.minutes(10, memory(800), false), [Relief::RestartGpu]);
         assert_eq!(run.minutes(10, memory(790), false), [Relief::NewBrowser]);
+    }
+
+    #[test]
+    fn growth_waits_until_chromium_forgave_a_crash_of_the_gpu_process() {
+        let mut run = Run::new();
+        run.minutes(10, memory(200), true);
+        run.gpu_ended = Some(run.now);
+        assert_eq!(run.minutes(14, memory(900), true), []);
+        assert_eq!(run.minutes(1, memory(900), true), [Relief::RestartGpu]);
     }
 
     #[test]
