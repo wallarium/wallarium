@@ -35,10 +35,10 @@ Other fields are:
 The accepted client CPU receipt must bind the matching client ELF and its
 adjacent successful build receipt. The driver validates those content hashes,
 binary/runtime inputs and fixture source before execution and after cleanup.
-Actual helper ELF/scope/maps are observed through the existing manager helper;
+Actual helper ELF/scope/maps are observed through `nested_niri.Probe.observed_helpers`;
 the executable `/runtime/libcef.so` mapping must match the expected runtime
 file's device/inode, not just contain a plausible name. Driver/model and reused
-manager/audio/desktop helper SHA values are recorded before/after too. The
+nested-niri/audio/desktop helper SHA values are recorded before/after too. The
 operator must verify that the engine and helper ELFs were compiled from the
 matching Common, App, and Web sources. An ELF hash alone does not establish this.
 
@@ -68,9 +68,8 @@ the literal model is loaded by explicit file spec. No default-display helper
 or new external Python dependency is introduced.
 
 The native supervisor is reused from `audio_daily_probe.wait_supervisor`; the
-probe reuses `manager_probe.Probe.start_nested/tick`, protected snapshots,
-descendant/scope ownership and cleanup. It does not run the manager's own test
-scenario. A125s aggregate bound and shared finite cleanup apply. Every spawned
+probe reuses `nested_niri.Probe.start_nested/tick`, protected snapshots,
+descendant/scope ownership and cleanup. A125s aggregate bound and shared finite cleanup apply. Every spawned
 command is journaled before waiting. First input/source/geometry/pixel failure
 ends the whole trial; input is never retried. Only screenshots may poll a
 bounded readiness predicate. Only complete uniform opaque startup clears can
