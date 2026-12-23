@@ -37,7 +37,8 @@ the mouse and the selected wallpaper, so the open window stays light.
 - **Compatibility** is checked by the engine: the selected wallpaper at once, the rest of the library
   in the background (Settings, Library, "Check all wallpapers in advance").
 - **Keyboard:** arrows move between cards, Home and End jump to the first and last card, PageUp and
-  PageDown scroll, Enter applies, Esc clears the search, Ctrl+F or `/` jumps to the search field.
+  PageDown scroll, Enter applies, Ctrl+Enter applies from anywhere on the page, Esc clears the
+  search, Ctrl+F or `/` jumps to the search field.
 
 ### Details and applying
 

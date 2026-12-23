@@ -846,7 +846,7 @@ export component DetailsPanel inherits Rectangle {
                 horizontal-alignment: center;
             }
             Text {
-                text: @tr("Arrows, Home/End, PageUp/PageDown move through the grid; Enter selects, Enter again applies; double-click applies at once; Ctrl+F searches.");
+                text: @tr("Arrows, Home/End, PageUp/PageDown move through the grid; Enter selects, Enter again or Ctrl+Enter applies; double-click applies at once; Ctrl+F searches.");
                 color: Theme.muted;
                 font-size: Theme.font-s;
                 horizontal-alignment: center;
@@ -945,7 +945,7 @@ export component DetailsPanel inherits Rectangle {
                     // Monitors.
                     Section {
                         title: @tr("Where to show");
-                        subtitle: Backend.monitors.length > 1 ? @tr("Click monitors to select them.") : "";
+                        subtitle: Backend.monitors.length > 1 ? @tr("Click monitors to select them; Ctrl+Enter applies.") : @tr("Ctrl+Enter applies.");
                         MonitorMap {
                             monitors: Backend.monitors;
                             toggled(name) => { Backend.toggle-monitor(name); }
