@@ -509,13 +509,14 @@ fn cpu_owned_child() {
     let Ok(mode) = std::env::var("WLR_MANAGER_CPU_OWNED_CHILD") else {
         return;
     };
+    // Hang guard only: the test parent reaps or kills this child much earlier.
+    const HANG: Duration = Duration::from_secs(60);
     let mut stop = wlr_platform::StopToken::default();
     let _guard = crate::termination::install(&mut stop).unwrap();
     let stop_signals = matches!(mode.as_str(), "fail-on-second-stop" | "gated-exit").then(|| {
         let (read, wake) = UnixStream::pair().unwrap();
         wake.set_nonblocking(true).unwrap();
-        read.set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
+        read.set_read_timeout(Some(HANG)).unwrap();
         let registration = crate::termination::wake_on_termination(&wake).unwrap();
         (read, registration)
     });
@@ -535,8 +536,7 @@ fn cpu_owned_child() {
         signals.read_exact(&mut signal).unwrap();
         if mode == "gated-exit" {
             let mut gate = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
-            gate.set_read_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
+            gate.set_read_timeout(Some(HANG)).unwrap();
             gate.read_exact(&mut [0]).expect("read worker exit release");
             return;
         }
@@ -545,8 +545,7 @@ fn cpu_owned_child() {
         signals.read_exact(&mut signal).unwrap();
         std::process::exit(3);
     }
-    // Hang guard only: the test parent reaps or kills this child much earlier.
-    let limit = Instant::now() + Duration::from_secs(60);
+    let limit = Instant::now() + HANG;
     while (mode == "hung" || !stop.is_stopped()) && Instant::now() < limit {
         thread::sleep(Duration::from_millis(5));
     }

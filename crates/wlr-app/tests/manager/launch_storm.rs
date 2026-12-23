@@ -17,6 +17,8 @@ const GROUPS: [&str; 3] = ["auto-1", "auto-2", "auto-3"];
 /// What the test already said for one process.
 struct Process {
     peer: UnixStream,
+    /// Lets the child end after SIGTERM: a real process first says how it ends.
+    exit_gate: UnixStream,
     launched: bool,
     receipt: bool,
     /// Passes until it speaks: a process takes longer to start than the
@@ -30,6 +32,9 @@ struct Process {
 }
 
 struct World {
+    /// Dropped before the fixture, which waits for the children: that opens
+    /// their gates.
+    processes: std::collections::BTreeMap<u32, Process>,
     fixture: Fixture,
     scopes: std::path::PathBuf,
     good: [Assignment; 2],
@@ -38,7 +43,6 @@ struct World {
     spare: std::collections::BTreeMap<String, Vec<u32>>,
     /// [`Process::silent`] of a new process.
     start_up: usize,
-    processes: std::collections::BTreeMap<u32, Process>,
     /// Outputs whose monitor is unplugged.
     unplugged: std::collections::BTreeSet<String>,
     launches: usize,
@@ -95,13 +99,15 @@ impl World {
         for key in keys {
             // One pass can start two: a crash and its successor.
             while self.spare.get(&key).map_or(0, Vec::len) < 2 {
-                let (worker, peer) = self.fixture.cpu_worker(&key);
+                let (exit_gate, gate) = UnixStream::pair().unwrap();
+                let (worker, peer) = self.fixture.cpu_worker_with_exit_gate(&key, gate);
                 let pid = worker.owned.id();
                 peer.set_nonblocking(true).unwrap();
                 self.processes.insert(
                     pid,
                     Process {
                         peer,
+                        exit_gate,
                         launched: false,
                         receipt: false,
                         silent: self.start_up,
@@ -225,7 +231,15 @@ impl World {
             &json!({"event":"retired","request":request,"clean":!(group && error.is_some()),
                 "ok":error.is_none(),"error":error}),
         );
-        signal(pid, rustix::process::Signal::TERM);
+        self.end(pid, rustix::process::Signal::TERM);
+    }
+
+    /// Opens the gate of `pid` and ends it.
+    fn end(&mut self, pid: u32, by: rustix::process::Signal) {
+        let gate = &mut self.processes.get_mut(&pid).unwrap().exit_gate;
+        // A process that already left has closed its end.
+        let _ = std::io::Write::write_all(gate, &[1]);
+        signal(pid, by);
     }
 
     fn answer_independent(&mut self) {
@@ -577,9 +591,9 @@ impl World {
             .map(|worker| worker.owned.id())
             .collect();
         live.sort_unstable();
-        if let Some(pid) = live.get(pick % live.len().max(1)) {
-            signal(
-                *pid,
+        if let Some(&pid) = live.get(pick % live.len().max(1)) {
+            self.end(
+                pid,
                 if killed {
                     rustix::process::Signal::KILL
                 } else {
