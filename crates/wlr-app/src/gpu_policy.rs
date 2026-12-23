@@ -1,7 +1,7 @@
 //! One GPU per display process: the wgpu renderer, the browser's hardware WebGL
 //! and VAAPI decoding use the same device.
 //!
-//! The policy owns the process's one `wgpu::Instance` and chooses the renderer
+//! The policy owns the process's one `GpuInstance` and chooses the renderer
 //! adapter on it once, before any surface; every renderer of the process opens
 //! on that adapter ([`GpuPolicy::open`]) and every surface must admit it. The
 //! source of the choice is, in order: the explicit `WLR_RENDER_NODE` (the adapter
@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use wlr_host_env::drm;
-use wlr_render::{Gpu, RenderError};
+use wlr_render::{Gpu, GpuInstance, RenderError};
 
 /// The process GPU choice.
 #[derive(Debug)]
 pub struct GpuPolicy {
     /// The process's one instance; the adapter and every surface belong to it.
-    instance: wgpu::Instance,
+    instance: GpuInstance,
     /// The renderer adapter, or why there is none.
     adapter: Result<wgpu::Adapter, String>,
     /// Render node shared by Web and VAAPI; `None` keeps their own discovery.
@@ -118,7 +118,7 @@ pub fn process() -> anyhow::Result<&'static GpuPolicy> {
 
 /// Chooses the renderer adapter on `instance` and the render node for Web and
 /// VAAPI; `explicit` is the configured render node, if any.
-fn decide(instance: wgpu::Instance, explicit: Option<PathBuf>) -> Result<GpuPolicy, String> {
+fn decide(instance: GpuInstance, explicit: Option<PathBuf>) -> Result<GpuPolicy, String> {
     if let Some(node) = explicit {
         drm::verify_node(&node).map_err(|error| error.to_string())?;
         let pci_address = drm::pci_address_of_node(&node).unwrap_or_else(|error| {
@@ -187,7 +187,7 @@ fn decide(instance: wgpu::Instance, explicit: Option<PathBuf>) -> Result<GpuPoli
 /// The adapter at the explicit render node `node`. Without one the renderer
 /// refuses: rendering elsewhere would split the process across two GPUs.
 fn explicit_adapter(
-    instance: &wgpu::Instance,
+    instance: &GpuInstance,
     node: &Path,
     pci_address: Option<&str>,
 ) -> Result<wgpu::Adapter, String> {
@@ -293,11 +293,11 @@ mod tests {
     }
 
     /// An instance with only the noop backend: one adapter, no GPU, no node.
-    fn noop_instance() -> wgpu::Instance {
+    fn noop_instance() -> GpuInstance {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
-        wgpu::Instance::new(descriptor)
+        GpuInstance::new(descriptor)
     }
 
     #[test]
@@ -323,7 +323,7 @@ mod tests {
     fn no_adapter_is_an_explicit_renderer_error() {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::empty();
-        let policy = decide(wgpu::Instance::new(descriptor), None).expect("policy");
+        let policy = decide(GpuInstance::new(descriptor), None).expect("policy");
         assert_eq!(policy.render_node(), None);
         match policy.open() {
             Err(RenderError::Initialization(reason)) => assert!(!reason.is_empty()),

@@ -22,7 +22,7 @@ mod effect_cache;
 mod frame;
 mod gpu_budget;
 mod gpu_queue;
-pub use gpu_queue::GpuQueue;
+pub use gpu_queue::{GpuInstance, GpuQueue, GpuSurface};
 mod gpu_timing;
 mod layer_work;
 mod material_storage;
@@ -224,7 +224,7 @@ pub enum RenderError {
 /// The device, queue and adapter share one owner; no renderer has global GPU state.
 #[derive(Debug)]
 pub struct Gpu {
-    pub instance: wgpu::Instance,
+    pub instance: GpuInstance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: GpuQueue,
@@ -364,9 +364,9 @@ impl Gpu {
     #[cfg(target_vendor = "apple")]
     pub const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
 
-    pub fn instance() -> wgpu::Instance {
+    pub fn instance() -> GpuInstance {
         load_trace::mark("instance-begin");
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        let instance = GpuInstance::new(wgpu::InstanceDescriptor {
             backends: Self::BACKENDS,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
@@ -379,37 +379,39 @@ impl Gpu {
     /// # Errors
     /// No (compatible) adapter.
     pub fn default_adapter(
-        instance: &wgpu::Instance,
+        instance: &GpuInstance,
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<wgpu::Adapter, RenderError> {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: surface,
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .map_err(|e| {
-            if surface.is_some() {
-                RenderError::CompatibleSurfaceUnavailable(e.to_string())
-            } else {
-                RenderError::Initialization(e.to_string())
-            }
-        })
+        instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: surface,
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                ..Default::default()
+            })
+            .map_err(|e| {
+                if surface.is_some() {
+                    RenderError::CompatibleSurfaceUnavailable(e.to_string())
+                } else {
+                    RenderError::Initialization(e.to_string())
+                }
+            })
     }
     /// Opens the renderer on the default adapter (see [`Gpu::default_adapter`]).
     ///
     /// # Errors
     /// No (compatible) adapter, or device creation failed.
     pub fn new(
-        instance: wgpu::Instance,
+        instance: GpuInstance,
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<Self, RenderError> {
         let adapter = Self::default_adapter(&instance, surface)?;
         Self::open(instance, adapter)
     }
     /// The adapter at `pci_address` (`dddd:bb:dd.f`), if this instance has one.
-    pub fn adapter_at_pci(instance: &wgpu::Instance, pci_address: &str) -> Option<wgpu::Adapter> {
-        pollster::block_on(instance.enumerate_adapters(Self::BACKENDS))
+    pub fn adapter_at_pci(instance: &GpuInstance, pci_address: &str) -> Option<wgpu::Adapter> {
+        instance
+            .adapters(Self::BACKENDS)
             .into_iter()
             .find(|adapter| {
                 adapter
@@ -422,7 +424,7 @@ impl Gpu {
     ///
     /// # Errors
     /// Device creation failed.
-    pub fn open(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, RenderError> {
+    pub fn open(instance: GpuInstance, adapter: wgpu::Adapter) -> Result<Self, RenderError> {
         load_trace::mark("gpu-begin");
         let gpu = Self::open_on_adapter(
             instance,
@@ -484,7 +486,7 @@ impl Gpu {
     }
 
     fn open_on_adapter(
-        instance: wgpu::Instance,
+        instance: GpuInstance,
         adapter: wgpu::Adapter,
         open_with_foreign: impl FnOnce(
             &wgpu::Adapter,
@@ -607,7 +609,8 @@ mod gpu_open_tests {
     #[test]
     fn unadvertised_foreign_extension_uses_the_ordinary_device_request() {
         let instance = Gpu::instance();
-        let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+        let adapter = instance
+            .adapters(wgpu::Backends::VULKAN)
             .into_iter()
             .filter(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu)
             .find(|adapter| {
