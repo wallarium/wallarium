@@ -906,6 +906,11 @@ fn await_spare_assignment(
     }
 }
 
+/// The only word of a display process that was stopped before it read its
+/// bootstrap: it started nothing. It never learned its ticket, so the manager
+/// knows it by its stream (decision `manager/stopped-before-bootstrap`).
+const NEVER_STARTED: &str = "never-started";
+
 /// The GPU step a display process takes before its bootstrap: only a spare
 /// takes one, the process GPU policy (the instance and the chosen adapter).
 /// The device opens after the bootstrap, beside the content load
@@ -990,6 +995,11 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
     let Some((mut input, descriptors)) =
         await_bootstrap(start, &mut stream, &stop, &ProcessGpuPolicy)?
     else {
+        // Said aloud: to the manager a silent exit is a cleanup in doubt. A
+        // manager that is gone has nobody left to doubt it.
+        if let Err(error) = send(&mut stream, &json!({"event":NEVER_STARTED})) {
+            eprintln!("worker stopped before its bootstrap: {error:#}");
+        }
         return Ok(());
     };
     let ticket = Ticket {
@@ -1260,6 +1270,7 @@ where
     });
     // The hosted sound ends with the run, whichever step attached it.
     let result = crate::web::finish(result, control.release_hosted_sound().map(drop));
+    let result = control.as_requested(result);
     let notification = control.finish(&result);
     let joined = wire
         .join()
@@ -2487,11 +2498,28 @@ impl Worker {
             "worker event backlog exceeded"
         );
         while let Some(end) = self.input.iter().position(|byte| *byte == b'\n') {
-            let event = serde_json::from_slice(&self.input[..end]).map_err(Into::into);
+            let event: Result<Value> =
+                serde_json::from_slice(&self.input[..end]).map_err(Into::into);
             self.input.drain(..=end);
-            events.push(event);
+            match event {
+                Ok(event) if event["event"] == NEVER_STARTED => {
+                    events.extend(self.never_started_receipts().map(Ok));
+                }
+                event => events.push(event),
+            }
         }
         Ok(())
+    }
+
+    /// [`NEVER_STARTED`] as the receipts it stands for: the source, which only
+    /// a Shared root reports on its own, and the process, both clean.
+    fn never_started_receipts(&self) -> impl Iterator<Item = Value> + use<> {
+        let request = self.ticket.request;
+        let shared = self.output.starts_with("@shared:");
+        shared
+            .then(|| json!({"event":"shared-source-retired","request":request,"clean":true}))
+            .into_iter()
+            .chain([json!({"event":"retired","request":request,"clean":true,"ok":true})])
     }
 }
 

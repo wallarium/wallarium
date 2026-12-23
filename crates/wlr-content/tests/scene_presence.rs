@@ -130,6 +130,23 @@ fn a_hidden_object_of_a_scripted_scene_counts_unless_it_cannot_be_read() {
     assert_eq!(reads(&missing.0), (false, false));
 }
 
+/// The same for an effect: a script can switch it on.
+#[test]
+fn a_hidden_effect_of_a_scripted_scene_counts_unless_it_cannot_be_read() {
+    let with_effect = |file: &str| {
+        json!([{"image": "models/base.json",
+            "alpha": {"script": "export function update(v) { return v; }", "value": 1.0},
+            "effects": [{"file": file, "visible": false}]}])
+    };
+    for (file, expected) in [
+        ("effects/pointer.json", (true, false)),
+        ("effects/audio.json", (false, true)),
+        ("effects/missing.json", (false, false)),
+    ] {
+        assert_eq!(reads(&scene(with_effect(file)).0), expected, "{file}");
+    }
+}
+
 #[test]
 fn a_shown_object_that_cannot_be_read_is_an_error() {
     let fixture = scene(json!([{"image": "models/base.json"}, {"image": "models/missing.json"}]));

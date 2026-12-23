@@ -578,6 +578,17 @@ impl EarlyGpu {
         }
     }
 
+    /// The outcome of `thread` instead of opening one.
+    #[cfg(test)]
+    pub(super) fn opening_on(
+        thread: std::thread::JoinHandle<Result<Arc<wlr_render::Gpu>, RenderError>>,
+    ) -> Self {
+        Self {
+            opening: Some(thread),
+            pipelines: || None,
+        }
+    }
+
     /// The process GPU for the display, which waits for the device where it needs it.
     pub(crate) fn adapter(self) -> Adapter {
         Adapter(Mutex::new(Device::Opening(self)))
@@ -830,19 +841,10 @@ mod tests {
         }
     }
 
-    fn opening(
-        thread: std::thread::JoinHandle<Result<Arc<wlr_render::Gpu>, RenderError>>,
-    ) -> EarlyGpu {
-        EarlyGpu {
-            opening: Some(thread),
-            pipelines: || None,
-        }
-    }
-
     /// The display takes the opening thread's own outcome.
     #[test]
     fn display_takes_the_opening_outcome() {
-        let gpu = opening(std::thread::spawn(|| {
+        let gpu = EarlyGpu::opening_on(std::thread::spawn(|| {
             Err(RenderError::Initialization("no adapter".into()))
         }));
         let adapter = gpu.adapter();
@@ -858,7 +860,7 @@ mod tests {
     fn untaken_opening_is_joined_on_drop() {
         let held = Arc::new(());
         let thread_held = Arc::clone(&held);
-        let gpu = opening(std::thread::spawn(move || {
+        let gpu = EarlyGpu::opening_on(std::thread::spawn(move || {
             drop(thread_held);
             Err(RenderError::Initialization("not taken".into()))
         }));

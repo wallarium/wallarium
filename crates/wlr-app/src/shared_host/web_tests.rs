@@ -651,11 +651,14 @@ fn a_browser_no_surface_took_leaves_no_process() {
             "surface {start_index} starts it"
         );
         assert!(children() > before, "the browser runs");
-        assert!(start.withdraw(), "its retirement is confirmed");
+        let refusal = start.withdraw(super::initialization("no device"));
+        assert!(refusal.confirmed, "its retirement is confirmed");
+        assert!(!refusal.interrupted, "a refusal is a verdict");
         assert!(start.launched.is_none());
         assert_eq!(children(), before, "surface {start_index} left a process");
     }
-    assert!(start.withdraw(), "nothing to stop");
+    let refusal = start.withdraw(super::initialization("no device"));
+    assert!(refusal.confirmed, "nothing to stop");
 }
 
 /// Fixture of [`web_views_follow_output_viewports_in_one_browser`].
@@ -1302,6 +1305,93 @@ mod single_host {
         ] {
             let actual = pixel(&rgba, x, y);
             assert!(near(actual, expected), "corner ({x}, {y}) {actual:?}");
+        }
+    }
+    /// The stop request comes while the browser already starts and the device still
+    /// opens. The run ends as asked, with exit code 0; a device that fails in that same
+    /// moment stays a failure. No browser is left either way.
+    #[test]
+    #[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a Vulkan adapter"]
+    fn a_stop_during_the_parallel_start_ends_as_asked_unless_the_device_fails() {
+        use super::{children, views};
+        use wlr_render::RenderError;
+
+        let audio = crate::audio::AudioOptions {
+            volume: 0,
+            ..Default::default()
+        };
+        let project = views::readiness_project();
+        for opens in [true, false] {
+            let (control, events) = WorkerControl::for_test(Ticket {
+                request: 7,
+                connection: 3,
+            });
+            let stop = control.stop_token();
+            let GroupStart::Web(mut web) = views::web_start(&project, &audio, &stop) else {
+                unreachable!("a Web start");
+            };
+            web.management = Some(&control);
+            let start = GroupStart::Web(web);
+            let before = children();
+            let asked = stop.clone();
+            let device = single::EarlyGpu::opening_on(std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while children() <= before {
+                    assert!(Instant::now() < deadline, "no browser before the device");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                asked.stop();
+                if opens {
+                    single::open_process_gpu(|| None)
+                } else {
+                    Err(RenderError::Initialization("device refused".into()))
+                }
+            }));
+            let [width, height] = SIZE;
+            let display = SimDisplay::new(SimConfig {
+                refresh_hz: 60.0,
+                jitter: Duration::ZERO,
+                acquire_delay: Duration::ZERO,
+                idle_callback: None,
+                callback_jitter: Duration::ZERO,
+                size: PhysicalSize { width, height },
+            });
+            let (output, setup) = single::setup(
+                &start,
+                OutputMode::Background {
+                    output: "sim-web".into(),
+                },
+                single::Options {
+                    duration: Some(Duration::from_secs(20)),
+                    member: single::MemberOptions {
+                        pointer_policy: PointerPolicy::Passthrough,
+                        fps_mode: FpsMode::Cap,
+                        max_fps: 60,
+                    },
+                    mode: crate::presentation::Mode::Source,
+                    properties: None,
+                    rate: wlr_control::protocol::PlaybackRate::NORMAL,
+                },
+                device.adapter(),
+                Backend::Sim(display),
+            );
+            let run = single::run_on(start, output, setup, None);
+            let ended = control.as_requested(run.map(|_| ()));
+            assert_eq!(ended.is_ok(), opens, "{ended:?}");
+            if let Err(error) = ended {
+                assert!(format!("{error:#}").contains("device refused"), "{error:#}");
+            }
+            assert_eq!(
+                children(),
+                before,
+                "device opens {opens}: a process is left"
+            );
+            assert!(
+                events
+                    .try_iter()
+                    .all(|event| event["event"] != "cleanup-unconfirmed"),
+                "device opens {opens}"
+            );
         }
     }
 }

@@ -451,13 +451,11 @@ impl<'start> Group<'start> {
         let Some(GroupStart::Web(web)) = start.as_mut() else {
             return error;
         };
-        if web.withdraw() {
-            return error;
+        let refusal = web.withdraw(error);
+        if refusal.confirmed {
+            return refusal.error;
         }
-        core.refuse(crate::cleanup::Cleanup {
-            error,
-            confirmed: false,
-        })
+        core.refuse(refusal)
     }
 
     /// Admits a surface with `formats` and `surface` size. The first admitted

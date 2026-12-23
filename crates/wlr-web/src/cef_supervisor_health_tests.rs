@@ -1205,45 +1205,57 @@ fn fill_actual_pcm_fifo(peer: &mut Peer, writer: &mut UnixStream) {
     assert_eq!(peer.owner.recovery_reason(), None);
 }
 #[test]
-fn final_does_not_hide_pcm_sequence_or_fifo_overflow_failure() {
+fn final_does_not_hide_pcm_sequence_failure() {
     for audio in [false, true] {
-        for overflow in [false, true] {
-            let mut peer = Peer::new();
-            let mut writer = peer.pcm_pipe();
-            writer.set_nonblocking(true).unwrap();
-            let mut header = pcm_header();
-            let expected = if overflow {
-                fill_actual_pcm_fifo(&mut peer, &mut writer);
-                // Continue the SAME stream, with correct sequence/timestamp, so
-                // its actual full FIFO must reject this one additional frame.
-                header.sequence = 3;
-                header.nanos = crate::audio::pcm_nanos(9600).unwrap();
-                "host PCM200ms FIFO overflow"
-            } else {
-                header.sequence = 1;
-                "CEF PCM packet sequence discontinuity"
-            };
-            writer.write_all(&header.encode()).unwrap();
-            writer.write_all(&[0; 8]).unwrap();
-            close(Some(writer));
-            peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
-            let error = peer.poll_pending(audio).unwrap_err();
-            assert!(
-                matches!(&error, WebError::Limit(reason) if *reason == expected),
-                "first error must be {expected}, got {error:?}"
-            );
-            assert_eq!(peer.owner.recovery_reason(), None);
-            assert!(peer.owner.instance.terminal.is_some());
-            if overflow {
-                assert_eq!(peer.owner.instance.pcm_generation, 1);
-                assert_eq!(peer.owner.instance.pcm_frames, 9600);
-                assert_eq!(peer.owner.instance.pcm_received_frames, 9600);
-                assert_eq!(peer.owner.instance.pcm_packet_sequence, 3);
-                assert_eq!(peer.owner.instance.pcm.len(), 3);
-            }
-            peer.retire();
-        }
+        let mut peer = Peer::new();
+        let mut writer = peer.pcm_pipe();
+        let mut header = pcm_header();
+        header.sequence = 1;
+        writer.write_all(&header.encode()).unwrap();
+        writer.write_all(&[0; 8]).unwrap();
+        close(Some(writer));
+        peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+        let error = peer.poll_pending(audio).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WebError::Limit("CEF PCM packet sequence discontinuity")
+            ),
+            "{error:?}"
+        );
+        assert_eq!(peer.owner.recovery_reason(), None);
+        assert!(peer.owner.instance.terminal.is_some());
+        peer.retire();
     }
+}
+
+/// A host that did not take the sound for 200 ms keeps its browser: the backlog is
+/// dropped, and the next chunk is the live one, at its own time.
+#[test]
+fn sound_the_host_fell_behind_is_dropped_and_goes_on_live() {
+    let mut peer = Peer::new();
+    let mut writer = peer.pcm_pipe();
+    fill_actual_pcm_fifo(&mut peer, &mut writer);
+    let before = peer.owner.poll_audio().unwrap().expect("queued sound");
+    assert_eq!(before.timestamp, Duration::ZERO);
+    let mut header = pcm_header();
+    header.height = 481;
+    header.payload = header.height * 8;
+    header.sequence = 3;
+    header.nanos = crate::audio::pcm_nanos(9600).unwrap();
+    writer.write_all(&header.encode()).unwrap();
+    writer.write_all(&[0; 481 * 8]).unwrap();
+    let live = peer.owner.poll_audio().unwrap().expect("live sound");
+    assert_eq!(
+        (live.generation, live.sequence, live.timestamp),
+        (1, before.sequence + 1, Duration::from_millis(200)),
+        "the jump of the timestamp shows the loss"
+    );
+    assert_eq!(peer.owner.instance.pcm_frames, 1);
+    assert_eq!(peer.owner.instance.pcm.len(), 1);
+    assert!(peer.owner.instance.terminal.is_none());
+    close(Some(writer));
+    peer.retire();
 }
 
 #[test]

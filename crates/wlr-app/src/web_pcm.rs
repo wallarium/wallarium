@@ -368,7 +368,7 @@ impl WebPcmPlayback {
         if self.generation != Some(packet.generation) {
             // Never overlap native streams when authored media restarts.
             if self.playback.is_some() {
-                self.retire("authored PCM stream generation changed")?;
+                self.retire("the page started a new stream or the browser lost sound")?;
             }
             self.generation = Some(packet.generation);
             self.continuity = Continuity::default();

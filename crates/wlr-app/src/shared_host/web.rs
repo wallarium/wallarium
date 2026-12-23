@@ -94,11 +94,19 @@ impl WebStart<'_> {
         Ok(())
     }
 
-    /// Stops a started browser nobody took; `false` if its retirement is not confirmed.
-    pub(super) fn withdraw(&mut self) -> bool {
-        self.launched
+    /// Stops a started browser nobody took, because of `error`. That is a refusal, not
+    /// an interruption, also after a stop request: starting a browser does not watch for
+    /// one, the display loop does and ends the run without an error.
+    pub(super) fn withdraw(&mut self, error: RenderError) -> Cleanup {
+        let retired = self
+            .launched
             .take()
-            .is_none_or(|mut browser| crate::web::retirement_confirmed(&browser.playback.stop()))
+            .is_none_or(|mut browser| crate::web::retirement_confirmed(&browser.playback.stop()));
+        if retired {
+            Cleanup::confirmed(error)
+        } else {
+            Cleanup::unconfirmed(error)
+        }
     }
 }
 
@@ -701,10 +709,7 @@ impl WebProducer {
         start.launch(surface, frame_rate)?;
         let renderer = match FrameRenderer::new(gpu, format) {
             Ok(renderer) => renderer,
-            Err(error) => {
-                let confirmed = start.withdraw();
-                return Err(Cleanup { error, confirmed });
-            }
+            Err(error) => return Err(start.withdraw(error)),
         };
         let WebStart {
             launched,
@@ -732,6 +737,7 @@ impl WebProducer {
             return crate::web::finish(Err(error), cleanup).map_err(|error| Cleanup {
                 error: initialization(error),
                 confirmed,
+                interrupted: false,
             });
         }
         if completion.is_some() {
@@ -1218,6 +1224,7 @@ fn retire_browser(
     result.map_err(|error| Cleanup {
         error: RenderError::Initialization(format!("web shutdown: {error:#}")),
         confirmed,
+        interrupted: false,
     })
 }
 

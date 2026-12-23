@@ -22,32 +22,26 @@ pub(crate) enum PcmFault {
     InvalidPlanes = 3,
     /// CEF reported its own audio stream error.
     NativeError = 4,
-    /// Queued and checked-out PCM would exceed 200 ms.
-    QueueBudget = 5,
-    /// All sixteen preallocated packets are owned.
-    PoolExhausted = 6,
     /// The packet belongs to a stopped or not yet started generation.
-    InactiveGeneration = 7,
+    InactiveGeneration = 5,
     /// A sample is NaN or infinite. Finite samples are clamped, never refused.
-    NonFiniteSample = 8,
+    NonFiniteSample = 6,
     /// The packet timestamp precedes the previous one.
-    BackwardTimestamp = 9,
+    BackwardTimestamp = 7,
     /// The packet sequence or the captured frame position overflowed.
-    PositionExhausted = 10,
+    PositionExhausted = 8,
     /// A mailbox lock or channel failed while moving a packet to the writer.
-    Transfer = 11,
+    Transfer = 9,
     /// A consumed packet could not return to its original pool.
-    Recycle = 12,
+    Recycle = 10,
 }
 
 impl PcmFault {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 10] = [
         Self::UnsupportedStream,
         Self::StreamStart,
         Self::InvalidPlanes,
         Self::NativeError,
-        Self::QueueBudget,
-        Self::PoolExhausted,
         Self::InactiveGeneration,
         Self::NonFiniteSample,
         Self::BackwardTimestamp,
@@ -71,8 +65,6 @@ impl PcmFault {
             Self::StreamStart => "CEF PCM stream start failed",
             Self::InvalidPlanes => "CEF PCM requires equal stereo planes of 1..=4096 frames",
             Self::NativeError => "CEF native audio stream error",
-            Self::QueueBudget => "CEF PCM exceeds 200 ms queued/inflight",
-            Self::PoolExhausted => "CEF PCM preallocated packet pool exhausted",
             Self::InactiveGeneration => "CEF PCM stream generation is inactive",
             Self::NonFiniteSample => "CEF PCM sample is not finite",
             Self::BackwardTimestamp => "CEF PCM timestamp moved backward",
@@ -86,6 +78,29 @@ impl PcmFault {
 impl From<PcmFault> for WebError {
     fn from(fault: PcmFault) -> Self {
         WebError::Limit(fault.message())
+    }
+}
+
+/// What became of a valid callback block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Pushed {
+    /// It is queued, with this many samples clamped into [-1, 1].
+    Queued { clamped: usize },
+    /// The writer fell behind: the block does not fit next to the `backlog`
+    /// frames still owned and was not taken.
+    Overflow { backlog: usize },
+}
+
+#[cfg(test)]
+impl Pushed {
+    /// The clamped samples of a block that had to be queued.
+    #[track_caller]
+    pub(crate) fn queued(self) -> usize {
+        match self {
+            Self::Queued { clamped } => clamped,
+            Self::Overflow { backlog } => panic!("no room next to {backlog} frames"),
+        }
     }
 }
 
@@ -128,8 +143,8 @@ pub(crate) struct RawPcm {
 ///
 /// Construction allocates all sixteen sample buffers and the packet ring.
 /// `push_planar`, `pop`, `start` and successful recycling never allocate. The
-/// caller must treat any push error as a stream failure, not discard the block
-/// and continue as though the audio were contiguous.
+/// caller must treat any push error as a stream failure and an overflow as the
+/// end of the generation, not continue as though the audio were contiguous.
 #[derive(Debug)]
 pub(crate) struct PcmQueue {
     pool: Arc<()>,
@@ -171,8 +186,8 @@ impl PcmQueue {
         self.last_timestamp = None;
     }
 
-    /// Copies a finite stereo callback block into the preallocated FIFO and
-    /// returns how many samples were clamped into [-1, 1].
+    /// Copies a finite stereo callback block into the preallocated FIFO unless
+    /// the queued and checked-out blocks leave no room for it.
     /// Timestamps must be nondecreasing; gaps are preserved without filling them.
     ///
     /// Chromium does not clamp float PCM before the audio handler (WebAudio
@@ -183,15 +198,15 @@ impl PcmQueue {
     ///
     /// # Errors
     /// Rejects an inactive/stale stream, NaN/Inf samples, invalid frame count,
-    /// backward timestamp, exhausted sequence, packet pool or queued/inflight
-    /// frame budget. Failure leaves the FIFO, leases and sequence unchanged.
+    /// backward timestamp or exhausted sequence. Failure and overflow leave the
+    /// FIFO, leases and sequence unchanged.
     pub(crate) fn push_planar(
         &mut self,
         left: &[f32],
         right: &[f32],
         timestamp: Duration,
         generation: u64,
-    ) -> Result<usize, PcmFault> {
+    ) -> Result<Pushed, PcmFault> {
         if self.generation != Some(generation) {
             return Err(PcmFault::InactiveGeneration);
         }
@@ -204,21 +219,24 @@ impl PcmQueue {
         if self.last_timestamp.is_some_and(|last| timestamp < last) {
             return Err(PcmFault::BackwardTimestamp);
         }
-        let owned_frames = self
-            .owned_frames
-            .checked_add(left.len())
-            .filter(|frames| *frames <= MAX_OWNED_FRAMES)
-            .ok_or(PcmFault::QueueBudget)?;
         let next_sequence = self
             .next_sequence
             .checked_add(1)
             .ok_or(PcmFault::PositionExhausted)?;
-        let slot = self
-            .buffers
-            .iter()
-            .position(Option::is_some)
-            .ok_or(PcmFault::PoolExhausted)?;
-        let mut samples = self.buffers[slot].take().ok_or(PcmFault::PoolExhausted)?;
+        let overflow = Pushed::Overflow {
+            backlog: self.owned_frames,
+        };
+        let owned_frames = self.owned_frames + left.len();
+        if owned_frames > MAX_OWNED_FRAMES {
+            return Ok(overflow);
+        }
+        let free = self.buffers.iter_mut().enumerate();
+        let Some((slot, mut samples)) = free
+            .filter_map(|(slot, buffer)| Some((slot, buffer.take()?)))
+            .next()
+        else {
+            return Ok(overflow);
+        };
         samples.clear();
         let mut clamped = 0;
         let mut clamp = |sample: f32| {
@@ -252,7 +270,7 @@ impl PcmQueue {
             lease,
             pool: Arc::clone(&self.pool),
         });
-        Ok(clamped)
+        Ok(Pushed::Queued { clamped })
     }
 
     /// Checks out the oldest block without releasing its frame or packet budget.
@@ -351,23 +369,27 @@ impl PcmMailbox {
     }
 
     /// Copies a packet without waiting for the writer or for channel capacity
-    /// and returns how many samples were clamped (see [`PcmQueue::push_planar`]).
-    /// Any error is explicit stream failure; older PCM is never replaced.
+    /// (see [`PcmQueue::push_planar`]). Older PCM is never replaced: after an
+    /// overflow the caller starts a new generation, and the writer returns the
+    /// blocks of the old one unread.
     pub(crate) fn push_planar(
         &self,
         left: &[f32],
         right: &[f32],
         timestamp: Duration,
         generation: u64,
-    ) -> Result<usize, PcmFault> {
+    ) -> Result<Pushed, PcmFault> {
         let mut producer = self.producer.lock().map_err(|_| PcmFault::Transfer)?;
         producer.drain_returns()?;
-        let clamped = producer
+        let pushed = producer
             .queue
             .push_planar(left, right, timestamp, generation)?;
+        if matches!(pushed, Pushed::Overflow { .. }) {
+            return Ok(pushed);
+        }
         let block = producer.queue.pop().ok_or(PcmFault::Transfer)?;
         match producer.ready.try_send(block) {
-            Ok(()) => Ok(clamped),
+            Ok(()) => Ok(pushed),
             // Retain the charged packet even on an impossible channel/pool
             // accounting mismatch. The caller receives a terminal error.
             Err(TrySendError::Full(block) | TrySendError::Disconnected(block)) => {
@@ -425,10 +447,12 @@ mod tests {
         queue.start(7);
         queue
             .push_planar(&[0.25, -0.5], &[-0.75, 1.0], Duration::ZERO, 7)
-            .expect("valid stereo planes");
+            .expect("valid stereo planes")
+            .queued();
         queue
             .push_planar(&[0.5], &[0.75], Duration::from_secs(2), 7)
-            .expect("a timestamp gap does not invent or remove samples");
+            .expect("a timestamp gap does not invent or remove samples")
+            .queued();
         assert!(
             queue
                 .push_planar(&[0.0], &[0.0], Duration::from_secs(1), 7)
@@ -456,20 +480,21 @@ mod tests {
         for frames in [4096, 4096, 1408] {
             queue
                 .push_planar(&vec![0.25; frames], &vec![-0.25; frames], Duration::ZERO, 1)
-                .expect("exactly 9600 queued frames fit");
+                .expect("exactly 9600 queued frames fit")
+                .queued();
         }
         assert_eq!(queue.owned_frames, 9600);
         let first = queue.pop().expect("oldest packet is retained by writer");
-        assert!(
-            queue
-                .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-                .is_err(),
+        assert_eq!(
+            queue.push_planar(&[0.0], &[0.0], Duration::ZERO, 1),
+            Ok(Pushed::Overflow { backlog: 9600 }),
             "pop must not free the writer's inflight frame budget"
         );
         queue.recycle(first);
         queue
             .push_planar(&[0.5], &[-0.5], Duration::ZERO, 1)
-            .expect("recycling releases only the consumed packet");
+            .expect("recycling releases only the consumed packet")
+            .queued();
         let remaining: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
         assert_eq!(
             remaining.iter().map(|b| b.sequence).collect::<Vec<_>>(),
@@ -494,16 +519,19 @@ mod tests {
         queue.start(3);
         queue
             .push_planar(&[0.0; 1024], &[0.0; 1024], Duration::from_secs(9), 3)
-            .expect("old generation packet");
+            .expect("old generation packet")
+            .queued();
         let inflight = queue.pop().expect("writer owns old generation");
         queue
             .push_planar(&[0.0; 1024], &[0.0; 1024], Duration::from_secs(10), 3)
-            .expect("old queued packet");
+            .expect("old queued packet")
+            .queued();
         queue.start(4);
         assert_eq!(queue.owned_frames, 1024, "old inflight packet still counts");
         queue
             .push_planar(&[0.1], &[-0.1], Duration::ZERO, 4)
-            .expect("new generation restarts its clock and sequence");
+            .expect("new generation restarts its clock and sequence")
+            .queued();
         queue.start(3);
         queue.start(4);
         assert!(
@@ -549,7 +577,7 @@ mod tests {
         );
         assert_eq!(
             queue.push_planar(&[-1.0], &[1.0], Duration::ZERO, 1),
-            Ok(0),
+            Ok(Pushed::Queued { clamped: 0 }),
             "finite boundary samples are accepted unchanged"
         );
     }
@@ -565,7 +593,7 @@ mod tests {
                 Duration::ZERO,
                 1
             ),
-            Ok(4)
+            Ok(Pushed::Queued { clamped: 4 })
         );
         let block = queue.pop().expect("clamped packet queued");
         assert_eq!(block.samples, [1.0, -1.0, -1.0, 1.0, 0.5, 1.0]);
@@ -591,21 +619,24 @@ mod tests {
         for _ in 0..BUFFER_COUNT {
             queue
                 .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-                .expect("preallocated packet available");
+                .expect("preallocated packet available")
+                .queued();
             checked_out.push(queue.pop().expect("packet checked out"));
         }
         assert_eq!(queue.owned_frames, BUFFER_COUNT);
-        assert!(
-            queue
-                .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-                .is_err()
+        assert_eq!(
+            queue.push_planar(&[0.0], &[0.0], Duration::ZERO, 1),
+            Ok(Pushed::Overflow {
+                backlog: BUFFER_COUNT
+            })
         );
         let block = checked_out.pop().expect("one packet can be recycled");
         let pointer = block.samples.as_ptr();
         queue.recycle(block);
         queue
             .push_planar(&[0.0; 4096], &[0.0; 4096], Duration::ZERO, 1)
-            .expect("full callback fits returned allocation");
+            .expect("full callback fits returned allocation")
+            .queued();
         let reused = queue.pop().expect("returned slot used");
         assert_eq!(
             reused.samples.as_ptr(),
@@ -634,7 +665,8 @@ mod tests {
         for queue in [&mut first, &mut second] {
             queue
                 .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-                .expect("independent queues can have matching metadata");
+                .expect("independent queues can have matching metadata")
+                .queued();
         }
         second.recycle(first.pop().expect("foreign packet"));
         assert_eq!(
@@ -670,7 +702,8 @@ mod tests {
         queue.start(1);
         queue
             .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-            .expect("valid packet");
+            .expect("valid packet")
+            .queued();
         let mut block = queue.pop().expect("caller may consume its owned samples");
         block.samples = Vec::new();
         queue.recycle(block);
@@ -694,7 +727,8 @@ mod tests {
         mailbox.start(1).expect("start PCM generation");
         mailbox
             .push_planar(&[0.25], &[-0.25], Duration::ZERO, 1)
-            .expect("first queued packet");
+            .expect("first queued packet")
+            .queued();
         let (held_tx, held_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
         let writer_mailbox = Arc::clone(&mailbox);
@@ -726,7 +760,8 @@ mod tests {
         callback.join().expect("callback exits");
         while_writer_held
             .expect("callback finishes while consumer lock remains held")
-            .expect("consumer overlap is not a terminal PCM fault");
+            .expect("consumer overlap is not a terminal PCM fault")
+            .queued();
         let second = mailbox
             .pop()
             .expect("pop current packet")
@@ -746,7 +781,8 @@ mod tests {
         mailbox.start(1).expect("start PCM generation");
         mailbox
             .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-            .expect("packet");
+            .expect("packet")
+            .queued();
         let block = mailbox.pop().expect("pop").expect("owned packet");
         let producer = mailbox.producer.lock().expect("hold callback state");
         let writer_mailbox = Arc::clone(&mailbox);
@@ -764,23 +800,24 @@ mod tests {
             .expect("valid recycle");
         mailbox
             .push_planar(&[1.0], &[-1.0], Duration::ZERO, 1)
-            .expect("reclaimed buffer reused");
+            .expect("reclaimed buffer reused")
+            .queued();
     }
 
     #[test]
-    fn mailbox_real_saturation_stays_fatal_at_200_ms_and_preserves_fifo() {
+    fn mailbox_real_saturation_takes_nothing_past_200_ms_and_preserves_fifo() {
         let mailbox = PcmMailbox::new();
         mailbox.start(1).expect("start stream");
         for frames in [4096, 4096, 1408] {
             mailbox
                 .push_planar(&vec![0.25; frames], &vec![-0.25; frames], Duration::ZERO, 1)
-                .expect("200 ms fit");
+                .expect("200 ms fit")
+                .queued();
         }
         let first = mailbox.pop().expect("pop").expect("inflight packet");
-        assert!(
-            mailbox
-                .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-                .is_err(),
+        assert_eq!(
+            mailbox.push_planar(&[0.0], &[0.0], Duration::ZERO, 1),
+            Ok(Pushed::Overflow { backlog: 9600 }),
             "inflight remains charged"
         );
         mailbox
@@ -788,7 +825,8 @@ mod tests {
             .expect("writer returns consumed packet");
         mailbox
             .push_planar(&[0.5], &[-0.5], Duration::ZERO, 1)
-            .expect("next callback drains returns");
+            .expect("next callback drains returns")
+            .queued();
         let mut sequences = Vec::new();
         while let Some(block) = mailbox.pop().expect("FIFO pop") {
             sequences.push((block.sequence, block.samples.len() / 2));
@@ -803,11 +841,13 @@ mod tests {
         mailbox.start(1).expect("old stream");
         mailbox
             .push_planar(&[0.25], &[-0.25], Duration::ZERO, 1)
-            .expect("old inflight");
+            .expect("old inflight")
+            .queued();
         let old_inflight = mailbox.pop().expect("pop").expect("old packet");
         mailbox
             .push_planar(&[0.5], &[-0.5], Duration::from_secs(1), 1)
-            .expect("old ready packet");
+            .expect("old ready packet")
+            .queued();
         mailbox.start(2).expect("new generation");
         assert!(!mailbox.is_current(&old_inflight));
         mailbox
@@ -820,7 +860,8 @@ mod tests {
         );
         mailbox
             .push_planar(&[1.0], &[-1.0], Duration::ZERO, 2)
-            .expect("new packet");
+            .expect("new packet")
+            .queued();
         let current = mailbox
             .pop()
             .expect("pop filters old ready")
@@ -845,12 +886,14 @@ mod tests {
         for _ in 0..BUFFER_COUNT {
             mailbox
                 .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-                .expect("fixed pool packet");
+                .expect("fixed pool packet")
+                .queued();
         }
-        assert!(
-            mailbox
-                .push_planar(&[0.0], &[0.0], Duration::ZERO, 1)
-                .is_err()
+        assert_eq!(
+            mailbox.push_planar(&[0.0], &[0.0], Duration::ZERO, 1),
+            Ok(Pushed::Overflow {
+                backlog: BUFFER_COUNT
+            })
         );
         for sequence in 0..BUFFER_COUNT {
             let block = mailbox
@@ -864,7 +907,8 @@ mod tests {
         }
         mailbox
             .push_planar(&[0.0; 4096], &[0.0; 4096], Duration::ZERO, 1)
-            .expect("all returns reclaimed without pool growth");
+            .expect("all returns reclaimed without pool growth")
+            .queued();
         let producer = mailbox.producer.lock().expect("inspect pool");
         assert_eq!(producer.queue.owned_frames, 4096);
         assert_eq!(

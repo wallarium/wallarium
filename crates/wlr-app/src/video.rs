@@ -180,18 +180,24 @@ impl LiveVideoPlayback {
     }
     #[cfg(test)]
     pub fn new(input: File, options: Option<wlr_audio::PlaybackOptions>) -> Result<Self> {
-        Self::new_with_output(input, options, wlr_video::VideoOutput::RgbaSrgb)
+        Self::new_with_output(
+            input,
+            options,
+            wlr_video::VideoOutput::RgbaSrgb,
+            &wlr_video::PrepareCancel::new(),
+        )
     }
     /// `output` is a preference: streams outside the 4:2:0 profile stay RGBA on every route.
     pub fn new_with_output(
         input: File,
         options: Option<wlr_audio::PlaybackOptions>,
         output: wlr_video::VideoOutput,
+        control: &wlr_video::PrepareCancel,
     ) -> Result<Self> {
         let policy = live_decode_policy(output);
         let Some(options) = options else {
             return Ok(Self::Silent(Box::new(VideoPlayback::new_with_output(
-                input, output, policy,
+                input, output, policy, control,
             )?)));
         };
         // Both descriptors retain the same verified inode. Keep one because open
@@ -208,6 +214,7 @@ impl LiveVideoPlayback {
                     silent_input,
                     output,
                     policy,
+                    control,
                 )?)))
             }
             wlr_video::VideoAudioOpen::Session(session) => Ok(Self::Audio {
@@ -221,12 +228,13 @@ impl LiveVideoPlayback {
         options: wlr_audio::PlaybackOptions,
         group: crate::audio::GroupClient,
         output: wlr_video::VideoOutput,
+        stop: &wlr_platform::StopToken,
     ) -> Result<Self> {
         let policy = live_decode_policy(output);
         let prepared_input = input
             .try_clone()
             .context("retaining verified video inode for audio preparation")?;
-        let cancel = wlr_video::PrepareCancel::new();
+        let cancel = wlr_video::PrepareCancel::stopped_by(stop.shared_flag());
         // One shared cancellation/deadline owner prevents another probe after retirement.
         let worker_cancel = cancel.clone();
         let prepare = crate::preparation::Preparation::spawn("video-audio-prepare", move || {
@@ -239,7 +247,9 @@ impl LiveVideoPlayback {
                 )?,
             )
         })?;
-        let silent = match VideoPlayback::new_with_output(input, output, policy) {
+        // The picture is probed at the same time: its progress must not hide a stuck sound.
+        let silent = wlr_video::PrepareCancel::stopped_by(stop.shared_flag());
+        let silent = match VideoPlayback::new_with_output(input, output, policy, &silent) {
             Ok(silent) => silent,
             // The sound of a refused video has no owner: end its preparation.
             Err(primary) => {
@@ -918,15 +928,21 @@ impl VideoPlayback {
     }
 
     pub fn new(input: File) -> Result<Self> {
-        Self::new_with_output(input, VideoOutput::RgbaSrgb, VideoDecodePolicy::Software)
+        Self::new_with_output(
+            input,
+            VideoOutput::RgbaSrgb,
+            VideoDecodePolicy::Software,
+            &wlr_video::PrepareCancel::new(),
+        )
     }
     pub fn new_with_output(
         input: File,
         output: VideoOutput,
         policy: VideoDecodePolicy,
+        control: &wlr_video::PrepareCancel,
     ) -> Result<Self> {
         Ok(Self {
-            decoder: VideoDecoder::open_with_output(input, policy, output)?,
+            decoder: VideoDecoder::open_cancellable_with_output(input, control, policy, output)?,
             future: None,
             schedule: Schedule::default(),
             started: false,
@@ -1817,6 +1833,7 @@ mod gpu_color_proof {
             File::open(&path)?,
             None,
             wlr_video::VideoOutput::Yuv420 { p010: false },
+            &wlr_video::PrepareCancel::new(),
         )?;
         let result = (|| -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(5);

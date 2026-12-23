@@ -129,6 +129,11 @@ impl StopToken {
         }
     }
 
+    /// The flag itself, for blocking work that polls it instead of being woken.
+    pub fn shared_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
     /// Requests teardown: wakes the registered owner and the sleeping platform
     /// loop, which then retires at once. Initial registry negotiation and a
     /// blocked renderer or graphics driver cannot be interrupted here.

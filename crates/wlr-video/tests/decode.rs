@@ -234,6 +234,62 @@ fn held_frame_backpressure_does_not_expire_decode_and_stop_joins_full_worker() {
     decoder.stop().unwrap();
 }
 
+/// ffprobe accepts the file and the decoder fails on its second frame: the error is what
+/// FFmpeg said, not its exit code.
+#[test]
+fn a_video_damaged_in_the_middle_says_why_it_cannot_be_decoded() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("damaged.mov");
+    let status = Command::new("/usr/bin/ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc=size=64x32:rate=10:duration=0.4", "-c:v", "png"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut bytes = fs::read(&path).unwrap();
+    let media = bytes.windows(4).position(|tag| tag == b"mdat").unwrap() + 4;
+    let size = u32::from_be_bytes(bytes[media - 8..media - 4].try_into().unwrap()) as usize;
+    bytes[media + size / 2..media - 8 + size].fill(0);
+    fs::write(&path, bytes).unwrap();
+    let mut decoder = VideoDecoder::open(File::open(&path).unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let error = loop {
+        match decoder.poll_frame() {
+            Err(error) => break error.to_string(),
+            Ok(DecodePoll::Eof) => panic!("damaged video decoded to its end"),
+            Ok(_) => thread::sleep(Duration::from_millis(1)),
+        }
+        assert!(Instant::now() < deadline);
+    };
+    decoder.stop().unwrap();
+    assert!(
+        error.starts_with("the media file cannot be decoded: ")
+            && error.contains("Invalid data found when processing input"),
+        "{error}"
+    );
+}
+
+/// A valid GIF is no video container of ours: the refusal names the format.
+#[test]
+fn a_gif_is_refused_by_the_name_of_its_format() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("picture.mp4");
+    let status = Command::new("/usr/bin/ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc=size=64x32:rate=10:duration=0.4", "-f", "gif"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let error = VideoDecoder::open(File::open(&path).unwrap()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the media file cannot be read: \
+         format gif is not supported here, only mov,matroska,webm,avi"
+    );
+}
+
 #[test]
 fn malformed_empty_and_non_regular_inputs_are_errors() {
     let fixture = Fixture::new();

@@ -1,6 +1,8 @@
 //! Owned FFmpeg PCM decode; no audio device or callback is touched here.
 use crate::{
-    VideoError, probe,
+    VideoError,
+    prepare::PrepareStage,
+    probe,
     process::{self, Process, read_available},
 };
 use serde_json::Value;
@@ -141,7 +143,7 @@ impl AudioDecoder {
         control: &crate::PrepareCancel,
     ) -> Result<AudioSource, process::OwnedProcessFailure> {
         control.check_stage(
-            "audio-open-admission",
+            PrepareStage::Probe,
             Instant::now(),
             format_args!("owner=none"),
         )?;
@@ -207,7 +209,7 @@ impl AudioDecoder {
     pub(crate) fn check_preparation(
         &self,
         control: &crate::PrepareCancel,
-        stage: &'static str,
+        stage: PrepareStage,
         started: Instant,
     ) -> Result<(), VideoError> {
         control.check_stage(
@@ -993,7 +995,7 @@ fn decode(
         "-nostdin",
         "-hide_banner",
         "-loglevel",
-        "quiet",
+        "error",
         "-xerror",
         "-max_alloc",
         "67108864",
@@ -1041,11 +1043,8 @@ fn decode(
         "48000",
         "-c:a",
         "pcm_f32le",
-        "-f",
-        "tee",
-        "[f=f32le]pipe:1|[f=framecrc]pipe:2",
     ]);
-    let mut process = Process::spawn(&mut command, input)?;
+    let mut process = Process::spawn_ffmpeg(command, "f32le", input)?;
     #[cfg(test)]
     if let Some(observer) = observer {
         observer
@@ -1198,6 +1197,7 @@ fn decode_since(
             packet = None;
             last_end = pts.checked_add(frames as i64);
             count += 1;
+            process.drain_log();
             progressed = true;
         }
         if stdout_eof
@@ -1205,7 +1205,7 @@ fn decode_since(
             && let Some(status) = process.status()?
         {
             if !status.success() {
-                return Err(VideoError::Backend("audio ffmpeg", status.code()));
+                return Err(process.failure("audio ffmpeg", status.code()));
             }
             if !pcm.is_empty()
                 || packet.is_some()

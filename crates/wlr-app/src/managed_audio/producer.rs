@@ -301,7 +301,7 @@ fn run(
             .into_iter()
             .filter_map(|(layer, sound)| layer.deferred.is_none().then_some(sound))
             .collect();
-        prepare_cancel.check()?;
+        prepare_cancel.check(wlr_video::PrepareStage::Snapshot)?;
         let mut sources = Vec::new();
         for (index, sound) in sounds.into_iter().enumerate() {
             ensure!(

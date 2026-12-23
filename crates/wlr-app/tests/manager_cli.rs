@@ -485,6 +485,36 @@ fn managerpid_names_the_supervisor_over_the_parent() {
     assert!(stderr.contains("not by its supervisor"), "{stderr}");
 }
 
+/// A display process stopped before the manager's bootstrap reached it says
+/// that it started nothing. In silence the manager could not tell that end
+/// from a lost cleanup, and a stop of the service in that moment failed.
+#[test]
+fn a_worker_stopped_before_its_bootstrap_says_so() {
+    use std::io::{BufRead, BufReader};
+
+    let fixture = Fixture::new();
+    let socket = fixture.root.join("worker.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut worker = fixture
+        .isolate(&mut Command::new(env!("CARGO_BIN_EXE_wallarium")))
+        .args(["manager", "worker", "--connect"])
+        .arg(&socket)
+        .args(["--token", "test", "--start", "launch"])
+        .spawn()
+        .unwrap();
+    assert!(wait_readable(&listener, CHILD_DEADLINE), "no connection");
+    let mut events = BufReader::new(listener.accept().unwrap().0);
+    let mut hello = String::new();
+    events.read_line(&mut hello).unwrap();
+    assert!(hello.contains(r#""token":"test""#), "{hello}");
+
+    let pid = Pid::from_raw(i32::try_from(worker.id()).unwrap()).unwrap();
+    process::kill_process(pid, Signal::TERM).unwrap();
+    let said: Vec<String> = events.lines().map(Result::unwrap).collect();
+    assert!(worker.wait().unwrap().success());
+    assert_eq!(said, [r#"{"event":"never-started"}"#]);
+}
+
 /// A test manager publishes its discovery link only inside its private
 /// runtime directory, never in the user's real one.
 #[test]

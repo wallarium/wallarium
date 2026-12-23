@@ -1273,6 +1273,9 @@ struct WorkerState {
     commit_policy: Arc<CommitPolicy>,
     finished: AtomicBool,
     exhausted: std::sync::OnceLock<ResourceLimit>,
+    /// The source's preparation was cut short: its failure is no verdict
+    /// about the wallpaper.
+    preparation_interrupted: AtomicBool,
     owned_work_started: AtomicBool,
     /// What holds this launch, from the bootstrap (decision `manager/launch-containment-one-value`).
     containment: std::sync::OnceLock<Containment>,
@@ -1906,6 +1909,7 @@ impl WorkerControl {
             commit_policy: Arc::default(),
             finished: AtomicBool::new(false),
             exhausted: std::sync::OnceLock::new(),
+            preparation_interrupted: AtomicBool::new(false),
             owned_work_started: AtomicBool::new(false),
             containment: std::sync::OnceLock::new(),
             desktop_mute: AtomicBool::new(false),
@@ -2499,9 +2503,39 @@ impl WorkerControl {
         let _ = self.0.exhausted.set(limit);
     }
 
+    pub(crate) fn preparation_interrupted(&self) {
+        self.0
+            .preparation_interrupted
+            .store(true, Ordering::Release);
+    }
+
+    /// How a run ended for the one who asked it to stop: a preparation cut
+    /// short by the request, with everything it started gone, ended as asked
+    /// (decision `manager/stop-before-ready-is-no-failure`). A refusal of the
+    /// wallpaper and a cleanup in doubt stay failures.
+    pub(crate) fn as_requested(&self, result: Result<()>) -> Result<()> {
+        match result {
+            Err(error)
+                if self.0.stop.is_stopped()
+                    && self.clean()
+                    && (self.0.preparation_interrupted.load(Ordering::Acquire)
+                        || crate::cleanup::interrupted(&error))
+                    && !crate::cleanup::left_running(&error) =>
+            {
+                eprintln!("stopped as requested: {error:#}");
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn clean(&self) -> bool {
+        !self.0.owned_work_started.load(Ordering::Acquire)
+            || self.0.cleanup_clean.load(Ordering::Acquire)
+    }
+
     pub fn finish(&self, result: &Result<()>) -> Result<()> {
-        let clean = !self.0.owned_work_started.load(Ordering::Acquire)
-            || self.0.cleanup_clean.load(Ordering::Acquire);
+        let clean = self.clean();
         let mut receipt = json!({"event":"retired","clean":clean,"ok":result.is_ok(),
             "error":result.as_ref().err().map(bounded_error)});
         if let Some(cause) = result

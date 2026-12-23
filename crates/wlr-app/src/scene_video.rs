@@ -18,7 +18,7 @@ use std::{fs::File, sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use wlr_content::{Scene, SceneVideoTexture, VideoTextureId};
 use wlr_render::{Gpu, SceneRenderer};
-use wlr_video::{PrepareCancel, VideoDecodePolicy, VideoFrame, VideoOutput};
+use wlr_video::{PrepareCancel, PrepareStage, VideoDecodePolicy, VideoFrame, VideoOutput};
 
 use crate::{
     media_snapshot::MediaSnapshotBatch,
@@ -29,9 +29,9 @@ use crate::{
 /// A scene without video textures holds an empty set.
 pub(crate) struct SceneVideos {
     videos: Vec<SceneVideo>,
-    /// The scene preparation's five-second deadline; bounds the spool copy
-    /// and the wait for the first frames. Nothing cancels it: preparation runs
-    /// on the presenting thread, which ends it by dropping the producer.
+    /// One budget of all the videos: the spool copy, every probe and the wait for the
+    /// first frames. The stop request of the source ends it, for the copy and the probes
+    /// block the presenting thread.
     preparation: PrepareCancel,
 }
 
@@ -97,13 +97,16 @@ impl SceneVideos {
             .context("snapshotting scene video textures")?;
         for texture in &textures {
             let video = control
-                .check()
+                .check(PrepareStage::Snapshot)
                 .map_err(anyhow::Error::from)
                 .and_then(|()| batch.snapshot(&texture.source, control))
-                .and_then(|file| SceneVideo::open(texture, file))
+                .and_then(|file| SceneVideo::open(texture, file, control))
                 .with_context(|| format!("scene video texture {}", texture.name));
             match video {
-                Ok(video) => videos.videos.push(video),
+                Ok(video) => {
+                    control.progress();
+                    videos.videos.push(video);
+                }
                 Err(error) => return Err(videos.fail(error)),
             }
         }
@@ -131,14 +134,16 @@ impl SceneVideos {
         }
         let result = self.videos.iter_mut().try_for_each(|video| {
             video
-                .poll_first(time)
+                .poll_first(time, &self.preparation)
                 .with_context(|| format!("scene video texture {}", video.name))
         });
         let result = result.and_then(|()| {
             if self.ready() {
                 Ok(())
             } else {
-                self.preparation.check().map_err(anyhow::Error::from)
+                self.preparation
+                    .check(PrepareStage::FirstFrame)
+                    .map_err(anyhow::Error::from)
             }
         });
         result
@@ -251,11 +256,12 @@ fn loop_duration(texture: &SceneVideoTexture, info: &wlr_video::VideoInfo) -> Re
 }
 
 impl SceneVideo {
-    fn open(texture: &SceneVideoTexture, file: File) -> Result<Self> {
+    fn open(texture: &SceneVideoTexture, file: File, control: &PrepareCancel) -> Result<Self> {
         let mut playback = VideoPlayback::new_with_output(
             file,
             VideoOutput::RgbaSrgb,
             VideoDecodePolicy::Software,
+            control,
         )?;
         let duration = match loop_duration(texture, playback.info()) {
             Ok(duration) => duration,
@@ -272,11 +278,12 @@ impl SceneVideo {
 
     /// Stages the first frame once the decoder has it. `VideoPlayback` anchors
     /// its loop at the time of its first poll.
-    fn poll_first(&mut self, time: Duration) -> Result<()> {
+    fn poll_first(&mut self, time: Duration, preparation: &PrepareCancel) -> Result<()> {
         if matches!(self.first, FirstFrame::Waiting)
             && let Some(frame) = self.playback.poll_output(time)?
         {
             self.first = FirstFrame::Staged(rgba(frame)?);
+            preparation.progress();
         }
         Ok(())
     }
@@ -313,4 +320,4 @@ pub(crate) mod fixture;
 
 #[cfg(test)]
 #[path = "scene_video_tests.rs"]
-mod tests;
+pub(crate) mod tests;
