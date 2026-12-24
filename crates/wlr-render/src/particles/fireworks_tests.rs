@@ -293,6 +293,70 @@ fn draw(gpu: &Gpu, scene: &Scene, background: &[u8], time: Duration) -> Vec<u8> 
     gpu.queue.submit([encoder.finish()]);
     crate::readback(gpu, &target, [scene.width, scene.height]).unwrap()
 }
+/// Neighbours share a pass and a refractive system splits the run, while the
+/// picture stays the one of a pass per system.
+#[test]
+#[ignore = "requires Vulkan; passes and pixels of plain and refractive systems in one range"]
+fn neighbouring_systems_share_a_pass_and_draw_as_with_one_each() {
+    let gpu = Gpu::new(Gpu::instance(), None).expect("explicit particle pass GPU gate");
+    let plain = |x: f32, blend| {
+        let mut system = sprite();
+        system.blend = blend;
+        system.emitter_origin = [x, 0., 0.];
+        system.alpha_multiplier = 0.5;
+        system
+    };
+    let mut unborn = plain(0., ParticleBlend::Additive);
+    unborn.rate = 0.;
+    unborn.start_time = 0.;
+    let scene = scene(
+        vec![
+            plain(-0.5, ParticleBlend::Translucent),
+            unborn,
+            plain(0., ParticleBlend::Additive),
+            refractive([128, 128, 7, 255]),
+            plain(0.5, ParticleBlend::Translucent),
+            plain(-0.5, ParticleBlend::Additive),
+        ],
+        [4, 1],
+    );
+    let background = [
+        16, 32, 64, 255, 80, 96, 112, 255, 144, 160, 176, 255, 208, 224, 240, 255,
+    ];
+    let draw = |ranges: &[(usize, usize)]| {
+        let mut renderer = crate::pipeline_builds::scope(&gpu, |builds| {
+            ParticleRenderer::new(&gpu, builds, &scene, wgpu::TextureFormat::Rgba8Unorm)
+        })
+        .unwrap();
+        let prepared = renderer.prepare(&gpu, Duration::ZERO).unwrap();
+        let target = ImageTarget::upload(
+            &gpu,
+            &wlr_content::DecodedImage {
+                width: 4,
+                height: 1,
+                rgba: background.to_vec(),
+            },
+        )
+        .unwrap();
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let passes: u64 = ranges
+            .iter()
+            .map(|&(start, len)| {
+                renderer
+                    .draw_range(&gpu, &mut encoder, &target.view, &prepared, start, len)
+                    .unwrap()
+            })
+            .sum();
+        gpu.queue.submit([encoder.finish()]);
+        (passes, crate::readback(&gpu, &target, [4, 1]).unwrap())
+    };
+    let (shared, picture) = draw(&[(0, 6)]);
+    let (single, expected) = draw(&[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)]);
+    assert_eq!((shared, single), (3, 5));
+    assert_eq!(picture, expected);
+    assert_ne!(picture, background, "the systems draw");
+}
+
 #[test]
 #[ignore = "requires Vulkan; actual velocity-aligned quad rasterization"]
 fn trail_upward_sprite_velocity_stretch_clamp_and_zero_use_actual_renderer() {
