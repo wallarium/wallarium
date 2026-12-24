@@ -1630,7 +1630,7 @@ fn vortex_loads_with_defaults_audio_and_its_control_point() {
     }
 }
 
-/// Part of the silent-mode force that `vortex` and `turbulence` kept at bounds 0-2
+/// Part of the force without audio processing that `vortex` and `turbulence` kept at bounds 0-2
 /// under a steady tone of 60 Hz (band 0), of 140 Hz (band 1) and of 60 Hz in the left
 /// channel alone, measured on Wallpaper Engine 2.7.3 (decision
 /// `particles/sound-emitter-loudest-band`).
