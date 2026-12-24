@@ -229,8 +229,8 @@ mod tests {
         let intent = n.revision();
         let mut capture = super::super::readiness::Readiness::new(1);
         capture.navigate();
-        capture.resize(2, std::time::Duration::from_millis(1));
-        capture.resize(3, std::time::Duration::from_millis(2));
+        capture.resize(2);
+        capture.resize(3);
         assert_eq!(n.revision(), intent);
         assert_eq!(capture.revision(), 3);
     }

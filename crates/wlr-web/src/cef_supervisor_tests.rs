@@ -91,7 +91,7 @@ fn terminal_authority_requires_narrow_first_cause() {
     for cause in [
         StopCause::HostEof,
         StopCause::HostReadError,
-        StopCause::SandboxHung,
+        StopCause::SandboxNotEnding,
     ] {
         assert_eq!(finished(cause, true, 9, CLEAN).recovery(), None);
     }

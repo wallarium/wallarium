@@ -636,7 +636,7 @@ impl View {
         self.readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
-            .resize(generation, super::readiness::now());
+            .resize(generation);
         clear_pending_paints(self);
     }
 
@@ -1616,22 +1616,26 @@ unsafe extern "C" fn capture_result(
                 return;
             }
         }
-        let expected = {
-            let mut readiness = view
-                .readiness
-                .lock()
-                .unwrap_or_else(|_| std::process::abort());
-            if success != 0 {
-                readiness.answered(id);
-            }
-            readiness.expected(id).is_some()
-        } || view
-            .activation
+        let expected = view
+            .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .expected(id)
-            .is_some();
+            .is_some()
+            || view
+                .activation
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .expected(id)
+                .is_some();
         if !expected {
+            // Too late for a newer size or document, but the page has drawn it.
+            if success != 0 {
+                view.readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .answered(id);
+            }
             return;
         }
         #[cfg(debug_assertions)]
@@ -1703,6 +1707,7 @@ fn finish_capture(view: &View, id: i32, extent: Result<[u32; 2], WebError>) {
         }
         Ok(_) => {}
     }
+    readiness.answered(id);
     readiness.captured(id);
     drop(readiness);
     view.activation
@@ -2998,7 +3003,7 @@ fn build_view(
         .as_ref()
         .is_some_and(|stub| stub.set_view(params.id, params.viewport.physical_size()))
     {
-        readiness.resize(params.generation, super::readiness::now());
+        readiness.resize(params.generation);
     }
     Ok(Arc::new(View {
         id: params.id,
@@ -7020,12 +7025,31 @@ mod tests {
 
     #[test]
     fn a_capture_of_another_size_or_without_an_image_qualifies_no_draw() {
-        for extent in [Ok([2, 1]), Err(WebError::Limit("no image"))] {
+        for (extent, fails) in [
+            (Ok([2, 1]), false),
+            (Err(WebError::Limit("no image")), true),
+        ] {
             let (view, id) = capturing_state(crate::cef_general::Outcome::Applied);
             finish_capture(&view, id, extent);
             assert!(!draw(&view, CopyOutcome::Copied));
-            assert!(view.readiness.lock().unwrap().fault().is_some());
+            let readiness = view.readiness.lock().unwrap();
+            assert_eq!(readiness.fault().is_some(), fails);
+            assert_eq!(readiness.answers(), 0, "not what the page was asked for");
         }
+    }
+
+    #[test]
+    fn a_page_that_never_gets_to_its_new_size_is_given_up_for_a_new_browser() {
+        let view = shown_state();
+        view.readiness.lock().unwrap().resize(2);
+        let given_up = given_up(&view, |second| {
+            let now = Duration::from_secs(second);
+            let mut ready = view.readiness.lock().unwrap();
+            let id = ready.request(now, 1).unwrap().id;
+            ready.captured_other_size(id, now);
+        });
+        assert_eq!(given_up, Some((30, Debt::Picture)));
+        assert!(view.readiness.lock().unwrap().fault().is_none());
     }
 
     #[test]
@@ -8051,7 +8075,7 @@ mod tests {
         let given_up = given_up(&view, |second| {
             let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
-            ready.resize(second + 2, now);
+            ready.resize(second + 2);
             ready.request(now, 1).expect("another capture is asked for");
         });
         assert_eq!(given_up, Some((30, Debt::Picture)));
@@ -8090,7 +8114,7 @@ mod tests {
             let drawing = given_up(&view, |second| {
                 let now = Duration::from_secs(second);
                 let mut ready = view.readiness.lock().unwrap();
-                ready.resize(second + 2, now);
+                ready.resize(second + 2);
                 asked.push_back(ready.request(now, 1).unwrap().id);
                 if asked.len() > behind {
                     ready.answered(asked.pop_front().unwrap());
@@ -8104,7 +8128,7 @@ mod tests {
         let drawing = given_up(&view, |second| {
             let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
-            ready.resize(second + 2, now);
+            ready.resize(second + 2);
             let id = ready.request(now, 1).unwrap().id;
             ready.answered(id);
             ready.captured(id);
@@ -8128,7 +8152,7 @@ mod tests {
             .unwrap()
             .request(ticket(1, true))
             .unwrap();
-        view.readiness.lock().unwrap().resize(2, Duration::ZERO);
+        view.readiness.lock().unwrap().resize(2);
         let change = Page::Shown(Owed {
             change: Some(1),
             ..Owed::default()

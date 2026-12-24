@@ -165,7 +165,7 @@ fn a_sandbox_that_takes_no_commands_is_ending_and_killed_only_when_it_hangs() {
             let end = began + LEAVING_LIMIT;
             if hangs {
                 assert!(forwarding.step(&mut client, &mut sink, || end, &mut |_| {}));
-                assert_eq!(forwarding.first.unwrap().cause, StopCause::SandboxHung);
+                assert_eq!(forwarding.first.unwrap().cause, StopCause::SandboxNotEnding);
             } else {
                 forwarding.child_exit(
                     std::process::ExitStatus::from_raw(86 << 8),

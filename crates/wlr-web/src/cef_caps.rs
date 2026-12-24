@@ -27,8 +27,8 @@ enum StopCause {
     HostEof,
     HostReadError,
     HostLeaseExpired,
-    /// The sandbox took no more commands and did not end either.
-    SandboxHung,
+    /// The sandbox closed its input, as it does when it ends, and has not ended.
+    SandboxNotEnding,
     ChildExit,
     ChildSignal,
 }
@@ -54,7 +54,7 @@ impl StopCause {
             Self::HostEof => "host_eof",
             Self::HostReadError => "host_read_error",
             Self::HostLeaseExpired => "host_lease_expired",
-            Self::SandboxHung => "sandbox_hung",
+            Self::SandboxNotEnding => "sandbox_not_ending",
             Self::ChildExit => "child_exit",
             Self::ChildSignal => "child_signal",
         }
@@ -152,7 +152,7 @@ impl Forwarding {
         let at = now();
         if let Some(since) = self.leaving {
             if at.duration_since(since) >= LEAVING_LIMIT {
-                self.note(StopCause::SandboxHung, None, at, observe);
+                self.note(StopCause::SandboxNotEnding, None, at, observe);
             }
         } else if available == 0 {
             // Pause host lease accounting while a full queue prevents reading.

@@ -40,7 +40,7 @@ fn cause_bits(cause: StopCause) -> u64 {
         StopCause::HostEof => 1,
         StopCause::HostReadError => 2,
         StopCause::HostLeaseExpired => 3,
-        StopCause::SandboxHung => 5,
+        StopCause::SandboxNotEnding => 5,
         StopCause::ChildExit => 7,
         StopCause::ChildSignal => 8,
     }
@@ -50,7 +50,7 @@ fn decode_cause(bits: u64) -> Result<StopCause, WebError> {
         1 => Ok(StopCause::HostEof),
         2 => Ok(StopCause::HostReadError),
         3 => Ok(StopCause::HostLeaseExpired),
-        5 => Ok(StopCause::SandboxHung),
+        5 => Ok(StopCause::SandboxNotEnding),
         7 => Ok(StopCause::ChildExit),
         8 => Ok(StopCause::ChildSignal),
         _ => Err(invalid()),

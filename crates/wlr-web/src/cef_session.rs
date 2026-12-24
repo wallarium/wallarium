@@ -45,7 +45,7 @@ use crate::{
 };
 
 const UI_HEARTBEAT_BUDGET: Duration = Duration::from_secs(5);
-// Queued frame IPC gets the same bounded delivery window as supervisor IPC.
+// For a first frame that was sent in time and is still in the channel.
 const ACCELERATED_FIRST_PAINT_GRACE_NS: u64 = 200_000_000;
 
 pub(crate) fn validate_frame_rate(rate: u32) -> Result<u32, WebError> {
