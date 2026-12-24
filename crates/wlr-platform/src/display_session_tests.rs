@@ -39,19 +39,19 @@ fn wayland_display_is_resolved_as_libwayland_does() {
 
 #[test]
 fn an_x_server_is_told_apart_by_its_process() {
-    let x11 = |pid, file: Option<u64>| Identity {
-        listener: Some(pid),
+    let x11 = |pid: Option<i32>, file: Option<u64>| Identity {
+        listener: pid,
         file: file.map(|inode| (1, inode)),
     };
-    let own = i32::try_from(std::process::id()).unwrap();
-    let parent = rustix::process::getppid().unwrap().as_raw_nonzero().get();
+    let own = Some(rustix::process::getpid().as_raw_pid());
+    let parent = Some(rustix::process::getppid().unwrap().as_raw_pid());
     assert!(x11(own, None).is(x11(own, Some(5))), "its file is deleted");
     assert!(
         !x11(parent, None).is(x11(own, None)),
         "no file, another one"
     );
     // Socket activation, or a server in another PID namespace.
-    for pid in [1, 0] {
+    for pid in [Some(1), None] {
         assert!(x11(pid, Some(5)).is(x11(pid, Some(5))));
         assert!(!x11(pid, Some(6)).is(x11(pid, Some(5))));
     }

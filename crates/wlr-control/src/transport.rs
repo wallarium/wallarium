@@ -102,8 +102,7 @@ mod imp {
     /// ([`io::ErrorKind::Unsupported`]): callers refuse the peer then.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-        let peer = rustix::net::sockopt::socket_peercred(stream)?;
-        Ok(peer.uid.as_raw())
+        Ok(peer_credentials(stream)?.uid)
     }
 
     /// See the Linux variant.
@@ -135,10 +134,49 @@ mod imp {
     ///
     /// # Errors
     ///
-    /// The OS call fails.
+    /// The OS call fails, or the peer has no PID here because it lives outside
+    /// this PID namespace ([`io::ErrorKind::InvalidData`]).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn peer_pid(stream: &UnixStream) -> io::Result<rustix::process::Pid> {
-        Ok(rustix::net::sockopt::socket_peercred(stream)?.pid)
+        pid(peer_credentials(stream)?.pid)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
+        use std::os::fd::AsRawFd;
+
+        let mut peer = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `stream` owns an open socket descriptor for the whole call;
+        // `peer` is a live, writable `ucred`, valid for any bytes, and `len`
+        // holds its exact size, so `getsockopt` writes at most `len` bytes
+        // through the pointer.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut peer).cast(),
+                &raw mut len,
+            )
+        };
+        if status == 0 {
+            Ok(peer)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    fn pid(raw: libc::pid_t) -> io::Result<rustix::process::Pid> {
+        rustix::process::Pid::from_raw(raw)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "peer has no PID"))
     }
 
     /// See the Linux variant: `LOCAL_PEERPID` on macOS (the PID at connect
@@ -151,11 +189,11 @@ mod imp {
     pub fn peer_pid(stream: &UnixStream) -> io::Result<rustix::process::Pid> {
         use std::os::fd::AsRawFd;
 
-        let mut pid: libc::pid_t = 0;
+        let mut peer: libc::pid_t = 0;
         let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: `stream` owns an open socket descriptor for the whole call;
-        // `pid` is a live, writable `pid_t` and `len` holds its exact size, so
+        // `peer` is a live, writable `pid_t` and `len` holds its exact size, so
         // `getsockopt` writes at most `len` bytes through the pointer.
         #[allow(unsafe_code)]
         let status = unsafe {
@@ -163,15 +201,14 @@ mod imp {
                 stream.as_raw_fd(),
                 libc::SOL_LOCAL,
                 libc::LOCAL_PEERPID,
-                (&raw mut pid).cast(),
+                (&raw mut peer).cast(),
                 &raw mut len,
             )
         };
         if status != 0 {
             return Err(io::Error::last_os_error());
         }
-        rustix::process::Pid::from_raw(pid)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "peer has no PID"))
+        pid(peer)
     }
 
     /// Other Unix systems: no peer PID source is wired up.
@@ -253,5 +290,19 @@ mod imp {
 
     pub(crate) fn check_peer(stream: &Stream) -> Result<(), ClientError> {
         match *stream {}
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn the_peer_of_a_socket_pair_is_this_process() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let pid = super::peer_pid(&stream).unwrap();
+        assert_eq!(pid, rustix::process::getpid());
+        let uid = super::peer_uid(&stream).unwrap();
+        assert_eq!(uid, rustix::process::getuid().as_raw());
     }
 }

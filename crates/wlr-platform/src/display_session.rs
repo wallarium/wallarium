@@ -108,8 +108,12 @@ impl Socket {
     /// Which server `stream` has reached here.
     fn identity(&self, stream: &UnixStream) -> io::Result<Identity> {
         let listener = if self.abstract_first {
-            let peer = rustix::net::sockopt::socket_peercred(stream)?;
-            Some(peer.pid.as_raw_nonzero().get())
+            match wlr_control::peer_pid(stream) {
+                Ok(pid) => Some(pid.as_raw_pid()),
+                // It lives outside this PID namespace.
+                Err(error) if error.kind() == ErrorKind::InvalidData => None,
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -134,7 +138,7 @@ fn connect(address: &SocketAddrUnix) -> io::Result<UnixStream> {
 /// the same name.
 #[derive(Clone, Copy, Debug)]
 struct Identity {
-    /// The process that listens, for an X server only. A Wayland socket can
+    /// The process that listens, for an X server in sight only. A Wayland socket can
     /// outlive its compositor in the hands of a wrapper, and its file says all.
     listener: Option<i32>,
     /// The socket file: a server binds a new one, with an inode of its own,
@@ -146,8 +150,8 @@ struct Identity {
 
 impl Identity {
     fn is(self, first: Self) -> bool {
-        // A listener outside this PID namespace has no number here, and init
-        // listens on behalf of any server.
+        // Init listens on behalf of any server, and a process that has ended
+        // left its socket to another.
         let tells = |pid: i32| pid != 1 && Path::new(&format!("/proc/{pid}")).exists();
         self.listener == first.listener
             && (self.listener.is_some_and(tells) || self.file == first.file)

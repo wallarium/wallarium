@@ -13,9 +13,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "process"] }
 
-# `getpeereid` for the client's peer-UID check: rustix has no wrapper on Apple.
+# The peer of a socket: rustix has no wrapper on Apple, and on Linux its PID type
+# has no zero, which the kernel gives for a peer outside this PID namespace.
 # Same pinned version as wlr-app, already in Cargo.lock.
-[target.'cfg(target_vendor = "apple")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 libc = "=0.2.191"
 
 # `quiesce` waits for the manager's exit with kqueue `NOTE_EXIT` through the one
