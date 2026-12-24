@@ -55,6 +55,9 @@ pub struct ProductionStatistics {
     /// Render passes for batches of image layers during output composition.
     /// Saturates at `u64::MAX` across output compositions.
     pub composite_passes: u64,
+    /// Render passes that drew particle systems; neighbours without refraction
+    /// share one. Saturates at `u64::MAX` across output compositions.
+    pub particle_passes: u64,
     /// Runs of the four existing authored-size bloom processing passes.
     pub bloom_processings: u64,
     /// Output queue submissions; this is neither present nor scanout count.
@@ -159,7 +162,16 @@ impl SceneRenderer {
             None => self.produce_layers::<false>(gpu, time, None),
         };
         self.timing = timing;
-        let (particles, [effect_passes, history_copies, skipped_composites], revision) = produced?;
+        let (
+            particles,
+            [
+                effect_passes,
+                history_copies,
+                skipped_composites,
+                particle_passes,
+            ],
+            revision,
+        ) = produced?;
         let publication = Publication::frame(self.layer_producer, revision);
         let particle_snapshots = particles.system_count() as u64;
         self.production = Some(Production {
@@ -174,6 +186,7 @@ impl SceneRenderer {
                 effect_passes,
                 history_copies,
                 skipped_composites,
+                particle_passes,
                 particle_snapshots,
                 compositions: u64::from(self.snapshot.is_some()),
                 ..ProductionStatistics::default()
@@ -491,7 +504,7 @@ impl SceneRenderer {
                             ));
                         }
                         Some(SceneDraw::Particles { start, len }) => {
-                            self.particles.draw_range_with_camera::<TIMED>(
+                            let passes = self.particles.draw_range_with_camera::<TIMED>(
                                 gpu,
                                 &mut encoder,
                                 composition,
@@ -500,7 +513,9 @@ impl SceneRenderer {
                                 particle_pose,
                                 placed,
                                 timing.as_deref_mut(),
-                            )?
+                            )?;
+                            statistics.particle_passes =
+                                statistics.particle_passes.saturating_add(passes);
                         }
                         Some(SceneDraw::Image(_)) | None => {}
                     }

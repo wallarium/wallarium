@@ -4631,13 +4631,13 @@ impl SceneRenderer {
 
     /// Runs and submits the source-level work of one frame for [`Self::produce`].
     /// Returns the particle snapshot, work counts (effect passes, history
-    /// copies, skipped composites) and the committed revision.
+    /// copies, skipped composites, particle passes) and the committed revision.
     fn produce_layers<const TIMED: bool>(
         &mut self,
         gpu: &Gpu,
         time: Duration,
         timing: Option<&mut gpu_timing::Timing>,
-    ) -> Result<(particles::PreparedParticles, [u64; 3], u64), RenderError> {
+    ) -> Result<(particles::PreparedParticles, [u64; 4], u64), RenderError> {
         let mut timing = if TIMED { timing } else { None };
         if !self.histories.is_empty()
             && self
@@ -4724,6 +4724,7 @@ impl SceneRenderer {
         let mut effect_passes = 0;
         let mut history_copies = 0;
         let mut skipped_composites = 0;
+        let mut particle_passes = 0;
         if let Some(snapshot) = &self.snapshot {
             let view = &self.targets[snapshot.target].view;
             // Prefix scenes compose once, with the production camera and this
@@ -4801,7 +4802,7 @@ impl SceneRenderer {
                             }
                         };
                         // The snapshot prefix is scene-sized: never placed or zoomed.
-                        self.particles.draw_range_with_camera::<TIMED>(
+                        particle_passes += self.particles.draw_range_with_camera::<TIMED>(
                             gpu,
                             &mut encoder,
                             view,
@@ -4980,7 +4981,12 @@ impl SceneRenderer {
         }
         Ok((
             particles,
-            [effect_passes, history_copies, skipped_composites],
+            [
+                effect_passes,
+                history_copies,
+                skipped_composites,
+                particle_passes,
+            ],
             revision,
         ))
     }

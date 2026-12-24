@@ -2429,6 +2429,14 @@ impl RasterPose {
     }
 }
 
+/// Where and how one range of systems is drawn.
+#[derive(Clone, Copy)]
+struct RangeTarget<'a> {
+    view: &'a wgpu::TextureView,
+    pose: RasterPose,
+    placed: crate::placement::Transform,
+}
+
 struct RangeTiming<'a> {
     timing: &'a mut Timing,
     draw_label: String,
@@ -3172,7 +3180,7 @@ impl ParticleRenderer {
         prepared: &PreparedParticles,
         start: usize,
         len: usize,
-    ) -> Result<(), RenderError> {
+    ) -> Result<u64, RenderError> {
         self.draw_range_with_camera::<false>(
             gpu,
             encoder,
@@ -3202,9 +3210,9 @@ impl ParticleRenderer {
         pose: RasterPose,
         placed: crate::placement::Transform,
         timing: Option<&mut Timing>,
-    ) -> Result<(), RenderError> {
+    ) -> Result<u64, RenderError> {
         let (start, len) = range;
-        let mut timing = if TIMED {
+        let timing = if TIMED {
             timing.map(|timing| RangeTiming {
                 timing,
                 draw_label: format!("particles/{start}+{len}"),
@@ -3216,6 +3224,13 @@ impl ParticleRenderer {
         let end = start
             .checked_add(len)
             .ok_or_else(|| RenderError::Input("particle draw range overflow".into()))?;
+        let frame = &prepared.systems;
+        if frame.len() != self.systems.len() {
+            return Err(RenderError::Input(
+                "particle draw outside prepared frame".into(),
+            ));
+        }
+        let target = RangeTarget { view, pose, placed };
         if let Some(runtime) = &self.event_runtime {
             if start > end || end > runtime.roots.len() {
                 return Err(RenderError::Input(
@@ -3223,68 +3238,112 @@ impl ParticleRenderer {
                 ));
             }
             if len == 0 {
-                return Ok(());
+                return Ok(0);
             }
             let bounds = runtime.roots[start].start..runtime.roots[end - 1].end;
-            for &index in &runtime.order {
-                if bounds.contains(&index) {
-                    self.draw_one::<TIMED>(
-                        gpu,
-                        encoder,
-                        view,
-                        &self.systems[index],
-                        prepared.systems.get(index).ok_or_else(|| {
-                            RenderError::Input("particle draw outside prepared frame".into())
-                        })?,
-                        pose,
-                        placed,
-                        timing.as_mut(),
-                    )?;
-                }
-            }
+            let systems = runtime
+                .order
+                .iter()
+                .filter(|index| bounds.contains(index))
+                .map(|&index| (&self.systems[index], &frame[index]));
+            self.draw_systems(gpu, encoder, target, systems, timing)
         } else {
             let systems = self.systems.get(start..end).ok_or_else(|| {
                 RenderError::Input("particle draw range outside prepared systems".into())
             })?;
-            let prepared = prepared
-                .systems
-                .get(start..end)
-                .ok_or_else(|| RenderError::Input("particle draw range outside frame".into()))?;
-            for (system, prepared) in systems.iter().zip(prepared) {
-                self.draw_one::<TIMED>(
-                    gpu,
-                    encoder,
-                    view,
-                    system,
-                    prepared,
-                    pose,
-                    placed,
-                    timing.as_mut(),
-                )?;
+            let systems = systems.iter().zip(&frame[start..end]);
+            self.draw_systems(gpu, encoder, target, systems, timing)
+        }
+    }
+
+    /// Draws `systems` in order. Neighbours share one render pass: opening one
+    /// costs more CPU time than the draw. A refractive system reads what is
+    /// already drawn, so the pass before it ends and it gets its own. Returns the
+    /// number of passes.
+    fn draw_systems<'s>(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        target: RangeTarget<'_>,
+        systems: impl Iterator<Item = (&'s ParticleDraw, &'s PreparedSystem)>,
+        mut timing: Option<RangeTiming<'_>>,
+    ) -> Result<u64, RenderError> {
+        let mut systems = systems
+            .filter(|(_, prepared)| prepared.count != 0)
+            .peekable();
+        let mut passes = 0;
+        while let Some((first, prepared)) = systems.next() {
+            passes += 1;
+            if first.refractive {
+                self.copy_refracted(encoder, target.view, timing.as_mut())?;
             }
+            let mut pass = crate::begin_timed_pass(
+                encoder,
+                target.view,
+                wgpu::LoadOp::Load,
+                timing
+                    .as_mut()
+                    .and_then(|timed| timed.timing.pass(&timed.draw_label)),
+            );
+            self.draw_one(gpu, &mut pass, first, prepared, target)?;
+            if first.refractive {
+                continue;
+            }
+            while let Some((system, prepared)) = systems.next_if(|(next, _)| !next.refractive) {
+                self.draw_one(gpu, &mut pass, system, prepared, target)?;
+            }
+        }
+        Ok(passes)
+    }
+
+    /// Copies what is already drawn for a refractive system to read.
+    fn copy_refracted(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        mut timing: Option<&mut RangeTiming<'_>>,
+    ) -> Result<(), RenderError> {
+        let snapshot = self
+            .refraction_snapshot
+            .as_ref()
+            .ok_or_else(|| RenderError::Input("missing particle snapshot owner".into()))?;
+        if view.texture().format() != wgpu::TextureFormat::Rgba8Unorm
+            || view.texture().width() != self.scene_size[0]
+            || view.texture().height() != self.scene_size[1]
+        {
+            return Err(RenderError::Input(
+                "particle refraction target differs from logical RGBA8 prefix".into(),
+            ));
+        }
+        let span = timing.as_deref_mut().and_then(|timed| {
+            let (start, len) = timed.range;
+            timed
+                .timing
+                .open(encoder, &format!("particles_refraction_copy/{start}+{len}"))
+        });
+        encoder.copy_texture_to_texture(
+            view.texture().as_image_copy(),
+            snapshot.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: self.scene_size[0],
+                height: self.scene_size[1],
+                depth_or_array_layers: 1,
+            },
+        );
+        if let Some(timed) = timing.as_deref() {
+            timed.timing.close(encoder, span);
         }
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "particle draws carry the output pose, placement and optional range timing"
-    )]
-    fn draw_one<const TIMED: bool>(
+    fn draw_one(
         &self,
         gpu: &Gpu,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        pass: &mut wgpu::RenderPass<'_>,
         system: &ParticleDraw,
         prepared: &PreparedSystem,
-        pose: RasterPose,
-        placed: crate::placement::Transform,
-        timing: Option<&mut RangeTiming<'_>>,
+        RangeTarget { pose, placed, .. }: RangeTarget<'_>,
     ) -> Result<(), RenderError> {
-        let mut timing = if TIMED { timing } else { None };
-        if prepared.count == 0 {
-            return Ok(());
-        }
         let (scale, offset) = (placed.scale, placed.offset);
         let mut params = rendered_uniform(
             system.state.params,
@@ -3303,44 +3362,6 @@ impl ParticleRenderer {
         params.texture_ratio[3] = scale[1];
         gpu.queue
             .write_buffer(&system.uniform, 0, bytemuck::bytes_of(&params));
-        if system.refractive {
-            let snapshot = self
-                .refraction_snapshot
-                .as_ref()
-                .ok_or_else(|| RenderError::Input("missing particle snapshot owner".into()))?;
-            if view.texture().format() != wgpu::TextureFormat::Rgba8Unorm
-                || view.texture().width() != self.scene_size[0]
-                || view.texture().height() != self.scene_size[1]
-            {
-                return Err(RenderError::Input(
-                    "particle refraction target differs from logical RGBA8 prefix".into(),
-                ));
-            }
-            let span = timing.as_deref_mut().and_then(|timed| {
-                let (start, len) = timed.range;
-                timed
-                    .timing
-                    .open(encoder, &format!("particles_refraction_copy/{start}+{len}"))
-            });
-            encoder.copy_texture_to_texture(
-                view.texture().as_image_copy(),
-                snapshot.texture.as_image_copy(),
-                wgpu::Extent3d {
-                    width: self.scene_size[0],
-                    height: self.scene_size[1],
-                    depth_or_array_layers: 1,
-                },
-            );
-            if let Some(timed) = timing.as_deref() {
-                timed.timing.close(encoder, span);
-            }
-        }
-        let mut pass = crate::begin_timed_pass(
-            encoder,
-            view,
-            wgpu::LoadOp::Load,
-            timing.and_then(|timed| timed.timing.pass(&timed.draw_label)),
-        );
         let pipeline = if system.refractive {
             match system.blend {
                 ParticleBlend::Translucent => self.refraction_pipeline.as_ref(),
