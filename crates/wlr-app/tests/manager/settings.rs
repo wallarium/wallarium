@@ -33,7 +33,8 @@ impl Fixture {
         let change = serde_json::from_value(change).unwrap();
         let prepared = self.desk.prepare(&change).ok().unwrap();
         let outputs = outputs.iter().map(|&output| output.to_owned());
-        self.desk.adopted(prepared, revision, &outputs.collect());
+        let outputs = outputs.collect();
+        self.desk.adopted(prepared, revision, &outputs, &outputs);
     }
 
     fn text(&self) -> String {
@@ -256,4 +257,37 @@ fn the_person_saves_while_a_change_waits() {
     assert!(fixture.text().starts_with("# new\n"));
     assert!(fixture.text().contains("fps = 25"));
     assert_eq!(fixture.settled(), saved);
+}
+
+/// A wallpaper the person writes while a change of another monitor is on its way stays
+/// their choice.
+#[test]
+fn a_wallpaper_written_during_a_change_is_still_chosen() {
+    let fixture = Fixture::new("hand");
+    let change = json!({"monitors": [{"outputs": ["DP-2"], "set": {"fps": 50}}]});
+    let change = serde_json::from_value(change).unwrap();
+    let prepared = fixture.desk.prepare(&change).ok().unwrap();
+    let text = "[monitor.DP-1]\nwallpaper = \"/w/other\"\n";
+    fixture.desk.take_text(Ok(text.into()));
+    let outputs = BTreeSet::from(["DP-2".to_owned()]);
+    fixture.desk.adopted(prepared, 7, &outputs, &outputs);
+    assert!(fixture.desk.state().by_hand.contains("DP-1"));
+}
+
+/// The loop has not taken yet what the file asks for (it waits for the processes of
+/// the previous manager, say): a client is not told that another change is on its way.
+#[test]
+fn what_the_file_offers_does_not_hold_up_a_client() {
+    let fixture = Fixture::new("offered");
+    let desk = &fixture.desk;
+    desk.offer_current(desk.turn().unwrap(), false);
+    assert!(desk.state().offer.is_some());
+    desk.state().stale = false;
+    let since = Instant::now();
+    let change = json!({"monitors": [{"outputs": ["DP-2"], "set": {"fps": 50}}]});
+    let change = serde_json::from_value(change).unwrap();
+    let prepared = desk.prepare(&change).ok().unwrap();
+    assert!(since.elapsed() < TURN_WAIT);
+    assert_eq!(prepared.resolved.monitors.len(), 2);
+    assert!(desk.state().stale, "offered again if this one is refused");
 }

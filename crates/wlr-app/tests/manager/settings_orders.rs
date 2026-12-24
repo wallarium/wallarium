@@ -5,7 +5,7 @@
 use super::*;
 
 /// Orders that once ended wrong.
-const KNOWN: [u64; 7] = [1001, 1026, 2010, 3008, 3038, 4026, 5032];
+const KNOWN: [u64; 8] = [1001, 1026, 2010, 3008, 3038, 4026, 5032, 8020];
 
 struct Random(u64);
 
@@ -35,6 +35,8 @@ struct Expected {
     stopped: bool,
     /// The last choice of a client was the bad one.
     bad_choice: bool,
+    /// The wallpaper that was named last, unless something could still undo it.
+    sure: Option<String>,
 }
 
 impl Expected {
@@ -46,6 +48,7 @@ impl Expected {
             rates: vec![rate],
             stopped: !story.runs(output),
             bad_choice: false,
+            sure: None,
         }
     }
 }
@@ -54,9 +57,24 @@ fn saved(story: &Story) -> bool {
     story.state() == ConfigState::Saved {}
 }
 
-/// Plays the order `seed`; returns what is wrong in the end.
-fn play(seed: u64) -> Vec<String> {
+/// A client asks, also while the directory cannot be written later. No change of
+/// these may be refused.
+fn ask(story: &mut Story, locked: bool, change: serde_json::Value, wrong: &mut Vec<String>) {
+    // A read-only file is refused before, and rightly.
+    story.directory_mode(0o700);
+    if let Err(error) = story.try_change(change) {
+        wrong.push(format!("refused: {error:#}"));
+    }
+    if locked {
+        story.directory_mode(0o500);
+    }
+}
+
+/// Plays the order `seed`; returns what is wrong in the end. `disturbed`: the service
+/// starts anew in between, and its directory cannot be written for a while.
+fn play(seed: u64, disturbed: bool) -> Vec<String> {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut trouble = Random(seed.wrapping_mul(0xD129_0F5B_1E4B_AB13) | 1);
     let shared = random.below(2) == 0;
     let mut story = Story::new(|world| {
         let second = &world.good[usize::from(!shared)];
@@ -66,6 +84,9 @@ fn play(seed: u64) -> Vec<String> {
              [monitor.B]\nwallpaper = \"{second}\"\nfps = 30\n"
         )
     });
+    if disturbed {
+        story.keep_apart();
+    }
     let world = &mut story.world;
     let names = [&world.good[0], &world.good[1], &world.broken].map(place);
     world.start_up.set(1 + random.index(40));
@@ -73,6 +94,10 @@ fn play(seed: u64) -> Vec<String> {
     let mut expected = ["A", "B"].map(|output| Expected::now(&story, output));
     // Something may have been undone: the last wish need not be the one that acts.
     let mut undone = false;
+    let mut refused = Vec::new();
+    // The last choice was for both monitors: one can undo it on the other.
+    let mut pair = false;
+    let mut locked = false;
     let mut trace = vec![format!("seed {seed}, shared {shared}")];
     for _ in 0..3 + random.below(6) {
         let one = random.index(2);
@@ -91,14 +116,19 @@ fn play(seed: u64) -> Vec<String> {
                     name
                 };
                 trace.push(format!("client {on:?} wallpaper {name}"));
-                if let Err(error) = story.try_change(choice(&on, &names[name])) {
-                    trace.push(format!("refused: {error:#}"));
-                }
+                ask(&mut story, locked, choice(&on, &names[name]), &mut refused);
                 undone |= name == 2;
+                if name == 2 && pair {
+                    for monitor in &mut expected {
+                        monitor.sure = None;
+                    }
+                }
+                pair = which.len() == 2;
                 for &index in &which {
                     let monitor = &mut expected[index];
                     monitor.stopped = false;
                     monitor.bad_choice = name == 2;
+                    monitor.sure = (name != 2).then(|| names[name].clone());
                     if name != 2 {
                         monitor.wallpapers.push(names[name].clone());
                     }
@@ -107,22 +137,27 @@ fn play(seed: u64) -> Vec<String> {
             4 | 5 => {
                 let value = random.rate(40);
                 trace.push(format!("client {on:?} fps {value}"));
-                if let Err(error) = story.try_change(rate(&on, value)) {
-                    trace.push(format!("refused: {error:#}"));
-                }
+                ask(&mut story, locked, rate(&on, value), &mut refused);
                 for &index in &which {
                     expected[index].rates.push(value);
                 }
             }
             6 => {
                 let name = random.index(3);
+                let other = story.in_file(expected[one].output).0 != names[name];
+                if other && std::mem::take(&mut pair) {
+                    for monitor in &mut expected {
+                        monitor.sure = None;
+                    }
+                }
                 let monitor = &mut expected[one];
                 trace.push(format!("person {} wallpaper {name}", monitor.output));
-                if story.in_file(monitor.output).0 != names[name] {
+                if other {
                     story.save(&[wallpaper(monitor.output, &names[name])]);
                     monitor.wallpapers.push(names[name].clone());
                     monitor.stopped = false;
                     monitor.bad_choice = false;
+                    monitor.sure = Some(names[name].clone());
                     undone = true;
                 }
             }
@@ -139,6 +174,9 @@ fn play(seed: u64) -> Vec<String> {
             8 => {
                 let monitor = &mut expected[one];
                 trace.push(format!("stop {}", monitor.output));
+                // A wallpaper that the person has just written, and nobody has read yet,
+                // would count as written after the stop.
+                story.read_all();
                 match story.world.stop(&[monitor.output]) {
                     Ok(()) => {
                         monitor.stopped = true;
@@ -155,10 +193,11 @@ fn play(seed: u64) -> Vec<String> {
                 trace.push("rest".into());
                 story.run(250);
                 if saved(&story) {
-                    let stopped = expected.each_ref().map(|monitor| monitor.stopped);
+                    let before = expected;
                     expected = ["A", "B"].map(|output| Expected::now(&story, output));
-                    for (monitor, stopped) in expected.iter_mut().zip(stopped) {
-                        monitor.stopped = stopped;
+                    for (monitor, before) in expected.iter_mut().zip(before) {
+                        monitor.stopped = before.stopped;
+                        monitor.sure = before.sure;
                     }
                     undone = false;
                 }
@@ -167,8 +206,31 @@ fn play(seed: u64) -> Vec<String> {
         let passes = random.index(60);
         trace.push(format!("  {passes} passes"));
         story.run(passes);
+        match trouble.below(7) {
+            0 if disturbed => {
+                trace.push("the service starts anew".into());
+                undone = true;
+                for monitor in &mut expected {
+                    if monitor.bad_choice {
+                        // Nobody has seen yet that it is bad.
+                        monitor.wallpapers.push(names[2].clone());
+                        monitor.sure = None;
+                    }
+                }
+                story.end();
+                story.start();
+            }
+            1 if disturbed => {
+                locked = !locked;
+                trace.push(format!("locked: {locked}"));
+                story.directory_mode(if locked { 0o500 } else { 0o700 });
+            }
+            _ => {}
+        }
     }
+    story.directory_mode(0o700);
     let mut wrong = settle(&mut story);
+    wrong.extend(refused);
     for monitor in &expected {
         wrong.extend(disagreements(&story, monitor, undone, &names[2]));
     }
@@ -241,6 +303,14 @@ fn disagreements(story: &Story, monitor: &Expected, undone: bool, broken: &str) 
     if story.fps(output) != rate {
         wrong.push(format!("{output}: {} fps, not {rate}", story.fps(output)));
     }
+    if let Some(sure) = &monitor.sure {
+        if *sure != wallpaper {
+            wrong.push(format!("{output}: {sure} was named last, not {wallpaper}"));
+        }
+        if sure != broken && !monitor.stopped && !story.runs(output) {
+            wrong.push(format!("{output}: was chosen, and does not run"));
+        }
+    }
     if monitor.stopped && story.runs(output) {
         wrong.push(format!("{output}: stopped last, and runs"));
     }
@@ -253,7 +323,7 @@ fn disagreements(story: &Story, monitor: &Expected, undone: bool, broken: &str) 
 fn all_agree(seeds: impl IntoIterator<Item = u64>) {
     let wrong: Vec<_> = seeds
         .into_iter()
-        .map(play)
+        .flat_map(|seed| [play(seed, false), play(seed, true)])
         .filter(|wrong| !wrong.is_empty())
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");

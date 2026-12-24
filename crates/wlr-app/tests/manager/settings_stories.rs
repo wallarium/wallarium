@@ -89,13 +89,17 @@ impl Story {
     }
 
     fn start(&mut self) {
+        self.begin(400);
+    }
+
+    fn begin(&mut self, steps: usize) {
         let copy = self.copy.clone();
         let server = self.world.server();
         let desk = Desk::new(&self.path, Some(copy), None).unwrap();
         server.follow_settings(desk).unwrap();
         let desk = server.settings.as_ref().unwrap();
         desk.set_monitors(monitors(&["A", "B"]));
-        self.run(400);
+        self.run(steps);
     }
 
     /// Lets the service work for `steps` milliseconds and returns how many
@@ -137,7 +141,11 @@ impl Story {
     fn save(&self, changes: &[Change]) {
         let text = wlr_config::edit(&self.text(), changes).unwrap();
         let fresh = self.path.with_extension("fresh");
-        fs::write(&fresh, text).unwrap();
+        if fs::write(&fresh, &text).is_err() {
+            // A locked directory: the file itself can still be written.
+            fs::write(&self.path, text).unwrap();
+            return;
+        }
         fs::rename(&fresh, &self.path).unwrap();
     }
 
@@ -152,6 +160,30 @@ impl Story {
             wallpaper.to_string(),
             monitor.fps.value.as_cap().unwrap_or(30),
         )
+    }
+
+    /// The service ends and keeps its files elsewhere from the next start on, as it
+    /// does for the user.
+    fn keep_apart(&mut self) {
+        self.end();
+        let kept = self.world.fixture.root.join("kept");
+        fs::create_dir(&kept).unwrap();
+        self.copy = kept.join("last-good.toml");
+        self.start();
+    }
+
+    fn end(&mut self) {
+        let far = Instant::now() + Duration::from_secs(30);
+        self.world.server().finish_settings(far);
+    }
+
+    /// Lets the service take what the file says by now.
+    fn read_all(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let desk = self.world.server().settings.clone().unwrap();
+        while !desk.has_read(&self.text()) && Instant::now() < deadline {
+            self.run(1);
+        }
     }
 
     fn runs(&self, output: &str) -> bool {
@@ -610,9 +642,180 @@ fn the_last_changes_survive_the_end_of_the_service() {
 #[test]
 fn an_empty_file_at_the_first_start_is_none() {
     let mut story = Story::new(|_| String::new());
+    let earlier = |story: &Story| {
+        let desk = story.world.fixture.server.settings.as_ref();
+        desk.unwrap().status().earlier_text
+    };
+    assert_eq!(earlier(&story), None);
+    fs::remove_file(&story.path).unwrap();
+    story.run(200);
+    assert_eq!(earlier(&story), None, "read again, and still none");
+    story.end();
+    story.start();
+    assert_eq!(earlier(&story), None, "nor at the next start");
     let good = place(&story.world.good[0]);
     story.change(choice(&["A"], &good));
     story.run(400);
     assert!(story.shows("A", &good));
     assert_eq!(story.in_file("A").0, good);
+}
+
+/// Only a person chooses: with another wallpaper in the file while the service runs,
+/// but not with the wallpapers the service finds there when it starts.
+#[test]
+fn the_start_of_the_service_is_no_choice() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    let other = place(&story.world.good[1]);
+    let far = || Instant::now() + Duration::from_secs(30);
+    let offered = |story: &mut Story| {
+        let desk = story.world.server().settings.clone().unwrap();
+        let deadline = far();
+        loop {
+            // The first one can come before the monitors are known.
+            if let Some(prepared) = desk.take_offer() {
+                let before = desk.before();
+                let plan = story.world.server().plan(before.as_ref(), &prepared);
+                let plan = plan.unwrap();
+                if !plan.started.is_empty() {
+                    break plan;
+                }
+            }
+            assert!(Instant::now() < deadline, "the file asks for something new");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    story.save(&[wallpaper("A", &other)]);
+    let plan = offered(&mut story);
+    assert!(plan.started.contains("A") && plan.chosen.contains("A"));
+
+    story.world.server().finish_settings(far());
+    let desk = Desk::new(&story.path, Some(story.copy.clone()), None).unwrap();
+    story
+        .world
+        .server()
+        .follow_settings(std::sync::Arc::clone(&desk))
+        .unwrap();
+    desk.set_monitors(monitors(&["A", "B"]));
+    let plan = offered(&mut story);
+    assert!(plan.started.contains("A"), "{:?}", plan.started);
+    assert!(plan.chosen.is_empty(), "{:?}", plan.chosen);
+}
+
+/// Both monitors have a bad wallpaper when the service starts, and it is tried still.
+/// A good one is taken for one of them, whatever the service was about to do.
+#[test]
+fn a_good_choice_is_taken_whatever_the_file_names() {
+    for passes in [0, 5, 30, 100] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[0])));
+        let (good, broken) = (place(&story.world.good[0]), place(&story.world.broken));
+        story.world.start_up.set(30);
+        story.change(choice(&["B"], &broken));
+        story.run(7);
+        story.change(choice(&["A"], &broken));
+        story.run(passes);
+        story.end();
+        story.begin(40);
+        story.change(choice(&["A"], &good));
+        story.run(600);
+        assert!(story.shows("A", &good), "after {passes}");
+        assert_eq!(story.in_file("A").0, good, "after {passes}");
+    }
+}
+
+/// A change kept for the next start comes once. The person has changed the same since:
+/// it is gone, also if they go back to what the file said first.
+#[test]
+fn a_kept_change_does_not_come_back() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    story.keep_apart();
+    story.save(&[fps("A", 30)]);
+    story.run(200);
+    story.change(rate(&["A"], 55));
+    story.directory_mode(0o500);
+    story.run(300);
+    story.end();
+    story.start();
+    assert_eq!(story.fps("A"), 55);
+    story.save(&[fps("A", 66)]);
+    story.run(400);
+    assert_eq!(story.fps("A"), 66);
+    story.end();
+    story.directory_mode(0o700);
+    story.save(&[fps("A", 30)]);
+    story.start();
+    story.run(300);
+    assert_eq!((story.fps("A"), story.in_file("A").1), (30, 30));
+}
+
+/// Three changes survive two starts that cannot write them.
+#[test]
+fn kept_changes_survive_until_they_can_be_written() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    story.keep_apart();
+    let good = place(&story.world.good[1]);
+    story.world.start_up.set(200);
+    story.change(rate(&["A", "B"], 55));
+    story.run(3);
+    story.change(choice(&["A"], &good));
+    story.run(3);
+    story.change(rate(&["B"], 41));
+    story.directory_mode(0o500);
+    story.run(900);
+    for _ in 0..2 {
+        story.end();
+        story.start();
+        assert_eq!((story.fps("A"), story.fps("B")), (55, 41));
+    }
+    story.directory_mode(0o700);
+    story.end();
+    assert_eq!(story.in_file("A"), (good.clone(), 55));
+    assert_eq!(story.in_file("B"), (good, 41));
+}
+
+/// The same with one monitor as with two: the wallpaper fails, the rate stays, in
+/// either order.
+#[test]
+fn a_rate_beside_a_bad_choice_acts_on_the_wallpaper_shown() {
+    for choice_first in [true, false] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        let (good, broken) = (place(&story.world.good[0]), place(&story.world.broken));
+        story.world.start_up.set(60);
+        let mut changes = [choice(&["A"], &broken), rate(&["A"], 44)];
+        if !choice_first {
+            changes.reverse();
+        }
+        for change in changes {
+            story.change(change);
+            story.run(10);
+        }
+        story.run(900);
+        assert!(story.shows("A", &good), "choice first: {choice_first}");
+        assert_eq!(story.fps("A"), 44, "choice first: {choice_first}");
+        assert_eq!(
+            story.in_file("A"),
+            (good, 44),
+            "choice first: {choice_first}"
+        );
+    }
+}
+
+/// A bad wallpaper of the person is stopped before it shows. The start leads back to
+/// the one that ran in this session, however short.
+#[test]
+fn a_bad_wallpaper_of_the_file_stopped_before_its_picture_leads_back() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    let (good, broken) = (place(&story.world.good[0]), place(&story.world.broken));
+    story.world.start_up.set(60);
+    story.save(&[wallpaper("A", &broken)]);
+    story.run(20);
+    story.world.stop(&["A"]).unwrap();
+    story.run(500);
+    assert!(!story.runs("A"));
+    story.change(rate(&["A"], 44));
+    story.run(300);
+    story.world.start().unwrap();
+    story.run(900);
+    assert!(story.shows("A", &good), "{:?}", story.world.shows("A"));
+    assert_eq!(story.in_file("A"), (broken, 44));
 }
