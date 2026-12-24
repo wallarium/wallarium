@@ -131,11 +131,13 @@ fn simulate(
         if vblank(index) < at { index + 1 } else { index }
     };
     let end = vblank(u64::from(seconds) * refresh.round() as u64);
-    let mut schedule = Schedule::new(base, max_fps);
     let blocks = matches!(callbacks, Callbacks::Timer { .. });
-    if blocks {
-        schedule = schedule.without_presentation_feedback();
-    }
+    let backend = if blocks {
+        Backend::Callbacks
+    } else {
+        Backend::Feedback
+    };
+    let mut schedule = Schedule::new(base, max_fps, backend);
     apply_rate(
         &mut schedule,
         &options(max_fps, mode),
@@ -477,7 +479,7 @@ fn exact_cap_window_bound_under_a_late_then_on_time_pattern() {
         let base = Instant::now();
         let period = refresh_period(Some(refresh_mhz)).unwrap();
         let step = Duration::from_secs_f64(1.0 / f64::from(fps));
-        let mut schedule = Schedule::new(base, fps);
+        let mut schedule = Schedule::new(base, fps, Backend::Feedback);
         apply_rate(
             &mut schedule,
             &options(fps, FpsMode::Cap),

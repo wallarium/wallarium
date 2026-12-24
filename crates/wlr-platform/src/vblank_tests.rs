@@ -1,5 +1,5 @@
 use super::*;
-use crate::schedule::{Schedule, Shown, pacing};
+use crate::schedule::{Backend, Schedule, Shown, pacing};
 use crate::{FpsMode, PresentOutcome, RefreshDivisor};
 
 const MS: i64 = 1_000_000;
@@ -45,23 +45,6 @@ fn plan_targets_whole_periods_from_the_anchor_and_skips_only_when_late() {
     let later = plan(anchor, 1003, period, 6 * MS, work, now).unwrap();
     assert_eq!(later.seq, 1004);
     assert_eq!(later.start, at.start + period);
-}
-
-#[test]
-fn least_work_needs_a_full_window_and_outlives_the_clock() {
-    let start = Instant::now();
-    let mut lock = VblankLock::default();
-    // A slow first frame, then 5 ms each.
-    for (frame, work) in (0..).zip([500, 5, 5, 5, 5, 5, 5, 5]) {
-        assert_eq!(lock.least_work(), Duration::ZERO, "frame {frame}");
-        lock.committed(frame, start, start + Duration::from_millis(work));
-    }
-    assert_eq!(lock.least_work(), Duration::from_millis(5));
-    lock.reset();
-    assert_eq!(lock.least_work(), Duration::from_millis(5));
-    // One faster frame bounds the next eight.
-    lock.committed(8, start, start + Duration::from_millis(1));
-    assert_eq!(lock.least_work(), Duration::from_millis(1));
 }
 
 #[test]
@@ -111,9 +94,9 @@ fn holds(model: Model, frames: usize) -> Vec<u64> {
     let base = Instant::now();
     let mode = FpsMode::RefreshDivisor(RefreshDivisor::new(model.n).unwrap());
     let period = Duration::from_secs_f64(1000.0 / f64::from(model.refresh_mhz));
-    let mut schedule = Schedule::new(base, 60);
+    let mut schedule = Schedule::new(base, 60, Backend::Feedback);
     schedule.set_period(Some(period));
-    schedule.set_pacing(pacing(60, mode, Some(model.refresh_mhz), None), true);
+    schedule.set_pacing(pacing(60, mode, Some(model.refresh_mhz), None));
     let mut rng = Lcg(0x2545_f491);
     let mut now = base;
     let mut callback: Option<Instant> = None;

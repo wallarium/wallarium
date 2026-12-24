@@ -29,6 +29,7 @@ use super::*;
 use crate::{
     desktop_stacking::DesktopStacking,
     native::X11Window,
+    schedule::Backend,
     visual::VisualLifecycle,
     x11::{CrtcGeometry, Display, RandrOutput, WindowRole},
     x11_desktop::DesktopDock,
@@ -416,7 +417,7 @@ where
     let mut wake_registration = None;
     let result = (|| {
         let mut frames = 0_u64;
-        let mut schedule = Schedule::new(started, options.max_fps);
+        let mut schedule = Schedule::new(started, options.max_fps, Backend::Timer);
         let mut notified_interval = None;
         // No presentation feedback here: the committed frames are counted.
         let mut meter = crate::frame_stats::FrameMeter::new(crate::FrameSource::Commit);
@@ -566,7 +567,7 @@ where
                     meter.reset(crate::FrameSource::Commit);
                     state.physical = (u32::from(geometry.width), u32::from(geometry.height));
                     state.refresh_mhz = refresh_mhz;
-                    schedule = Schedule::new(now, options.max_fps);
+                    schedule = Schedule::new(now, options.max_fps, Backend::Timer);
                     x11_rate(
                         &mut schedule,
                         options.max_fps,
@@ -802,10 +803,7 @@ fn x11_rate(
     refresh_mhz: Option<u32>,
     cap: Option<u32>,
 ) {
-    schedule.set_pacing(
-        crate::schedule::pacing(max_fps, fps_mode, refresh_mhz, cap),
-        false,
-    );
+    schedule.set_pacing(crate::schedule::pacing(max_fps, fps_mode, refresh_mhz, cap));
 }
 
 /// X11 never confirms a visual withdrawal: whatever the presenter answers,
@@ -905,7 +903,7 @@ mod tests {
         cap: Option<u32>,
     ) -> Duration {
         let now = Instant::now();
-        let mut schedule = Schedule::new(now, max_fps);
+        let mut schedule = Schedule::new(now, max_fps, Backend::Timer);
         x11_rate(&mut schedule, max_fps, mode, refresh_mhz, cap);
         schedule.submitted(now);
         schedule.next_frame - now

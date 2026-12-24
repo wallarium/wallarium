@@ -39,7 +39,7 @@ impl Mode {
             Self::FastGrid => (Some(REFRESH_MHZ), 90),
         };
         schedule.set_period(refresh_period(refresh_mhz));
-        schedule.set_pacing(pacing(fps, FpsMode::Cap, refresh_mhz, None), true);
+        schedule.set_pacing(pacing(fps, FpsMode::Cap, refresh_mhz, None));
     }
 
     fn is_grid(self) -> bool {
@@ -99,10 +99,12 @@ struct Output {
 
 impl Output {
     fn new(base: Instant, now: Instant, case: Case) -> Self {
-        let mut schedule = Schedule::new(now, 120);
-        if !case.feedback {
-            schedule = schedule.without_presentation_feedback();
-        }
+        let backend = if case.feedback {
+            Backend::Feedback
+        } else {
+            Backend::Callbacks
+        };
+        let mut schedule = Schedule::new(now, 120, backend);
         schedule.held_commit = case.held;
         Self {
             schedule,
@@ -260,12 +262,12 @@ fn an_exact_cap_keeps_its_rate_whatever_period_the_divisor_was_told() {
     ] {
         let start = Instant::now();
         let old = refresh_period(Some(old_mhz));
-        let mut schedule = Schedule::new(start, cap);
+        let mut schedule = Schedule::new(start, cap, Backend::Feedback);
         schedule.set_period(old);
-        schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(old_mhz), None), true);
+        schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(old_mhz), None));
         assert!(schedule.completed(start, start, PresentOutcome::Presented));
         schedule.set_period(refresh_period(Some(new_mhz)));
-        schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(new_mhz), None), true);
+        schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(new_mhz), None));
         schedule.presented_feedback(old, None, None, start + old.unwrap());
         assert_rate(&mut schedule, cap, &format!("{old_mhz} -> {new_mhz} mHz"));
     }
@@ -273,9 +275,9 @@ fn an_exact_cap_keeps_its_rate_whatever_period_the_divisor_was_told() {
     // The compositor reports a period that is not the mode's.
     let start = Instant::now();
     let mode = Some(REFRESH_MHZ);
-    let mut schedule = Schedule::new(start, 60);
+    let mut schedule = Schedule::new(start, 60, Backend::Feedback);
     schedule.set_period(refresh_period(mode));
-    schedule.set_pacing(pacing(60, FpsMode::Cap, mode, None), true);
+    schedule.set_pacing(pacing(60, FpsMode::Cap, mode, None));
     assert!(schedule.completed(start, start, PresentOutcome::Presented));
     schedule.presented_feedback(
         refresh_period(Some(60_000)),
@@ -283,7 +285,7 @@ fn an_exact_cap_keeps_its_rate_whatever_period_the_divisor_was_told() {
         None,
         start + Duration::from_millis(17),
     );
-    schedule.set_pacing(pacing(50, FpsMode::Cap, mode, None), true);
+    schedule.set_pacing(pacing(50, FpsMode::Cap, mode, None));
     assert_rate(&mut schedule, 50, "60 Hz reported on 120 Hz");
 }
 
@@ -300,4 +302,42 @@ fn assert_rate(schedule: &mut Schedule, cap: u32, label: &str) {
         (rate - f64::from(cap)).abs() < f64::from(cap) * 0.01,
         "{label}: {rate:.2} fps at cap {cap}"
     );
+}
+
+/// A divisor entered from another mode knows neither the commits nor the clock
+/// from before, whatever the mode between was.
+#[test]
+fn a_divisor_entered_from_another_mode_starts_with_a_clean_clock() {
+    let start = Instant::now();
+    let period = refresh_period(Some(REFRESH_MHZ)).unwrap();
+    let set = |schedule: &mut Schedule, cap| {
+        schedule.set_period(Some(period));
+        schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(REFRESH_MHZ), None));
+    };
+    // Under a cap of 50 the grid holds as many refreshes as the divisor, under 90 fewer.
+    for between in [50, 90, 120] {
+        let mut schedule = Schedule::new(start, 60, Backend::Feedback);
+        set(&mut schedule, 60);
+        assert!(schedule.completed(start, start, PresentOutcome::Presented));
+        let slow = refresh_period(Some(60_000));
+        schedule.presented_feedback(slow, None, None, start + period * 2);
+        set(&mut schedule, between);
+        let frame = schedule.frame_id();
+        let commit = start + Duration::from_millis(100);
+        assert!(schedule.completed(commit, commit, PresentOutcome::Presented));
+
+        set(&mut schedule, 60);
+        let due = schedule.next_frame;
+        assert!(due >= commit + period * 2 - period / 2, "cap {between}");
+        assert!(due <= commit + period * 2, "cap {between}: the old clock");
+        // Late feedback of the frame committed in the mode between.
+        let vblank = commit + LATCH;
+        let shown = Shown {
+            frame,
+            vblank,
+            seq: 20,
+        };
+        schedule.presented_feedback(Some(period), None, Some(shown), vblank);
+        assert_eq!(schedule.next_frame, due, "cap {between}: the old commit");
+    }
 }

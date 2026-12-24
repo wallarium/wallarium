@@ -300,14 +300,12 @@ struct Commit {
 
 /// Frames kept for feedback: more than the compositor ever has in flight.
 const COMMITS: usize = 8;
-/// Work durations the estimate looks at.
-const WORK: usize = 8;
 /// An anchor older than this is stale: the output stopped presenting (hidden,
 /// discarded frames); the timer floor takes over until feedback resumes.
 const FRESH: Duration = Duration::from_secs(1);
 
 /// Feedback-driven state of the vblank lock: commit times, the latch window,
-/// the last presented vblank, recent work durations.
+/// the last presented vblank.
 #[derive(Debug, Default)]
 pub(crate) struct VblankLock {
     latch: Option<Latch>,
@@ -316,30 +314,11 @@ pub(crate) struct VblankLock {
     missed: bool,
     anchor: Option<Anchor>,
     commits: [Option<Commit>; COMMITS],
-    work: [Duration; WORK],
-    works: usize,
     /// Target of the planned, not yet committed frame.
     next_target: Option<Target>,
 }
 
 impl VblankLock {
-    /// Forgets the vblank clock: a new divisor, period or surface. The time
-    /// from an attempt to its commit does not depend on that clock and stays
-    /// until [`Self::forget_work`].
-    pub(crate) fn reset(&mut self) {
-        *self = Self {
-            work: self.work,
-            works: self.works,
-            ..Self::default()
-        };
-    }
-
-    /// Forgets the work durations: attempts now start at another point of the frame.
-    pub(crate) fn forget_work(&mut self) {
-        self.work = [Duration::ZERO; WORK];
-        self.works = 0;
-    }
-
     pub(crate) fn has_plan(&self) -> bool {
         self.next_target.is_some()
     }
@@ -348,9 +327,9 @@ impl VblankLock {
         self.next_target = None;
     }
 
-    /// Frame `frame` was committed; its attempt started at `started` and the
-    /// present returned at `completed` (no earlier than the commit).
-    pub(crate) fn committed(&mut self, frame: u64, started: Instant, completed: Instant) {
+    /// Frame `frame` was committed: its present returned at `completed` (no
+    /// earlier than the commit).
+    pub(crate) fn committed(&mut self, frame: u64, completed: Instant) {
         let commit = Commit {
             frame,
             at: completed,
@@ -359,8 +338,6 @@ impl VblankLock {
         };
         let slot = usize::try_from(frame % COMMITS as u64).expect("below COMMITS");
         self.commits[slot] = Some(commit);
-        self.work[self.works % WORK] = completed.saturating_duration_since(started);
-        self.works = self.works.wrapping_add(1);
     }
 
     /// Frame `frame` was shown at vblank `seq`, at `vblank`.
@@ -395,21 +372,6 @@ impl VblankLock {
         if self.anchor.is_none_or(|anchor| seq >= anchor.seq) {
             self.anchor = Some(Anchor { vblank, seq });
         }
-    }
-
-    /// Median of the recent work durations.
-    fn work(&self) -> Duration {
-        let len = self.works.min(WORK);
-        let mut recent = self.work;
-        let recent = &mut recent[..len];
-        recent.sort_unstable();
-        recent.get(len / 2).copied().unwrap_or_default()
-    }
-
-    /// Work every one of the last [`WORK`] frames needed; zero until there are
-    /// that many, so a slow first frame counts for nothing.
-    pub(crate) fn least_work(&self) -> Duration {
-        self.work.into_iter().min().unwrap_or_default()
     }
 
     /// The vblank the newest committed frame is, or will be, shown at: the
@@ -453,9 +415,15 @@ impl VblankLock {
     }
 
     /// When to start the next attempt for a steady n refreshes per frame on
-    /// `period`; `None` (keep the timer floor) without a fresh vblank anchor
-    /// or a latch estimate.
-    pub(crate) fn next(&mut self, n: u64, period: Duration, now: Instant) -> Option<Instant> {
+    /// `period`, its commit `work` after the start; `None` (keep the timer
+    /// floor) without a fresh vblank anchor or a latch estimate.
+    pub(crate) fn next(
+        &mut self,
+        n: u64,
+        period: Duration,
+        work: Duration,
+        now: Instant,
+    ) -> Option<Instant> {
         // An expired anchor must not leave the previous target on the timer path.
         self.clear_plan();
         let (anchor, latch) = (self.anchor?, self.latch?);
@@ -463,7 +431,6 @@ impl VblankLock {
             return None;
         }
         let earliest = self.newest_shown(anchor, latch, period)?.saturating_add(n);
-        let work = self.work();
         let plan = plan(
             anchor,
             earliest,

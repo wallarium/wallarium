@@ -3,7 +3,7 @@ use super::*;
 fn apply_mode(schedule: &mut Schedule, cap: u32, refresh_mhz: u32) -> Duration {
     let period = refresh_period(Some(refresh_mhz));
     schedule.set_period(period);
-    schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(refresh_mhz), None), true);
+    schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(refresh_mhz), None));
     period.unwrap()
 }
 
@@ -18,7 +18,7 @@ fn cap_lock_divisor_allows_one_percent_clock_tolerance() {
         (120_000, 30, 4, 30.0),
     ] {
         let now = Instant::now();
-        let mut schedule = Schedule::new(now, cap);
+        let mut schedule = Schedule::new(now, cap, Backend::Feedback);
         apply_mode(&mut schedule, cap, 120_000);
         let period = refresh_period(Some(feedback_mhz)).unwrap();
         schedule.presented_feedback(Some(period), None, None, now);
@@ -44,7 +44,7 @@ fn cap_lock_divisor_respects_the_nanosecond_boundary() {
 #[test]
 fn nearby_slower_feedback_keeps_the_cap_lock_target() {
     let first_start = Instant::now();
-    let mut schedule = Schedule::new(first_start, 1);
+    let mut schedule = Schedule::new(first_start, 1, Backend::Feedback);
     apply_mode(&mut schedule, 1, 120_000);
     let period = refresh_period(Some(116_000)).unwrap();
     let work = Duration::from_micros(100);
@@ -76,7 +76,7 @@ fn nearby_slower_feedback_keeps_the_cap_lock_target() {
 #[test]
 fn held_deadline_is_reanchored_when_the_mode_is_seen_after_a_commit() {
     let first = Instant::now();
-    let mut schedule = Schedule::new(first, 30);
+    let mut schedule = Schedule::new(first, 30, Backend::Feedback);
     let old_period = apply_mode(&mut schedule, 30, 120_000);
     schedule.held_commit = true;
     assert!(schedule.completed(first, first, PresentOutcome::Presented));
@@ -116,7 +116,7 @@ fn held_deadline_is_reanchored_when_the_mode_is_seen_after_a_commit() {
 fn skipped_held_frame_retries_from_the_last_commit_on_the_new_clock() {
     for mode_update in [true, false] {
         let first = Instant::now();
-        let mut schedule = Schedule::new(first, 1);
+        let mut schedule = Schedule::new(first, 1, Backend::Feedback);
         let fast = apply_mode(&mut schedule, 1, 120_000);
         let slow = refresh_period(Some(60_000)).unwrap();
         schedule.held_commit = true;
@@ -161,17 +161,17 @@ fn skipped_timer_divisor_retries_at_the_new_mode_spacing_with_backoff() {
     ] {
         let started = Instant::now();
         let skipped_at = started + Duration::from_millis(4);
-        let mut schedule = Schedule::new(started, 240).without_presentation_feedback();
+        let mut schedule = Schedule::new(started, 240, Backend::Callbacks);
         let mode = FpsMode::RefreshDivisor(RefreshDivisor::new(divisor).unwrap());
         let old = pacing(240, mode, Some(old_mhz), None);
         schedule.set_period(refresh_period(Some(old_mhz)));
-        schedule.set_pacing(old, true);
+        schedule.set_pacing(old);
         assert!(!schedule.completed(started, skipped_at, PresentOutcome::Skipped));
         assert_eq!(schedule.wait(skipped_at, Duration::MAX), old.spacing());
 
         let new = pacing(240, mode, Some(new_mhz), None);
         schedule.set_period(refresh_period(Some(new_mhz)));
-        schedule.set_pacing(new, true);
+        schedule.set_pacing(new);
         let retry_delay = new.spacing().max(Duration::from_millis(16));
         let retry_at = skipped_at + retry_delay;
         let label = format!("divisor {divisor}, {old_mhz} -> {new_mhz} mHz");

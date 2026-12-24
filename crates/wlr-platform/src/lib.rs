@@ -13,6 +13,8 @@ mod appkit_output_watch;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod appkit_screen;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod attempt_work;
 #[cfg(target_os = "linux")]
 mod backend;
 pub mod bench;

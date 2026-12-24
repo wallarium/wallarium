@@ -63,7 +63,10 @@ mod tests {
 
     #[test]
     fn durable_pending_ping_before_deadline_or_after_control_dispatch_is_not_lost() {
-        use crate::{PresentOutcome, schedule::Schedule};
+        use crate::{
+            PresentOutcome,
+            schedule::{Backend, Schedule},
+        };
         use std::{sync::mpsc, time::Instant};
         for before_deadline in [true, false] {
             let mut events = EventLoop::<bool>::try_new().expect("CPU loop");
@@ -75,7 +78,7 @@ mod tests {
             let (send, receive) = mpsc::sync_channel(1);
             let now = Instant::now();
             let actual = now + Duration::from_millis(1);
-            let mut schedule = Schedule::new(now, 60);
+            let mut schedule = Schedule::new(now, 60, Backend::Feedback);
             schedule.durable_receipt_wake = true; // Explicit native owner after registration.
             assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
             let mut hint = false;

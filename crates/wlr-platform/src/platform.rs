@@ -1130,10 +1130,12 @@ pub(crate) fn apply_rate(
     cap: Option<u32>,
 ) {
     schedule.set_period(crate::schedule::refresh_period(refresh_mhz));
-    schedule.set_pacing(
-        crate::schedule::pacing(options.max_fps, options.fps_mode, refresh_mhz, cap),
-        true,
-    );
+    schedule.set_pacing(crate::schedule::pacing(
+        options.max_fps,
+        options.fps_mode,
+        refresh_mhz,
+        cap,
+    ));
 }
 
 /// Drops the presenter's wake registration (`remove` unregisters it from the
@@ -1367,6 +1369,7 @@ mod tests {
         trace_cleanup_failed,
     };
     use super::*;
+    use crate::schedule::Backend;
     use crate::visual::VisualLifecycle;
 
     struct FailingShutdown;
@@ -1402,7 +1405,7 @@ mod tests {
         }
         let now = Instant::now();
         let pending_poll = |admit: &dyn Fn(&mut Schedule)| {
-            let mut schedule = Schedule::new(now, 60);
+            let mut schedule = Schedule::new(now, 60, Backend::Feedback);
             // A previous lifetime's opt-in never carries over.
             schedule.durable_receipt_wake = true;
             admit(&mut schedule);
@@ -1444,7 +1447,7 @@ mod tests {
         );
         let wait = source_service_wait(remaining, Some(due), now);
         assert_eq!(wait, Some(Duration::from_millis(4)));
-        let mut schedule = Schedule::new(now, 60);
+        let mut schedule = Schedule::new(now, 60, Backend::Feedback);
         schedule.permission = false;
         let cap = schedule.next_frame;
         assert_eq!(presentation_wait(&schedule, false, now, wait), wait);
@@ -1586,8 +1589,8 @@ mod tests {
         let work = Duration::from_millis(8);
         // Backdate the attempt to model completed presenter work without sleeping.
         let started = Instant::now() - work;
-        let mut schedule = Schedule::new(started, 30);
-        schedule.set_pacing(crate::schedule::pacing(30, FpsMode::Cap, None, None), false);
+        let mut schedule = Schedule::new(started, 30, Backend::Timer);
+        schedule.set_pacing(crate::schedule::pacing(30, FpsMode::Cap, None, None));
         let mut renderer = SubmissionPresenter {
             allowed: true,
             request: false,
@@ -1650,12 +1653,9 @@ mod tests {
         let blocked = Duration::from_millis(5);
         // Far enough back that every commit precedes the return stamp.
         let start = Instant::now() - Duration::from_secs(1);
-        let mut schedule = Schedule::new(start, 60);
+        let mut schedule = Schedule::new(start, 60, Backend::Feedback);
         schedule.set_period(Some(period));
-        schedule.set_pacing(
-            crate::schedule::pacing(60, FpsMode::Cap, refresh_mhz, None),
-            true,
-        );
+        schedule.set_pacing(crate::schedule::pacing(60, FpsMode::Cap, refresh_mhz, None));
         schedule.held_commit = true;
         let mut commits = Vec::new();
         for _ in 0..20 {
@@ -1680,7 +1680,7 @@ mod tests {
         for fps in [20, 240] {
             let started = Instant::now();
             let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-            let mut schedule = Schedule::new(started, fps);
+            let mut schedule = Schedule::new(started, fps, Backend::Feedback);
             let mut renderer = SubmissionPresenter {
                 allowed: true,
                 request: false,
@@ -1755,7 +1755,7 @@ mod tests {
     #[test]
     fn closed_presentation_gate_waits_and_reopens_without_losing_permission() {
         let started = Instant::now();
-        let mut schedule = Schedule::new(started, 30);
+        let mut schedule = Schedule::new(started, 30, Backend::Feedback);
         let remaining = Some(Duration::from_millis(100));
         let activation = started + Duration::from_secs(2);
         assert_eq!(
@@ -1889,7 +1889,7 @@ mod tests {
         // While waiting there is no renderer permission: the due schedule cannot
         // create zero waits.
         let now = Instant::now();
-        let schedule = Schedule::new(now, 60);
+        let schedule = Schedule::new(now, 60, Backend::Feedback);
         for millis in [0, 100, 500, 900] {
             let at = now + Duration::from_millis(millis);
             let wait = presentation_wait(&schedule, false, at, dispatch_timeout(None, at, None));
@@ -2230,7 +2230,7 @@ mod tests {
     #[test]
     fn loop_without_deadlines_sleeps_without_timeout() {
         let now = Instant::now();
-        let schedule = Schedule::new(now, 60);
+        let schedule = Schedule::new(now, 60, Backend::Feedback);
         let idle = loop_wait(None::<&FailingShutdown>, &schedule, None, false, []);
         assert_eq!(idle.wait, None, "no presenter, no deadline: no timeout");
         let idle = loop_wait(Some(&FailingShutdown), &schedule, None, false, [None]);
@@ -2300,6 +2300,7 @@ mod measurement_platform_tests;
 #[cfg(test)]
 mod source_cadence_tests {
     use super::*;
+    use crate::schedule::Backend;
     struct Source {
         pending: bool,
         updates: u32,
@@ -2327,7 +2328,7 @@ mod source_cadence_tests {
     #[test]
     fn source_ten_cap_fifteen_has_ten_submits_and_clean_service_never_spins() {
         let now = Instant::now();
-        let mut schedule = Schedule::new(now, 15);
+        let mut schedule = Schedule::new(now, 15, Backend::Feedback);
         let mut source = Source {
             pending: false,
             updates: 0,
@@ -2367,7 +2368,7 @@ mod source_cadence_tests {
     #[test]
     fn healthy_180_cap_has_no_sixty_fps_or_acquisition_retry_floor() {
         let now = Instant::now();
-        let mut schedule = Schedule::new(now, 180);
+        let mut schedule = Schedule::new(now, 180, Backend::Feedback);
         let step = Duration::from_secs_f64(1.0 / 180.0);
         let mut source = Source {
             pending: true,
