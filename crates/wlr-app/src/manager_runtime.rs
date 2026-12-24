@@ -106,6 +106,11 @@ mod owned_scope;
 #[path = "manager_doubt.rs"]
 mod doubt;
 
+// Not asked by the manager yet: only its transition table is tested.
+#[cfg(test)]
+#[path = "manager_attempt.rs"]
+mod attempt;
+
 #[path = "manager_cgroup.rs"]
 mod cgroup;
 
