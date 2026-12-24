@@ -45,6 +45,15 @@ struct Process {
     ended: bool,
 }
 
+/// What a process says it ran out of when it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortage {
+    Memory,
+    VideoMemory,
+    /// The graphics device is lost.
+    Device,
+}
+
 struct World {
     /// Starts a child for each process the manager starts, and holds them:
     /// they end when it is dropped.
@@ -56,6 +65,11 @@ struct World {
     scopes: std::path::PathBuf,
     good: [Assignment; 2],
     broken: Assignment,
+    /// Every process that shows this one soon ends of [`Self::shortage`].
+    heavy: Assignment,
+    shortage: Shortage,
+    /// Passes a process has shown [`Self::heavy`].
+    borne: std::collections::BTreeMap<u32, usize>,
     /// [`Process::silent`] of a new process.
     start_up: Rc<Cell<usize>>,
     /// Outputs whose monitor is unplugged.
@@ -133,6 +147,7 @@ impl World {
         let good = ["first", "second"].map(|name| fixture.scene_assignment(name));
         let broken = fixture.scene_assignment("broken");
         let late = fixture.scene_assignment("late");
+        let heavy = fixture.scene_assignment("heavy");
         fixture.install(Vec::new());
         let scopes = fixture.root.join("scopes");
         std::fs::create_dir(&scopes).unwrap();
@@ -146,6 +161,9 @@ impl World {
             scopes,
             good,
             broken,
+            heavy,
+            shortage: Shortage::Memory,
+            borne: Default::default(),
             start_up,
             processes: Default::default(),
             unplugged: Default::default(),
@@ -231,6 +249,7 @@ impl World {
     fn step(&mut self) {
         self.end_killed_leftovers();
         self.end_lingering();
+        self.end_overloaded();
         // A failed process is an error of the pass, as in the manager loop:
         // logged, and the loop goes on.
         if let Err(error) = self.server().poll() {
@@ -302,6 +321,41 @@ impl World {
         for pid in over {
             self.end(pid, rustix::process::Signal::TERM);
         }
+    }
+
+    /// Ends the processes that have shown the heavy wallpaper for a while.
+    fn end_overloaded(&mut self) {
+        const BEARS: usize = 8;
+        let heavy = &self.heavy.project;
+        let shown = self.pictures.values().flatten();
+        let bearing: std::collections::BTreeSet<u32> = shown
+            .filter(|(_, project)| project == heavy)
+            .map(|(pid, _)| *pid)
+            .collect();
+        for pid in bearing {
+            let passes = self.borne.entry(pid).or_default();
+            *passes += 1;
+            if *passes > BEARS {
+                self.run_out(pid, self.shortage);
+            }
+        }
+    }
+
+    /// `pid` runs out of something, says so and ends.
+    fn run_out(&mut self, pid: u32, of: Shortage) {
+        let process = self.processes.get_mut(&pid).unwrap();
+        let request = process.request;
+        if !std::mem::replace(&mut process.receipt, true) {
+            let mut receipt = json!({"event":"retired","request":request,"clean":true,"ok":false,
+                "error":"the process ran out of something"});
+            match of {
+                Shortage::Memory => receipt["exhausted"] = json!("memory"),
+                Shortage::VideoMemory => receipt["cause"] = json!("gpu-out-of-memory"),
+                Shortage::Device => receipt["cause"] = json!("gpu-lost"),
+            }
+            self.say(pid, &receipt);
+        }
+        self.end(pid, rustix::process::Signal::TERM);
     }
 
     /// `pid` put `project` on the monitor of `output`.
@@ -655,6 +709,27 @@ impl World {
             .unwrap(),
             expected_assignment: None,
             wallpapers: Default::default(),
+        })
+    }
+
+    /// The document the manager has now with `change` made to `outputs`: an
+    /// edit, not a choice.
+    fn edit(&mut self, outputs: &[&str], change: impl Fn(&mut Assignment)) -> Result<()> {
+        let desired = &self.fixture.server.desired;
+        let edited = outputs.iter().map(|name| {
+            let mut assignment = desired[*name].clone();
+            change(&mut assignment);
+            assignment.to_wire()
+        });
+        let config = wlr_control::protocol::DesiredConfig {
+            assignments: edited.collect(),
+            wallpapers: Default::default(),
+            manager: None,
+        };
+        let names = outputs.iter().map(|name| (*name).to_owned()).collect();
+        self.command(Request::Apply {
+            config,
+            outputs: Some(OutputSet::new(names).unwrap()),
         })
     }
 
