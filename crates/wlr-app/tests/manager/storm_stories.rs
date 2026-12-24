@@ -451,7 +451,6 @@ impl Person {
             given_up: Vec::new(),
         };
         person.report_monitors();
-        changes::follow(person.world.server(), monitors);
         // The service knows its monitors before anybody can give a command: a
         // wallpaper for the only one it knows would be one for all.
         person.world.step();
@@ -1152,6 +1151,9 @@ fn judge(
 fn live_through(story: &Story) {
     let what = format!("{story}");
     let mut person = Person::new(story);
+    let monitors = person.monitors;
+    changes::follow(person.world.server(), monitors);
+    person.world.settles = true;
     for (act, pause) in &story.acts {
         person.act(act);
         person.pause(*pause, &what);
