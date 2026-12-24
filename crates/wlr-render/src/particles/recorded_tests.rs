@@ -1,6 +1,7 @@
 //! Numbers of the solver before this one: it kept one f64 track per particle and
 //! had a second formula for systems without forces. They hold the laws in place
-//! through changes of how they are computed.
+//! through changes of how they are computed. `recorded_motion.txt` is the output of
+//! `print_the_numbers` on the solver of 4b434a07, the last one before.
 use super::*;
 use wlr_content::{
     ParticleAlphaChange, ParticleAlphaOscillation, ParticleAngularMotion, ParticleColorChange,
