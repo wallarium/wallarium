@@ -4286,11 +4286,17 @@ impl Server {
                     | ManagerCommand::Resume { .. }
             )
         {
-            return Err(control::Refusal::new(
-                ErrorCode::RecoveryRequired,
-                previous.message().to_owned(),
-            )
-            .into());
+            let mut reason = previous.message().to_owned();
+            if matches!(
+                command,
+                ManagerCommand::Apply {
+                    origin: ApplyOrigin::Settings,
+                    ..
+                }
+            ) {
+                reason.push_str("; nothing was changed, try again in a few seconds");
+            }
+            return Err(control::Refusal::new(ErrorCode::RecoveryRequired, reason).into());
         }
         // An error of the manager is only shown: what holds a launch back is the
         // record of its output, or a named fault of the service itself.
