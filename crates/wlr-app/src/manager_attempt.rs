@@ -1247,7 +1247,14 @@ impl Server {
     pub(super) fn restart_status(&self, name: &str) -> Option<ProcessRestart> {
         if let Some(peer) = self.waited_peer(name) {
             // They start together: what holds the peer back holds this one.
-            return self.restart_status(&peer);
+            let mut restart = self.restart_status(&peer)?;
+            let (code, why) = match restart.reason.take() {
+                Some(problem) => (problem.code, problem.message.unwrap_or_default()),
+                None => (ProblemCode::ProcessExited, String::new()),
+            };
+            let reason = format!("waits for output {peer}, which shares its process: {why}");
+            restart.reason = Some(crate::manager::problem(code, &reason));
+            return Some(restart);
         }
         let wanted = self.desired.get(name)?;
         let attempts = self.attempts.get(name);

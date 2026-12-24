@@ -236,6 +236,10 @@ fn an_output_that_waits_for_its_neighbour_says_what_for() {
         assert_eq!(output.stage, WireStage::Failed, "{}", output.name);
         let restart = server.restart_status(&output.name).unwrap();
         assert_eq!(restart.state, RestartState::Waiting, "{}", output.name);
+        assert!(restart.retry_delay_ms.is_some(), "{}", output.name);
+        let reason = restart.reason.and_then(|reason| reason.message);
+        let names_b = reason.is_some_and(|reason| reason.contains("waits for output B"));
+        assert_eq!(names_b, output.name == "A", "{}", output.name);
     }
     let a = status.outputs.iter().find(|output| output.name == "A");
     assert_eq!(a.unwrap().transition, Some(Transition::Reconfiguring));
