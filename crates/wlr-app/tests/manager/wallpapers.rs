@@ -817,7 +817,7 @@ fn a_change_of_sound_of_an_unassigned_wallpaper_acts_when_it_is_chosen() {
     install_with_sound(&mut fixture, vec![a.clone(), b], "A", 26);
     let key = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
     remove(&mut fixture.server, &["A"]);
-    assert!(!fixture.server.wallpaper_assigned(&key));
+    assert!(!fixture.server.desired.contains_key("A"));
     set_audio(&mut fixture.server, &key, 40).unwrap();
 
     let _peer = hand_in_candidate(&mut fixture, "A");

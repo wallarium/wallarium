@@ -716,13 +716,6 @@ impl Server {
             .collect()
     }
 
-    /// Whether `key` is the wallpaper of some desired assignment.
-    pub(super) fn wallpaper_assigned(&self, key: &Path) -> bool {
-        self.desired
-            .keys()
-            .any(|name| self.wallpaper_key_of(name) == Some(key))
-    }
-
     /// `status.wallpapers`: every assigned wallpaper and every remembered record,
     /// in key order, with its saved sound and hosted playback state.
     pub(super) fn wallpaper_statuses(&self) -> Vec<wlr_control::protocol::WallpaperStatus> {

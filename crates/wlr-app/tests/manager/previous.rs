@@ -385,6 +385,7 @@ fn a_change_while_waiting_is_refused_with_the_reason() {
     let text = format!("[monitor.A]\nwallpaper = {wallpaper:?}\nfps = 44\n");
     fs::write(&file, &text).unwrap();
     let mut next = next_service(&mut fixture);
+    next.installation = install::Installation::fixture(&fixture.root);
     let monitor = json!({"name":"A","scale":1.0,"transform":"normal"});
     let monitor = serde_json::from_value(monitor).unwrap();
     next.seen_outputs.observe(&[monitor], true);
