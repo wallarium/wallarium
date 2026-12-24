@@ -1,4 +1,5 @@
 use super::*;
+use wlr_content::{ParticleAlphaOscillation, ParticleSizeChange, ParticleSizeOscillation};
 fn system() -> ParticleSystem {
     let mut s = super::tests::system();
     s.lifetime = [4.; 2];

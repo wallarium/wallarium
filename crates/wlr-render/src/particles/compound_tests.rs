@@ -1,4 +1,5 @@
 use super::*;
+use wlr_content::ParticleAngularMotion;
 
 #[test]
 fn box_samples_preserve_independent_signs_reversed_endpoints_and_y_conversion() {

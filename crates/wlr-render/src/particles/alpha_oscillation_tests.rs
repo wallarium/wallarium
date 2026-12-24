@@ -1,4 +1,5 @@
 use super::*;
+use wlr_content::ParticleAlphaOscillation;
 
 fn config() -> ParticleSystem {
     let mut system = super::tests::system();

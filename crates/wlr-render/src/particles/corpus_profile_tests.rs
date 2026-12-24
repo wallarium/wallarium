@@ -21,12 +21,8 @@ fn lifetime_bias_uses_the_established_draw_and_stays_inside_the_range() {
     let uniform = Simulation::new(&uniform, SEED).unwrap();
     let biased = Simulation::new(&biased, SEED).unwrap();
     for birth in 1..200 {
-        let u = uniform
-            .lifetime_law()
-            .draw(&mut random_for_birth(SEED, birth));
-        let b = biased
-            .lifetime_law()
-            .draw(&mut random_for_birth(SEED, birth));
+        let u = uniform.schedule.emitter.life(SEED, birth).as_secs_f32();
+        let b = biased.schedule.emitter.life(SEED, birth).as_secs_f32();
         // Same unit draw t: uniform is 1 + 2t, biased is 1 + 2t^4 <= uniform.
         assert!((1. ..=3.).contains(&b));
         assert!(b <= u + 1e-6, "{b} > {u}");
@@ -34,7 +30,7 @@ fn lifetime_bias_uses_the_established_draw_and_stays_inside_the_range() {
         assert!((b - (1. + 2. * t.powi(4))).abs() < 1e-5);
     }
     // Zero-age particles exist, and death uses the biased lifetime.
-    let life = biased.lifetime_law().draw(&mut random_for_birth(SEED, 7));
+    let life = biased.schedule.emitter.life(SEED, 7).as_secs_f32();
     assert!(biased.particle(7, life * 0.99).is_some());
     assert!(biased.particle(7, life * 1.01).is_none());
 }
@@ -91,15 +87,22 @@ fn random_frames_are_fixed_per_particle_and_cover_the_atlas() {
     let playback = atlas::Playback::for_test(8);
     let mut system = base();
     system.random_frame = true;
-    let simulation = Simulation::new(&system, SEED).unwrap();
-    let mut seen = std::collections::BTreeSet::new();
-    for birth in 1..400 {
-        let first = simulation.atlas_frame(&playback, birth, Duration::ZERO);
-        let later = simulation.atlas_frame(&playback, birth, Duration::from_millis(900));
-        assert_eq!(first, later);
-        assert_eq!(first.blend, 0.);
-        seen.insert((first.current.origin[0] * 1000.) as i32);
-    }
+    system.rate = 0.;
+    system.emission_burst = Some(400);
+    system.max_count = 400;
+    let mut simulation = Simulation::new(&system, SEED).unwrap();
+    let mut at = |millis| {
+        let time = Duration::from_millis(millis);
+        let shown = simulation.snapshot_with_atlas(time, Some(&playback));
+        let shown = shown.unwrap().instances;
+        assert_eq!(shown.len(), 400);
+        assert!(shown.iter().all(|one| one.uv_next[2] == 0.));
+        let frames = shown.iter().map(|one| (one.uv_origin_x[0] * 1000.) as i32);
+        frames.collect::<Vec<_>>()
+    };
+    let first = at(0);
+    assert_eq!(first, at(900));
+    let seen: std::collections::BTreeSet<_> = first.into_iter().collect();
     assert_eq!(seen.len(), 8);
 }
 
@@ -119,9 +122,7 @@ fn burst_particles_use_their_drawn_lifetimes_and_system_frame_blending() {
     assert_eq!(smooth.instances[0].uv_origin_x[0], 2. / 8.);
     assert_eq!(smooth.instances[1].uv_origin_x[0], 1. / 8.);
     for (birth, instance) in (1..).zip(&smooth.instances) {
-        let life = sequence
-            .lifetime_law()
-            .draw(&mut random_for_birth(SEED, birth));
+        let life = sequence.schedule.emitter.life(SEED, birth).as_secs_f32();
         let expected = (age.as_secs_f64() / f64::from(life) * 8.).fract() as f32;
         assert!(instance.uv_next[2] > 0.);
         assert!((instance.uv_next[2] - expected).abs() < 1e-6);

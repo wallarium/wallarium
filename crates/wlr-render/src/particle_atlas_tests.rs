@@ -15,11 +15,15 @@ fn playback() -> Playback {
     }
 }
 fn make_simulation(capacity: u32, prewarm: f32) -> Simulation {
+    make_simulation_with(capacity, prewarm, 1.)
+}
+fn make_simulation_with(capacity: u32, prewarm: f32, multiplier: f32) -> Simulation {
     let mut config = super::super::tests::system();
     config.rate = 4.;
     config.max_count = capacity;
     config.lifetime = [2.; 2];
     config.start_time = prewarm;
+    config.sequence_multiplier = multiplier;
     Simulation::new(&config, SEED).unwrap()
 }
 fn origins(snapshot: &super::super::Snapshot) -> Vec<[f32; 2]> {
@@ -66,22 +70,18 @@ fn sequence_is_stretched_over_lifetime_regardless_of_authored_duration() {
 fn snapshot_carries_the_next_origin_and_weight_only_blending_within_a_page() {
     let mut playback = Playback::for_test(8);
     let simulation = make_simulation(64, 0.);
-    let instance = simulation.particle(1, 0.125);
-    let age = Duration::from_millis(125);
-    let mut snapshot = super::super::Snapshot::default();
-
-    snapshot.push(instance, Some(simulation.atlas_frame(&playback, 1, age)));
-    assert_eq!(snapshot.instances[0].uv_origin_x, [0., 0., 0.125, 0.]);
-    assert_eq!(snapshot.instances[0].uv_next, [0.125, 0., 0.5, 0.]);
-
+    let at = |playback: &Playback| {
+        let sample = playback.frame_sequence(Duration::from_millis(125), 2., 1., true);
+        simulation.particle_with_frame(1, 0.125, &sample)
+    };
+    let first = at(&playback);
+    assert_eq!(first.uv_origin_x, [0., 0., 0.125, 0.]);
+    assert_eq!(first.uv_next, [0.125, 0., 0.5, 0.]);
     playback.frames[1].page = 1;
-    snapshot.push(instance, Some(simulation.atlas_frame(&playback, 1, age)));
-    assert_eq!(snapshot.instances[1].uv_next, [0.125, 0., 0., 0.]);
-    assert_eq!(snapshot.pages, [0, 0]);
-
-    snapshot.push(instance, None);
-    assert_eq!(snapshot.instances[2].uv_next, [0.; 4]);
-    assert_eq!(snapshot.instances[2].uv_next_basis, [0.; 4]);
+    assert_eq!(at(&playback).uv_next, [0.125, 0., 0., 0.]);
+    let plain = simulation.particle(1, 0.125).unwrap();
+    assert_eq!(plain.uv_next, [0.; 4]);
+    assert_eq!(plain.uv_next_basis, [0.; 4]);
 }
 
 #[test]
@@ -102,18 +102,13 @@ fn snapshot_packs_the_rotated_next_frames_own_basis() {
         .expect("valid two-frame playback");
     let simulation = make_simulation(64, 0.);
     let age = Duration::from_millis(500);
-    let mut snapshot = super::super::Snapshot::default();
-    snapshot.push(
-        simulation.particle(1, age.as_secs_f32()),
-        Some(simulation.atlas_frame(&playback, 1, age)),
-    );
-
-    let instance = &snapshot.instances[0];
+    let sample = playback.frame_sequence(age, 2., 1., true);
+    let instance = &simulation.particle_with_frame(1, age.as_secs_f32(), &sample);
     assert_eq!(instance.uv_next, [0.5, 0.5, 0.5, 0.]);
     let next_basis = [0_f32, -0.5, 0.5, 0.];
-    // Location 11 follows the first 176 bytes of the uploaded vertex data.
+    // Location 7 follows the first 112 bytes of the uploaded vertex data.
     assert_eq!(
-        bytemuck::bytes_of(instance).get(176..),
+        bytemuck::bytes_of(instance).get(112..),
         Some(bytemuck::bytes_of(&next_basis)),
         "the next-frame vertex attribute must carry frame 1's signed UV axes"
     );
@@ -193,8 +188,8 @@ fn shader_local_r8_and_rg88_literals_distinguish_global_recolor_or_global_phase(
     assert_eq!(r8, [144, 96, 80]);
     let rg88 = [0.5f64, 1., 0.25].map(|c| (176. * c * 128. / 255.).round() as u8);
     assert_eq!(rg88, [44, 88, 22]);
-    // 12 vec4 instance attributes, 4 + 11 vec4 uniforms.
-    assert_eq!(std::mem::size_of::<super::super::Instance>(), 192);
+    // 8 vec4 instance attributes, 4 + 11 vec4 uniforms.
+    assert_eq!(std::mem::size_of::<super::super::Instance>(), 128);
     assert_eq!(std::mem::size_of::<super::super::Uniform>(), 240);
 }
 
@@ -233,8 +228,7 @@ fn sequence_multiplier_changes_only_atlas_phase_in_pool_and_analytic_replay() {
             (3., [8, 48, 24, 0]),
         ] {
             let mut control = make_simulation(capacity, 0.);
-            let mut changed = make_simulation(capacity, 0.);
-            changed.sequence_multiplier = multiplier;
+            let mut changed = make_simulation_with(capacity, 0., multiplier);
             let baseline = control
                 .snapshot_with_atlas(Duration::from_secs(1), Some(&playback))
                 .unwrap();

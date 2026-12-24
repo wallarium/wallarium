@@ -150,7 +150,7 @@ fn rope_chain_connects_living_particles_and_trail_follows_history() {
     chain.rope = Some(wlr_content::ParticleRope::Chain { subdivision: 3 });
     let mut simulation = Simulation::new(&chain, SEED).unwrap();
     let snapshot = simulation
-        .snapshot_reusing(Duration::from_millis(1050), None, &mut 0, None)
+        .snapshot_with_atlas(Duration::from_millis(1050), None)
         .unwrap();
     // Ten living particles -> nine pairs, three Catmull-Rom steps each.
     assert_eq!(snapshot.instances.len(), 27);
@@ -159,7 +159,7 @@ fn rope_chain_connects_living_particles_and_trail_follows_history() {
     assert!((first.uv_origin_x[1] + first.uv_y[1] - 1.).abs() < 1e-6);
     assert!(last.uv_origin_x[1].abs() < 1e-6);
     // Straight vertical chain through ten points 10 px apart: 90 px in total.
-    let mut total = 0.;
+    let mut total = 0_f32;
     for segment in &snapshot.instances {
         let w = segment.position_size[3];
         total += (segment.velocity[0].powi(2) + segment.velocity[1].powi(2)).sqrt() * w;
@@ -180,7 +180,7 @@ fn rope_chain_connects_living_particles_and_trail_follows_history() {
     });
     let mut simulation = Simulation::new(&trail, SEED).unwrap();
     let snapshot = simulation
-        .snapshot_reusing(Duration::from_millis(1100), None, &mut 0, None)
+        .snapshot_with_atlas(Duration::from_millis(1100), None)
         .unwrap();
     // Particle born at 1 s is 0.1 s old: only two of four 0.05 s steps exist.
     assert_eq!(snapshot.instances.len(), 2);

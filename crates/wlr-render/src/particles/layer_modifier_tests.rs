@@ -131,12 +131,11 @@ fn independent_clocks_and_effective_saturated_lifetime_survive_partition_seek_an
     let before = Duration::from_micros(3_499_999);
     let boundary = Duration::from_millis(3500);
     simulations[0].snapshot(before).unwrap();
-    assert_eq!(simulations[0].pool.as_ref().unwrap().admitted, 3);
+    assert_eq!(simulations[0].admitted(), 3);
     simulations[0].snapshot(boundary).unwrap();
-    let pool = simulations[0].pool.as_ref().unwrap();
-    assert_eq!(pool.admitted, 4);
-    assert_eq!(pool.living.get(&4), Some(&boundary));
-    assert!(!pool.living.contains_key(&1));
+    assert_eq!(simulations[0].admitted(), 4);
+    assert_eq!(simulations[0].born(4), Some(boundary));
+    assert_eq!(simulations[0].born(1), None);
     for time in [
         Duration::from_micros(3_500_001),
         Duration::from_secs(4),
@@ -152,7 +151,7 @@ fn independent_clocks_and_effective_saturated_lifetime_survive_partition_seek_an
         }
     }
     let mut zero_prewarm = Simulation::new(&scene.particles[2], SEED).unwrap();
-    zero_prewarm.start_time = 0.;
+    zero_prewarm.prewarm = Duration::from_secs_f32(0.);
     assert_eq!(
         simulations[2].snapshot(Duration::ZERO).unwrap(),
         zero_prewarm.snapshot(Duration::from_secs(3)).unwrap(),

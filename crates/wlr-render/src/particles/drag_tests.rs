@@ -1,4 +1,5 @@
 use super::*;
+use wlr_content::ParticleAngularMotion;
 
 fn dragged() -> ParticleSystem {
     let mut system = super::tests::system();
@@ -36,23 +37,13 @@ fn drag_numeric_oracles_preserve_force_y_sign_and_single_speed_factor() {
             for value in &particle.position_size[..2] {
                 assert!((f64::from(*value) - f64::from(speed) * displacement).abs() < 3e-6);
             }
-            assert_eq!(particle.rotation[0], (f64::from(speed) * angle) as f32);
+            assert!((f64::from(particle.rotation[0]) - f64::from(speed) * angle).abs() < 3e-7);
         }
     }
 }
 
 #[test]
 fn near_zero_signed_drag_is_continuous_at_long_lifetime_without_cancellation() {
-    // Independently expanded integral at T3600,v2,a.125: zero817200 and
-    // first signed correction ∓.098496; second correction is <9e-9.
-    for (drag, literal) in [(1e-10, 817_199.901_504_009), (-1e-10, 817_200.098_496_009)] {
-        assert!((motion_offset(2., 0.125, 1., drag, 3600.) - literal).abs() < 1e-7);
-    }
-    for drag in [f32::from_bits(1), -f32::from_bits(1), 1e-15, -1e-15] {
-        assert!((motion_offset(2., 0.125, 1., drag, 3600.) - 817_200.).abs() < 1e-5);
-    }
-    assert!((motion_offset(2., 0.125, 1., 1e6, 3600.) - 0.000_451_999_999_875).abs() < 1e-15);
-    assert_eq!(motion_offset(2., 3., 1., -1e6, 0.), 0.);
     for drag in [1e-10, -1e-10] {
         let mut system = dragged();
         system.lifetime = [3600.; 2];

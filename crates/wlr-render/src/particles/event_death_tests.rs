@@ -178,11 +178,10 @@ fn natural_death_ties_drop_without_queue_and_descendants_hold_record_capacity() 
         assert!(
             states
                 .iter()
-                .all(|state| state.simulation.pending_deaths.is_empty())
+                .all(|state| state.simulation.events.deaths.is_empty())
         );
     }
-    // f32 .6 has exact Duration expiry600000024ns. At600000000ns its
-    // rendered age already rounds to .6, but lifecycle must retain the child.
+    // f32 .6 expires at 600000024 ns exactly: the child is there until then.
     let mut spark = child(0.6);
     spark.event_children = vec![ParticleEventChild {
         trigger: wlr_content::ParticleEventTrigger::Death,
@@ -192,10 +191,7 @@ fn natural_death_ties_drop_without_queue_and_descendants_hold_record_capacity() 
     }];
     let (mut runtime, mut states) = setup(&[root(0.25, vec![spark])]);
     let before = step(&mut runtime, &mut states, 1100);
-    assert!(
-        before[1].instances.is_empty(),
-        "causal fixture hits f32 visibility cutoff24ns before natural expiry"
-    );
+    assert_eq!(before[1].instances.len(), 1);
     assert_eq!(
         runtime.slots[0].active.unwrap().at,
         Duration::from_millis(500)
@@ -427,16 +423,10 @@ fn worldspace_event_placement_is_frozen_once_and_child_owns_its_mode() {
         let frames = step(&mut runtime, &mut states, 1000);
         assert_eq!(frames[1].instances.len(), 1);
         let instance = frames[1].instances[0];
-        let model = if child_worldspace {
-            assert_eq!(instance.birth_model, worldspace::IDENTITY);
-            instance.birth_model
-        } else {
-            states[1].params.model
-        };
-        let point = worldspace::point(
-            model,
-            std::array::from_fn(|axis| f64::from(instance.position_size[axis])),
-        );
+        let mut point = std::array::from_fn(|axis| instance.position_size[axis]);
+        if !child_worldspace {
+            point = worldspace::point(&states[1].params.model, point);
+        }
         assert_eq!(point, [10., 22.5, 0.]);
         let (mut fine, mut fine_states) = setup(&roots);
         step(&mut fine, &mut fine_states, 500);

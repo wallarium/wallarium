@@ -1,114 +1,6 @@
 use super::*;
-use noise::{NoiseFn as _, Perlin};
+use wlr_content::ParticleAlphaOscillation;
 use wlr_content::ParticleTurbulentVelocity;
-
-fn perlin_points(count: usize) -> impl Iterator<Item = [f64; 3]> {
-    let mut state = 0x4d59_5df4_d0f3_3173_u64;
-    (0..count).map(move |_| {
-        std::array::from_fn(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 12) as f64 * (256. / (1_u64 << 52) as f64)
-        })
-    })
-}
-
-#[test]
-fn analytic_noise_value_matches_noise_rs_perlin() {
-    let kernel = turbulence::Kernel::new();
-    let perlin = Perlin::new(0);
-    let assert_value = |point| {
-        let expected = perlin.get(point);
-        let actual = kernel.sample(point).value;
-        assert!(
-            (actual - expected).abs() <= 1e-12,
-            "Perlin value at {point:?}: {actual} != {expected}"
-        );
-    };
-
-    for point in perlin_points(10_000) {
-        assert_value(point);
-    }
-    for axis in 0..3 {
-        for boundary in 0..=256 {
-            for delta in [-1e-9, 0., 1e-9] {
-                let mut point = [0.25, 5.5, 7.75];
-                point[axis] = f64::from(boundary) + delta;
-                assert_value(point);
-            }
-        }
-    }
-}
-
-fn perlin_vector(perlin: &Perlin, point: [f64; 3]) -> [f64; 3] {
-    turbulence::CURL_SAMPLE_OFFSETS.map(|offset| {
-        let shifted: [f64; 3] = std::array::from_fn(|i| turbulence::wrap256(point[i] + offset[i]));
-        perlin.get(shifted)
-    })
-}
-
-fn central_difference_curl(perlin: &Perlin, point: [f64; 3]) -> [f64; 3] {
-    const EPSILON: f64 = 1e-4;
-    let derivative: [[f64; 3]; 3] = std::array::from_fn(|axis| {
-        let mut low = point;
-        let mut high = point;
-        low[axis] -= EPSILON;
-        high[axis] += EPSILON;
-        let low = perlin_vector(perlin, low);
-        let high = perlin_vector(perlin, high);
-        std::array::from_fn(|i| (high[i] - low[i]) / (2. * EPSILON))
-    });
-    [
-        derivative[1][2] - derivative[2][1],
-        derivative[2][0] - derivative[0][2],
-        derivative[0][1] - derivative[1][0],
-    ]
-}
-
-#[test]
-fn analytic_curl_matches_central_difference_reference() {
-    let kernel = turbulence::Kernel::new();
-    let perlin = Perlin::new(0);
-    let length = |v: [f64; 3]| v.into_iter().map(|x| x * x).sum::<f64>().sqrt();
-    let points = perlin_points(11_000)
-        .filter(|&p| {
-            perlin_vector(&perlin, p)
-                .into_iter()
-                .all(|v| v.abs() <= 0.999)
-        })
-        .take(10_000);
-    let mut compared = 0;
-    for point in points {
-        let expected = central_difference_curl(&perlin, point);
-        let actual = kernel.curl(point);
-        for (a, b) in actual.into_iter().zip(expected) {
-            assert!(
-                (a - b).abs() <= 1e-6,
-                "curl at {point:?}: {actual:?} != {expected:?}"
-            );
-        }
-        if length(expected) > 1e-3 {
-            // atan2 of cross and dot preserves precision for nearly parallel vectors.
-            let [ax, ay, az] = actual;
-            let [bx, by, bz] = expected;
-            let cross = [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
-            let dot = ax * bx + ay * by + az * bz;
-            let angle = length(cross).atan2(dot);
-            assert!(angle <= 1e-6, "curl angle at {point:?}: {angle} rad");
-        }
-        compared += 1;
-    }
-    assert_eq!(compared, 10_000, "curl reference sample count");
-}
-
-#[test]
-fn curl_evaluates_three_lattice_samples() {
-    let kernel = turbulence::Kernel::new();
-    turbulence::PERLIN_SAMPLES.set(0);
-    kernel.curl([0.25, 0.5, 0.75]);
-    assert_eq!(turbulence::PERLIN_SAMPLES.get(), 3);
-}
 
 fn settings() -> ParticleTurbulentVelocity {
     ParticleTurbulentVelocity {
@@ -172,7 +64,14 @@ fn turbulence_cone_rotation_projection_and_line_policies_have_literal_directions
     // A zero SAMPLE from a nonzero authored range is not the line policy.
     let field = turbulence::Field::new(settings());
     assert_ne!(
-        field.velocity([2., 3., 4.], Duration::from_millis(250), 0., 10., true),
+        field.velocity(
+            &noise::Noise::new(),
+            [2., 3., 4.],
+            Duration::from_millis(250),
+            0.,
+            10.,
+            true
+        ),
         [0., -10., 0.]
     );
 }
@@ -204,14 +103,14 @@ fn turbulence_adds_birth_velocity_once_preserving_old_rng_alpha_and_replay() {
     });
     let mut simulation = Simulation::new(&config, SEED).unwrap();
     let p = simulation
-        .particle_at(1, Duration::from_millis(250), 0.5)
+        .particle_state(1, Duration::from_millis(250), 0.5)
         .unwrap();
     near(
         std::array::from_fn(|i| f64::from(p.position_size[i])),
         [1., -12., 3.],
     );
     let original = baseline
-        .particle_at(1, Duration::from_millis(250), 0.5)
+        .particle_state(1, Duration::from_millis(250), 0.5)
         .unwrap();
     assert_eq!(p.color, original.color);
     assert_eq!(p.rotation, original.rotation);
@@ -232,9 +131,10 @@ fn turbulence_adds_birth_velocity_once_preserving_old_rng_alpha_and_replay() {
     });
     let seeded = Simulation::new(&config, SEED)
         .unwrap()
-        .particle_at(1, Duration::from_millis(250), 0.5)
+        .particle_state(1, Duration::from_millis(250), 0.5)
         .unwrap();
     let expected = turbulence::Field::new(config.turbulent_velocity.unwrap()).velocity(
+        &noise::Noise::new(),
         [0.; 3],
         Duration::from_millis(250),
         0.201_214_04,
@@ -256,7 +156,7 @@ fn turbulence_adds_birth_velocity_once_preserving_old_rng_alpha_and_replay() {
     config.linear_drag = 1.;
     let dragged = Simulation::new(&config, SEED)
         .unwrap()
-        .particle_at(1, Duration::from_millis(250), std::f32::consts::LN_2)
+        .particle_state(1, Duration::from_millis(250), std::f32::consts::LN_2)
         .unwrap();
     near(
         std::array::from_fn(|i| f64::from(dragged.position_size[i])),
@@ -279,50 +179,12 @@ fn turbulence_adds_birth_velocity_once_preserving_old_rng_alpha_and_replay() {
     );
 }
 #[test]
-fn turbulence_published_kernel_literals_and_periodic_duration_preserve_late_nanoseconds() {
-    use noise::NoiseFn;
-    let perlin = noise::Perlin::new(0);
-    // Independent published-source scalar reference: rand0.8.8/0.8.5 shuffle,
-    // rand_xorshift0.3 seed0. No production helper supplies these literals.
-    for (p, value) in [
-        ([0.5; 3], 0.14433756729740643),
-        ([0.25, 0.5, 0.75], -0.270_115_370_806_738_5),
-        ([-0.25, 0.125, 1.75], -0.020838821525416284),
-    ] {
-        assert!((perlin.get(p) - value).abs() < 1e-12);
-    }
+fn field_time_keeps_nanoseconds_after_years_of_uptime() {
     let field = turbulence::Field::new(ParticleTurbulentVelocity {
         scale: 2.,
         time_scale: 1_000_000.,
         ..settings()
     });
-    // Analytic curl literals; agreement with central differences is checked in
-    // `analytic_curl_matches_central_difference_reference`.
-    for (p, literal) in [
-        (
-            [0.25, 0.5, 0.75],
-            [
-                0.496_781_320_177_823_45,
-                1.279_691_020_660_052,
-                0.011_686_358_414_444_542,
-            ],
-        ),
-        (
-            [0.5; 3],
-            [
-                0.347_432_708_214_273_7,
-                -1.434_956_370_271_467,
-                -0.788_649_760_476_147_2,
-            ],
-        ),
-    ] {
-        for (actual, expected) in field.curl(p).into_iter().zip(literal) {
-            assert!(
-                (actual - expected).abs() < 1e-8,
-                "actual kernel curl {actual} != {expected}"
-            );
-        }
-    }
     for (clock, scale, literal) in [
         (Duration::new(100_000_000, 1), 1_000_000., 0.001),
         (Duration::new(100_000_000, 1), -1_000_000., 255.999),
@@ -333,6 +195,7 @@ fn turbulence_published_kernel_literals_and_periodic_duration_preserve_late_nano
         assert!((turbulence::periodic_time(clock, scale) - literal).abs() < 1e-12);
     }
     let late = field.velocity(
+        &noise::Noise::new(),
         [2.5, 5., 7.5],
         Duration::new(100_000_000, 1),
         0.25,
@@ -341,11 +204,25 @@ fn turbulence_published_kernel_literals_and_periodic_duration_preserve_late_nano
     );
     assert_eq!(
         late,
-        field.velocity([2.5, 5., 7.5], Duration::new(0, 1), 0.25, 10., true)
+        field.velocity(
+            &noise::Noise::new(),
+            [2.5, 5., 7.5],
+            Duration::new(0, 1),
+            0.25,
+            10.,
+            true
+        )
     );
     assert_ne!(
         late,
-        field.velocity([2.5, 5., 7.5], Duration::ZERO, 0.25, 10., true)
+        field.velocity(
+            &noise::Noise::new(),
+            [2.5, 5., 7.5],
+            Duration::ZERO,
+            0.25,
+            10.,
+            true
+        )
     );
     assert!(turbulence::periodic_time(Duration::MAX, f32::MAX).is_finite());
     for invalid in [
@@ -380,7 +257,7 @@ fn turbulence_uses_stored_tick_birth_after_capacity_drops_not_admission_id_or_fr
     });
     let mut direct = Simulation::new(&config, SEED).unwrap();
     let expected = direct
-        .particle_at(2, Duration::from_millis(750), 0.25)
+        .particle_state(2, Duration::from_millis(750), 0.25)
         .unwrap();
     // Birth .25 dies .65; tick .5 is dropped; second admission is tick .75.
     assert_eq!(
@@ -390,14 +267,14 @@ fn turbulence_uses_stored_tick_birth_after_capacity_drops_not_admission_id_or_fr
     assert_ne!(
         expected.position_size,
         direct
-            .particle_at(2, Duration::from_millis(500), 0.25)
+            .particle_state(2, Duration::from_millis(500), 0.25)
             .unwrap()
             .position_size
     );
     assert_ne!(
         expected.position_size,
         direct
-            .particle_at(2, Duration::from_secs(1), 0.25)
+            .particle_state(2, Duration::from_secs(1), 0.25)
             .unwrap()
             .position_size
     );

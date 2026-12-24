@@ -47,14 +47,6 @@ fn rotated(value: vec3<f32>, rotation: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(cy*result.x+sy*result.z,result.y,-sy*result.x+cy*result.z);
 }
 
-// Checked invertible affine birth basis; Cramer's rule retains nonuniform scale/shear.
-fn local_point(model: mat4x4<f32>, point: vec3<f32>) -> vec3<f32> {
-    let value=point-model[3].xyz;
-    let a=model[0].xyz; let b=model[1].xyz; let c=model[2].xyz;
-    let determinant=dot(a,cross(b,c));
-    return vec3<f32>(dot(value,cross(b,c)),dot(value,cross(c,a)),dot(value,cross(a,b)))/determinant;
-}
-
 // A sprite direction in the Y-up scene. Sprite quads are authored Y-up; a
 // trail is built from the velocity, which already lives in the mirrored
 // simulation space the model maps.
@@ -72,18 +64,15 @@ fn vertex(@builtin(vertex_index) vertex_id: u32,
           @location(3) uv_origin_x: vec4<f32>,
           @location(4) uv_y: vec4<f32>,
           @location(5) velocity: vec4<f32>,
-          @location(6) birth_x: vec4<f32>,
-          @location(7) birth_y: vec4<f32>,
-          @location(8) birth_z: vec4<f32>,
-          @location(9) birth_origin: vec4<f32>,
-          @location(10) uv_next: vec4<f32>,
-          @location(11) uv_next_basis: vec4<f32>) -> Output {
+          @location(6) uv_next: vec4<f32>,
+          @location(7) uv_next_basis: vec4<f32>) -> Output {
     var visible_model=params.model;
     var eye=params.eye_local.xyz;
     if params.atlas_format.w != 0u {
-        visible_model=mat4x4<f32>(birth_x,birth_y,birth_z,birth_origin);
-        visible_model[3]=visible_model[3]+vec4<f32>(params.worldspace_camera.xyz,0.0);
-        eye=local_point(visible_model,vec3<f32>(0.0,0.0,1000.0));
+        // Their particles already are in scene axes.
+        visible_model=mat4x4<f32>(vec4<f32>(1.0,0.0,0.0,0.0),vec4<f32>(0.0,1.0,0.0,0.0),
+            vec4<f32>(0.0,0.0,1.0,0.0),vec4<f32>(params.worldspace_camera.xyz,1.0));
+        eye=vec3<f32>(0.0,0.0,1000.0)-params.worldspace_camera.xyz;
     }
     let corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0),

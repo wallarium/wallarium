@@ -10,14 +10,6 @@ pub(super) struct FrameUv {
     pub basis_x: [f32; 2],
     pub basis_y: [f32; 2],
 }
-impl FrameUv {
-    pub(super) const STATIC: Self = Self {
-        page: 0,
-        origin: [0.; 2],
-        basis_x: [1., 0.],
-        basis_y: [0., 1.],
-    };
-}
 /// The selected frame and its successor, each with its own atlas transform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FrameSample {
