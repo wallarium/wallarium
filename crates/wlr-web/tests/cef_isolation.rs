@@ -32,7 +32,7 @@ impl Drop for Directory {
 }
 
 #[test]
-fn validation_rejects_host_paths_symlinks_special_files_and_size() {
+fn validation_rejects_host_paths_symlinks_special_files_and_bad_viewports() {
     let directory = Directory::new();
     fs::write(directory.0.join("index.html"), b"<!doctype html>").expect("write HTML");
     assert!(WebAssets::open(&directory.0, "index.html").is_ok());
@@ -67,7 +67,10 @@ fn validation_rejects_host_paths_symlinks_special_files_and_size() {
     let big = fs::File::create(directory.0.join("large.html")).expect("create sparse file");
     big.set_len(4 * 1024 * 1024 + 1)
         .expect("set sparse file size");
-    assert!(WebAssets::open(&directory.0, "large.html").is_err());
+    assert!(
+        WebAssets::open(&directory.0, "large.html").is_ok(),
+        "size is no reason to refuse: files go out in pieces"
+    );
     assert!(Viewport::new(0, 1).is_err());
     assert!(Viewport::new(u32::MAX, u32::MAX).is_err());
 }
