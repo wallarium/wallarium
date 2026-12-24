@@ -41,21 +41,7 @@ pub enum Reply {
         /// Status right after the commit.
         status: Status,
     },
-    /// Saved audio settings (`set-wallpaper-audio`).
-    WallpaperAudio {
-        /// Revision of the saved intent.
-        revision: u64,
-        /// Whether the change was only stored or also needs to be applied to outputs.
-        applied: WallpaperAudioApplied,
-        /// Enabled outputs displaying this wallpaper, in name order.
-        /// Empty for `stored`.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        outputs: Vec<String>,
-        /// Status right after the commit.
-        status: Status,
-    },
-    /// Property change applied (`set-property`, `select-preset`,
-    /// `reset-properties`, `revert-preview`).
+    /// Values shown or taken back (`preview-properties`, `revert-preview`).
     Property {
         /// How it was applied.
         outcome: PropertyOutcome,
@@ -84,33 +70,12 @@ pub struct WithoutEffect {
     pub kind: ProjectKind,
 }
 
-/// How a saved wallpaper audio change takes effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WallpaperAudioApplied {
-    /// No enabled output displays the wallpaper. The new revision is saved
-    /// with no outputs and no `transaction` events.
-    Stored,
-    /// Each listed output ends in one terminal `transaction` with a revision
-    /// at least as high as the reply's. A `committed` event reports
-    /// `applied: live` for a change between two nonzero volumes or for mute.
-    /// Crossing volume zero, changing sink, analysis or source, restoring
-    /// disabled sound, or recovering from a failed live volume change
-    /// rebuilds the audio while the picture stays and reports
-    /// `applied: first-frame`. An output in recovery reports `failed` with
-    /// `code: recovery-required`; other outputs still apply the change.
-    Transaction,
-}
-
 /// How a property change took effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PropertyOutcome {
     /// Applied live, without restarting the wallpaper.
     Applied,
-    /// Saved; a re-preparation transaction applies it (progress in `status`
-    /// and `transaction` events, like `accepted`).
-    Reprepared,
     /// Preview only: merged into a newer preview of the same target before it
     /// ran; the newer request's reply tells the outcome.
     Superseded,
