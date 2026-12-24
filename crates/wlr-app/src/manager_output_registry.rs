@@ -142,7 +142,7 @@ pub(crate) struct OutputRegistry {
 }
 
 impl OutputRegistry {
-    fn decode(value: serde_json::Value) -> Result<Self> {
+    pub(super) fn decode(value: serde_json::Value) -> Result<Self> {
         let file: File =
             serde_json::from_value(value).context("the saved output registry is malformed")?;
         ensure!(
@@ -168,9 +168,13 @@ impl OutputRegistry {
     /// The registry saved in `store`; empty without one.
     pub(crate) fn load(store: &Store) -> Result<Self> {
         Ok(store
-            .read_current_state(OUTPUTS_FILE, MAX_FILE_BYTES, "version", SCHEMA)?
-            .map(Self::decode)
-            .transpose()?
+            .read_current_state(
+                OUTPUTS_FILE,
+                MAX_FILE_BYTES,
+                "version",
+                SCHEMA,
+                Self::decode,
+            )?
             .unwrap_or_default())
     }
 
@@ -422,7 +426,7 @@ impl super::Server {
                 .take_saved_outputs()
                 .context("the saved output registry is loaded once per intent directory")?;
             match state {
-                VersionedState::Current(value) => (OutputRegistry::decode(value)?, false),
+                VersionedState::Current(registry) => (registry, false),
                 // Keep the clean start authoritative after setting aside a file.
                 VersionedState::SetAside => (OutputRegistry::default(), true),
                 VersionedState::Missing => {

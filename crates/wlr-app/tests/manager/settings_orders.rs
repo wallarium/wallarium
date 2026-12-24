@@ -205,7 +205,15 @@ fn settle(story: &mut Story) -> Vec<String> {
     if saved(story) {
         Vec::new()
     } else {
-        vec![format!("not saved: {:?}", story.state())]
+        let status = crate::manager_runtime::control::initial_snapshot(&story.world.fixture.server);
+        let outputs = status.outputs.iter().map(|output| {
+            let (name, stage) = (&output.name, output.stage);
+            let (recovery, failure) = (&output.recovery, &output.last_failure);
+            format!("{name}: {stage:?}, {recovery:?}, {failure:?}")
+        });
+        let mut wrong = vec![format!("not saved: {:?}", story.state())];
+        wrong.extend(outputs);
+        wrong
     }
 }
 

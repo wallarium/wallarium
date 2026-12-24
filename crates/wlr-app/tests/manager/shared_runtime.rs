@@ -524,7 +524,9 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
         )
     });
 
-    group.stop_member(0, 1).unwrap();
+    group
+        .stop_member(0, 1, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     let status = group
         .send_command(&json!({"command":"status"}))
         .and_then(|()| receive(&mut group.worker.stream, WORKER_COMMAND_BYTES))
@@ -916,7 +918,9 @@ fn shared_runtime_owned_actual_member_detach_preserves_root_and_other_member_con
     let group = fixture.group.as_mut().unwrap();
     let root = group.worker.ticket;
     let sibling = group.members[1].expected.clone();
-    group.stop_member(0, 9).unwrap();
+    group
+        .stop_member(0, 9, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     let _ = receive(&mut fixture.peer, 4096).unwrap();
     let (server, group) = fixture.parts();
     let member = &mut group.members[0];
@@ -1106,8 +1110,12 @@ fn shared_signal_shutdown_observes_member_detach_after_a_bad_line() {
     let group = fixture.group.as_mut().unwrap();
     let root = group.worker.ticket.request;
     let nonce = 9;
-    group.stop_member(0, nonce).unwrap();
-    group.stop_member(1, nonce).unwrap();
+    group
+        .stop_member(0, nonce, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
+    group
+        .stop_member(1, nonce, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     let bound = &group.members[0].expected;
     let withdrawal = wlr_platform::VisualWithdrawalRequest {
         sequence: nonce,
@@ -1149,7 +1157,9 @@ fn shared_signal_shutdown_observes_member_detach_after_a_bad_line() {
     let (server, group) = fixture.parts();
     server.begin_shutdown();
     assert!(server.recovery.signal_shutdown());
-    group.request_stop().unwrap();
+    group
+        .request_stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     for member in &mut group.members {
         member.deadline = Some(Instant::now());
     }
@@ -1178,7 +1188,12 @@ fn shared_runtime_owned_group_stop_preserves_source_receipt_until_group_drains_s
         &json!({"event":"shared-source-retired","request":root.request,"clean":false}),
     )
     .unwrap();
-    fixture.group.as_mut().unwrap().stop().unwrap();
+    fixture
+        .group
+        .as_mut()
+        .unwrap()
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     // stop() never invokes generic retirement drain, which cannot classify this fact.
     assert_eq!(fixture.group.as_ref().unwrap().source_clean, None);
     let _ = fixture.advance();
@@ -1908,7 +1923,9 @@ fn shared_runtime_owned_group_sends_restore_nonblocking_after_success_and_broken
             .unwrap()
             .contains(rustix::fs::OFlags::NONBLOCK)
     );
-    group.stop_member(0, 11).unwrap();
+    group
+        .stop_member(0, 11, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     assert!(
         rustix::fs::fcntl_getfl(&group.worker.stream)
             .unwrap()
@@ -1925,7 +1942,9 @@ fn shared_runtime_owned_group_sends_restore_nonblocking_after_success_and_broken
             .unwrap()
             .contains(rustix::fs::OFlags::NONBLOCK)
     );
-    let second = group.stop_member(1, 12).unwrap_err();
+    let second = group
+        .stop_member(1, 12, crate::manager_runtime::leave::Leave::test())
+        .unwrap_err();
     assert_eq!(
         second.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::BrokenPipe
@@ -2229,10 +2248,11 @@ fn accept_shared_quiesce(fixture: &mut RuntimeFixture) -> Value {
     let shared = Config::parse_shared_v2(&serde_json::to_vec(&desired).unwrap()).unwrap();
     server.shared_desired = Some(shared);
     if server.service_epoch.is_none() {
-        server.service_epoch = Some(
-            super::super::service_recovery::synthetic_bootstrap(&server.store, &directory, 100)
-                .unwrap(),
-        );
+        server.service_epoch = Some(super::super::service_recovery::synthetic_bootstrap(
+            &server.store,
+            &directory,
+            100,
+        ));
     }
     // Running group: dirty boot Store, covered by the epoch like the live path.
     server.persist(None, true).unwrap();
@@ -2306,9 +2326,7 @@ fn shared_execstop_quiesce_clean_group_saves_inactive_store_and_restarts_without
     }
     // The next service start sees a clean Store: ordinary start, no recovery.
     let restart =
-        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 101)
-            .unwrap();
-    assert!(!restart.recovered_previous());
+        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 101);
     assert_eq!(restart.status()["automatic_supported"], true);
 }
 
@@ -2531,9 +2549,7 @@ fn shared_execstop_video_group_keeps_coverage_and_quiesces_clean() {
         assert_eq!(actual[key], saved[key], "{key} preserved");
     }
     let restart =
-        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 101)
-            .unwrap();
-    assert!(!restart.recovered_previous());
+        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 101);
     assert_eq!(restart.status()["automatic_supported"], true);
     // The next start brings the same intent back: the whole group, ordinary.
     assert!(matches!(
@@ -3145,10 +3161,11 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
     // The service epoch exists from the start, as in `serve`: the member
     // commit below already writes a dirty Store under it.
     let server = &mut fixture.base.server;
-    server.service_epoch = Some(
-        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100)
-            .unwrap(),
-    );
+    server.service_epoch = Some(super::super::service_recovery::synthetic_bootstrap(
+        &server.store,
+        &server.directory,
+        100,
+    ));
     fixture.activate_first();
     let output = fixture.group.as_ref().unwrap().owner.output.clone();
     let root = send_clean_root_receipts(&mut fixture);
@@ -3201,9 +3218,7 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
     );
 
     let restart =
-        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 101)
-            .unwrap();
-    assert!(!restart.recovered_previous());
+        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 101);
     assert_eq!(restart.status()["automatic_supported"], true);
     // The next manager restores the clean Store without recovery debt; its
     // group specification (what the start begins per member) carries the
@@ -3224,7 +3239,7 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
     )
     .unwrap();
     next.memory_roots = memory_roots(&fixture.base.root);
-    assert!(!next.unclean_owner);
+    assert!(next.previous.is_none());
     assert!(
         next.nothing_stopped()
             && next
@@ -3268,10 +3283,11 @@ fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
         .entry("C".into())
         .or_default()
         .confirmed = Some(c.clone());
-    server.service_epoch = Some(
-        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100)
-            .unwrap(),
-    );
+    server.service_epoch = Some(super::super::service_recovery::synthetic_bootstrap(
+        &server.store,
+        &server.directory,
+        100,
+    ));
     fixture.activate_first();
     let server = &mut fixture.base.server;
     server
@@ -3325,7 +3341,7 @@ fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
         crate::desktop_id::DesktopId::for_test(1),
     )
     .unwrap();
-    assert!(!next.unclean_owner);
+    assert!(next.previous.is_none());
     assert_eq!(next.desired["C"], c);
     let required = next.recovery_requirement("C").unwrap();
     assert_eq!(required.code, ProblemCode::RestartExhausted);
@@ -5336,10 +5352,11 @@ fn shared_execstop_after_failed_group_with_nothing_owned_is_a_clean_quiesce() {
         "earlier group failure",
     ));
     let directory = server.directory.clone();
-    server.service_epoch = Some(
-        super::super::service_recovery::synthetic_bootstrap(&server.store, &directory, 100)
-            .unwrap(),
-    );
+    server.service_epoch = Some(super::super::service_recovery::synthetic_bootstrap(
+        &server.store,
+        &directory,
+        100,
+    ));
     server.persist(None, server.runtime_active()).unwrap();
     assert!(server.owns_nothing());
     let saved = server
@@ -6483,7 +6500,9 @@ fn group_root_outside_its_scope_is_killed_at_its_stop_deadline() {
     fs::write(scope.join("cgroup.events"), b"populated 1\n").unwrap();
 
     let before = Instant::now();
-    group.stop().unwrap();
+    group
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     let kill_at = kill_deadline(&group.worker);
     assert!(kill_at >= before + WORKER_STOP_GRACE);
     assert!(kill_at <= Instant::now() + WORKER_STOP_GRACE);
@@ -6537,7 +6556,9 @@ fn overdue_group_root_kill_leaves_member_receipts_to_the_group() {
     let mut group = fixture.group.take().unwrap();
     let ticket = group.worker.ticket;
     let nonce = 9;
-    group.stop_member(0, nonce).unwrap();
+    group
+        .stop_member(0, nonce, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     assert_eq!(group.members[0].stage, MemberStage::Detaching);
     let bound = &group.members[0].expected;
     let withdrawal = wlr_platform::VisualWithdrawalRequest {
@@ -6562,7 +6583,9 @@ fn overdue_group_root_kill_leaves_member_receipts_to_the_group() {
     server
         .recovery
         .test_hold_browser_generation(&group.owner.output, ticket, &parent);
-    group.stop().unwrap();
+    group
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     fixture
         .peer
         .write_all(format!("{stop_target}\n{detached}\n").as_bytes())
@@ -6596,7 +6619,9 @@ fn group_root_in_its_scope_stops_only_through_its_scope() {
         .test_hold_removable_generation(&group.owner.output, ticket, &parent);
     assert!(server.recovery.fenced(ticket));
     fs::write(scope.join("cgroup.events"), b"populated 1\n").unwrap();
-    group.stop().unwrap();
+    group
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     expire_kill_deadline(&mut group.worker);
     server.groups.insert("desk".into(), group);
 

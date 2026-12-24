@@ -384,44 +384,118 @@ fn controller_shutdown_does_not_depend_on_the_socket_path_remaining_present() {
     fixture.stop_controller();
 }
 
-// The old refusal left out the reboot option and the absolute Store path.
+/// A Store of a manager that was killed while its wallpapers ran.
+fn unclean_store(fixture: &Fixture) {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.state())
+        .unwrap();
+    let project =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
+    let config = serde_json::json!({"version":11,"assignments":[
+        {"output":"eDP-1","project":project}]});
+    let state = serde_json::json!({"version":6,"revision":7,"confirmed":config,"desired":config,
+        "previous_confirmed":{"version":11,"assignments":[]},
+        "enabled":["eDP-1"],"runtime_active":true,"failures":{}});
+    write_private(
+        &fixture.state().join("manager.json"),
+        &serde_json::to_vec(&state).unwrap(),
+    );
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The processes of a killed manager are gone: the next one starts, with no
+/// word from the service manager and nothing asked of the user.
 #[test]
-fn interrupted_owner_state_refuses_startup_without_service_authority_or_saved_pids() {
-    // An unclean Store (runtime_active) is recovered only under the supported
-    // systemd service authority (manager_service_epoch::bootstrap). A plain
-    // `manager serve` must refuse before any endpoint exists, keep the Store
-    // bytes and never adopt or signal the saved diagnostic PID.
+fn a_start_after_a_killed_manager_needs_no_help() {
     let mut fixture = Fixture::new();
-    serve_with_settings(&mut fixture);
-    retired(&fixture);
+    unclean_store(&fixture);
+    fixture.serve();
+    let status = fixture.status();
+    assert_eq!(status["previous_owner_unconfirmed"], false);
+    assert_eq!(status["outputs"][0]["enabled"], true);
+    // Killed again and again, it starts again and again.
+    for _ in 0..2 {
+        let mut child = fixture.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fixture.serve();
+        assert_eq!(fixture.status()["previous_owner_unconfirmed"], false);
+    }
     fixture.stop_controller();
-    let path = fixture.state().join("manager.json");
-    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["runtime_active"] = true.into();
-    state["saved_pid_is_diagnostic_only"] = std::process::id().into();
-    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let before = fs::read(&path).unwrap();
-    // Of the clean run before; the refused one must not write its own.
-    let epoch = fixture.state().join("service-epoch.json");
-    let _ = fs::remove_file(&epoch);
-    let output = fixture.command("serve", &[]);
-    assert!(!output.status.success(), "{output:?}");
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "a refusal that can change is restartable"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+}
+
+/// A display process of the killed manager still holds the screen. The
+/// service runs and says what it waits for; the wait ends with the process.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_beside_a_living_display_process_waits_for_its_end() {
+    let mut fixture = Fixture::new();
+    unclean_store(&fixture);
+    let (input, lifeline) = std::io::pipe().unwrap();
+    let mut display = Command::new("sh")
+        .args(["-c", "read -r line", "manager", "worker", "--connect"])
+        .arg(fixture.state().join("w-0011.sock"))
+        .stdin(Stdio::from(input))
+        .spawn()
+        .unwrap();
+    fixture.serve();
+    let status = fixture.status();
+    assert_eq!(status["previous_owner_unconfirmed"], true);
+    let recovery = &status["outputs"][0]["recovery"];
+    assert_eq!(recovery["code"], "previous-manager-unconfirmed");
     assert!(
-        stderr.contains("unclean Store requires supported current-service authority"),
-        "{stderr}"
+        recovery["message"]
+            .as_str()
+            .unwrap()
+            .contains(&display.id().to_string()),
+        "{recovery}"
     );
-    assert!(stderr.contains("reboot"), "{stderr}");
-    assert!(path.is_absolute());
-    assert!(stderr.contains(path.to_string_lossy().as_ref()), "{stderr}");
-    assert_eq!(fs::read(&path).unwrap(), before);
-    assert!(!fixture.state().join("manager.sock").exists());
-    assert!(!epoch.exists());
+    drop(lifeline);
+    display.wait().unwrap();
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    while fixture.status()["previous_owner_unconfirmed"] != false {
+        assert!(Instant::now() < deadline, "the wait did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fixture.status()["outputs"][0]["recovery"]["code"] != "previous-manager-unconfirmed");
+    fixture.stop_controller();
+}
+
+/// No file of the state directory keeps the service from starting, whatever
+/// is in it.
+#[test]
+fn a_damaged_state_file_is_set_aside_and_the_service_starts() {
+    for (name, version) in [
+        ("manager.json", r#"{"version":6}"#),
+        ("desktop-policy.json", r#"{"version":2,"mode":7}"#),
+        ("outputs.json", r#"{"version":1,"outputs":3}"#),
+        ("topology-refusals.json", r#"{"version":1,"refused":3}"#),
+    ] {
+        for bytes in ["", "{", "\0\0\0\0", version] {
+            let mut fixture = Fixture::new();
+            unclean_store(&fixture);
+            let path = fixture.state().join(name);
+            write_private(&path, bytes.as_bytes());
+            fixture.serve();
+            assert_eq!(
+                fixture.status()["previous_owner_unconfirmed"],
+                false,
+                "{name}: {bytes:?}"
+            );
+            fixture.stop_controller();
+        }
+        // Lost altogether.
+        let mut fixture = Fixture::new();
+        unclean_store(&fixture);
+        let _ = fs::remove_file(fixture.state().join(name));
+        fixture.serve();
+        fixture.stop_controller();
+    }
 }
 
 #[test]
@@ -697,9 +771,7 @@ fn stop_survives_a_restart_and_a_reboot_and_start_survives_a_reboot() {
     serve_with_settings(&mut fixture);
     retired(&fixture);
     protocol_stop(&fixture, "CPU-1");
-    // Same boot, manager restarted: it restores the stop by itself. (A crash
-    // leaves a dirty Store whose recovery needs an attested user service;
-    // that decision is `recovered_restore_starts_an_independent_enabled_subset`.)
+    // Same boot, manager restarted: it restores the stop by itself.
     fixture.stop_controller();
     fixture.serve();
     assert_enabled(&fixture, "CPU-1", false);

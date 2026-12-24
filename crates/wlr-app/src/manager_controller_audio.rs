@@ -1258,16 +1258,16 @@ impl Server {
         }
         if let Some(worker) = self.candidates.get_mut(name) {
             worker.error.get_or_insert_with(|| reason.clone());
-            let _ = stop_worker(worker);
+            let _ = stop_worker(worker, Leave::failed(&reason));
         }
         if let Some(worker) = self.active.get_mut(name) {
             worker.error.get_or_insert_with(|| reason.clone());
             let _ = if withdrawing {
                 // Let the active poll observe the old worker's receipts with
                 // the failed slot back in place.
-                request_worker_stop(worker, Ok(()))
+                request_worker_stop(worker, Leave::failed(&reason), Ok(()))
             } else {
-                stop_worker(worker)
+                stop_worker(worker, Leave::failed(&reason))
             };
         }
         Ok(false)
@@ -1324,7 +1324,7 @@ impl Server {
         // as such once the transition is done.
         if let Some(worker) = self.candidates.get_mut(name) {
             worker.error = Some(reason.to_owned());
-            let _ = stop_worker(worker);
+            let _ = stop_worker(worker, Leave::failed(reason));
         }
         self.state.cancel(name);
         let mut refused = self.state.failed(
@@ -1381,7 +1381,7 @@ impl Server {
             );
             // A candidate already retiring (or gone) is only refused once.
             if self.group_candidates.contains_key(id) {
-                self.abort_group_candidate(id, &reason)?;
+                self.abort_group_candidate(id, Leave::failed(&reason), &reason)?;
             }
         } else {
             // The slot cancels its candidate before the manager refuses the change.
@@ -1620,7 +1620,8 @@ impl Server {
                         slot.phase = Phase::RetiringOld;
                         // The hosted-audio handoff has ended: the old process
                         // parks or stops now, never before its sound moved.
-                        if self.leave_output(name)
+                        let shown = self.candidates.get(name).and_then(Shown::by);
+                        if shown.is_some_and(|shown| self.leave_output(name, shown))
                             && let Some(candidate) = self.candidates.get_mut(name)
                         {
                             candidate.deadline = candidate
@@ -1752,7 +1753,7 @@ impl Server {
                 }
                 ensure!(old.is_some(), "{reason}");
                 candidate.error = Some(reason.into());
-                let _ = stop_worker(candidate);
+                let _ = stop_worker(candidate, Leave::failed(reason));
                 self.state.cancel(name);
                 self.state.failed(
                     name,
@@ -2238,7 +2239,8 @@ impl Server {
                     && old.ticket == ticket
                     && old.stage != Stage::Retiring
                 {
-                    let _ = stop_worker(old);
+                    let cut = "its picture was withdrawn for a sound handoff that failed";
+                    let _ = stop_worker(old, Leave::failed(cut));
                 }
             } else {
                 slot.handover_pending |= slot.handover_old_visual.is_some();

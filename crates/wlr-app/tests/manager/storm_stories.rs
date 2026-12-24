@@ -118,6 +118,8 @@ struct Story {
     /// A Shared process refuses its wallpaper before it opens a monitor.
     early_refusals: bool,
     shared: SharedHealth,
+    /// The memory does not hold two processes at once.
+    scarce: bool,
     /// What the heavy wallpaper runs out of.
     shortage: Shortage,
     acts: Vec<(Act, Pause)>,
@@ -129,10 +131,15 @@ impl fmt::Display for Story {
         writeln!(
             f,
             "monitors {monitors}; a process speaks after {} passes and exits {} passes after its goodbye; \
-             the heavy wallpaper {}{}{}",
+             the heavy wallpaper {}{}{}{}",
             self.start_up,
             self.lingers,
             self.shortage,
+            if self.scarce {
+                "; the memory holds one process, not two"
+            } else {
+                ""
+            },
             if self.early_refusals {
                 "; a shared one refuses before it opens a monitor"
             } else {
@@ -308,6 +315,8 @@ impl Story {
                 1 => SharedHealth::Late,
                 _ => SharedHealth::Shows,
             },
+            // By dice of its own: the acts of a seed stay the same.
+            scarce: Dice((seed + 1).wrapping_mul(0xd1b5_4a32_d192_ed03)).roll(6) == 0,
             shortage: dice.shortage(),
             acts: Vec::new(),
         };
@@ -387,6 +396,8 @@ struct Choice {
     revision: u64,
     /// The monitor was to show something before it.
     was_on: bool,
+    /// The picture was there already, or how many had come to all monitors.
+    came_after: Option<usize>,
 }
 
 /// What a person wants of one monitor.
@@ -408,9 +419,6 @@ struct Person {
     /// Accepted commands to show something, by monitor and revision.
     asked: Vec<(&'static str, u64)>,
     display_lost: bool,
-    /// A process ran out of something: the manager may give up a wallpaper
-    /// that shows well.
-    ran_out: bool,
     /// Monitors where the manager had given up before the frame rate was
     /// edited: the edit asks for no other try.
     given_up: Vec<String>,
@@ -425,6 +433,9 @@ impl Person {
         world.sick_groups = story.shared == SharedHealth::Refuses;
         world.late_groups = story.shared == SharedHealth::Late;
         world.shortage = story.shortage;
+        if story.scarce {
+            world.run_short();
+        }
         let monitors = &OUTPUTS[..story.monitors];
         let wishes = monitors
             .iter()
@@ -436,7 +447,6 @@ impl Person {
             wishes,
             asked: Vec::new(),
             display_lost: false,
-            ran_out: false,
             given_up: Vec::new(),
         };
         person.report_monitors();
@@ -483,16 +493,18 @@ impl Person {
             Wallpaper::Heavy => &self.world.heavy,
         }
         .clone();
+        let came_after = self.came_after(on, |_| assignment.project.clone());
         let result = self.world.assign(&assignment, on);
         let Some(revision) = self.accepted(result) else {
             return;
         };
-        for name in on {
+        for (name, came_after) in on.iter().zip(came_after) {
             let wish = self.wishes.get_mut(name).unwrap();
             wish.choices.push(Choice {
                 project: assignment.project.clone(),
                 revision,
                 was_on: wish.on,
+                came_after,
             });
             wish.on = true;
             wish.recovered = false;
@@ -529,6 +541,7 @@ impl Person {
         }
         let chosen = |name: &str| self.world.fixture.server.desired[name].project.clone();
         let projects: Vec<_> = on.iter().map(|name| chosen(name)).collect();
+        let came_after = self.came_after(&on, chosen);
         let result = self.world.edit(&on, |assignment| match edit {
             Edit::FrameRate => assignment.fps = if assignment.fps == 24 { 30 } else { 24 },
             Edit::Fit => {
@@ -542,12 +555,13 @@ impl Person {
         let Some(revision) = self.accepted(result) else {
             return;
         };
-        for (name, project) in on.into_iter().zip(projects) {
+        for ((name, project), came_after) in on.into_iter().zip(projects).zip(came_after) {
             let wish = self.wishes.get_mut(name).unwrap();
             wish.choices.push(Choice {
                 project,
                 revision,
                 was_on: wish.on,
+                came_after,
             });
             wish.on = true;
             wish.recovered = false;
@@ -706,7 +720,6 @@ impl Person {
         match death {
             Death::Killed => self.world.end(pid, rustix::process::Signal::KILL),
             Death::RunsOut(shortage) => {
-                self.ran_out = true;
                 self.world.run_out(pid, shortage);
             }
             Death::Quits => self.world.end(pid, rustix::process::Signal::TERM),
@@ -716,7 +729,9 @@ impl Person {
             }
             Death::HangsUp => {
                 let (silent, _) = UnixStream::pair().unwrap();
-                self.world.processes.get_mut(&pid).unwrap().peer = silent;
+                let process = self.world.processes.get_mut(&pid).unwrap();
+                process.peer = silent;
+                process.hung_up = true;
                 self.world.step();
                 self.world.end(pid, rustix::process::Signal::KILL);
             }
@@ -725,6 +740,7 @@ impl Person {
 
     /// Lets the desktop run, and sees every picture that comes.
     fn pause(&mut self, pause: Pause, what: &str) {
+        self.complaints(what);
         let launches = self.world.launches;
         match pause {
             Pause::Passes(passes) => {
@@ -755,12 +771,67 @@ impl Person {
             );
         }
         self.see();
+        self.complaints(what);
+    }
+
+    /// What a person saw in passing.
+    fn complaints(&self, what: &str) {
+        let World {
+            denied, unshown, ..
+        } = &self.world;
+        assert!(denied.is_empty(), "{what}a command is denied: {denied:?}");
+        assert!(unshown.is_empty(), "{what}{unshown:?}");
+    }
+
+    /// Monitors that lost their picture on the way, and for how long. Asked at
+    /// the end: by then each is back or never comes.
+    fn darkness(&self, what: &str) {
+        let darkened = self.world.darkened.iter();
+        let darkened: Vec<_> = darkened.map(ToString::to_string).collect();
+        assert!(
+            darkened.is_empty(),
+            "{what}went dark: {}",
+            darkened.join("; ")
+        );
+    }
+
+    /// [`Choice::came_after`] for each of `on`, before the command is given.
+    fn came_after(&self, on: &[&str], project: impl Fn(&str) -> PathBuf) -> Vec<Option<usize>> {
+        let there = |name: &&str| {
+            let project = project(name);
+            let picture = self.world.picture(name).map(|(_, project)| project);
+            // The manager has not seen yet that this one is gone.
+            let mut gone = self.world.just_gone.iter();
+            let there =
+                picture == Some(&project) || gone.any(|(on, last)| on == name && *last == project);
+            (!there).then_some(self.world.presented.len())
+        };
+        on.iter().map(there).collect()
     }
 
     /// A choice that came to show is what a refusal goes back to.
     fn see(&mut self) {
         let mut wishes = std::mem::take(&mut self.wishes);
         for (name, wish) in &mut wishes {
+            for choice in &wish.choices {
+                let committed = self.world.fixture.server.events.iter().any(|event| {
+                    matches!(event, Event::Transaction {
+                        output,
+                        phase: TransactionPhase::Committed,
+                        revision,
+                        ..
+                    } if output == name && *revision == choice.revision)
+                });
+                let came = choice.came_after.is_none_or(|before| {
+                    let mut later = self.world.presented[before..].iter();
+                    later.any(|(on, project)| on == name && *project == choice.project)
+                });
+                if committed && !came {
+                    let revision = choice.revision;
+                    let what = format!("{name}: change {revision} is said to show and never did");
+                    self.world.unshown.push(what);
+                }
+            }
             let shown = |choice: &Choice| {
                 matches!(
                     self.end_of(name, choice.revision),
@@ -859,7 +930,7 @@ impl Person {
                 at_last,
                 showable,
                 refused,
-                ran_out: self.ran_out,
+                ran_out: self.world.ran_out,
             };
             if let Err(wrong) = judge(wish, &output, picture, scene) {
                 let when = if at_last { "at last" } else { "at rest" };
@@ -875,9 +946,10 @@ impl Person {
 
     /// Whatever happened, a person can set it right: nothing is broken any
     /// more, one wallpaper goes to every monitor, and `recover` to those that
-    /// ask for it. All show it, from one process if it never refused.
+    /// ask for it. All show it, from one process if it never refused and there
+    /// is memory for it beside the pictures.
     fn set_right(&mut self, what: &str) {
-        let shares = !self.world.sick_groups && !self.world.late_groups;
+        let shares = !self.world.sick_groups && !self.world.late_groups && !self.world.scarce;
         self.world.sick_groups = false;
         self.world.late_groups = false;
         self.act(&Act::LeftoversEnd);
@@ -1068,6 +1140,7 @@ fn live_through(story: &Story) {
     person.act(&Act::DisplayBack);
     person.pause(Pause::Minutes(4), &what);
     person.launches_end(&what);
+    person.darkness(&what);
     person.look(true, &what);
     person.answers(&what);
     person.set_right(&what);
@@ -1082,6 +1155,18 @@ fn complaint(story: &Story) -> Option<String> {
     })
 }
 
+/// What a complaint is about: its last line without the monitors and numbers.
+fn kind(said: &str) -> String {
+    let last = said.trim_end().lines().last().unwrap_or_default();
+    let about = last.split([')', '{']).next().unwrap_or_default();
+    let words = about.split_whitespace();
+    let named = |word: &&str| {
+        let word = word.trim_matches(|sign: char| !sign.is_alphanumeric());
+        !OUTPUTS.contains(&word) && !word.starts_with("project-") && word.parse::<u64>().is_err()
+    };
+    words.filter(named).collect::<Vec<_>>().join(" ")
+}
+
 /// The same complaint from fewer acts, for whoever has to understand it.
 fn shorten(mut story: Story) -> (Story, String) {
     let mut said = complaint(&story).expect("a story that goes wrong");
@@ -1089,7 +1174,8 @@ fn shorten(mut story: Story) -> (Story, String) {
     while index < story.acts.len() {
         let mut shorter = story.clone();
         shorter.acts.remove(index);
-        if let Some(complaint) = complaint(&shorter) {
+        let shorter_said = complaint(&shorter).filter(|other| kind(other) == kind(&said));
+        if let Some(complaint) = shorter_said {
             (story, said) = (shorter, complaint);
         } else {
             index += 1;
@@ -1120,6 +1206,7 @@ fn story(monitors: usize, acts: Vec<(Act, Pause)>) -> Story {
         lingers: 0,
         early_refusals: false,
         shared: SharedHealth::Shows,
+        scarce: false,
         shortage: Shortage::Memory,
         acts,
     }
@@ -1329,6 +1416,191 @@ fn a_change_during_the_handoff_of_a_shared_process_is_shown_or_refused() {
                 (first(&["B"]), Pause::Rest),
             ],
         ));
+    }
+}
+
+/// A choice, and a process that dies some passes into the change.
+fn choose_and(
+    wallpaper: Wallpaper,
+    on: &[&'static str],
+    victim: Victim,
+    death: Death,
+    after: usize,
+) -> Act {
+    Act::Choose {
+        wallpaper,
+        on: on.to_vec(),
+        dies: Some((victim, death, after)),
+    }
+}
+
+/// Known defect, as every one below that expects `went dark`: the manager takes
+/// a picture off a monitor before another one is there.
+///
+/// The old process dies when the new one shows already.
+#[test]
+fn a_new_picture_survives_the_death_of_the_old_process() {
+    let shown = Victim::Shown("B");
+    let change = choose_and(Wallpaper::Second, &["B"], shown, Death::Killed, 4);
+    let mut told = story(
+        2,
+        vec![
+            (choose(Wallpaper::First, &["B"]), Pause::Rest),
+            (change, Pause::Passes(3)),
+        ],
+    );
+    told.start_up = 2;
+    live_through(&told);
+}
+
+/// B has its first frame when A gets the same wallpaper.
+#[test]
+fn a_first_frame_stays_until_a_shared_process_shows() {
+    let mut told = story(
+        2,
+        vec![
+            (choose(Wallpaper::Second, &["B"]), Pause::Passes(3)),
+            (choose(Wallpaper::Second, &["A"]), Pause::Passes(15)),
+        ],
+    );
+    told.start_up = 2;
+    live_through(&told);
+}
+
+/// The new shared process shows on B when the frame rate of C is edited.
+#[test]
+fn an_edit_of_a_neighbour_keeps_a_new_picture() {
+    let shown = Victim::Shown("C");
+    let first = choose_and(Wallpaper::Second, &["A", "C"], shown, Death::Killed, 1);
+    let mut told = story(
+        3,
+        vec![
+            (first, Pause::Passes(14)),
+            (choose(Wallpaper::First, &OUTPUTS), Pause::Passes(6)),
+            (Act::Edit(Edit::FrameRate, vec!["C"]), Pause::Passes(3)),
+        ],
+    );
+    told.start_up = 4;
+    live_through(&told);
+}
+
+/// The compositor was away. A and B show again, and A gets a broken wallpaper.
+#[test]
+fn a_broken_choice_of_a_neighbour_keeps_the_picture_after_the_compositor_was_away() {
+    let mut told = story(
+        2,
+        vec![
+            (choose(Wallpaper::First, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Rest),
+            (Act::DisplayLost { silent: false }, Pause::Rest),
+            (choose(Wallpaper::First, &["A", "B"]), Pause::Passes(13)),
+            (choose(Wallpaper::Broken, &["A"]), Pause::Passes(15)),
+        ],
+    );
+    told.lingers = 5;
+    told.early_refusals = true;
+    live_through(&told);
+}
+
+/// C shows what A gets now, and the process for both is killed.
+#[test]
+fn a_merge_that_dies_keeps_the_picture() {
+    let merge = choose_and(
+        Wallpaper::First,
+        &["A", "C"],
+        Victim::Newest,
+        Death::Killed,
+        1,
+    );
+    live_through(&story(
+        3,
+        vec![
+            (choose(Wallpaper::First, &["C"]), Pause::Rest),
+            (merge, Pause::Passes(1)),
+        ],
+    ));
+}
+
+/// A and B share a process, and the one for another volume is killed.
+#[test]
+fn a_change_of_the_volume_that_dies_keeps_the_picture() {
+    live_through(&story(
+        2,
+        vec![
+            (choose(Wallpaper::Second, &["A", "B"]), Pause::Rest),
+            (Act::Volume("B", 36), Pause::Passes(3)),
+            (Act::StartAndDies(vec!["A", "B"], 0), Pause::Passes(5)),
+        ],
+    ));
+}
+
+/// The new process of one monitor hangs up before it shows anything.
+#[test]
+fn a_new_process_that_hangs_up_keeps_the_old_picture() {
+    let change = choose_and(Wallpaper::First, &["C"], Victim::Newest, Death::HangsUp, 3);
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::Second, &["C"]), Pause::Rest),
+            (change, Pause::Passes(10)),
+        ],
+    );
+    told.start_up = 2;
+    told.lingers = 5;
+    live_through(&told);
+}
+
+/// The process for all three is never ready, and that of B dies meanwhile.
+#[test]
+fn a_shared_process_that_is_late_keeps_the_old_picture() {
+    let merge = choose_and(
+        Wallpaper::First,
+        &OUTPUTS,
+        Victim::Shown("B"),
+        Death::RunsOut(Shortage::Device),
+        2,
+    );
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::Second, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["C"]), Pause::Rest),
+            (merge, Pause::Minutes(1)),
+        ],
+    );
+    told.start_up = 1;
+    told.shared = SharedHealth::Late;
+    live_through(&told);
+}
+
+/// What changes no picture of a healthy desktop starts no process: the same
+/// wallpaper again, `start`, `recover` and the frame rate.
+#[test]
+fn a_healthy_wallpaper_is_not_restarted() {
+    for on in [&["A"][..], &["A", "B"]] {
+        let acts = [
+            choose(Wallpaper::First, on),
+            Act::Start(on.to_vec()),
+            Act::Recover(on.to_vec()),
+            Act::Edit(Edit::FrameRate, on.to_vec()),
+        ];
+        for act in acts {
+            if matches!(act, Act::Edit(..)) && on.len() == 1 {
+                // Only a shared process takes another frame rate as it runs.
+                continue;
+            }
+            let told = story(2, Vec::new());
+            let what = format!("{told}{act} on {on:?} ");
+            let mut person = Person::new(&told);
+            person.choose(Wallpaper::First, on);
+            person.pause(Pause::Rest, &what);
+            let launches = person.world.launches;
+            person.act(&act);
+            person.pause(Pause::Minutes(1), &what);
+            assert_eq!(person.world.launches, launches, "{what}starts a process");
+            person.look(true, &what);
+        }
     }
 }
 

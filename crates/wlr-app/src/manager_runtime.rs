@@ -107,6 +107,10 @@ mod owned_scope;
 #[path = "manager_doubt.rs"]
 mod doubt;
 
+#[path = "manager_leave.rs"]
+mod leave;
+use leave::{Leave, Shown};
+
 #[path = "manager_attempt.rs"]
 mod attempt;
 
@@ -136,6 +140,9 @@ mod power_supply;
     allow(dead_code, reason = "the logind D-Bus client is Linux-only")
 )]
 mod session_lock;
+
+#[path = "manager_previous.rs"]
+mod previous;
 
 #[path = "manager_service_recovery.rs"]
 mod service_recovery;
@@ -1892,7 +1899,6 @@ struct Worker {
     /// The candidate's exhaustion is already in the output failure record.
     exhaustion_recorded: std::cell::Cell<bool>,
     // Failure of the previous worker that this handoff was waiting on.
-    handoff_exhaustion: Option<String>,
     compositor_lost: bool,
     /// What ended the process was the graphics device.
     gpu_end: Option<GpuEnd>,
@@ -2118,8 +2124,10 @@ impl Worker {
             self.output,
             self.owned.id()
         ));
-        self.stop = WorkerStop::NotRequested;
-        let _ = request_worker_stop(self, Ok(()));
+        if let Some(leave) = Leave::already(self) {
+            self.stop = WorkerStop::NotRequested;
+            let _ = request_worker_stop(self, leave, Ok(()));
+        }
     }
 
     /// Arms the stop deadline of a live root: at `stop_by` it is killed,
@@ -2254,16 +2262,15 @@ impl Worker {
     }
 
     fn failure<'a>(&'a self, code: ProblemCode, reason: &'a str) -> (ProblemCode, Cow<'a, str>) {
-        match (self.exhausted, self.handoff_exhaustion.as_deref()) {
-            (Some(limit), _) => (
+        match self.exhausted {
+            Some(limit) => (
                 ProblemCode::ResourceExhausted,
                 Cow::Owned(format!("{} limit reached; {reason}", limit.name())),
             ),
-            (None, Some(diagnostic)) => (ProblemCode::ResourceExhausted, Cow::Borrowed(diagnostic)),
-            (None, None) if self.gpu_end == Some(GpuEnd::OutOfMemory) => {
+            None if self.gpu_end == Some(GpuEnd::OutOfMemory) => {
                 (ProblemCode::GpuOutOfMemory, Cow::Borrowed(reason))
             }
-            (None, None) => (code, Cow::Borrowed(reason)),
+            None => (code, Cow::Borrowed(reason)),
         }
     }
 
@@ -2558,6 +2565,12 @@ impl Worker {
         Ok(())
     }
 
+    /// It was told to show: its frame can be up before the word of it comes.
+    fn may_have_a_frame(&self) -> bool {
+        self.stage == Stage::Prepared
+            && self.activated == Some((self.ticket.request, self.sequence))
+    }
+
     fn activate_once(&mut self) -> Result<()> {
         // A reused worker gets a new ticket and restarts its sequences.
         let key = (self.ticket.request, self.sequence);
@@ -2763,7 +2776,9 @@ struct Server {
     test_counts: latency::TestCounts,
     #[cfg(test)]
     test_shared_planning: bool,
-    unclean_owner: bool,
+    /// Processes of an earlier manager may still run: nothing is launched
+    /// until they have ended.
+    previous: Option<previous::Previous>,
     /// Doubts about processes of the previous service, by output. They have no
     /// generation here: its census of processes or an accepted command answers
     /// them.
@@ -3024,8 +3039,7 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
     }
     store.prepare_boot_store()?;
     // A new boot starts with an empty boot Store: seed it from the saved
-    // intent before the service epoch binds to it, so it is restored like a
-    // Store of this boot (decision `manager/intent-stored-outside-boot-store`).
+    // intent, so it is restored like a Store of this boot (decision `manager/intent-stored-outside-boot-store`).
     let intent = match intent {
         Some(intent_dir) => {
             let intent = intent::IntentStore::open(intent_dir)?;
@@ -3035,9 +3049,9 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
         None => None,
     };
     let recovery = owned_scope::Recovery::probe_fence();
-    // Before listener, helper handshakes or any backend admission. The same
-    // writer lock remains held through recovery and the entire new manager.
-    let service_epoch = service_recovery::bootstrap(&store, directory)?;
+    let (service_epoch, scope) = service_recovery::bootstrap(&store, directory);
+    // The writer lock says that no other manager runs on this Store.
+    let previous = previous::Previous::new(directory, scope);
     let socket = listener(&path)?;
     let accept_wake = socket.try_clone()?;
     let mut stop = wlr_platform::StopToken::default();
@@ -3071,7 +3085,7 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
         server.installation.shader_worker().map(Path::to_owned),
     );
     eprintln!("{}", server.installation.summary());
-    server.enter_service(service_epoch, recovery);
+    server.enter_service(service_epoch, recovery, previous);
     // Everything `status` reports is set before the Hub's first snapshot:
     // `status` is answered from it outside the queue, so state set later would
     // change the status without any request (decision `power/desktop-policy-before-first-snapshot`).
@@ -3090,24 +3104,17 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
     // The manager starts what the user left enabled itself; no external
     // apply is needed (decision `manager/serve-starts-saved-intent`). A refusal stays visible in status and
     // does not stop the manager.
-    if let Err(error) = server.restore_intent(&stop) {
-        eprintln!("manager: start-up restore failed: {error:#}");
-        server.last_error = Some(crate::manager::problem(
-            wlr_control::protocol::ProblemCode::RestoreFailed,
-            &bounded(&error),
-        ));
-    }
-    server.intent_restored = true;
-    // What the restore has started stays where the file asks for the same.
+    // The settings are known before: a stop is taken while the service waits for the
+    // processes of the previous manager.
     if let Some(path) = settings {
         let copy = intent_directory.map(|directory| directory.join(settings::COPY));
         let home = wlr_host_env::user_dirs::home(wlr_host_env::user_dirs::Os::CURRENT, &|name| {
             std::env::var_os(name)
         });
         server.follow_settings(settings::Desk::new(path, copy, home)?)?;
-        if let Err(error) = server.begin_with_settings(&stop) {
-            eprintln!("manager: the settings do not act yet: {error:#}");
-        }
+    }
+    if server.previous.is_none() {
+        server.start_saved(&stop);
     }
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
     let front = std::sync::Arc::new(control::Front::new(
@@ -3689,7 +3696,7 @@ impl Server {
     }
 
     fn keep_unclean_store(&mut self, error: Result<()>) -> Result<()> {
-        if self.quiesce.is_some() || self.uncertain || self.unclean_owner {
+        if self.quiesce.is_some() || self.uncertain {
             return error;
         }
         // A failed generation without a scope may have gone away without an
@@ -3731,6 +3738,16 @@ impl Server {
             )
         {
             if worker.exit.is_none() {
+                // The only trace of why it did not stop in time.
+                journal(&format!(
+                    "manager output {}: killing process {} (request {}, stage {:?}, stop request: {:?}), which did: {}",
+                    worker.output,
+                    worker.owned.id(),
+                    worker.ticket.request,
+                    worker.stage,
+                    worker.stop_error,
+                    crate::service_supervisor::thread_activity(worker.owned.id()),
+                ));
                 result = crate::web::finish(result, worker.owned.force_kill());
             }
         }
@@ -3826,18 +3843,6 @@ impl Server {
                 stops.push((name, crate::config::saved_failure(required)?));
             }
         }
-        if unclean {
-            for name in state.outputs.keys() {
-                previous_doubts.insert(
-                    name.clone(),
-                    doubt::Doubt::new(
-                        ProblemCode::PreviousManagerUnconfirmed,
-                        "previous manager cleanup is unconfirmed; saved PIDs are not signalling authority",
-                    )
-                    .needed_by(name),
-                );
-            }
-        }
         let mut desktop = desktop_policy::Policy::default();
         desktop.set_manager(manager_power)?;
         let engine = crate::process_supervisor::open_own_executable()?;
@@ -3901,7 +3906,7 @@ impl Server {
             test_counts: latency::TestCounts::default(),
             #[cfg(test)]
             test_shared_planning: false,
-            unclean_owner: unclean,
+            previous: None,
             previous_doubts,
             uncertain: false,
             store_owed: false,
@@ -3945,39 +3950,74 @@ impl Server {
 
     /// Takes the service over: its epoch and generation fence, then the
     /// answer to what the previous manager left in doubt.
-    fn enter_service(&mut self, epoch: service_recovery::Epoch, recovery: owned_scope::Recovery) {
+    fn enter_service(
+        &mut self,
+        epoch: service_recovery::Epoch,
+        recovery: owned_scope::Recovery,
+        previous: previous::Previous,
+    ) {
         self.service_epoch = Some(epoch);
         self.recovery = recovery;
-        self.settle_previous_cleanup();
+        self.previous = Some(previous);
+        if self.previous_gone(Instant::now()) && self.saved_runtime_active {
+            eprintln!(
+                "manager: the previous manager did not stop cleanly; none of its processes is left, starting from the saved state"
+            );
+        }
     }
 
-    /// The previous manager marked its Store clean, and the start-up census
-    /// found nothing in the service older than this manager: only both
-    /// together say that no process of an earlier one is left, which answers
-    /// every doubt about their end. A stop that waits for the user (a restart
-    /// limit, a wallpaper that failed before its first frame) stays (decision
-    /// `manager/quiesce-refuses-by-fact`).
-    fn settle_previous_cleanup(&mut self) {
-        if self.unclean_owner
-            || !self
-                .service_epoch
-                .as_ref()
-                .is_some_and(service_recovery::Epoch::previous_processes_gone)
-        {
-            return;
+    /// The processes of the previous manager have ended while this one waited
+    /// for them: what the user left enabled starts now.
+    fn poll_previous(&mut self, stop: &wlr_platform::StopToken) {
+        if self.previous_gone(Instant::now()) {
+            eprintln!("manager: no process of the previous manager is left");
+            self.start_saved(stop);
         }
-        for name in std::mem::take(&mut self.previous_doubts).into_keys() {
-            eprintln!(
-                "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
-            );
-            self.store_owed = true;
+    }
+
+    /// The wait for the previous manager is over. If everything was looked
+    /// through, that answers every doubt about the end of its processes. A
+    /// stop that waits for the user (a restart limit, a wallpaper that failed
+    /// before its first frame) stays (decision `manager/quiesce-refuses-by-fact`).
+    fn previous_gone(&mut self, now: Instant) -> bool {
+        let Some(previous) = &mut self.previous else {
+            return false;
+        };
+        let previous::Known::Gone { proven } = previous.check(now) else {
+            return false;
+        };
+        self.previous = None;
+        if proven {
+            for name in std::mem::take(&mut self.previous_doubts).into_keys() {
+                eprintln!(
+                    "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
+                );
+                self.store_owed = true;
+            }
+        }
+        true
+    }
+
+    /// The start-up restore. A refusal stays visible in the status and does
+    /// not stop the manager.
+    fn start_saved(&mut self, stop: &wlr_platform::StopToken) {
+        if let Err(error) = self.restore_intent(stop) {
+            eprintln!("manager: start-up restore failed: {error:#}");
+            self.last_error = Some(crate::manager::problem(
+                ProblemCode::RestoreFailed,
+                &bounded(&error),
+            ));
+        }
+        self.intent_restored = true;
+        // What the restore has started stays where the file asks for the same.
+        if let Err(error) = self.begin_with_settings(stop) {
+            eprintln!("manager: the settings do not act yet: {error:#}");
         }
     }
 
     /// Applies this boot's saved desired state through the ordinary command
     /// path on an internal connection: only the saved-enabled outputs start
-    /// (`saved_intent_decision`, or the recovered epoch's exactly-once
-    /// decision after a crash). Nothing saved, nothing to do.
+    /// (`saved_intent_decision`). Nothing saved, nothing to do.
     fn restore_intent(&mut self, stop: &wlr_platform::StopToken) -> Result<()> {
         let Some(bytes) = self.store.read()? else {
             return Ok(());
@@ -4038,7 +4078,7 @@ impl Server {
             "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
         wallpapers.save_into(&mut doc)?;
         self.save_stopped_in(&mut doc)?;
-        match self.write_store(&mut doc, true)? {
+        match self.write_store(&mut doc)? {
             Durability::Durable => {
                 self.wallpaper_keys = wallpaper_keys;
                 self.pending_wallpapers = None;
@@ -4057,11 +4097,12 @@ impl Server {
                     self.store_owed = false;
                 }
                 self.note_stopped(false);
-                // Once startup has restored the enabled set, a committed
+                // Once startup has restored the enabled set (or before it began,
+                // while it waits for the previous manager), a committed
                 // Store update can also update the disk-backed intent. Shared
                 // retirement can save failure facts during an accepted quiesce;
                 // keep those saves in the runtime Store before the reply.
-                if self.intent_restored
+                if (self.intent_restored || self.previous.is_some())
                     && self.quiesce.is_none()
                     && let Some(intent) = &mut self.intent
                 {
@@ -4132,7 +4173,7 @@ impl Server {
     /// The doubt the next manager inherits about the last process of `name`.
     /// An unclean marker says the same about every output.
     fn persistable_doubt(&self, name: &str) -> Option<&wlr_control::protocol::Problem> {
-        if self.unclean_owner || self.restart_pending(name) {
+        if self.restart_pending(name) {
             return None;
         }
         self.previous_doubts
@@ -4247,7 +4288,6 @@ impl Server {
                 .enabled
                 .iter()
                 .any(|name| self.desired_group_of(name).is_none())
-            || self.unclean_owner
     }
 
     fn status(&self) -> Result<Value> {
@@ -4262,7 +4302,7 @@ impl Server {
         let outputs = names.into_iter().map(|name| -> Result<Value> {
             let state = self.state.outputs.get(&name);
             let worker = self.candidates.get(&name).or_else(|| self.active.get(&name));
-            let stage = if self.unclean_owner || self.output_requires_recovery(&name) { "recovery-required" }
+            let stage = if self.output_requires_recovery(&name) { "recovery-required" }
                 else if let Some(group_stage)=self.group_output_stage(&name) {group_stage}
                 else { match worker.map(|worker| worker.stage) {
                     None => "stopped", Some(Stage::Launched | Stage::Waiting) => "waiting-for-output", Some(Stage::Content) => "preparing-content", Some(Stage::Preparing) => "preparing",
@@ -4308,7 +4348,7 @@ impl Server {
         let mut desktop_policy = self.desktop.status();
         desktop_policy["other_audio"] = self.signals.other_audio_status();
         let mut status = json!({"ok":true,"revision":self.revision,"durability_unknown":self.uncertain,"last_error":self.last_error.as_ref().and_then(|problem| problem.message.as_deref()),
-            "unconfirmed_previous_owner":self.unclean_owner,"outputs":outputs,"groups":self.group_status(),"group_history":self.group_history(),"group_history_omitted":0,"quarantine":quarantine,"owned_recovery":self.recovery.status(),"desktop_policy":desktop_policy,"desktop_source":self.signals.layout_status(),"compositor":self.signals.compositor_status(),"power_supply":self.signals.power_supply_status(),"session_lock":self.signals.lock_status(),"idle":self.signals.idle_status(),"service_recovery":self.service_epoch.as_ref().map(service_recovery::Epoch::status),"installation":serde_json::to_value(self.installation.status())?});
+            "unconfirmed_previous_owner":self.previous.is_some(),"waiting_for":self.previous.as_ref().map(previous::Previous::message),"outputs":outputs,"groups":self.group_status(),"group_history":self.group_history(),"group_history_omitted":0,"quarantine":quarantine,"owned_recovery":self.recovery.status(),"desktop_policy":desktop_policy,"desktop_source":self.signals.layout_status(),"compositor":self.signals.compositor_status(),"power_supply":self.signals.power_supply_status(),"session_lock":self.signals.lock_status(),"idle":self.signals.idle_status(),"service_recovery":self.service_epoch.as_ref().map(service_recovery::Epoch::status),"installation":serde_json::to_value(self.installation.status())?});
         let mut omitted = 0;
         loop {
             // send requires JSON < MAX_BYTES, then appends one newline. Only
@@ -4377,19 +4417,12 @@ impl Server {
             ..
         } = &command
         {
-            let decision = match &mut self.service_epoch {
-                Some(epoch) if epoch.recovered_previous() => {
-                    epoch.recovered_restore(&self.store, config)?
-                }
-                _ => {
-                    let saved = self
-                        .store
-                        .read()?
-                        .map(|bytes| serde_json::from_slice::<Value>(&bytes))
-                        .transpose()?;
-                    service_recovery::saved_intent_decision(saved.as_ref(), config)
-                }
-            };
+            let saved = self
+                .store
+                .read()?
+                .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+                .transpose()?;
+            let decision = service_recovery::saved_intent_decision(saved.as_ref(), config);
             match decision {
                 service_recovery::StartupApply::Hold => return conn.finish(self),
                 service_recovery::StartupApply::Subset(enabled) => {
@@ -4407,13 +4440,24 @@ impl Server {
         if matches!(command, ManagerCommand::Quiesce) {
             return self.accept_quiesce(conn, stop);
         }
-        ensure!(
-            !self.unclean_owner,
-            control::Refusal::new(
-                ErrorCode::RecoveryRequired,
-                "previous manager cleanup is unconfirmed; recovery requires owned-scope verification, never PID adoption"
+        // What starts nothing is taken while the previous manager's processes
+        // still run; the start that follows them obeys it.
+        if let Some(previous) = &self.previous
+            && !restore
+            && !matches!(
+                command,
+                ManagerCommand::Stop { .. }
+                    | ManagerCommand::Pause { .. }
+                    | ManagerCommand::Resume { .. }
+                    | ManagerCommand::DesktopPolicy { .. }
             )
-        );
+        {
+            return Err(control::Refusal::new(
+                ErrorCode::RecoveryRequired,
+                previous.message().to_owned(),
+            )
+            .into());
+        }
         // An error of the manager is only shown: what holds a launch back is the
         // record of its output, or a named fault of the service itself.
         let owns_nothing = self.owns_nothing();
@@ -4810,79 +4854,78 @@ impl Server {
         // event and got no process ends `failed`; the failure is that
         // output's (its status), not a manager-wide `last_error` that
         // would refuse commands on healthy outputs.
-        let started = (|| -> Result<()> {
-            // Owner closure/state mutation starts only after intent publication.
-            for output in deferred {
-                self.recovery.close_all(&output);
-                self.state.cancel(&output);
-            }
-            // A new intent replaces the one whose failure required
-            // recovery, as `recover` does.
-            for name in &renewed {
-                self.answer_recovery(name);
-            }
-            if activation == Some(Activation::Recover) || owns_nothing {
-                // Accepted recover, or a fresh intent with nothing owned.
-                self.last_error = None;
-            }
-            if activation == Some(Activation::Recover) {
-                for assignment in &assignments {
-                    self.recover_output(&assignment.output);
-                    if !self.shows_undisturbed(&assignment.output) {
-                        self.state.recovered(&assignment.output);
-                    }
+        // Owner closure/state mutation starts only after intent publication.
+        for output in deferred {
+            self.recovery.close_all(&output);
+            self.state.cancel(&output);
+        }
+        // A new intent replaces the one whose failure required
+        // recovery, as `recover` does.
+        for name in &renewed {
+            self.answer_recovery(name);
+        }
+        if activation == Some(Activation::Recover) || owns_nothing {
+            // Accepted recover, or a fresh intent with nothing owned.
+            self.last_error = None;
+        }
+        if activation == Some(Activation::Recover) {
+            for assignment in &assignments {
+                self.recover_output(&assignment.output);
+                if !self.shows_undisturbed(&assignment.output) {
+                    self.state.recovered(&assignment.output);
                 }
             }
-            for assignment in assignments {
-                if self.recovery.can_defer(&assignment.output) {
-                    self.hand_over_or_stop_output_sound(&assignment.output);
-                    for worker in self
-                        .active
-                        .get_mut(&assignment.output)
-                        .into_iter()
-                        .chain(self.candidates.get_mut(&assignment.output))
-                        .chain(
-                            self.quarantine
-                                .iter_mut()
-                                .filter(|worker| worker.output == assignment.output),
-                        )
-                    {
-                        let _ = stop_worker(worker); // Exact held scope remains responsible for terminal proof.
-                    }
-                    // The launch follows that proof, whichever command asked for it.
-                    continue;
-                }
-                if activation == Some(Activation::Start)
-                    && self
-                        .active
-                        .get(&assignment.output)
-                        .is_some_and(Worker::keeps_running)
+        }
+        for assignment in assignments {
+            if let Some(leave) = self.closed_may_leave(&assignment.output) {
+                self.hand_over_or_stop_output_sound(&assignment.output);
+                for worker in self
+                    .active
+                    .get_mut(&assignment.output)
+                    .into_iter()
+                    .chain(self.candidates.get_mut(&assignment.output))
+                    .chain(
+                        self.quarantine
+                            .iter_mut()
+                            .filter(|worker| worker.output == assignment.output),
+                    )
                 {
-                    continue;
+                    // Closed before: only its end is waited for. The exact held
+                    // scope remains responsible for terminal proof.
+                    let _ = stop_worker(worker, leave);
                 }
-                // A previous owner whose retirement is not confirmed
-                // still holds the output (quarantine, a partial launch,
-                // a held generation without a live worker): the launch
-                // is owed and waits for it like any owed launch
-                // (`launch_output`), never a second owner next to it
-                // (review K3 B1). Its failure ends the change there.
-                let name = &assignment.output;
-                if activation == Some(Activation::Apply)
-                    && self.takes_sound_live(&assignment, &sound_only_outputs)
-                {
-                    // Its owed transaction settles `live` once the
-                    // worker took the sound (`settle_transactions`).
-                    continue;
-                }
-                self.retire_stale_output_candidate(name);
-                if self.output_requires_recovery(name) {
-                    self.fail_recovery_blocked_launch(&group_runtime::Launch::Output(name.clone()));
-                    continue;
-                }
+                // The launch follows that proof, whichever command asked for it.
+                continue;
             }
-            self.launch_owed(true)
-        })();
-        if let Err(error) = started {
+            if activation == Some(Activation::Start)
+                && self
+                    .active
+                    .get(&assignment.output)
+                    .is_some_and(Worker::keeps_running)
+            {
+                continue;
+            }
+            // A previous owner whose retirement is not confirmed
+            // still holds the output (quarantine, a partial launch,
+            // a held generation without a live worker): the launch
+            // is owed and waits for it like any owed launch
+            // (`launch_output`), never a second owner next to it
+            // (review K3 B1). Its failure ends the change there.
+            let name = &assignment.output;
+            if activation == Some(Activation::Apply)
+                && self.takes_sound_live(&assignment, &sound_only_outputs)
+            {
+                // Its owed transaction settles `live` once the
+                // worker took the sound (`settle_transactions`).
+                continue;
+            }
+            self.retire_stale_output_candidate(name);
+            if self.output_requires_recovery(name) {
+                self.fail_recovery_blocked_launch(&group_runtime::Launch::Output(name.clone()));
+                continue;
+            }
+        }
+        if let Err(error) = self.launch_owed(true) {
             eprintln!(
                 "manager: starting accepted revision {} failed: {error:#}",
                 self.revision
@@ -5036,6 +5079,9 @@ impl Server {
         }
         let mut failures = OutputFailures::default();
         for name in names {
+            let Some(leave) = self.output_may_go_dark(name, None) else {
+                continue;
+            };
             self.hand_over_or_stop_output_sound(name);
             for worker in self
                 .candidates
@@ -5048,7 +5094,7 @@ impl Server {
                         .filter(|worker| &worker.output == name),
                 )
             {
-                stop_output_worker(worker, &mut failures);
+                stop_output_worker(worker, leave, &mut failures);
                 // A `start` right behind this `stop` already waits for it.
                 self.recovery.note(worker);
             }
@@ -5122,7 +5168,7 @@ impl Server {
     fn quiesce_not_ready(&self, error: anyhow::Error) -> anyhow::Error {
         let code = if self.uncertain {
             ErrorCode::DurabilityUncertain
-        } else if self.unclean_owner || self.recovery.shutdown_unclean() {
+        } else if self.recovery.shutdown_unclean() {
             ErrorCode::RecoveryRequired
         } else {
             ErrorCode::PendingTransaction
@@ -5130,15 +5176,16 @@ impl Server {
         control::refuse_as(code, error)
     }
     /// What the shutdown behind a quiesce cannot make good: the outcome of an
-    /// earlier write, the processes of an earlier manager and a generation
-    /// released without proof of its end. Everything this
+    /// earlier write and a generation released without proof of its end.
+    /// Processes of an earlier manager are not its matter: the next start
+    /// looks for them itself. Everything this
     /// manager owns is stopped by that shutdown, which certifies only proven
     /// cleanup (decision `manager/quiesce-refuses-by-fact`). So neither
     /// `recovery-required`, a restart backoff, an owed launch or `last_error`
     /// refuses a quiesce, nor does an independent process at any stage.
     fn quiesce_can_certify(&self) -> Result<()> {
         ensure!(
-            !self.unclean_owner && !self.uncertain && !self.recovery.shutdown_unclean(),
+            !self.uncertain && !self.recovery.shutdown_unclean(),
             "manager requires recovery before quiesce"
         );
         Ok(())
@@ -5336,7 +5383,7 @@ impl Server {
             self.validate_shared_quiescent_terminal()?;
             ensure!(self.service_epoch.is_some(), "Shared service epoch missing");
         }
-        match self.write_store(&mut saved, shared)? {
+        match self.write_store(&mut saved)? {
             Durability::Durable => {
                 self.revision = revision;
                 self.saved_runtime_active = false;
@@ -5466,7 +5513,7 @@ impl Server {
 
     /// The service epoch's admission of one worker launch (decision `shared/epoch-covers-video`);
     /// `None` without an epoch. An admission outside the service scope ends
-    /// the epoch's coverage before the launch.
+    /// the epoch's coverage.
     fn admit_service_launch(
         &mut self,
         assignment: &Assignment,
@@ -5475,7 +5522,7 @@ impl Server {
     ) -> Result<Option<service_recovery::Admission>> {
         self.service_epoch
             .as_mut()
-            .map(|epoch| epoch.admit(&self.store, assignment, message, generation_scoped))
+            .map(|epoch| epoch.admit(assignment, message, generation_scoped))
             .transpose()
     }
 
@@ -5682,7 +5729,6 @@ impl Server {
             error: None,
             exhausted: None,
             exhaustion_recorded: std::cell::Cell::new(false),
-            handoff_exhaustion: None,
             compositor_lost: false,
             gpu_end: None,
             closed: false,
@@ -5749,8 +5795,9 @@ impl Server {
 
     /// Never loses the live owned child of a launch whose setup failed.
     fn quarantine_failed_launch(&mut self, mut worker: Worker, error: &anyhow::Error) {
-        let _ = stop_worker(&mut worker);
-        worker.error = Some(bounded(error));
+        let reason = bounded(error);
+        let _ = stop_worker(&mut worker, Leave::failed(&reason));
+        worker.error = Some(reason);
         self.quarantine.push(worker);
     }
 
@@ -6221,7 +6268,7 @@ impl Server {
             if let Err(error) = result {
                 let diagnostic = worker.retirement_diagnostic("active worker observation failed");
                 if worker.stop != WorkerStop::Escalated {
-                    let _ = stop_worker(&mut worker);
+                    let _ = stop_worker(&mut worker, Leave::failed(&diagnostic));
                 }
                 let (code, diagnostic) =
                     worker.failure(ProblemCode::ObservationFailed, &diagnostic);
@@ -6384,10 +6431,11 @@ impl Server {
             let refusal = if compositor_failed && !audio_handoff {
                 if let Err(error) = &result {
                     // It did not end by itself, or did not say how.
-                    worker.error.get_or_insert_with(|| bounded(error));
+                    let reason = bounded(error);
                     if !self.recovery.bounds_own_stop(&worker) {
-                        let _ = stop_worker(&mut worker);
+                        let _ = stop_worker(&mut worker, Leave::failed(&reason));
                     }
+                    worker.error.get_or_insert(reason);
                     if worker.stage != Stage::CleanupUnconfirmed {
                         worker.stage = Stage::Failed;
                     }
@@ -6408,19 +6456,26 @@ impl Server {
                 let (code, diagnostic) = worker.failure(ProblemCode::ActivationFailed, reason);
                 worker.record_candidate_failure(&mut self.state, code, &diagnostic)
             } else if let Err(error) = result {
+                let failed = bounded(&error);
                 // A refusal already reported before escalation still owns
                 // the journal entry for this candidate.
                 let report_refusal =
                     worker.stop != WorkerStop::Escalated || worker.failure_reported.get().is_none();
-                let outcome = if current {
+                // A superseded one that was only told to show is no try of the
+                // wanted wallpaper.
+                let judged = current
+                    && (audio_handoff
+                        || worker.stage.irreversible_handoff()
+                        || worker.stage == Stage::CleanupUnconfirmed
+                        || self.independent_candidate_wanted(&name, &worker));
+                let outcome = if judged {
                     worker.refused = true;
                     let withdrawal_started =
                         audio_handoff || self.controller_withdrawal_requested(&name);
                     self.cancel_controller_candidate(&name);
                     let diagnostic = bounded(&error);
                     let reason = worker.error.as_deref().unwrap_or(&diagnostic);
-                    let irreversible =
-                        withdrawal_started || showing || worker.stage.irreversible_handoff();
+                    let irreversible = withdrawal_started || worker.stage.irreversible_handoff();
                     let destructive = irreversible
                         || worker.stage == Stage::CleanupUnconfirmed
                         || worker.clean == Some(false);
@@ -6555,7 +6610,7 @@ impl Server {
                     Ok(())
                 };
                 if !self.recovery.bounds_own_stop(&worker) {
-                    let _ = stop_worker(&mut worker);
+                    let _ = stop_worker(&mut worker, Leave::failed(&failed));
                 }
                 if worker.stage != Stage::CleanupUnconfirmed {
                     worker.stage = Stage::Failed;
@@ -7091,7 +7146,8 @@ impl Server {
             // replacement's teardown independently of the member's barrier.
             self.state.cancel_ticket(name, worker.ticket);
             self.cancel_controller_candidate(name);
-            if let Err(error) = stop_worker(worker) {
+            let late = Leave::failed("the Shared member did not leave in time");
+            if let Err(error) = stop_worker(worker, late) {
                 eprintln!("manager output {name}: stopping blocked replacement: {error:#}");
             }
             return Ok(());
@@ -7121,6 +7177,7 @@ impl Server {
             });
             bail!("owned worker {stage:?} deadline elapsed");
         }
+        let mut presented = false;
         apply_worker_events(worker, |worker, event| {
             if event["event"] == "visual-withdrawn" {
                 return record_retirement(worker, event);
@@ -7240,37 +7297,9 @@ impl Server {
                     } else if worker.stage == Stage::Prepared {
                         self.state.activated(name, worker.ticket, now)?;
                         worker.stage = Stage::Submitted;
-                        if self.active.contains_key(name) {
-                            // Same-layer submission is not a compositor takeover proof.
-                            // This marks the explicit irreversible retirement boundary.
-                            worker.stage = Stage::RetiringOld;
-                            // The old process parks or stops; a park that
-                            // does not complete stops it after `PARK_LIMIT`.
-                            let parking = self.leave_output(name);
-                            let limit = Duration::from_secs(10)
-                                + if parking {
-                                    owned_scope::PARK_LIMIT
-                                } else {
-                                    Duration::ZERO
-                                };
-                            worker.deadline = Some(now + limit);
-                        } else if replaces_member {
-                            // Both Shared handoffs detach the member after this
-                            // frame. Its siblings keep showing in the same root.
-                            worker.replaces_member = true;
-                            worker.stage = Stage::RetiringOld;
-                            // The member owns the detach deadline. A missed receipt
-                            // cannot interrupt the replacement's display.
-                            worker.deadline = None;
-                            if let Err(error) = self.release_output_member(name) {
-                                if !staged {
-                                    return Err(error);
-                                }
-                                // The K6 handoff still waits for withdrawal or scope extinction.
-                                eprintln!(
-                                    "manager output {name}: detaching the Shared member: {error:#}"
-                                );
-                            }
+                        if self.active.contains_key(name) || replaces_member {
+                            // It takes over below, unless it left meanwhile.
+                            presented = true;
                         } else {
                             self.state.retired_old(name, worker.ticket)?;
                             worker.stage = Stage::Confirming;
@@ -7299,6 +7328,40 @@ impl Server {
         })?;
         if worker.compositor_lost {
             return Ok(()); // The caller records the compositor loss as the candidate failure.
+        }
+        if presented && worker.stage == Stage::Submitted && !worker.closed && worker.exit.is_none()
+        {
+            // Same-layer submission is not a compositor takeover proof.
+            // This marks the explicit irreversible retirement boundary.
+            worker.stage = Stage::RetiringOld;
+            if self.active.contains_key(name) {
+                // The old process parks or stops; a park that
+                // does not complete stops it after `PARK_LIMIT`.
+                let shown = Shown::by(worker).expect("its frame is up");
+                let parking = self.leave_output(name, shown);
+                let limit = Duration::from_secs(10)
+                    + if parking {
+                        owned_scope::PARK_LIMIT
+                    } else {
+                        Duration::ZERO
+                    };
+                worker.deadline = Some(now + limit);
+            } else {
+                // Both Shared handoffs detach the member after this
+                // frame. Its siblings keep showing in the same root.
+                worker.replaces_member = true;
+                // The member owns the detach deadline. A missed receipt
+                // cannot interrupt the replacement's display.
+                worker.deadline = None;
+                let shown = Shown::by(worker).expect("its frame is up");
+                if let Err(error) = self.release_output_member(name, shown) {
+                    if !staged {
+                        return Err(error);
+                    }
+                    // The K6 handoff still waits for withdrawal or scope extinction.
+                    eprintln!("manager output {name}: detaching the Shared member: {error:#}");
+                }
+            }
         }
         ensure!(
             worker.stage != Stage::CleanupUnconfirmed,
@@ -7331,36 +7394,30 @@ impl Server {
                 worker.stage = Stage::Confirming;
                 worker.deadline = Some(now + Duration::from_secs(10));
             } else if released == Some(Released::Exited) {
-                let old = self
-                    .active
-                    .get(name)
-                    .context("retiring old session identity missing")?;
+                let old = self.active.remove(name).expect("just looked at");
+                self.recovery.note(&old);
                 let cleanup_confirmed = old.retirement_confirmed();
-                if old.exhausted.is_some() || (cleanup_confirmed && old.stop_failures.unrecorded())
-                {
-                    let reason = if cleanup_confirmed {
-                        "old session failed during retirement"
+                // The next wallpaper shows already: how the previous one ended is
+                // told, and takes no picture off.
+                if old.exhausted.is_some() || old.stop_failures.unrecorded() || !cleanup_confirmed {
+                    let (code, reason) = if cleanup_confirmed {
+                        let reason = "old session failed during retirement";
+                        (ProblemCode::ProcessExited, reason)
                     } else {
-                        "old session cleanup was not acknowledged"
+                        let reason = "old session cleanup was not acknowledged";
+                        (ProblemCode::CleanupUnconfirmed, reason)
                     };
                     let diagnostic = old.retirement_diagnostic(reason);
-                    let (code, diagnostic) = old.failure(ProblemCode::ProcessExited, &diagnostic);
-                    if !cleanup_confirmed {
-                        let diagnostic = worker.handoff_exhaustion.insert(diagnostic.into_owned());
-                        bail!("{diagnostic}");
+                    let (code, diagnostic) = old.failure(code, &diagnostic);
+                    if !cleanup_confirmed && self.leaves_doubt(&old) {
+                        self.doubt_end(old.ticket.request, code.clone(), &diagnostic);
                     }
                     self.state.failed(name, code, &diagnostic)?;
-                    self.store_owed |= old.stop_failures.any();
+                    self.store_owed = true;
                 }
-                ensure!(
-                    cleanup_confirmed,
-                    "old session cleanup refused: {}",
-                    old.error
-                        .as_deref()
-                        .unwrap_or("missing clean retirement acknowledgement")
-                );
-                self.recovery.note(old);
-                self.active.remove(name);
+                if !cleanup_confirmed {
+                    self.quarantine.push(old);
+                }
                 self.state.retired_old(name, worker.ticket)?;
                 // A change replaced the wallpaper of this output.
                 self.recovery.output_switched(now);
@@ -7426,12 +7483,6 @@ impl Server {
         let mut errors = Vec::new();
         if let Err(error) = group_stop {
             errors.push(bounded(&error));
-        }
-        if self.unclean_owner {
-            errors.push(
-                "previous owner cleanup remains unconfirmed; refusing to clear its runtime marker"
-                    .into(),
-            );
         }
         for name in self.candidates.keys() {
             self.state.cancel(name);
@@ -7517,7 +7568,6 @@ impl Server {
         }
         let mut cleanup_complete = self.groups.is_empty()
             && self.group_candidates.is_empty()
-            && !self.unclean_owner
             && self.audio.is_empty()
             && !self.recovery.has_owners();
         for worker in self
@@ -8058,9 +8108,9 @@ impl ExecutionFailures<'_> {
     }
 }
 
-fn stop_output_worker(worker: &mut Worker, failures: &mut OutputFailures) {
+fn stop_output_worker(worker: &mut Worker, leave: Leave, failures: &mut OutputFailures) {
     worker.removal_requested = true;
-    if let Err(error) = stop_worker(worker) {
+    if let Err(error) = stop_worker(worker, leave) {
         let output = &worker.output;
         let pid = worker.owned.id();
         failures.record(
@@ -8076,12 +8126,12 @@ fn stop_output_worker(worker: &mut Worker, failures: &mut OutputFailures) {
     }
 }
 
-fn stop_worker(worker: &mut Worker) -> Result<()> {
+fn stop_worker(worker: &mut Worker, leave: Leave) -> Result<()> {
     let drained = apply_worker_events(worker, record_retirement);
-    request_worker_stop(worker, drained)
+    request_worker_stop(worker, leave, drained)
 }
 
-fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
+fn request_worker_stop(worker: &mut Worker, _: Leave, drained: Result<()>) -> Result<()> {
     if worker.stop == WorkerStop::Escalated {
         return drained;
     }

@@ -234,6 +234,7 @@ fn an_unchanged_group_apply_ends_in_one_committed() {
 /// to the new generation's first frame (or to its failure).
 #[test]
 fn a_relaunching_group_change_owes_its_event_to_the_first_frame() {
+    seam::assume_candidate_starts(true);
     let mut fixture = running();
     let other = fixture.base.scene_assignment("C").project;
     let server = &mut fixture.base.server;
@@ -828,8 +829,7 @@ fn running_three() -> RuntimeFixture {
 }
 
 #[test]
-fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
-    // The break-before-make path (decision `shared/group-make-before-break`).
+fn a_removed_member_detaches_alone_and_an_added_one_runs_apart_without_room() {
     let mut fixture = running_three();
     fixture.base.low_memory();
     let other = fixture.base.scene_assignment("B").project;
@@ -854,20 +854,21 @@ fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
         server.launches().contains(&Launch::Output("B".into())),
         "B continues as an independent output once it detached"
     );
-    // Adding a member cannot extend a running process: a rebuild.
+    // Adding a member cannot extend a running process, and there is no room for
+    // another one of all three: A and B keep their picture.
     let mut fixture = running();
     fixture.base.low_memory();
     let server = &mut fixture.base.server;
     let mut c = server.desired["A"].clone();
     c.output = "C".into();
     run_accepted(server, changes::choose(&[c])).expect("C joins the recipe");
-    assert_eq!(planned_group(server, &["A", "B", "C"]), "desk");
-    assert!(server.launches().contains(&Launch::Group("desk".into())));
+    assert_eq!(planned_group(server, &["A", "B"]), "desk");
+    assert_eq!(server.launches(), [Launch::Output("C".into())].into());
     assert!(
-        server.groups["desk"]
+        !server.groups["desk"]
             .members
             .iter()
-            .all(|m| m.stop_requested)
+            .any(|m| m.stop_requested)
     );
 }
 
@@ -925,6 +926,7 @@ fn an_in_place_property_of_a_running_group_goes_to_its_root() {
 /// its sound back — an unchanged apply too, by the same rebuild as `start`.
 #[test]
 fn unchanged_apply_of_a_muted_running_group_brings_the_sound_back() {
+    seam::assume_candidate_starts(true);
     let mut fixture = running();
     let server = &mut fixture.base.server;
     let before = generation(server);
@@ -937,7 +939,7 @@ fn unchanged_apply_of_a_muted_running_group_brings_the_sound_back() {
         !group.crashed && group.error.is_none(),
         "a user rebuild is no fault"
     );
-    assert!(group.members.iter().all(|m| m.stop_requested));
+    assert!(group.members.iter().all(|m| !m.stop_requested));
     assert!(server.launches().contains(&Launch::Group("desk".into())));
 }
 
@@ -1141,7 +1143,7 @@ fn a_group_stop_after_the_root_hung_up_is_no_error() {
     let group = fixture.base.server.groups.get_mut("desk").unwrap();
     assert!(!group.worker.closed && group.worker.exit.is_none());
     group
-        .stop()
+        .stop(crate::manager_runtime::leave::Leave::test())
         .expect("EPIPE from a closed root is no failure");
     assert!(group.stopping);
     assert!(
@@ -1878,6 +1880,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
 fn choosing_the_same_wallpaper_with_changed_files_replaces_the_shared_process() {
     use crate::manager_runtime::topology_refusals::FilesVersion;
 
+    seam::assume_candidate_starts(true);
     let mut fixture = running();
     let server = &mut fixture.base.server;
     let chosen = server.desired["A"].clone();

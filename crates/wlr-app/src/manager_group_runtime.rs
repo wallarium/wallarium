@@ -1,11 +1,11 @@
 //! One Shared process's source owner and addressed native members.
 use super::attempt::{AttemptNumber, StopKind};
 use super::doubt::Doubt;
+use super::leave::{Claim, Leave, Shown};
 use super::*;
 #[cfg(test)]
 use crate::config::shared::SharedConfig;
 use crate::config::{RuntimeConfig, shared::GroupSpecification};
-use crate::manager::OutputRecoveryRequired;
 #[cfg(test)]
 use crate::manager::group_control::LaneSample;
 use crate::manager::group_control::{
@@ -1259,6 +1259,11 @@ impl GroupMember {
     }
 
     /// Past the presentation gate, waiting to be committed.
+    /// It was told to show: its frame can be up before the word of it comes.
+    pub(super) fn may_have_a_frame(&self) -> bool {
+        matches!(self.stage, MemberStage::Submitted | MemberStage::Confirming)
+    }
+
     fn first_frame_confirmed(&self) -> bool {
         self.stage == MemberStage::Confirming && self.actual_confirmed
     }
@@ -1521,11 +1526,11 @@ impl GroupWorker {
         let message = serde_json::from_slice::<Value>(&message.encode()?)?;
         self.send_command(&json!({"command":"shared-member","message":message}))
     }
-    fn stop(&mut self) -> Result<()> {
-        let signal = self.request_stop();
+    fn stop(&mut self, leave: Leave) -> Result<()> {
+        let signal = self.request_stop(leave);
         self.finish_stop_until(signal, Instant::now() + Duration::from_secs(5))
     }
-    fn request_stop(&mut self) -> Result<()> {
+    fn request_stop(&mut self, _: Leave) -> Result<()> {
         // poll_groups alone drains this stream: generic stop_worker would consume
         // and discard member/source receipts before the group can record them.
         self.stopping = true;
@@ -1562,7 +1567,7 @@ impl GroupWorker {
         }
         result
     }
-    fn stop_member(&mut self, index: usize, nonce: u64) -> Result<()> {
+    fn stop_member(&mut self, index: usize, nonce: u64, _: Leave) -> Result<()> {
         let member = &mut self.members[index];
         if member_detached(member) || member.stage == MemberStage::Detaching {
             return Ok(());
@@ -1650,6 +1655,9 @@ pub(crate) enum GroupSwitch {
     /// a failure before the first frame relaunches the previous assignment
     /// (decision `manager/rollback-before-first-frame`).
     BreakBeforeMake,
+    /// Two generations do not fit, and the new one is only to share what some
+    /// outputs show already: those go on, the others get their own processes.
+    Apart,
 }
 
 /// Whether a candidate generation fits next to the running one (decision `shared/group-make-before-break`).
@@ -1887,13 +1895,7 @@ impl Server {
                 self.group_candidates.insert(id.to_owned(), candidate);
                 Ok(true)
             }
-            Err(error) if error.is::<WorkerHandshakeFailure>() => Err(error),
-            Err(error) => {
-                eprintln!(
-                    "manager shared group {id}: no make-before-break candidate, falling back to break-before-make: {error:#}"
-                );
-                Ok(false)
-            }
+            Err(error) => Err(error),
         }
     }
 
@@ -2181,7 +2183,12 @@ impl Server {
             .filter(|member| !member.stop_requested)
             .map(|member| member.expected.address.output.clone())
             .collect();
-        let released = self.release_displaced(&candidate.specification.id, &joined);
+        let shown = Shown::by_group(candidate).context("the candidate has no frame yet")?;
+        let released = self.release_displaced(
+            &candidate.specification.id,
+            &joined,
+            Some(Claim::Successor(shown)),
+        );
         let Some(replaces) = candidate.replaces else {
             return released;
         };
@@ -2206,7 +2213,10 @@ impl Server {
                 .revision
                 .checked_add(1)
                 .context("member stop nonce exhausted")?;
-            result = crate::web::finish(result, running.stop_member(index, nonce));
+            result = crate::web::finish(
+                result,
+                running.stop_member(index, nonce, Leave::to_successor(shown)),
+            );
         }
         result
     }
@@ -2312,7 +2322,12 @@ impl Server {
     /// Refuses the candidate of group `id` before `RetiringOld`: it retires,
     /// the running generation stays and the assignment is rejected
     /// (`reject_assignment`, code `activation-failed`).
-    pub(crate) fn abort_group_candidate(&mut self, id: &str, reason: &str) -> Result<()> {
+    pub(in crate::manager_runtime) fn abort_group_candidate(
+        &mut self,
+        id: &str,
+        leave: Leave,
+        reason: &str,
+    ) -> Result<()> {
         self.group_candidates
             .get(id)
             .context("no candidate to abort")?
@@ -2324,6 +2339,7 @@ impl Server {
         let aborted = self.abort_candidate(
             &mut candidate,
             false,
+            leave,
             wlr_control::protocol::RejectedCode::ActivationFailed,
             reason,
         );
@@ -2339,6 +2355,7 @@ impl Server {
         &mut self,
         candidate: &mut GroupWorker,
         refused: bool,
+        leave: Leave,
         code: wlr_control::protocol::RejectedCode,
         reason: &str,
     ) -> Result<()> {
@@ -2359,7 +2376,7 @@ impl Server {
             .worker
             .error
             .get_or_insert_with(|| reason.to_owned());
-        let stopped = candidate.stop();
+        let stopped = candidate.stop(leave);
         self.release_candidate(candidate, reason);
         for member in &mut candidate.members {
             let address = &member.expected.address;
@@ -2523,7 +2540,13 @@ impl Server {
                     };
                     result = crate::web::finish(
                         result,
-                        self.abort_candidate(&mut candidate, true, code, &reason),
+                        self.abort_candidate(
+                            &mut candidate,
+                            true,
+                            Leave::failed(&reason),
+                            code,
+                            &reason,
+                        ),
                     );
                 }
             }
@@ -2713,6 +2736,14 @@ fn released_to_independent(
 }
 
 impl GroupWorker {
+    /// The members that have not been asked to leave.
+    pub(super) fn live_addresses(&self) -> impl Iterator<Item = &MemberAddress> {
+        self.members
+            .iter()
+            .filter(|member| !member.stop_requested && !member_detached(member))
+            .map(|member| &member.expected.address)
+    }
+
     pub(super) fn has_output(&self, name: &str) -> bool {
         self.members
             .iter()
@@ -2733,7 +2764,7 @@ fn root_end<'worker>(worker: &'worker Worker, unreported: &'worker str) -> &'wor
     worker.error.as_deref().unwrap_or(unreported)
 }
 
-fn live_independent_worker(worker: &Worker) -> bool {
+pub(super) fn live_independent_worker(worker: &Worker) -> bool {
     worker.exit.is_none()
         && !worker.closed
         && !matches!(
@@ -2872,7 +2903,7 @@ impl Server {
                     candidate.worker.ticket.request
                 );
                 // Send the IPC stop with the other roots under the shutdown deadline.
-                let stopped = candidate.request_stop();
+                let stopped = candidate.request_stop(Leave::with_the_service());
                 self.release_candidate(&candidate, "service quiesce");
                 for member in &mut candidate.members {
                     let address = &member.expected.address;
@@ -3322,7 +3353,7 @@ impl Server {
                     .get_or_insert_with(|| bounded(&error));
             }
         } else {
-            let _ = group.stop();
+            let _ = group.stop(Leave::failed(&reason));
         }
         let mut result = Ok(());
         let mut rolled_back = false;
@@ -3827,7 +3858,7 @@ impl Server {
                 group.stopping = true;
                 group.worker.owned.request_stop()
             } else {
-                group.request_stop()
+                group.request_stop(Leave::with_the_service())
             };
             if let Err(error) = &signal {
                 group
@@ -5022,26 +5053,11 @@ impl Server {
                             }
                         };
                     self.state.retired_old(name, ticket)?;
-                    if let Err(error) = self.commit_member_frame(
+                    self.commit_member_frame(
                         name,
                         ticket,
                         target.then_some(group.worker.ticket.request),
-                    ) {
-                        if !error.is::<OutputRecoveryRequired>() {
-                            return Err(error);
-                        }
-                        self.fail_recovery_blocked_commit(name, &bounded(&error));
-                        // Recover can clear the quarantine while the normal member
-                        // stop still tracks visual retirement on this generation.
-                        self.state.cancel_ticket(name, ticket);
-                        if let Err(error) = group.stop_member(index, self.revision) {
-                            let name = &group.members[index].expected.address.output;
-                            eprintln!(
-                                "manager shared member {name}: stopping for recovery: {error:#}"
-                            );
-                        }
-                        continue;
-                    }
+                    )?;
                 } else {
                     self.state
                         .outputs
@@ -5159,7 +5175,7 @@ impl Server {
                     .revision
                     .checked_add(1)
                     .context("member stop nonce exhausted")?;
-                group.stop_member(index, nonce)?;
+                group.stop_member(index, nonce, Leave::failed(&reason))?;
             }
         }
         let finished = group.members.iter().all(member_detached)
@@ -5173,7 +5189,8 @@ impl Server {
             } else {
                 self.release_group_audio(&group.owner.output, group.worker.ticket.request);
             }
-            group.stop()?;
+            let leave = Leave::after_its_members(group).expect("they all left");
+            group.stop(leave)?;
         }
         Ok(())
     }
@@ -5198,8 +5215,11 @@ impl Server {
 
     fn stop_superseded_member(&mut self, group: &mut GroupWorker, index: usize) {
         let address = &group.members[index].expected.address;
+        let Some(leave) = self.member_may_leave(address, None) else {
+            return;
+        };
         self.state.cancel_ticket(&address.output, address.ticket);
-        if let Err(error) = group.stop_member(index, self.revision) {
+        if let Err(error) = group.stop_member(index, self.revision, leave) {
             let output = &group.members[index].expected.address.output;
             eprintln!("manager shared member {output}: stopping superseded member: {error:#}");
         }

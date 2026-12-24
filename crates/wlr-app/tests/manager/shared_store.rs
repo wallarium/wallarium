@@ -123,13 +123,13 @@ fn shared_runtime_store_restart_preserves_desire_stopped_and_never_adopts_saved_
     for assignment in expected.assignments() {
         assert_eq!(server.desired.get(&assignment.output), Some(assignment));
     }
-    assert!(server.unclean_owner);
     assert!(
-        server
+        !server
             .state
             .outputs
             .keys()
-            .all(|name| server.output_requires_recovery(name))
+            .any(|name| server.output_requires_recovery(name)),
+        "what is saved says nothing about processes that still run"
     );
     assert_stopped_without_owners(&server);
     server.persist(None, false).unwrap();
@@ -207,7 +207,7 @@ fn older_boot_store_is_set_aside_before_restore() {
     assert!(server.store.read().unwrap().is_none());
     assert_eq!(server.revision, 0);
     assert!(server.desired.is_empty() && server.enabled.is_empty());
-    assert!(!server.unclean_owner);
+    assert!(server.previous.is_none());
     assert_stopped_without_owners(&server);
     assert_eq!(fs::read(backup).unwrap(), bytes);
     let error = crate::config::recovery_state(&bytes).unwrap_err();
