@@ -1656,6 +1656,7 @@ impl Server {
                         manual: self.desktop.manual_paused(name),
                         automatic: self.desktop.automatic_paused(name, &power),
                     },
+                    wallpaper: None,
                     confirmed: state
                         .and_then(|state| state.confirmed.as_ref())
                         .map(|assignment| cache.wire(assignment)),

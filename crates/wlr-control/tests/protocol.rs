@@ -1539,7 +1539,7 @@ fn frames_round_trip_with_exact_envelopes() {
                 retry: None,
                 supported: Some(ProtocolRange { min: 4, max: 4 }),
                 rejection: None,
-                refused: Vec::new(),
+                refused: Box::default(),
                 assignment: None,
                 audio: None,
             },

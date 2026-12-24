@@ -124,8 +124,8 @@ pub struct ErrorBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection: Option<RejectionCode>,
     /// The keys that do not fit; only with [`ErrorCode::ChangeRefused`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub refused: Vec<RefusedKey>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub refused: Box<[RefusedKey]>,
     /// The target's current assignment; only with [`ErrorCode::Conflict`],
     /// absent there when the target has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,7 +156,7 @@ impl ErrorBody {
             retry: code.is_retryable().then_some(true),
             supported: None,
             rejection: None,
-            refused: Vec::new(),
+            refused: Box::default(),
             assignment: None,
             audio: None,
         }

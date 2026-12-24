@@ -2696,7 +2696,6 @@ struct Server {
     intent_restored: bool,
     /// Trusted helper paths of the installation, located at `serve`
     /// (decision `packaging/worker-paths-install-property`); unconfigured until then.
-    config: None,
     installation: install::Installation,
     desktop: desktop_policy::Policy,
     /// Desktop signal sources (layout, idle, lock, battery, other audio); each runs only
@@ -3787,7 +3786,6 @@ impl Server {
             service_epoch: None,
             intent: None,
             intent_restored: false,
-            config: None,
             installation: install::Installation::unconfigured(),
             desktop,
             signals: desktop_signals::Signals::new(desktop_signals::Environment::for_manager()),
