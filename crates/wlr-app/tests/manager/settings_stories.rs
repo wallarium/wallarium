@@ -803,8 +803,10 @@ fn a_bad_wallpaper_of_the_file_stopped_before_its_picture_leads_back() {
     story.world.stop(&["A"]).unwrap();
     story.run(500);
     assert!(!story.runs("A"));
+    story.change(rate(&["A"], 44));
+    story.run(300);
     story.world.start().unwrap();
     story.run(900);
     assert!(story.shows("A", &good), "{:?}", story.world.shows("A"));
-    assert_eq!(story.in_file("A").0, broken);
+    assert_eq!(story.in_file("A"), (broken, 44));
 }

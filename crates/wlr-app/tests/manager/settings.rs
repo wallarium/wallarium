@@ -272,3 +272,21 @@ fn a_wallpaper_written_during_a_change_is_still_chosen() {
     fixture.desk.adopted(prepared, 7, &outputs);
     assert!(fixture.desk.state().by_hand.contains("DP-1"));
 }
+
+/// The loop has not taken yet what the file asks for (it waits for the processes of
+/// the previous manager, say): a client is not told that another change is on its way.
+#[test]
+fn what_the_file_offers_does_not_hold_up_a_client() {
+    let fixture = Fixture::new("offered");
+    let desk = &fixture.desk;
+    desk.offer_current(desk.turn().unwrap(), false);
+    assert!(desk.state().offer.is_some());
+    desk.state().stale = false;
+    let since = Instant::now();
+    let change = json!({"monitors": [{"outputs": ["DP-2"], "set": {"fps": 50}}]});
+    let change = serde_json::from_value(change).unwrap();
+    let prepared = desk.prepare(&change).ok().unwrap();
+    assert!(since.elapsed() < TURN_WAIT);
+    assert_eq!(prepared.resolved.monitors.len(), 2);
+    assert!(desk.state().stale, "offered again if this one is refused");
+}

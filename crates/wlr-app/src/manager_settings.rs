@@ -475,6 +475,20 @@ impl Desk {
         Some(Turn(Arc::clone(self)))
     }
 
+    /// [`Self::turn`] for a client. What the file offered and the loop has not taken yet
+    /// is no reason to wait: the change is resolved on the same text and brings it
+    /// along, and if the service refuses the change, it is offered again.
+    fn turn_of_client(self: &Arc<Self>) -> Option<Turn> {
+        let offer = self.state().offer.take();
+        if offer.is_some() {
+            // Outside of the lock: it gives the turn back.
+            drop(offer);
+            self.state().stale = true;
+            self.waker.wake();
+        }
+        self.turn()
+    }
+
     /// `text` with the wallpapers that stand in for those of the file, but not on the
     /// monitors `chosen`: there the one of `text` is tried.
     fn with_fallen(&self, text: &str, chosen: &BTreeSet<String>) -> String {
@@ -642,7 +656,7 @@ impl Desk {
         self: &Arc<Self>,
         change: &SettingsChange,
     ) -> Result<Prepared, ErrorBody> {
-        let turn = self.turn().ok_or_else(|| {
+        let turn = self.turn_of_client().ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::Busy,
                 "another change of the settings is on its way",
@@ -1750,7 +1764,11 @@ impl Server {
             // It was tried and never came up, or could not even be tried.
             let failed = self.launch_stop(output).is_some()
                 && !self.owners(output).has_process()
-                && state.is_some_and(|state| state.confirmed.is_none());
+                && state.is_some_and(|state| {
+                    let wallpaper = |of: &Assignment| (of.project.clone(), of.preset.clone());
+                    state.confirmed.as_ref().map(wallpaper)
+                        != self.desired.get(output).map(wallpaper)
+                });
             let empty = failed || !self.desired.contains_key(output);
             let stopped = match self.desired.get(output) {
                 Some(_) => !self.enabled.contains(output),
