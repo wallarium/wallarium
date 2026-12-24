@@ -207,6 +207,7 @@ mod tests {
                 mtime_ns: 0,
                 size: 0,
             },
+            base: None,
         }
     }
 

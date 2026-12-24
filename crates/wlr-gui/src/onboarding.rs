@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use wlr_control::protocol::{Request, Status};
+use wlr_host_env::steam::SteamLibraries;
 
 use crate::{
     assign::{self, ApplyChoice, AssignError, Content},
@@ -15,7 +16,6 @@ use crate::{
         compat::Compat,
         project::{ContentRating, ProjectType},
         scan::{CatalogEntry, EntrySource},
-        steam::SteamLibraries,
     },
 };
 
@@ -431,14 +431,10 @@ pub fn focus_on_open(step: Step, sources: usize, assets_found: bool) -> FocusSto
 mod tests {
     use std::fs;
 
+    use wlr_host_env::steam::{Source, SourceKind, discover};
+
     use super::*;
-    use crate::{
-        catalog::{
-            scan,
-            steam::{Source, SourceKind, discover},
-        },
-        test_support::TempDir,
-    };
+    use crate::{catalog::scan, test_support::TempDir};
 
     fn project(root: &Path, name: &str, json: &str) {
         let dir = root.join(name);

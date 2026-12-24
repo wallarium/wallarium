@@ -277,6 +277,7 @@ mod tests {
             meta: parse_project(dir, br#"{"title":"T","type":"video"}"#).expect("meta"),
             added: 1,
             stamp: Stamp { mtime_ns: 5, size },
+            base: None,
         }
     }
 

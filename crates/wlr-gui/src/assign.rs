@@ -16,10 +16,7 @@ use wlr_control::protocol::{
 };
 
 use crate::{
-    catalog::{
-        project::ProjectType,
-        scan::{self, CatalogEntry},
-    },
+    catalog::scan::{self, CatalogEntry},
     limits::clamp_fps,
 };
 
@@ -42,26 +39,21 @@ pub struct ApplyChoice {
 
 impl ApplyChoice {
     /// The catalog's `entry` for `outputs`. A preset goes over its installed
-    /// base project; `entries` is the catalog it is looked up in.
+    /// base project.
     pub fn of(
         entry: &CatalogEntry,
-        entries: &[CatalogEntry],
         assets: Option<PathBuf>,
         outputs: Vec<String>,
         content: Option<Content>,
     ) -> Self {
-        let base = (entry.meta.kind == ProjectType::Preset)
-            .then_some(entry.meta.dependency.as_deref())
-            .flatten()
-            .and_then(|id| scan::find_dependency(entries, id));
-        let (project, preset) = match base {
-            Some(base) => (base.dir.clone(), Some(entry.dir.clone())),
+        let (project, preset) = match entry.preset_base() {
+            Some(base) => (base.to_owned(), Some(entry.dir.clone())),
             None => (entry.dir.clone(), None),
         };
         Self {
             project,
             preset,
-            dependencies: scan::dependencies_of(entry, entries),
+            dependencies: scan::dependencies_of(entry),
             assets,
             outputs,
             content,
@@ -406,18 +398,6 @@ pub fn shown_dir(assignment: &Assignment) -> &Path {
     assignment.preset.as_deref().unwrap_or(&assignment.project)
 }
 
-/// Dependency roots for a preset project: `[[id, root]]` when the base is known.
-pub fn dependencies_for(dependency: Option<(&str, &Path)>) -> Vec<Dependency> {
-    dependency
-        .map(|(id, root)| {
-            vec![Dependency {
-                id: id.to_owned(),
-                root: root.to_owned(),
-            }]
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use wlr_control::protocol::{OutputStatus, PauseState, Stage};
@@ -726,12 +706,5 @@ mod tests {
         let mut cap = (*assignment).clone();
         back.write_to(&mut cap);
         assert_eq!(cap.divisor, None, "divisor only with refresh-divisor");
-    }
-
-    #[test]
-    fn preset_dependencies() {
-        assert!(dependencies_for(None).is_empty());
-        let deps = dependencies_for(Some(("555", Path::new("/w/555"))));
-        assert_eq!(deps[0].id, "555");
     }
 }

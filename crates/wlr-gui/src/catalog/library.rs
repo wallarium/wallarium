@@ -4,10 +4,14 @@
 
 use std::path::{Path, PathBuf};
 
+use wlr_host_env::{
+    steam::{self, Source, SourceKind, SteamLibraries},
+    wallpapers::Places,
+};
+
 use super::{
     cache,
     scan::{self, CatalogEntry},
-    steam::{self, Source, SourceKind, SteamLibraries},
 };
 use crate::prefs::Prefs;
 
@@ -76,5 +80,11 @@ pub fn read(prefs: &Prefs, home: Option<&Path>, cache_dir: Option<&Path>) -> Lib
     }
     let mut entries = result.entries;
     entries.sort_by(|a, b| a.dir.cmp(&b.dir));
+    let places = Places {
+        steam: &steam,
+        folders: &prefs.library_folders,
+        home,
+    };
+    scan::find_bases(&mut entries, &places);
     Library { steam, entries }
 }

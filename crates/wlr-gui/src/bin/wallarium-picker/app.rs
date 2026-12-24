@@ -30,7 +30,6 @@ use wlr_gui::{
         query::{self, KindFilter, Query, RatingFilter, Sort, SupportFilter},
         scan::{self, CatalogEntry},
         search,
-        steam::{Source, SourceKind, SteamLibraries},
     },
     errors::{self, ErrorKey},
     i18n::{self, LanguageChoice},
@@ -49,6 +48,7 @@ use wlr_gui::{
     save_errors::{SaveErrors, UserFile},
     toasts, tr,
 };
+use wlr_host_env::steam::{Source, SourceKind, SteamLibraries};
 
 use crate::{
     AppWindow, Backend, CardData, CardGridData, DetailsData, MonitorData, RejectedData,
@@ -1290,13 +1290,11 @@ impl App {
     }
 
     fn current_compat(&self, entry: &CatalogEntry) -> Compat {
-        match compat::static_verdict(entry, &self.entries) {
+        match compat::static_verdict(entry) {
             Compat::Unknown => self
                 .status
                 .as_ref()
-                .and_then(|status| {
-                    compat::installation_verdict(entry, &self.entries, &status.installation.web)
-                })
+                .and_then(|status| compat::installation_verdict(entry, &status.installation.web))
                 .or_else(|| self.verdicts.get(entry).cloned())
                 .unwrap_or(Compat::Unknown),
             definite => definite,
@@ -1322,8 +1320,7 @@ impl App {
             .as_ref()
             .is_some_and(|status| compat::needs_browser_package(&status.installation.web))
             && self.entries.iter().any(|entry| {
-                entry.dir == assignment.project
-                    && scan::engine_kind(entry, &self.entries) == ProjectType::Web
+                entry.dir == assignment.project && scan::engine_kind(entry) == ProjectType::Web
             })
     }
 
@@ -1572,7 +1569,7 @@ impl App {
     fn inspect_job(&self, entry: &CatalogEntry) -> InspectJob {
         InspectJob {
             project: entry.dir.clone(),
-            dependencies: scan::dependencies_of(entry, &self.entries),
+            dependencies: scan::dependencies_of(entry),
             assets: self.assets(),
             output: None,
         }
@@ -3163,7 +3160,7 @@ impl App {
         let content = self
             .selected_inspection(&entry.dir)
             .map(assign::Content::of);
-        let choice = ApplyChoice::of(entry, &self.entries, self.assets(), outputs, content);
+        let choice = ApplyChoice::of(entry, self.assets(), outputs, content);
         Some((choice, label))
     }
 
@@ -3952,7 +3949,7 @@ impl App {
         if resolved.is_some() {
             self.select_launch_entry(entry);
         }
-        if !compat::static_verdict(&self.entries[entry], &self.entries).is_usable() {
+        if !compat::static_verdict(&self.entries[entry]).is_usable() {
             self.launch_apply_error(true);
             return;
         }
@@ -5990,6 +5987,7 @@ mod tests {
                 mtime_ns: 0,
                 size: 0,
             },
+            base: None,
         }
     }
 

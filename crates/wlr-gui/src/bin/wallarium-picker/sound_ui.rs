@@ -21,7 +21,6 @@ use wlr_control::protocol::{
     ErrorCode, Reply, Request, WallpaperAudio, WallpaperAudioApplied, WallpaperSettings,
 };
 use wlr_gui::{
-    catalog::{project::ProjectType, scan},
     link::Failure,
     sound,
     wallpaper_audio::{self, Edit, Mode, Note, Outcome, Sender, Step},
@@ -53,11 +52,7 @@ impl App {
     /// The base project of the selected wallpaper (a preset's base).
     fn sound_base_dir(&self) -> Option<PathBuf> {
         let entry = self.selected.and_then(|i| self.entries.get(i))?;
-        let base = (entry.meta.kind == ProjectType::Preset)
-            .then_some(entry.meta.dependency.as_deref())
-            .flatten()
-            .and_then(|id| scan::find_dependency(&self.entries, id));
-        Some(base.map_or_else(|| entry.dir.clone(), |base| base.dir.clone()))
+        Some(entry.preset_base().unwrap_or(&entry.dir).to_owned())
     }
 
     fn sound_target(&self) -> Option<Target> {
