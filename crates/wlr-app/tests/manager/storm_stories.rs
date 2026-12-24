@@ -825,7 +825,11 @@ impl Person {
                 let came = choice.came_after.is_none_or(|before| {
                     let mut later = self.world.presented[before..].iter();
                     later.any(|(on, project)| on == name && *project == choice.project)
-                });
+                }) || {
+                    // The old picture still lies under the one that is leaving.
+                    let mut there = self.world.pictures.get(*name).into_iter().flatten();
+                    there.any(|(_, project)| *project == choice.project)
+                };
                 if committed && !came {
                     let revision = choice.revision;
                     let what = format!("{name}: change {revision} is said to show and never did");
@@ -1571,6 +1575,51 @@ fn a_shared_process_that_is_late_keeps_the_old_picture() {
     );
     told.start_up = 1;
     told.shared = SharedHealth::Late;
+    live_through(&told);
+}
+
+/// Another wallpaper has its first frame on A when the person takes the old one
+/// back: the old picture is there without a new frame.
+#[test]
+fn a_wallpaper_taken_back_is_the_one_that_shows() {
+    for passes in 0..8 {
+        let mut told = story(
+            3,
+            vec![
+                (choose(Wallpaper::First, &["A", "B"]), Pause::Passes(0)),
+                (choose(Wallpaper::Second, &["C"]), Pause::Rest),
+                (choose(Wallpaper::Second, &["A"]), Pause::Passes(passes)),
+                (choose(Wallpaper::First, &["A"]), Pause::Rest),
+            ],
+        );
+        told.start_up = 1;
+        live_through(&told);
+    }
+}
+
+/// The memory holds one process. A has its first frame when the same wallpaper
+/// is chosen for A and B: that B joins is no reason to darken A.
+#[test]
+#[should_panic(expected = "went dark")]
+fn a_neighbour_that_joins_without_memory_takes_no_first_frame() {
+    let newest = Victim::Newest;
+    let again = choose_and(Wallpaper::First, &["A"], newest, Death::LeavesOne, 2);
+    let mut told = story(
+        2,
+        vec![
+            (choose(Wallpaper::Second, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::Second, &["B"]), Pause::Rest),
+            (
+                Act::Dies(Victim::Shown("A"), Death::HangsUp),
+                Pause::Passes(7),
+            ),
+            (again, Pause::Passes(3)),
+            (choose(Wallpaper::First, &["A", "B"]), Pause::Passes(5)),
+        ],
+    );
+    told.start_up = 4;
+    told.early_refusals = true;
+    told.scarce = true;
     live_through(&told);
 }
 
