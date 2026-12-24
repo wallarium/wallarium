@@ -47,7 +47,7 @@ impl Mode {
             Self::Auto => "auto",
         }
     }
-    /// Mode of a service without a saved `desktop-policy` (decision `power/auto-reasons-on-by-default`).
+    /// Mode of a service whose settings do not name one (decision `power/auto-reasons-on-by-default`).
     pub(crate) const SERVICE_DEFAULT: Self = Self::Auto;
 }
 

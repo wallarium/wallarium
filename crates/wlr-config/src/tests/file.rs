@@ -747,7 +747,11 @@ fn nothing_of_the_person_is_lost_in_a_race() {
                         Err(ReadError::Missing | ReadError::Busy(_)) => {}
                         read => {
                             let text = String::from_utf8(read.unwrap()).unwrap();
-                            assert!(text.ends_with("# конец\n"), "a part: {text}");
+                            // Cut by the editor at this moment: no text.
+                            assert!(
+                                text.is_empty() || text.ends_with("# конец\n"),
+                                "a part: {text}"
+                            );
                         }
                     }
                 }

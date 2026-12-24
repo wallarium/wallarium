@@ -1,4 +1,4 @@
-//! Wire form of manager assignments: the same JSON as the `desired.json` file.
+//! Wire form of manager assignments: as `status` tells them.
 //!
 //! These types mirror the format written and read by the manager store
 //! (`wlr-app` `config.rs` / `config_shared.rs`): the same keys, the same value

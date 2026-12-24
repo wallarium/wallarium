@@ -10,7 +10,7 @@ use super::{Inspect, OutputInfo, ProjectKind, Status};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Reply {
-    /// Status snapshot (`status`, `pause`, `resume`, `desktop-policy`).
+    /// Status snapshot (`status`, `pause`, `resume`).
     Status(Status),
     /// Desktop outputs (`list-outputs`).
     Outputs {

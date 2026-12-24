@@ -27,7 +27,7 @@ pub(super) mod output_owners;
 mod status;
 #[cfg(test)]
 use status::member_wire_stage;
-pub(crate) use transitions::{Intent, Launch};
+pub(crate) use transitions::Launch;
 
 /// A Shared process cannot show its content, found only after preparing it:
 /// uniforms that depend on the output, a scripted constant without its live
@@ -2395,10 +2395,7 @@ impl Server {
                 // the next choice these outputs run separately.
                 if refused {
                     let failure = crate::manager::problem(ProblemCode::ActivationFailed, reason);
-                    for name in &outputs {
-                        if self.keep_what_shows(name) {
-                            continue;
-                        }
+                    for name in self.keep_what_shows(&outputs) {
                         self.refuse_try(name, true, StopKind::of_refusal(code), failure.clone());
                     }
                     self.replan();

@@ -32,7 +32,7 @@ const MAX_TYPE_CHARS: usize = 32;
 /// One user property.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Property {
-    /// Property key used in `set-property`.
+    /// Name of the property.
     pub name: String,
     /// Display label (HTML removed, known `ui_` keys translated).
     pub label: String,
@@ -262,7 +262,7 @@ impl Property {
         }
     }
 
-    /// The current value as a typed wire value for `set-property`.
+    /// The current value as a typed wire value.
     pub fn typed_value(&self) -> Option<PropertyValue> {
         match &self.kind {
             PropertyKind::Slider { value, .. } => Some(PropertyValue::Number(*value)),

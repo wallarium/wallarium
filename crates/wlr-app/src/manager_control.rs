@@ -46,9 +46,8 @@ use wlr_control::{
 };
 
 use super::{
-    ApplyOrigin, Assignment, CONTROL_REQUEST_WAIT, ControlSender, MAX_BYTES, ManagerCommand,
-    OutputFailures, Queued, Server, Stage, bounded, latency, receive_bytes_until,
-    stop_output_worker,
+    Assignment, CONTROL_REQUEST_WAIT, ControlSender, MAX_BYTES, ManagerCommand, OutputFailures,
+    Queued, Server, Stage, bounded, latency, receive_bytes_until, stop_output_worker,
 };
 use crate::{
     config::Durability,
@@ -199,7 +198,7 @@ pub(super) fn error_body(error: &anyhow::Error, uncertain: bool) -> ErrorBody {
 /// Final reply shape of a queued command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplyKind {
-    /// `status` result (`pause`, `resume`, `desktop-policy`).
+    /// `status` result (`pause`, `resume`).
     Status,
     /// `accepted` result (offer-based commands).
     Accepted,
@@ -267,7 +266,6 @@ pub(super) struct ControlConn<'a> {
     accepted_offer: Option<u64>,
     /// What a `changed` reply lists.
     change: (Vec<String>, Vec<protocol::WithoutEffect>),
-    deferred_property_revisions: Option<BTreeMap<String, u64>>,
     latency_marks: Option<&'a latency::ExchangeMarks>,
 }
 
@@ -277,7 +275,6 @@ impl<'a> ControlConn<'a> {
             exchange: Some((peer, Exchange { id, kind })),
             accepted_offer: None,
             change: Default::default(),
-            deferred_property_revisions: None,
             latency_marks: None,
         }
     }
@@ -294,19 +291,7 @@ impl<'a> ControlConn<'a> {
             exchange: None,
             accepted_offer: None,
             change: Default::default(),
-            deferred_property_revisions: None,
             latency_marks: None,
-        }
-    }
-
-    /// Uses the same offer and accept while the property command finishes its live work.
-    fn defer_property_reply(&self) -> Self {
-        Self {
-            exchange: self.exchange,
-            accepted_offer: None,
-            change: Default::default(),
-            deferred_property_revisions: Some(BTreeMap::new()),
-            latency_marks: self.latency_marks,
         }
     }
 
@@ -432,10 +417,6 @@ impl<'a> ControlConn<'a> {
         server: &Server,
         revisions: BTreeMap<String, u64>,
     ) -> Result<()> {
-        if let Some(deferred) = &mut self.deferred_property_revisions {
-            *deferred = revisions;
-            return Ok(());
-        }
         // Execution can save launch failure or rollback after accepting the
         // intent. The reply still identifies the revision the client accepted.
         // A no-op that did not save an intent returns the existing revision.
@@ -668,7 +649,7 @@ pub(super) enum Incoming {
         contract: Contract,
         real_since: Instant,
     },
-    /// Coalesced `set-property` previews of one output; the queued stream is
+    /// Coalesced previews of one output; the queued stream is
     /// a clone, the reply goes to the latest waiter in `previews`.
     Preview {
         previews: Arc<property_control::Previews>,
@@ -710,6 +691,13 @@ pub(super) struct Dispatch {
 impl Server {
     /// Executes one dequeued command or coalesced property preview.
     pub(super) fn dispatch(&mut self, dispatch: Dispatch, stop: &wlr_platform::StopToken) {
+        if let Some(dispatch) = self.hold_change(dispatch) {
+            self.answer_dispatch(dispatch, stop);
+        }
+    }
+
+    /// [`Self::dispatch`] of what does not wait any more.
+    pub(super) fn answer_dispatch(&mut self, dispatch: Dispatch, stop: &wlr_platform::StopToken) {
         self.clear_pointer_analyses();
         // A reply can observe on-disk content changes since the last snapshot.
         *self.status_reasons.get_mut() = StatusReasons::default();

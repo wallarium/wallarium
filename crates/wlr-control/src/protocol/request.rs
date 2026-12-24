@@ -321,7 +321,7 @@ impl Target {
 pub enum DesktopMode {
     /// No desktop-driven pause.
     Off,
-    /// Automatic pause reasons are on. The former name `niri` is refused.
+    /// Automatic pause reasons are on.
     Auto,
 }
 
@@ -330,9 +330,6 @@ impl<'de> Deserialize<'de> for DesktopMode {
         match String::deserialize(deserializer)?.as_str() {
             "off" => Ok(Self::Off),
             "auto" => Ok(Self::Auto),
-            "niri" => Err(serde::de::Error::custom(
-                "desktop-policy mode \"niri\" was renamed to \"auto\"",
-            )),
             mode => Err(serde::de::Error::unknown_variant(mode, &["off", "auto"])),
         }
     }

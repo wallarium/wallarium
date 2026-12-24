@@ -988,15 +988,37 @@ fn a_property_in_a_change_reaches_the_running_wallpaper() {
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     fixture.server.settings = Some(Arc::clone(&desk));
 
-    let change = json!({"wallpapers": [{"wallpaper": project, "properties": {"tint": "#ff0000"}}]});
-    let change = serde_json::from_value(change).unwrap();
-    let prepared = desk.prepare(&change).ok().unwrap();
     let stop = wlr_platform::StopToken::default();
-    let conn = &mut control::ControlConn::internal();
-    fixture.server.adopt(conn, prepared, &stop).unwrap();
+    let adopt = |server: &mut Server, value: Value| {
+        let tint = json!({"wallpapers": [{"wallpaper": project, "properties": {"tint": value}}]});
+        let prepared = desk.prepare(&serde_json::from_value(tint).unwrap());
+        let conn = &mut control::ControlConn::internal();
+        server.adopt(conn, prepared.ok().unwrap(), &stop).unwrap();
+        assert!(server.candidates.is_empty());
+        assert!(!server.rejections.owes("CPU-1"));
+    };
+    let server = &mut fixture.server;
+    adopt(server, json!("#ff0000"));
     assert_tint_command(&mut peer, [1.0, 0.0, 0.0], None);
-    assert!(fixture.server.candidates.is_empty());
-    assert!(!fixture.server.rejections.owes("CPU-1"));
-    let saved = &fixture.server.desired["CPU-1"].properties["tint"];
+    let saved = &server.desired["CPU-1"].properties["tint"];
     assert_eq!(*saved, wlr_content::PropertyValue::Color([1.0, 0.0, 0.0]));
+
+    // Shown while dragging, then let go where it was: the saved value comes back.
+    let shown = BTreeMap::from([(
+        "tint".to_owned(),
+        wlr_content::PropertyValue::Color([0.0, 1.0, 0.0]),
+    )]);
+    let preview = server.plan_separate_preview("CPU-1", &shown).unwrap();
+    let revisions = &mut BTreeMap::new();
+    server
+        .send_previews("CPU-1", preview.unwrap(), revisions)
+        .unwrap();
+    assert_tint_command(&mut peer, [0.0, 1.0, 0.0], None);
+    adopt(server, json!("#ff0000"));
+    assert_tint_command(&mut peer, [1.0, 0.0, 0.0], None);
+
+    // The default comes back without a new process too.
+    adopt(server, Value::Null);
+    assert_tint_command(&mut peer, [1.0, 1.0, 1.0], None);
+    assert!(server.desired["CPU-1"].properties.is_empty());
 }

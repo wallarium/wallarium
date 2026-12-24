@@ -152,7 +152,6 @@ pub(crate) struct Rejections {
     owed: BTreeMap<String, OwedTransaction>,
     /// Per (accepted revision, output): the worker generations still retiring.
     removals: BTreeMap<(u64, String), BTreeSet<u64>>,
-    property_restore: Option<PropertyRestore>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,14 +203,6 @@ impl Rejections {
                     .flatten()
             })
     }
-}
-
-/// Tracks which previews still need their own completion while apply runs.
-#[derive(Debug)]
-struct PropertyRestore {
-    accepted: u64,
-    outputs: BTreeSet<String>,
-    debts: BTreeMap<String, OwedTransaction>,
 }
 
 /// Longest diagnostic kept in a rejection (the wire `message` bound is 2048).
@@ -859,80 +850,6 @@ impl Server {
         );
     }
 
-    /// Keeps older debts out of apply's settlement pass and returns the
-    /// outputs whose transaction still belongs to preview restoration.
-    pub(super) fn hold_property_transactions(
-        &mut self,
-        outputs: BTreeSet<String>,
-        accepted: u64,
-        apply: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<BTreeSet<String>> {
-        let debts = outputs
-            .iter()
-            .filter_map(|output| self.rejections.owed.remove_entry(output))
-            .collect();
-        self.rejections.property_restore = Some(PropertyRestore {
-            accepted,
-            outputs,
-            debts,
-        });
-        let result = apply(self);
-        let PropertyRestore {
-            outputs: mut restore,
-            debts,
-            ..
-        } = self
-            .rejections
-            .property_restore
-            .take()
-            .expect("apply runs without nesting property commands");
-        restore.retain(|output| self.rejections.owed(output) != Some(accepted));
-        for (output, debt) in debts {
-            if let Some(superseding_revision) = self.rejections.owed(&output)
-                && superseding_revision > debt.revision
-            {
-                self.emit_superseded(&output, debt.revision, superseding_revision);
-            } else {
-                self.rejections.owed.insert(output, debt);
-            }
-        }
-        result.map(|()| restore)
-    }
-
-    /// An unchanged output's apply completes when its live preview restoration does.
-    pub(super) fn complete_property_restore(
-        &mut self,
-        output: String,
-        revision: u64,
-        result: std::result::Result<(), &str>,
-    ) {
-        if let Some(owed_revision) = self.rejections.owed(&output)
-            && owed_revision <= revision
-        {
-            self.rejections.owed.remove(&output);
-            if owed_revision == revision {
-                self.settle_settings_output(&output);
-            } else {
-                self.emit_superseded(&output, owed_revision, revision);
-            }
-        }
-        let (phase, message, code, applied) = match result {
-            Ok(()) => (
-                protocol::TransactionPhase::Committed,
-                None,
-                None,
-                Some(protocol::Applied::Live),
-            ),
-            Err(reason) => (
-                protocol::TransactionPhase::Failed,
-                Some(bounded_message(reason)),
-                Some(protocol::RejectedCode::ActivationFailed),
-                None,
-            ),
-        };
-        self.emit_one(output, phase, revision, message, code, applied);
-    }
-
     /// Whether the showing process can satisfy the accepted assignment live.
     pub(super) fn output_shows_wanted_assignment(&self, name: &str) -> bool {
         (self.desired_group_of(name).is_none() || !self.launch_owed_for(name))
@@ -1350,7 +1267,7 @@ impl Server {
     /// its first frame with `reason` (`code`: why). Each output whose armed
     /// fallback still describes the saved intent gets its previous
     /// assignment, enabled flag and any recovery requirement back (and
-    /// `shared_processes` its previous value for a failed `set-settings`);
+    /// `shared_processes` its previous value for a failed change of the setting);
     /// the intent is saved under one new revision, the rejection of each restored
     /// output is recorded for status and every output of `outputs` that owes
     /// an event gets one `failed` with that revision; returns `true`.
@@ -1562,16 +1479,6 @@ impl Server {
         code: Option<protocol::RejectedCode>,
         applied: Option<protocol::Applied>,
     ) {
-        // A rollback can report its own revision. Track completion here
-        // because the bounded outbox can evict events before apply returns.
-        if let Some(restore) = &mut self.rejections.property_restore
-            && revision >= restore.accepted
-            && restore.outputs.remove(&output)
-            && let Some(previous) = restore.debts.remove(&output)
-        {
-            let accepted = restore.accepted;
-            self.emit_superseded(&output, previous.revision, accepted);
-        }
         if let Some(settings) = &self.settings {
             settings.ended(&output, revision, phase, code);
         }

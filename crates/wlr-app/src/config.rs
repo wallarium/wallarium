@@ -185,7 +185,7 @@ impl PartialEq for Wallpapers {
 impl Eq for Wallpapers {}
 
 impl Wallpapers {
-    /// The field of a saved document (the boot Store, `intent.json`) that
+    /// The field of a saved document (the boot Store) that
     /// orders its records, oldest use first; absent when there are none.
     pub const RECENCY_FIELD: &str = "wallpaper_recency";
 
@@ -284,13 +284,6 @@ impl Wallpapers {
         Ok(())
     }
 
-    /// Moves the records out of a saved document, leaving neither field.
-    pub fn take_saved(saved: &mut Value) -> Result<Self> {
-        let wallpapers = Self::from_saved(saved)?;
-        Self::default().save_into(saved)?;
-        Ok(wallpapers)
-    }
-
     /// Writes the section into a desired document; no section when empty.
     pub fn store_into(&self, document: &mut Value) -> Result<()> {
         let fields = document
@@ -332,10 +325,6 @@ impl Wallpapers {
         }
     }
 
-    pub fn contains(&self, key: &Path) -> bool {
-        self.records.contains_key(key)
-    }
-
     pub fn keys(&self) -> impl Iterator<Item = &Path> {
         self.records.keys().map(PathBuf::as_path)
     }
@@ -367,10 +356,6 @@ impl Wallpapers {
 
     pub fn remove(&mut self, key: &Path) {
         self.records.remove(key);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
     }
 }
 
