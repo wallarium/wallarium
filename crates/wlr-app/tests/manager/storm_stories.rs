@@ -825,7 +825,11 @@ impl Person {
                 let came = choice.came_after.is_none_or(|before| {
                     let mut later = self.world.presented[before..].iter();
                     later.any(|(on, project)| on == name && *project == choice.project)
-                });
+                }) || {
+                    // The old picture still lies under the one that is leaving.
+                    let mut there = self.world.pictures.get(*name).into_iter().flatten();
+                    there.any(|(_, project)| *project == choice.project)
+                };
                 if committed && !came {
                     let revision = choice.revision;
                     let what = format!("{name}: change {revision} is said to show and never did");
@@ -1089,6 +1093,10 @@ fn judge(
         if at_last && output.stage != Stage::Active && output.recovery.is_none() {
             return Err("shows a wallpaper, and its status denies it".into());
         }
+        let known = output.desired.as_ref();
+        if at_last && known.is_none_or(|known| *picture != *known.project) {
+            return Err("shows a wallpaper that its status has forgotten".into());
+        }
         return if *picture == last.project
             || !at_last
             || (earlier && (refused || wish.recovered || output.recovery.is_some()))
@@ -1167,21 +1175,88 @@ fn kind(said: &str) -> String {
     words.filter(named).collect::<Vec<_>>().join(" ")
 }
 
-/// The same complaint from fewer acts, for whoever has to understand it.
-fn shorten(mut story: Story) -> (Story, String) {
-    let mut said = complaint(&story).expect("a story that goes wrong");
-    let mut index = 0;
-    while index < story.acts.len() {
-        let mut shorter = story.clone();
-        shorter.acts.remove(index);
-        let shorter_said = complaint(&shorter).filter(|other| kind(other) == kind(&said));
-        if let Some(complaint) = shorter_said {
-            (story, said) = (shorter, complaint);
-        } else {
-            index += 1;
+/// `story` with one thing less, the largest first.
+fn simpler(story: &Story) -> Vec<Story> {
+    let mut all = Vec::new();
+    let mut with = |change: &dyn Fn(&mut Story)| {
+        let mut other = story.clone();
+        change(&mut other);
+        if other.to_string() != story.to_string() {
+            all.push(other);
+        }
+    };
+    let acts = 0..story.acts.len();
+    for index in acts.clone() {
+        with(&|story| drop(story.acts.remove(index)));
+    }
+    with(&|story| story.early_refusals = false);
+    with(&|story| story.shared = SharedHealth::Shows);
+    with(&|story| story.scarce = false);
+    with(&|story| story.lingers = 0);
+    with(&|story| story.start_up = story.start_up.saturating_sub(1));
+    for index in acts {
+        with(&|story| {
+            if let Act::Choose { dies, .. } = &mut story.acts[index].0 {
+                *dies = None;
+            }
+        });
+        for monitor in OUTPUTS {
+            with(&|story| {
+                if let Act::Choose { on, .. }
+                | Act::Stop(on)
+                | Act::Start(on)
+                | Act::StartAndDies(on, _)
+                | Act::Edit(_, on)
+                | Act::Recover(on)
+                | Act::Remove(on)
+                | Act::Unplug(on) = &mut story.acts[index].0
+                    && on.len() > 1
+                {
+                    on.retain(|name| *name != monitor);
+                }
+            });
+        }
+        for less in [0, 2, 1] {
+            let less = |passes: usize| {
+                if less == 0 {
+                    0
+                } else {
+                    passes.saturating_sub(less)
+                }
+            };
+            with(&|story| {
+                if let Pause::Passes(passes) = &mut story.acts[index].1 {
+                    *passes = less(*passes);
+                }
+            });
+            with(&|story| {
+                if let Act::Choose {
+                    dies: Some((_, _, after)),
+                    ..
+                }
+                | Act::StartAndDies(_, after) = &mut story.acts[index].0
+                {
+                    *after = less(*after);
+                }
+            });
         }
     }
-    (story, said)
+    all
+}
+
+/// The same complaint from less, for whoever has to understand it. What the
+/// manager says of the shortest story comes last.
+fn shorten(mut story: Story) -> (Story, String) {
+    let mut said = complaint(&story).expect("a story that goes wrong");
+    while let Some((shorter, complaint)) = simpler(&story).into_iter().find_map(|shorter| {
+        let complaint = complaint(&shorter).filter(|other| kind(other) == kind(&said))?;
+        Some((shorter, complaint))
+    }) {
+        (story, said) = (shorter, complaint);
+    }
+    eprintln!("storm: the shortest story from its beginning");
+    let again = complaint(&story);
+    (story, again.unwrap_or(said))
 }
 
 /// Tells the stories of `seeds`; each that goes wrong is shortened first.
@@ -1571,6 +1646,50 @@ fn a_shared_process_that_is_late_keeps_the_old_picture() {
     );
     told.start_up = 1;
     told.shared = SharedHealth::Late;
+    live_through(&told);
+}
+
+/// Another wallpaper has its first frame on A when the person takes the old one
+/// back: the old picture is there without a new frame.
+#[test]
+fn a_wallpaper_taken_back_is_the_one_that_shows() {
+    for passes in 0..8 {
+        let mut told = story(
+            3,
+            vec![
+                (choose(Wallpaper::First, &["A", "B"]), Pause::Passes(0)),
+                (choose(Wallpaper::Second, &["C"]), Pause::Rest),
+                (choose(Wallpaper::Second, &["A"]), Pause::Passes(passes)),
+                (choose(Wallpaper::First, &["A"]), Pause::Rest),
+            ],
+        );
+        told.start_up = 1;
+        live_through(&told);
+    }
+}
+
+/// The memory holds one process. A has its first frame when the same wallpaper
+/// is chosen for A and B: that B joins is no reason to darken A.
+#[test]
+fn a_neighbour_that_joins_without_memory_takes_no_first_frame() {
+    let newest = Victim::Newest;
+    let again = choose_and(Wallpaper::First, &["A"], newest, Death::LeavesOne, 2);
+    let mut told = story(
+        2,
+        vec![
+            (choose(Wallpaper::Second, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::Second, &["B"]), Pause::Rest),
+            (
+                Act::Dies(Victim::Shown("A"), Death::HangsUp),
+                Pause::Passes(7),
+            ),
+            (again, Pause::Passes(3)),
+            (choose(Wallpaper::First, &["A", "B"]), Pause::Passes(5)),
+        ],
+    );
+    told.start_up = 4;
+    told.early_refusals = true;
+    told.scarce = true;
     live_through(&told);
 }
 
@@ -2005,4 +2124,40 @@ mod held_desktop {
         server.observe_the_desktop(now + std::time::Duration::from_secs(61));
         assert!(server.desktop_keeper.as_ref().unwrap().trial_is_over());
     }
+}
+
+/// The shared process refused every wallpaper, and what is left of it still goes
+/// when A, which shows, and B are started.
+#[test]
+fn a_start_while_a_refused_process_leaves_is_answered() {
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::Second, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(0)),
+            (choose(Wallpaper::Second, &["C"]), Pause::Rest),
+            (Act::StartAndDies(vec!["A", "B"], 0), Pause::Passes(1)),
+        ],
+    );
+    told.start_up = 4;
+    told.lingers = 5;
+    told.shared = SharedHealth::Refuses;
+    live_through(&told);
+}
+
+/// A process that answers at once refuses its wallpaper in the same pass.
+#[test]
+fn a_wallpaper_refused_at_once_goes_back_to_the_one_before() {
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::First, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(0)),
+            (choose(Wallpaper::Second, &["C"]), Pause::Rest),
+            (choose(Wallpaper::Broken, &["C"]), Pause::Passes(0)),
+        ],
+    );
+    told.start_up = 0;
+    told.shortage = Shortage::Device;
+    live_through(&told);
 }
