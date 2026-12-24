@@ -893,6 +893,7 @@ mod tests {
                 output("DP-2", None),
             ],
             wallpapers: vec![WallpaperStatus {
+                name: None,
                 key: "/nowhere/doom".into(),
                 audio: WallpaperAudio {
                     volume: Some(26),

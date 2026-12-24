@@ -155,12 +155,18 @@ pub enum ErrorKey {
     /// A Web wallpaper without the browser package: the manager says only that the
     /// wallpaper failed, its `installation` status says why.
     BrowserPackageMissing,
+    /// [`ErrorCode::ChangeRefused`].
+    ChangeRefused,
+    /// [`ErrorCode::ConfigInvalid`].
+    ConfigInvalid,
+    /// [`ErrorCode::ConfigReadOnly`].
+    ConfigReadOnly,
 }
 
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 62] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -220,6 +226,9 @@ impl ErrorKey {
         Self::ResourceExhausted,
         Self::DesktopUnsupported,
         Self::BrowserPackageMissing,
+        Self::ChangeRefused,
+        Self::ConfigInvalid,
+        Self::ConfigReadOnly,
     ];
 
     /// The index the UI table is keyed by.
@@ -252,6 +261,9 @@ pub fn code_key(code: ErrorCode) -> ErrorKey {
         ErrorCode::PendingTransaction => ErrorKey::PendingTransaction,
         ErrorCode::RecoveryRequired => ErrorKey::RecoveryRequired,
         ErrorCode::PreflightFailed => ErrorKey::PreflightFailed,
+        ErrorCode::ChangeRefused => ErrorKey::ChangeRefused,
+        ErrorCode::ConfigInvalid => ErrorKey::ConfigInvalid,
+        ErrorCode::ConfigReadOnly => ErrorKey::ConfigReadOnly,
         ErrorCode::PropertyRejected => ErrorKey::PropertyRejected,
         ErrorCode::NotAccepted => ErrorKey::NotAccepted,
         ErrorCode::DeadlineExceeded => ErrorKey::DeadlineExceeded,
@@ -355,6 +367,9 @@ mod tests {
             ErrorCode::PendingTransaction,
             ErrorCode::RecoveryRequired,
             ErrorCode::PreflightFailed,
+            ErrorCode::ChangeRefused,
+            ErrorCode::ConfigInvalid,
+            ErrorCode::ConfigReadOnly,
             ErrorCode::PropertyRejected,
             ErrorCode::NotAccepted,
             ErrorCode::DeadlineExceeded,
@@ -454,7 +469,7 @@ mod tests {
         let what = ui_indices("what");
         let todo = ui_indices("todo");
         assert_eq!(
-            ErrorKey::BrowserPackageMissing.index() + 1,
+            ErrorKey::ConfigReadOnly.index() + 1,
             ErrorKey::ALL.len() as i32,
             "ALL ends with the last variant"
         );

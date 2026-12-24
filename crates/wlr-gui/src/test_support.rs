@@ -45,6 +45,7 @@ pub fn empty_status() -> wlr_control::protocol::Status {
         },
         outputs: Vec::new(),
         settings: wlr_control::protocol::ManagerSettings::default(),
+        config: None,
         installation: Default::default(),
         diagnostics: None,
     }

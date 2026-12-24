@@ -116,6 +116,7 @@ fn status_with_problems() -> Status {
         }],
         settings: ManagerSettings::default(),
         wallpapers: Vec::new(),
+        config: None,
         installation: wlr_control::protocol::InstallationStatus::default(),
         diagnostics: None,
     }

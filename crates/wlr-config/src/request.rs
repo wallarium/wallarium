@@ -1,7 +1,9 @@
 //! A request to change settings, read with the table of keys of the file.
 
 use toml_edit::{Array, Item, Value};
-use wlr_control::protocol::{Keys, ProjectKind, RejectionCode, SettingsChange, WallpaperChange};
+use wlr_control::protocol::{
+    Keys, ProjectKind, RefusedKey, RejectionCode, SettingsChange, WallpaperChange,
+};
 
 use crate::{
     choice::{Choice, Chosen},
@@ -64,6 +66,33 @@ pub enum RefusalKind {
     SameOnEveryMonitor,
     /// The wallpaper does not take this property.
     Property(RejectionCode),
+}
+
+impl Refusal {
+    /// The refusal as the protocol tells it.
+    pub fn wire(&self) -> RefusedKey {
+        let similar = match &self.kind {
+            RefusalKind::Key(
+                ProblemKind::UnknownKey { similar, .. }
+                | ProblemKind::UnknownWallpaperKey { similar, .. },
+            ) => *similar,
+            _ => None,
+        };
+        RefusedKey {
+            key: self.key.clone(),
+            code: match &self.kind {
+                RefusalKind::Key(problem) => problem.code(),
+                RefusalKind::UnknownMonitor => "unknown-monitor",
+                RefusalKind::NoMonitors => "no-monitors",
+                RefusalKind::Twice => "twice",
+                RefusalKind::SameOnEveryMonitor => "same-on-every-monitor",
+                RefusalKind::Property(RejectionCode::UnknownProperty) => "unknown-property",
+                RefusalKind::Property(_) => "wrong-property-value",
+            }
+            .to_owned(),
+            similar: similar.map(str::to_owned),
+        }
+    }
 }
 
 /// What `request` asks for, given the settings now and the machine.

@@ -62,3 +62,31 @@ pub struct WallpaperChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs: Option<Vec<String>>,
 }
+
+impl SettingsChange {
+    /// Whether nothing is asked for.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Connectors a wallpaper is chosen for, in the order of the request.
+    pub fn wallpaper_chosen_for(&self) -> impl Iterator<Item = &str> {
+        self.monitors
+            .iter()
+            .filter(|monitors| monitors.set.contains_key("wallpaper"))
+            .flat_map(|monitors| monitors.outputs.iter().map(String::as_str))
+    }
+}
+
+/// A key of a change that does not fit (`change-refused`). The value is never a
+/// part of it: it may be private.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedKey {
+    /// Its full name as in the file (`monitor.DP-1.fps`).
+    pub key: String,
+    /// Stable name of the reason (`wrong-value`, `unknown-monitor`).
+    pub code: String,
+    /// The known key it resembles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similar: Option<String>,
+}

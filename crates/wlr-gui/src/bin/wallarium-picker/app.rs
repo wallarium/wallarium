@@ -5382,6 +5382,7 @@ mod tests {
             },
             outputs: Vec::new(),
             settings: ManagerSettings::default(),
+            config: None,
             installation: Default::default(),
             diagnostics: None,
         }

@@ -989,6 +989,7 @@ fn bare_status(state: &State) -> Status {
             })
             .collect(),
         wallpapers: Vec::new(),
+        config: None,
         installation: Default::default(),
         diagnostics: None,
     }

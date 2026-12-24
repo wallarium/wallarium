@@ -409,6 +409,7 @@ fn status(revision: u64) -> Status {
         outputs: Vec::new(),
         wallpapers: Vec::new(),
         settings: protocol::ManagerSettings::default(),
+        config: None,
         installation: wlr_control::protocol::InstallationStatus::default(),
         diagnostics: None,
     }

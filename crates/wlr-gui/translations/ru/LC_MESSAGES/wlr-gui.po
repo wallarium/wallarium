@@ -2183,3 +2183,18 @@ msgstr "Настройки ещё не записаны. Окно продолж
 
 msgid "The last change of the settings was not written: the file was busy. Make it again."
 msgstr "Последняя правка настроек не записалась: файл был занят. Сделайте её ещё раз."
+
+msgid "The wallpaper service did not accept the change: a setting does not fit."
+msgstr "Служба обоев не приняла изменение: одна из настроек не подходит."
+
+msgid "Open the details; if the error repeats, update the app and the engine to the same build."
+msgstr "Откройте подробности; если ошибка повторится, обновите приложение и движок до одной сборки."
+
+msgid "There is a mistake in the settings file, so the service changes nothing in it."
+msgstr "В файле настроек ошибка, поэтому служба ничего в нём не меняет."
+
+msgid "“wallarium config check” explains every mistake. Correct the file and try again."
+msgstr "Каждую ошибку объясняет команда «wallarium config check». Исправьте файл и попробуйте снова."
+
+msgid "Change the settings in the file itself."
+msgstr "Измените настройки в самом файле."

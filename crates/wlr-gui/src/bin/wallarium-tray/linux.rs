@@ -803,6 +803,7 @@ mod tests {
             outputs: Vec::new(),
             wallpapers: Vec::new(),
             settings: Default::default(),
+            config: None,
             installation: Default::default(),
             diagnostics: None,
         };

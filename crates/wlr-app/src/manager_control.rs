@@ -1736,6 +1736,7 @@ impl Server {
             outputs,
             wallpapers: self.wallpaper_statuses(),
             settings: serde_json::from_value(self.desktop.manager().value()).unwrap_or_default(),
+            config: None,
             installation: self.installation.status(),
             diagnostics: None,
         }
@@ -2617,7 +2618,19 @@ fn release_request(bytes: &[u8]) -> Result<(u64, Request), ErrorBody> {
             ErrorCode::NotSupported,
             format!("this manager does not support {capability}"),
         )),
-        _ => Ok((id, request)),
+        _ => Ok((id, one_preview(request))),
+    }
+}
+
+/// A preview under either of its names, until `set-property` goes.
+fn one_preview(request: Request) -> Request {
+    match request {
+        Request::PreviewProperties { outputs, values } => Request::SetProperty {
+            outputs,
+            values,
+            mode: protocol::ApplyMode::Preview,
+        },
+        request => request,
     }
 }
 

@@ -771,6 +771,7 @@ mod tests {
                 })
                 .collect(),
             settings: Default::default(),
+            config: None,
             installation: Default::default(),
             diagnostics: None,
         }

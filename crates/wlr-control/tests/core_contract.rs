@@ -48,6 +48,7 @@ fn state() -> (Status, Value) {
     ];
     status.wallpapers = vec![
         WallpaperStatus {
+            name: None,
             key: "/w/a".into(),
             audio: WallpaperAudio {
                 volume: Some(40),
@@ -58,6 +59,7 @@ fn state() -> (Status, Value) {
             sound: None,
         },
         WallpaperStatus {
+            name: None,
             key: "/w/b".into(),
             audio: WallpaperAudio::default(),
             sound: None,

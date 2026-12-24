@@ -30,6 +30,7 @@ fn status(revision: u64) -> Status {
         },
         outputs: Vec::new(),
         settings: wlr_control::protocol::ManagerSettings::default(),
+        config: None,
         installation: Default::default(),
         diagnostics: None,
     }

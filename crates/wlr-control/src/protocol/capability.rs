@@ -22,6 +22,8 @@ pub enum Capability {
     SetAssignment,
     /// `set-wallpaper-audio`, including its audio precondition.
     WallpaperAudio,
+    /// `change`.
+    Change,
     /// `remove-assignment`.
     RemoveAssignment,
     /// `set-property` and `revert-preview`.
@@ -54,6 +56,7 @@ closed_code_enum!(Capability {
     Inspect => "inspect",
     SetAssignment => "set-assignment",
     WallpaperAudio => "wallpaper-audio",
+    Change => "change",
     RemoveAssignment => "remove-assignment",
     SetProperty => "set-property",
     SelectPreset => "select-preset",

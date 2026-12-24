@@ -838,6 +838,7 @@ impl Server {
         keys.extend(self.wallpapers.keys());
         keys.into_iter()
             .map(|key| wlr_control::protocol::WallpaperStatus {
+                name: None,
                 key: key.to_owned(),
                 audio: self.wallpapers.audio(key).wire(),
                 sound: self.wallpaper_sound_status(key),
