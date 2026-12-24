@@ -188,12 +188,11 @@
     return out;
   }
   function readVec(value, n, what) {
-    let c;
-    if (isArray(value)) c = value;
-    else if (value !== null && typeof value === 'object') c = [value.x, value.y, value.z, value.w];
-    else throw new TypeErrorC(what + ' requires a vector');
-    const out = [];
-    for (let i = 0; i < n; ++i) out[i] = finite(c[i], what);
+    const array = isArray(value);
+    if (!array && (value === null || typeof value !== 'object')) throw new TypeErrorC(what + ' requires a vector');
+    const out = [finite(array ? value[0] : value.x, what), finite(array ? value[1] : value.y, what)];
+    if (n > 2) out[2] = finite(array ? value[2] : value.z, what);
+    if (n > 3) out[3] = finite(array ? value[3] : value.w, what);
     return out;
   }
   function makeVec(c) {
@@ -303,25 +302,33 @@
     return v;
   }
   function setLayer(rec, key, value) {
+    if (isTextProperty(key) && rec.kind !== 'text') unsupported('layer.' + key + ' on a non-text layer');
+    if (key === 'alignment' && typeof value === 'string' && hasOwn(ALIGNMENTS, value)) value = ALIGNMENTS[value];
+    // Before anything is converted: scripts write the same values every frame.
+    if (reported(rec, key) && holds(rec.values[key], value)) return;
     storeLayer(rec, key, layerValue(rec.kind, key, value));
+  }
+  // Whether writing the held value again has nothing to report. An unchanged
+  // authored point size needs no report either; a clone still sends its config
+  // on its first write.
+  function reported(rec, key) {
+    return rec.dirty[key] === true || (key === 'pointsize' && rec.created === null);
+  }
+  // Whether converting `value` would give `held`: a finite number, a boolean,
+  // a string or an array of 2-3 finite numbers.
+  function holds(held, value) {
+    if (!isArray(held)) return held === value;
+    if (value === null || typeof value !== 'object') return false;
+    if (isArray(value)) return held[0] === value[0] && held[1] === value[1] && (held.length === 2 || held[2] === value[2]);
+    return held[0] === value.x && held[1] === value.y && (held.length === 2 || held[2] === value.z);
   }
   function storeLayer(rec, key, v) {
     if (v === SKIP_LAYER_VALUE) return;
-    // Modules return the same value every frame: a write that leaves an
-    // reported value as it is marks nothing. An unchanged authored point size
-    // also needs no report; a clone still sends its config on its first write.
-    if ((rec.dirty[key] === true || (key === 'pointsize' && rec.created === null)) &&
-        sameValue(rec.values[key], v)) return;
+    // A different spelling of the held value (text after a NUL) marks nothing.
+    if (reported(rec, key) && holds(rec.values[key], v)) return;
     rec.values[key] = v;
     rec.dirty[key] = true;
     touch(rec);
-  }
-  // Values of one LAYER_KINDS key: finite numbers, booleans, strings or
-  // arrays of 2-3 finite numbers.
-  function sameValue(a, b) {
-    if (!isArray(a)) return a === b;
-    for (let i = 0; i < a.length; ++i) if (a[i] !== b[i]) return false;
-    return true;
   }
   // Effects of a layer (IEffect): stable handles, visibility only. Material
   // access (getMaterial, setMaterialProperty, executeMaterialFunction) is an
@@ -476,6 +483,101 @@
       isPlaying() { return s.state === 'playing'; },
     };
   }
+  // A layer handle. Its members are accessors of one shared prototype, so a
+  // read or write runs only the code of that member. Every other name passes
+  // through the prototype chain to `unknownMembers`, which refuses it by name.
+  //
+  // Scripts reach the prototypes too, and all layers share them: what would
+  // change one is refused as on the handle. The handlers inherit nothing, or a
+  // script could add a trap through `Object.prototype`.
+  const objectRefusals = {
+    __proto__: null,
+    defineProperty(t, key) { return unsupported('layer.' + StringC(key) + ' (define)'); },
+    deleteProperty(t, key) { return unsupported('layer.' + StringC(key) + ' (delete)'); },
+    setPrototypeOf() { return unsupported('layer prototype (write)'); },
+  };
+  const unknownMembers = new ProxyC(freeze(create(null)), freeze({
+    __proto__: null,
+    ...objectRefusals,
+    get(t, key, handle) {
+      if (typeof key === 'symbol') return undefined;
+      const rec = liveRecord(handle, key);
+      if (hasOwn(rec.methods, key)) return rec.methods[key];
+      if (key === 'then' || key === 'toJSON') return undefined;
+      return unsupported('layer.' + key);
+    },
+    set(t, key) { return unsupported('layer.' + StringC(key) + ' (write)'); },
+    has() { return false; },
+  }));
+  let recordOfHandle;
+  // A member read or written through an object that only inherits from a handle
+  // or wraps it.
+  function foreign(key) { return unsupported('layer.' + key + ' through another object'); }
+  function liveRecord(handle, key) {
+    const rec = recordOfHandle(handle, key);
+    if (rec.destroyed) unsupported('destroyed layer access');
+    return rec;
+  }
+  // Refusals an accessor cannot give: they concern the handle as an object.
+  const handleTraps = freeze({
+    __proto__: null,
+    ...objectRefusals,
+    has(t, key) {
+      if (typeof key !== 'string') return false;
+      const rec = recordOfHandle(t, key);
+      return key in layerMembers || hasOwn(rec.methods, key) || (key === 'volume' && rec.sound !== null);
+    },
+  });
+  const layerMembers = create(unknownMembers);
+  // Returning the object from the base constructor puts the private field of
+  // the derived class on it, also when it is a proxy.
+  class Given { constructor(object) { return object; } }
+  class LayerRecord extends Given {
+    #rec;
+    constructor(object, rec) { super(object); this.#rec = rec; }
+    static {
+      recordOfHandle = (handle, key) => (#rec in handle ? handle.#rec : foreign(key));
+      const member = (key, get, set) => defineProperty(layerMembers, key, { get, set });
+      for (const key of keysOf(LAYER_KINDS)) {
+        const kind = LAYER_KINDS[key];
+        const text = isTextProperty(key);
+        member(key, function () {
+          const rec = #rec in this ? this.#rec : foreign(key);
+          if (rec.destroyed) unsupported('destroyed layer access');
+          return text && rec.kind !== 'text' ? undefined : toScript(kind, rec.values[key]);
+        }, function (value) {
+          const rec = #rec in this ? this.#rec : foreign(key);
+          if (rec.destroyed) unsupported('destroyed layer access');
+          // Writing undefined to a writable property keeps its value (decision `scenescript/undefined-write-keeps-value`).
+          if (value === undefined && !(text && rec.kind !== 'text')) return;
+          setLayer(rec, key, value);
+        });
+      }
+      const readOnly = key => () => unsupported('layer.' + key + ' (write)');
+      member('name', function () { return liveRecord(this, 'name').name; }, readOnly('name'));
+      member('id', function () { return liveRecord(this, 'id').id; }, readOnly('id'));
+      // IImageLayer.solid: click-event participation (decision `particles/layer-solid-stored-bool`).
+      member('solid', function () { return liveRecord(this, 'solid').solid; }, function (value) {
+        const rec = liveRecord(this, 'solid');
+        if (value !== undefined) rec.solid = readBool(value, 'layer.solid');
+      });
+    }
+  }
+  freeze(layerMembers);
+  // ISoundLayer.volume exists only on layers with sound.
+  const soundMembers = freeze(create(layerMembers, {
+    volume: {
+      get() { return liveRecord(this, 'volume').sound.volume; },
+      set(value) {
+        const rec = liveRecord(this, 'volume');
+        if (value !== undefined) setSoundVolume(rec, value);
+      },
+    },
+  }));
+  function newHandle(rec) {
+    const members = new LayerRecord(create(rec.sound === null ? layerMembers : soundMembers), rec);
+    return new LayerRecord(new ProxyC(members, handleTraps), rec);
+  }
   function newLayer(init, created) {
     if (layers.length >= MAX_LAYERS) throw new RangeErrorC('scene layer limit');
     const rec = {
@@ -514,49 +616,7 @@
       for (const key of keysOf(sound)) methods[key] = sound[key];
     }
     rec.methods = freeze(methods);
-    const target = create(null);
-    const handle = new ProxyC(target, {
-      get(t, key) {
-        if (typeof key === 'symbol') return undefined;
-        if (rec.destroyed) unsupported('destroyed layer access');
-        if (hasOwn(LAYER_KINDS, key)) {
-          if (isTextProperty(key) && rec.kind !== 'text') return undefined;
-          return toScript(LAYER_KINDS[key], rec.values[key]);
-        }
-        if (key === 'name') return rec.name;
-        if (key === 'id') return rec.id;
-        if (key === 'volume' && rec.sound !== null) return rec.sound.volume;
-        // IImageLayer.solid: click-event participation (decision `particles/layer-solid-stored-bool`).
-        if (key === 'solid') return rec.solid;
-        if (hasOwn(rec.methods, key)) return rec.methods[key];
-        if (key === 'then' || key === 'toJSON') return undefined;
-        return unsupported('layer.' + key);
-      },
-      // Writing undefined to a writable property keeps its value (decision `scenescript/undefined-write-keeps-value`).
-      set(t, key, value) {
-        const soundVolume = key === 'volume' && rec.sound !== null;
-        if (!soundVolume && key !== 'solid' && !hasOwn(LAYER_KINDS, key)) {
-          return unsupported('layer.' + StringC(key) + ' (write)');
-        }
-        if (rec.destroyed) unsupported('destroyed layer access');
-        if (value === undefined) {
-          if (isTextProperty(key) && rec.kind !== 'text') unsupported('layer.' + key + ' on a non-text layer');
-          return true;
-        }
-        if (soundVolume) {
-          setSoundVolume(rec, value);
-        } else if (key === 'solid') {
-          rec.solid = readBool(value, 'layer.solid');
-        } else {
-          setLayer(rec, key, value);
-        }
-        return true;
-      },
-      has(t, key) { return typeof key === 'string' && (hasOwn(LAYER_KINDS, key) || key === 'name' || key === 'id' || key === 'solid' || (key === 'volume' && rec.sound !== null) || hasOwn(rec.methods, key)); },
-      defineProperty(t, key) { return unsupported('layer.' + StringC(key) + ' (define)'); },
-      deleteProperty(t, key) { return unsupported('layer.' + StringC(key) + ' (delete)'); },
-      setPrototypeOf() { return unsupported('layer prototype (write)'); },
-    });
+    const handle = newHandle(rec);
     rec.handle = handle;
     ReflectApply(wmSet, handles, [handle, rec]);
     layers[layers.length] = rec;

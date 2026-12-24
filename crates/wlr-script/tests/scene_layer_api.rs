@@ -1048,6 +1048,235 @@ fn effect_material_access_and_name_writes_are_refused_by_name() {
     }
 }
 
+/// Every way to reach past the layer API is refused by name, also when the
+/// script swallows the exception.
+#[test]
+fn unknown_layer_members_are_refused_by_name() {
+    for (access, api) in [
+        ("thisLayer.bogus", "layer.bogus"),
+        ("thisLayer.bogus()", "layer.bogus"),
+        ("thisLayer.volume", "layer.volume"),
+        ("thisLayer.play()", "layer.play"),
+        ("thisLayer.toString()", "layer.toString"),
+        ("thisLayer.bogus = 1", "layer.bogus (write)"),
+        ("thisLayer.volume = 1", "layer.volume (write)"),
+        ("thisLayer.name = 'x'", "layer.name (write)"),
+        ("thisLayer.id = 1", "layer.id (write)"),
+        ("thisLayer.getEffect = null", "layer.getEffect (write)"),
+        (
+            "Object.defineProperty(thisLayer, 'origin', {value: 1})",
+            "layer.origin (define)",
+        ),
+        ("delete thisLayer.origin", "layer.origin (delete)"),
+        (
+            "Object.setPrototypeOf(thisLayer, null)",
+            "layer prototype (write)",
+        ),
+    ] {
+        let source = format!("export function init(v){{ try {{ {access}; }} catch (e) {{}} }}");
+        let outcome = run(
+            &setup(
+                vec![layer("a", LayerKind::Image)],
+                vec![program(
+                    0,
+                    Binding::Visible,
+                    ScriptValue::Bool(true),
+                    &source,
+                )],
+            ),
+            0,
+        );
+        assert_eq!(
+            outcome.unwrap_err(),
+            SceneError::Unsupported(api.into()),
+            "{access}"
+        );
+    }
+}
+
+/// Scripts of one scene share the prototypes of its handles: no script changes
+/// them for the others.
+#[test]
+fn shared_layer_prototypes_cannot_be_changed() {
+    let members = "Object.getPrototypeOf(thisLayer)";
+    let unknown = "Object.getPrototypeOf(Object.getPrototypeOf(thisLayer))";
+    for (access, api) in [
+        (
+            format!("Object.defineProperty({unknown}, 'getEffect', {{value: 1}})"),
+            "layer.getEffect (define)",
+        ),
+        (
+            format!("Object.defineProperty({unknown}, 'extra', {{value: 1, enumerable: true}})"),
+            "layer.extra (define)",
+        ),
+        (
+            format!("Object.defineProperty({unknown}, Symbol.iterator, {{value: 1}})"),
+            "layer.Symbol(Symbol.iterator) (define)",
+        ),
+        (
+            format!("{unknown}.getEffect = 1"),
+            "layer.getEffect (write)",
+        ),
+        (
+            format!("delete {unknown}.getEffect"),
+            "layer.getEffect (delete)",
+        ),
+        (
+            format!("Object.setPrototypeOf({unknown}, {{}})"),
+            "layer prototype (write)",
+        ),
+    ] {
+        let source = format!("export function init(v){{ try {{ {access}; }} catch (e) {{}} }}");
+        assert_eq!(
+            refusal(&source),
+            SceneError::Unsupported(api.into()),
+            "{access}"
+        );
+    }
+    // The members themselves are frozen: an ordinary error of that script.
+    for access in [
+        format!("Object.defineProperty({members}, 'origin', {{value: 1}})"),
+        format!("Object.setPrototypeOf({members}, null)"),
+    ] {
+        let source = format!(
+            "export function update(v) {{ try {{ {access}; }} catch (e) {{ return e.name; }} return 'changed'; }}"
+        );
+        assert_eq!(text_of(&source), "TypeError", "{access}");
+    }
+}
+
+/// A trap name on `Object.prototype` is no trap of a handle.
+#[test]
+fn object_prototype_cannot_take_over_layer_access() {
+    let source = r#"
+        for (const trap of ['get', 'set', 'has', 'ownKeys', 'getPrototypeOf', 'getOwnPropertyDescriptor']) {
+            Object.prototype[trap] = () => { throw new Error('taken over by ' + trap); };
+        }
+        export function update(value) {
+            thisLayer.alpha = 0.5;
+            return [thisLayer.origin.x, thisLayer.alpha, 'origin' in thisLayer,
+                Object.keys(thisLayer).length].join(' ');
+        }"#;
+    assert_eq!(text_of(source), "100 0.5 true 0");
+}
+
+/// A handle's members work on the handle only.
+#[test]
+fn layer_members_through_another_object_are_refused_by_name() {
+    for access in [
+        "Object.create(thisLayer).origin",
+        "Object.create(thisLayer).origin = new Vec3(1)",
+        "new Proxy(thisLayer, {}).origin",
+        "Reflect.set(thisLayer, 'origin', new Vec3(1), {})",
+    ] {
+        let source = format!("export function init(v){{ try {{ {access}; }} catch (e) {{}} }}");
+        assert_eq!(
+            refusal(&source),
+            SceneError::Unsupported("layer.origin through another object".into()),
+            "{access}"
+        );
+    }
+}
+
+/// The error of a scene whose only script is `source`.
+fn refusal(source: &str) -> SceneError {
+    run(
+        &setup(
+            vec![layer("a", LayerKind::Image)],
+            vec![program(
+                0,
+                Binding::Visible,
+                ScriptValue::Bool(true),
+                source,
+            )],
+        ),
+        0,
+    )
+    .unwrap_err()
+}
+
+/// The text `source` gives its text layer on the first tick.
+fn text_of(source: &str) -> String {
+    let outcome = run(
+        &setup(
+            vec![layer("a", LayerKind::Text)],
+            vec![program(
+                0,
+                Binding::Text,
+                ScriptValue::Text("init".into()),
+                source,
+            )],
+        ),
+        1,
+    )
+    .unwrap();
+    assert!(outcome.programs[0].live, "{outcome:?}");
+    outcome.layers[0].changes.text.clone().unwrap_or_default()
+}
+
+/// The members a layer has depend on its kind, and a handle shows them all.
+#[test]
+fn a_handle_lists_exactly_the_members_of_its_layer() {
+    let source = r#"
+        export function update(value) {
+            const has = [];
+            for (const key of ['origin', 'text', 'solid', 'name', 'getEffect', 'volume', 'play', 'bogus', 'toString']) {
+                if (key in thisLayer) has.push(key);
+            }
+            return has.join(' ') + ' ' + (Object.getPrototypeOf(thisLayer) !== Object.prototype)
+                + ' ' + Object.keys(thisLayer).length;
+        }"#;
+    let outcome = run(
+        &setup(
+            vec![layer("a", LayerKind::Text)],
+            vec![program(
+                0,
+                Binding::Text,
+                ScriptValue::Text("init".into()),
+                source,
+            )],
+        ),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        outcome.layers[0].changes.text.as_deref(),
+        Some("origin text solid name getEffect true 0")
+    );
+}
+
+/// Methods and accessors belong to the handle they were read from.
+#[test]
+fn a_destroyed_layer_refuses_every_member() {
+    for access in [
+        "bar.origin",
+        "bar.origin = new Vec3(1)",
+        "bar.name",
+        "bar.solid",
+        "bar.getEffect",
+    ] {
+        let source = format!(
+            "let bar;
+             export function init(v) {{ bar = thisScene.createLayer('models/bar.json'); }}
+             export function update(v) {{ thisScene.destroyLayer(bar); try {{ {access}; }} catch (e) {{ return 'refused'; }} return 'allowed'; }}"
+        );
+        let outcome = run(
+            &setup(
+                vec![layer("a", LayerKind::Text)],
+                vec![program(
+                    0,
+                    Binding::Text,
+                    ScriptValue::Text("init".into()),
+                    &source,
+                )],
+            ),
+            1,
+        )
+        .unwrap();
+        assert!(!outcome.programs[0].live, "{access}: {outcome:?}");
+    }
+}
+
 #[test]
 fn effect_and_parent_setup_bounds_are_checked() {
     let image = with_effects(layer("a", LayerKind::Image), &[("e", true)]);
