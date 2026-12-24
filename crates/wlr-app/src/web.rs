@@ -960,14 +960,6 @@ impl WebMedia {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PaintAdmission {
-    Ordinary,
-    Managed {
-        submitted: Option<wlr_web::CefActivationReceipt>,
-    },
-}
-
 /// What becomes of a fresh paint: staged for upload, or back to its view.
 enum PaintDisposition {
     Stage,
@@ -978,22 +970,6 @@ enum PaintDisposition {
 enum RelaunchPolicy {
     SingleAttempt,
     RetryWithBackoff,
-}
-
-fn retain_activation_paint<I: PartialEq, R: PartialEq>(
-    staged: Option<(I, u64, R)>,
-    current: Option<(I, u64, R)>,
-    submitted: Option<R>,
-) -> bool {
-    match (staged, current) {
-        (Some((identity, sequence, receipt)), Some((expected, expected_sequence, current))) => {
-            identity == expected
-                && sequence == expected_sequence
-                && receipt == current
-                && submitted != Some(receipt)
-        }
-        _ => false,
-    }
 }
 
 impl WebPlayback {
@@ -1380,17 +1356,7 @@ impl WebPlayback {
     }
 
     pub fn update(&mut self) -> Result<()> {
-        self.update_with_admission(|_| PaintAdmission::Ordinary)
-    }
-    /// [`Self::update`] of a managed playback: `submitted` is the activation
-    /// capture of a page whose first present the manager accepted.
-    pub fn update_managed(
-        &mut self,
-        submitted: impl Fn(&WebPageId) -> Option<wlr_web::CefActivationReceipt>,
-    ) -> Result<()> {
-        self.update_with_admission(|page| PaintAdmission::Managed {
-            submitted: submitted(page),
-        })
+        self.update_keeping(|_| false)
     }
     /// Delivers changed user properties to the page (`applyUserProperties`).
     /// The browser also keeps them for a recovered or navigated document.
@@ -1433,10 +1399,10 @@ impl WebPlayback {
                 })
             }))
     }
-    fn update_with_admission(
-        &mut self,
-        admission: impl Fn(&WebPageId) -> PaintAdmission,
-    ) -> Result<()> {
+    /// [`Self::update`] that leaves the staged paint of a page alone while `keep` names the
+    /// page. Otherwise a newer paint replaces it: the staged one goes back first, and the
+    /// newer one may take several updates to arrive.
+    pub fn update_keeping(&mut self, keep: impl Fn(&WebPageId) -> bool) -> Result<()> {
         let started = Instant::now();
         if let Some(trace) = &mut self.trace {
             if let Some(previous) = trace.dispatch {
@@ -1445,7 +1411,7 @@ impl WebPlayback {
             }
             trace.dispatch = Some(started);
         }
-        let result = match self.update_inner(admission) {
+        let result = match self.update_inner(keep) {
             Ok(()) => Ok(()),
             Err(error) => match error.downcast::<wlr_web::WebError>() {
                 Ok(error) => self.request_recovery(error),
@@ -1524,7 +1490,7 @@ impl WebPlayback {
         }
         Ok(())
     }
-    fn update_inner(&mut self, admission: impl Fn(&WebPageId) -> PaintAdmission) -> Result<()> {
+    fn update_inner(&mut self, keep: impl Fn(&WebPageId) -> bool) -> Result<()> {
         if let Some(failure) = &self.cleanup_failure {
             bail!("CEF cleanup: {failure}");
         }
@@ -1622,19 +1588,20 @@ impl WebPlayback {
         }
         for index in 0..self.pages.len() {
             let page = self.pages.number_at(index);
-            let admission = admission(self.pages.get(page)?.id());
-            self.update_page(page, admission)?;
+            let keep = keep(self.pages.get(page)?.id());
+            self.update_page(page, keep)?;
             if self.recovery_requested {
                 break;
             }
         }
         Ok(())
     }
-    /// Replaces a stale staged paint of `page` and takes its next paint.
-    fn update_page(&mut self, page: PageNumber, admission: PaintAdmission) -> Result<()> {
+    /// Replaces a stale staged paint of `page`, unless it is to `keep`, and takes the page's
+    /// next paint. A view lends one paint at a time: none comes while one is staged.
+    fn update_page(&mut self, page: PageNumber, keep: bool) -> Result<()> {
         let view = self.pages.get(page)?.bound_view()?.view;
-        if self.has_staged(page)?
-            && !self.keep_activation_paint(page, admission)?
+        if !keep
+            && self.has_staged(page)?
             && self.session.as_ref().is_some_and(|session| {
                 cef_view(session, view).is_ok_and(|view| view.paint_update_waiting())
             })
@@ -1652,7 +1619,7 @@ impl WebPlayback {
             Err(error) => self.request_recovery(error),
             Ok(CefPoll::Pending) => Ok(()),
             Ok(CefPoll::Stopped) => self.request_recovery(wlr_web::WebError::Stopped),
-            Ok(CefPoll::Frame(frame)) => match self.paint_disposition(page, &frame, admission) {
+            Ok(CefPoll::Frame(frame)) => match self.paint_disposition(page, &frame) {
                 Ok(PaintDisposition::Stage) => self.stage(page, frame),
                 Ok(PaintDisposition::Return) => self.recycle_paint(frame),
                 // The paint goes back to its view on every path.
@@ -1661,12 +1628,7 @@ impl WebPlayback {
         }
     }
     /// What becomes of a fresh paint of `page`.
-    fn paint_disposition(
-        &self,
-        page: PageNumber,
-        frame: &OwnedPaint,
-        admission: PaintAdmission,
-    ) -> Result<PaintDisposition> {
+    fn paint_disposition(&self, page: PageNumber, frame: &OwnedPaint) -> Result<PaintDisposition> {
         let viewport = self.pages.get(page)?.viewport;
         let entry = self.pages.get(page)?.bound_view()?;
         // poll_frame may consume the matching Active ACK and its sole
@@ -1682,10 +1644,7 @@ impl WebPlayback {
             true
         };
         Ok(
-            if active
-                && accept_paint(frame, viewport, entry.generation)?
-                && !self.keep_activation_paint(page, admission)?
-            {
+            if active && accept_paint(frame, viewport, entry.generation)? {
                 PaintDisposition::Stage
             } else {
                 PaintDisposition::Return
@@ -2010,39 +1969,6 @@ impl WebPlayback {
         Ok(self
             .live_view(page.number())?
             .map(|view| view.activation_state()))
-    }
-    fn keep_activation_paint(&self, page: PageNumber, admission: PaintAdmission) -> Result<bool> {
-        let PaintAdmission::Managed { submitted } = admission else {
-            return Ok(false);
-        };
-        let Some(view) = self.live_view(page)? else {
-            return Ok(false);
-        };
-        let wlr_web::CefDocumentState::Ready { identity, .. } = view.document_state() else {
-            return Ok(false);
-        };
-        let current = match view.activation_state() {
-            wlr_web::CefActivationState::Captured(receipt)
-                if receipt.frame_identity() == identity =>
-            {
-                Some((identity, receipt.sequence(), receipt))
-            }
-            _ => None,
-        };
-        let staged = self
-            .pages
-            .get(page)?
-            .view
-            .as_ref()
-            .and_then(|view| view.staged.as_ref())
-            .and_then(|paint| {
-                Some((
-                    paint.source_identity()?,
-                    paint.sequence,
-                    paint.activation_receipt()?,
-                ))
-            });
-        Ok(retain_activation_paint(staged, current, submitted))
     }
     /// Returns a paint taken from a page to the view that painted it, which
     /// the paint names itself: the lease goes back whatever became of the
@@ -3252,31 +3178,6 @@ mod tests {
         assert!(error.to_string().contains("fixture relaunch failure"));
         assert!(!playback.restarts.scheduled());
     }
-    #[test]
-    fn qualifying_staged_capture_survives_incoming_draw_until_take_and_first_submit() {
-        let identity = [1_u64, 2, 3, 4, 5];
-        let capture = Some((identity, 9, 700_u64));
-        assert!(retain_activation_paint(capture, capture, None));
-        assert!(!retain_activation_paint(None, capture, None));
-        assert!(!retain_activation_paint(capture, None, None));
-        assert!(!retain_activation_paint(capture, capture, Some(700)));
-        assert!(!retain_activation_paint(
-            capture,
-            Some((identity, 9, 701)),
-            None
-        ));
-        assert!(!retain_activation_paint(
-            capture,
-            Some(([9; 5], 9, 700)),
-            None
-        ));
-        assert!(!retain_activation_paint(
-            capture,
-            Some((identity, 10, 700)),
-            None
-        ));
-    }
-
     #[test]
     fn timing_separates_long_gaps_and_never_diffs_source_pts_across_generations() {
         let now = Instant::now();

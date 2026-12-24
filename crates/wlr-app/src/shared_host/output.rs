@@ -1069,7 +1069,6 @@ impl Presenter for SharedOutputPresenter {
         self.native_completion = None;
         let changed = [self.config.width, self.config.height] != size;
         [self.config.width, self.config.height] = size;
-        // No acquired frame of this output survives outside present.
         let state = self
             .surface_state
             .reconfigure(|| self.sink.configure(&self.gpu, &self.config))?;
@@ -1219,8 +1218,8 @@ impl Presenter for SharedOutputPresenter {
         if let (Some(measurement), Some(timing)) = (&self.member.measurement, timing) {
             measurement.end_stage(measurement::OutputStage::Acquire, timing);
         }
-        let mut frame = match acquired? {
-            Acquisition::Ready(frame) => frame,
+        match acquired? {
+            Acquisition::Ready => {}
             Acquisition::Timeout => {
                 self.member.count(|counts| &mut counts.timeouts);
                 return Ok(PresentOutcome::Skipped);
@@ -1253,7 +1252,7 @@ impl Presenter for SharedOutputPresenter {
                     "surface acquire: {error}"
                 )));
             }
-        };
+        }
         self.member.reached(PresentStep::Target);
         let identity = self.member.identity();
         let composed = {
@@ -1289,7 +1288,7 @@ impl Presenter for SharedOutputPresenter {
                 let composed = core.compose(
                     self.member.index,
                     &self.gpu,
-                    frame.texture(),
+                    self.sink.texture(),
                     identity,
                     timing,
                     self.member.measurement.as_ref(),
@@ -1320,7 +1319,7 @@ impl Presenter for SharedOutputPresenter {
             held_ready,
         )) = composed
         else {
-            // The acquired image is released unpresented on drop.
+            // The sink keeps the acquired image for the next frame.
             return self.skip(PresentOutcome::Skipped);
         };
         self.member.reached(PresentStep::Drawn);
@@ -1339,7 +1338,7 @@ impl Presenter for SharedOutputPresenter {
             demand,
             publication: publication.render_sample(),
         };
-        // The source lock is released. The held image stays inside this call.
+        // The source lock is released.
         if let Some(commit) = held_commit
             && !self.wait_for_commit(commit)
         {
@@ -1349,7 +1348,6 @@ impl Presenter for SharedOutputPresenter {
             // The manager no longer allows this member to send this frame.
             return self.skip(PresentOutcome::Skipped);
         };
-        frame.set_produced_at(produced_at);
         let timing = self.member.measurement.as_ref().map(|measurement| {
             measurement.begin_stage(
                 measured,
@@ -1363,7 +1361,7 @@ impl Presenter for SharedOutputPresenter {
             held_commit,
             &self.external_stop,
             &self.member.output_stop,
-            || self.sink.present(&self.gpu.queue, frame),
+            || self.sink.present(&self.gpu.queue, produced_at),
         );
         if outcome == PresentOutcome::Skipped {
             return self.skip_commit();

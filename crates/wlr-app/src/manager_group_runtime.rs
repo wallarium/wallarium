@@ -1257,6 +1257,11 @@ impl GroupMember {
         })
     }
 
+    /// Past the presentation gate, waiting to be committed.
+    fn first_frame_confirmed(&self) -> bool {
+        self.stage == MemberStage::Confirming && self.actual_confirmed
+    }
+
     /// Why the presentation gate ran out.
     fn stuck(&self, now: Instant, page: &wlr_control::protocol::PageStatus) -> String {
         let step = self.activation.as_ref().map_or_else(
@@ -2023,9 +2028,12 @@ impl Server {
                         )
                 })
             };
-            if let Some(member) =
-                activated().find(|member| member.deadline.is_some_and(|deadline| now >= deadline))
-            {
+            // Every member got its deadline with the same `Activate`: only one
+            // still without its frame is to blame.
+            if let Some(member) = activated().find(|member| {
+                !member.first_frame_confirmed()
+                    && member.deadline.is_some_and(|deadline| now >= deadline)
+            }) {
                 bail!(
                     "candidate member {} presentation gate timed out: {}",
                     member.expected.address.output,
@@ -2034,10 +2042,8 @@ impl Server {
             }
             // Every activated member presented and confirmed its first
             // frame; a member that lost its output meanwhile waits for it.
-            let presented = activated().next().is_some()
-                && activated().all(|member| {
-                    member.stage == MemberStage::Confirming && member.actual_confirmed
-                });
+            let presented =
+                activated().next().is_some() && activated().all(GroupMember::first_frame_confirmed);
             if presented {
                 // The group's sound moves to the candidate first: a cut
                 // without overlap once its prepared source is ready, or the
@@ -5156,10 +5162,7 @@ impl Server {
             self.launches
                 .remove(&Launch::Group(group.specification.id.clone()));
         }
-        let confirmed = group
-            .members
-            .iter()
-            .any(|member| member.stage == MemberStage::Confirming && member.actual_confirmed);
+        let confirmed = group.members.iter().any(GroupMember::first_frame_confirmed);
         if self.quiesce.is_none() && confirmed && !group.audio_permitted {
             if group.audio_started && !group.terminal.audio_detached {
                 self.group_audio_presented(&group.owner.output, group.worker.ticket.request)?;
@@ -5173,7 +5176,7 @@ impl Server {
         if self.quiesce.is_none() && group.audio_permitted {
             for index in 0..group.members.len() {
                 let member = &group.members[index];
-                if member.stage != MemberStage::Confirming || !member.actual_confirmed {
+                if !member.first_frame_confirmed() {
                     continue;
                 }
                 let name = &member.expected.address.output;

@@ -153,6 +153,15 @@ fn publication_ready<I: PartialEq, R: PartialEq>(
     }
 }
 
+/// Where a view has a paint of the current publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Showable {
+    No,
+    /// Only staged: nothing can be shown once it goes back to the browser.
+    Staged,
+    Canvas,
+}
+
 fn current_publication<I: PartialEq, R: Copy + PartialEq>(
     document: Option<(I, u64)>,
     activation: PagePublication<I, R>,
@@ -306,10 +315,6 @@ impl<S: PartialEq, I: Copy + PartialEq, R: Copy + PartialEq> Publisher<S, I, R> 
         self.generation
     }
 
-    fn activated(&self) -> Option<R> {
-        self.activated
-    }
-
     fn publication(
         &self,
         document: Option<(I, u64)>,
@@ -318,13 +323,18 @@ impl<S: PartialEq, I: Copy + PartialEq, R: Copy + PartialEq> Publisher<S, I, R> 
         current_publication(document, activation, self.activated)
     }
 
-    /// The canvas or the paint staged for it shows `publication`.
-    fn ready(
+    fn showable(
         &self,
         publication: PagePublication<I, R>,
         staged: Option<PublicationReceipt<I, R>>,
-    ) -> bool {
-        publication_ready(publication, self.uploaded) || publication_ready(publication, staged)
+    ) -> Showable {
+        if publication_ready(publication, self.uploaded) {
+            Showable::Canvas
+        } else if publication_ready(publication, staged) {
+            Showable::Staged
+        } else {
+            Showable::No
+        }
     }
 
     fn uploaded(&mut self, provenance: Option<PublicationReceipt<I, R>>) {
@@ -390,15 +400,6 @@ impl<S: PartialEq, I: Copy + PartialEq, R: Copy + PartialEq> Admission<S, I, R> 
     /// every view of a source admits paints one way.
     fn renewed(&self) -> Self {
         Self::new(matches!(self, Self::Managed(_)))
-    }
-
-    /// The activation capture whose first present the manager accepted; a
-    /// CLI run has none.
-    fn activated(&self) -> Option<R> {
-        match self {
-            Self::Ordinary { .. } => None,
-            Self::Managed(publisher) => publisher.activated(),
-        }
     }
 
     /// Provenance of the paint in the canvas. A later document does not
@@ -489,14 +490,21 @@ impl WebView {
 /// Whether `view` can be shown: the browser confirmed its activity after a
 /// resume, and its canvas or staged paint shows the current publication.
 fn activation_readiness(playback: &WebPlayback, view: &WebView) -> Result<bool, RenderError> {
+    Ok(playback
+        .desktop_presentation_allowed(&view.page)
+        .map_err(input)?
+        && showable(playback, view)? != Showable::No)
+}
+
+/// Where `view` has a paint to show now.
+fn showable(playback: &WebPlayback, view: &WebView) -> Result<Showable, RenderError> {
     let page = &view.page;
-    if !playback.desktop_presentation_allowed(page).map_err(input)? {
-        return Ok(false);
-    }
     Ok(match &view.admission {
-        Admission::Ordinary { canvas } => {
-            canvas.is_some() || playback.has_frame(page).map_err(input)?
+        Admission::Ordinary { canvas: Some(_) } => Showable::Canvas,
+        Admission::Ordinary { canvas: None } if playback.has_frame(page).map_err(input)? => {
+            Showable::Staged
         }
+        Admission::Ordinary { canvas: None } => Showable::No,
         Admission::Managed(publisher) => {
             let (document, activation) = browser_publication(playback, page)?;
             let staged = playback.staged_receipt(page).map_err(input)?.map(
@@ -506,7 +514,7 @@ fn activation_readiness(playback: &WebPlayback, view: &WebView) -> Result<bool, 
                     capture,
                 },
             );
-            publisher.ready(publisher.publication(document, activation), staged)
+            publisher.showable(publisher.publication(document, activation), staged)
         }
     })
 }
@@ -758,22 +766,19 @@ impl WebProducer {
     /// canvases that changed: a new paint was staged, the publication
     /// identity moved, or a participant arrived on it.
     pub(super) fn update(&mut self) -> Result<CanvasSet, RenderError> {
-        let before = self
-            .views
-            .iter()
-            .map(|view| self.playback.staged_receipt(&view.page).map_err(input))
-            .collect::<Result<Vec<_>, _>>()?;
-        let views = &self.views;
-        match views[0].admission {
-            Admission::Managed(_) => self.playback.update_managed(|updated| {
-                views
-                    .iter()
-                    .find(|view| &view.page == updated)
-                    .and_then(|view| view.admission.activated())
-            }),
-            Admission::Ordinary { .. } => self.playback.update(),
+        let mut before = Vec::with_capacity(self.views.len());
+        let mut only_staged = Vec::with_capacity(self.views.len());
+        for view in &self.views {
+            before.push(self.playback.staged_receipt(&view.page).map_err(input)?);
+            if showable(&self.playback, view)? == Showable::Staged {
+                only_staged.push(&view.page);
+            }
         }
-        .map_err(input)?;
+        // The one paint a view can show stays until it is in the canvas: the next one of a
+        // page that paints all the time may not be here when the output draws.
+        self.playback
+            .update_keeping(|page| only_staged.contains(&page))
+            .map_err(input)?;
         let mut changed = CanvasSet::default();
         if !self.desktop_paused {
             for (view, before) in self.views.iter_mut().zip(before) {
@@ -903,7 +908,10 @@ impl WebProducer {
             Admission::Ordinary { canvas } => canvas.is_some(),
             Admission::Managed(publisher) => {
                 let (document, activation) = browser_publication(&self.playback, &view.page)?;
-                publisher.ready(publisher.publication(document, activation), None)
+                publication_ready(
+                    publisher.publication(document, activation),
+                    publisher.uploaded,
+                )
             }
         };
         Ok(view.renderer.publication().filter(|_| ready))

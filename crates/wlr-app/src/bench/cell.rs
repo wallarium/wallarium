@@ -205,7 +205,7 @@ fn window_json(start: &Snapshot, end: &Snapshot, outputs: &[OutputArg], window: 
             let stats = end.since(start);
             json!({
                 "hz": output.hz, "cap": output.cap, "delay_ms": output.delay_ms,
-                "presents": stats.presents, "released": stats.released,
+                "presents": stats.presents,
                 "acquire_timeouts": stats.acquire_timeouts,
                 "callbacks": stats.callbacks, "attempts": stats.attempts,
                 "loop_iterations": stats.loop_iterations,

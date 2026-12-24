@@ -2017,8 +2017,11 @@ impl CefInstance {
 
 impl CefView<'_> {
     /// An ordered paint/control packet is queued or a paint is being copied.
-    /// A caller holding a staged canvas must return it before polling to observe
-    /// queued document changes, including while presentation is stalled.
+    /// A caller holding a staged canvas returns it before polling to observe queued
+    /// document changes. The one exception is the only paint it can show: that one stays
+    /// until it is drawn, and the changes wait behind it. The limit: a page that changes
+    /// its document or settings again meanwhile has no room for the paint it then owes,
+    /// and is given up after `PAGE_BUDGET`.
     pub fn paint_update_waiting(&self) -> bool {
         self.view.paint_update_waiting()
     }

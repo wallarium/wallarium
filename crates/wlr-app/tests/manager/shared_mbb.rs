@@ -786,6 +786,38 @@ fn a_candidate_past_its_deadline_is_refused_as_activation_timeout() {
     }
 }
 
+/// The gate runs out with one member confirmed: the refusal names the member that never
+/// showed, not the first one of the group.
+#[test]
+fn a_refused_activation_names_the_member_that_never_showed() {
+    let mut fixture = MbbFixture::new();
+    fixture.arm();
+    fixture.prepare(0);
+    fixture.prepare(1);
+    fixture.server().poll_groups().unwrap();
+    fixture.present(0, 0);
+    fixture.present(0, 1);
+    let candidate = fixture.server().group_candidates.get_mut("desk").unwrap();
+    for member in &mut candidate.members {
+        member.deadline = Some(Instant::now());
+    }
+    fixture.server().poll_groups().unwrap();
+    assert!(fixture.server().group_candidates["desk"].stopping);
+    let wire = fixture
+        .server()
+        .wire_status(&mut super::super::control::WireCache::default());
+    for member in members_of(&wire) {
+        let rejected = member.last_rejected.as_ref().expect("last_rejected");
+        assert!(
+            rejected
+                .message
+                .starts_with("candidate member B presentation gate timed out: no picture"),
+            "{}",
+            rejected.message
+        );
+    }
+}
+
 /// `status.outputs[].process` comes from the runtime topology (decision
 /// `shared/auto-topology`): two outputs of one running Shared process name
 /// each other as peers and carry the same opaque id; the internal group key

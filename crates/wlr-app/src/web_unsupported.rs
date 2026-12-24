@@ -249,14 +249,8 @@ impl WebPlayback {
     pub(crate) fn update_interval(&self) -> Duration {
         match self.0 {}
     }
-    pub(crate) fn update(&mut self) -> Result<()> {
-        match self.0 {}
-    }
-    pub(crate) fn update_managed(
-        &mut self,
-        submitted: impl Fn(&WebPageId) -> Option<wlr_web::CefActivationReceipt>,
-    ) -> Result<()> {
-        let _ = submitted;
+    pub(crate) fn update_keeping(&mut self, keep: impl Fn(&WebPageId) -> bool) -> Result<()> {
+        let _ = keep;
         match self.0 {}
     }
     pub(crate) fn update_user_properties(
