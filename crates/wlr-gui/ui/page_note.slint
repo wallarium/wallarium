@@ -20,7 +20,7 @@ global PageText {
     public pure function line(page: PageInfo) -> string {
         if page.restarting { return @tr("The wallpaper is being started again"); }
         if page.problem == 1 { return @tr("The wallpaper has an error, part of it may not work"); }
-        if page.problem == 2 { return @tr("The video of this wallpaper is not supported"); }
+        if page.problem == 2 { return @tr("The video or sound of this wallpaper is not supported"); }
         return "";
     }
 
@@ -80,7 +80,8 @@ export component PageNote inherits VerticalLayout {
             if root.displayed.restarting: Fact { text: PageText.restarting(); }
             if root.displayed.problem != 0: Fact { text: PageText.problem(root.displayed.problem); }
             if root.displayed.file != "": Fact { text: @tr("File: {}", root.displayed.file); }
-            if root.displayed.network: Fact { text: root.displayed.origins == "" ? @tr("The wallpaper called on the internet, access is closed.") : @tr("The wallpaper called on the internet, access is closed: {}", root.displayed.origins); }
+            if root.displayed.problem != 0: Fact { text: @tr("This line goes away when the wallpaper starts again."); }
+            if root.displayed.network: Fact { text: root.displayed.origins == "" ? @tr("The wallpaper tried to reach the internet; wallpapers have no access to it.") : @tr("The wallpaper tried to reach the internet; wallpapers have no access to it. Addresses: {}", root.displayed.origins); }
         }
     }
 }

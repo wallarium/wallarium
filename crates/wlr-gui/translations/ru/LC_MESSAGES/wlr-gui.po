@@ -1366,8 +1366,8 @@ msgstr "Обои запускаются заново"
 msgid "The wallpaper has an error, part of it may not work"
 msgstr "В обоях ошибка, часть может не работать"
 
-msgid "The video of this wallpaper is not supported"
-msgstr "Видео этих обоев не поддерживается"
+msgid "The video or sound of this wallpaper is not supported"
+msgstr "Видео или звук этих обоев не поддерживается"
 
 msgid "The browser that draws the wallpaper has ended and is starting again. Until then its last picture stays on the screen."
 msgstr "Браузер, который рисует обои, завершился и запускается снова. До этого на экране остаётся последняя картинка."
@@ -1378,11 +1378,14 @@ msgstr "Один из скриптов обоев завершился ошиб�
 msgid "The browser cannot play a video or sound of this wallpaper: it does not know the format."
 msgstr "Браузер не может воспроизвести видео или звук этих обоев: он не знает этого формата."
 
-msgid "The wallpaper called on the internet, access is closed."
-msgstr "Обои обращались в интернет, доступ закрыт."
+msgid "This line goes away when the wallpaper starts again."
+msgstr "Строка исчезнет, когда обои запустятся заново."
 
-msgid "The wallpaper called on the internet, access is closed: {}"
-msgstr "Обои обращались в интернет, доступ закрыт: {}"
+msgid "The wallpaper tried to reach the internet; wallpapers have no access to it."
+msgstr "Обои пытались обратиться в интернет; доступа к нему у обоев нет."
+
+msgid "The wallpaper tried to reach the internet; wallpapers have no access to it. Addresses: {}"
+msgstr "Обои пытались обратиться в интернет; доступа к нему у обоев нет. Адреса: {}"
 
 # --- x11-warning (ui/desktop_warning.slint) ---
 

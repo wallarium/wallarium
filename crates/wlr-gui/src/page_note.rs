@@ -161,7 +161,7 @@ mod tests {
             .skip(1)
             .map(|rest| rest.split('"').next().expect("a closed string"))
             .collect();
-        assert_eq!(texts.len(), 9);
+        assert_eq!(texts.len(), 10);
         for text in texts {
             let russian = crate::i18n::translate_in(crate::i18n::Language::Russian, text);
             assert_ne!(russian, text);
