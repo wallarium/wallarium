@@ -1,5 +1,5 @@
-# shellcheck shell=sh
-# Sourced by install.sh and uninstall.sh; both define say().
+# shellcheck shell=sh disable=SC2154
+# Sourced by install.sh and uninstall.sh; both define say(), die(), $python and $data_home.
 # install.sh works in <data directory>/.install.<its PID>.XXXXXX and removes it when it ends, but
 # not when it is killed; the unpacked browser runtime leaves up to 1.5 GB there.
 
@@ -34,4 +34,25 @@ remove_leftovers() {
 			rm -rf "$left"
 			say "removed $left of an interrupted installation"
 		done
+}
+
+# One installation or removal at a time. Takes the lock on descriptor 9 for the rest of this script and hands it to
+# package.py; tools/package.py: install_lock. The lock belongs to the open file, so that of $python stays with us.
+lock_installation() {
+	mkdir -p "$data_home/wallarium"
+	install_lock=$data_home/wallarium/.install-lock
+	exec 9>>"$install_lock"
+	"$python" -I - "$install_lock" <<'EOF' || die "nothing changed"
+import fcntl, os, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # A removal takes the file away at its end, and then a lock on it stops nobody.
+    held = os.path.samestat(os.fstat(9), os.lstat(sys.argv[1]))
+except (BlockingIOError, FileNotFoundError):
+    held = False
+if not held:
+    sys.exit("another installation or removal of Wallarium is running; wait for its end and retry")
+EOF
+	WALLARIUM_INSTALL_LOCK_FD=9
+	export WALLARIUM_INSTALL_LOCK_FD
 }

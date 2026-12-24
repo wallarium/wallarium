@@ -124,6 +124,9 @@ GUI_STATE = "wallarium/gui-install.json"
 ROLE_PATHS = {"engine": "bin/wallarium"}
 # Installation facts other programs read (format: docs/behavior/app.md, «Файл установки»).
 INSTALL_FILE = "wallarium/install.json"
+INSTALL_LOCK = "wallarium/.install-lock"
+INSTALL_LOCK_FD = "WALLARIUM_INSTALL_LOCK_FD"
+INSTALL_BUSY = "another installation or removal of Wallarium is running; nothing changed. Wait for its end and retry"
 INSTALL_SCHEMA = 2
 DEFAULT_LAUNCHER_NAME = "wallarium-session"  # dist/systemd Exec* use %h/.local/bin/<name>
 DEFAULT_SERVICE_UNIT = "wallarium.service"  # dist/systemd/wallarium.service
@@ -915,18 +918,34 @@ def launcher_engine(data):
 
 
 @contextlib.contextmanager
-def gui_lock(data_home):
-    folder = data_home + "/wallarium"
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    lock = os.open(folder + "/.gui-install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def install_lock(data_home, environ=None):
+    """One installation or removal at a time, for all of it: install.sh and uninstall.sh hold this lock from
+    their first change to the last and hand it to the commands they run as a descriptor in INSTALL_LOCK_FD."""
+    path = data_home + "/" + INSTALL_LOCK
+
+    def is_the_lock(descriptor):
+        with contextlib.suppress(OSError):
+            return os.path.samestat(os.fstat(descriptor), os.lstat(path))
+        return False
+
+    given = (os.environ if environ is None else environ).get(INSTALL_LOCK_FD, "")
+    lock = int(given) if given.isdecimal() and is_the_lock(int(given)) else None
+    own = lock is None
+    if own:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        lock = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         try:
+            # The lock belongs to the open file: on the descriptor of its holder this changes nothing.
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise PackageError("another gui-install/gui-uninstall is running") from error
+            raise PackageError(INSTALL_BUSY) from error
+        # A removal takes the file away at its end, and then a lock on it stops nobody.
+        require(is_the_lock(lock), INSTALL_BUSY)
         yield
     finally:
-        os.close(lock)
+        if own:
+            os.close(lock)
 
 
 def run_gui(title, changes, notes, dry_run, out):
@@ -1068,7 +1087,7 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
     if dry_run:
         result = run_gui(title, changes, notes, True, out)
         return {**result, "release": release_dir, "tray_autostart": tray_allowed, "advice": advice}
-    with gui_lock(locations["data_home"]):
+    with install_lock(locations["data_home"], environ):
         result = run_gui(title, changes, notes, False, out)
         remove_empty_folders(locations["data_home"], changes)
         if tray_unit is not None and result["status"] == "unchanged" and old_trays:
@@ -1084,10 +1103,10 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
 
 
 def gui_check(release_dir, **options):
-    """Refuse what gui-install would refuse, before engine-install switches the engine to this release. The
-    tray and the session bus are not asked."""
+    """Refuse what gui-install would refuse, before engine-install switches the engine to this release. A
+    running tray is not looked for."""
     return gui_install(release_dir, **{**options, "dry_run": True, "tray_restart": False}, out=io.StringIO(),
-                       sni_probe=lambda environ: (True, "not asked"), engine_pending=True)
+                       engine_pending=True)
 
 
 def gui_state(data_home):
@@ -1162,7 +1181,7 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
     if dry_run:
         notes.append("running trays of this installation would be stopped")
         return run_gui(title, changes, notes, True, out)
-    with gui_lock(locations["data_home"]):
+    with install_lock(locations["data_home"], environ):
         if state is not None:
             for note in stop_trays(tray_control or TrayControl(environ), os.path.dirname(state["release"])):
                 out.write(note + "\n")

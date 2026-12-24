@@ -1,5 +1,6 @@
 """engine-install on a fake HOME with a fake systemctl and process tree."""
 
+import fcntl
 import hashlib
 import io
 import json
@@ -127,6 +128,8 @@ def sha(data):
 def snapshot(root):
     result = {}
     for path in root.rglob("*"):
+        if path.name == ".install-lock":
+            continue
         if path.is_symlink():
             result[path] = ("link", os.readlink(path))
         elif path.is_dir():
@@ -836,15 +839,65 @@ class EngineInstall(InstallFixture):
         self.assertEqual(self.probes, [])
         self.assertFalse(self.pending.exists())
 
-    def test_pending_install_of_another_release_refuses(self):
-        self.pending.write_text(json.dumps({"version": 2, "release": str(self.new), "start": True}))
-        before = snapshot(self.root)
-        with self.assertRaises(engine.PackageError) as raised:
-            self.run_install(self.old)
-        self.assertEqual(str(raised.exception),
-                         f"an interrupted install of {self.new} is pending ({self.pending}); "
-                         f"rerun engine-install --release-dir {self.new} first")
-        self.assertEqual(snapshot(self.root), before)
+    def test_interrupted_install_of_another_release_is_replaced(self):
+        # 0.1.0 stopped the service, wrote the launcher into a linked ~/.local/bin and failed there.
+        broken = self.make_release("0.1.0-broken")
+        for was_running in (True, False):
+            with self.subTest(was_running=was_running):
+                self.launcher.write_text(f"engine='{self.bin(broken, 'wallarium')}'\n")
+                (self.fake / "active").write_text("inactive")
+                self.pending.write_text(json.dumps({"version": 2, "release": str(broken), "start": was_running}))
+                (self.fake / "reload-fails").touch()
+                with self.assertRaisesRegex(engine.PackageError, "daemon-reload failed"):
+                    self.run_install()
+                # From here on it is the install of the new release that is to be completed.
+                self.assertEqual(json.loads(self.pending.read_bytes()),
+                                 {"version": 2, "release": str(self.new), "start": was_running})
+                (self.fake / "reload-fails").unlink()
+                self.pending.write_text(json.dumps({"version": 2, "release": str(broken), "start": was_running}))
+                result, text = self.run_install()
+                self.assertEqual(result["status"], "installed" if was_running else "installed-not-started", text)
+                self.assertIn(f"note: replacing an interrupted install of {broken}\n", text)
+                self.assertEqual("is started at the end: it was running before" in text, was_running)
+                for path, data in zip((self.launcher, self.unit, self.install_json), self.new_release_files()):
+                    self.assertEqual(path.read_bytes(), data, path)
+                self.assertFalse(self.pending.exists())
+
+    def test_a_second_install_changes_nothing_while_one_is_running(self):
+        other = self.make_release("rust-bundle-other")
+        for second in (other, self.new):
+            for environ in (self.environ, {**self.environ, engine.pkg.INSTALL_LOCK_FD: "0"}):
+                with self.subTest(second=second.name, given=environ.get(engine.pkg.INSTALL_LOCK_FD)):
+                    self.launcher.write_text(f"engine='{self.bin(self.old, 'wallarium')}'\n")
+                    (self.fake / "active").write_text("active")
+                    shutil.rmtree(self.proc / "20001", ignore_errors=True)
+                    run, seen = engine.Systemd.run, []
+
+                    def reload_with_a_guest(systemd, *arguments, **options):
+                        if arguments == ("daemon-reload",):
+                            before = snapshot(self.root)
+                            with self.assertRaisesRegex(engine.PackageError, "another installation .* is running"):
+                                self.run_install(second, environ=environ)
+                            self.assertEqual(snapshot(self.root), before)
+                            seen.append(json.loads(self.pending.read_bytes())["release"])
+                        return run(systemd, *arguments, **options)
+
+                    with patch.object(engine.Systemd, "run", reload_with_a_guest):
+                        result, text = self.run_install()
+                    self.assertEqual((result["status"], seen), ("installed", [str(self.new)]), text)
+                    self.assertFalse(self.pending.exists())
+
+    def test_the_lock_of_the_script_is_taken_over(self):
+        path = self.install_json.with_name(".install-lock")
+        with path.open("a") as script:
+            fcntl.flock(script, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(engine.PackageError, "another installation"):
+                self.run_install()
+            environ = {**self.environ, engine.pkg.INSTALL_LOCK_FD: str(script.fileno())}
+            self.assertEqual(self.run_install(environ=environ)[0]["status"], "installed")
+            # Still held by the script.
+            with path.open("a") as third, self.assertRaises(BlockingIOError):
+                fcntl.flock(third, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_broken_pending_receipt_refuses(self):
         valid = {"version": 2, "release": str(self.new), "start": True}
@@ -1010,6 +1063,7 @@ class FirstInstall(InstallFixture):
         target = self.make_target()
         self.unit.parent.mkdir(parents=True)
         self.unit.write_text("leftover unit")
+        self.install_json.parent.mkdir(parents=True)  # for the lock
         before = snapshot(self.home)
         states = ("active", "activating", "deactivating", "reloading")
         for state in states:

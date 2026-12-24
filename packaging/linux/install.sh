@@ -209,10 +209,10 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 # Next to the installed files, not in /tmp: the unpacked browser runtime takes 1.5 GB, and /tmp is
 # often a tmpfs of half the memory with a quota per user.
-mkdir -p "$data_home/wallarium"
-chmod 0700 "$data_home/wallarium"
 # shellcheck source=packaging/linux/leftovers.sh
 . "$here/share/installer/leftovers.sh"
+lock_installation
+chmod 0700 "$data_home/wallarium"
 remove_leftovers "$data_home/wallarium"
 work=$(mktemp -d "$data_home/wallarium/.install.$$.XXXXXX")
 

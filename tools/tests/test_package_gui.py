@@ -500,7 +500,7 @@ class ExtensionTests(GuiFixture):
                 self.uninstall()
                 self.assertTrue(link.is_symlink())
                 self.assertEqual([path for path in elsewhere.rglob("*") if path.is_file()
-                                  and path.name != ".gui-install.lock"], [])
+                                  and path.name != ".install-lock"], [])
 
     def test_uninstall_leaves_a_link_and_what_it_points_at(self):
         self.install()
@@ -537,7 +537,7 @@ class ExtensionTests(GuiFixture):
                 block()
                 before = snapshot(self.home)
                 options = {"data_home": str(self.data), "niri_config": str(self.config),
-                           "environ": {"HOME": str(self.home)}}
+                           "environ": {"HOME": str(self.home)}, "sni_probe": lambda environ: (True, "test")}
                 with self.assertRaisesRegex(package.PackageError, reason):
                     package.gui_check(str(self.release), tray_control=Untouchable(), **options)
                 with self.assertRaisesRegex(package.PackageError, reason):
@@ -552,8 +552,25 @@ class ExtensionTests(GuiFixture):
         launcher.write_text("engine='/old/bin/wallarium'\n")
         before = snapshot(self.home)
         package.gui_check(str(self.release), data_home=str(self.data), niri_config=str(self.config),
-                          environ={"HOME": str(self.home)}, tray_control=Untouchable())
+                          environ={"HOME": str(self.home)}, tray_control=Untouchable(),
+                          sni_probe=lambda environ: (True, "test"))
         self.assertEqual(snapshot(self.home), before)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes everywhere")
+    def test_check_refuses_a_read_only_niri_config_only_where_the_tray_is_set_up(self):
+        self.real_config.write_text(package.niri_block("/old/bin/wallarium-tray"))
+        self.dotfiles.chmod(0o555)
+        self.addCleanup(self.dotfiles.chmod, 0o755)
+        for present in (True, False):
+            options = {"data_home": str(self.data), "niri_config": str(self.config),
+                       "environ": {"HOME": str(self.home)}, "sni_probe": lambda environ: (present, "test")}
+            for run in (package.gui_check, package.gui_install):
+                with self.subTest(present=present, run=run.__name__):
+                    if present:
+                        with self.assertRaisesRegex(package.PackageError, "cannot write to"):
+                            run(str(self.release), tray_control=Untouchable(), tray_restart=False, **options)
+                    else:
+                        run(str(self.release), tray_control=Untouchable(), tray_restart=False, **options)
 
     def test_uninstall_leaves_no_empty_folders_and_no_folder_of_others(self):
         (self.data / "icons/hicolor/48x48/apps").mkdir(parents=True)
@@ -562,7 +579,7 @@ class ExtensionTests(GuiFixture):
         self.uninstall()
         self.assertEqual({str(path.relative_to(self.data)) for path in self.data.rglob("*")},
                          {"icons", "icons/hicolor", "icons/hicolor/48x48", "icons/hicolor/48x48/apps",
-                          "icons/hicolor/48x48/apps/other.png", "wallarium", "wallarium/.gui-install.lock"})
+                          "icons/hicolor/48x48/apps/other.png", "wallarium", "wallarium/.install-lock"})
 
     def test_uninstall_deletes_the_extension_but_not_a_changed_file(self):
         self.install()
