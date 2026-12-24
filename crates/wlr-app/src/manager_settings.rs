@@ -137,6 +137,9 @@ struct State {
     fallen: BTreeMap<String, Fallen>,
     /// Transactions that have failed and are not judged yet ([`Desk::judge`]).
     failed: Vec<Failure>,
+    /// Numbers of the changes that are being written: whoever reads the file meanwhile
+    /// finds them there, and they are not the person's.
+    writing: BTreeSet<u64>,
     /// The person has saved another text that the service has not taken yet.
     edited: bool,
     /// Monitors where a change was undone: what was asked before is tried even if the
@@ -239,6 +242,8 @@ enum Wait {
     /// A later command has taken the output over. Whether the change is shown with
     /// it, is known once that command is done.
     TakenOver,
+    /// A later change was undone: what comes instead is not asked of the service yet.
+    Again,
 }
 
 /// A wallpaper of the file that cannot be shown on this machine.
@@ -292,6 +297,14 @@ impl State {
     /// The file says `text` now. What the person has changed there since counts
     /// more than a change of the same that is not in the file yet.
     fn settle(&mut self, text: String, at: Option<SystemTime>) {
+        let writing = std::mem::take(&mut self.writing);
+        if !writing.is_empty() {
+            if edited(&text, &self.changes_of(&writing)) == text {
+                self.settle_own(&writing, text, at);
+                return;
+            }
+            self.writing = writing;
+        }
         if let Some(before) = &self.settled {
             self.edited |= *before != text;
             let monitors: Vec<_> = self.monitors.iter().map(|(one, _)| one.clone()).collect();
@@ -312,12 +325,17 @@ impl State {
         self.settled_at = at;
     }
 
+    fn changes_of(&self, numbers: &BTreeSet<u64>) -> Vec<Change> {
+        let changes = self.pending.iter();
+        let changes = changes.filter(|change| numbers.contains(&change.number));
+        changes.flat_map(|change| change.changes.clone()).collect()
+    }
+
     /// The service has written the changes `numbers` itself, and the file says
     /// `text` now. Only what differs from what it wrote is the person's.
     fn settle_own(&mut self, numbers: &BTreeSet<u64>, text: String, at: Option<SystemTime>) {
-        let written = self.pending.iter();
-        let written = written.filter(|change| numbers.contains(&change.number));
-        let written: Vec<_> = written.flat_map(|change| change.changes.clone()).collect();
+        self.writing.clear();
+        let written = self.changes_of(numbers);
         self.pending
             .retain(|change| !numbers.contains(&change.number));
         if let Some(before) = &self.settled {
@@ -346,20 +364,21 @@ impl State {
     /// wallpapers waits for the ones that come instead.
     fn undo(&mut self, index: usize, by: String, why: Option<Problem>) -> Undone {
         let change = self.pending.remove(index);
-        let mut chosen = change.chosen;
+        let mut concerned = change.chosen;
+        concerned.extend(change.waits.into_keys());
         for (at, other) in self.pending.iter_mut().enumerate() {
             if at >= index {
                 // From here on the wallpaper is that of a later choice, which ends by
                 // itself.
-                chosen.retain(|output| !other.chosen.contains(output));
+                concerned.retain(|output| !other.chosen.contains(output));
             }
             for (output, wait) in &mut other.waits {
-                if chosen.contains(output) {
-                    *wait = Wait::TakenOver;
+                if concerned.contains(output) {
+                    *wait = Wait::Again;
                 }
             }
         }
-        self.again.extend(chosen);
+        self.again.extend(concerned);
         self.fallen.extend(change.fallen);
         self.stale = true;
         // A later choice has its own end to tell of.
@@ -851,6 +870,13 @@ impl Desk {
         state
             .again
             .retain(|output| !prepared.again.contains(output));
+        for change in &mut state.pending {
+            for (output, wait) in &mut change.waits {
+                if matches!(wait, Wait::Again) && prepared.again.contains(output) {
+                    *wait = Wait::TakenOver;
+                }
+            }
+        }
         for output in owing {
             let resolved = state.resolved.as_ref();
             let planned = resolved.and_then(|resolved| resolved.monitors.get(output));
@@ -987,9 +1013,10 @@ impl Desk {
         }
         for failure in std::mem::take(&mut state.failed) {
             let output = &failure.output;
-            let waits = |change: &Pending| {
-                let wait = change.waits.get(output);
-                matches!(wait, Some(Wait::From(from)) if *from <= failure.revision)
+            let waits = |change: &Pending| match change.waits.get(output) {
+                Some(Wait::From(from)) => *from <= failure.revision,
+                Some(Wait::TakenOver) => true,
+                Some(Wait::Again) | None => false,
             };
             let stand = now(output);
             let wanted = stand.wanted.as_ref();
@@ -997,6 +1024,10 @@ impl Desk {
             let held = planned.is_some()
                 && stand.progress != Progress::Rests
                 && same_wallpaper(planned.as_ref(), wanted);
+            // Nobody waits for it, and it is another one than the service went back to:
+            // a wallpaper of the file that was stopped until now, say.
+            let other = planned.is_some() && !same_wallpaper(planned.as_ref(), wanted);
+            let by_file = state.trying.contains(output) || other;
             let last = state.pending.iter().rposition(waits);
             let blamed = if held {
                 // Only a setting beside the wallpaper can have failed.
@@ -1005,13 +1036,13 @@ impl Desk {
                 let mut choices = state.pending.iter();
                 let choice =
                     choices.rposition(|change| waits(change) && change.chosen.contains(output));
-                let trying = state.trying.contains(output);
-                choice.or(last.filter(|_| !trying))
+                choice.or(last.filter(|_| !by_file))
             };
             if let Some(index) = blamed {
                 let undone = state.undo(index, output.clone(), failure.why.clone());
                 verdict.undone.push(undone);
-            } else if !held && state.trying.remove(output) {
+            } else if !held && by_file {
+                state.trying.remove(output);
                 verdict.by_file.push((output.clone(), failure.why.clone()));
             }
             // The others go on with what comes instead.
@@ -1263,19 +1294,25 @@ impl Desk {
             let before = self.state().settled.clone();
             self.read_file();
             let (writing, changes, base, ended) = {
-                let state = self.state();
+                let mut state = self.state();
                 saved |= state.settled != before;
                 let shown = state.shown();
                 let writing: BTreeSet<_> = shown.iter().map(|change| change.number).collect();
+                let changes = changes(shown);
                 let base = state.settled.clone().unwrap_or_default();
-                (writing, changes(shown), base, state.ended)
+                state.writing.clone_from(&writing);
+                (writing, changes, base, state.ended)
             };
             if changes.is_empty() {
                 continue;
             }
             // It does not wait inside: before each attempt the file is read again.
             let file = self.file.within(Duration::ZERO);
-            match file.update(&base, &changes, &self.waker) {
+            let updated = file.update(&base, &changes, &self.waker);
+            if updated.is_err() {
+                self.state().writing.clear();
+            }
+            match updated {
                 Ok(text) => {
                     let mut state = self.state();
                     state.settle_own(&writing, text, saved_at(self.file.path()));
@@ -2035,6 +2072,15 @@ impl Desk {
         let state = self.state();
         let read = state.settled.as_deref() == Some(text);
         read && !state.stale && !state.taken && state.offer.is_none()
+    }
+
+    /// The wallpaper the text that acts, with everything that waits to be written,
+    /// means for `output`; `None` while that is still being worked out.
+    pub(super) fn wish(&self, output: &str) -> Option<Option<Assignment>> {
+        let state = self.state();
+        let at_work = state.stale || state.taken || state.offer.is_some() || state.adopting;
+        let settled = !at_work && state.failed.is_empty() && state.again.is_empty();
+        settled.then(|| state.planned(output))
     }
 
     /// The desk of `path` with the plan of its text acting, without its thread.

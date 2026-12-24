@@ -301,3 +301,25 @@ fn what_the_file_offers_does_not_hold_up_a_client() {
     assert_eq!(prepared.resolved.monitors.len(), 2);
     assert!(desk.state().stale, "offered again if this one is refused");
 }
+
+/// A client reads the file in the moment between the write of the service and its note
+/// of it: what it finds there is not the person's hand.
+#[test]
+fn a_write_seen_by_another_reader_is_the_services_own() {
+    let fixture = Fixture::new("own");
+    let desk = &fixture.desk;
+    let change = json!({"monitors": [{"outputs": ["DP-1"], "set": {"wallpaper": "/w/one"}}]});
+    let change = serde_json::from_value(change).unwrap();
+    let prepared = desk.prepare(&change).ok().unwrap();
+    desk.adopted(prepared, 4, &BTreeSet::new(), &BTreeSet::new());
+    let written = fixture.settled();
+    let number = desk.state().pending[0].number;
+    desk.state().writing = BTreeSet::from([number]);
+    desk.take_text(Ok(format!("# mine\n{written}").into()));
+    let state = desk.state();
+    assert!(state.pending.is_empty() && state.by_hand.is_empty());
+    assert_eq!(
+        state.settled.as_deref(),
+        Some(&*format!("# mine\n{written}"))
+    );
+}

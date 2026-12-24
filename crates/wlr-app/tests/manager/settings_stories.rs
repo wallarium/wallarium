@@ -121,9 +121,28 @@ impl Story {
             self.world.step();
             // The publisher of the loop does it after every pass.
             self.world.server().settle_transactions();
+            self.what_shows_is_wanted();
             std::thread::sleep(Duration::from_millis(1));
         }
         self.world.launches - before
+    }
+
+    /// What a monitor shows by the wish of the service is what its settings say, in the
+    /// file or on the way there: no later change can take it away.
+    fn what_shows_is_wanted(&self) {
+        let server = &self.world.fixture.server;
+        let desk = server.settings.as_ref().unwrap();
+        for output in ["A", "B"] {
+            let shows = server.output_shows_its_wallpaper(output);
+            if !shows || server.rejections.owes(output) {
+                continue;
+            }
+            if let Some(wish) = desk.wish(output) {
+                let wish = wish.map(|wish| wish.project);
+                let wanted = server.desired.get(output).map(|one| one.project.clone());
+                assert_eq!(wanted, wish, "{output}: {}", self.text());
+            }
+        }
     }
 
     fn change(&mut self, change: serde_json::Value) {
@@ -939,5 +958,82 @@ fn many_rates_in_a_row_all_act() {
             let server = &story.world.fixture.server;
             assert!(server.launch_stop("A").is_none(), "{value}");
         }
+    }
+}
+
+/// Quick choices, with a stop, a rate or a start of the service between: each one that
+/// fails gives way to the one before it, and in the end to what was shown.
+#[test]
+fn quick_choices_give_way_one_by_one() {
+    for passes in [0, 4, 15] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
+        let broken = place(&story.world.broken);
+        story.world.start_up.set(40);
+        // Bad on both, a rate, bad on one: nothing of them stays but the rate.
+        story.change(choice(&["A", "B"], &broken));
+        story.run(passes);
+        story.change(rate(&["B"], 44));
+        story.run(passes);
+        story.change(choice(&["B"], &broken));
+        story.run(900);
+        assert_eq!(story.in_file("A").0, first, "{passes} passes");
+        assert_eq!(story.in_file("B"), (second.clone(), 44), "{passes} passes");
+        assert!(story.shows("A", &first) && story.shows("B", &second));
+        // Good, bad, bad: the good one comes.
+        for name in [&second, &broken, &broken] {
+            story.change(choice(&["A"], name));
+            story.run(passes);
+        }
+        story.run(1200);
+        assert!(story.shows("A", &second), "{passes} passes");
+        assert_eq!(story.in_file("A").0, second, "{passes} passes");
+        // A stop between two choices is not undone with the second.
+        story.change(choice(&["A"], &first));
+        story.run(passes);
+        story.world.stop(&["A"]).unwrap();
+        story.change(rate(&["A"], 51));
+        story.run(900);
+        assert!(!story.runs("A"), "{passes} passes");
+        assert_eq!(story.in_file("A"), (first, 51), "{passes} passes");
+    }
+}
+
+/// The service ends with several choices on their way. The next one tries them, and
+/// what fails there leads back to what ran before.
+#[test]
+fn choices_on_their_way_survive_the_end_of_the_service() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
+    story.world.start_up.set(60);
+    story.change(choice(&["A"], &second));
+    story.run(3);
+    story.change(rate(&["A", "B"], 47));
+    story.run(3);
+    story.change(choice(&["B"], &first));
+    story.end();
+    story.start();
+    story.run(600);
+    assert_eq!(story.in_file("A"), (second.clone(), 47));
+    assert_eq!(story.in_file("B"), (first.clone(), 47));
+    assert!(story.shows("A", &second) && story.shows("B", &first));
+}
+
+/// The person writes a wallpaper while two choices for it are on their way.
+#[test]
+fn the_person_writes_a_wallpaper_over_two_choices() {
+    for passes in [0, 10, 40] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        let first = place(&story.world.good[0]);
+        let broken = place(&story.world.broken);
+        story.world.start_up.set(60);
+        story.change(choice(&["B"], &broken));
+        story.run(passes);
+        story.change(choice(&["B"], &broken));
+        story.run(passes);
+        story.save(&[wallpaper("B", &first)]);
+        story.run(900);
+        assert!(story.shows("B", &first), "{passes} passes");
+        assert_eq!(story.in_file("B").0, first, "{passes} passes");
     }
 }
