@@ -38,8 +38,7 @@ pub(crate) const FAILURE_PREFIX: &str = "DMA-BUF path failed: ";
 /// How long the helper waits for the host's reply. The browser's buffer must not go
 /// back before it, so a late copy holds the browser, which paints nothing meanwhile,
 /// and the path stays. Longer than the host's own wait for the GPU: a live host
-/// answers first. Shorter than the 3 s a pause may take to settle and the 5 s of UI
-/// silence the host allows.
+/// answers first. Shorter than the 5 s of UI silence the host allows.
 const COPY_TIMEOUT: Duration = Duration::from_millis(2500);
 /// A copy slower than this is reported: the machine or its GPU is overloaded.
 pub(crate) const SLOW_COPY: Duration = Duration::from_millis(250);

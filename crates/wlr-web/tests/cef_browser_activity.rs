@@ -313,3 +313,69 @@ fn per_browser_native_pause_resume_fences_authored_work_and_fresh_pcm() {
     );
     assert!(a.poll_audio().is_err());
 }
+
+/// A monitor changes its size while the wallpaper stands still for longer than a page may
+/// owe an answer: the page owes the new picture only from its return.
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, user scope and sandbox; the page stands for 35 s"]
+fn a_size_changed_in_a_long_pause_is_drawn_after_the_return_by_the_same_browser() {
+    use wlr_web::{CefLifetime, CefViewId, CefViewport};
+    let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
+    let runtime = PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME"));
+    let config = CefConfig::new(
+        std::path::Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
+        &runtime,
+    )
+    .unwrap()
+    .with_lifetime(CefLifetime::Continuous)
+    .unwrap();
+    let mut session = CefInstance::launch_project_scaled(
+        &config,
+        WebAssets::open(&page, "index.html").unwrap(),
+        CefViewport::new([128, 96], 120).unwrap(),
+    )
+    .unwrap();
+    // Serves the page until `done` and returns the size of its last frame.
+    let serve = |session: &mut CefInstance,
+                 seconds: u64,
+                 done: &dyn Fn(Status, Option<[u32; 2]>) -> bool| {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        let mut size = None;
+        loop {
+            let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+            if let CefPoll::Frame(frame) = view.poll_frame().expect("the browser stays") {
+                size = Some([frame.width, frame.height]);
+                view.recycle_paint(frame).unwrap();
+            }
+            let view = session.view(CefViewId::FIRST).unwrap();
+            if done(view.browser_activity().unwrap(), size) {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    assert!(serve(&mut session, 30, &|_, size| size == Some([128, 96])));
+    let request = |session: &mut CefInstance, activity| {
+        let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+        view.request_browser_activity(activity).unwrap();
+    };
+    request(&mut session, Activity::Paused);
+    assert!(serve(&mut session, 30, &|status, _| status == Status::Paused));
+    session
+        .view_mut(CefViewId::FIRST)
+        .unwrap()
+        .resize_viewport(CefViewport::new([160, 120], 120).unwrap())
+        .unwrap();
+    let drew = serve(&mut session, 35, &|_, size| size.is_some());
+    assert!(!drew, "a page that stands still draws nothing");
+
+    request(&mut session, Activity::Active);
+    assert!(serve(&mut session, 30, &|status, size| {
+        status == Status::Active && size == Some([160, 120])
+    }));
+    assert_eq!(session.recovery_reason(), None);
+    session.stop().unwrap();
+}

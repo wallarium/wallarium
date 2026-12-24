@@ -7,11 +7,8 @@ use std::time::{Duration, Instant};
 /// Work of its own or a busy machine is no reason to give the page up sooner than a
 /// new browser would show its first picture.
 pub(crate) const PAGE_BUDGET: Duration = crate::CEF_FIRST_PAINT_BUDGET;
-/// The host waits for the helper's own verdict: both waits of the page and the
-/// way there and back.
-pub(crate) const ACK_BUDGET: Duration = PAGE_BUDGET
-    .saturating_mul(2)
-    .saturating_add(Duration::from_secs(5));
+/// The host waits for the helper's own verdict, and for its way there and back.
+pub(crate) const ACK_BUDGET: Duration = PAGE_BUDGET.saturating_add(Duration::from_secs(5));
 
 /// Requested lifecycle of one isolated CEF browser, never a global engine switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

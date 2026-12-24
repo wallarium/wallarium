@@ -16,10 +16,10 @@ use rustix::io::FdFlags;
 
 use super::generated::*;
 use super::navigation::Navigation;
+use super::page_duty::{Debt, Owed, Page, PageDuty};
 use super::readiness::{Readiness, Tick};
 use super::refs::Ref;
 use crate::WebError;
-use crate::cef_activity::PAGE_BUDGET;
 use crate::cef_damage::Damage;
 use crate::cef_frames::{GpuPaint, Pixels};
 use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, FrameModifiers, RejectReason, Request};
@@ -38,7 +38,9 @@ struct SpectrumBridge {
     dirty: bool,
     page: Option<(i32, i32)>,
     serial: u64,
-    inflight: Option<(u64, Instant)>,
+    inflight: Option<u64>,
+    /// Blocks the page has answered.
+    answers: u64,
     last_sent: Instant,
     trace: Option<SpectrumTrace>,
     release_reported: bool,
@@ -92,18 +94,19 @@ impl SpectrumBridge {
         self.inflight = None;
         self.trace = None;
     }
-    fn ack_expired(&self, now: Instant) -> bool {
-        self.inflight
-            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) > PAGE_BUDGET)
+    /// The answers so far while the page owes one.
+    fn owes(&self) -> Option<u64> {
+        self.inflight.map(|_| self.answers)
     }
     fn acknowledge(&mut self, page: (i32, i32), serial: u64, now: Option<Instant>) -> bool {
-        if self.page != Some(page) || !self.inflight.is_some_and(|(sent, _)| sent == serial) {
+        if self.page != Some(page) || self.inflight != Some(serial) {
             return false;
         }
         if let (Some(trace), Some(now)) = (self.trace.as_mut(), now) {
             trace.ack_received = Some(now.saturating_duration_since(trace.started));
         }
         self.inflight = None;
+        self.answers += 1;
         true
     }
     fn new(test: AudioTest) -> Self {
@@ -116,6 +119,7 @@ impl SpectrumBridge {
             page: None,
             serial: 0,
             inflight: None,
+            answers: 0,
             last_sent: Instant::now(),
             trace: None,
             release_reported: false,
@@ -520,6 +524,8 @@ struct View {
     /// A main document began here before: the next one takes its place.
     had_document: AtomicBool,
     readiness: Mutex<Readiness>,
+    /// When the page must be shown, unless the host judges that.
+    start_deadline: Option<Duration>,
     startup_cutoff: AtomicU64,
     document_ready: AtomicBool,
     document_revision: AtomicU64,
@@ -1130,7 +1136,7 @@ fn navigation_started(view: &View) {
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        readiness.navigate(super::readiness::now());
+        readiness.navigate();
         readiness.revision()
     };
     clear_pending_paints(view);
@@ -1623,7 +1629,9 @@ unsafe extern "C" fn capture_result(
                 .readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
-            readiness.check_deadline(super::readiness::now());
+            if success != 0 {
+                readiness.answered(id);
+            }
             readiness.expected(id).is_some()
         } || view
             .activation
@@ -1698,7 +1706,7 @@ fn finish_capture(view: &View, id: i32, extent: Result<[u32; 2], WebError>) {
             view.activation
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
-                .cancel_view(view.process.started.elapsed());
+                .cancel_view();
             return;
         }
         Ok(_) => {}
@@ -2154,7 +2162,6 @@ fn accept_paint(
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        readiness.check_deadline(super::readiness::now());
         if !readiness.draw_queued(revision, sequence) {
             pool.recycle(paint.pixels);
             return;
@@ -3007,11 +3014,7 @@ fn build_view(
     if let Some(levels) = spectrum {
         bridge.offer(levels);
     }
-    let mut readiness = Readiness::new(
-        params.generation,
-        params.startup_deadline,
-        template.accelerated,
-    );
+    let mut readiness = Readiness::new(params.generation);
     // The output covers the view before its browser exists. A view that grows it
     // retries a capture cropped by the old output, as after a resize.
     if process
@@ -3043,6 +3046,9 @@ fn build_view(
         display: AtomicPtr::new(ptr::null_mut()),
         had_document: AtomicBool::new(false),
         readiness: Mutex::new(readiness),
+        // The host knows whether the first picture of a DMA-BUF browser arrived.
+        start_deadline: (!template.accelerated || params.id != crate::CefViewId::FIRST)
+            .then_some(params.startup_deadline),
         startup_cutoff: AtomicU64::new(0),
         document_ready: AtomicBool::new(false),
         document_revision: AtomicU64::new(0),
@@ -3535,7 +3541,7 @@ unsafe extern "C" fn renderer_message(
                             .spectrum
                             .lock()
                             .unwrap_or_else(|_| std::process::abort());
-                        let serial = bridge.inflight.map(|(serial, _)| serial);
+                        let serial = bridge.inflight;
                         if bridge.release_page(page)
                             && view.process.transfer_trace
                             && !bridge.release_reported
@@ -3551,7 +3557,7 @@ unsafe extern "C" fn renderer_message(
                         view.activation
                             .lock()
                             .unwrap_or_else(|_| std::process::abort())
-                            .outcome(ticket, outcome, view.process.started.elapsed());
+                            .outcome(ticket, outcome);
                         match ack {
                             Acknowledgement::Applied | Acknowledgement::FirstNoListener => {
                                 diagnostic(format_args!(
@@ -3650,9 +3656,7 @@ unsafe extern "C" fn renderer_message(
                             && kind(list.ptr(), 8) == cef_value_type_t_VTYPE_INT
                             && kind(list.ptr(), 7) == cef_value_type_t_VTYPE_BOOL
                     });
-                let active = bridge
-                    .inflight
-                    .is_some_and(|(serial, _)| serial == sequence);
+                let active = bridge.inflight.is_some_and(|serial| serial == sequence);
                 if valid
                     && (*frame).is_main.is_some_and(|call| call(frame) != 0)
                     && let Some(trace) = bridge.trace.as_mut()
@@ -3705,7 +3709,7 @@ unsafe extern "C" fn renderer_message(
                         view.readiness
                             .lock()
                             .unwrap_or_else(|_| std::process::abort())
-                            .context_replaced(super::readiness::now());
+                            .context_replaced();
                         clear_pending_paints(view);
                     }
                     if bridge.test_reload && bridge.page.is_some() && bridge.page != Some(page) {
@@ -3762,8 +3766,8 @@ unsafe extern "C" fn renderer_message(
                     });
                 }
             }
-            if let Some((active, sent)) = observed_old_ticket {
-                if bridge.inflight != Some((active, sent)) {
+            if let Some(active) = observed_old_ticket {
+                if bridge.inflight != Some(active) {
                     abort_with_diagnostics(CALLBACK_DRAIN_TIMEOUT);
                 }
                 diagnostic(format_args!(
@@ -3816,7 +3820,7 @@ fn acknowledge_properties(
                 view.readiness
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
-                    .context_replaced(super::readiness::now());
+                    .context_replaced();
                 clear_pending_paints(view);
             }
             // Actual OnPaint dropped behind the fence already requests full coverage.
@@ -3853,36 +3857,16 @@ fn send_activity_command(view: &View, message: &str) -> bool {
     });
     sent
 }
-const ACTIVITY_QUIESCENCE_BUDGET: Duration = PAGE_BUDGET;
 
 struct PendingActivity {
     serial: u64,
     paused: bool,
-    received: Instant,
 }
 
 impl PendingActivity {
-    fn can_dispatch(
-        &self,
-        initial_ready: Option<Instant>,
-        now: Instant,
-        quiescent: impl FnOnce() -> bool,
-    ) -> Result<bool, WebError> {
-        let since = if self.paused {
-            let Some(ready) = initial_ready else {
-                // Readiness owns the startup deadline while capture is pending.
-                return Ok(false);
-            };
-            self.received.max(ready)
-        } else {
-            self.received
-        };
-        if now.saturating_duration_since(since) >= ACTIVITY_QUIESCENCE_BUDGET {
-            return Err(WebError::Limit(
-                "browser activity quiescence deadline exceeded",
-            ));
-        }
-        Ok(!self.paused || quiescent())
+    /// A pause waits until the page is shown and has answered all it was asked.
+    fn can_dispatch(&self, shown: bool, quiescent: impl FnOnce() -> bool) -> bool {
+        !self.paused || shown && quiescent()
     }
 }
 
@@ -3898,58 +3882,81 @@ fn give_up(
     }
 }
 
-/// What the page has owed for longer than [`PAGE_BUDGET`]. A page that works on its
-/// own, or gets no CPU, answers late; only one that never will is given up.
-fn overdue_answer(view: &View) -> Option<&'static str> {
-    let elapsed = view.process.started.elapsed();
-    if view
-        .properties
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .ack_expired(elapsed)
-    {
-        return Some("property ACK");
+/// What the page of `view` owes now. `change` is the number of the pause or return the
+/// host waits for.
+fn page_now(view: &View, change: Option<u64>) -> Page {
+    let (engaged, paused) = {
+        let activity = view
+            .activity
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        (activity.engaged(), activity.paused())
+    };
+    let (picture, answers) = {
+        let readiness = view
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        if !readiness.shown() {
+            return Page::Starting;
+        }
+        (readiness.owes(), readiness.answers())
+    };
+    if paused && change.is_none() {
+        return Page::Paused;
     }
-    if view
-        .general
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .ack_expired(elapsed)
-    {
-        return Some("general property ACK");
-    }
-    if view
-        .activation
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .expired(elapsed)
-    {
-        return Some("activation picture");
-    }
-    let now = Instant::now();
+    // Nobody asks for a picture between the first step of a pause and the last one of
+    // the return, nor for one of new settings once a pause is wanted.
+    let picture = {
+        let activation = view
+            .activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        let settings = activation.holding()
+            || activation.wanted() && view.activity_gate.load(Ordering::Acquire);
+        !engaged && (picture || settings)
+    };
+    Page::Shown(Owed {
+        properties: view
+            .properties
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .owes(),
+        general: view
+            .general
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .owes(),
+        picture: picture.then_some(answers),
+        spectrum: view
+            .spectrum
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .owes(),
+        change,
+    })
+}
+
+/// The last word of the trace on a block of the spectrum the page never answered.
+fn report_silent_spectrum(view: &View) {
     let mut bridge = view
         .spectrum
         .lock()
         .unwrap_or_else(|_| std::process::abort());
-    if !bridge.ack_expired(now) {
-        return None;
-    }
     if view.process.transfer_trace
         && let Some(trace) = bridge.trace.as_mut()
-        && let Some(line) = trace.fault(now)
+        && let Some(line) = trace.fault(Instant::now())
     {
         diagnostic(format_args!("{line}"));
     }
-    Some("audio ACK")
 }
 
 fn tick_activity(
     api: &CefApi,
     view: &View,
     pending: &mut Option<PendingActivity>,
-    initial_ready: Option<Instant>,
+    shown: bool,
 ) -> Result<(), WebError> {
-    let now = Instant::now();
     let page = view
         .spectrum
         .lock()
@@ -3959,9 +3966,9 @@ fn tick_activity(
     view.activity
         .lock()
         .unwrap_or_else(|_| std::process::abort())
-        .check(document, page, now)?;
+        .check(document, page)?;
     if let Some(request) = pending {
-        let can_dispatch = request.can_dispatch(initial_ready, now, || {
+        let can_dispatch = request.can_dispatch(shown, || {
             view.readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
@@ -3987,7 +3994,7 @@ fn tick_activity(
                     .unwrap_or_else(|_| std::process::abort())
                     .inflight
                     .is_none()
-        })?;
+        });
         if can_dispatch
             && document != 0
             && let Some((context, process)) = page
@@ -3995,16 +4002,13 @@ fn tick_activity(
             view.activity
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
-                .request(
-                    super::activity_ipc::Ticket {
-                        context,
-                        process,
-                        document,
-                        serial: request.serial,
-                        paused: request.paused,
-                    },
-                    Instant::now(),
-                )?;
+                .request(super::activity_ipc::Ticket {
+                    context,
+                    process,
+                    document,
+                    serial: request.serial,
+                    paused: request.paused,
+                })?;
             *pending = None;
         }
     }
@@ -4190,14 +4194,10 @@ fn tick_activation(
         && view.activity_gate.load(Ordering::Acquire)
         && !view.property_fence.load(Ordering::Acquire);
     {
-        let mut activation = view
+        let activation = view
             .activation
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        let now = view.process.started.elapsed();
-        if !shown {
-            activation.covered_by_readiness(now);
-        }
         if !ready || !activation.needs_capture(activation_view(view)) {
             return Ok(());
         }
@@ -4423,7 +4423,7 @@ fn tick_spectrum(api: &CefApi, view: &View) -> Result<(), WebError> {
             .process
             .transfer_trace
             .then(|| SpectrumTrace::new(page, bridge.serial, bridge.generation, now));
-        bridge.inflight = Some((bridge.serial, now));
+        bridge.inflight = Some(bridge.serial);
         bridge.last_sent = Instant::now();
         bridge.dirty = false;
         outgoing
@@ -4562,6 +4562,7 @@ struct ViewLoop {
     activity_reply: Option<Header>,
     activity_release_sent: bool,
     initial_ready: Option<Instant>,
+    duty: PageDuty,
     close_requested: bool,
     /// A media update completed by this turn's controls, applied at the end of the turn.
     media_update: Option<crate::cef_media_wire::Encoded>,
@@ -4637,6 +4638,7 @@ impl ViewLoop {
             activity_reply: None,
             activity_release_sent: false,
             initial_ready: None,
+            duty: PageDuty::new(view.start_deadline),
             close_requested: false,
             media_update: None,
             pointer: crate::cef_pointer::Native::default(),
@@ -4702,7 +4704,7 @@ impl ViewLoop {
         view.activation
             .lock()
             .unwrap_or_else(|_| std::process::abort())
-            .cancel_view(view.process.started.elapsed());
+            .cancel_view();
         self.frames.discard_unpublished();
         let document = view.document_revision.load(Ordering::Acquire);
         if document != 0
@@ -4741,13 +4743,11 @@ impl ViewLoop {
             }
         }
         let request = {
-            let (activity_engaged, paused) = {
-                let activity = view
-                    .activity
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort());
-                (activity.engaged(), activity.paused())
-            };
+            let activity_engaged = view
+                .activity
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .engaged();
             let mut ready = view
                 .readiness
                 .lock()
@@ -4766,7 +4766,6 @@ impl ViewLoop {
                     .unwrap_or_else(|_| std::process::abort())
                     .settings_delivered();
             ready.tick(Tick {
-                paused,
                 activity_engaged,
                 settings_delivered: properties_ready && general_ready,
                 now,
@@ -4810,22 +4809,61 @@ impl ViewLoop {
                     .fail("CEF startup capture request refused");
             }
         }
-        let (readiness_fault, shown) = {
-            let readiness = view
-                .readiness
+        let readiness_fault = view
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .fault();
+        if let Some(reason) = readiness_fault {
+            fault.replace(WebError::Limit(reason));
+        }
+    }
+
+    /// Gives up a page that has kept the engine waiting for longer than any page may.
+    fn check_duty(&mut self, fault: &mut LoopFault<'_>) {
+        let view = &*self.view;
+        let changing = {
+            let activity = view
+                .activity
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
-            (readiness.terminal_fault(), readiness.shown())
+            activity.engaged() && !activity.paused()
         };
-        match readiness_fault {
-            Some(timeout @ super::readiness::Fault::Timeout) if shown => give_up(
-                view,
-                cef_ipc::RendererTermination::Unresponsive,
-                format_args!("{}", timeout.reason()),
-            ),
-            Some(readiness_fault) => fault.replace(WebError::Limit(readiness_fault.reason())),
-            None => {}
-        }
+        let change = (self.activity_input.is_some() || changing).then_some(self.activity_serial);
+        let page = page_now(view, change);
+        let answer = match self.duty.overdue(page, super::readiness::now()) {
+            None => return,
+            // Nobody has seen this browser yet: the wallpaper before it comes back.
+            Some(Debt::Start) if view.id == crate::CefViewId::FIRST => {
+                fault.replace(WebError::Limit("CEF startup capture deadline exceeded"));
+                return;
+            }
+            Some(Debt::Change) => {
+                let progress = view
+                    .activity
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .progress();
+                return give_up(
+                    view,
+                    cef_ipc::RendererTermination::ActivityFailed,
+                    format_args!("browser activity timeout: {progress}"),
+                );
+            }
+            Some(Debt::Start) => "first picture",
+            Some(Debt::Properties) => "property ACK",
+            Some(Debt::General) => "general property ACK",
+            Some(Debt::Picture) => "picture",
+            Some(Debt::Spectrum) => {
+                report_silent_spectrum(view);
+                "audio ACK"
+            }
+        };
+        give_up(
+            view,
+            cef_ipc::RendererTermination::Unresponsive,
+            format_args!("renderer {answer} timeout"),
+        );
     }
 
     fn request_full_repaint(&mut self) {
@@ -4922,7 +4960,6 @@ impl ViewLoop {
         self.activity_input = Some(PendingActivity {
             serial,
             paused: paused == 1,
-            received: Instant::now(),
         });
         begin_activity_quiescence(&self.view);
         ControlStep::Next(crate::cef_activity::CONTROL_BYTES)
@@ -5035,8 +5072,12 @@ impl ViewLoop {
     ) {
         let view = &*self.view;
         if !view.process.stopping.load(Ordering::Acquire)
-            && let Err(error) =
-                tick_activity(api, view, &mut self.activity_input, self.initial_ready)
+            && let Err(error) = tick_activity(
+                api,
+                view,
+                &mut self.activity_input,
+                self.initial_ready.is_some(),
+            )
         {
             // The page is stuck or changed under the pause.
             give_up(
@@ -5113,17 +5154,10 @@ impl ViewLoop {
 
     /// Properties, general settings, activation capture and spectrum of the page.
     fn tick_page(&mut self, api: &CefApi, fault: &mut LoopFault<'_>) {
-        let view = &*self.view;
-        if !view.process.stopping.load(Ordering::Acquire)
-            && let Some(answer) = overdue_answer(view)
-        {
-            give_up(
-                view,
-                cef_ipc::RendererTermination::Unresponsive,
-                format_args!("renderer {answer} timeout"),
-            );
-            return;
+        if !self.view.process.stopping.load(Ordering::Acquire) {
+            self.check_duty(fault);
         }
+        let view = &*self.view;
         if !view.process.stopping.load(Ordering::Acquire)
             && let Err(error) = tick_properties(api, view)
         {
@@ -5133,17 +5167,6 @@ impl ViewLoop {
             && let Err(error) = tick_general(api, view)
         {
             fault.replace(error);
-        }
-        if view
-            .activity
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .engaged()
-        {
-            view.activation
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .defer_for_activity(view.process.started.elapsed());
         }
         if !view.process.stopping.load(Ordering::Acquire)
             && !view
@@ -6277,7 +6300,7 @@ mod tests {
         let now = Instant::now();
         let mut bridge = SpectrumBridge::new(AudioTest::default());
         bridge.page = Some(header.page);
-        bridge.inflight = Some((1, now));
+        bridge.inflight = Some(1);
         bridge.trace = Some(SpectrumTrace::new(header.page, 1, 4, now));
         let trace = bridge.trace.as_mut().unwrap();
         trace.entry_observation(header, 8, 9, false, now, true);
@@ -6291,9 +6314,9 @@ mod tests {
         let first = trace.entry;
         trace.entry_observation(header, 8, 1, true, now, true);
         assert_eq!(trace.entry, first);
-        assert_eq!(bridge.inflight, Some((1, now)), "entry/reject do not ACK");
+        assert_eq!(bridge.inflight, Some(1), "entry/reject do not ACK");
         assert!(!bridge.acknowledge((2, 9), 1, None));
-        assert!(bridge.ack_expired(now + PAGE_BUDGET + Duration::from_nanos(1)));
+        assert_eq!(bridge.owes(), Some(0));
         let mut fresh = SpectrumTrace::new(header.page, 2, 4, now);
         fresh.entry_observation(header, 8, 9, false, now, true);
         assert!(fresh.entry.is_none(), "old serial ignored");
@@ -6321,14 +6344,14 @@ mod tests {
         let mut bridge = SpectrumBridge::new(AudioTest::default());
         bridge.page = Some(page);
         bridge.serial = 11;
-        bridge.inflight = Some((11, now));
+        bridge.inflight = Some(11);
         bridge.trace = Some(SpectrumTrace::new(page, 11, 0, now));
         bridge.available = true;
         bridge.deadline = 900;
         bridge.dirty = false;
         assert!(!bridge.release_page((3, 1)));
         assert!(!bridge.release_page((2, 8)));
-        assert_eq!(bridge.inflight, Some((11, now)));
+        assert_eq!(bridge.inflight, Some(11));
         assert!(bridge.trace.is_some());
         assert!(bridge.release_page(page));
         assert!(bridge.page.is_none(), "tick_spectrum has no target to send");
@@ -6337,21 +6360,23 @@ mod tests {
         assert!(!bridge.available);
         assert_eq!(bridge.deadline, 0);
         assert!(bridge.dirty);
-        assert!(!bridge.ack_expired(now + PAGE_BUDGET * 2));
+        assert_eq!(bridge.owes(), None);
         assert!(!bridge.acknowledge(page, 11, None));
         let replacement = (3, 1);
         bridge.page = Some(replacement);
-        bridge.inflight = Some((12, now));
+        bridge.inflight = Some(12);
         bridge.trace = Some(SpectrumTrace::new(replacement, 12, 0, now));
         assert!(!bridge.release_page(page));
         assert_eq!(bridge.page, Some(replacement));
-        assert_eq!(bridge.inflight, Some((12, now)));
+        assert_eq!(bridge.inflight, Some(12));
         assert!(bridge.trace.is_some());
-        assert!(
-            bridge.ack_expired(now + PAGE_BUDGET + Duration::from_nanos(1)),
-            "live context deadline unchanged"
+        assert_eq!(
+            bridge.owes(),
+            Some(0),
+            "the live page still owes its answer"
         );
         assert!(bridge.acknowledge(replacement, 12, None));
+        assert_eq!((bridge.owes(), bridge.answers), (None, 1));
         assert_eq!(
             bridge.serial, 11,
             "release never resets global serial allocator"
@@ -6364,7 +6389,7 @@ mod tests {
         let page = (7, 321);
         let mut bridge = SpectrumBridge::new(AudioTest::default());
         bridge.page = Some(page);
-        bridge.inflight = Some((99, start));
+        bridge.inflight = Some(99);
         bridge.trace = Some(SpectrumTrace::new(page, 99, 0, start));
         let trace = bridge.trace.as_mut().unwrap();
         for (wrong_page, serial, kind, active) in [
@@ -6395,14 +6420,13 @@ mod tests {
         assert_eq!(trace.ack_send, Some(6));
         assert_eq!(
             bridge.inflight,
-            Some((99, start)),
+            Some(99),
             "diagnostic stages never clear a ticket"
         );
-        assert!(!bridge.ack_expired(start + PAGE_BUDGET));
-        assert!(bridge.ack_expired(start + PAGE_BUDGET + Duration::from_nanos(1)));
+        assert_eq!(bridge.owes(), Some(0));
         assert!(!bridge.acknowledge((8, 321), 99, Some(start)));
         assert!(!bridge.acknowledge(page, 98, Some(start)));
-        assert_eq!(bridge.inflight, Some((99, start)));
+        assert_eq!(bridge.inflight, Some(99));
         let line = bridge
             .trace
             .as_mut()
@@ -6430,7 +6454,7 @@ mod tests {
         assert_eq!(fresh.stages, [None; 5]);
         assert!(!fresh.reported);
         bridge.trace = Some(fresh);
-        bridge.inflight = Some((100, start));
+        bridge.inflight = Some(100);
         bridge.reset_inflight();
         assert!(bridge.trace.is_none());
         assert!(bridge.inflight.is_none());
@@ -6483,11 +6507,8 @@ mod tests {
             observer: AtomicPtr::new(ptr::null_mut()),
             display: AtomicPtr::new(ptr::null_mut()),
             had_document: AtomicBool::new(false),
-            readiness: Mutex::new(Readiness::new(
-                1,
-                super::super::readiness::now() + crate::CEF_FIRST_PAINT_BUDGET,
-                false,
-            )),
+            readiness: Mutex::new(Readiness::new(1)),
+            start_deadline: None,
             startup_cutoff: AtomicU64::new(0),
             document_ready: AtomicBool::new(false),
             document_revision: AtomicU64::new(0),
@@ -6535,7 +6556,7 @@ mod tests {
     fn ready_state(view: Arc<View>) -> Arc<View> {
         {
             let mut ready = view.readiness.lock().unwrap();
-            ready.navigate(Duration::ZERO);
+            ready.navigate();
             ready.main_loaded();
             ready.loading(false);
             let capture = ready.request(Duration::ZERO, 1).unwrap();
@@ -6601,7 +6622,6 @@ mod tests {
                     attempt: 1,
                 },
                 crate::cef_general::Outcome::Applied,
-                Duration::ZERO,
             );
             let floor = view.sequence.load(Ordering::Relaxed);
             assert!(activation.begin(1, snapshot, floor).is_some());
@@ -6992,7 +7012,6 @@ mod tests {
                 attempt: 1,
             },
             outcome,
-            Duration::ZERO,
         );
         assert!(activation.settings_delivered());
         assert!(activation.begin(id, snapshot, 0).is_some());
@@ -7192,7 +7211,7 @@ mod tests {
         view.document_ready.store(true, Ordering::Release);
         {
             let mut ready = view.readiness.lock().unwrap();
-            ready.navigate(Duration::ZERO);
+            ready.navigate();
             ready.main_loaded();
             ready.loading(false);
             let capture = ready.request(Duration::ZERO, 1).unwrap();
@@ -7977,93 +7996,217 @@ mod tests {
         drop(process);
     }
 
-    #[test]
-    fn pending_pause_before_first_paint_keeps_the_startup_capture_deadline() {
+    /// A page already shown: every debt of it is its own.
+    fn shown_state() -> Arc<View> {
         let view = state();
-        let deadline = crate::CEF_FIRST_PAINT_BUDGET;
         {
             let mut ready = view.readiness.lock().unwrap();
-            *ready = Readiness::new(1, deadline, false);
-            ready.main_loaded();
-            ready.loading(false);
+            *ready = Readiness::new(1);
+            show(&mut ready, Duration::ZERO, 1);
         }
+        view.activation.lock().unwrap().context(None);
+        assert_eq!(page_now(&view, None), Page::Shown(Owed::default()));
+        view
+    }
+    fn show(ready: &mut Readiness, now: Duration, sequence: u64) {
+        ready.main_loaded();
+        ready.loading(false);
+        let request = ready.request(now, sequence - 1).unwrap();
+        ready.answered(request.id);
+        ready.captured(request.id);
+        assert!(ready.draw_queued(request.revision, sequence));
+        assert!(ready.published(sequence));
+    }
+    /// Answers every step of the pause or return `ticket` as the browser does.
+    fn finish(view: &View, ticket: super::super::activity_ipc::Ticket) {
+        use super::super::activity_ipc::Proof;
+        let mut activity = view.activity.lock().unwrap();
+        for id in 1..50 {
+            if activity.needs_command() {
+                let command = activity.command(id).unwrap();
+                let result = if command.contains("queryObjects") {
+                    r#"{"objects":{"objectId":"a"}}"#
+                } else if command.contains("awaitPromise") {
+                    r#"{"result":{"value":true}}"#
+                } else {
+                    r#"{"result":{"objectId":"o"}}"#
+                };
+                activity.result(id, true, result.as_bytes()).unwrap();
+            }
+            activity.take_visibility();
+            if activity.barrier().is_some() {
+                activity.proof_observed(ticket, Proof::Matched, 11).unwrap();
+            }
+            if activity.done().is_some() {
+                return activity.published();
+            }
+        }
+        panic!("{}", activity.progress());
+    }
+    /// The second from the start of the debt in which the page is given up.
+    fn given_up(view: &View, mut each_second: impl FnMut(u64)) -> Option<(u64, Debt)> {
+        let mut duty = PageDuty::new(None);
+        (0..200).find_map(|second| {
+            each_second(second);
+            let debt = duty.overdue(page_now(view, None), Duration::from_secs(second))?;
+            Some((second, debt))
+        })
+    }
+
+    #[test]
+    fn a_pause_before_the_page_is_shown_waits_and_leaves_it_its_one_deadline() {
+        let view = state();
+        *view.readiness.lock().unwrap() = Readiness::new(1);
         begin_activity_quiescence(&view);
         assert!(!view.activity_gate.load(Ordering::Acquire));
+        assert!(!view.activity.lock().unwrap().engaged());
+        assert_eq!(page_now(&view, Some(1)), Page::Starting);
+        let pause = PendingActivity {
+            serial: 1,
+            paused: true,
+        };
+        assert!(!pause.can_dispatch(false, || panic!("a page not shown was asked")));
+        assert!(!pause.can_dispatch(true, || false));
+        assert!(pause.can_dispatch(true, || true));
+        let mut ready = view.readiness.lock().unwrap();
+        ready.main_loaded();
+        ready.loading(false);
+        let tick = Tick {
+            activity_engaged: false,
+            settings_delivered: true,
+            now: Duration::ZERO,
+            paint_floor: 0,
+        };
+        assert!(
+            ready.tick(tick).is_some(),
+            "the page goes on to its picture"
+        );
+    }
 
-        let tick = |now| {
-            let (paused, activity_engaged) = {
-                let activity = view.activity.lock().unwrap();
-                assert!(
-                    !activity.paused(),
-                    "closing the gate does not confirm pause"
-                );
-                assert!(activity.bootstrap_properties_allowed());
-                (activity.paused(), activity.engaged())
-            };
-            let properties_ready = view.properties.lock().unwrap().capture_ready();
+    #[test]
+    fn a_silent_page_is_given_up_though_its_settings_change_every_second() {
+        let view = shown_state();
+        *view.properties.lock().unwrap() = crate::cef_property_state::Properties::new(1);
+        let mut properties = view.properties.lock().unwrap();
+        properties.context(Some((1, 2, 1)));
+        drop(properties);
+        let given_up = given_up(&view, |second| {
+            let mut properties = view.properties.lock().unwrap();
+            properties
+                .accept(second + 1, br#"{"level":{"value":1}}"#)
+                .unwrap();
+            let now = Duration::from_secs(second);
+            let sent = properties.request(now, true, true).unwrap();
+            assert_eq!(sent.is_some(), second == 0, "one request at a time");
+        });
+        assert_eq!(given_up, Some((30, Debt::Properties)));
+    }
+
+    #[test]
+    fn a_silent_page_is_given_up_though_its_size_changes_every_second() {
+        let view = shown_state();
+        let given_up = given_up(&view, |second| {
+            let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
-            assert!(!ready.ready());
-            ready.tick(Tick {
-                paused,
-                activity_engaged,
-                settings_delivered: properties_ready,
-                now,
-                paint_floor: view.sequence.load(Ordering::Acquire),
-            })
-        };
-
-        assert!(
-            tick(deadline - Duration::from_nanos(1)).is_some(),
-            "startup capture can start while the pause is pending"
-        );
-        assert!(view.readiness.lock().unwrap().fault().is_none());
-        assert!(tick(deadline).is_none());
-        assert!(matches!(
-            view.readiness.lock().unwrap().terminal_fault(),
-            Some(crate::cef::readiness::Fault::Timeout)
-        ));
+            ready.resize(second + 2, now, false);
+            ready.request(now, 1).expect("another capture is asked for");
+        });
+        assert_eq!(given_up, Some((30, Debt::Picture)));
     }
 
     #[test]
-    fn startup_pause_can_dispatch_when_ready_after_the_quiescence_budget() {
-        let received = Instant::now();
-        let pause = PendingActivity {
-            serial: 1,
-            paused: true,
-            received,
-        };
-        let ready = received + ACTIVITY_QUIESCENCE_BUDGET * 2;
-        assert!(
-            !pause
-                .can_dispatch(None, ready - Duration::from_millis(1), || {
-                    panic!("startup pause checked quiescence before Ready");
-                })
-                .unwrap()
-        );
-        assert!(pause.can_dispatch(Some(ready), ready, || true).unwrap());
+    fn a_slow_page_that_goes_on_answering_is_not_given_up() {
+        let view = shown_state();
+        *view.properties.lock().unwrap() = crate::cef_property_state::Properties::new(1);
+        view.properties.lock().unwrap().context(Some((1, 2, 1)));
+        // Each value takes the page 20 s, and the next one waits for it.
+        let mut sent = None;
+        let answering = given_up(&view, |second| {
+            let mut properties = view.properties.lock().unwrap();
+            properties
+                .accept(second + 1, br#"{"level":{"value":1}}"#)
+                .unwrap();
+            let now = Duration::from_secs(second);
+            if second % 20 == 19
+                && let Some(ticket) = sent.take()
+            {
+                let outcome = crate::cef_general::Outcome::Applied;
+                assert!(properties.acknowledge(ticket, outcome, now).unwrap());
+            }
+            if let Some(delivery) = properties.request(now, true, true).unwrap() {
+                sent = Some(delivery.ticket);
+            }
+        });
+        assert_eq!(answering, None);
+
+        // Each size is replaced before its picture is there, and the picture comes after
+        // one more size, or after several.
+        for behind in 1..5 {
+            let view = shown_state();
+            let mut asked = std::collections::VecDeque::new();
+            let drawing = given_up(&view, |second| {
+                let now = Duration::from_secs(second);
+                let mut ready = view.readiness.lock().unwrap();
+                ready.resize(second + 2, now, false);
+                asked.push_back(ready.request(now, 1).unwrap().id);
+                if asked.len() > behind {
+                    ready.answered(asked.pop_front().unwrap());
+                }
+            });
+            assert_eq!(drawing, None, "{behind} sizes behind");
+        }
+
+        // The picture comes in time, and the next size before a Draw.
+        let view = shown_state();
+        let drawing = given_up(&view, |second| {
+            let now = Duration::from_secs(second);
+            let mut ready = view.readiness.lock().unwrap();
+            ready.resize(second + 2, now, false);
+            let id = ready.request(now, 1).unwrap().id;
+            ready.answered(id);
+            ready.captured(id);
+            assert!(ready.waiting_for_draw());
+        });
+        assert_eq!(drawing, None);
     }
 
     #[test]
-    fn startup_pause_times_out_if_quiescence_never_follows_ready() {
-        let received = Instant::now();
-        let pause = PendingActivity {
-            serial: 1,
-            paused: true,
-            received,
+    fn a_new_size_in_a_pause_is_owed_from_the_return() {
+        let view = shown_state();
+        let ticket = |serial, paused| super::super::activity_ipc::Ticket {
+            context: 1,
+            process: 2,
+            document: 1,
+            serial,
+            paused,
         };
-        let ready = received + ACTIVITY_QUIESCENCE_BUDGET * 2;
-        let deadline = ready + ACTIVITY_QUIESCENCE_BUDGET;
-        assert!(
-            !pause
-                .can_dispatch(Some(ready), deadline - Duration::from_nanos(1), || false)
-                .unwrap()
-        );
-        assert!(matches!(
-            pause.can_dispatch(Some(ready), deadline, || false),
-            Err(WebError::Limit(
-                "browser activity quiescence deadline exceeded"
-            ))
-        ));
+        view.activity
+            .lock()
+            .unwrap()
+            .request(ticket(1, true))
+            .unwrap();
+        view.readiness
+            .lock()
+            .unwrap()
+            .resize(2, Duration::ZERO, true);
+        let change = Page::Shown(Owed {
+            change: Some(1),
+            ..Owed::default()
+        });
+        assert_eq!(page_now(&view, Some(1)), change, "only the pause itself");
+        finish(&view, ticket(1, true));
+        assert_eq!(page_now(&view, None), Page::Paused);
+        view.activity
+            .lock()
+            .unwrap()
+            .request(ticket(2, false))
+            .unwrap();
+        finish(&view, ticket(2, false));
+        let picture = Page::Shown(Owed {
+            picture: Some(1),
+            ..Owed::default()
+        });
+        assert_eq!(page_now(&view, None), picture);
     }
 
     #[test]
@@ -8108,10 +8251,10 @@ mod tests {
             .unwrap();
         assert!(retry.attempt > first.attempt);
         begin_activity_quiescence(&view);
-        let late = Duration::from_millis(2001) + PAGE_BUDGET;
-        assert!(
-            view.general.lock().unwrap().ack_expired(late),
-            "closed gate never waives existing ACK timeout"
+        assert_eq!(
+            view.general.lock().unwrap().owes(),
+            Some(1),
+            "a closed gate waives no answer"
         );
     }
 
@@ -8130,7 +8273,6 @@ mod tests {
                     attempt: 1,
                 },
                 crate::cef_general::Outcome::NoListener,
-                Duration::ZERO,
             );
             let request = capture
                 .begin(
@@ -8199,7 +8341,7 @@ mod tests {
         {
             let mut c = view.activation.lock().unwrap();
             c.context(Some((1, 2, 1)));
-            c.outcome(ticket, crate::cef_general::Outcome::Applied, Duration::ZERO);
+            c.outcome(ticket, crate::cef_general::Outcome::Applied);
             let r = c
                 .begin(
                     1,

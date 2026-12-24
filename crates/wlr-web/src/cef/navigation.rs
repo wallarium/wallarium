@@ -227,9 +227,8 @@ mod tests {
         let mut n = Navigation::new("http://127.0.0.1:17831/a.html", true);
         n.intent("http://127.0.0.1:17831/b.html").unwrap();
         let intent = n.revision();
-        let mut capture =
-            super::super::readiness::Readiness::new(1, crate::CEF_FIRST_PAINT_BUDGET, false);
-        capture.navigate(std::time::Duration::ZERO);
+        let mut capture = super::super::readiness::Readiness::new(1);
+        capture.navigate();
         capture.resize(2, std::time::Duration::from_millis(1), false);
         capture.resize(3, std::time::Duration::from_millis(2), false);
         assert_eq!(n.revision(), intent);

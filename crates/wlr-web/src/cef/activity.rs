@@ -4,7 +4,6 @@ use super::activity_ipc::{Proof, Ticket};
 use crate::WebError;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-const BUDGET: Duration = crate::cef_activity::PAGE_BUDGET;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
@@ -30,7 +29,6 @@ enum Phase {
 pub(super) struct Activity {
     phase: Phase,
     ticket: Option<Ticket>,
-    since: Option<Instant>,
     waiting: Option<i32>,
     handles: String,
     prototype: String,
@@ -49,7 +47,6 @@ impl Default for Activity {
         Self {
             phase: Phase::Idle,
             ticket: None,
-            since: None,
             waiting: None,
             handles: String::new(),
             prototype: String::new(),
@@ -102,7 +99,7 @@ impl Activity {
                     | Phase::Release
             )
     }
-    pub fn request(&mut self, ticket: Ticket, now: Instant) -> Result<(), WebError> {
+    pub fn request(&mut self, ticket: Ticket) -> Result<(), WebError> {
         if self.waiting.is_some() || !matches!(self.phase, Phase::Idle | Phase::Paused) {
             return Err(WebError::Limit("overlapping browser activity transaction"));
         }
@@ -127,36 +124,11 @@ impl Activity {
         }
         self.last_witness = None;
         self.ticket = Some(ticket);
-        self.since = Some(now);
         Ok(())
     }
-    pub fn check(
-        &self,
-        document: u64,
-        page: Option<(i32, i32)>,
-        now: Instant,
-    ) -> Result<(), WebError> {
+    pub fn check(&self, document: u64, page: Option<(i32, i32)>) -> Result<(), WebError> {
         if let Some(reason) = self.fault {
             return Err(WebError::Limit(reason));
-        }
-        if self
-            .since
-            .is_some_and(|since| now.saturating_duration_since(since) >= BUDGET)
-        {
-            // Fault-only fixed metadata: never include authored code, remote
-            // object IDs or CDP payload. Generic timeout hid which native edge
-            // was waiting, making an inspector stall indistinguishable from IPC.
-            let mut context = format!(
-                "browser activity native transaction timeout phase={:?} waiting_id={:?} witness_bits={:?} ticket={:?}",
-                self.phase, self.waiting, self.last_witness, self.ticket
-            );
-            // All fields above are ASCII enums/integers; truncation is UTF-8 safe.
-            // Reserve an explicit marker even if a future enum grows the record.
-            if context.len() > 320 {
-                context.truncate(300);
-                context.push_str(" truncated=true");
-            }
-            return Err(WebError::Browser(context));
         }
         if let Some(ticket) = self.ticket
             && (ticket.document != document || page != Some((ticket.context, ticket.process)))
@@ -164,6 +136,23 @@ impl Activity {
             return Err(WebError::Limit("browser activity context replaced"));
         }
         Ok(())
+    }
+    /// Where an unfinished transition stands.
+    pub fn progress(&self) -> String {
+        // Fault-only fixed metadata: never include authored code, remote
+        // object IDs or CDP payload. Generic timeout hid which native edge
+        // was waiting, making an inspector stall indistinguishable from IPC.
+        let mut context = format!(
+            "browser activity native transaction phase={:?} waiting_id={:?} witness_bits={:?} ticket={:?}",
+            self.phase, self.waiting, self.last_witness, self.ticket
+        );
+        // All fields above are ASCII enums/integers; truncation is UTF-8 safe.
+        // Reserve an explicit marker even if a future enum grows the record.
+        if context.len() > 320 {
+            context.truncate(300);
+            context.push_str(" truncated=true");
+        }
+        context
     }
     pub fn command(&mut self, id: i32) -> Option<String> {
         if self.waiting.is_some() || self.visible.is_some() {
@@ -357,7 +346,6 @@ impl Activity {
             Proof::Matched => {}
         }
         self.phase = Phase::Done;
-        self.since = None;
         Ok(())
     }
     pub fn done(&self) -> Option<Ticket> {
@@ -380,8 +368,7 @@ impl Activity {
 mod tests {
     use super::*;
     #[test]
-    fn timeout_reports_exact_pending_native_edge_without_claiming_delivery() {
-        let now = Instant::now();
+    fn progress_names_the_exact_pending_native_edge_without_claiming_delivery() {
         let ticket = Ticket {
             context: i32::MAX,
             process: i32::MAX,
@@ -390,30 +377,16 @@ mod tests {
             paused: true,
         };
         let mut activity = Activity::default();
-        activity.request(ticket, now).unwrap();
+        activity.request(ticket).unwrap();
         activity.command(i32::MAX).unwrap();
-        let inspector = activity
-            .check(
-                ticket.document,
-                Some((ticket.context, ticket.process)),
-                now + BUDGET,
-            )
-            .unwrap_err()
-            .to_string();
+        let inspector = activity.progress();
         assert!(inspector.contains("phase=Handles waiting_id=Some(2147483647)"));
         assert!(inspector.contains("serial: 18446744073709551615"));
         assert!(inspector.len() < 360); // WebError display includes its fixed prefix.
         activity.waiting = None;
         activity.phase = Phase::Barrier;
         assert_eq!(activity.barrier(), Some(ticket));
-        let renderer = activity
-            .check(
-                ticket.document,
-                Some((ticket.context, ticket.process)),
-                now + BUDGET,
-            )
-            .unwrap_err()
-            .to_string();
+        let renderer = activity.progress();
         assert!(renderer.contains("phase=WaitingBarrier waiting_id=None"));
         assert!(!renderer.contains("delivered"));
         activity
@@ -432,29 +405,13 @@ mod tests {
         );
         activity.proof_observed(ticket, Proof::Pending, 9).unwrap();
         assert_eq!(activity.last_witness, Some(9));
-        let current = activity
-            .check(
-                ticket.document,
-                Some((ticket.context, ticket.process)),
-                now + BUDGET,
-            )
-            .unwrap_err()
-            .to_string();
+        let current = activity.progress();
         assert!(current.contains("phase=Barrier") && current.contains("witness_bits=Some(9)"));
         activity.phase = Phase::WaitingBarrier;
         activity
             .proof_observed(ticket, Proof::Pending, 0x0fff_ffff)
             .unwrap();
-        let WebError::Browser(extreme) = activity
-            .check(
-                ticket.document,
-                Some((ticket.context, ticket.process)),
-                now + BUDGET,
-            )
-            .unwrap_err()
-        else {
-            panic!("bounded timeout context")
-        };
+        let extreme = activity.progress();
         assert!(extreme.len() <= 320);
         assert!(extreme.contains("witness_bits=Some(268435455)"));
         assert!(extreme.contains("serial: 18446744073709551615"));
@@ -462,16 +419,6 @@ mod tests {
         assert!(
             activity.done().is_none(),
             "timeout metadata is never an applied ACK"
-        );
-        assert!(
-            activity
-                .check(
-                    ticket.document,
-                    Some((ticket.context, ticket.process)),
-                    now + BUDGET - Duration::from_nanos(1)
-                )
-                .is_ok(),
-            "original deadline unchanged"
         );
     }
 
@@ -486,7 +433,7 @@ mod tests {
             paused: true,
         };
         let mut activity = Activity::default();
-        activity.request(ticket, now).unwrap();
+        activity.request(ticket).unwrap();
         for (id, body) in [
             (1, r#"{"result":{"objectId":"h"}}"#),
             (2, r#"{"result":{"objectId":"p"}}"#),
@@ -534,14 +481,11 @@ mod tests {
         activity.proof_observed(ticket, Proof::Matched, 31).unwrap();
         activity.published();
         activity
-            .request(
-                Ticket {
-                    serial: 2,
-                    paused: false,
-                    ..ticket
-                },
-                now,
-            )
+            .request(Ticket {
+                serial: 2,
+                paused: false,
+                ..ticket
+            })
             .unwrap();
         assert_eq!(
             activity.take_visibility(),
@@ -558,8 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn native_prequiescence_must_finish_before_visibility_and_never_renews_budget() {
-        let now = Instant::now();
+    fn native_prequiescence_must_finish_before_visibility() {
         let ticket = Ticket {
             context: 1,
             process: 1,
@@ -568,7 +511,7 @@ mod tests {
             paused: true,
         };
         let mut activity = Activity::default();
-        activity.request(ticket, now).unwrap();
+        activity.request(ticket).unwrap();
         // Inspector handles already admitted; exercise the actual awaited
         // pre-quiescence operation and its result/visibility transition.
         activity.phase = Phase::Prequiesce;
@@ -579,7 +522,6 @@ mod tests {
         );
         assert_eq!(activity.take_visibility(), None);
         assert!(activity.barrier().is_none());
-        assert!(activity.check(1, Some((1, 1)), now + BUDGET).is_err());
         assert!(
             activity
                 .result(7, true, br#"{"result":{"value":false}}"#)
@@ -589,7 +531,7 @@ mod tests {
         // A terminal negative result is retired by the caller; successful
         // admission is a separate transaction, not recovery from that error.
         let mut activity = Activity::default();
-        activity.request(ticket, now).unwrap();
+        activity.request(ticket).unwrap();
         activity.phase = Phase::Prequiesce;
         activity.command(8).unwrap();
         activity
@@ -597,14 +539,10 @@ mod tests {
             .unwrap();
         assert_eq!(activity.take_visibility(), Some(false));
         assert!(activity.done().is_none());
-        assert!(
-            activity.check(1, Some((1, 1)), now + BUDGET).is_err(),
-            "pre-quiescence never renews native3s"
-        );
     }
 
     #[test]
-    fn applied_witness_is_correlated_retryable_and_deadline_bounded() {
+    fn applied_witness_is_correlated_and_retryable() {
         let now = Instant::now();
         let ticket = Ticket {
             context: 2,
@@ -614,7 +552,7 @@ mod tests {
             paused: true,
         };
         let mut activity = Activity::default();
-        activity.request(ticket, now).unwrap();
+        activity.request(ticket).unwrap();
         for (id, body) in [
             (1, r#"{"result":{"objectId":"h"}}"#),
             (2, r#"{"result":{"objectId":"p"}}"#),
@@ -646,9 +584,8 @@ mod tests {
         assert!(activity.done().is_none());
         activity.proof(ticket, Proof::Pending).unwrap();
         assert!(activity.barrier().is_none());
-        assert!(activity.check(1, Some((2, 7)), now).is_ok());
-        assert!(activity.check(1, Some((2, 7)), now + BUDGET).is_err());
-        assert!(activity.check(2, Some((2, 7)), now).is_err());
+        assert!(activity.check(1, Some((2, 7))).is_ok());
+        assert!(activity.check(2, Some((2, 7))).is_err());
         activity.retry_at = Some(now);
         assert_eq!(activity.barrier(), Some(ticket));
         activity.proof(ticket, Proof::Matched).unwrap();
@@ -656,14 +593,11 @@ mod tests {
         activity.published();
         assert!(activity.engaged());
         activity
-            .request(
-                Ticket {
-                    serial: 2,
-                    paused: false,
-                    ..ticket
-                },
-                now,
-            )
+            .request(Ticket {
+                serial: 2,
+                paused: false,
+                ..ticket
+            })
             .unwrap();
         assert!(activity.command(9).unwrap().contains("active"));
         activity.result(9, true, b"{}").unwrap();
@@ -710,16 +644,13 @@ mod bootstrap_tests {
             .unwrap();
         assert!(properties.capture_ready());
         activity
-            .request(
-                Ticket {
-                    context: 1,
-                    process: 42,
-                    document: 1,
-                    serial: 1,
-                    paused: true,
-                },
-                Instant::now(),
-            )
+            .request(Ticket {
+                context: 1,
+                process: 42,
+                document: 1,
+                serial: 1,
+                paused: true,
+            })
             .unwrap();
         assert!(!activity.bootstrap_properties_allowed());
         properties

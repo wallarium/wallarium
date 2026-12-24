@@ -36,7 +36,6 @@ pub(super) struct Request {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Tick {
-    pub paused: bool,
     pub activity_engaged: bool,
     /// The page got its properties and general settings: the Draw after the capture
     /// shows their effect.
@@ -58,20 +57,6 @@ enum Phase {
     Stopped,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Fault {
-    Timeout,
-    Failed(&'static str),
-}
-impl Fault {
-    pub(super) fn reason(self) -> &'static str {
-        match self {
-            Self::Timeout => "CEF startup capture deadline exceeded",
-            Self::Failed(reason) => reason,
-        }
-    }
-}
-
 #[derive(Debug)]
 struct ResizeRetry {
     until: Duration,
@@ -85,61 +70,35 @@ pub(super) struct Readiness {
     next_id: i32,
     main_loaded: bool,
     loading: bool,
-    deadline: Duration,
-    paused_since: Option<Duration>,
     initial: bool,
-    accelerated: bool,
     phase: Phase,
-    fault: Option<Fault>,
+    fault: Option<&'static str>,
+    /// The last capture of this view that has shown a picture, whether anybody still
+    /// waited for it: a page too slow for its new sizes is no silent one.
+    answered: i32,
     resize_retry: Option<ResizeRetry>,
 }
 impl Readiness {
-    pub fn new(generation: u64, startup_deadline: Duration, accelerated: bool) -> Self {
+    pub fn new(generation: u64) -> Self {
         Self {
             revision: 0,
             generation,
             next_id: 1,
             main_loaded: false,
             loading: true,
-            deadline: startup_deadline,
-            paused_since: None,
             initial: true,
-            accelerated,
             phase: Phase::Loading,
             fault: None,
+            answered: 0,
             resize_retry: None,
         }
     }
-    /// Applies the confirmed pause before checking the budget or requesting a capture.
+    /// Asks for a capture when the page may be captured now.
     pub(super) fn tick(&mut self, tick: Tick) -> Option<Request> {
-        self.observe_pause(tick.paused, tick.now);
-        if tick.activity_engaged {
-            self.defer_for_activity(tick.now);
-        }
-        self.check_deadline(tick.now);
         if tick.settings_delivered && !tick.activity_engaged {
             self.request(tick.now, tick.paint_floor)
         } else {
             None
-        }
-    }
-    /// Preserves the remaining startup budget across a confirmed browser pause.
-    pub fn observe_pause(&mut self, paused: bool, now: Duration) {
-        if self.initial && paused {
-            self.paused_since.get_or_insert(now);
-        } else if self.paused_since.is_some() {
-            self.deadline = self.effective_deadline(now);
-            self.paused_since = None;
-        }
-    }
-    fn effective_deadline(&self, now: Duration) -> Duration {
-        self.paused_since.map_or(self.deadline, |since| {
-            self.deadline.saturating_add(now.saturating_sub(since))
-        })
-    }
-    pub fn defer_for_activity(&mut self, now: Duration) {
-        if !self.initial && matches!(self.phase, Phase::Loading | Phase::Need) {
-            self.deadline = now + CEF_FIRST_PAINT_BUDGET;
         }
     }
     pub fn revision(&self) -> u64 {
@@ -151,43 +110,42 @@ impl Readiness {
     pub fn ready(&self) -> bool {
         self.phase == Phase::Ready
     }
-    #[cfg(test)]
-    pub fn fault(&self) -> Option<Fault> {
+    /// Why the page can never be shown.
+    pub fn fault(&self) -> Option<&'static str> {
         self.fault
     }
     /// A page was shown: a later failure must not take the picture away.
     pub fn shown(&self) -> bool {
         !self.initial
     }
-    pub fn terminal_fault(&self) -> Option<Fault> {
-        // The host owns the initial GPU first-paint timeout and knows whether
-        // a frame was delivered.
-        self.fault
-            .filter(|fault| !(self.initial && self.accelerated && matches!(fault, Fault::Timeout)))
+    /// Whether the page owes the picture of its document and size.
+    pub fn owes(&self) -> bool {
+        !matches!(self.phase, Phase::Ready | Phase::Stopped)
+    }
+    /// Grows with every picture of the page, by document, size or settings.
+    pub fn answers(&self) -> u64 {
+        self.answered.unsigned_abs().into()
     }
     pub fn fail(&mut self, reason: &'static str) {
-        self.stop_with_fault(Fault::Failed(reason));
-    }
-    fn stop_with_fault(&mut self, fault: Fault) {
-        self.fault.get_or_insert(fault);
+        self.fault.get_or_insert(reason);
         self.phase = Phase::Stopped;
     }
     pub fn stop(&mut self) {
         self.phase = Phase::Stopped;
     }
-    pub fn navigate(&mut self, now: Duration) {
+    pub fn navigate(&mut self) {
         if self.phase == Phase::Stopped {
             return;
         }
         self.main_loaded = false;
         self.loading = true;
-        self.reset(now);
+        self.reset();
     }
-    pub fn context_replaced(&mut self, now: Duration) {
+    pub fn context_replaced(&mut self) {
         if self.phase == Phase::Stopped {
             return;
         }
-        self.reset(now);
+        self.reset();
         self.maybe_loaded();
     }
     pub fn resize(&mut self, generation: u64, now: Duration, output_changed: bool) {
@@ -201,18 +159,15 @@ impl Readiness {
                 remaining: MAX_RESIZE_RETRIES,
             });
         }
-        self.reset(now);
+        self.reset();
         self.maybe_loaded();
     }
-    fn reset(&mut self, now: Duration) {
+    fn reset(&mut self) {
         let Some(revision) = self.revision.checked_add(1) else {
             self.fail("CEF readiness revision exhausted");
             return;
         };
         self.revision = revision;
-        if !self.initial {
-            self.deadline = now + CEF_FIRST_PAINT_BUDGET;
-        }
         self.phase = Phase::Loading;
     }
     pub fn main_loaded(&mut self) {
@@ -229,7 +184,6 @@ impl Readiness {
         }
     }
     pub fn request(&mut self, now: Duration, paint_floor: u64) -> Option<Request> {
-        self.check_deadline(now);
         match self.phase {
             Phase::Need => {}
             Phase::Retry(at) if now >= at => {}
@@ -247,14 +201,12 @@ impl Readiness {
     /// The capture `id` showed another size than the view has: schedules another one
     /// after a recent change of the output, else the page fails.
     pub fn captured_other_size(&mut self, id: i32, now: Duration) {
-        self.check_deadline(now);
         if self.expected(id).is_none() {
             return;
         }
         let at = now + RESIZE_RETRY_DELAY;
-        let deadline = self.effective_deadline(now);
         match &mut self.resize_retry {
-            Some(retry) if retry.remaining > 0 && at <= retry.until && at < deadline => {
+            Some(retry) if retry.remaining > 0 && at <= retry.until => {
                 retry.remaining -= 1;
                 self.phase = Phase::Retry(at);
             }
@@ -276,6 +228,10 @@ impl Readiness {
             Phase::Waiting(request) if request.id == id => Some(request),
             _ => None,
         }
+    }
+    /// The capture `id`, one of [`Self::reserve_id`], succeeded.
+    pub fn answered(&mut self, id: i32) {
+        self.answered = self.answered.max(id);
     }
     pub fn waiting_for_draw(&self) -> bool {
         matches!(self.phase, Phase::WaitingDraw(_))
@@ -301,20 +257,11 @@ impl Readiness {
     pub fn published(&mut self, sequence: u64) -> bool {
         if matches!(self.phase, Phase::Queued(_, queued) if sequence == queued) {
             self.initial = false;
-            self.paused_since = None;
             self.phase = Phase::Ready;
             self.resize_retry = None;
             return true;
         }
         false
-    }
-    pub fn check_deadline(&mut self, now: Duration) {
-        if self.paused_since.is_none()
-            && !matches!(self.phase, Phase::Ready | Phase::Stopped)
-            && now >= self.deadline
-        {
-            self.stop_with_fault(Fault::Timeout);
-        }
     }
 }
 
@@ -349,9 +296,9 @@ pub(super) fn captured_extent(json: &[u8]) -> Result<[u32; 2], WebError> {
 mod tests {
     use super::*;
 
-    fn loaded(accelerated: bool) -> Readiness {
-        let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
-        state.navigate(Duration::ZERO);
+    fn loaded() -> Readiness {
+        let mut state = Readiness::new(1);
+        state.navigate();
         state.main_loaded();
         state.loading(false);
         state
@@ -359,7 +306,6 @@ mod tests {
 
     fn tick(now: Duration) -> Tick {
         Tick {
-            paused: false,
             activity_engaged: false,
             settings_delivered: true,
             now,
@@ -367,18 +313,10 @@ mod tests {
         }
     }
 
-    fn paused_tick(now: Duration) -> Tick {
-        Tick {
-            paused: true,
-            activity_engaged: true,
-            ..tick(now)
-        }
-    }
-
     #[test]
     fn a_page_is_ready_with_the_first_draw_after_its_one_capture() {
-        for accelerated in [false, true] {
-            let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
+        {
+            let mut state = Readiness::new(1);
             state.main_loaded();
             assert!(state.request(Duration::ZERO, 4).is_none(), "still loading");
             state.loading(false);
@@ -402,7 +340,7 @@ mod tests {
 
     #[test]
     fn a_page_without_its_settings_is_not_captured() {
-        let mut state = loaded(true);
+        let mut state = loaded();
         let waiting = Tick {
             settings_delivered: false,
             ..tick(Duration::ZERO)
@@ -412,58 +350,40 @@ mod tests {
     }
 
     #[test]
-    fn the_first_page_expires_once_at_thirty_seconds_even_after_view_changes() {
-        for accelerated in [false, true] {
-            let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
-            for seconds in 10..30 {
-                state.check_deadline(Duration::from_secs(seconds));
-                assert!(state.fault().is_none(), "{seconds}s, {accelerated}");
-            }
-            let before_deadline = Duration::from_secs(29);
-            state.navigate(before_deadline);
-            state.resize(2, before_deadline, true);
-            state.defer_for_activity(before_deadline);
-            state.check_deadline(Duration::from_secs(30));
-            assert!(matches!(state.fault(), Some(Fault::Timeout)));
-            assert_eq!(state.terminal_fault().is_none(), accelerated);
+    fn a_picture_is_owed_until_it_is_published_and_every_capture_is_an_answer() {
+        let mut state = loaded();
+        assert!(state.owes());
+        let mut asked = Vec::new();
+        for generation in 2..5 {
+            asked.push(state.request(Duration::ZERO, 0).unwrap());
+            state.resize(generation, Duration::ZERO, false);
         }
-    }
-
-    #[test]
-    fn a_confirmed_pause_shifts_the_startup_deadline() {
-        for (accelerated, captured) in [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
-            state.main_loaded();
-            state.loading(false);
-            let paused_at = Duration::from_secs(1);
-            let resumed_at = Duration::from_secs(40);
-            assert!(state.tick(paused_tick(paused_at)).is_none());
-            assert!(state.tick(paused_tick(resumed_at)).is_none());
-            assert!(state.fault().is_none());
-            let resumed = Tick {
-                settings_delivered: captured,
-                ..tick(resumed_at)
-            };
-            let request = state.tick(resumed);
-            assert_eq!(request.is_some(), captured);
-            if let Some(request) = request {
-                state.captured(request.id);
-            }
-            let deadline = CEF_FIRST_PAINT_BUDGET + (resumed_at - paused_at);
-            state.check_deadline(deadline - Duration::from_nanos(1));
-            assert!(state.fault().is_none());
-            state.check_deadline(deadline);
-            assert!(matches!(state.fault(), Some(Fault::Timeout)));
-            // The host owns this timeout on the DMA-BUF path.
-            assert_eq!(state.terminal_fault().is_none(), accelerated);
+        let last = state.request(Duration::ZERO, 0).unwrap();
+        assert_eq!(state.answers(), 0);
+        for (before, late) in asked.iter().enumerate() {
+            assert_eq!(state.answers(), before as u64);
+            state.answered(late.id);
+            state.answered(late.id);
         }
+        assert_eq!(state.answers(), 3);
+        state.answered(last.id);
+        state.answered(asked[0].id);
+        assert_eq!(state.answers(), 4);
+        state.captured(last.id);
+        assert!(state.draw_queued(last.revision, 1));
+        assert!(state.owes(), "queued is not shown");
+        assert!(state.published(1));
+        assert!(!state.owes());
+        state.context_replaced();
+        assert!(state.owes());
+        state.fail("load failed");
+        assert!(!state.owes());
     }
 
     #[test]
     fn a_new_document_or_size_cancels_every_phase_and_stop_is_final() {
         for phase in 0..4 {
-            let mut state = loaded(false);
+            let mut state = loaded();
             let old = state.request(Duration::ZERO, 0).unwrap();
             if phase >= 1 {
                 state.captured(old.id);
@@ -475,7 +395,7 @@ mod tests {
                 assert!(state.published(1));
             }
             let revision = state.revision();
-            state.navigate(Duration::from_secs(1));
+            state.navigate();
             assert!(state.revision() > revision);
             assert!(state.expected(old.id).is_none());
             state.captured(old.id);
@@ -502,30 +422,19 @@ mod tests {
 
     #[test]
     fn a_fault_never_becomes_ready() {
-        let mut late = loaded(false);
-        let capture = late.request(Duration::ZERO, 0).unwrap();
-        late.check_deadline(Duration::from_secs(31));
-        late.captured(capture.id);
-        assert!(!late.draw_queued(capture.revision, 1));
-        assert!(matches!(late.fault(), Some(Fault::Timeout)));
-        late.navigate(Duration::from_secs(32));
-        late.main_loaded();
-        late.loading(false);
-        assert!(late.request(Duration::from_secs(32), 1).is_none());
-
-        let mut failed = loaded(false);
+        let mut failed = loaded();
         failed.fail("load failed");
-        failed.navigate(Duration::ZERO);
+        failed.navigate();
         failed.main_loaded();
         failed.loading(false);
         assert!(failed.request(Duration::ZERO, 0).is_none());
-        failed.check_deadline(Duration::from_secs(31));
-        assert!(matches!(failed.fault(), Some(Fault::Failed("load failed"))));
+        failed.fail("another reason");
+        assert_eq!(failed.fault(), Some("load failed"));
     }
 
     #[test]
     fn a_capture_of_the_old_size_is_repeated_only_after_an_output_change_in_time() {
-        let mut state = loaded(true);
+        let mut state = loaded();
         state.resize(2, Duration::ZERO, true);
         let mut at = Duration::ZERO;
         let mut old = state.request(at, 0).unwrap();
@@ -538,14 +447,14 @@ mod tests {
             old = next;
         }
         state.captured_other_size(old.id, at);
-        assert!(matches!(state.fault(), Some(Fault::Failed(_))));
+        assert!(state.fault().is_some());
 
-        let mut unchanged = loaded(true);
+        let mut unchanged = loaded();
         let capture = unchanged.request(Duration::ZERO, 0).unwrap();
         unchanged.captured_other_size(capture.id + 1, Duration::ZERO);
         assert!(unchanged.fault().is_none(), "a late result");
         unchanged.captured_other_size(capture.id, Duration::ZERO);
-        assert!(matches!(unchanged.fault(), Some(Fault::Failed(_))));
+        assert!(unchanged.fault().is_some());
     }
 
     #[test]
