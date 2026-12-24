@@ -136,7 +136,7 @@ Usage:
   wallarium manager status|start|stop|apply|recover|pause|resume
       [--config FILE] [--output OUTPUT] [--state-dir ABSOLUTE_DIR]
       (finds the running service itself; manager --help lists every command)
-  wallarium manager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR]
+  wallarium manager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR] [--settings ABSOLUTE_FILE]
   wallarium manager watch [--pictures] [--state-dir ABSOLUTE_DIR]
   wallarium config check [FILE]
 

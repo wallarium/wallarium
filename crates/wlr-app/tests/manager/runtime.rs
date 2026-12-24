@@ -5084,6 +5084,7 @@ pub(super) fn shutdown_subscription(
         crate::scene_admission::Launcher::absent(),
         stop.clone(),
         server.latency.clock.clone(),
+        None,
     ));
     let (sender, _receiver) = mpsc::sync_channel(1);
     let queue = ControlSender {

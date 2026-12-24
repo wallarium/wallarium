@@ -117,6 +117,7 @@ impl Harness {
             crate::scene_admission::Launcher::absent(),
             stop.clone(),
             latency::Clock::default(),
+            None,
         ));
         let (accept, receiver) = queue
             .spawn(socket, stop.clone(), front, enqueued.clone())

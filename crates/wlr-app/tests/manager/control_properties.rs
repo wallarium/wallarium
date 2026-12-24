@@ -880,6 +880,7 @@ fn previews_of_a_set_coalesce_like_one_output() {
         crate::scene_admission::Launcher::absent(),
         wlr_platform::StopToken::default(),
         fixture.server.latency.clock.clone(),
+        None,
     ));
     let (sender, receiver) = mpsc::sync_channel(4);
     let queue = ControlSender {

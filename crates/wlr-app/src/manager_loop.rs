@@ -91,6 +91,14 @@ pub(super) fn run(
             publisher.publish(server);
             break;
         }
+        // Before a request: it is prepared on what the settings asked for last.
+        if let Err(error) = server.poll_settings(stop) {
+            server.last_error = Some(crate::manager::problem(
+                wlr_control::protocol::ProblemCode::InternalError,
+                &bounded(&error),
+            ));
+            failed = true;
+        }
         let consumed = match inputs.receiver.try_next_control() {
             Ok(Some(dispatch)) => {
                 if let Some(dispatch) = dispatch {

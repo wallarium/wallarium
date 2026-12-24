@@ -62,6 +62,7 @@ impl Running {
             crate::scene_admission::Launcher::absent(),
             stop.clone(),
             server.latency.clock.clone(),
+            None,
         ));
         let join = {
             let stop = stop.clone();

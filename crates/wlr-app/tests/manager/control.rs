@@ -48,6 +48,7 @@ impl Harness {
             ),
             accept_stop.clone(),
             server.latency.clock.clone(),
+            None,
         ));
         let (accept, receiver) = queue
             .spawn(listener, accept_stop.clone(), front, server.waker.clone())
