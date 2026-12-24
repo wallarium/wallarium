@@ -23,7 +23,6 @@ const MAX_EXPANDED_CODE_ESTIMATE: u64 = 8 * 1024 * 1024;
 /// at most 64 iterations; larger authored counts are cut at this bound.
 const MAX_GUARDED_ITERATIONS: u64 = 256;
 /// Cap of a guarded loop that reads textures (parallax occlusion steps: 24..64).
-/// Its body may read a texture once per iteration.
 const MAX_GUARDED_TEXTURE_ITERATIONS: u64 = 128;
 fn err(reason: &str) -> String {
     format!("bounded canonical loop: {reason}")
@@ -60,7 +59,8 @@ impl Cost {
 enum Measure {
     /// Code of the expanded module.
     Size,
-    /// Work of one invocation, with every branch taken.
+    /// Work of one invocation, with every branch taken and every kept loop
+    /// running to its cap.
     Work,
 }
 impl Measure {
@@ -701,28 +701,10 @@ impl Budget<'_> {
                 }
                 iteration = iteration.add(self.block(function, continuing, depth + 1)?)?;
                 cost = Cost::default();
-                if skip.is_none() {
-                    // A kept loop is emitted once; its capped runtime work is
-                    // bounded separately against the same operation budget.
-                    if iteration
-                        .operations
-                        .checked_mul(count)
-                        .is_none_or(|work| work > MAX_OPERATIONS)
-                    {
-                        return Err(err("guarded loop runtime work exceeds50000 operations"));
-                    }
-                    if iteration
-                        .textures
-                        .checked_mul(count)
-                        .is_none_or(|work| work > MAX_GUARDED_TEXTURE_ITERATIONS)
-                    {
-                        return Err(err(
-                            "guarded loop reads more than one texture per iteration",
-                        ));
-                    }
-                    iteration
-                } else {
-                    iteration.times(count)?
+                match (skip, self.measure) {
+                    // A kept loop is emitted once.
+                    (None, Measure::Size) => iteration,
+                    _ => iteration.times(count)?,
                 }
             }
             _ => Cost::default(),
@@ -894,6 +876,22 @@ pub(super) fn lower(module: &mut Module) -> Result<bool, String> {
             0,
         )?;
     }
+    let budget = |measure| Budget {
+        module,
+        measure,
+        cache: BTreeMap::new(),
+        active: BTreeSet::new(),
+    };
+    let arena = |function: &Function| Cost {
+        operations: function.expressions.len() as u64,
+        ..Cost::default()
+    };
+    // Calls multiply work without any loop.
+    let mut work = budget(Measure::Work);
+    for entry in &module.entry_points {
+        let body = work.block(&entry.function, &entry.function.body, 0)?;
+        Measure::Work.check(body.add(arena(&entry.function))?)?;
+    }
     if !has_loop {
         return Ok(false);
     }
@@ -927,27 +925,14 @@ pub(super) fn lower(module: &mut Module) -> Result<bool, String> {
             ||matches!(&ty.inner,naga::TypeInner::Struct { members,.. } if members.iter().any(|member|member.name.as_ref().is_some_and(|name|name.len()>128)))) {
         return Err(err("expanded global/type/member identifier exceeds128 bytes"));
     }
-    let budget = |measure| Budget {
-        module,
-        measure,
-        cache: BTreeMap::new(),
-        active: BTreeSet::new(),
-    };
-    let mut work = budget(Measure::Work);
     let mut size = budget(Measure::Size);
     let mut expanded = Cost::default();
     for handle in &functions {
         expanded = Measure::Size.check(expanded.add(size.function(*handle)?)?)?;
     }
     for entry in &module.entry_points {
-        let arena = Cost {
-            operations: entry.function.expressions.len() as u64,
-            ..Cost::default()
-        };
-        let body = work.block(&entry.function, &entry.function.body, 0)?;
-        Measure::Work.check(body.add(arena)?)?;
         let body = size.block(&entry.function, &entry.function.body, 0)?;
-        expanded = Measure::Size.check(expanded.add(body)?.add(arena)?)?;
+        expanded = Measure::Size.check(expanded.add(body)?.add(arena(&entry.function))?)?;
     }
     // No statement/block cloning happens until every reachable expansion budget passes.
     // Guard counters are scalar i32; an unused type is discarded by compaction.
@@ -1377,8 +1362,8 @@ mod tests {
         for body in [
             "void main(){vec4 s=vec4(0);for(int i=0;i<int(n);++i){s+=dFdx(vec4(n));}color=s;}",
             "void main(){vec4 s=vec4(0);for(int i=0;i<int(n);++i){s+=texture(sampler2D(tex,samp),vec2(0.5),1.0);}color=s;}",
-            // Two implicit samples per step exceed the runtime texture budget.
-            "void main(){vec4 s=vec4(0);for(int i=0;i<int(n);++i){s+=texture(sampler2D(tex,samp),vec2(0.5))+texture(sampler2D(tex,samp),vec2(0.25));}color=s;}",
+            // Three samples per step at the cap are 384 reads.
+            "void main(){vec4 s=vec4(0);for(int i=0;i<int(n);++i){s+=texture(sampler2D(tex,samp),vec2(0.5))+texture(sampler2D(tex,samp),vec2(0.25))+texture(sampler2D(tex,samp),vec2(0.1));}color=s;}",
         ] {
             let mut module = fragment(body);
             let before = format!("{module:?}");
@@ -1412,6 +1397,40 @@ mod tests {
         let error = lower(&mut module).unwrap_err();
         assert!(error.contains("256 texture reads"), "{error}");
         assert_eq!(format!("{module:?}"), before);
+    }
+
+    #[test]
+    fn kept_loops_and_calls_add_up_to_the_work_of_one_invocation() {
+        let kept = "for(int i=0;i<int(n);++i){s+=texture(sampler2D(tex,samp),vec2(float(i)));}";
+        let sequence = |loops: usize| {
+            fragment(&format!(
+                "void main(){{vec4 s=vec4(0);{}color=s;}}",
+                kept.repeat(loops)
+            ))
+        };
+        let mut module = sequence(2);
+        assert!(lower(&mut module).unwrap());
+        validate(&module);
+        let called =
+            format!("vec4 g(){{vec4 s=vec4(0);{kept}return s;}}void main(){{color=g()+g()+g();}}");
+        // Ten calls on each of nine levels: 10^8 reads without any loop.
+        let mut tree = String::from("vec4 f0(){return texture(sampler2D(tex,samp),vec2(n));}");
+        for level in 1..9 {
+            let sum = vec![format!("f{}()", level - 1); 10].join("+");
+            tree += &format!("vec4 f{level}(){{return {sum};}}");
+        }
+        tree += "void main(){color=f8();}";
+        for mut module in [
+            sequence(3),
+            sequence(200),
+            fragment(&called),
+            fragment(&tree),
+        ] {
+            let before = format!("{module:?}");
+            let error = lower(&mut module).unwrap_err();
+            assert!(error.contains("one invocation exceeds"), "{error}");
+            assert_eq!(format!("{module:?}"), before);
+        }
     }
 
     #[test]
