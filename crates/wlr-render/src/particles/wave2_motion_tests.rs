@@ -156,36 +156,33 @@ fn frame_work_is_one_scene_budget() {
 }
 
 #[test]
-fn the_pulse_response_is_a_smoothstep_of_the_band_mean() {
+fn the_response_to_sound_is_a_power_of_a_smoothstep() {
     let audio = wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Stereo,
         bands: [0, 15],
-        level: wlr_content::ParticleAudioLevel::Mean,
         bounds: [0., 1.],
         exponent: 1.,
     };
-    // effects/pulse law: band mean, smoothstep(bounds), pow(exponent).
+    // The level, smoothstep(bounds), pow(exponent).
     assert_eq!(audio.response(&[[0.5; 16]; 2]), 0.5);
     assert_eq!(audio.response(&[[1.; 16], [0.; 16]]), 0.5);
     let left = wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Left,
         bands: [2, 3],
-        level: wlr_content::ParticleAudioLevel::Mean,
         bounds: [0.5, 1.],
         exponent: 2.,
     };
     let mut spectrum = [[0.; 16]; 2];
-    spectrum[0][2] = 0.5;
-    spectrum[0][3] = 1.;
+    spectrum[0][2] = 0.75;
+    spectrum[1][3] = 1.;
     assert_eq!(left.response(&spectrum), 0.25);
 }
 
 #[test]
-fn an_emitter_hears_the_loudest_band_and_the_mean_of_the_channels() {
+fn the_loudest_band_counts_and_the_mean_of_the_channels() {
     let audio = wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Stereo,
         bands: [2, 5],
-        level: wlr_content::ParticleAudioLevel::Loudest,
         bounds: [0., 1.],
         exponent: 1.,
     };

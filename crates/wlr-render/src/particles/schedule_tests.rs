@@ -185,7 +185,6 @@ fn sound_counts_births_across_frames_and_silence_has_none() {
     system.audio_emission = Some(wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Stereo,
         bands: [0, 15],
-        level: wlr_content::ParticleAudioLevel::Loudest,
         bounds: [0., 1.],
         exponent: 1.,
     });

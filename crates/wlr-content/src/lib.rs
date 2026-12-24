@@ -934,34 +934,15 @@ pub enum ParticleAudioChannels {
     Stereo,
 }
 
-/// How loud the selected bands of one channel are together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParticleAudioLevel {
-    /// The loudest of them, as emitters listen.
-    Loudest,
-    /// Their mean, as `effects/pulse` listens.
-    Mean,
-}
-
-impl ParticleAudioLevel {
-    fn of(self, bands: &[f32]) -> f32 {
-        match self {
-            Self::Loudest => bands.iter().copied().fold(0., f32::max),
-            Self::Mean => bands.iter().sum::<f32>() / bands.len() as f32,
-        }
-    }
-}
-
 /// Emitter rate or operator strength scaled by the sound (decision
-/// `particles/sound-emitter-loudest-band`): the level of the selected 16-band
-/// spectrum bands (inclusive), then `smoothstep(bounds)`, then
+/// `particles/sound-emitter-loudest-band`): the loudest of the selected 16-band
+/// spectrum bands (inclusive) of each channel, then `smoothstep(bounds)`, then
 /// `saturate(pow(·, exponent))`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticleAudioResponse {
     pub channels: ParticleAudioChannels,
     /// First and last band, `0 <= first <= last <= 15`.
     pub bands: [u32; 2],
-    pub level: ParticleAudioLevel,
     /// Strictly increasing smoothstep edges.
     pub bounds: [f32; 2],
     pub exponent: f32,
@@ -983,7 +964,8 @@ impl ParticleAudioResponse {
     /// Response in `0..=1` for one `[left, right]` 16-band spectrum frame.
     pub fn response(self, spectrum: &[[f32; 16]; 2]) -> f32 {
         let bands = self.bands[0] as usize..=self.bands[1] as usize;
-        let [left, right] = spectrum.map(|channel| self.level.of(&channel[bands.clone()]));
+        let [left, right] =
+            spectrum.map(|channel| channel[bands.clone()].iter().copied().fold(0., f32::max));
         let level = match self.channels {
             ParticleAudioChannels::Left => left,
             ParticleAudioChannels::Right => right,

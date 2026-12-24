@@ -102,7 +102,6 @@ fn sound_sets_the_strength_and_silence_takes_the_operator_out() {
     let audio = Some(ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Stereo,
         bands: [0, 1],
-        level: wlr_content::ParticleAudioLevel::Mean,
         bounds: [0.5, 1.5],
         exponent: 1.,
     });
