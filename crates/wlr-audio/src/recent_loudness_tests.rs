@@ -51,8 +51,9 @@ fn noise_too_weak_to_hear_is_not_blown_up() {
     assert!(noise.bands16[0][3] <= 0.101, "{noise:?}");
 }
 
-/// Tones of 0.2, 0.1, 0.05 and 0.02 in different groups all come to 1 on the
-/// original while their quiet neighbours stay at a quarter or less.
+/// The original brings a tone of 0.02 beside one of 0.2 to 1 as well; here what is
+/// below 0.4 of the loudest stays below 1 (decision
+/// `audio/scene-levels-follow-recent-loudness`).
 #[test]
 fn each_group_has_its_own_loudness_but_an_empty_one_is_not_filled() {
     let mut song = Song::new();
@@ -67,13 +68,34 @@ fn each_group_has_its_own_loudness_but_an_empty_one_is_not_filled() {
 }
 
 #[test]
-fn a_jump_in_volume_shows_far_above_one_until_the_loudness_catches_up() {
+fn a_jump_in_volume_climbs_by_steps_until_the_loudness_catches_up() {
     let mut song = Song::new();
     song.hold(0.05, 3.);
-    let jump = song.hold(0.5, 0.04).bands16[0][0];
-    assert!((6. ..10.).contains(&jump), "{jump}");
-    let after = song.hold(0.5, 1.6).bands16[0][0];
-    assert!((after - 1.).abs() < 1e-3, "{after}");
+    let step = RecentLoudness::STEP * WINDOW.as_secs_f32();
+    let mut before = 1.;
+    let mut highest = 0_f32;
+    for _ in 0..40 {
+        let level = song.hold(0.5, 0.04).bands16[0][0];
+        assert!((level - before).abs() < step + 1e-3, "{before} {level}");
+        highest = highest.max(level);
+        before = level;
+    }
+    // 4.7 to 5.3 on the original.
+    assert!((4. ..5.5).contains(&highest), "{highest}");
+    assert!((before - 1.).abs() < 1e-3, "{before}");
+}
+
+#[test]
+fn a_beat_after_a_song_has_faded_is_over_soon_after_it_ends() {
+    let mut song = Song::new();
+    song.hold(0.3, 2.);
+    song.hold(0.001, 3.);
+    song.hold(0.4, 0.08);
+    let after: Vec<f32> = (0..4)
+        .map(|_| song.hold(0.001, 0.04).bands16[0][0])
+        .collect();
+    // Back at the level of the faint sound itself, one window later.
+    assert!(after[1..].iter().all(|level| *level < 0.21), "{after:?}");
 }
 
 #[test]
@@ -140,5 +162,5 @@ fn the_lowest_bands_hear_a_bass_drum() {
         if sound { &mut beats } else { &mut rests }.push(levels[0]);
     }
     assert!(beats.iter().all(|level| *level > 0.9), "{beats:?}");
-    assert!(rests.iter().all(|level| *level < 0.05), "{rests:?}");
+    assert!(rests.iter().all(|level| *level < 0.2), "{rests:?}");
 }

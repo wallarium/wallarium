@@ -141,67 +141,39 @@ struct Projection {
     sequence: u64,
     captured_at: Option<Instant>,
     loudness: RecentLoudness,
-    last: Option<Instant>,
-    target: AudioSpectrum,
     bands: AudioSpectrum,
 }
 impl Projection {
     const FRESH_FOR: Duration = Duration::from_millis(250);
-    /// Units per second a level falls at. It rises at once: a window lasts 43 ms, and
-    /// a beat that had to climb would be over before it reached the bounds of an effect.
-    const FALL: f64 = 18.;
 
-    fn reset_signal(&mut self, now: Instant) {
+    fn reset_signal(&mut self) {
         self.captured_at = None;
-        self.last = Some(now);
-        self.target = AudioSpectrum::SILENT;
         self.bands = AudioSpectrum::SILENT;
     }
     /// A window published after the caller sampled `now` is fresh (age zero).
     fn fresh(at: Option<Instant>, now: Instant) -> bool {
         at.is_some_and(|at| wlr_audio::observation_age(now, at) <= Self::FRESH_FOR)
     }
-    fn advance(&mut self, now: Instant) {
-        if !Self::fresh(self.captured_at, now) {
-            self.reset_signal(now);
-            return;
-        }
-        if let Some(last) = self.last {
-            let Some(elapsed) = now.checked_duration_since(last) else {
-                return;
-            };
-            let step = (Self::FALL * elapsed.as_secs_f64()) as f32;
-            for value in self.bands.values_mut() {
-                *value -= step;
-            }
-            self.rise();
-        }
-        self.last = Some(now);
-    }
-    /// No level stays below its target.
-    fn rise(&mut self) {
-        for (value, target) in self.bands.values_mut().zip(self.target.values()) {
-            *value = value.max(target);
-        }
-    }
     #[cfg(test)]
     fn sample64(&mut self, snapshot: SpectrumSnapshot, now: Instant) -> ([f32; 64], [f32; 64]) {
         let bands = self.sample(snapshot, now);
         (bands.bands64[0], bands.bands64[1])
     }
+    /// The levels of the latest window, held until the next one.
     fn sample(&mut self, snapshot: SpectrumSnapshot, now: Instant) -> AudioSpectrum {
-        let backwards = self.last.is_some_and(|last| now < last);
         if self
             .generation
             .is_some_and(|generation| snapshot.generation < generation)
         {
-            self.advance(now);
+            if !Self::fresh(self.captured_at, now) {
+                self.reset_signal();
+            }
             return self.bands;
         }
         if self.generation != Some(snapshot.generation) {
             self.generation = Some(snapshot.generation);
             self.sequence = 0;
-            self.reset_signal(now);
+            self.reset_signal();
         }
         if snapshot.state != SpectrumState::Fresh
             || !Self::fresh(snapshot.captured_at, now)
@@ -211,16 +183,9 @@ impl Projection {
                 .chain(&snapshot.right)
                 .all(|level| level.is_finite() && *level >= 0.)
         {
-            self.reset_signal(now);
+            self.reset_signal();
             return self.bands;
         }
-        // Lifecycle/freshness resets take precedence even on a backwards observation.
-        // Otherwise backwards time never consumes a sequence or moves the service clock.
-        if backwards {
-            return self.bands;
-        }
-        // Advance the previous destination before accepting this window's new target.
-        self.advance(now);
         if snapshot.sequence > self.sequence
             && self
                 .captured_at
@@ -229,12 +194,13 @@ impl Projection {
             self.sequence = snapshot.sequence;
             self.captured_at = snapshot.captured_at;
             let levels = self.loudness.levels(&snapshot);
-            self.target = AudioSpectrum {
+            self.bands = AudioSpectrum {
                 bands16: levels.bands16,
                 bands32: levels.bands32,
                 bands64: levels.bands64,
             };
-            self.rise();
+        } else if !Self::fresh(self.captured_at, now) {
+            self.reset_signal();
         }
         self.bands
     }
@@ -691,44 +657,25 @@ mod tests {
     }
 
     #[test]
-    fn window_captured_after_reader_clock_is_fresh_and_keeps_smoothing() {
+    fn window_captured_after_reader_clock_is_fresh() {
         // `scene_producer` reads `Instant::now()` before the capture thread may
         // publish a newer window, so `captured_at = now + 1ms` is real and fresh.
         let start = Instant::now();
         let mut projection = Projection::default();
         let old = fresh_window(1, start - Duration::from_millis(10), 0.28);
-        projection.sample64(old, start);
-        assert_eq!(
-            projection
-                .sample64(old, start + Duration::from_millis(50))
-                .0[1],
-            1.,
-            "settled on the first window"
-        );
+        assert_eq!(projection.sample64(old, start).0[1], 1.);
 
         let now = start + Duration::from_millis(66);
         let newer = fresh_window(2, now + Duration::from_millis(1), 0.07);
         let (left, _) = projection.sample64(newer, now);
-        assert_eq!(
-            left[1], 1.,
-            "a window from the future must not zero the bands"
-        );
-        let target = projection.target.bands64[0][1];
-        assert!(
-            (target - 0.261).abs() < 0.01,
-            "and becomes the target: {target}"
-        );
+        assert!((left[1] - 0.261).abs() < 0.01, "{}", left[1]);
         assert_eq!(projection.captured_at, newer.captured_at);
-
-        // Smoothing continues from 1 toward the target instead of restarting from zero.
-        let later = now + Duration::from_millis(16);
-        let (left, _) = projection.sample64(newer, later);
-        let step = (Projection::FALL * 0.016) as f32;
-        assert!(
-            (left[1] - (1. - step)).abs() < 1e-6,
-            "smoothing restarted: {} instead of {}",
-            left[1],
-            1. - step
+        assert_eq!(
+            projection
+                .sample64(newer, now + Duration::from_millis(16))
+                .0,
+            left,
+            "the level holds between windows"
         );
     }
 
@@ -836,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn all_resolutions_share_admission_smoothing_and_reset() {
+    fn all_resolutions_share_admission_and_reset() {
         let now = Instant::now();
         let mut value = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
         value.sequence = 1;
@@ -850,19 +797,14 @@ mod tests {
         assert_eq!(beat.bands32[1][0], 1.);
         assert_eq!(beat.bands64[0][63], 1.);
         assert_eq!(beat.bands64[0][1], 0.);
-        // 18 units/s: silence takes 0.18 off every resolution in 10 ms.
+        // Silence is there with its window.
         let mut silence = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
         silence.sequence = 2;
         silence.captured_at = Some(now + Duration::from_millis(40));
-        projection.sample(silence, now + Duration::from_millis(40));
-        let fading = projection.sample(silence, now + Duration::from_millis(50));
-        for level in [
-            fading.bands16[0][15],
-            fading.bands32[1][0],
-            fading.bands64[0][63],
-        ] {
-            assert!((level - 0.82).abs() < 1e-5, "{level}");
-        }
+        assert_eq!(
+            projection.sample(silence, now + Duration::from_millis(40)),
+            AudioSpectrum::SILENT
+        );
         // A band that is not a level rejects the window and resets to silence.
         let mut invalid = value;
         invalid.sequence = 3;
@@ -877,31 +819,30 @@ mod tests {
     #[test]
     fn levels_do_not_depend_on_the_rate_of_frames() {
         let now = Instant::now();
-        let window = |sequence: u64| {
+        // Windows of 43 ms: a quiet song, then beats.
+        let window = |time: Duration| {
+            let sequence = (time.as_micros() / 42_667) as u64 + 1;
             let mut value = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
             value.sequence = sequence;
-            value.captured_at = Some(now + Duration::from_millis(40) * (sequence - 1) as u32);
-            value.left = [[0.5, 0.1, 0.3, 0.][sequence as usize % 4]; 64];
+            value.captured_at = Some(now + Duration::from_micros(42_667) * (sequence - 1) as u32);
+            let beat = sequence > 40 && sequence % 10 < 2;
+            value.left = [if beat { 0.4 } else { 0.01 }; 64];
             value
         };
-        let run = |rate: u64| {
+        let run = |rate: u32| {
             let mut projection = Projection::default();
-            // Every window is met at the same time, whatever frames are in between.
-            for sequence in 1..=20 {
-                let start = 40_000 * (sequence - 1);
-                let frames = 40 * rate / 1000;
-                for frame in 0..frames {
-                    let at = now + Duration::from_micros(start + frame * 40_000 / frames);
-                    projection.sample(window(sequence), at);
-                }
-            }
-            projection.sample(window(20), now + Duration::from_millis(790))
+            // The levels at every sixtieth of a second.
+            (0..240 * rate / 60)
+                .map(|frame| {
+                    let time = Duration::from_secs(1) * frame / rate;
+                    projection.sample(window(time), now + time)
+                })
+                .step_by((rate / 60) as usize)
+                .collect::<Vec<_>>()
         };
-        let slow = run(50);
-        assert!(slow.bands16[0][0] > 0.1);
-        for (a, b) in slow.values().zip(run(200).values()) {
-            assert!((a - b).abs() < 1e-5, "{a} {b}");
-        }
+        let slow = run(60);
+        assert!(slow.iter().any(|levels| levels.bands16[0][0] > 1.));
+        assert_eq!(slow, run(180));
     }
     #[test]
     fn duplicate_reordered_stale_hole_and_generation_never_extend_freshness() {
@@ -955,26 +896,6 @@ mod tests {
             ([0.; 64], [0.; 64])
         );
         assert_eq!(p.generation, Some(3));
-    }
-    #[test]
-    fn backwards_service_time_does_not_retarget_or_double_elapsed() {
-        let now = Instant::now();
-        let mut p = Projection::default();
-        let mut s = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
-        s.sequence = 1;
-        s.captured_at = Some(now);
-        s.left = [0.28; 64];
-        p.sample64(s, now);
-        let bands = p.sample64(s, now + Duration::from_millis(10));
-        let mut newer = s;
-        newer.sequence = 2;
-        newer.left.fill(0.);
-        assert_eq!(p.sample64(newer, now + Duration::from_millis(5)), bands);
-        assert_eq!(p.sequence, 1);
-        p.sample64(newer, now + Duration::from_millis(20));
-        assert_eq!(p.sequence, 2);
-        let later = p.sample64(newer, now + Duration::from_millis(30));
-        assert!((later.0[0] - 0.82).abs() < 1e-5);
     }
 }
 

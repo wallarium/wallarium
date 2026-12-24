@@ -8,7 +8,7 @@ use std::time::Instant;
 pub type Stereo<const N: usize> = [[f32; N]; 2];
 
 /// One analysis window at the three resolutions of a scene. The loud parts of a
-/// song are near 1; a sound that is suddenly louder is above it until the
+/// song are near 1; a sound that is suddenly louder climbs above it until the
 /// loudness catches up.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneLevels {
@@ -20,10 +20,12 @@ pub struct SceneLevels {
 const GROUPS: usize = 8;
 const GROUP: usize = 64 / GROUPS;
 
-/// The level that counts as 1 in each group of eight neighbouring bands.
+/// The level that counts as 1 in each group of eight neighbouring bands, and the
+/// levels given last.
 #[derive(Debug, Clone)]
 pub struct RecentLoudness {
     groups: [f32; GROUPS],
+    given: Stereo<64>,
     last: Option<Instant>,
 }
 
@@ -38,10 +40,14 @@ impl RecentLoudness {
     const LEAST_PART: f32 = 0.4;
     /// Sound below this level stays small instead of filling the range.
     const LEAST_LEVEL: f32 = 0.005;
+    /// Units a second a level itself moves at, up and down. The original moves one
+    /// unit in each of its thirty updates a second.
+    const STEP: f32 = 30.;
 
     pub fn new() -> Self {
         Self {
             groups: [Self::AT_REST; GROUPS],
+            given: [[0.; 64]; 2],
             last: None,
         }
     }
@@ -60,8 +66,14 @@ impl RecentLoudness {
         self.last = window.captured_at.or(self.last);
         let bands = [window.left, window.right];
         self.groups = followed(self.groups, &bands, passed);
-        let bands64 = bands
-            .map(|channel| std::array::from_fn(|band| channel[band] / self.groups[band / GROUP]));
+        let step = Self::STEP * passed;
+        for (given, channel) in self.given.iter_mut().zip(&bands) {
+            for (band, given) in given.iter_mut().enumerate() {
+                let level = channel[band] / self.groups[band / GROUP];
+                *given = level.clamp(*given - step, *given + step);
+            }
+        }
+        let bands64 = self.given;
         SceneLevels {
             bands16: loudest_of(&bands64),
             bands32: loudest_of(&bands64),
