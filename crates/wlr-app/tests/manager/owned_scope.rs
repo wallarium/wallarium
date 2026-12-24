@@ -2779,3 +2779,198 @@ fn the_proven_end_of_an_answered_process_does_not_stop_the_next_wallpaper() {
         }
     }
 }
+
+/// What of `A` still ends when its next launch is accepted.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum Leaving {
+    Shown,
+    Doubted,
+    Preparing,
+}
+
+/// `A` runs in a scope that is not empty yet.
+#[cfg(target_os = "linux")]
+fn in_a_held_scope(fixture: &mut Fixture, leaving: Leaving) -> (Assignment, Ticket, UnixStream) {
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    fixture.server.recovery.test_capability(&fixture.root);
+    fixture.server.enabled.insert("A".into());
+    let (mut worker, peer) = fixture.cpu_worker("A");
+    let root = fixture.root.clone();
+    let server = &mut fixture.server;
+    let preparing = matches!(leaving, Leaving::Preparing);
+    worker.ticket = if preparing {
+        worker.stage = Stage::Preparing;
+        let now = Instant::now();
+        server.state.begin(assignment.clone(), now).unwrap()
+    } else {
+        server.state.outputs.get_mut("A").unwrap().running = true;
+        server.state.reserve_group_root().unwrap()
+    };
+    let ticket = worker.ticket;
+    server
+        .recovery
+        .test_hold_removable_generation("A", ticket, &root);
+    fill_scope(fixture, ticket, true);
+    let workers = if preparing {
+        &mut fixture.server.candidates
+    } else {
+        &mut fixture.server.active
+    };
+    workers.insert("A".into(), worker);
+    (assignment, ticket, peer)
+}
+
+#[cfg(target_os = "linux")]
+fn fill_scope(fixture: &Fixture, ticket: Ticket, populated: bool) {
+    let scope = fixture.root.join(format!("worker-{}", ticket.request));
+    let events = format!("populated {}\n", u8::from(populated));
+    std::fs::write(scope.join("cgroup.events"), events).unwrap();
+}
+
+/// `stop`, then `start` while the old process still ends: the start is a debt
+/// and its launch follows the proof of that end, whatever was ending and
+/// whether the manager had seen it yet.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_right_after_a_stop_launches_once_the_old_process_is_gone() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    for leaving in [Leaving::Shown, Leaving::Doubted, Leaving::Preparing] {
+        for polled in [false, true] {
+            let what = format!("{leaving:?}, polled: {polled}");
+            let mut fixture = Fixture::new();
+            let (assignment, ticket, mut old) = in_a_held_scope(&mut fixture, leaving);
+            let (next, _peer) = fixture.cpu_worker("A");
+            let server = &mut fixture.server;
+            if matches!(leaving, Leaving::Doubted) {
+                let mut held = server.active.remove("A").unwrap();
+                held.stage = Stage::CleanupUnconfirmed;
+                server.recovery.close(ticket, "test", Instant::now());
+                server.quarantine.push(held);
+                server.doubt_end(ticket.request, ProblemCode::CleanupUnconfirmed, "doubt");
+                choose(server, &assignment);
+            } else {
+                let receipt = json!({"event":"retired","request":ticket.request,
+                    "clean":true,"ok":true});
+                crate::manager_runtime::send(&mut old, &receipt).unwrap();
+            }
+            run_accepted(
+                server,
+                Request::Stop {
+                    outputs: outputs(Some("A")),
+                },
+            )
+            .expect(&what);
+            if polled {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while server.active.contains_key("A") || server.candidates.contains_key("A") {
+                    assert!(Instant::now() < deadline, "{what}");
+                    server.poll().unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            run_accepted(
+                server,
+                Request::Start {
+                    outputs: outputs(Some("A")),
+                },
+            )
+            .expect(&what);
+            let started = server.rejections.owed("A").expect(&what);
+            assert!(server.recovery.has_generation(ticket.request), "{what}");
+
+            seam::hand_in_output_candidate(next);
+            fill_scope(&fixture, ticket, false);
+            let server = &mut fixture.server;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !server
+                .candidates
+                .get("A")
+                .is_some_and(|worker| worker.ticket != ticket)
+            {
+                assert!(Instant::now() < deadline, "{what}: it never starts");
+                server.poll().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!server.output_requires_recovery("A"), "{what}");
+            assert_eq!(server.rejections.owed("A"), Some(started), "{what}");
+            seam::drop_handed_in();
+        }
+    }
+}
+
+/// One late pass finds the old process gone and the wait for it overdue: the
+/// process is gone, so the change that waited goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_pass_reads_the_proof_before_the_deadline_of_its_wait() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    let mut fixture = Fixture::new();
+    let (_, ticket, _old) = in_a_held_scope(&mut fixture, Leaving::Shown);
+    let next = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("next")
+    };
+    let (started, _peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    let mut held = server.active.remove("A").unwrap();
+    held.stage = Stage::CleanupUnconfirmed;
+    held.owned.request_stop().unwrap();
+    revision_wait_unobserved(&mut held);
+    server.recovery.close(ticket, "test", Instant::now());
+    server.quarantine.push(held);
+    server.doubt_end(ticket.request, ProblemCode::CleanupUnconfirmed, "doubt");
+    choose(server, &next);
+    server.poll_owned_recovery().unwrap();
+    assert!(server.output_waits("A"));
+    let chosen = server.rejections.owed("A").unwrap();
+
+    fill_scope(&fixture, ticket, false);
+    let server = &mut fixture.server;
+    seam::hand_in_output_candidate(started);
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert_eq!(server.rejections.owed("A"), Some(chosen));
+    assert!(!server.output_requires_recovery("A"));
+}
+
+/// Nobody is left to answer for an output whose wallpaper was removed: the
+/// record of its process goes by itself once the root ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unprovable_end_without_an_assignment_asks_nobody() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment]);
+    fixture.server.enabled.insert("A".into());
+    let (mut worker, _peer) = fixture.failing_worker("A");
+    let server = &mut fixture.server;
+    let ended = server.state.reserve_group_root().unwrap();
+    worker.ticket = ended;
+    server.recovery.test_hold_unfenced_generation("A", ended);
+    server.active.insert("A".into(), worker);
+    run_accepted(
+        server,
+        Request::RemoveAssignment {
+            outputs: wlr_control::protocol::OutputSet::one("A").unwrap(),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.active.contains_key("A") {
+        assert!(Instant::now() < deadline);
+        server.poll().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server
+        .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
+        .unwrap();
+    assert!(!server.recovery.has_generation(ended.request));
+    assert!(server.quarantine.is_empty());
+    assert!(server.recovery.shutdown_unclean(), "no clean certificate");
+}

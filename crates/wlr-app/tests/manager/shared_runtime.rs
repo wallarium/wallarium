@@ -6711,3 +6711,82 @@ fn web_group_crash_with_empty_browser_scope_enters_restart_backoff() {
         (RestartState::Waiting, 1)
     );
 }
+
+/// `stop`, then `start` while the Shared process still ends: its launch follows
+/// the proof of that end, also when that end was in doubt.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_right_after_a_stop_launches_the_group_once_its_scope_is_empty() {
+    use super::super::doubt::Holder;
+    use super::super::tests::run_accepted;
+    use super::transitions::seam;
+    use wlr_control::protocol::{OutputAssignments, Request};
+
+    for doubted in [false, true] {
+        for polled in [false, true] {
+            let what = format!("doubted: {doubted}, polled: {polled}");
+            let (mut fixture, browser) = running_web_desk();
+            let group = fixture.group.take().unwrap();
+            let request = group.worker.ticket.request;
+            fs::write(browser.join("cgroup.events"), b"populated 1\n").unwrap();
+            let server = &mut fixture.base.server;
+            server.groups.insert("desk".into(), group);
+            seam::assume_group_launches(true);
+            let launched = seam::launches().len();
+            if doubted {
+                server.doubt_holders("A", vec![Holder::Process(request)], "doubt");
+                let chosen = OutputAssignments::new(vec![server.desired["A"].to_wire()]).unwrap();
+                run_accepted(
+                    server,
+                    Request::SetAssignment {
+                        assignments: chosen,
+                        wallpapers: Default::default(),
+                        expected_assignment: None,
+                    },
+                )
+                .expect(&what);
+            }
+            run_accepted(server, Request::Stop { outputs: None }).expect(&what);
+            if !doubted {
+                for event in [
+                    json!({"event":"shared-source-retired","request":request,"clean":true}),
+                    json!({"event":"retired","request":request,"clean":true,"ok":true}),
+                ] {
+                    super::super::send(&mut fixture.peer, &event).unwrap();
+                }
+            }
+            // The root ends at once, with or without its receipts.
+            let root = &mut server.groups.get_mut("desk").unwrap().worker;
+            root.owned.request_stop().unwrap();
+            let poll = |server: &mut Server| {
+                let _ = server.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while polled
+                && server
+                    .groups
+                    .get("desk")
+                    .is_some_and(|group| group.worker.exit.is_none())
+            {
+                assert!(Instant::now() < deadline, "{what}");
+                poll(server);
+            }
+            run_accepted(server, Request::Start { outputs: None }).expect(&what);
+            assert_eq!(seam::launches().len(), launched, "{what}: it waits");
+            for name in ["A", "B"] {
+                assert!(server.rejections.owes(name), "{what}");
+            }
+
+            fs::write(browser.join("cgroup.events"), b"populated 0\n").unwrap();
+            while seam::launches().len() == launched {
+                assert!(Instant::now() < deadline, "{what}: it never starts");
+                poll(server);
+            }
+            for name in ["A", "B"] {
+                assert!(!server.output_requires_recovery(name), "{what}");
+            }
+            seam::assume_group_launches(false);
+        }
+    }
+}

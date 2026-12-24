@@ -4728,6 +4728,10 @@ impl Server {
                     {
                         let _ = stop_worker(worker); // Exact held scope remains responsible for terminal proof.
                     }
+                    // The launch follows that proof, whichever command asked for it.
+                    if !self.recovery.apply_queued(&assignment.output) {
+                        self.queue_output_launch(&assignment.output);
+                    }
                     continue;
                 }
                 if activation == Some(Activation::Start)
@@ -4923,41 +4927,44 @@ impl Server {
         assignment: &Assignment,
         renewed: bool,
     ) -> Result<()> {
+        // Its launch then waits for the previous process, whatever is left of it.
+        let deferred =
+            activation != Activation::Recover && self.recovery.can_defer(&assignment.output);
         ensure!(
-            !self.recovery.partial_output(&assignment.output)
-                || (activation == Activation::Apply && self.recovery.can_defer(&assignment.output)),
+            deferred || !self.recovery.partial_output(&assignment.output),
             control::Refusal::new(
                 ErrorCode::PendingTransaction,
                 "partial launch still owns this output"
             )
         );
         ensure!(
-            self.candidates
-                .get(&assignment.output)
-                .is_none_or(|worker| {
-                    activation == Activation::Apply
-                        && (self.recovery.can_defer(&assignment.output)
-                            || (!renewed
+            deferred
+                || self
+                    .candidates
+                    .get(&assignment.output)
+                    .is_none_or(|worker| {
+                        activation == Activation::Apply
+                            && ((!renewed
                                 && (worker.sound_rebuild
                                     || worker.launched.sound
                                         != self.wallpaper_audio_with_edits(
                                             assignment,
                                             self.pending_wallpapers.as_ref(),
                                         )))
-                            || (renewed
-                                && (matches!(
-                                    worker.stage,
-                                    Stage::Launched
-                                        | Stage::Waiting
-                                        | Stage::Content
-                                        | Stage::Preparing
-                                        | Stage::Prepared
-                                        | Stage::Retiring
-                                ) || self.completing_audio_visual_handoff(
-                                    &assignment.output,
-                                    worker.ticket,
-                                ))))
-                }),
+                                || (renewed
+                                    && (matches!(
+                                        worker.stage,
+                                        Stage::Launched
+                                            | Stage::Waiting
+                                            | Stage::Content
+                                            | Stage::Preparing
+                                            | Stage::Prepared
+                                            | Stage::Retiring
+                                    ) || self.completing_audio_visual_handoff(
+                                        &assignment.output,
+                                        worker.ticket,
+                                    ))))
+                    }),
             control::Refusal::new(
                 ErrorCode::PendingTransaction,
                 "output has a pending transaction; stop it before replacing"
@@ -5024,6 +5031,8 @@ impl Server {
                 )
             {
                 stop_output_worker(worker, &mut failures);
+                // A `start` right behind this `stop` already waits for it.
+                self.recovery.note(worker);
             }
         }
         Ok(failures)

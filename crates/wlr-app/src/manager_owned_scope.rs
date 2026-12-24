@@ -1842,11 +1842,6 @@ impl Server {
         for (request, outcome) in removals {
             self.complete_removal_worker(request, outcome.as_ref().err().map(String::as_str));
         }
-        if !self.recovery.shutdown_started() {
-            let independent = self.expire_superseded_candidates(now);
-            self.expire_doubt_waits(now);
-            crate::web::finish(independent, self.expire_group_successor_waits(now))?;
-        }
         for group in self
             .groups
             .values_mut()
@@ -1857,6 +1852,69 @@ impl Server {
             self.recovery.bound_root_stop(&mut group.worker, now);
             self.recovery.note(&group.worker);
         }
+        // The proofs go first: a long pass can find both a process gone and the
+        // wait for it overdue. A failed proof still leaves the waits bounded.
+        let mut settled = self.retire_proven_generations(now);
+        if !self.recovery.shutdown_started() {
+            settled = crate::web::finish(settled, self.expire_superseded_candidates(now));
+            self.expire_doubt_waits(now);
+            settled = crate::web::finish(settled, self.expire_group_successor_waits(now));
+        }
+        settled?;
+        self.observe_restarted_owners(now);
+        // Every retry due at `now` is taken below or blocked by a state that
+        // changes only on a request or an observed transition.
+        self.recovery.observed_at = Some(now);
+        if self.uncertain
+            || self.unclean_owner
+            || self.quiesce.is_some()
+            || self.recovery.shutdown_started()
+        {
+            return Ok(());
+        }
+        // Capability loss strands a deferred apply or retry in backoff.
+        // A candidate, a running Shared generation or an owed launch can
+        // still settle the transaction through its own path.
+        if self.recovery.capability.is_none() {
+            let stranded: Vec<String> = self
+                .recovery
+                .queued_apply
+                .iter()
+                .chain(self.recovery.episodes.keys().filter(|name| {
+                    !self.recovery.queued_apply.contains(*name)
+                        && self.recovery.awaiting_retry(name)
+                }))
+                .filter(|name| {
+                    self.rejections.owes(name)
+                        && !self.candidates.contains_key(*name)
+                        && !self.desired_group_of(name).is_some_and(|id| {
+                            self.group_candidates.contains_key(&id)
+                                || self.groups.get(&id).is_some_and(|group| {
+                                    !group_runtime::transitions::group_retiring(group)
+                                })
+                        })
+                        && !self.launch_owed_for(name)
+                })
+                .cloned()
+                .collect();
+            self.fail_outputs(
+                &stranded,
+                wlr_control::protocol::RejectedCode::ActivationFailed,
+                "the delegated process capability is gone: the waiting launch cannot run",
+            );
+        }
+        // An unrecovered `last_error` stops the automatic restarts, not the
+        // launches of accepted changes (`restart_automatically`).
+        self.restart_automatically(now)?;
+        // Launches owed after accepted changes (decision `groups/running-change-internal-action`). An unrecovered
+        // `last_error` stops only the automatic restarts above: the debt was
+        // accepted by a user command, and `launch_owed` starts it only once
+        // the previous owners are gone (decision `groups/stop-self-removed-root-not-failure`).
+        self.launch_owed(false)
+    }
+
+    /// Retires every closed generation whose end is proven at `now`.
+    fn retire_proven_generations(&mut self, now: Instant) -> Result<()> {
         let mut ready_to_release = Vec::new();
         let shutdown = self.recovery.shutdown;
         let force_allowed = shutdown.is_none() || self.recovery.shutdown_escalated;
@@ -1937,8 +1995,11 @@ impl Server {
                             )
                             .needed_by(&generation.output)
                         });
-                        // Only the user's answer lets it go unproven.
-                        if doubt.stands_for(&generation.output) {
+                        // Only the user's answer lets it go unproven. An output
+                        // without a wallpaper has nobody left to ask.
+                        if doubt.stands_for(&generation.output)
+                            && self.desired.contains_key(&generation.output)
+                        {
                             continue;
                         }
                     }
@@ -2129,56 +2190,7 @@ impl Server {
             }
             self.consume_detached_extinction(proof)?;
         }
-        self.observe_restarted_owners(now);
-        // Every retry due at `now` is taken below or blocked by a state that
-        // changes only on a request or an observed transition.
-        self.recovery.observed_at = Some(now);
-        if self.uncertain
-            || self.unclean_owner
-            || self.quiesce.is_some()
-            || self.recovery.shutdown_started()
-        {
-            return Ok(());
-        }
-        // Capability loss strands a deferred apply or retry in backoff.
-        // A candidate, a running Shared generation or an owed launch can
-        // still settle the transaction through its own path.
-        if self.recovery.capability.is_none() {
-            let stranded: Vec<String> = self
-                .recovery
-                .queued_apply
-                .iter()
-                .chain(self.recovery.episodes.keys().filter(|name| {
-                    !self.recovery.queued_apply.contains(*name)
-                        && self.recovery.awaiting_retry(name)
-                }))
-                .filter(|name| {
-                    self.rejections.owes(name)
-                        && !self.candidates.contains_key(*name)
-                        && !self.desired_group_of(name).is_some_and(|id| {
-                            self.group_candidates.contains_key(&id)
-                                || self.groups.get(&id).is_some_and(|group| {
-                                    !group_runtime::transitions::group_retiring(group)
-                                })
-                        })
-                        && !self.launch_owed_for(name)
-                })
-                .cloned()
-                .collect();
-            self.fail_outputs(
-                &stranded,
-                wlr_control::protocol::RejectedCode::ActivationFailed,
-                "the delegated process capability is gone: the waiting launch cannot run",
-            );
-        }
-        // An unrecovered `last_error` stops the automatic restarts, not the
-        // launches of accepted changes (`restart_automatically`).
-        self.restart_automatically(now)?;
-        // Launches owed after accepted changes (decision `groups/running-change-internal-action`). An unrecovered
-        // `last_error` stops only the automatic restarts above: the debt was
-        // accepted by a user command, and `launch_owed` starts it only once
-        // the previous owners are gone (decision `groups/stop-self-removed-root-not-failure`).
-        self.launch_owed(false)
+        Ok(())
     }
     /// Automatic restarts of failed independent outputs and Shared groups.
     /// Also the launch of an accepted change that waited for the previous
