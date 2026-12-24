@@ -616,3 +616,45 @@ fn an_empty_file_at_the_first_start_is_none() {
     assert!(story.shows("A", &good));
     assert_eq!(story.in_file("A").0, good);
 }
+
+/// Only a person chooses: with another wallpaper in the file while the service runs,
+/// but not with the wallpapers the service finds there when it starts.
+#[test]
+fn the_start_of_the_service_is_no_choice() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    let other = place(&story.world.good[1]);
+    let far = || Instant::now() + Duration::from_secs(30);
+    let offered = |story: &mut Story| {
+        let desk = story.world.server().settings.clone().unwrap();
+        let deadline = far();
+        loop {
+            // The first one can come before the monitors are known.
+            if let Some(prepared) = desk.take_offer() {
+                let before = desk.before();
+                let plan = story.world.server().plan(before.as_ref(), &prepared);
+                let plan = plan.unwrap();
+                if !plan.started.is_empty() {
+                    break plan;
+                }
+            }
+            assert!(Instant::now() < deadline, "the file asks for something new");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    story.save(&[wallpaper("A", &other)]);
+    let plan = offered(&mut story);
+    assert!(plan.started.contains("A") && plan.chosen.contains("A"));
+
+    story.world.server().finish_settings(far());
+    let desk = Desk::new(&story.path, Some(story.copy.clone()), None).unwrap();
+    story
+        .world
+        .server()
+        .follow_settings(std::sync::Arc::clone(&desk))
+        .unwrap();
+    desk.set_monitors(monitors(&["A", "B"]));
+    let plan = offered(&mut story);
+    assert!(plan.started.contains("A"), "{:?}", plan.started);
+    assert!(plan.chosen.is_empty(), "{:?}", plan.chosen);
+}

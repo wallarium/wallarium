@@ -779,7 +779,7 @@ impl Desk {
     }
 
     /// What acted last; `None`: nothing yet in this run.
-    fn before(&self) -> Option<Resolved> {
+    pub(super) fn before(&self) -> Option<Resolved> {
         self.state().resolved.clone()
     }
 
@@ -1345,13 +1345,14 @@ fn document(
 
 /// What the settings change on the monitors.
 #[derive(Default)]
-struct Plan {
+pub(super) struct Plan {
     /// Outputs with a new assignment.
     shown: BTreeSet<String>,
     /// Those of them that are to run; the others stay stopped.
-    started: BTreeSet<String>,
-    /// Those of them that try their wallpaper anew.
-    chosen: BTreeSet<String>,
+    pub(super) started: BTreeSet<String>,
+    /// Those of them a person chose the wallpaper for: they try it anew, with
+    /// nothing held against it.
+    pub(super) chosen: BTreeSet<String>,
     /// Outputs that lose their wallpaper.
     removed: BTreeSet<String>,
     /// Outputs that cannot take their plan now, but will.
@@ -1608,7 +1609,7 @@ impl Server {
     /// # Errors
     ///
     /// A monitor the change is about cannot take it.
-    fn plan(&self, before: Option<&Resolved>, prepared: &Prepared) -> Result<Plan> {
+    pub(super) fn plan(&self, before: Option<&Resolved>, prepared: &Prepared) -> Result<Plan> {
         let mut plan = Plan::default();
         for (output, planned) in &prepared.resolved.monitors {
             let old = before.and_then(|before| before.monitors.get(output));
@@ -1627,9 +1628,6 @@ impl Server {
                 Planned::Nothing | Planned::Absent { .. } => Ok(()),
                 Planned::Show { assignment, .. } => {
                     let next = Assignment::from_wire(assignment)?;
-                    let same_wallpaper = now.is_some_and(|now| {
-                        (&now.project, &now.preset) == (&next.project, &next.preset)
-                    });
                     if !asked && now == Some(&next) {
                         continue;
                     }
@@ -1643,7 +1641,9 @@ impl Server {
                         // has stopped.
                         if asked || !stopped {
                             plan.started.insert(output.clone());
-                            if asked || !same_wallpaper {
+                            // What the service does by itself (its start, an undo,
+                            // a wallpaper that stands in) is nobody's choice.
+                            if asked {
                                 plan.chosen.insert(output.clone());
                             }
                         }
