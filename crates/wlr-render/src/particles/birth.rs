@@ -158,7 +158,7 @@ impl Initializers {
         let angle = if self.rotation == [[0.; 2]; 3] {
             [0.; 3]
         } else {
-            self.rotation.map(|range| rng.range(range) * self.speed)
+            self.rotation.map(|range| rng.range(range))
         };
         let spin = self.angular_motion.map_or([0.; 3], |motion| {
             pairs(motion.velocity_min, motion.velocity_max).map(|range| rng.range(range))

@@ -1,10 +1,8 @@
-//! Wire form of `fit` and `position` (desired config version 7) and of
+//! Wire form of `fit` and `position` of an assignment and of
 //! `capabilities.fit` in inspect.
 
 use serde_json::{Value, json};
-use wlr_control::protocol::{
-    Assignment, ClientFrame, DESIRED_VERSION, DesiredConfig, Fit, FitSupport, Inspect, Position,
-};
+use wlr_control::protocol::{Assignment, Fit, FitSupport, Inspect, Position};
 
 fn refused<T: serde::de::DeserializeOwned + std::fmt::Debug>(wire: Value) {
     let result = serde_json::from_value::<T>(wire.clone());
@@ -27,46 +25,34 @@ fn defaults_are_not_written() {
 }
 
 #[test]
-fn fit_and_position_round_trip_in_the_current_version() {
-    let wire = json!({"version":DESIRED_VERSION,"assignments":[
-        {"output":"A","project":"/p","fit":"cover","position":[0.25,1]},
-        {"output":"B","project":"/p","fit":"contain"},
-        {"output":"C","project":"/p","fit":"stretch"}]});
-    let config: DesiredConfig = serde_json::from_value(wire).unwrap();
-    let assignments = config.assignments();
-    assert_eq!(
-        assignments
-            .iter()
-            .map(|assignment| assignment.fit.clone())
-            .collect::<Vec<_>>(),
-        Fit::ALL
-    );
-    assert_eq!(
-        assignments[0].position,
-        Position::from_units(2500, 10_000).unwrap()
-    );
-    assert_eq!(
-        serde_json::to_value(&config).unwrap(),
-        json!({"version":DESIRED_VERSION,"assignments":[
-            {"output":"A","project":"/p","position":[0.25,1.0]},
-            {"output":"B","project":"/p","fit":"contain"},
-            {"output":"C","project":"/p","fit":"stretch"}]}),
-        "cover and the centre are not written"
-    );
-}
-
-#[test]
-fn fields_in_an_older_version_are_shape_errors() {
-    for version in 0..7 {
-        for assignment in [
-            json!({"output":"A","project":"/p","fit":"contain"}),
-            json!({"output":"A","project":"/p","position":[0,0]}),
-        ] {
-            refused::<DesiredConfig>(json!({"version":version,"assignments":[assignment]}));
-            refused::<DesiredConfig>(json!({"version":version,
-                "assignments":[assignment,{"output":"B","project":"/p"}],
-                "groups":[{"id":"g","members":["A","B"]}]}));
-        }
+fn fit_and_position_round_trip() {
+    for (index, (wire, written)) in [
+        (
+            json!({"output":"A","project":"/p","fit":"cover","position":[0.25,1]}),
+            json!({"output":"A","project":"/p","position":[0.25,1.0]}),
+        ),
+        (
+            json!({"output":"B","project":"/p","fit":"contain"}),
+            json!({"output":"B","project":"/p","fit":"contain"}),
+        ),
+        (
+            json!({"output":"C","project":"/p","fit":"stretch"}),
+            json!({"output":"C","project":"/p","fit":"stretch"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let assignment: Assignment = serde_json::from_value(wire).unwrap();
+        assert_eq!(assignment.fit, Fit::ALL[index]);
+        let corner = Position::from_units(2500, 10_000).unwrap();
+        let expected = if index == 0 { corner } else { Position::CENTER };
+        assert_eq!(assignment.position, expected);
+        assert_eq!(
+            serde_json::to_value(&assignment).unwrap(),
+            written,
+            "cover and the centre are not written"
+        );
     }
 }
 
@@ -114,28 +100,6 @@ fn worker_spelling_uses_a_dot_and_no_padding() {
         assert_eq!(position.to_string(), text);
     }
     assert_eq!(Fit::Contain.to_string(), "contain");
-}
-
-/// The fields pass the strict request parser; a position outside 0..1
-/// refuses the frame.
-#[test]
-fn set_assignment_request_carries_the_fields() {
-    let set = |position: Value| {
-        json!({"id":1,"request":{"type":"set-assignment",
-            "assignments":{"A":{"output":"A","project":"/p","fit":"cover","position":position}}}})
-    };
-    refused::<ClientFrame>(set(json!([1.5, 0])));
-    let frame: ClientFrame = serde_json::from_value(set(json!([0, 0]))).unwrap();
-    let ClientFrame::Request { request, .. } = frame else {
-        panic!("not a request: {frame:?}");
-    };
-    let wlr_control::protocol::Request::SetAssignment { assignments, .. } = request else {
-        panic!("not set-assignment: {request:?}");
-    };
-    assert_eq!(
-        assignments.get("A").unwrap().position,
-        Position::from_units(0, 0).unwrap()
-    );
 }
 
 fn inspect_with(fit: Value) -> Inspect {

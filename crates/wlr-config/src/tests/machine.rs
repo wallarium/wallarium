@@ -704,3 +704,41 @@ fn a_colour_is_spelled_as_people_do() {
     assert_eq!(spelled([0.2, 0.4, 0.8]), "#3366cc");
     assert_eq!(spelled([0.1234, 0.0, 1.0]), "0.1234 0 1");
 }
+
+/// The changes `tools/` asks of a real service (`fixtures/manager/README.md`).
+#[test]
+fn the_probes_ask_for_what_the_file_takes() {
+    let monitors: Vec<_> = ["Virtual-0", "Virtual-1", "Virtual-2"]
+        .iter()
+        .map(|name| monitor(name, "Virtual"))
+        .collect();
+    let desk = Desk {
+        connected: monitors[..2].to_vec(),
+        monitors,
+        shelf: Shelf::default()
+            .with("clock", ProjectKind::Scene)
+            .with_name("/wallpapers/clock", "clock"),
+    };
+    let changes: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../fixtures/manager/probe-changes.json"
+    ))
+    .expect("JSON");
+    assert!(!changes.is_empty());
+    for change in changes {
+        let resolved = desk.resolve(&desk.after("", change.clone()));
+        for asked in change["monitors"].as_array().expect("monitors") {
+            for output in asked["outputs"].as_array().expect("outputs") {
+                let assignment = shown(&resolved, output.as_str().expect("a name"));
+                assert_eq!(assignment.project, Path::new("/shelf/clock"), "{change}");
+                assert_eq!(
+                    Value::from(assignment.fps.unwrap_or(30)),
+                    asked["set"]["fps"],
+                    "{change}"
+                );
+            }
+        }
+        let share = resolved.manager.shared_processes_or_default();
+        let asked = change["performance"]["share_identical"].as_bool();
+        assert_eq!(share, asked.unwrap_or(true), "{change}");
+    }
+}
