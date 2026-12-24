@@ -18,6 +18,10 @@ DOOM Visualizer.
 
 One monitor, 60 fps limit. The wallpapers: two scenes (Abstract Landscape, Knight), one 4K video, two web pages (black_clock, Hexagon New).
 
+![The same five wallpapers in three players](../images/comparison.jpg)
+
+<sub>Wallarium on 24 December, the others on the 23rd, on virtual monitors. The moments differ, so the clocks show different times, and Hexagon New draws at random.</sub>
+
 **Wallarium is ahead**
 
 - of Waywallen in start time and memory on all five, and in CPU on the two scenes: 3–4 % of a core against 17–18 %;
@@ -26,18 +30,18 @@ One monitor, 60 fps limit. The wallpapers: two scenes (Abstract Landscape, Knigh
 
 **Level with Waywallen**
 
-- Hexagon New: power, CPU and frames, about 30 a second in both.
+- Hexagon New: CPU and frames, about 30 a second in both.
 - black_clock: 39 different frames a second in both. Waywallen sends 50, because it repeats some.
-- Power on the two scenes.
 
 **Wallarium is behind**
 
-- Power on the video and on black_clock: +5 W and +13 W over idle against +2 W and +10 W in Waywallen. The idle differed between the two days; see
-  [the build or the evening](#board-power-the-build-or-the-evening).
-- black_clock appears after 0.80 s, in linux-wallpaperengine after 0.70–0.75 s.
-- Without a limit Waywallen sends 162 frames of black_clock a second, Wallarium 112–113.
-- niri works slightly harder on the two scenes: 4.4–4.9 % of a core against 3.5–3.9 % with Waywallen.
-- Power on Abstract Landscape: +8–9 W against +7 W in linux-wallpaperengine, which does not draw the colour cycle of this scene.
+- black_clock appears after 0.78–0.81 s, in linux-wallpaperengine after 0.70–0.75 s.
+- niri itself works slightly harder on the two scenes: 4.4–4.9 % of a core against 3.5–3.9 % with Waywallen. The two were placed on different layers, so this is not fully
+  like for like.
+
+**Power is not compared here.** Wallarium was measured a day after the others, and the idle of the computer had moved in between, so watts of the two days say nothing about the players. On one and
+the same day, 2026-12-23, Wallarium **0.1.0** drew over idle 0.6–0.9 W on the video and 4.9 W (3.1–12.2) on black_clock, Waywallen 1.8–1.9 W and 10.0 W (4.1–11.4); on black_clock
+the ranges overlap. Between 0.1.0 and the new build we found [no difference beyond the spread](#board-power-the-build-or-the-evening). Only DOOM Visualizer was measured in all players on one day.
 
 **Two more differences** we came across in Waywallen 0.7.2: the sparks along the sword in
 [this scene](https://steamcommunity.com/sharedfiles/filedetails/?id=946001349) do not appear, nor do they in linux-wallpaperengine; and in niri, with the
@@ -66,7 +70,7 @@ Wallarium: build c5393f25, evening of 2026-12-24. Waywallen and linux-wallpapere
 
 That is the idle of the Waywallen and linux-wallpaperengine runs. Idle of the Wallarium runs, 17 windows: system CPU 2.7–7.2 %, compositor CPU 0.0–0.2 %, board 6.1–8.7 W, RAM 3105–3297 MiB, GPU memory 859–859 MiB.
 
-**The idle moved between the two series beyond its own spread, so the comparison is approximate for: Board power over idle, W; GPU memory over idle, MiB; System RAM over idle, MiB.**
+**The idle moved between the two series beyond its own spread, so the comparison does not hold for: Board power over idle, W; Energy per different frame, J; GPU memory over idle, MiB; System RAM over idle, MiB.**
 
 ### Abstract Landscape
 
@@ -188,7 +192,7 @@ Wallarium: build c5393f25, evening of 2026-12-24. Waywallen and linux-wallpapere
 
 That is the idle of the Waywallen and linux-wallpaperengine runs. Idle of the Wallarium runs, 15 windows: system CPU 2.8–4.7 %, compositor CPU 0.0–0.1 %, board 6.4–8.2 W, RAM 3330–3493 MiB, GPU memory 941–947 MiB.
 
-**The idle moved between the two series beyond its own spread, so the comparison is approximate for: Board power over idle, W; GPU memory over idle, MiB; System RAM over idle, MiB.**
+**The idle moved between the two series beyond its own spread, so the comparison does not hold for: Board power over idle, W; Energy per different frame, J; GPU memory over idle, MiB; System RAM over idle, MiB.**
 
 ### Abstract Landscape
 
@@ -298,7 +302,7 @@ Wallarium: build c5393f25, evening of 2026-12-24. Waywallen and linux-wallpapere
 
 That is the idle of the Waywallen and linux-wallpaperengine runs. Idle of the Wallarium runs, 15 windows: system CPU 3.1–8.9 %, compositor CPU 0.0–0.0 %, board 6.9–8.3 W, RAM 3331–3487 MiB, GPU memory 941–957 MiB.
 
-**The idle moved between the two series beyond its own spread, so the comparison is approximate for: Board power over idle, W; GPU memory over idle, MiB; System RAM over idle, MiB.**
+**The idle moved between the two series beyond its own spread, so the comparison does not hold for: Board power over idle, W; Energy per different frame, J; GPU memory over idle, MiB; System RAM over idle, MiB.**
 
 ### Abstract Landscape + !!YessirSupra Knight
 
@@ -413,7 +417,10 @@ linux-wallpaperengine shows nothing on the Hexagon New monitor, so its column is
 | black_clock | 112–113 / 162 / 63–64 | 23–24 / 24–25 / 47–49 |
 | Hexagon New | 30–31 / 29–31 / n/s | 52–60 / 71–72 / n/s |
 
-Wallarium: build c5393f25, 2026-12-24. The other two: 2026-12-23.
+Wallarium: build c5393f25, 2026-12-24. The other two: 2026-12-23, so do not compare the watts.
+
+These are frames sent, not different ones, which were not counted without the limit. With the 60 fps limit Waywallen repeats part of the frames of black_clock: it sends 50 a second,
+and 39 of them differ.
 
 ## Pace of web pages in Wallarium: DP-1, 180 Hz
 

@@ -157,13 +157,11 @@ Frames a second: the average and, in brackets, the worst second. More is smoothe
 
 ### Where the others are better
 
-- **Waywallen** also takes wallpapers from sources other than Steam. The graphics card drew less with it on the video (+2 W over idle against +5 W) and on black_clock
-  (+10 W against +13 W). Without a frame limit it sends more frames of black_clock: 162 a second against 112–113.
-- **linux-wallpaperengine** is a single program without a background service, and it opens black_clock a little sooner.
+Waywallen also takes wallpapers from sources other than Steam. linux-wallpaperengine is a single program without a background service, and it opens black_clock a little
+sooner: in 0.70–0.75 s on 23 December against 0.78–0.81 s for Wallarium on the 24th.
 
-<sub>One 2560×1440 monitor, niri, RTX 4070 SUPER, limit 60 frames a second, wallpapers opened before; the versions are those of the DOOM table. DOOM: everything on 24 December 2026. The five wallpapers: Wallarium on 24 December,
-the others on the 23rd. The card drew about 2.4 W less at idle on the second day, so compare those watts with care.
-[All results and the method](docs/user/benchmarks.md)</sub>
+<sub>One 2560×1440 monitor, niri, RTX 4070 SUPER, limit 60 frames a second, wallpapers opened before; the versions are those of the DOOM table. DOOM: everything on 24 December 2026.
+The five wallpapers: Wallarium on 24 December, the others on the 23rd, on the same computer. [All results and the method](docs/user/benchmarks.md)</sub>
 
 ## The colours of your wallpaper, in DankMaterialShell
 
