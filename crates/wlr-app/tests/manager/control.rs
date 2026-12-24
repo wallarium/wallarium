@@ -1769,8 +1769,9 @@ fn forget_output_replies_with_the_offered_revision_before_state_cleanup() {
     let server = &mut fixture.server;
     server.seen_outputs.observe(&[], true);
     // An enabled assignment is still owed its first frame, with no process
-    // holding the disconnected output.
+    // holding the disconnected output: its pause outlasts the test.
     server.enabled.insert(output.into());
+    server.test_failed(output, Instant::now() + Duration::from_secs(3600));
     let owed_revision = server.revision;
     server.owe_transactions(&[output.to_owned()].into());
     // Advance the revision and save the runtime marker before polling starts.

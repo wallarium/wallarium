@@ -486,8 +486,9 @@ impl Server {
     }
 
     /// Keep the seats of gone members that were left out of the plan.
-    /// If the plan fills any of those seats, its new members use a
-    /// separate part (a process of their own when only one remains).
+    /// If the plan fills any of those seats, or gives their process another
+    /// wallpaper, its new members use a separate part (a process of their own
+    /// when only one remains).
     fn reserve_absent_members(
         &self,
         plan: &mut TopologyPlan,
@@ -500,12 +501,17 @@ impl Server {
             return;
         }
         let current = self.desired_edit();
+        let facts = ProjectFacts::with_running(&self.groups);
+        let fits = |one: &String, other: &String| {
+            one == other || facts.same_recipe(&assignments[one], &assignments[other])
+        };
         let mut ids = self.free_process_ids(plan);
         for (id, mut members) in kept {
             members.retain(|name| plan.process_of(name).is_none());
-            if members.is_empty() {
+            let Some(first) = members.first().cloned() else {
                 continue;
-            }
+            };
+            members.retain(|name| fits(&first, name));
             let mut outputs: Vec<String> = plan
                 .shared()
                 .get(&id)
@@ -513,7 +519,11 @@ impl Server {
                 .flatten()
                 .cloned()
                 .collect();
-            let seats = GroupLimits::MAX_MEMBERS - members.len();
+            let seats = if outputs.iter().all(|name| fits(&first, name)) {
+                GroupLimits::MAX_MEMBERS - members.len()
+            } else {
+                0
+            };
             if outputs.len() > seats {
                 let previous = current.group(&id);
                 outputs
