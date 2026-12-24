@@ -117,6 +117,8 @@ struct World {
     /// killed: one more try may take the old picture first (decision
     /// `shared/group-make-before-break`).
     short_of: std::collections::BTreeSet<String>,
+    /// Monitors whose wallpaper got another volume and no new picture since.
+    resounded: std::collections::BTreeSet<String>,
     /// Pictures of processes that ended since the manager last looked.
     just_gone: Vec<(String, PathBuf)>,
     /// Monitors the manager left dark in passing although they were to show.
@@ -224,6 +226,7 @@ impl World {
             presented: Vec::new(),
             scarce: false,
             short_of: Default::default(),
+            resounded: Default::default(),
             just_gone: Vec::new(),
             darkened: Vec::new(),
             passes: 0,
@@ -441,6 +444,7 @@ impl World {
         surfaces.push((pid, project.to_owned()));
         self.presented.push((output.into(), project.to_owned()));
         self.short_of.remove(output);
+        self.resounded.remove(output);
         let now = self.now();
         for dark in &mut self.darkened {
             if dark.output == output && dark.until.is_none() {
@@ -462,7 +466,14 @@ impl World {
         let wanted = server.enabled.contains(output) && server.desired.contains_key(output);
         // Only another wallpaper is worth a dark monitor, and only the old
         // process gives way.
-        let another = wanted && server.desired[output].project != *project;
+        // An edited fit is another picture too.
+        let fit = |of: &Assignment| of.fit.clone();
+        let seen = server.state.outputs.get(output);
+        let seen = seen.and_then(|state| state.confirmed.as_ref()).map(fit);
+        let another = wanted && {
+            let desired = &server.desired[output];
+            desired.project != *project || seen.is_some_and(|seen| seen != desired.fit)
+        };
         let old = !server
             .candidates
             .values()
@@ -471,7 +482,10 @@ impl World {
                 .group_candidates
                 .values()
                 .any(|group| group.worker.owned.id() == pid);
-        let excused = another && old && (self.scarce || self.short_of.contains(output));
+        // Without memory for two, another sound takes the old one off as well.
+        let excused = old
+            && (another && self.short_of.contains(output)
+                || self.scarce && (another || self.resounded.contains(output)));
         let whole = !excused && !self.unplugged.contains(output) && !self.processes[&pid].hung_up;
         if *shown_by == pid && wanted && whole {
             let project = project.file_name().unwrap_or_default().to_string_lossy();
@@ -958,6 +972,11 @@ impl World {
     /// A change of the sound of what `output` shows: no new process.
     fn volume(&mut self, output: &str, volume: u8) -> Result<()> {
         let wallpaper = self.server().desired[output].project.clone();
+        for (name, assignment) in &self.fixture.server.desired {
+            if assignment.project == wallpaper {
+                self.resounded.insert(name.clone());
+            }
+        }
         self.command(Request::SetWallpaperAudio {
             wallpaper,
             audio: crate::config::WallpaperAudio {
