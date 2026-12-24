@@ -153,12 +153,12 @@ class InstallFixture(unittest.TestCase):
                         "XDG_RUNTIME_DIR": str(self.runtime)}
         self.launcher = self.home / ".local/bin/wallarium-session"
         self.unit = self.home / ".config/systemd/user" / engine.UNIT
-        self.desired = self.home / ".config/wallarium/desired.json"
+        self.settings = self.home / ".config/wallarium/config.toml"
         self.install_json = self.home / ".local/share/wallarium/install.json"
         self.pending = self.install_json.with_name("engine-install-pending.json")
         self.store = self.runtime / "wallarium/store"
         self.old_store = self.home / ".local/state/wallarium-store"
-        self.intent = self.home / ".local/state/wallarium/intent.json"
+        self.memory = self.home / ".local/state/wallarium/outputs.json"
         self.fake = self.root / "systemd"
         self.fake.mkdir()
         self.proc = self.root / "proc"
@@ -232,15 +232,15 @@ class EngineInstall(InstallFixture):
         super().setUp()
         self.old = self.make_release("rust-bundle-old")
         self.make_release(self.new.name)
-        for path in (self.launcher, self.unit, self.desired, self.install_json, self.intent):
+        for path in (self.launcher, self.unit, self.settings, self.install_json, self.memory):
             path.parent.mkdir(parents=True, exist_ok=True)
         self.store.mkdir(parents=True)
         launcher_template = (DIST / engine.LAUNCHER_TEMPLATE).read_bytes()
         self.launcher.write_bytes(engine.render_launcher(launcher_template, self.bin(self.old, "wallarium")))
         self.launcher.chmod(0o700)
         self.unit.write_bytes((DIST / engine.UNIT).read_bytes() + b"# previous unit\n")
-        # The installer treats these as opaque and only the manager can change them.
-        state_files = (self.desired, self.intent, self.store / "manager.json")
+        # The installer opens none of these: the first is the user's, the others are the manager's.
+        state_files = (self.settings, self.memory, self.store / "manager.json")
         for path in state_files:
             path.write_bytes(b"unread by the installer\n")
         self.install_json.write_text(json.dumps({
@@ -272,8 +272,9 @@ class EngineInstall(InstallFixture):
         self.assertIn("replace   " + str(self.launcher), text)
         self.assertIn(f"templates   {self.new}/share/systemd", text)
         self.assertIn("order: systemctl --user stop", text)
-        for removed in ("rollback", "keep", "migrate", str(self.intent), str(self.desired)):
+        for removed in ("rollback", "keep", "migrate", str(self.memory)):
             self.assertNotIn(removed, text)
+        self.assertIn(f"your settings, {self.settings}, stay as they are.", text)
 
     def test_install_order_stop_files_start(self):
         result, text = self.run_install()
@@ -301,7 +302,7 @@ class EngineInstall(InstallFixture):
                                                  "script": self.bin(self.new, "wlr-script-worker"),
                                                  "cef_helper": self.bin(self.new, "wlr-cef-helper"),
                                                  "video_hwdec": self.bin(self.new, "wlr-video-hwdec")})
-        for path in (self.desired, self.intent, self.store / "manager.json"):
+        for path in (self.settings, self.memory, self.store / "manager.json"):
             self.assertEqual(path.read_bytes(), self.original[path])
         self.assertEqual(self.probes, [("hello", str(self.store)),
                                        ("status", new_engine, str(self.store))])
@@ -317,13 +318,13 @@ class EngineInstall(InstallFixture):
         boot = self.old_store / "feedcafe"
         boot.mkdir(parents=True)
         (boot / "manager.json").touch()
-        (boot / "external").symlink_to(self.intent)
+        (boot / "external").symlink_to(self.memory)
 
         result, text = self.run_install()
 
         self.assertEqual(result["status"], "installed", text)
         self.assertFalse(self.old_store.exists())
-        self.assertEqual(self.intent.read_bytes(), self.original[self.intent])
+        self.assertEqual(self.memory.read_bytes(), self.original[self.memory])
         self.assertIn(f"removed old on-disk store {self.old_store}", text)
         self.assertEqual([(call["verb"], call["old_store_present"]) for call in self.calls()
                           if call["verb"] in ("stop", "start")], [("stop", True), ("start", False)])
@@ -464,22 +465,19 @@ class EngineInstall(InstallFixture):
         self.assertIn("service_recovery.automatic_supported is not true", result["reason"])
 
     def test_set_aside_files_are_reported(self):
-        previous = self.intent.with_suffix(".json.old-v1")
+        previous = self.memory.with_suffix(".json.old-v1")
         previous.touch()
-        intent = self.intent.with_suffix(".json.old-v2")
+        memory = self.memory.with_suffix(".json.old-v2")
         store = self.store / "store.json.old-vunknown"
         negative = self.store / "desktop-policy.json.old-v-1"
-        desired = self.desired.with_suffix(".json.old-v3")
-        desired.touch()
+        theirs = self.settings.with_suffix(".toml.old-v3")  # a copy of the user's own
 
         def status(*_):
             self.assertIn("start", [call["verb"] for call in self.calls()])
-            intent.touch()
+            memory.touch()
             store.touch()
             negative.touch()
-            replacement = self.desired.with_suffix(".tmp")
-            replacement.touch()
-            replacement.replace(desired)
+            theirs.touch()
             (self.store / "linked.old-v8").symlink_to(store)
             (self.store / "nested.old-v3").mkdir()
             (self.store / "nested.old-v3/data.old-v9").touch()
@@ -487,9 +485,8 @@ class EngineInstall(InstallFixture):
             (self.store / "bad.old-v-١").touch()
             return status_reply()
 
-        result, text = self.run_install(status=status, environ={**self.environ,
-                                                               "XDG_CONFIG_HOME": str(self.root / "xdg-config")})
-        expected = sorted(map(str, (intent, store, negative, desired)))
+        result, text = self.run_install(status=status)
+        expected = sorted(map(str, (memory, store, negative)))
         self.assertEqual(result["status"], "installed", text)
         self.assertEqual(result["set_aside"], expected)
         self.assertEqual(text.split("set aside:\n")[1].splitlines(), [f"  {path}" for path in expected])
@@ -933,7 +930,10 @@ class FirstInstall(InstallFixture):
     def test_locations_uses_xdg_runtime_dir_for_store(self):
         loc = engine.locations({**self.environ, "XDG_RUNTIME_DIR": str(self.runtime) + "/"})
         self.assertEqual(loc["store"], str(self.store))
-        self.assertEqual(loc["intent"], str(self.intent))
+        self.assertEqual(loc["memory"], str(self.memory.parent))
+        self.assertEqual(loc["settings"], str(self.settings))
+        loc = engine.locations({**self.environ, "XDG_CONFIG_HOME": "/dotfiles/"})
+        self.assertEqual(loc["settings"], "/dotfiles/wallarium/config.toml")
 
     def test_locations_rejects_missing_or_relative_xdg_runtime_dir(self):
         for value in (None, "", "relative/runtime"):
@@ -1043,7 +1043,7 @@ class FirstInstall(InstallFixture):
         self.unit.write_text("leftover unit")
         self.install_json.parent.mkdir(parents=True)
         self.install_json.write_text(json.dumps({"version": 1, "cef_runtime": "/opt/cef158", "extra": "old"}))
-        state_files = (self.desired, self.intent, self.store / "manager.json")
+        state_files = (self.settings, self.memory, self.store / "manager.json")
         for path in state_files:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"unread by the installer\n")

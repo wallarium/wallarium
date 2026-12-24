@@ -3,7 +3,7 @@
 # ~/.local/bin/wallarium-session; not enabled (niri starts it).
 # The manager admits only Restart=no or Restart=on-failure; drop-ins may change
 # what it does not check (decision `packaging/unit-drop-ins-admitted`).
-# No ExecStartPost (decision `manager/service-contract-no-execstartpost`): `serve` restores the saved intent itself
+# No ExecStartPost (decision `manager/service-contract-no-execstartpost`): `serve` shows what config.toml says itself
 # (decision `manager/serve-starts-saved-intent`); a unit that still has one is not an attested service.
 [Unit]
 Description=Wallarium session

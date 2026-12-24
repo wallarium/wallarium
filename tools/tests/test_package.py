@@ -67,6 +67,7 @@ class PackageUpgradeScript(unittest.TestCase):
                         advice.index("wallarium-session start"))
         self.assertNotIn("restart", advice.lower())
         self.assertIn("<name>.old-v<N>", advice)
+        self.assertIn("~/.config/wallarium/config.toml; the package changes nothing there", advice)
         self.assertNotRegex(advice, r"pre[-]migration|restore[.]sh|rollback[.]sh")
 
     def test_post_install_advises_stopping_before_upgrade(self):

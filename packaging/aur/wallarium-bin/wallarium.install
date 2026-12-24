@@ -21,7 +21,7 @@ post_upgrade() {
     (systemctl --user stop wallarium.service). When the control protocol
     changed, the old manager refuses the new stop and systemd ends it after the stop timeout.
     Start the service from your session: wallarium-session start
-    If the installed version does not support the saved state format, the engine sets the file aside
-    as <name>.old-v<N> (see the service journal) and starts with defaults. Select wallpapers again.
+    Your settings are in ~/.config/wallarium/config.toml; the package changes nothing there. What the service
+    itself remembers in the format of another version it sets aside as <name>.old-v<N> (see its journal).
 EOF
 }

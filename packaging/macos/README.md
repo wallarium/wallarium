@@ -149,7 +149,8 @@ Manager на macOS — обычный `manager serve` без owned-режима 
 Support/wallarium/manager`. Так manager после падения стартует чисто: на macOS
 нет службы, которая доказала бы, что процессы упавшего manager'а завершились, а его
 worker'ы останавливаются сами, увидев выход родителя. Отсюда и ограничения: Shared
-закрыт (нужен owned-режим), состояние до падения не восстанавливается. Окно выбора и команды
+закрыт (нужен owned-режим), состояние до падения не восстанавливается. Обои и настройки служба берёт из
+`~/Library/Application Support/wallarium/config.toml`: ни установка, ни обычное удаление его не меняют. Окно выбора и команды
 `wallarium manager …` находят manager по ссылке `$TMPDIR/wallarium/manager.sock`.
 
 Что делает `install.sh` по порядку: проверка системы (macOS 14+, arm64, CLT, rustup; о
@@ -175,7 +176,7 @@ arm64 Mach-O → копия во временный каталог, `codesign --
 | Журнал окна выбора | своего файла нет: stderr терминала, из которого оно запущено |
 | Отчёты о падениях | `~/Library/Logs/DiagnosticReports/<процесс>-*.ips` |
 | install.json | `~/.local/share/wallarium/install.json` |
-| Сохранённые назначения (`--intent-dir`) | `~/Library/Application Support/wallarium/manager/` |
+| Виденные мониторы и что остановлено (`--intent-dir`) | `~/Library/Application Support/wallarium/manager/` |
 | Настройки человека | `~/Library/Application Support/wallarium/config.toml` |
 | Кэш окна выбора | `~/Library/Caches/wallarium/gui/` |
 
