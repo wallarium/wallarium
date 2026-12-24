@@ -1,0 +1,87 @@
+// The page of a web wallpaper on a monitor (`outputs[].page`): a line about its trouble
+// and, under "Details", what is known of it. Codes come from src/page_note.rs.
+
+import { Reveal } from "notice.slint";
+import { Theme } from "theme.slint";
+import { DetailsLink, Note } from "widgets.slint";
+
+// problem: 0 none, 1 script error, 2 video or sound not supported.
+// file: the project's file it is about; empty when not named.
+// network: the page called on the closed network; origins: the addresses, if named.
+export struct PageInfo {
+    restarting: bool,
+    problem: int,
+    file: string,
+    network: bool,
+    origins: string,
+}
+
+global PageText {
+    public pure function line(page: PageInfo) -> string {
+        if page.restarting { return @tr("The wallpaper is being started again"); }
+        if page.problem == 1 { return @tr("The wallpaper has an error, part of it may not work"); }
+        if page.problem == 2 { return @tr("The video or sound of this wallpaper is not supported"); }
+        return "";
+    }
+
+    public pure function restarting() -> string {
+        return @tr("The browser that draws the wallpaper has ended and is starting again. Until then its last picture stays on the screen.");
+    }
+
+    public pure function problem(problem: int) -> string {
+        if problem == 1 { return @tr("One of the wallpaper's scripts ended with an error. The wallpaper goes on, but something in it may be missing or stand still. The journal of the wallpaper service may say more."); }
+        if problem == 2 { return @tr("The browser cannot play a video or sound of this wallpaper: it does not know the format."); }
+        return "";
+    }
+}
+
+component Fact inherits Text {
+    color: Theme.muted;
+    font-size: Theme.font-s;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+export component PageNote inherits VerticalLayout {
+    in property <PageInfo> page;
+    // Another monitor or wallpaper starts with its details closed.
+    in property <string> identity;
+    property <bool> known: page.restarting || page.problem != 0 || page.network;
+    property <PageInfo> last-page;
+    property <PageInfo> displayed: root.known ? root.page : root.last-page;
+    property <bool> details: false;
+    init => { if root.known { root.last-page = root.page; } }
+    changed page => { if root.known { root.last-page = root.page; } }
+    changed identity => { root.details = false; }
+    changed known => { if !root.known { root.details = false; } }
+    Reveal {
+        shown: PageText.line(root.page) != "";
+        top-gap: 8px;
+        Note {
+            text: PageText.line(root.displayed);
+            icon: root.displayed.restarting ? @image-url("icons/refresh.svg") : @image-url("icons/alert.svg");
+            tint: root.displayed.restarting ? Theme.muted : Theme.warning;
+        }
+    }
+    Reveal {
+        shown: root.known;
+        top-gap: 6px;
+        DetailsLink {
+            enabled: root.known;
+            expanded: root.details;
+            clicked => { root.details = !root.details; }
+        }
+    }
+    Reveal {
+        shown: root.known && root.details;
+        top-gap: 6px;
+        VerticalLayout {
+            spacing: 6px;
+            if root.displayed.restarting: Fact { text: PageText.restarting(); }
+            if root.displayed.problem != 0: Fact { text: PageText.problem(root.displayed.problem); }
+            if root.displayed.file != "": Fact { text: @tr("File: {}", root.displayed.file); }
+            if root.displayed.problem != 0: Fact { text: @tr("This line goes away when the wallpaper starts again."); }
+            if root.displayed.network: Fact { text: root.displayed.origins == "" ? @tr("The wallpaper tried to reach the internet; wallpapers have no access to it.") : @tr("The wallpaper tried to reach the internet; wallpapers have no access to it. Addresses: {}", root.displayed.origins); }
+        }
+    }
+}

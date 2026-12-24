@@ -205,6 +205,10 @@ pub struct OutputStatus {
     /// no analysis state is reported. Playback is in `wallpapers[].sound`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioStatus>,
+    /// What is worth telling of the page of a web wallpaper; absent while there is
+    /// nothing. A Shared process shows one page on all its outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageStatus>,
     /// The last assignment of this target that did not reach its first frame
     /// (decision `manager/rollback-before-first-frame`): the previous assignment stays shown and saved. Kept
     /// until the next successful assignment of the same target.
@@ -316,6 +320,48 @@ impl AudioStatus {
         }
     }
 }
+
+/// The page of a web wallpaper that is shown: none of this changes the stage of the
+/// output. It holds no words of the page, only kinds, project files and origins (decision
+/// `web/page-in-status`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageStatus {
+    /// The browser ended and is being started again; its last picture stays on screen.
+    /// Apart from `problem`: a broken page may lose its browser as well.
+    pub restarting: bool,
+    /// The first thing that broke in the page since its browser started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<PageProblem>,
+    /// The page called on the network, which is closed to wallpapers: the addresses
+    /// (scheme, host and port) that may be named, so perhaps none. Absent while it made
+    /// no call. A fact, not a problem: a sound wallpaper may do so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_blocked: Option<Vec<String>>,
+}
+
+/// What broke in the page of a web wallpaper. The page goes on being shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageProblem {
+    /// Stable code.
+    pub code: PageProblemCode,
+    /// The project's file it is about, by its name in the project; absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+/// Kind of a [`PageProblem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageProblemCode {
+    /// A script of the page ended with an error nobody caught.
+    ScriptError,
+    /// The browser cannot play a video or a sound of the page.
+    MediaUnsupported,
+}
+
+closed_code_enum!(PageProblemCode {
+    ScriptError => "script-error",
+    MediaUnsupported => "media-unsupported",
+});
 
 /// Why the manager automatically muted a wallpaper's sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

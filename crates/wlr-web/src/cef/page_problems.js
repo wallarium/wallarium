@@ -29,7 +29,8 @@
         // The page may have gone on to another file; an empty address is no file.
         const code = target.error && target.error.code;
         if ((code === 3 || code === 4) && target.getAttribute('src') !== '') {
-          report(MEDIA, '', target.currentSrc);
+          // A refused address is never the current one.
+          report(MEDIA, '', target.currentSrc || target.src);
         }
       });
     } else if (target instanceof Source && target.parentNode instanceof Media) {

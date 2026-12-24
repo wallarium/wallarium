@@ -95,6 +95,10 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
 - **"untrusted" path.** The runtime folder or one of its parents is writable by other users, or the
   files are symbolic links. Copy real files and run `chmod -R go-w` on the folder.
 - **Errors naming `/bin`, `/lib` or `/sbin`.** The sandbox needs a merged-`/usr` system.
+- **"The wallpaper has an error, part of it may not work" or "The video or sound of this wallpaper is not supported"** under the
+  wallpaper on the Monitors page. The trouble is in the page itself, and it goes on being shown. **Details** names the file when it is
+  known; the journal may say more. A line there about the internet is no fault: wallpapers have no access to it,
+  and many work without.
 - **The page stays black for a few seconds.** Many web wallpapers load slowly on first start; this is
   the page loading, not a crash.
 - **Low frame rate.** A web wallpaper gets a new frame only when its picture changes, so a page that
@@ -104,6 +108,11 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
 - **Part of the page is missing or does not move.** The [service log](#troubleshooting) has lines that
   start with `web:` and name what went wrong in the page: an error of its script, a file that is not in
   the project, or a video the browser cannot play.
+- **The log says "the words of the page are left out".** The page knows a text you entered in the
+  wallpaper's settings or the track being played, and could repeat it in its errors, so the log keeps
+  only the kind of error and its place. That is not a fault. To see the words, start the service with
+  the variable `WLR_WEB_TRACE=1`. **The log then contains private data** (keys, paths, a city, track
+  names): read it before you share it, and remove the variable afterwards.
 
 ## Video problems
 

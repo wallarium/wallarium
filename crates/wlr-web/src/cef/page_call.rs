@@ -3,6 +3,7 @@
 use super::{generated::*, helper::text, refs::Ref};
 use crate::WebError;
 use crate::cef_page_problem::CefPageProblemKind as Kind;
+use crate::cef_personal::Contents;
 
 /// The native function of the page-side listener; it is never a global.
 pub(super) const REPORT: &str = "wlrPageProblem";
@@ -14,7 +15,10 @@ const REFUSAL: i32 = 2;
 const REJECTED_TYPE_ERROR: i32 = 3;
 const MEDIA: i32 = 4;
 /// UTF-16 units of a string that are read at all.
-const MAX_UNITS: usize = 1024;
+pub(super) const MAX_UNITS: usize = 1024;
+/// The same for a line of the console: an address within it, itself cut by the browser at
+/// 1024, must not hide what is said of it.
+pub(super) const MAX_CONSOLE_UNITS: usize = 4 * MAX_UNITS;
 
 /// Why a function of the page did not return.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,7 +43,8 @@ pub(super) enum Report {
     RejectedTypeError { message: String },
 }
 
-/// Calls `function` of the page with one argument.
+/// Calls `function` of the page with one argument. This is the only way a value gets to a
+/// page, so what the argument holds is asked here.
 ///
 /// # Safety
 /// The context is entered on its renderer thread, and every value belongs to it. No
@@ -49,6 +54,7 @@ pub(super) unsafe fn call(
     function: &Ref<cef_v8_value_t>,
     receiver: Option<&Ref<cef_v8_value_t>>,
     argument: Ref<cef_v8_value_t>,
+    _: Contents,
 ) -> Result<(), CallError> {
     // SAFETY: caller's entered context; the argument, the receiver and the context are
     // transferred once, the returned value is owned.
@@ -128,7 +134,7 @@ pub(super) unsafe fn taken(
 ) -> String {
     // SAFETY: the caller's string is read before its only release.
     unsafe {
-        let result = bounded(value);
+        let result = bounded(value, MAX_UNITS);
         if !value.is_null() {
             free(value);
         }
@@ -140,12 +146,12 @@ pub(super) unsafe fn taken(
 ///
 /// # Safety
 /// `value` is null or a CEF string live for this call.
-pub(super) unsafe fn bounded(value: *const cef_string_t) -> String {
+pub(super) unsafe fn bounded(value: *const cef_string_t, units: usize) -> String {
     // SAFETY: a non-null CEF string holds `length` units at a non-null `str_`.
     unsafe {
         match value.as_ref() {
             Some(value) if !value.str_.is_null() => String::from_utf16_lossy(
-                std::slice::from_raw_parts(value.str_, value.length.min(MAX_UNITS)),
+                std::slice::from_raw_parts(value.str_, value.length.min(units)),
             ),
             _ => String::new(),
         }

@@ -40,7 +40,9 @@ fn state() -> (Status, Value) {
             "desired":{"output":"DP-1","project":"/w/a","preset":"/w/p","fps":30},
             "paused":{"manual":true,"automatic":false},
             "last_rejected":{"target":{"output":"DP-1"},"project":"/w/b","code":"activation-failed",
-                "message":"no such shader","revision":11,"since_ms":5}
+                "message":"no such shader","revision":11,"since_ms":5},
+            "page":{"restarting":true,"problem":{"code":"script-error","file":"a.js"},
+                "network_blocked":["https://a.example"]}
         })),
         output(json!({"name":"DP-2","connected":false,"stage":"waiting-for-output"})),
     ];

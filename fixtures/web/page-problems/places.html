@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><script src="draw.js"></script><script src="load.js"></script>
+<script>setTimeout(() => {
+  const named = (name) => setTimeout('(() => { throw new Error("named"); })();\n//# sourceURL=' + name, 0);
+  named(location.origin + '/SECRET.js');
+  named('SECRET words'); // no address: the browser names the page instead
+}, 100);</script>
+<video src="h264.mp4" muted></video><video src="https://films.example.org/SECRET.mp4" muted></video>

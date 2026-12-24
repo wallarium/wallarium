@@ -128,10 +128,13 @@ fn rooted_reads_distinguish_literal_percent_namespace_and_refuse_symlink_escape(
     symlink(scratch.0.join("secret.js"), root.join("linked.js")).unwrap();
     symlink(&root, scratch.0.join("root-link")).unwrap();
     let assets = WebAssets::open(&root, "index.html").unwrap();
+    let files = assets.project_files().unwrap();
     for (path, expected) in [
         ("a%252eb.js", b"LITERAL_PERCENT".as_slice()),
         ("%252e%252e/secret.js", b"LITERAL_DIRECTORY".as_slice()),
     ] {
+        let name = files.name(&format!("/{path}?KEY"));
+        assert_eq!(name, Some(path.replace("%25", "%")));
         let response = tests::whole_get(&assets, &format!("{ORIGIN}{path}"))
             .unwrap()
             .unwrap();
@@ -139,6 +142,9 @@ fn rooted_reads_distinguish_literal_percent_namespace_and_refuse_symlink_escape(
             response.0, expected,
             "one decode, never the other namespace"
         );
+    }
+    for path in ["", "KEY.js", "%2e%2e", "%2e%2e/secret.js", "linked.js"] {
+        assert_eq!(files.name(&format!("/{path}")), None, "{path}");
     }
     assert!(
         tests::whole_get(&assets, &format!("{ORIGIN}%2e%2e/secret.js"))

@@ -1896,6 +1896,89 @@ fn forget_output_reaps_a_waiting_active_worker_without_a_poll_error() {
     fixture.server = server;
 }
 
+/// A subscriber learns that the page broke, that its browser comes back and what the closed
+/// network refused. A malformed report changes nothing, and another process of the output
+/// starts without a word about the old page.
+#[test]
+fn a_subscriber_is_told_of_the_web_page_of_an_output() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("CPU-1");
+    fixture.install(vec![assignment]);
+    let (mut worker, mut peer) = fixture.cpu_worker("CPU-1");
+    worker.stage = Stage::Active;
+    let request = worker.ticket.request;
+    fixture.server.active.insert("CPU-1".into(), worker);
+    fixture.server.enabled.insert("CPU-1".into());
+    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
+    let mut events = Raw::hello(&harness.socket);
+    events.send(&json!({"id":1,"request":{"type":"subscribe"}}));
+    let Some(ServerFrame::Event(Event::Snapshot { status, .. })) = events.frame() else {
+        panic!("subscription snapshot");
+    };
+    assert_eq!(status.outputs[0].page, None, "nothing to tell of the page");
+    let mut last = None;
+    for (page, told) in [
+        (
+            json!({"restarting":false,"problem":{"code":"script-error","file":"js/main.js"}}),
+            true,
+        ),
+        (
+            json!({"restarting":false,"problem":{"code":"tired"}}),
+            false,
+        ),
+        (json!("broken"), false),
+        (json!(null), false),
+        (
+            json!({"restarting":true,"problem":{"code":"media-unsupported"},
+                "network_blocked":["https://a.example"]}),
+            true,
+        ),
+        (json!({"restarting":false}), true),
+    ] {
+        let event = json!({"event":"page-status","request":request,"page":page});
+        peer.write_all(format!("{event}\n").as_bytes()).unwrap();
+        if !told {
+            continue;
+        }
+        let expected = (page != json!({"restarting":false})).then_some(page);
+        loop {
+            let Some(ServerFrame::Event(Event::StatusChanged { status, .. })) = events.frame()
+            else {
+                panic!("status-changed");
+            };
+            let wire = serde_json::to_value(&status.outputs[0]).unwrap();
+            let page = wire.get("page").cloned();
+            if page == expected {
+                break;
+            }
+            assert_eq!(page, last, "a malformed report changes nothing");
+        }
+        last = expected;
+    }
+    let errors = Arc::clone(&harness.poll_errors);
+    let mut server = harness.finish();
+    assert_eq!(*errors.lock().unwrap(), Vec::<String>::new(), "poll failed");
+    let page = |server: &Server| {
+        let status = server.wire_status(&mut WireCache::default());
+        status.outputs[0].page.clone()
+    };
+    let broken: wlr_control::protocol::PageStatus =
+        serde_json::from_value(json!({"restarting":true})).unwrap();
+    let worker = server.active.get_mut("CPU-1").unwrap();
+    assert_eq!(worker.stage, Stage::Active, "the wallpaper goes on");
+    worker.page = broken.clone();
+    assert_eq!(page(&server), Some(broken));
+    // The process that failed shows no page any more.
+    server.active.get_mut("CPU-1").unwrap().error = Some("gone".into());
+    assert_eq!(page(&server), None);
+    let old = server.active.remove("CPU-1").unwrap();
+    fixture.server = server;
+    let (next, _peer) = fixture.cpu_worker("CPU-1");
+    fixture.server.active.insert("CPU-1".into(), next);
+    assert_eq!(page(&fixture.server), None, "another wallpaper");
+    drop(old);
+}
+
 /// Decision `manager/output-registry`: `forget-output` removes a seen
 /// monitor without an assignment from the registry, saved; a connected
 /// one is refused with `output-connected` and stays.

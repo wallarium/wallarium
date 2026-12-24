@@ -190,6 +190,16 @@ impl Snapshot {
         &self.parts[kind as usize]
     }
 
+    /// Whether the part says what the person listens to or watches.
+    pub fn is_personal(&self, kind: Kind) -> bool {
+        let part = self.part(kind);
+        match kind {
+            Kind::Status | Kind::Playback | Kind::Timeline => false,
+            Kind::Properties => PROPERTIES.iter().any(|key| part[key] != ""),
+            Kind::Thumbnail => part["thumbnail"] != "",
+        }
+    }
+
     fn validate(&self) -> Result<(), WebError> {
         let [status, properties, thumbnail, playback, timeline] = &self.parts;
         let text = |value: &Value| {

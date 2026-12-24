@@ -2,6 +2,7 @@
 // Rust fills the properties and implements the callbacks (src/bin/wallarium-picker).
 
 import { DesktopInfo } from "desktop_warning.slint";
+import { PageInfo } from "page_note.slint";
 import { RejectedData } from "rejected.slint";
 
 // Kind codes: 0 scene, 1 video, 2 web, 3 preset, 4 application, 5 unknown.
@@ -93,6 +94,8 @@ export struct MonitorData {
     error: string,
     // X11 desktop profile (outputs[].desktop, ui/desktop_warning.slint).
     desktop: DesktopInfo,
+    // Page of a web wallpaper (outputs[].page, ui/page_note.slint).
+    page: PageInfo,
     // Power effect: -1 absent, 0 run, 1 cap, 2 pause; reason: 0 none, 1 manual,
     // 2 fullscreen, 3 occluded, 4 idle, 5 locked, 6 battery, 7 other.
     power-effect: int,

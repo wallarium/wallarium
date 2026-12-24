@@ -3104,7 +3104,7 @@ impl Instance {
                 Kind::PageProblem(kind) => {
                     if self.page_problems.len() < MAX_PAGE_PROBLEMS {
                         self.page_problems
-                            .push(crate::CefPageProblem::new(kind, &text));
+                            .push(cef_ipc::page_problem(kind, header, &text));
                     }
                 }
                 Kind::GpuLaunched => {

@@ -2364,6 +2364,7 @@ fn shared_execstop_quiesce_reads_root_status_reports_and_certifies() {
     let frame_stats: Value = serde_json::from_slice(&frame_stats.encode().unwrap()).unwrap();
     for event in [
         json!({"event":"audio-analysis","request":ticket.request,"state":"active"}),
+        json!({"event":"page-status","request":ticket.request,"page":{"restarting":true}}),
         json!({"event":"playback-rate","request":ticket.request,"rate":150}),
         json!({"event":"shared-member","request":ticket.request,"connection":ticket.connection,
             "message":message}),
@@ -2389,6 +2390,48 @@ fn shared_execstop_quiesce_reads_root_status_reports_and_certifies() {
     let actual: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(actual["runtime_active"], false);
     assert_eq!(actual["revision"], saved["revision"].as_u64().unwrap() + 1);
+}
+
+/// One browser shows the page on every output of a group: one report, told of each output
+/// and published, until the group stops. A malformed report is ignored.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_output_of_a_group_tells_of_its_one_web_page() {
+    use super::super::control::{Hub, Publisher, WireCache};
+
+    let mut fixture = RuntimeFixture::new();
+    fixture.activate_first();
+    fixture.activate_member(1);
+    let group = fixture.group.take().unwrap();
+    let request = group.worker.ticket.request;
+    let server = &mut fixture.base.server;
+    server.groups.insert("desk".into(), group);
+    let hub = std::sync::Arc::new(Hub::new(server.wire_status(&mut WireCache::default())));
+    let mut publisher = Publisher::new(std::sync::Arc::clone(&hub));
+    let mut report = |server: &mut Server, page: Value| {
+        let mut group = server.groups.remove("desk").unwrap();
+        let event = json!({"event":"page-status","request":request,"page":page});
+        server
+            .group_event(&mut group, event, WorkerEventBatchPhase::Normal)
+            .unwrap();
+        server.groups.insert("desk".into(), group);
+        publisher.publish(server);
+    };
+    let broken = json!({"restarting":true,"problem":{"code":"script-error","file":"main.js"}});
+    for page in [broken.clone(), json!({"restarting":7})] {
+        report(server, page);
+        let (_, status) = hub.latest();
+        for output in members_of(&status) {
+            let page = serde_json::to_value(&output.page).unwrap();
+            assert_eq!(page, broken, "{}", output.name);
+        }
+    }
+    server.groups.get_mut("desk").unwrap().stopping = true;
+    let status = server.wire_status(&mut WireCache::default());
+    for output in members_of(&status) {
+        assert_eq!(output.page, None, "{}", output.name);
+    }
+    fixture.group = server.groups.remove("desk");
 }
 
 /// The bootstrap of a Shared group root as `spawn_group` builds it before

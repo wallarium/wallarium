@@ -448,6 +448,7 @@ impl Fixture {
             applied_interval: None,
             frame_stats: None,
             analysis: None,
+            page: Default::default(),
             pointer_unavailable: None,
             desktop_stacking: None,
             applied_rate: None,

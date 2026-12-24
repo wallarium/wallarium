@@ -35,6 +35,7 @@ pub(super) fn empty_playback() -> (WebPlayback, WebPageId) {
         monitor: None,
         monitor_health: crate::audio::MonitorHealth::default(),
         analysis: crate::audio::AnalysisReporter::new(None),
+        page_report: page_status::PageReport::default(),
         pcm: None,
         management: None,
         group: None,

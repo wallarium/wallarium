@@ -1,6 +1,7 @@
 //! Native renderer bindings for the five media callbacks.
 use super::{generated::*, helper::text, property_v8::value_to_v8, refs::Ref};
 use crate::cef_media::{Kind, Snapshot};
+use crate::cef_personal::Contents;
 use std::ptr;
 
 /// # Safety
@@ -80,6 +81,7 @@ pub(super) unsafe fn invoke(
     listener: &Ref<cef_v8_value_t>,
     kind: Kind,
     snapshot: &Snapshot,
+    contents: Contents,
 ) -> Option<()> {
     // SAFETY: the caller retained both V8 objects on this renderer thread.
     // Enter the valid context for fresh object allocation, balance with RAII,
@@ -90,7 +92,7 @@ pub(super) unsafe fn invoke(
         }
         let _entered = Entered(context);
         let argument = value_to_v8(api, snapshot.part(kind)).ok()?;
-        super::page_call::call(context, listener, None, argument).ok()?;
+        super::page_call::call(context, listener, None, argument, contents).ok()?;
         Some(())
     }
 }

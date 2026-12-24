@@ -1838,6 +1838,8 @@ struct Worker {
     frame_stats: Option<wlr_platform::FrameStats>,
     /// Sound analysis state the worker reported last (`audio-analysis`).
     analysis: Option<wlr_control::protocol::AnalysisState>,
+    /// What the worker reported last of its web page (`page-status`).
+    page: wlr_control::protocol::PageStatus,
     /// Why requested surface-local pointer input is unavailable
     /// (`pointer-input`), for diagnostics only.
     pointer_unavailable: Option<String>,
@@ -5673,6 +5675,7 @@ impl Server {
             applied_interval: None,
             frame_stats: None,
             analysis: None,
+            page: wlr_control::protocol::PageStatus::default(),
             pointer_unavailable: None,
             desktop_stacking: None,
             applied_rate: None,
@@ -6005,6 +6008,7 @@ impl Server {
         record_interval(worker, event)?;
         record_frame_stats(worker, event)?;
         record_analysis(worker, event);
+        record_page_status(worker, event);
         record_pointer(worker, event)?;
         record_desktop_stacking(worker, event)?;
         record_rate(worker, event)?;
@@ -7000,6 +7004,7 @@ impl Server {
             record_interval(worker, event)?;
             record_frame_stats(worker, event)?;
             record_analysis(worker, event);
+            record_page_status(worker, event);
             record_pointer(worker, event)?;
             record_desktop_stacking(worker, event)?;
             record_rate(worker, event)?;
@@ -7526,6 +7531,18 @@ fn record_analysis(worker: &mut Worker, event: &Value) {
         }
     };
     worker.analysis = Some(state);
+}
+
+/// Keeps what a worker reports of its web page for the status. A malformed report is a
+/// worker defect, not a reason to retire a wallpaper.
+fn record_page_status(worker: &mut Worker, event: &Value) {
+    if event["event"] != "page-status" {
+        return;
+    }
+    match serde_json::from_value(event["page"].clone()) {
+        Ok(page) => worker.page = page,
+        Err(error) => eprintln!("manager: malformed page-status event ignored: {error}"),
+    }
 }
 
 fn video_without_audio(event: &Value) -> bool {

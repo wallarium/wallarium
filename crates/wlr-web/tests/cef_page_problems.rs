@@ -7,11 +7,11 @@ mod root;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use wlr_web::CefPageProblemKind as Kind;
 use wlr_web::{
     AudioState, CefConfig, CefInstance, CefLifetime, CefMediaPlayback, CefMediaProperties,
     CefMediaSnapshot, CefPoll, CefUserPropertyState, CefViewId, CefViewport, WebAssets,
 };
+use wlr_web::{CefPagePlace, CefPageProblem, CefPageProblemKind as Kind};
 
 const VIDEO: [&str; 6] = [
     "-f",
@@ -52,16 +52,23 @@ fn project(name: &str) -> root::TemporaryRoot {
 }
 
 fn launch(root: &root::TemporaryRoot, entry: &str) -> CefInstance {
+    launch_with(root, entry, &[])
+}
+
+fn launch_with(root: &root::TemporaryRoot, entry: &str, typed: &[(&str, &str)]) -> CefInstance {
     let runtime = PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME"));
-    let properties = wlr_content::load_project(root.path())
-        .unwrap()
-        .property_snapshot()
-        .unwrap();
+    let mut project =
+        wlr_content::resolve_project(root.path(), &std::collections::BTreeMap::new()).unwrap();
+    let typed = typed
+        .iter()
+        .map(|&(name, text)| (name.into(), wlr_content::PropertyValue::Text(text.into())))
+        .collect();
+    project.apply_user_values(&typed).unwrap();
     let config = CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
         .unwrap()
         .with_lifetime(CefLifetime::Continuous)
         .unwrap()
-        .with_user_properties(&properties)
+        .with_user_properties(project.properties())
         .unwrap();
     CefInstance::launch_project_scaled(
         &config,
@@ -109,9 +116,8 @@ fn a_page_that_calls_on_the_network_is_broken_only_by_what_it_throws() {
     session.stop().unwrap();
 }
 
-/// Shows the page for `seconds` after its first frame and returns what was told, with
-/// whether the journal gets it. The page must be drawing to the end.
-fn told(session: &mut CefInstance, seconds: u64) -> Vec<(Kind, String)> {
+/// Shows the page for `seconds` after its first frame and returns what was told. The page must be drawing to the end.
+fn told(session: &mut CefInstance, seconds: u64) -> Vec<CefPageProblem> {
     let mut problems = Vec::new();
     let started = Instant::now();
     let mut shown: Option<Instant> = None;
@@ -132,24 +138,53 @@ fn told(session: &mut CefInstance, seconds: u64) -> Vec<(Kind, String)> {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(last.elapsed() < Duration::from_secs(2), "it still draws");
+    for problem in &problems {
+        println!(
+            "{problem:?} => {:?}",
+            problem.journal().map(|line| line.to_string())
+        );
+    }
     problems
-        .into_iter()
-        .map(|problem| {
-            println!(
-                "{:?} {} => {:?}",
-                problem.kind(),
-                problem.text(),
-                problem.journal().map(|line| line.to_string())
-            );
-            (problem.kind(), problem.text().to_owned())
-        })
-        .collect()
 }
-fn of(told: &[(Kind, String)], kind: Kind) -> Vec<&str> {
-    told.iter()
-        .filter(|problem| problem.0 == kind)
-        .map(|problem| problem.1.as_str())
-        .collect()
+fn of(told: &[CefPageProblem], kind: Kind) -> Vec<&str> {
+    let of_kind = told.iter().filter(|problem| problem.kind() == kind);
+    of_kind.map(CefPageProblem::text).collect()
+}
+/// The files of the project and the origins the problems of a kind are about, in order.
+fn places(told: &[CefPageProblem], kind: Kind) -> Vec<Option<&str>> {
+    let of_kind = told.iter().filter(|problem| problem.kind() == kind);
+    let mut places: Vec<_> = of_kind
+        .map(|problem| {
+            problem.place().map(|place| match place {
+                CefPagePlace::File(name) => name.as_str(),
+                CefPagePlace::Origin(origin) => origin.as_str(),
+            })
+        })
+        .collect();
+    places.sort_unstable();
+    places
+}
+
+/// What may leave the journal: a page can name a script as it likes, and a video at a
+/// refused address is the closed network and no unknown format.
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_place_is_a_file_of_the_project_or_a_foreign_origin() {
+    let root = project("wlr-problems-places");
+    let mut session = launch(&root, "places.html");
+    let told = told(&mut session, 2);
+    assert_eq!(
+        places(&told, Kind::Exception),
+        [None, Some("load.js"), Some("places.html")],
+        "{told:?}"
+    );
+    assert_eq!(places(&told, Kind::Media), [Some("h264.mp4")], "{told:?}");
+    assert_eq!(
+        places(&told, Kind::Network),
+        [Some("https://films.example.org")],
+        "{told:?}"
+    );
+    session.stop().unwrap();
 }
 
 #[test]
@@ -175,7 +210,7 @@ fn a_sound_page_with_interrupted_media_is_not_called_broken() {
     let mut session = launch(&root, "sound.html");
     let told = told(&mut session, 3);
     assert!(
-        told.iter().all(|problem| problem.0 == Kind::Console),
+        told.iter().all(|problem| problem.kind() == Kind::Console),
         "{told:?}"
     );
     assert!(
@@ -241,16 +276,7 @@ fn a_page_that_fails_without_end_is_told_a_few_times() {
 fn handlers_that_throw_are_told_and_get_the_next_value() {
     let root = project("wlr-problems-handlers");
     let mut session = launch(&root, "handlers.html");
-    session
-        .update_media_snapshot(CefMediaSnapshot {
-            enabled: true,
-            playback: CefMediaPlayback::Playing,
-            properties: CefMediaProperties::default(),
-            thumbnail: Default::default(),
-            position: 0.0,
-            duration: 0.0,
-        })
-        .unwrap();
+    play(&mut session, "");
     session.set_spectrum_state(AudioState::Running, 1).unwrap();
     let mut told = told(&mut session, 1);
     session
@@ -284,5 +310,94 @@ fn handlers_that_throw_are_told_and_get_the_next_value() {
         session.view(CefViewId::FIRST).unwrap().user_property_state(),
         CefUserPropertyState::Applied { revision, .. } if revision.get() == 2
     ));
+    session.stop().unwrap();
+}
+
+/// A player plays the track `title`.
+fn play(session: &mut CefInstance, title: &str) {
+    session
+        .update_media_snapshot(CefMediaSnapshot {
+            enabled: true,
+            playback: CefMediaPlayback::Playing,
+            properties: CefMediaProperties {
+                title: title.into(),
+                ..Default::default()
+            },
+            thumbnail: Default::default(),
+            position: 0.0,
+            duration: 0.0,
+        })
+        .unwrap();
+}
+
+/// How many times the reader is told why there are no words.
+fn explained(told: &[CefPageProblem]) -> usize {
+    let explains = |problem: &&CefPageProblem| problem.text().contains("WLR_WEB_TRACE=1");
+    told.iter().filter(explains).count()
+}
+
+const TYPED: [(&str, &str); 2] = [
+    ("key", "PROPKEY123"),
+    ("picture", "/home/user/Pictures/My cat.png"),
+];
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn what_a_person_entered_is_not_told_whatever_the_page_does_with_it() {
+    let root = project("wlr-problems-personal");
+    let mut session = launch_with(&root, "personal.html", &TYPED);
+    let told = told(&mut session, 3);
+    let all = format!("{told:?}").to_lowercase();
+    for part in ["propkey", "propke", "p r o p", "user", "cat", "%20"] {
+        assert!(!all.contains(part), "{part}: {told:?}");
+    }
+    let console = of(&told, Kind::Console);
+    assert_eq!(console[0], "before the settings (/personal.js:3)");
+    assert!(
+        console[1..]
+            .iter()
+            .any(|line| line.contains("(/personal.js:")),
+        "the place is still told: {told:?}"
+    );
+    assert_eq!(of(&told, Kind::MissingFile), [".png"]);
+    assert_eq!(of(&told, Kind::Network), ["connect-src"]);
+    assert_eq!(
+        places(&told, Kind::Network),
+        [None],
+        "the host is made of it"
+    );
+    assert!(places(&told, Kind::Exception).contains(&Some("personal.js")));
+    assert!(!of(&told, Kind::Exception).is_empty());
+    assert_eq!(explained(&told), 1);
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_page_that_does_not_ask_for_what_a_person_entered_or_plays_keeps_its_words() {
+    let root = project("wlr-problems-deaf");
+    let mut session = launch_with(&root, "scripts.html", &TYPED);
+    play(&mut session, "PROPKEY song");
+    let told = told(&mut session, 2);
+    let console = of(&told, Kind::Console);
+    assert!(console.iter().any(|line| line.contains("said by the page")));
+    assert_eq!(explained(&told), 0);
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_track_is_given_to_the_page_and_not_told() {
+    let root = project("wlr-problems-track");
+    let mut session = launch(&root, "track.html");
+    play(&mut session, "PROPKEY song");
+    let told = told(&mut session, 3);
+    assert!(!format!("{told:?}").contains("PROPKEY"), "{told:?}");
+    let console = of(&told, Kind::Console);
+    for words in ["before the track", "a player"] {
+        assert!(console.iter().any(|line| line.contains(words)), "{told:?}");
+    }
+    assert_eq!(of(&told, Kind::MissingFile), [".webp"], "the page got it");
+    assert_eq!(explained(&told), 1);
     session.stop().unwrap();
 }

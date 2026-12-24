@@ -38,6 +38,7 @@ pub mod multi_knob;
 pub mod niri;
 pub mod onboarding;
 pub mod outcome;
+pub mod page_note;
 pub mod paths;
 pub mod plasma;
 pub mod playback;

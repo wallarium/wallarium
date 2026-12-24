@@ -27,6 +27,9 @@ pub(crate) struct Delivery {
 struct Inflight {
     ticket: Ticket,
     full: Arc<Event>,
+    /// The page listens and has got nothing: the same values go once more, now that its
+    /// words are stopped.
+    again: bool,
 }
 #[derive(Debug)]
 pub(crate) struct Properties {
@@ -124,6 +127,13 @@ impl Properties {
         loaded: bool,
         capture_cycle_ready: bool,
     ) -> Result<Option<Delivery>, WebError> {
+        if let Some(sent) = &mut self.inflight
+            && std::mem::take(&mut sent.again)
+        {
+            let (ticket, event) = (sent.ticket, Arc::clone(&sent.full));
+            let bytes = self.unknown(&event)?;
+            return Ok(Some(Delivery { ticket, bytes }));
+        }
         if self.stopped
             || !self.enabled()
             || !loaded
@@ -139,10 +149,7 @@ impl Properties {
         let Some((revision, event)) = &self.desired else {
             return Ok(None);
         };
-        let bytes = cef_properties::encode_difference(
-            event,
-            self.acknowledged.as_ref().map(|(_, old)| old.as_ref()),
-        )?;
+        let bytes = self.unknown(event)?;
         let ticket = Ticket {
             context,
             process,
@@ -152,8 +159,22 @@ impl Properties {
         self.inflight = Some(Inflight {
             ticket,
             full: Arc::clone(event),
+            again: false,
         });
         Ok(Some(Delivery { ticket, bytes }))
+    }
+    /// What of `event` the page has not got yet.
+    fn unknown(&self, event: &Event) -> Result<Vec<u8>, WebError> {
+        cef_properties::encode_difference(
+            event,
+            self.acknowledged.as_ref().map(|(_, old)| old.as_ref()),
+        )
+    }
+    /// The page listens, but waits for its personal values: the delivery is still owed.
+    pub fn listens(&mut self, ticket: Ticket) {
+        if let Some(sent) = self.inflight.as_mut().filter(|sent| sent.ticket == ticket) {
+            sent.again = true;
+        }
     }
     /// Reports discovery milestones for a matching ACK. One that comes late is as good.
     pub fn acknowledge_with_discovery(
@@ -520,6 +541,32 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn a_page_that_listens_for_a_personal_value_gets_the_same_delivery_again() {
+        let mut state = Properties::new(1);
+        state.context(Some(PAGE));
+        state.accept(1, br#"{"x":{"value":1}}"#).unwrap();
+        let first = request(&mut state, 0);
+        state.accept(2, br#"{"x":{"value":2}}"#).unwrap();
+        let mut other = first.ticket;
+        other.context += 1;
+        state.listens(other);
+        assert!(state.request(Duration::ZERO, true, true).unwrap().is_none());
+        state.listens(first.ticket);
+        assert!(!state.quiescent() && state.owes().is_some());
+        // The delivery has begun: no gate closed since then stops it.
+        let again = state
+            .request(Duration::ZERO, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((again.ticket, &again.bytes), (first.ticket, &first.bytes));
+        assert!(state.request(Duration::ZERO, true, true).unwrap().is_none());
+        state
+            .acknowledge(first.ticket, Outcome::Applied, Duration::ZERO)
+            .unwrap();
+        assert_eq!(request(&mut state, 1).ticket.revision, 2);
     }
 
     #[test]

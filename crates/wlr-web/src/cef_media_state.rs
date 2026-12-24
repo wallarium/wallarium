@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::{
     cef_media::{Kind, Snapshot},
     cef_media_wire::Encoded,
+    cef_personal::{Contents, WordsStopped},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,17 @@ impl Browser {
         }
     }
 
+    /// A listener of the page waits for a personal part. The words are stopped by now, and
+    /// the latest snapshot goes once more.
+    pub fn listens(&mut self, ticket: Ticket) {
+        if self.document.is_some_and(|(context, process, _)| {
+            (context, process) == (ticket.context, ticket.process)
+        }) {
+            self.sent = 0;
+            self.inflight = None;
+        }
+    }
+
     pub fn send_failed(&mut self, ticket: Ticket) {
         if self.inflight == Some(ticket) {
             self.inflight = None;
@@ -71,10 +83,21 @@ impl Browser {
 struct Listener<T> {
     callback: T,
     delivered: u64,
+    /// It waits for a personal part until the words of the page are stopped.
+    held: bool,
+}
+
+/// What a listener is to get now.
+#[derive(Debug)]
+pub(crate) enum Due {
+    Part(Arc<Snapshot>, Contents),
+    /// Nothing before the browser process has stopped the words of the page.
+    Held,
 }
 
 pub(crate) struct Listeners<T> {
     latest: Option<Arc<Snapshot>>,
+    words: Option<WordsStopped>,
     listeners: [Option<Listener<T>>; 5],
 }
 
@@ -82,36 +105,42 @@ impl<T> Default for Listeners<T> {
     fn default() -> Self {
         Self {
             latest: None,
+            words: None,
             listeners: std::array::from_fn(|_| None),
         }
     }
 }
 
 impl<T> Listeners<T> {
-    pub fn register(&mut self, kind: Kind, callback: T) -> Option<Arc<Snapshot>> {
-        let delivered = self.latest.as_ref().map_or(0, |state| state.revision);
+    pub fn register(&mut self, kind: Kind, callback: T) -> Option<Due> {
         self.listeners[kind as usize] = Some(Listener {
             callback,
-            delivered,
+            delivered: 0,
+            held: false,
         });
-        self.latest.clone()
+        let revision = self.latest.as_ref()?.revision;
+        self.next(kind, revision).map(|(_, due)| due)
     }
 
     /// Compare with what this document actually received. The worker samples
     /// timeline values using Delivery's cadence. Coalesced snapshots need no
-    /// per-event history or change mask from the worker.
-    pub fn accept(&mut self, snapshot: Snapshot) -> Option<[bool; 5]> {
-        if self
-            .latest
-            .as_ref()
-            .is_some_and(|old| old.revision >= snapshot.revision)
-        {
+    /// per-event history or change mask from the worker. The same snapshot comes again
+    /// when the words of the page are stopped, for the listeners that wait for it.
+    pub fn accept(&mut self, snapshot: Snapshot, words: Option<WordsStopped>) -> Option<[bool; 5]> {
+        let released = self.words.is_none() && words.is_some();
+        if self.latest.as_ref().is_some_and(|old| {
+            old.revision > snapshot.revision || (old.revision == snapshot.revision && !released)
+        }) {
             return None;
         }
+        self.words = self.words.or(words);
         let changed = Kind::ALL.map(|kind| {
             self.latest
                 .as_ref()
                 .is_none_or(|old| old.part(kind) != snapshot.part(kind))
+                || self.listeners[kind as usize]
+                    .as_ref()
+                    .is_some_and(|listener| listener.held)
         });
         self.latest = Some(Arc::new(snapshot));
         Some(changed)
@@ -119,7 +148,7 @@ impl<T> Listeners<T> {
 
     /// Called immediately before invocation. If authored code registered a new
     /// listener during this batch, the immediate delivery already satisfied it.
-    pub fn next(&mut self, kind: Kind, revision: u64) -> Option<(&T, Arc<Snapshot>)> {
+    pub fn next(&mut self, kind: Kind, revision: u64) -> Option<(&T, Due)> {
         let snapshot = self
             .latest
             .as_ref()
@@ -128,8 +157,16 @@ impl<T> Listeners<T> {
         if listener.delivered >= revision {
             return None;
         }
-        listener.delivered = revision;
-        Some((&listener.callback, Arc::clone(snapshot)))
+        let contents = Contents::of(snapshot.is_personal(kind), self.words);
+        listener.held = contents.is_none();
+        let due = match contents {
+            Some(contents) => {
+                listener.delivered = revision;
+                Due::Part(Arc::clone(snapshot), contents)
+            }
+            None => Due::Held,
+        };
+        Some((&listener.callback, due))
     }
 }
 

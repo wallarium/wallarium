@@ -197,6 +197,10 @@ impl AssetServer {
     ) -> Result<(), WebError> {
         self.assets.install_imports(imports)
     }
+    /// Tells which paths are files of the project.
+    pub fn project_files(&self) -> Result<crate::assets::ProjectFiles, WebError> {
+        self.assets.project_files()
+    }
     pub fn url(&self) -> &str {
         &self.url
     }
