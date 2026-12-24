@@ -13,12 +13,53 @@ request; you only do this once:
 
 > I have read the Contributor License Agreement and I agree to it.
 
+## Building
+
+You need:
+
+- `git`, a C compiler, Python 3.11 or newer with venv, and [rustup](https://rustup.rs);
+- the development files of PulseAudio, fontconfig and FFmpeg. On Debian and Ubuntu: `libpulse-dev`, `libfontconfig-dev`,
+  `libavformat-dev`, `libavcodec-dev`, `libavutil-dev`. On Arch the regular packages have them;
+- for decoding video on an NVIDIA card: FFmpeg 9 and the Vulkan headers (`vulkan-headers` on Arch, `libvulkan-dev` on Debian and Ubuntu).
+
+```sh
+git clone https://github.com/wallarium/wallarium.git
+cd wallarium
+tools/bootstrap
+tools/dev cargo build --release --locked --workspace --bins
+```
+
+`tools/bootstrap` installs the Rust version of `rust-toolchain.toml`, and CMake and Ninja into `.local/`. It does not touch
+system packages. `tools/dev` puts them on `PATH`. The programs land in `target/release/`.
+
+**Try a wallpaper in a window,** without installing anything:
+
+```sh
+W=~/.local/share/Steam/steamapps/workshop/content/431960/1888636115
+A=~/.local/share/Steam/steamapps/common/wallpaper_engine/assets
+target/release/wallarium preview "$W" --assets "$A" \
+  --shader-worker "$PWD/target/release/wlr-shader-worker" \
+  --script-worker "$PWD/target/release/wlr-script-worker"
+```
+
+For a video, add `--video-hwdec "$PWD/target/release/wlr-video-hwdec"`; without it the CPU decodes.
+
+To use your build every day, see [installing a source build](docs/user/install.md#installing-a-source-build).
+
+## Checks
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo nextest run --workspace --all-features --locked
+```
+
 ## Pull requests
 
 - Base your branch on the current `main`.
 - One change per pull request; describe what it changes and how you checked it.
-- Run `cargo fmt --all`, `cargo clippy --workspace --all-targets` and the tests of the crates you
-  touched (`cargo test -p <crate>`). New behaviour comes with a test.
+- Run the [checks](#checks); for the tests, the crates you touched are enough (`cargo nextest run -p <crate>`). New behaviour
+  comes with a test.
 - User-visible changes update the documentation in `docs/user/` in English and Russian (a rough
   Russian text is fine, we will polish it).
 - Commit messages are in English, in the imperative mood ("Fix…", "Add…").

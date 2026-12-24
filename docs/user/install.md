@@ -403,7 +403,9 @@ It is the same command on every desktop: it hands the display of your session to
 it. The service ends by itself when you log out. (`wallarium-session session`, which older versions of
 this guide used outside niri and Plasma, does the same.)
 
-**KDE Plasma:** create `~/.config/autostart/wallarium-plasma.desktop` with the absolute path of the launcher
+### KDE Plasma
+
+Create `~/.config/autostart/wallarium-plasma.desktop` with the absolute path of the launcher
 (replace `/home/you`; with an AUR, deb or rpm package it is `/usr/bin/wallarium-session`):
 
 ```ini

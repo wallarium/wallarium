@@ -406,7 +406,9 @@ wallarium-tray --wait-for-host 30 &
 Когда вы выходите из сеанса, служба завершается сама. (`wallarium-session session` из прежних
 версий этого руководства делает то же самое.)
 
-**KDE Plasma:** создайте `~/.config/autostart/wallarium-plasma.desktop` с абсолютным путём к запускателю
+### KDE Plasma
+
+Создайте `~/.config/autostart/wallarium-plasma.desktop` с абсолютным путём к запускателю
 (замените `/home/you`; у пакетов AUR, deb и rpm это `/usr/bin/wallarium-session`):
 
 ```ini
