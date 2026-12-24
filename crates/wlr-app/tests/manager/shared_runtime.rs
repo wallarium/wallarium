@@ -4221,9 +4221,7 @@ fn shared_recover_of_one_output_recovers_its_whole_process() {
 fn mixed_recover_validates_independent_subset() {
     use crate::manager_runtime::group_edit::GroupEntry;
     use crate::manager_runtime::tests::Fixture;
-    use wlr_control::protocol::{
-        ErrorCode, Event, OutputSet, ProblemCode, Reply, ServerFrame, TransactionPhase,
-    };
+    use wlr_control::protocol::{Event, ProblemCode, Reply, ServerFrame, TransactionPhase};
 
     let mut base = Fixture::new();
     let a = base.scene_assignment("A");
