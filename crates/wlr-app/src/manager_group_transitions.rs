@@ -3060,7 +3060,10 @@ impl Server {
                 .iter()
                 .filter(|assignment| selects(&assignment.output))
                 .filter(|assignment| {
-                    current.assignments.get(&assignment.output) != Some(*assignment)
+                    // A choice starts anew also with the same wallpaper.
+                    let chosen = command.chosen();
+                    chosen.is_some_and(|chosen| chosen.contains(&assignment.output))
+                        || current.assignments.get(&assignment.output) != Some(*assignment)
                 })
                 .map(|assignment| assignment.output.clone())
                 .chain(again.iter().cloned())

@@ -295,7 +295,10 @@ impl Server {
         let mut revisions = BTreeMap::new();
         for (output, (_, values)) in changes {
             for (name, value) in values {
-                self.send_live(&output, &name, value, false, &mut revisions)?;
+                // Saved already: a process that has just died gets it with the next.
+                if let Err(error) = self.send_live(&output, &name, value, false, &mut revisions) {
+                    eprintln!("manager output {output}: showing {name} live: {error:#}");
+                }
             }
         }
         Ok(())

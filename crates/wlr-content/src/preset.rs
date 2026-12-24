@@ -176,17 +176,21 @@ pub fn resolve_project_with_preset(
                 "preset requires a dependency identifier",
             )
         })?;
+    // The wallpaper itself, unless the chain of the preset goes on.
     let mut bound = dependencies.clone();
-    if let Some(existing) = bound.get(id)
-        && existing != project_root
-    {
+    bound
+        .entry(id.to_owned())
+        .or_insert_with(|| project_root.to_owned());
+    let resolved = resolve_project(preset_root, &bound)?;
+    let project = assets::open_root(project_root, "project directory")?;
+    let base = assets::open_root(resolved.base_root(), "project directory")?;
+    if directory_identity(&project)? != directory_identity(&base)? {
         return Err(invalid(
             "preset project.json",
             "preset dependency identifier is already bound to another root",
         ));
     }
-    bound.insert(id.to_owned(), project_root.to_owned());
-    resolve_project(preset_root, &bound)
+    Ok(resolved)
 }
 
 /// Resolves an explicitly selected local project using only allowlisted dependencies.

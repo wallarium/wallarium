@@ -1486,7 +1486,7 @@ impl Server {
         applied: Option<protocol::Applied>,
     ) {
         if let Some(settings) = &self.settings {
-            settings.ended(&output, revision, phase, code);
+            settings.ended(&output, revision, phase, message.as_deref(), code);
         }
         self.emit(protocol::Event::Transaction {
             output,
