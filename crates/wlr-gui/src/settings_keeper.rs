@@ -319,8 +319,11 @@ fn keep(file: &SettingsFile, shared: &Shared, news: &dyn Fn(News)) -> Result<(),
             return if pending.is_empty() {
                 Ok(())
             } else {
+                // The wake-up that says goodbye may still be on its way: it must
+                // not end this last wait.
+                let quiet = Waker::new().map_err(UpdateError::Io)?;
                 let file = file.within(FAREWELL);
-                file.update(&last_good, &pending, &shared.waker).map(drop)
+                file.update(&last_good, &pending, &quiet).map(drop)
             };
         }
         if !pending.is_empty() {
@@ -466,6 +469,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         fs::write(&path, text.replace("500", "120")).unwrap();
         seen(&news, |seen, _| seen.trouble.is_none());
+    }
+
+    /// The service is at the file for a moment while the window closes.
+    #[test]
+    fn a_change_right_before_the_close_is_written() {
+        let dir = TempDir::new();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# mine\n").unwrap();
+        for round in 0..40 {
+            let wanted = if round % 2 == 0 {
+                Theme::Dark
+            } else {
+                Theme::Light
+            };
+            let (keeper, news) = start(&path);
+            seen(&news, |_, _| true);
+            let turn = fs::File::open(dir.path()).unwrap();
+            rustix::fs::flock(&turn, rustix::fs::FlockOperation::LockExclusive).unwrap();
+            let service = std::thread::spawn(move || {
+                Waker::new().unwrap().wait(Duration::from_millis(30));
+                drop(turn);
+            });
+            keeper.change(theme(wanted));
+            keeper.close().expect("there was time enough");
+            service.join().unwrap();
+            assert!(shows(&Seen::now(&path), wanted), "round {round}");
+        }
     }
 
     /// The service is stopped in the middle of its turn at the file.

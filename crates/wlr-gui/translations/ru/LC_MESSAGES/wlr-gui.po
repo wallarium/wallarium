@@ -2193,9 +2193,6 @@ msgstr "Другая программа сохраняет его снова и 
 msgid "The settings are not written yet. The window keeps trying."
 msgstr "Настройки ещё не записаны. Окно продолжает пробовать."
 
-msgid "The last change of the settings was not written: the file was busy. Make it again."
-msgstr "Последняя правка настроек не записалась: файл был занят. Сделайте её ещё раз."
-
 msgid "The wallpaper service did not accept the change: a setting does not fit."
 msgstr "Служба обоев не приняла изменение: одна из настроек не подходит."
 
@@ -2210,3 +2207,6 @@ msgstr "Каждую ошибку объясняет команда «wallarium 
 
 msgid "Change the settings in the file itself."
 msgstr "Измените настройки в самом файле."
+
+msgid "The last change of the settings was not written. Make it again."
+msgstr "Последняя правка настроек не записалась. Сделайте её ещё раз."

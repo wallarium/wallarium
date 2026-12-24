@@ -45,7 +45,7 @@ pub use machine::{Absent, Base, Library, Machine, Project};
 pub use monitor::{Effective, EffectiveMonitor, Monitor, Source, unmatched_hint};
 pub use names::{FolderName, MonitorName, OneMonitor, Shown, UserPath, WallpaperName};
 pub use problem::{Expected, Place, Problem, ProblemKind, Severity};
-pub use read::{MAX_BYTES, Reading, place_of, read};
+pub use read::{MAX_BYTES, Reading, read};
 pub use request::{Refusal, RefusalKind, Wanted, read_change};
 pub use resolve::{Planned, Remark, RemarkKind, Resolved, resolve};
 pub use settings::{
