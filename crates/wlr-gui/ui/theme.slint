@@ -124,14 +124,14 @@ export global Labels {
     }
 
     public pure function stage(stage: int) -> string {
-        if stage == 0 { return @tr("Stopped"); }
+        if stage == 0 { return @tr("Off"); }
         if stage == 1 { return @tr("Waiting for monitor"); }
         if stage == 2 { return @tr("Reading project"); }
         if stage == 3 { return @tr("Preparing"); }
         if stage == 4 { return @tr("Ready to show"); }
         if stage == 5 { return @tr("Activating"); }
         if stage == 6 { return @tr("Running"); }
-        if stage == 7 { return @tr("Stopping"); }
+        if stage == 7 { return @tr("Turning off"); }
         if stage == 8 { return @tr("Failed"); }
         return @tr("Recovery needed");
     }

@@ -3,6 +3,7 @@
 //! The tray process has no UI toolkit: its strings live here in one table
 //! ([`Text`]) and go through [`tr!`](crate::tr) with the window's catalogue.
 
+pub mod leave;
 pub mod menu;
 pub mod repeat;
 
@@ -63,7 +64,7 @@ pub struct Summary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Open the picker on the catalog.
-    OpenPicker,
+    Choose,
     /// Open the picker on the settings page.
     OpenSettings,
     /// `pause` every output.
@@ -76,7 +77,7 @@ pub enum Action {
     StartStopped,
     /// `stop` every assignment.
     Stop,
-    /// Remove the tray icon.
+    /// Leave: the wallpapers, the service, the window and the tray ([`leave`]).
     Quit,
 }
 
@@ -84,26 +85,14 @@ impl Action {
     /// Menu label.
     pub fn label(self) -> &'static str {
         match self {
-            Self::OpenPicker => Text::OpenPicker.get(),
+            Self::Choose => Text::Choose.get(),
             Self::OpenSettings => Text::Settings.get(),
             Self::Pause => Text::Pause.get(),
             Self::Resume => Text::Resume.get(),
-            Self::Start => Text::Start.get(),
-            Self::StartStopped => Text::StartStopped.get(),
-            Self::Stop => Text::Stop.get(),
+            Self::Start => Text::TurnOn.get(),
+            Self::StartStopped => Text::TurnOnOthers.get(),
+            Self::Stop => Text::TurnOff.get(),
             Self::Quit => Text::Quit.get(),
-        }
-    }
-
-    /// Freedesktop icon name.
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::OpenPicker => "preferences-desktop-wallpaper",
-            Self::OpenSettings => "preferences-system",
-            Self::Pause => "media-playback-pause",
-            Self::Resume | Self::Start | Self::StartStopped => "media-playback-start",
-            Self::Stop => "media-playback-stop",
-            Self::Quit => "application-exit",
         }
     }
 }
@@ -113,8 +102,8 @@ impl Action {
 pub enum MenuEntry {
     /// A clickable item.
     Action(Action),
-    /// An inactive line that explains why there is nothing to control.
-    Note(&'static str),
+    /// An inactive line: what happens, or what is wrong and what to do.
+    Note(Text),
     /// A separator.
     Separator,
 }
@@ -256,32 +245,30 @@ impl Summary {
     }
 
     /// The menu for this state: what can be done with the wallpapers now
-    /// (pause or resume, stop, start what is stopped), or why nothing can.
+    /// (pause or resume, turn off, turn on what is off), or why nothing can.
     pub fn menu(&self) -> Vec<MenuEntry> {
         let mut menu = vec![
-            MenuEntry::Action(Action::OpenPicker),
+            MenuEntry::Action(Action::Choose),
             MenuEntry::Action(Action::OpenSettings),
             MenuEntry::Separator,
         ];
         let activity = &self.activity;
+        if self.mood == Mood::Error {
+            menu.push(MenuEntry::Note(Text::FailedNote));
+        }
         if !self.reconfiguring.is_empty() {
-            menu.push(MenuEntry::Note(Text::ReconfiguringNote.get()));
+            menu.push(MenuEntry::Note(Text::ReconfiguringNote));
         }
         if !self.restarts_itself.is_empty() {
-            menu.push(MenuEntry::Note(Text::RestartDueNote.get()));
+            menu.push(MenuEntry::Note(Text::RestartDueNote));
         }
-        if let Some(trouble) = &self.file_trouble {
-            let note = if trouble.earlier_text_acts() {
-                Text::EarlierSettingsNote
-            } else {
-                Text::EarlierWallpapersNote
-            };
-            menu.push(MenuEntry::Note(note.get()));
+        if self.file_trouble.is_some() {
+            menu.push(MenuEntry::Note(Text::SettingsFileNote));
         }
         if let Mood::Offline(offline) = self.mood {
-            menu.push(MenuEntry::Note(Text::of_offline(offline).get()));
+            menu.push(MenuEntry::Note(Text::of_offline(offline)));
         } else if activity.assigned == 0 {
-            menu.push(MenuEntry::Note(Text::NoWallpaper.get()));
+            menu.push(MenuEntry::Note(Text::NoWallpaper));
         } else {
             if activity.can_pause() {
                 menu.push(MenuEntry::Action(if activity.all_paused {
@@ -301,8 +288,6 @@ impl Summary {
                 }));
             }
         }
-        menu.push(MenuEntry::Separator);
-        menu.push(MenuEntry::Action(Action::Quit));
         menu
     }
 }
@@ -315,14 +300,15 @@ pub enum Text {
     OtherVersion,
     NoAddress,
     Title,
-    OpenPicker,
+    Choose,
     Settings,
     Pause,
     Resume,
-    Start,
-    StartStopped,
-    Stop,
+    TurnOn,
+    TurnOnOthers,
+    TurnOff,
     Quit,
+    CloseOnly,
     Offline,
     NoWallpaper,
     Stopped,
@@ -330,10 +316,12 @@ pub enum Text {
     Restarting,
     Paused,
     Failed,
+    FailedNote,
     ReconfiguringNote,
     RestartDueNote,
-    EarlierSettingsNote,
-    EarlierWallpapersNote,
+    SettingsFileNote,
+    Leaving,
+    NotLeft,
 }
 
 impl Text {
@@ -351,39 +339,50 @@ impl Text {
     pub fn get(self) -> &'static str {
         match self {
             Self::Title => tr!("Wallarium"),
-            Self::OpenPicker => tr!("Open the wallpaper picker"),
+            Self::Choose => tr!("Choose wallpaper"),
             Self::Settings => tr!("Settings"),
-            Self::Pause => tr!("Pause"),
-            Self::Resume => tr!("Resume"),
-            Self::Start => tr!("Start wallpapers"),
-            Self::StartStopped => tr!("Start stopped wallpapers"),
-            Self::Stop => tr!("Stop wallpapers"),
-            Self::Quit => tr!("Remove the tray icon"),
-            Self::Offline => tr!("Wallpaper service not running"),
-            Self::Lost => tr!("No connection to the wallpaper service"),
-            Self::OtherVersion => {
-                tr!(
-                    "The app and wallpaper service versions do not match. Restart the app after updating."
-                )
-            }
-            Self::NoAddress => tr!("Cannot determine the address of the wallpaper service."),
+            Self::Pause => tr!("Pause wallpapers"),
+            Self::Resume => tr!("Resume wallpapers"),
+            Self::TurnOn => tr!("Turn wallpapers on"),
+            Self::TurnOnOthers => tr!("Turn the others on"),
+            Self::TurnOff => tr!("Turn wallpapers off"),
+            Self::Quit => tr!("Quit"),
+            Self::CloseOnly => tr!("Close the window and this icon"),
+            Self::Offline => tr!("The wallpaper service is not running"),
+            Self::Lost => tr!("No connection to the service, reconnecting…"),
+            Self::OtherVersion => tr!("Wallarium was updated: log out and back in"),
+            Self::NoAddress => tr!("Wallpaper service not found, see the window"),
             Self::NoWallpaper => tr!("No wallpaper chosen"),
-            Self::Stopped => tr!("Wallpapers stopped"),
+            Self::Stopped => tr!("Wallpapers are off"),
             Self::Starting => tr!("Wallpapers starting"),
             Self::Restarting => tr!("Wallpapers restarting"),
             Self::Paused => tr!("Paused"),
             Self::Failed => tr!("Wallpaper display failed"),
-            Self::ReconfiguringNote => tr!("Restarting… the screens blanked for a moment"),
-            Self::RestartDueNote => {
-                tr!("The wallpaper stopped with an error and starts again by itself")
+            Self::FailedNote => tr!("A wallpaper failed, see the window"),
+            Self::ReconfiguringNote => {
+                tr!("Restarting wallpapers, the screen may blink")
             }
-            Self::EarlierSettingsNote => {
-                tr!("The settings file is not in use; the earlier settings are")
+            Self::RestartDueNote => tr!("A wallpaper failed and will restart by itself"),
+            Self::SettingsFileNote => {
+                tr!("The settings file is not in use, see the window")
             }
-            Self::EarlierWallpapersNote => {
-                tr!("The settings file is not in use; the earlier wallpapers stay")
-            }
+            Self::Leaving => tr!("Quitting…"),
+            Self::NotLeft => tr!("Could not quit, try again"),
         }
+    }
+
+    /// Whether a note says that something is wrong.
+    pub fn is_trouble(self) -> bool {
+        matches!(
+            self,
+            Self::Lost
+                | Self::OtherVersion
+                | Self::NoAddress
+                | Self::FailedNote
+                | Self::RestartDueNote
+                | Self::SettingsFileNote
+                | Self::NotLeft
+        )
     }
 }
 
@@ -399,18 +398,39 @@ mod tests {
     fn another_protocol_version_is_not_called_not_running() {
         let summary = Summary::offline_of(Offline::OtherVersion);
         let tip = summary.description();
-        assert!(tip.contains("versions do not match"), "{tip}");
+        assert!(tip.contains("was updated"), "{tip}");
         assert!(!tip.contains("not running"), "{tip}");
         let plain = Summary::offline_of(Offline::NotRunning);
         assert!(plain.description().contains("not running"));
         // A busy service runs.
         let lost = Summary::offline_of(Offline::Lost).description();
-        assert_eq!(lost, "No connection to the wallpaper service");
+        assert!(lost.starts_with("No connection"));
         let unknown = Summary::offline_of(Offline::NoAddress).description();
-        assert!(
-            unknown.contains("Cannot determine the address"),
-            "{unknown}"
-        );
+        assert!(unknown.contains("not found"), "{unknown}");
+    }
+
+    /// DankMaterialShell cuts a line of the menu at about fifty letters.
+    #[test]
+    fn a_note_fits_into_the_menu() {
+        use crate::i18n::{Language, translate_in};
+        for note in [
+            Text::Lost,
+            Text::OtherVersion,
+            Text::NoAddress,
+            Text::Offline,
+            Text::NoWallpaper,
+            Text::FailedNote,
+            Text::ReconfiguringNote,
+            Text::RestartDueNote,
+            Text::SettingsFileNote,
+            Text::Leaving,
+            Text::NotLeft,
+        ] {
+            for language in Language::ALL {
+                let text = translate_in(language, note.get());
+                assert!(text.chars().count() <= 48, "{text}");
+            }
+        }
     }
 
     fn output(name: &str, stage: Stage, manual: bool, assigned: bool) -> OutputStatus {
@@ -452,7 +472,7 @@ mod tests {
             .into_iter()
             .filter_map(|entry| match entry {
                 MenuEntry::Action(action) => Some(action.label()),
-                MenuEntry::Note(note) => Some(note),
+                MenuEntry::Note(note) => Some(note.get()),
                 MenuEntry::Separator => None,
             })
             .collect()
@@ -565,7 +585,7 @@ mod tests {
         let failed = Summary::of(&status(vec![stopped.clone()]));
         assert_eq!(failed.mood, Mood::Error);
         assert!(
-            actions(&failed).contains(&Text::Start.get()),
+            actions(&failed).contains(&Text::TurnOn.get()),
             "it can be tried again"
         );
         let mut unplugged = stopped.clone();
@@ -613,49 +633,40 @@ mod tests {
         assert_eq!(only_waiting.description(), "Waiting for monitor: HDMI-A-1");
         assert_eq!(
             actions(&only_waiting)[2..],
-            [Text::Stop.get(), Text::Quit.get()],
+            [Text::TurnOff.get()],
             "nothing on screen to pause, but the assignment can be ended"
         );
     }
 
     #[test]
     fn the_menu_follows_the_state() {
-        let head = [Text::OpenPicker.get(), Text::Settings.get()];
+        let head = [Text::Choose.get(), Text::Settings.get()];
         let menu = |summary: &Summary| actions(summary)[2..].to_vec();
         assert_eq!(actions(&Summary::offline())[..2], head);
-        assert_eq!(
-            menu(&Summary::offline()),
-            [Text::Offline.get(), Text::Quit.get()]
-        );
+        assert_eq!(menu(&Summary::offline()), [Text::Offline.get()]);
         assert!(
             Summary::offline()
                 .menu()
-                .contains(&MenuEntry::Note(Text::Offline.get())),
+                .contains(&MenuEntry::Note(Text::Offline)),
             "offline is an inactive note, not a disabled action"
         );
 
         let none = Summary::of(&status(vec![output("A", Stage::Stopped, false, false)]));
-        assert_eq!(menu(&none), [Text::NoWallpaper.get(), Text::Quit.get()]);
+        assert_eq!(menu(&none), [Text::NoWallpaper.get()]);
 
         let running = Summary::of(&status(vec![output("A", Stage::Active, false, true)]));
-        assert_eq!(
-            menu(&running),
-            [Text::Pause.get(), Text::Stop.get(), Text::Quit.get()]
-        );
+        assert_eq!(menu(&running), [Text::Pause.get(), Text::TurnOff.get()]);
 
         let paused = Summary::of(&status(vec![output("A", Stage::Active, true, true)]));
-        assert_eq!(
-            menu(&paused),
-            [Text::Resume.get(), Text::Stop.get(), Text::Quit.get()]
-        );
+        assert_eq!(menu(&paused), [Text::Resume.get(), Text::TurnOff.get()]);
 
-        // After "Stop wallpapers" the tray offers to start them again.
+        // What is turned off can be turned on again.
         let stopped = Summary::of(&status(vec![
             output("A", Stage::Stopped, false, true),
             output("B", Stage::Stopped, false, true),
         ]));
         assert_eq!(stopped.description(), Text::Stopped.get());
-        assert_eq!(menu(&stopped), [Text::Start.get(), Text::Quit.get()]);
+        assert_eq!(menu(&stopped), [Text::TurnOn.get()]);
 
         let mixed = Summary::of(&status(vec![
             output("A", Stage::Active, false, true),
@@ -665,9 +676,8 @@ mod tests {
             menu(&mixed),
             [
                 Text::Pause.get(),
-                Text::Stop.get(),
-                Text::StartStopped.get(),
-                Text::Quit.get()
+                Text::TurnOff.get(),
+                Text::TurnOnOthers.get()
             ]
         );
     }
@@ -689,16 +699,15 @@ mod tests {
             summary.description()
         );
         let menu = summary.menu();
-        assert!(menu.contains(&MenuEntry::Note(Text::ReconfiguringNote.get())));
+        assert!(menu.contains(&MenuEntry::Note(Text::ReconfiguringNote)));
         assert_eq!(
             actions(&summary),
             [
-                Text::OpenPicker.get(),
+                Text::Choose.get(),
                 Text::Settings.get(),
                 Text::ReconfiguringNote.get(),
                 Text::Pause.get(),
-                Text::Stop.get(),
-                Text::Quit.get()
+                Text::TurnOff.get()
             ]
         );
         st.outputs[0].transition = None;
@@ -723,12 +732,12 @@ mod tests {
         assert!(
             alone
                 .menu()
-                .contains(&MenuEntry::Note(Text::RestartDueNote.get()))
+                .contains(&MenuEntry::Note(Text::RestartDueNote))
         );
         assert!(
             !alone
                 .menu()
-                .contains(&MenuEntry::Note(Text::ReconfiguringNote.get()))
+                .contains(&MenuEntry::Note(Text::ReconfiguringNote))
         );
 
         let shown = output("DP-2", Stage::Active, false, true);
@@ -771,15 +780,8 @@ mod tests {
             broken.description(),
             "Running: 1 / 1\nThere is a mistake in the settings file: line 2"
         );
-        let note = MenuEntry::Note(Text::EarlierSettingsNote.get());
+        let note = MenuEntry::Note(Text::SettingsFileNote);
         assert!(broken.menu().contains(&note));
         assert!(!fine.menu().contains(&note));
-
-        // No earlier text was found: no settings are promised.
-        let config = shown.config.as_mut().expect("it");
-        config.earlier_text.as_mut().expect("it").saved_at = None;
-        let without = Summary::of(&shown).menu();
-        assert!(!without.contains(&note));
-        assert!(without.contains(&MenuEntry::Note(Text::EarlierWallpapersNote.get())));
     }
 }

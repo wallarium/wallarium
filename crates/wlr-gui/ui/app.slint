@@ -105,7 +105,7 @@ global ToastText {
     public pure function title(code: int, arg: string) -> string {
         if code == 1 { return @tr("Wallpaper applied: {}", arg); }
         if code == 3 { return @tr("Wallpaper removed from {}", arg); }
-        if code == 4 { return @tr("Wallpapers stopped"); }
+        if code == 4 { return @tr("Wallpapers are off"); }
         if code == 5 { return @tr("Paused"); }
         if code == 6 { return @tr("Playback resumed"); }
         if code == 7 { return @tr("Wallpapers started"); }

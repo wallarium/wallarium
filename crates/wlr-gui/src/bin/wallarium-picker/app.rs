@@ -2457,7 +2457,9 @@ impl App {
                     b.set_verdicts_pending(0);
                     b.set_settings_busy(false);
                     if entered_offline {
-                        window.global::<ServiceBackend>().invoke_offline();
+                        window
+                            .global::<ServiceBackend>()
+                            .invoke_offline(self.was_online);
                     }
                 }
                 if was {

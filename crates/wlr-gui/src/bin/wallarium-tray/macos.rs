@@ -28,7 +28,7 @@
 //! Differences from Linux, on purpose:
 //!
 //! - A click on the item opens the menu (the macOS convention for menu-bar
-//!   items); "Open the wallpaper picker" is its first line. Linux opens the
+//!   items); "Choose wallpaper" is its first line. Linux opens the
 //!   picker on a left click.
 //! - The icon is an SF Symbol per state, not the application icon with a
 //!   badge (see [`crate::menu_bar::Icon`]); no spinner animation while the
@@ -41,9 +41,8 @@
 //! Things to check first on real hardware are marked like this one: the item
 //! appears without a Dock icon, the menu opens and its actions reach the
 //! manager, the icon changes with the state while the menu is open, the
-//! service items follow `launchctl` (the confirming submenu opens, a stop
-//! takes the wallpapers down, a start brings the link back), and "Remove the
-//! tray icon" ends the process with exit code 0.
+//! start of the service brings the link back, and "Quit" stops the service
+//! (`launchctl bootout`), closes the window and ends the process with exit code 0.
 
 use std::{
     cell::RefCell,
@@ -68,13 +67,14 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSString, ns_string};
 use wlr_gui::{
+    instance,
     link::{LinkEvent, ManagerLink},
     service::{
         self, Action as ServiceAction, Outcome, Service, ServiceCapability, ServiceError,
         ServiceView,
     },
     tray::{
-        Action as TrayAction, Summary, Text,
+        Action as TrayAction, Summary, Text, leave,
         menu::{self, Click, Effect, Line},
     },
 };
@@ -90,7 +90,7 @@ Shows an item for the live wallpapers in the macOS menu bar.
                  then $TMPDIR/wallarium/manager.sock)
   WLR_GUI_BIN     path of wallarium-picker (default: next to this binary)
 
-Exit codes: 0 quit from the menu, 1 any error.
+Exit codes: 0 “Quit” in the menu, 1 any error.
 ";
 
 /// The shortest gap between two service queries on menu opening, as on Linux.
@@ -139,7 +139,9 @@ pub fn run() -> anyhow::Result<ExitCode> {
         anyhow::bail!("NSApplication refused the Accessory activation policy");
     }
 
+    leave::returned(instance::dir().as_deref());
     let service = match service::capability() {
+        ServiceCapability::Available(_) if service::manager_is_named(socket.as_deref()) => None,
         ServiceCapability::Available(service) => Some(service),
         ServiceCapability::Unavailable { reason, .. } => {
             eprintln!("wallarium-tray: service control unavailable: {reason}");
@@ -167,8 +169,8 @@ pub fn run() -> anyhow::Result<ExitCode> {
         .spawn(move || control(&rx, &tx, &link, service.as_ref()))
         .context("starting the tray controller thread")?;
 
-    // Returns after `stop_app`, which the controller asks for on "Remove the
-    // tray icon". [not verified on a Mac]
+    // Returns after `stop_app`, which the controller asks for on "Quit".
+    // [not verified on a Mac]
     app.run();
 
     // Takes the item down on the main thread before the controller is joined
@@ -182,8 +184,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
 
 /// The controller loop: the manager link, the menu actions and the service,
 /// as in `linux.rs`. Every change goes to the main thread as one
-/// [`MenuBarView`]. Ends on "Remove the tray icon" by stopping the
-/// application.
+/// [`MenuBarView`]. Ends on "Quit" by stopping the application.
 fn control(
     rx: &Receiver<Message>,
     tx: &Sender<Message>,
@@ -219,16 +220,26 @@ fn control(
                 }
                 _ => continue,
             },
-            Message::Menu(action) => {
-                match menu::effect(action) {
-                    Effect::OpenPicker(page) => open_gui(page),
-                    Effect::Manager(request) => {
-                        link.send(request);
-                    }
-                    Effect::Quit => break,
+            Message::Menu(action) => match menu::effect(action) {
+                Effect::OpenPicker(page) => {
+                    open_gui(page);
+                    continue;
                 }
-                continue;
-            }
+                Effect::Manager(request) => {
+                    link.send(request);
+                    continue;
+                }
+                Effect::Quit => {
+                    let (Some(service), Some(state)) = (service, &mut view) else {
+                        leave::finish(instance::dir().as_deref());
+                        break;
+                    };
+                    if state.busy.is_some() || !stop_service(service, tx) {
+                        continue;
+                    }
+                    state.begin(ServiceAction::Stop);
+                }
+            },
             Message::MenuOpened => {
                 let (Some(service), Some(state)) = (service, &mut view) else {
                     continue;
@@ -254,8 +265,14 @@ fn control(
             }
             Message::ServiceDone(action, result) => {
                 let Some(state) = &mut view else { continue };
-                if let Some(error) = state.finish(action, result) {
-                    eprintln!("wallarium-tray: {error}");
+                match state.finish(action, result) {
+                    // The tray stops the service only to leave.
+                    None if action == ServiceAction::Stop => {
+                        leave::finish(instance::dir().as_deref());
+                        break;
+                    }
+                    None => {}
+                    Some(error) => eprintln!("wallarium-tray: {error}"),
                 }
             }
         }
@@ -276,6 +293,20 @@ fn run_service(service: &Service, action: ServiceAction, tx: &Sender<Message>) -
     let tx = tx.clone();
     match service.spawn(action, move |result| {
         let _ = tx.send(Message::ServiceDone(action, result));
+    }) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("wallarium-tray: {error}");
+            false
+        }
+    }
+}
+
+/// [`leave::stop`]; the result comes back as a message.
+fn stop_service(service: &Service, tx: &Sender<Message>) -> bool {
+    let tx = tx.clone();
+    match leave::stop(service, move |result| {
+        let _ = tx.send(Message::ServiceDone(ServiceAction::Stop, result));
     }) {
         Ok(()) => true,
         Err(error) => {
@@ -446,8 +477,7 @@ impl MenuBarItem {
     }
 
     /// Replaces the menu lines with those of `view`. The action of a line is
-    /// looked up by its tag (the index) when it is clicked; the confirming
-    /// item of a submenu carries the tag of its line.
+    /// looked up by its tag (the index) when it is clicked.
     fn fill_menu(&self, view: &MenuBarView) {
         let mtm = self.mtm;
         self.menu.removeAllItems();
@@ -458,29 +488,12 @@ impl MenuBarItem {
             let item = match *line {
                 Line::Separator => NSMenuItem::separatorItem(mtm),
                 Line::Note(text) => {
-                    let item = menu_item(mtm, text, None);
+                    let item = menu_item(mtm, text.get(), None);
                     item.setEnabled(false);
                     item
                 }
                 Line::Item { label, enabled, .. } => {
                     let item = self.action_item(label, tag);
-                    item.setEnabled(enabled);
-                    item
-                }
-                Line::Confirm {
-                    label,
-                    enabled,
-                    confirm,
-                    ..
-                } => {
-                    let item = menu_item(mtm, label, None);
-                    let submenu =
-                        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(label));
-                    submenu.setAutoenablesItems(false);
-                    submenu.addItem(&self.action_item(confirm, tag));
-                    // The item retains its submenu; removeAllItems drops our
-                    // menu's references to both (AppKit may hold its own).
-                    item.setSubmenu(Some(&submenu));
                     item.setEnabled(enabled);
                     item
                 }

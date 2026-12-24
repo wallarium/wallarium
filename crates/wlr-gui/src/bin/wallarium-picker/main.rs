@@ -30,7 +30,8 @@ use wlr_gui::{
     catalog::library,
     headless::{self, Monitors},
     instance::{self, AcquireError, Instance, Launch},
-    paths, settings_keeper,
+    paths, service, settings_keeper,
+    tray::leave,
 };
 
 slint::include_modules!();
@@ -169,13 +170,16 @@ fn main() -> anyhow::Result<()> {
             }
         };
 
-    let instance_dir = std::env::var_os("WLR_GUI_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .or_else(instance::runtime_dir);
-    let primary = match instance_dir {
+    let named = service::manager_is_named(socket.as_deref());
+    let primary = match instance::dir() {
         Some(dir) => match instance::acquire(&dir, &launch) {
             Ok(Instance::Forwarded) => return Ok(()),
-            Ok(Instance::Primary(primary)) => Some(primary),
+            Ok(Instance::Primary(primary)) => {
+                if !named {
+                    leave::bring_back(&dir);
+                }
+                Some(primary)
+            }
             Err(AcquireError::Unavailable(error)) => {
                 eprintln!("wallarium-picker: single-instance check skipped: {error}");
                 None
@@ -213,11 +217,21 @@ fn main() -> anyhow::Result<()> {
             demo,
         },
     )?;
-    service_ui::install(&window);
+    service_ui::install(&window, !named);
     #[cfg(target_os = "linux")]
     plasma_ui::install(&window);
     if let Some(primary) = primary {
-        primary.serve(|launch| app::post(move |app| app.launch(launch)))?;
+        #[cfg(unix)]
+        primary.serve(|message| match message {
+            instance::Message::Launch(launch) => app::post(move |app| app.launch(launch)),
+            instance::Message::Quit => app::post(|app| {
+                app.shutdown();
+                end_after(EXIT_DEADLINE);
+                if let Err(error) = slint::quit_event_loop() {
+                    eprintln!("wallarium-picker: closing the window: {error}");
+                }
+            }),
+        })?;
     }
     if focus_search {
         window.invoke_focus_search();

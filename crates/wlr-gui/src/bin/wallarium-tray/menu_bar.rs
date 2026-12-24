@@ -8,15 +8,14 @@ use wlr_gui::{
     service::ServiceView,
     tray::{
         Mood, Summary, Text,
-        menu::{Click, Menu},
+        menu::{self, Click, Menu},
     },
 };
 
 /// One state of the menu-bar item: menu lines, tooltip and icon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuBarView {
-    /// The menu lines in order; the `NSMenuItem` tag of a line (and of the
-    /// confirming item in its submenu) is its index.
+    /// The menu lines in order; the `NSMenuItem` tag of a line is its index.
     pub menu: Menu,
     /// The tooltip of the status-bar button.
     pub tooltip: String,
@@ -47,7 +46,7 @@ impl MenuBarView {
             Menu::of(summary, service),
             summary.mood,
             summary.is_restarting(),
-            &summary.description(),
+            &menu::description(summary, service),
         )
     }
 
@@ -61,8 +60,7 @@ impl MenuBarView {
     }
 
     /// What the clicked item with `tag` does; `None` for a note, a separator,
-    /// a disabled line or a tag that is not in this menu. A confirming line
-    /// answers for the item in its submenu, which carries the same tag.
+    /// a disabled line or a tag that is not in this menu.
     pub fn action(&self, tag: isize) -> Option<Click> {
         let index = usize::try_from(tag).ok()?;
         self.menu.click(index)

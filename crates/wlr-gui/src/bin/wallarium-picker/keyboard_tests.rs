@@ -39,7 +39,7 @@ use wlr_gui::{
     link::REQUIRED_CAPABILITIES,
 };
 
-use crate::{AppWindow, Backend, app};
+use crate::{AppWindow, Backend, ServiceBackend, app};
 
 const CHILD: &str = "WLR_GUI_KEYBOARD_TEST_DIR";
 const LIMIT: Duration = Duration::from_secs(20);
@@ -784,6 +784,36 @@ fn a_settings_file_that_does_not_act_is_said_until_it_is_corrected() {
                     && backend.get_file_trouble_title().is_empty()
                     && !backend.get_settings_locked()
             });
+        },
+    );
+}
+
+/// The window starts a service that is off only when it opens. Told that the link had
+/// a manager before, it leaves alone a service that was turned off since.
+#[test]
+fn a_service_that_goes_while_the_window_is_open_is_not_one_that_was_off() {
+    alone(
+        "a_service_that_goes_while_the_window_is_open_is_not_one_that_was_off",
+        |desk| {
+            let told = Rc::new(Cell::new(None));
+            let hears = Rc::clone(&told);
+            let service = desk.window.global::<ServiceBackend>();
+            service.on_offline(move |was_online| hears.set(Some(was_online)));
+            let socket = PathBuf::from(std::env::var_os(CHILD).expect("the directory"));
+            std::fs::remove_file(socket.join("manager.sock")).expect("the socket");
+            for stream in desk
+                .manager
+                .lock()
+                .expect("the manager")
+                .subscribers
+                .drain(..)
+            {
+                stream
+                    .shutdown(std::net::Shutdown::Both)
+                    .expect("the connection");
+            }
+            desk.wait("the window is offline", |_| told.get().is_some());
+            assert_eq!(told.get(), Some(true));
         },
     );
 }

@@ -141,11 +141,6 @@ impl FileTrouble {
         self.fault != Fault::ReadOnly
     }
 
-    /// Whether the settings of before are in force, and not only the wallpapers.
-    pub fn earlier_text_acts(&self) -> bool {
-        self.acting == Some(Acting::Earlier)
-    }
-
     /// The file.
     pub fn path(&self) -> &Path {
         &self.path

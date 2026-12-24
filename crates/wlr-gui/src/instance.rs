@@ -86,6 +86,25 @@ pub struct Launch {
     pub activation_token: Option<String>,
 }
 
+/// What one process tells the running window.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Message {
+    /// Do what a second launch was asked for.
+    Launch(Launch),
+    /// Close: the user leaves Wallarium.
+    Quit,
+}
+
+/// Where the window's lock and socket are: `$WLR_GUI_RUNTIME_DIR`, else
+/// [`runtime_dir`].
+pub fn dir() -> Option<PathBuf> {
+    std::env::var_os("WLR_GUI_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(runtime_dir)
+}
+
 /// The private runtime directory shared with the manager link.
 pub fn runtime_dir() -> Option<PathBuf> {
     std::env::var_os(wlr_control::discovery::RUNTIME_DIR_ENV)
@@ -114,7 +133,7 @@ pub enum AcquireError {
 }
 
 #[cfg(unix)]
-pub use unix::{Primary, acquire};
+pub use unix::{Primary, acquire, close};
 
 #[cfg(unix)]
 mod unix {
@@ -132,10 +151,15 @@ mod unix {
 
     use rustix::fs::{FlockOperation, flock};
 
-    use super::{AcquireError, Instance, LOCK_FILE, Launch, MAX_MESSAGE_BYTES, SOCKET_FILE};
+    use super::{
+        AcquireError, Instance, LOCK_FILE, Launch, MAX_MESSAGE_BYTES, Message, SOCKET_FILE,
+    };
 
     /// How long a second launch waits for the first one to start listening.
     const FORWARD_WAIT: Duration = Duration::from_secs(3);
+
+    /// How long a window may take to close: its own deadline is a second.
+    const CLOSE_WAIT: Duration = Duration::from_secs(3);
 
     /// The first instance: holds the lock for its lifetime.
     #[derive(Debug)]
@@ -145,21 +169,27 @@ mod unix {
     }
 
     impl Primary {
-        /// Serves activation requests on a background thread, calling
-        /// `on_launch` for each valid request from this user.
+        /// Serves requests on a background thread, calling `on_message` for
+        /// each valid one from this user.
         ///
         /// # Errors
         ///
         /// If the thread cannot be spawned.
-        pub fn serve(self, on_launch: impl Fn(Launch) + Send + 'static) -> io::Result<()> {
+        pub fn serve(self, on_message: impl Fn(Message) + Send + 'static) -> io::Result<()> {
             let Self { _lock, listener } = self;
             thread::Builder::new()
                 .name("wlr-gui-instance".into())
                 .spawn(move || {
                     let _lock = _lock;
+                    // Whoever asked the window to quit waits for these to close, which
+                    // the end of this process does.
+                    let mut quitting = Vec::new();
                     for stream in listener.incoming().flatten() {
-                        if let Some(launch) = read_request(&stream) {
-                            on_launch(launch);
+                        if let Some(message) = read_request(&stream) {
+                            if message == Message::Quit {
+                                quitting.push(stream);
+                            }
+                            on_message(message);
                         }
                     }
                 })?;
@@ -172,7 +202,7 @@ mod unix {
         wlr_control::peer_uid(stream).is_ok_and(|uid| uid == rustix::process::geteuid().as_raw())
     }
 
-    fn read_request(stream: &UnixStream) -> Option<Launch> {
+    fn read_request(stream: &UnixStream) -> Option<Message> {
         if !same_user(stream) {
             return None;
         }
@@ -226,10 +256,42 @@ mod unix {
         }
     }
 
-    /// Sends `launch` as one JSON line to the primary, waiting for it to
-    /// start listening.
+    /// Closes the window of `dir`, if one is open, and waits until its process
+    /// has ended: that closes its end of the connection.
+    ///
+    /// # Errors
+    ///
+    /// The window cannot be told, or is still there after some seconds.
+    pub fn close(dir: &Path) -> io::Result<()> {
+        let lock = match OpenOptions::new().write(true).open(dir.join(LOCK_FILE)) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        let mut message = serde_json::to_vec(&Message::Quit).map_err(io::Error::other)?;
+        message.push(b'\n');
+        let mut window = send(&dir.join(SOCKET_FILE), &message)?;
+        window.set_read_timeout(Some(CLOSE_WAIT))?;
+        match window.read(&mut [0]) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the window is still open",
+            )),
+        }
+    }
+
+    /// Sends `launch` as one JSON line to the primary.
     fn forward(socket: &Path, launch: &Launch) -> io::Result<()> {
-        let mut message = serde_json::to_vec(launch).map_err(io::Error::other)?;
+        let encode =
+            |launch: Launch| serde_json::to_vec(&Message::Launch(launch)).map_err(io::Error::other);
+        let mut message = encode(launch.clone())?;
         // Reserve one byte for the newline.
         if message.len() as u64 >= MAX_MESSAGE_BYTES
             && let Some(token) = &launch.activation_token
@@ -238,11 +300,10 @@ mod unix {
                 "wallarium-picker: dropped {}-byte activation token because the launch request exceeds {MAX_MESSAGE_BYTES} bytes",
                 token.len()
             );
-            message = serde_json::to_vec(&Launch {
+            message = encode(Launch {
                 activation_token: None,
                 ..launch.clone()
-            })
-            .map_err(io::Error::other)?;
+            })?;
         }
         if message.len() as u64 >= MAX_MESSAGE_BYTES {
             return Err(io::Error::new(
@@ -251,6 +312,11 @@ mod unix {
             ));
         }
         message.push(b'\n');
+        send(socket, &message).map(drop)
+    }
+
+    /// Writes `message` to the primary, waiting for it to start listening.
+    fn send(socket: &Path, message: &[u8]) -> io::Result<UnixStream> {
         let deadline = Instant::now() + FORWARD_WAIT;
         loop {
             match UnixStream::connect(socket) {
@@ -262,7 +328,8 @@ mod unix {
                         ));
                     }
                     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-                    return stream.write_all(&message);
+                    stream.write_all(message)?;
+                    return Ok(stream);
                 }
                 Err(error) if Instant::now() >= deadline => return Err(error),
                 Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -323,6 +390,16 @@ pub fn acquire(_dir: &Path, _launch: &Launch) -> Result<Instance, AcquireError> 
     )))
 }
 
+/// Closes the window; none can be told on this platform.
+///
+/// # Errors
+///
+/// Never.
+#[cfg(not(unix))]
+pub fn close(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Why [`acquire`] refuses on this platform.
 #[cfg(not(unix))]
 pub const UNSUPPORTED_REASON: &str = "single-instance activation is implemented for Linux and macOS \
@@ -341,7 +418,10 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         primary
-            .serve(move |launch| tx.send(launch).expect("send"))
+            .serve(move |message| match message {
+                Message::Launch(launch) => tx.send(launch).expect("send"),
+                Message::Quit => panic!("nobody has quit"),
+            })
             .expect("serve");
         rx
     }
@@ -355,7 +435,10 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         primary
-            .serve(move |launch| tx.send(launch).expect("send"))
+            .serve(move |message| match message {
+                Message::Launch(launch) => tx.send(launch).expect("send"),
+                Message::Quit => panic!("nobody has quit"),
+            })
             .expect("serve");
         // Live report: `--select` and `--all-monitors` of a second launch were lost.
         let launch = Launch {
@@ -426,7 +509,8 @@ mod tests {
             ..Launch::default()
         };
         // Fill the entire message budget, including the newline, with no token.
-        let overhead = serde_json::to_vec(&launch).expect("json").len() + 1;
+        let message = Message::Launch(launch.clone());
+        let overhead = serde_json::to_vec(&message).expect("json").len() + 1;
         launch.select = Some("s".repeat(MAX_MESSAGE_BYTES as usize - overhead));
         launch.activation_token = Some("t".repeat(500));
         assert_forwards_without_token(launch);
@@ -434,16 +518,18 @@ mod tests {
 
     #[test]
     fn launch_wire_format_is_one_json_line() {
-        let wire = serde_json::to_string(&Launch {
+        let wire = serde_json::to_string(&Message::Launch(Launch {
             page: Page::Monitors,
             select: Some("Aurora".into()),
             ..Launch::default()
-        })
+        }))
         .expect("json");
         assert_eq!(
             wire,
-            r#"{"page":"monitors","select":"Aurora","all_monitors":false,"apply":false,"activation_token":null}"#
+            r#"{"launch":{"page":"monitors","select":"Aurora","all_monitors":false,"apply":false,"activation_token":null}}"#
         );
+        let quit = serde_json::to_string(&Message::Quit).expect("json");
+        assert_eq!(quit, r#""quit""#);
         // A newer picker can add fields to its activation message.
         let expanded: Launch = serde_json::from_str(
             r#"{"page":"settings","select":null,"all_monitors":false,"apply":false,"activation_token":null,"future":1}"#,

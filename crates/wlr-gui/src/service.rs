@@ -135,6 +135,13 @@ const UNIT_STOP: Duration = Duration::from_secs(30);
 /// What the tool may take on top of that.
 const ANSWER: Duration = Duration::from_secs(5);
 
+/// Whether the manager was named by a path: then it need not be the service of
+/// the installation file, and nothing may be started or stopped for it.
+pub fn manager_is_named(socket: Option<&Path>) -> bool {
+    socket.is_some()
+        || std::env::var_os(wlr_control::discovery::SOCKET_ENV).is_some_and(|path| !path.is_empty())
+}
+
 /// An action on the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -258,6 +265,12 @@ pub enum ServiceError {
         )
     )]
     NoDisplay {
+        /// The service name.
+        unit: String,
+    },
+    /// The unit has stopped, and yet the manager answers: another one runs.
+    #[error("{}", tr!("the wallpaper service still answers: it was not started as {}", unit))]
+    StillAnswers {
         /// The service name.
         unit: String,
     },
@@ -391,6 +404,8 @@ pub struct ServiceView {
     pub busy: Option<Action>,
     /// Last known unit state; `None` — not known.
     pub state: Option<UnitState>,
+    /// The last stop did not work: the service may still run.
+    pub stop_failed: bool,
 }
 
 impl ServiceView {
@@ -398,11 +413,6 @@ impl ServiceView {
     /// unit is not known to be running.
     pub fn can_start(&self, connected: bool) -> bool {
         self.busy.is_none() && !connected && !self.state.as_ref().is_some_and(UnitState::is_running)
-    }
-
-    /// "Turn the service off completely": while connected or known to be running.
-    pub fn can_stop(&self, connected: bool) -> bool {
-        self.busy.is_none() && (connected || self.state.as_ref().is_some_and(UnitState::is_running))
     }
 
     /// Whether an `is-active` query should run now (nothing else in flight).
@@ -423,6 +433,7 @@ impl ServiceView {
 
     /// Records the start of `action`.
     pub fn begin(&mut self, action: Action) {
+        self.stop_failed = false;
         self.busy = Some(action);
     }
 
@@ -453,6 +464,7 @@ impl ServiceView {
             (Action::Query, Ok(Outcome::Done)) => None,
             (_, Err(error)) => {
                 self.state = None;
+                self.stop_failed |= action == Action::Stop;
                 Some(error.to_string())
             }
         }
@@ -465,9 +477,6 @@ impl ServiceView {
 pub enum ServiceText {
     Start,
     Starting,
-    Stop,
-    Stopping,
-    StopConfirm,
 }
 
 impl ServiceText {
@@ -476,13 +485,6 @@ impl ServiceText {
         match self {
             Self::Start => tr!("Start the service"),
             Self::Starting => tr!("Starting the service…"),
-            Self::Stop => tr!("Turn the service off completely"),
-            Self::Stopping => tr!("Turning the service off…"),
-            Self::StopConfirm => {
-                tr!(
-                    "Yes, turn off: the wallpapers disappear until the wallpaper service starts again"
-                )
-            }
         }
     }
 }
@@ -494,30 +496,27 @@ mod tests {
     #[test]
     fn view_follows_facts_without_polling() {
         let mut view = ServiceView::default();
-        // Nothing known, manager offline: start offered, stop not.
+        // Nothing known, manager offline: start offered.
         assert!(view.can_start(false));
-        assert!(!view.can_stop(false));
         // Connected: the unit runs.
         view.connection(true);
         assert_eq!(view.state, Some(UnitState::Active));
         assert!(!view.can_start(true));
-        assert!(view.can_stop(true));
         // Lost connection: unknown again, both decided by the next query.
         view.connection(false);
         assert_eq!(view.state, None);
         // A stop in flight blocks everything.
         view.begin(Action::Stop);
-        assert!(!view.can_start(false) && !view.can_stop(true) && !view.may_query());
+        assert!(!view.can_start(false) && !view.may_query());
         assert_eq!(view.finish(Action::Stop, Ok(Outcome::Done)), None);
         assert_eq!(view.state, Some(UnitState::Inactive));
         // Losing the connection after our stop keeps "inactive".
         view.connection(false);
         assert_eq!(view.state, Some(UnitState::Inactive));
         assert!(view.can_start(false));
-        // is-active says it runs while the socket is not up yet: stop, not start.
+        // is-active says it runs while the socket is not up yet: no second start.
         view.finish(Action::Query, Ok(Outcome::State(UnitState::Activating)));
         assert!(!view.can_start(false));
-        assert!(view.can_stop(false));
         // launchd only launches: a service that ends at once must not look like
         // one that runs.
         view.begin(Action::Start);

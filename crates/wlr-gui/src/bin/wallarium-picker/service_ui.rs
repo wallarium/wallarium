@@ -19,8 +19,10 @@ use wlr_host_env::{InstallSource, ServiceStart};
 
 use crate::{AppWindow, ServiceBackend, app};
 
-/// Probes the capability once and wires the service callbacks.
-pub fn install(window: &AppWindow) {
+/// Probes the capability once and wires the service callbacks. With `start_service` a
+/// service that is off is started for the window that opens: whoever opens
+/// Wallarium wants it to run, also after “Quit” in the tray.
+pub fn install(window: &AppWindow, start_service: bool) {
     let ui = window.global::<ServiceBackend>();
     let weak = window.as_weak();
     ui.on_probe_tray_host(move || probe_tray_host(weak.clone()));
@@ -62,8 +64,12 @@ pub fn install(window: &AppWindow) {
     ui.on_stop(move || stop.run(Action::Stop));
     let query = controller.clone();
     ui.on_query(move || query.run(Action::Query));
-    ui.on_offline(move || {
+    ui.on_offline(move |was_online| {
         VIEW.with_borrow_mut(|view| view.connection(false));
+        // A service that goes while the window is open was turned off, or has failed.
+        if start_service && !was_online {
+            controller.start_if_off();
+        }
         if let Some(window) = controller.window.upgrade() {
             show(&window);
         }
@@ -100,6 +106,11 @@ fn probe_tray_host(window: Weak<AppWindow>) {
     }
 }
 
+/// Whether a service in this state is started for the window that opens.
+fn starts(state: &Outcome) -> bool {
+    *state == Outcome::State(UnitState::Inactive)
+}
+
 #[derive(Clone)]
 struct Controller {
     window: Weak<AppWindow>,
@@ -112,6 +123,20 @@ thread_local! {
 }
 
 impl Controller {
+    /// Starts the service unless it runs, is on its way or has failed: a failed one
+    /// waits for the person, who then sees the reason.
+    fn start_if_off(&self) {
+        let controller = self.clone();
+        let asked = self.service.spawn(Action::Query, move |state| {
+            if state.is_ok_and(|state| starts(&state)) {
+                let _ = slint::invoke_from_event_loop(move || controller.run(Action::Start));
+            }
+        });
+        if let Err(error) = asked {
+            eprintln!("wallarium-picker: {error}");
+        }
+    }
+
     fn run(&self, action: Action) {
         let Some(window) = self.window.upgrade() else {
             return;
@@ -194,4 +219,23 @@ fn show(window: &AppWindow) {
     let ui = window.global::<ServiceBackend>();
     ui.set_state(state);
     ui.set_busy(busy);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_the_window_starts_a_service_that_is_off_and_nothing_else() {
+        assert!(starts(&Outcome::State(UnitState::Inactive)));
+        for state in [
+            UnitState::Active,
+            UnitState::Activating,
+            UnitState::Deactivating,
+            UnitState::Failed,
+            UnitState::Other("maintenance".into()),
+        ] {
+            assert!(!starts(&Outcome::State(state.clone())), "{state:?}");
+        }
+    }
 }

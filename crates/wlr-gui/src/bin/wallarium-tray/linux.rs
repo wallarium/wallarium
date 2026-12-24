@@ -8,17 +8,13 @@ use std::{
 };
 
 use anyhow::Context;
-use ksni::{
-    Icon, MenuItem, Status, ToolTip,
-    blocking::TrayMethods,
-    menu::{StandardItem, SubMenu},
-};
+use ksni::{Icon, MenuItem, Status, ToolTip, blocking::TrayMethods, menu::StandardItem};
 use wlr_gui::{
-    activation,
+    activation, instance,
     link::{LinkEvent, ManagerLink, Offline},
     service::{self, Action, Outcome, Service, ServiceCapability, ServiceError, ServiceView},
     tray::{
-        Action as TrayAction, Mood, Summary, Text,
+        Action as TrayAction, Mood, Summary, Text, leave,
         menu::{self, Click, Effect, Line, Menu},
         repeat::Repeats,
     },
@@ -39,6 +35,30 @@ const ICONS: [&[u8]; 4] = [
     include_bytes!("../../../data/icons/wallarium-64.png"),
 ];
 
+/// Icons of the menu, 64×64 (rendered from `data/menu/*.svg`). Sent as pictures: a
+/// name would give the drawing of the user's icon theme, or none.
+mod menu_icon {
+    macro_rules! icons {
+        ($($name:ident = $file:literal),+ $(,)?) => {
+            $(pub const $name: &[u8] = include_bytes!(concat!("../../../data/menu/", $file, ".png"));)+
+            #[cfg(test)]
+            pub const ALL: &[(&str, &[u8])] = &[$(($file, $name)),+];
+        };
+    }
+    icons! {
+        CHOOSE = "choose",
+        SETTINGS = "settings",
+        PAUSE = "pause",
+        RESUME = "resume",
+        TURN_OFF = "off",
+        TURN_ON = "on",
+        SERVICE = "service",
+        QUIT = "quit",
+        NOTE = "note",
+        TROUBLE = "alert",
+    }
+}
+
 const USAGE: &str = "\
 usage: wallarium-tray [--socket PATH] [--wait-for-host SECONDS]
 
@@ -53,7 +73,7 @@ StatusNotifierItem host (KDE, waybar, DankMaterialShell, GNOME with the
                            for autostart, where the panel may start later
   WLR_GUI_BIN               path of wallarium-picker (default: next to this binary)
 
-Exit codes: 0 quit from the menu or the session ended, 3 no StatusNotifierWatcher in the session
+Exit codes: 0 “Quit” in the menu or the session ended, 3 no StatusNotifierWatcher in the session
 (nowhere to show the icon; not a crash, do not restart), 1 any other error.
 ";
 
@@ -95,11 +115,20 @@ impl Tray {
         icons
     }
 
+    /// What the icon tells: a way out that failed is a failure too.
+    fn mood(&self) -> Mood {
+        if self.service.as_ref().is_some_and(|view| view.stop_failed) {
+            Mood::Error
+        } else {
+            self.summary.mood
+        }
+    }
+
     fn icon(&self) -> &[Icon] {
-        if self.summary.mood != Mood::Error && self.summary.is_restarting() {
+        if self.mood() != Mood::Error && self.summary.is_restarting() {
             return &self.icons.busy[usize::from(self.spin % SPINNER_FRAMES)];
         }
-        self.icons.for_mood(self.summary.mood)
+        self.icons.for_mood(self.mood())
     }
 
     fn send(&self, message: Message) {
@@ -124,7 +153,7 @@ impl ksni::Tray for Tray {
     }
 
     fn status(&self) -> Status {
-        match self.summary.mood {
+        match self.mood() {
             Mood::Error => Status::NeedsAttention,
             _ => Status::Active,
         }
@@ -141,19 +170,16 @@ impl ksni::Tray for Tray {
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: Text::Title.get().into(),
-            description: self.summary.description(),
+            description: menu::description(&self.summary, self.service.as_ref()),
             icon_name: String::new(),
             // Without the spinner: every frame of it would be a new tooltip.
-            icon_pixmap: self.announced(self.icons.for_mood(self.summary.mood)),
+            icon_pixmap: self.announced(self.icons.for_mood(self.mood())),
         }
     }
 
     // Left click opens the picker.
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(Message::Menu(
-            TrayAction::OpenPicker,
-            panel_activation_token(),
-        ));
+        self.send(Message::Menu(TrayAction::Choose, panel_activation_token()));
     }
 
     fn menu_about_to_show(&mut self) {
@@ -169,7 +195,8 @@ impl ksni::Tray for Tray {
             .map(|line| match line {
                 Line::Separator => MenuItem::Separator,
                 Line::Note(text) => StandardItem {
-                    label: text.into(),
+                    label: text.get().into(),
+                    icon_data: note_icon(text).to_vec(),
                     enabled: false,
                     ..Default::default()
                 }
@@ -180,29 +207,9 @@ impl ksni::Tray for Tray {
                     click,
                 } => StandardItem {
                     label: label.into(),
-                    icon_name: click_icon(click).into(),
+                    icon_data: click_icon(click).to_vec(),
                     enabled,
                     activate: Box::new(move |tray: &mut Self| tray.click(click)),
-                    ..Default::default()
-                }
-                .into(),
-                Line::Confirm {
-                    label,
-                    enabled,
-                    confirm,
-                    click,
-                } => SubMenu {
-                    label: label.into(),
-                    icon_name: click_icon(click).into(),
-                    enabled,
-                    submenu: vec![
-                        StandardItem {
-                            label: confirm.into(),
-                            activate: Box::new(move |tray: &mut Self| tray.click(click)),
-                            ..Default::default()
-                        }
-                        .into(),
-                    ],
                     ..Default::default()
                 }
                 .into(),
@@ -218,12 +225,71 @@ fn panel_activation_token() -> Option<String> {
     token
 }
 
-fn click_icon(click: Click) -> &'static str {
+fn click_icon(click: Click) -> &'static [u8] {
     match click {
-        Click::Tray(action) => action.icon(),
-        Click::Service(Action::Start) => "system-run",
-        Click::Service(Action::Stop) => "system-shutdown",
-        Click::Service(Action::Query) => "",
+        Click::Tray(TrayAction::Choose) => menu_icon::CHOOSE,
+        Click::Tray(TrayAction::OpenSettings) => menu_icon::SETTINGS,
+        Click::Tray(TrayAction::Pause) => menu_icon::PAUSE,
+        Click::Tray(TrayAction::Resume) => menu_icon::RESUME,
+        Click::Tray(TrayAction::Start | TrayAction::StartStopped) => menu_icon::TURN_ON,
+        Click::Tray(TrayAction::Stop) => menu_icon::TURN_OFF,
+        Click::Tray(TrayAction::Quit) => menu_icon::QUIT,
+        Click::Service(_) => menu_icon::SERVICE,
+    }
+}
+
+fn note_icon(text: Text) -> &'static [u8] {
+    if text.is_trouble() {
+        menu_icon::TROUBLE
+    } else {
+        menu_icon::NOTE
+    }
+}
+
+/// Says on the desktop that Wallarium is still running: the menu is closed by now.
+fn notify_not_left(detail: String) {
+    let spawned = std::thread::Builder::new()
+        .name("notification".into())
+        .spawn(move || {
+            let shown = zbus::blocking::Connection::session().and_then(|bus| {
+                let hints = std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new();
+                bus.call_method(
+                    Some("org.freedesktop.Notifications"),
+                    "/org/freedesktop/Notifications",
+                    Some("org.freedesktop.Notifications"),
+                    "Notify",
+                    &(
+                        Text::Title.get(),
+                        0_u32,
+                        wlr_gui::APP_ID,
+                        Text::NotLeft.get(),
+                        detail.as_str(),
+                        [""; 0].as_slice(),
+                        hints,
+                        -1_i32,
+                    ),
+                )
+            });
+            if let Err(error) = shown {
+                eprintln!("wallarium-tray: no notification: {error}");
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("wallarium-tray: no notification: {error}");
+    }
+}
+
+/// [`leave::stop`]; the result comes back as a message.
+fn stop_service(service: &Service, tx: &Sender<Message>) -> bool {
+    let tx = tx.clone();
+    match leave::stop(service, move |result| {
+        let _ = tx.send(Message::ServiceDone(Action::Stop, result));
+    }) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("wallarium-tray: {error}");
+            false
+        }
     }
 }
 
@@ -323,7 +389,13 @@ pub fn run() -> anyhow::Result<ExitCode> {
         }
     }
 
+    let runtime_dir = instance::dir();
+    leave::returned(runtime_dir.as_deref());
     let service = match service::capability() {
+        ServiceCapability::Available(_) if service::manager_is_named(socket.as_deref()) => {
+            eprintln!("wallarium-tray: the manager was named: its service is not touched");
+            None
+        }
         ServiceCapability::Available(service) => Some(service),
         ServiceCapability::Unavailable { reason, .. } => {
             eprintln!("wallarium-tray: service control unavailable: {reason}");
@@ -447,16 +519,26 @@ pub fn run() -> anyhow::Result<ExitCode> {
                     repeats.changed(Instant::now());
                 }
             }
-            Message::Menu(action, token) => {
-                match menu::effect(action) {
-                    Effect::OpenPicker(page) => open_gui(page, token.as_deref()),
-                    Effect::Manager(request) => {
-                        link.send(request);
-                    }
-                    Effect::Quit => break,
+            Message::Menu(action, token) => match menu::effect(action) {
+                Effect::OpenPicker(page) => {
+                    open_gui(page, token.as_deref());
+                    continue;
                 }
-                continue;
-            }
+                Effect::Manager(request) => {
+                    link.send(request);
+                    continue;
+                }
+                Effect::Quit => {
+                    let (Some(service), Some(state)) = (&service, &mut view) else {
+                        leave::finish(runtime_dir.as_deref());
+                        break;
+                    };
+                    if state.busy.is_some() || !stop_service(service, &tx) {
+                        continue;
+                    }
+                    state.begin(Action::Stop);
+                }
+            },
             Message::HostRegistered => {
                 register_again();
                 continue;
@@ -485,8 +567,20 @@ pub fn run() -> anyhow::Result<ExitCode> {
             }
             Message::ServiceDone(action, result) => {
                 let Some(state) = &mut view else { continue };
-                if let Some(error) = state.finish(action, result) {
-                    eprintln!("wallarium-tray: {error}");
+                match state.finish(action, result) {
+                    // The tray stops the service only to leave.
+                    None if action == Action::Stop => {
+                        leave::finish(runtime_dir.as_deref());
+                        break;
+                    }
+                    None => {}
+                    Some(error) => {
+                        eprintln!("wallarium-tray: {error}");
+                        if action == Action::Stop {
+                            repeats.changed(Instant::now());
+                            notify_not_left(error);
+                        }
+                    }
                 }
             }
         }
@@ -856,5 +950,36 @@ mod tests {
         for bad in ["0", "301", "-1", "1.5", "", "ten"] {
             assert!(wait_limit(bad).is_err(), "{bad:?} accepted");
         }
+    }
+
+    /// A panel draws them at 16–24 points, twice as many pixels on a dense screen.
+    #[test]
+    fn every_menu_icon_is_a_picture_of_its_own() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, png) in menu_icon::ALL {
+            let icon = decode(png).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!((icon.width, icon.height), (64, 64), "{name}");
+            assert!(seen.insert(png), "{name} is drawn twice");
+        }
+    }
+
+    #[test]
+    fn a_failed_way_out_marks_the_icon() {
+        let (tx, _rx) = mpsc::channel();
+        let mut tray = Tray {
+            summary: Summary::offline(),
+            spin: 0,
+            repeats: 0,
+            service: Some(ServiceView::default()),
+            icons: Icons::load(),
+            tx,
+        };
+        assert_eq!(tray.mood(), Mood::Offline(Offline::NotRunning));
+        if let Some(view) = &mut tray.service {
+            view.stop_failed = true;
+        }
+        assert_eq!(tray.mood(), Mood::Error);
+        let said = ksni::Tray::tool_tip(&tray).description;
+        assert!(said.contains(Text::NotLeft.get()), "{said}");
     }
 }

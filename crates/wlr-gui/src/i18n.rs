@@ -364,4 +364,46 @@ mod tests {
             mismatched.join("\n"),
         );
     }
+
+    /// The parts of `text` between `open` and `close`.
+    fn quoted(text: &str, open: char, close: char) -> Vec<&str> {
+        text.split(open)
+            .skip(1)
+            .filter_map(|part| part.split_once(close))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// A hint names a button by the words on it, in both languages: a renamed
+    /// button must not leave a hint that sends the person looking for the old one.
+    #[test]
+    fn a_hint_names_what_is_on_the_screen() {
+        // Not ours: commands, other programs, and words of the person.
+        const ELSEWHERE: [&str; 7] = [
+            "wallarium config check",
+            "gnome-extensions enable wallarium@wallarium.github.io",
+            "Desktop and Wallpaper",
+            "assets",
+            "Everyone",
+            "AppIndicator and KStatusNotifierItem Support",
+            "no preset",
+        ];
+        let mut wrong = Vec::new();
+        let mut hints = 0;
+        for (id, text) in RUSSIAN {
+            let russian = quoted(text, '«', '»');
+            for name in quoted(id, '“', '”') {
+                if name.contains('{') || ELSEWHERE.contains(&name) {
+                    continue;
+                }
+                hints += 1;
+                let shown = RUSSIAN.iter().find(|(label, _)| *label == name);
+                if shown.is_none_or(|(_, shown)| !russian.contains(shown)) {
+                    wrong.push(format!("  “{name}” in {id:?} → {text:?}"));
+                }
+            }
+        }
+        assert!(hints > 5, "the scan found the hints");
+        assert!(wrong.is_empty(), "no such label:\n{}", wrong.join("\n"));
+    }
 }

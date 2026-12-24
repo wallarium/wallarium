@@ -16,8 +16,8 @@ msgstr "Обои применены: {}"
 msgid "Wallpaper removed from {}"
 msgstr "Обои убраны с {}"
 
-msgid "Wallpapers stopped"
-msgstr "Обои остановлены"
+msgid "Wallpapers are off"
+msgstr "Обои выключены"
 
 msgid "Paused"
 msgstr "Пауза"
@@ -445,8 +445,8 @@ msgstr "Обновите приложение и движок до одной с
 msgid "This is an app bug — report it with the details attached."
 msgstr "Это ошибка приложения — сообщите о ней, приложив подробности."
 
-msgid "The details name the limitation; stopping the wallpaper on these monitors first often helps."
-msgstr "Подробности называют ограничение; часто помогает сначала остановить обои на этих мониторах."
+msgid "The details name the limitation; turning the wallpaper off on these monitors first often helps."
+msgstr "Подробности называют ограничение; часто помогает сначала выключить обои на этих мониторах."
 
 msgid "The monitors refresh by themselves; select the monitor again."
 msgstr "Мониторы обновятся сами; выберите монитор заново."
@@ -523,11 +523,11 @@ msgstr "Продолжить все"
 msgid "Pause all"
 msgstr "Пауза для всех"
 
-msgid "Stop all"
-msgstr "Остановить все"
+msgid "Turn all off"
+msgstr "Выключить все"
 
-msgid "Start all"
-msgstr "Запустить все"
+msgid "Turn all on"
+msgstr "Включить все"
 
 msgid "Which wallpaper is where and how it is shown"
 msgstr "Где какие обои и как они показываются"
@@ -595,11 +595,8 @@ msgstr "Продолжить"
 msgid "Pause"
 msgstr "Пауза"
 
-msgid "Start"
-msgstr "Запустить"
-
-msgid "Stop"
-msgstr "Остановить"
+msgid "Turn on"
+msgstr "Включить"
 
 msgid "Remove"
 msgstr "Убрать"
@@ -750,8 +747,8 @@ msgstr "Файл установки: {}"
 msgid "Turn the service off completely?"
 msgstr "Выключить службу полностью?"
 
-msgid "The wallpapers disappear from all monitors and the wallpaper service shuts down. Assignments are kept. To turn it back on, use “Start the service” here or in the tray."
-msgstr "Обои исчезнут со всех мониторов, а служба обоев выключится. Назначения сохранятся. Чтобы снова включить службу, нажмите «Запустить службу» здесь или в трее."
+msgid "The wallpapers disappear from all monitors and the wallpaper service shuts down. Assignments are kept. The service starts again when you open Wallarium or press “Start the service” here or in the tray."
+msgstr "Обои исчезнут со всех мониторов, а служба обоев выключится. Назначения сохранятся. Служба запустится снова, когда вы откроете Wallarium или нажмёте «Запустить службу» здесь или в трее."
 
 msgid "Turn off"
 msgstr "Выключить"
@@ -853,8 +850,8 @@ msgstr "Ноутбук не подключён к сети."
 msgid "Wallpaper service"
 msgstr "Служба обоев"
 
-msgid "The background program that shows the wallpapers. “Stop all” on the “Monitors” page only stops the wallpapers; here the program itself is turned off."
-msgstr "Фоновая программа, которая показывает обои. «Остановить все» на странице «Мониторы» только останавливает обои, а здесь выключается сама программа."
+msgid "The background program that shows the wallpapers. “Turn all off” on the “Monitors” page only removes the wallpapers; here the program itself is turned off."
+msgstr "Фоновая программа, которая показывает обои. «Выключить все» на странице «Мониторы» только убирает обои, а здесь выключается сама программа."
 
 msgid "About"
 msgstr "О программе"
@@ -905,8 +902,8 @@ msgstr "Мои проекты Wallpaper Engine"
 msgid "User folder"
 msgstr "Папка пользователя"
 
-msgid "Stopped"
-msgstr "Остановлено"
+msgid "Off"
+msgstr "Выключено"
 
 msgid "Waiting for monitor"
 msgstr "Ждёт монитор"
@@ -926,8 +923,8 @@ msgstr "Включение"
 msgid "Running"
 msgstr "Работает"
 
-msgid "Stopping"
-msgstr "Остановка"
+msgid "Turning off"
+msgstr "Выключается"
 
 msgid "Failed"
 msgstr "Сбой"
@@ -1046,29 +1043,23 @@ msgstr "завершён сигналом"
 msgid "code {}"
 msgstr "код {}"
 
-msgid "Yes, turn off: the wallpapers disappear until the wallpaper service starts again"
-msgstr "Да, выключить: обои исчезнут до следующего запуска службы обоев"
-
 msgid "Waiting for monitor: {}"
 msgstr "Ждёт монитор: {}"
 
 msgid "Running: {} / {}"
 msgstr "Работают: {} / {}"
 
-msgid "Open the wallpaper picker"
-msgstr "Открыть выбор обоев"
+msgid "Turn wallpapers on"
+msgstr "Включить обои"
 
-msgid "Start wallpapers"
-msgstr "Запустить обои"
+msgid "Turn the others on"
+msgstr "Включить остальные"
 
-msgid "Start stopped wallpapers"
-msgstr "Запустить остановленные"
+msgid "Turn wallpapers off"
+msgstr "Выключить обои"
 
-msgid "Stop wallpapers"
-msgstr "Остановить обои"
-
-msgid "Remove the tray icon"
-msgstr "Убрать значок из трея"
+msgid "Quit"
+msgstr "Выход"
 
 msgid "No wallpaper chosen"
 msgstr "Обои не выбраны"
@@ -1321,8 +1312,8 @@ msgstr "Окно уже показывает текущие настройки; 
 msgid "Wallpaper failed"
 msgstr "Сбой обоев"
 
-msgid "Wallpapers are stopping…"
-msgstr "Обои останавливаются…"
+msgid "Wallpapers are turning off…"
+msgstr "Обои выключаются…"
 
 msgid "Message from the wallpaper service"
 msgstr "Сообщение службы обоев"
@@ -1670,14 +1661,14 @@ msgstr "Перезапуск…"
 msgid "Restarting: {}"
 msgstr "Перезапуск: {}"
 
-msgid "Restarting… the screens blanked for a moment"
-msgstr "Перезапуск… экраны на мгновение погасли"
+msgid "Restarting wallpapers, the screen may blink"
+msgstr "Обои перезапускаются, экран может мигнуть"
 
 msgid "Wallpapers restarting"
 msgstr "Обои перезапускаются"
 
-msgid "The wallpaper stopped with an error and starts again by itself"
-msgstr "Обои остановились с ошибкой и запустятся снова сами"
+msgid "A wallpaper failed and will restart by itself"
+msgstr "Сбой обоев, они скоро запустятся сами"
 
 # --- protocol-2-monitors-page ---
 
@@ -1825,8 +1816,8 @@ msgstr "Рабочий стол несколько раз подряд прер�
 msgid "The graphics card was reset twice while this wallpaper was running. It is stopped so that it does not disturb the desktop. The cause may be another wallpaper, a game or the driver."
 msgstr "Видеокарта дважды сбрасывалась, пока шли эти обои. Они остановлены, чтобы не мешать рабочему столу. Причина может быть в других обоях, в игре или в драйвере."
 
-msgid "Press “Start” to try again, or choose another wallpaper."
-msgstr "Нажмите «Запустить», чтобы попробовать ещё раз, или выберите другие обои."
+msgid "Press “Turn on” to try again, or choose another wallpaper."
+msgstr "Нажмите «Включить», чтобы попробовать ещё раз, или выберите другие обои."
 
 msgid "There was not enough video memory."
 msgstr "Не хватило видеопамяти."
@@ -2148,11 +2139,8 @@ msgstr "Пока файл не исправлен, язык, оформлени�
 msgid "More mistakes: {}. “wallarium config check” shows them all."
 msgstr "Ещё ошибок: {}. Все покажет «wallarium config check»."
 
-msgid "The settings file is not in use; the earlier wallpapers stay"
-msgstr "Файл настроек не действует, остались прежние обои"
-
-msgid "The settings file is not in use; the earlier settings are"
-msgstr "Файл настроек не действует, остались прежние настройки"
+msgid "The settings file is not in use, see the window"
+msgstr "Файл настроек не действует, причина — в окне"
 
 msgid "The settings file cannot be read"
 msgstr "Файл настроек не читается"
@@ -2228,3 +2216,36 @@ msgstr "Обои из файла настроек повреждены: {}"
 
 msgid "The previous wallpaper stays."
 msgstr "Остаются прежние обои."
+
+msgid "Pause wallpapers"
+msgstr "Поставить на паузу"
+
+msgid "Resume wallpapers"
+msgstr "Продолжить"
+
+msgid "Close the window and this icon"
+msgstr "Закрыть окно и значок"
+
+msgid "The wallpaper service is not running"
+msgstr "Служба обоев не запущена"
+
+msgid "No connection to the service, reconnecting…"
+msgstr "Нет связи со службой обоев, подключаюсь…"
+
+msgid "Wallarium was updated: log out and back in"
+msgstr "Wallarium обновлён: войдите в сеанс заново"
+
+msgid "Wallpaper service not found, see the window"
+msgstr "Служба обоев не найдена, причина — в окне"
+
+msgid "A wallpaper failed, see the window"
+msgstr "Сбой обоев, причина — в окне"
+
+msgid "Quitting…"
+msgstr "Закрываю Wallarium…"
+
+msgid "Could not quit, try again"
+msgstr "Выйти не удалось, попробуйте ещё раз"
+
+msgid "the wallpaper service still answers: it was not started as {}"
+msgstr "служба обоев всё ещё отвечает: она запущена не как {}"

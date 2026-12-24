@@ -48,8 +48,9 @@ export global ServiceBackend {
     callback stop();
     // Reads the state once (on a user action, never on a timer).
     callback query();
-    // The connection to the manager entered the offline state.
-    callback offline();
+    // The connection to the manager entered the offline state; whether this window
+    // had one before.
+    callback offline(bool);
     // Asks once whether a StatusNotifierWatcher is in the session (page opened, never a timer).
     callback probe-tray-host();
 }
@@ -157,7 +158,7 @@ export component ServiceSection inherits VerticalLayout {
                 Callout {
                     tone: 2;
                     title: @tr("Turn the service off completely?");
-                    text: @tr("The wallpapers disappear from all monitors and the wallpaper service shuts down. Assignments are kept. To turn it back on, use “Start the service” here or in the tray.");
+                    text: @tr("The wallpapers disappear from all monitors and the wallpaper service shuts down. Assignments are kept. The service starts again when you open Wallarium or press “Start the service” here or in the tray.");
                 }
                 HorizontalLayout {
                     alignment: end;

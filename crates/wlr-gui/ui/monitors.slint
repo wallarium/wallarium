@@ -274,7 +274,7 @@ component BulkRecovery inherits Rectangle {
         height: parent.height;
         has-icon: true;
         icon: root.starting ? @image-url("icons/play.svg") : @image-url("icons/refresh.svg");
-        text: root.starting ? @tr("Start") : @tr("Recover");
+        text: root.starting ? @tr("Turn on") : @tr("Recover");
         variant: 0;
         enabled: root.online && root.shown;
         clicked => {
@@ -311,8 +311,8 @@ component BulkActions inherits HorizontalLayout {
             compact: root.compact;
             has-icon: true;
             icon: root.starting ? @image-url("icons/play.svg") : @image-url("icons/stop.svg");
-            text: root.starting ? @tr("Start all") : @tr("Stop all");
-            alt-text: root.starting ? @tr("Stop all") : @tr("Start all");
+            text: root.starting ? @tr("Turn all on") : @tr("Turn all off");
+            alt-text: root.starting ? @tr("Turn all off") : @tr("Turn all on");
             variant: root.starting ? 0 : 3;
             enabled: root.online && (root.starting || Backend.can-stop-all);
             busy: Backend.run-all-busy;
@@ -345,7 +345,7 @@ component MonitorError inherits Notice {
         text: ErrorText.what(root.displayed.error-key);
         Text {
             text: root.displayed.restarts-itself ? @tr("It starts again by itself; there is nothing to press. If it keeps failing, the “Recover” button appears here.")
-                : ErrorText.todo(root.displayed.error-key, root.can-start ? @tr("Start") : @tr("Recover"));
+                : ErrorText.todo(root.displayed.error-key, root.can-start ? @tr("Turn on") : @tr("Recover"));
             color: Theme.muted;
             font-size: Theme.font-s;
             wrap: word-wrap;
@@ -366,7 +366,7 @@ component MonitorError inherits Notice {
             spacing: 10px;
             alignment: start;
             if root.displayed.failed: Button {
-                text: root.can-start ? @tr("Start") : @tr("Recover");
+                text: root.can-start ? @tr("Turn on") : @tr("Recover");
                 compact: true;
                 has-icon: true;
                 icon: root.can-start ? @image-url("icons/play.svg") : @image-url("icons/refresh.svg");
@@ -510,7 +510,7 @@ export component MonitorsPage inherits Rectangle {
     // Narrow windows put the primary actions under the title.
     // Set by the window from its own width (a page's width comes from its layout).
     in property <bool> compact: false;
-    // With everything stopped "Start all" is there already.
+    // With everything off "Turn all on" is there already.
     property <bool> can-recover: Backend.can-recover-all || (Backend.can-start-failed && Backend.can-stop-all);
     property <bool> show-fact: Backend.applied-hz > 0 && !Backend.settings-dirty;
     property <bool> active: Backend.page == 1;
@@ -534,8 +534,8 @@ export component MonitorsPage inherits Rectangle {
             : Backend.headline == 2 ? (Backend.showing-count > 0 ? @tr("Wallpaper failed") + " · " + running : @tr("Wallpaper failed"))
             : Backend.headline == 3 ? running
             : Backend.headline == 4 ? @tr("Wallpapers are starting…")
-            : Backend.headline == 5 ? @tr("Wallpapers are stopping…")
-            : Backend.headline == 6 ? @tr("Wallpapers stopped")
+            : Backend.headline == 5 ? @tr("Wallpapers are turning off…")
+            : Backend.headline == 6 ? @tr("Wallpapers are off")
             : Backend.headline == 7 ? @tr("Wallpapers are restarting…")
             : "";
         if head == "" { return waiting == "" ? @tr("Which wallpaper is where and how it is shown") : waiting; }
@@ -790,8 +790,8 @@ export component MonitorsPage inherits Rectangle {
                                         compact: true;
                                         has-icon: true;
                                         icon: self.starting ? @image-url("icons/play.svg") : @image-url("icons/stop.svg");
-                                        text: self.starting ? @tr("Start") : @tr("Stop");
-                                        alt-text: self.starting ? @tr("Stop") : @tr("Start");
+                                        text: self.starting ? @tr("Turn on") : @tr("Turn off");
+                                        alt-text: self.starting ? @tr("Turn off") : @tr("Turn on");
                                         enabled: root.online && !m.reconfiguring;
                                         busy: Backend.run-checked-busy;
                                         clicked => {
