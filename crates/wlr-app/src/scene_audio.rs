@@ -4,7 +4,7 @@ use std::{
     task::Waker,
     time::{Duration, Instant},
 };
-use wlr_audio::{SceneMonitorCapture, SceneSpectrumSnapshot, SpectrumState};
+use wlr_audio::{MonitorCapture, RecentLoudness, SpectrumSnapshot, SpectrumState};
 use wlr_content::AudioSpectrum;
 
 pub fn has_consumer(scene: &wlr_content::Scene) -> bool {
@@ -12,7 +12,7 @@ pub fn has_consumer(scene: &wlr_content::Scene) -> bool {
 }
 
 pub struct SceneMonitor {
-    capture: SceneMonitorCapture,
+    capture: MonitorCapture,
     projection: Projection,
     trace: Option<MonitorTrace>,
     /// State of the last sampled snapshot.
@@ -22,7 +22,7 @@ pub struct SceneMonitor {
 impl SceneMonitor {
     pub fn new(source: &str) -> Result<Self> {
         Ok(Self {
-            capture: SceneMonitorCapture::new(crate::audio::monitor_target(source))?,
+            capture: MonitorCapture::new(crate::audio::monitor_target(source))?,
             projection: Projection::default(),
             state: SpectrumState::Unavailable,
             health: crate::audio::MonitorHealth::default(),
@@ -98,7 +98,7 @@ impl MonitorTrace {
     fn line(
         &self,
         now: Instant,
-        snapshot: &SceneSpectrumSnapshot,
+        snapshot: &SpectrumSnapshot,
         bands: &AudioSpectrum,
         reason: Option<&str>,
     ) -> String {
@@ -122,7 +122,7 @@ impl MonitorTrace {
             })
             .collect();
         format!(
-            "scene-audio-monitor record={} state={:?} generation={} sequence={} age_ns={age_ns:?} rms={:?} peak={:?} profile=scene-legacy16 rate=44100 raw16max={raw_max:?} accepted16_left={:?} accepted16_right={:?} failure_reason={reason:?}",
+            "scene-audio-monitor record={} state={:?} generation={} sequence={} age_ns={age_ns:?} rms={:?} peak={:?} raw_max={raw_max:?} accepted16_left={:?} accepted16_right={:?} failure_reason={reason:?}",
             self.records,
             snapshot.state,
             snapshot.generation,
@@ -139,24 +139,17 @@ impl MonitorTrace {
 struct Projection {
     generation: Option<u64>,
     sequence: u64,
-    reset_after: u64,
     captured_at: Option<Instant>,
+    loudness: RecentLoudness,
     last: Option<Instant>,
     target: AudioSpectrum,
     bands: AudioSpectrum,
 }
-/// All three resolutions of one analysis window, unsmoothed.
-fn snapshot_spectrum(snapshot: &SceneSpectrumSnapshot) -> AudioSpectrum {
-    AudioSpectrum {
-        bands16: [snapshot.left, snapshot.right],
-        bands32: [snapshot.left32, snapshot.right32],
-        bands64: [snapshot.left64, snapshot.right64],
-    }
-}
 impl Projection {
     const FRESH_FOR: Duration = Duration::from_millis(250);
-    // Pinned legacy0.3/update at60Hz, expressed in service-clock units.
-    const SPEED: f64 = 18.;
+    /// Units per second a level falls at. It rises at once: a window lasts 43 ms, and
+    /// a beat that had to climb would be over before it reached the bounds of an effect.
+    const FALL: f64 = 18.;
 
     fn reset_signal(&mut self, now: Instant) {
         self.captured_at = None;
@@ -177,39 +170,26 @@ impl Projection {
             let Some(elapsed) = now.checked_duration_since(last) else {
                 return;
             };
-            let step = (Self::SPEED * elapsed.as_secs_f64()) as f32;
-            // Every resolution moves at the same legacy rate, as upstream `update`.
-            let AudioSpectrum {
-                bands16,
-                bands32,
-                bands64,
-            } = &mut self.bands;
-            let values = bands16
-                .iter_mut()
-                .flatten()
-                .chain(bands32.iter_mut().flatten())
-                .chain(bands64.iter_mut().flatten());
-            for (value, target) in values.zip(self.target.values()) {
-                let delta = target - *value;
-                *value = if delta.abs() <= step {
-                    target
-                } else {
-                    *value + delta.signum() * step
-                };
+            let step = (Self::FALL * elapsed.as_secs_f64()) as f32;
+            for value in self.bands.values_mut() {
+                *value -= step;
             }
+            self.rise();
         }
         self.last = Some(now);
     }
-    #[cfg(test)]
-    fn sample16(
-        &mut self,
-        snapshot: SceneSpectrumSnapshot,
-        now: Instant,
-    ) -> ([f32; 16], [f32; 16]) {
-        let bands = self.sample(snapshot, now);
-        (bands.bands16[0], bands.bands16[1])
+    /// No level stays below its target.
+    fn rise(&mut self) {
+        for (value, target) in self.bands.values_mut().zip(self.target.values()) {
+            *value = value.max(target);
+        }
     }
-    fn sample(&mut self, snapshot: SceneSpectrumSnapshot, now: Instant) -> AudioSpectrum {
+    #[cfg(test)]
+    fn sample64(&mut self, snapshot: SpectrumSnapshot, now: Instant) -> ([f32; 64], [f32; 64]) {
+        let bands = self.sample(snapshot, now);
+        (bands.bands64[0], bands.bands64[1])
+    }
+    fn sample(&mut self, snapshot: SpectrumSnapshot, now: Instant) -> AudioSpectrum {
         let backwards = self.last.is_some_and(|last| now < last);
         if self
             .generation
@@ -221,26 +201,15 @@ impl Projection {
         if self.generation != Some(snapshot.generation) {
             self.generation = Some(snapshot.generation);
             self.sequence = 0;
-            self.reset_after = snapshot.reset_after;
-            self.reset_signal(now);
-        }
-        // A reset high-water mark survives a missed latest-only Unavailable snapshot.
-        if snapshot.reset_after > self.reset_after {
-            self.reset_after = snapshot.reset_after;
-            self.sequence = self.sequence.max(snapshot.reset_after);
             self.reset_signal(now);
         }
         if snapshot.state != SpectrumState::Fresh
             || !Self::fresh(snapshot.captured_at, now)
-            || snapshot
+            || !snapshot
                 .left
                 .iter()
                 .chain(&snapshot.right)
-                .chain(&snapshot.left32)
-                .chain(&snapshot.right32)
-                .chain(&snapshot.left64)
-                .chain(&snapshot.right64)
-                .any(|v| !v.is_finite() || !(0. ..=1.).contains(v))
+                .all(|level| level.is_finite() && *level >= 0.)
         {
             self.reset_signal(now);
             return self.bands;
@@ -259,7 +228,13 @@ impl Projection {
         {
             self.sequence = snapshot.sequence;
             self.captured_at = snapshot.captured_at;
-            self.target = snapshot_spectrum(&snapshot);
+            let levels = self.loudness.levels(&snapshot);
+            self.target = AudioSpectrum {
+                bands16: levels.bands16,
+                bands32: levels.bands32,
+                bands64: levels.bands64,
+            };
+            self.rise();
         }
         self.bands
     }
@@ -680,7 +655,7 @@ mod tests {
     #[test]
     fn monitor_trace_bounds_reason_and_preserves_projection_metadata() {
         let now = Instant::now();
-        let mut snapshot = SceneSpectrumSnapshot::zero(SpectrumState::Fresh, 7);
+        let mut snapshot = SpectrumSnapshot::zero(SpectrumState::Fresh, 7);
         snapshot.sequence = 19;
         snapshot.captured_at = Some(now - Duration::from_millis(10));
         snapshot.left[1] = 0.8;
@@ -688,32 +663,27 @@ mod tests {
         snapshot.rms = [0.25, 0.5];
         snapshot.peak = [0.75, 1.];
         let mut projection = Projection::default();
-        projection.sample16(snapshot, now - Duration::from_millis(10));
-        let bands = projection.sample16(snapshot, now + Duration::from_millis(50));
+        projection.sample64(snapshot, now - Duration::from_millis(10));
+        let bands = projection.sample64(snapshot, now + Duration::from_millis(50));
         let mut trace = MonitorTrace::default();
         assert!(trace.admit(now));
         let reason = "\n\u{1b}é".repeat(1000);
         let line = trace.line(now, &snapshot, &projection.bands, Some(&reason));
         assert!(line.contains("generation=7 sequence=19 age_ns=Some(10000000)"));
-        assert!(line.contains(
-            "rms=[0.25, 0.5] peak=[0.75, 1.0] profile=scene-legacy16 rate=44100 raw16max=[0.8, 0.6]"
-        ));
+        assert!(line.contains("rms=[0.25, 0.5] peak=[0.75, 1.0] raw_max=[0.8, 0.6]"));
         assert!(line.ends_with(&format!("failure_reason={:?}", "?".repeat(160))));
         assert!(!line.contains('\n'));
         assert!(line.len() < 2048);
-        assert_eq!(bands.0[1], 0.8);
-        assert_eq!(bands.1[15], 0.6);
+        // Each band is as loud as it has been lately.
+        assert_eq!(bands.0[1], 1.);
+        assert_eq!(bands.1[15], 1.);
         assert_eq!(snapshot.sequence, 19);
         assert_eq!(snapshot.captured_at, Some(now - Duration::from_millis(10)));
-        assert_eq!(
-            Projection::default().sample16(snapshot, now),
-            ([0.; 16], [0.; 16])
-        );
         assert_eq!(projection.captured_at, snapshot.captured_at);
     }
 
-    fn fresh_window(sequence: u64, captured_at: Instant, level: f32) -> SceneSpectrumSnapshot {
-        let mut snapshot = SceneSpectrumSnapshot::zero(SpectrumState::Fresh, 7);
+    fn fresh_window(sequence: u64, captured_at: Instant, level: f32) -> SpectrumSnapshot {
+        let mut snapshot = SpectrumSnapshot::zero(SpectrumState::Fresh, 7);
         snapshot.sequence = sequence;
         snapshot.captured_at = Some(captured_at);
         snapshot.left[1] = level;
@@ -727,37 +697,38 @@ mod tests {
         let start = Instant::now();
         let mut projection = Projection::default();
         let old = fresh_window(1, start - Duration::from_millis(10), 0.8);
-        projection.sample16(old, start);
+        projection.sample64(old, start);
         assert_eq!(
             projection
-                .sample16(old, start + Duration::from_millis(50))
+                .sample64(old, start + Duration::from_millis(50))
                 .0[1],
-            0.8,
+            1.,
             "settled on the first window"
         );
 
         let now = start + Duration::from_millis(66);
         let newer = fresh_window(2, now + Duration::from_millis(1), 0.2);
-        let (left, _) = projection.sample16(newer, now);
+        let (left, _) = projection.sample64(newer, now);
         assert_eq!(
-            left[1], 0.8,
+            left[1], 1.,
             "a window from the future must not zero the bands"
         );
-        assert_eq!(
-            projection.target.bands16[0][1], 0.2,
-            "and becomes the target"
+        let target = projection.target.bands64[0][1];
+        assert!(
+            (target - 0.292).abs() < 0.01,
+            "and becomes the target: {target}"
         );
         assert_eq!(projection.captured_at, newer.captured_at);
 
-        // Smoothing continues from 0.8 toward 0.2 instead of restarting from zero.
+        // Smoothing continues from 1 toward the target instead of restarting from zero.
         let later = now + Duration::from_millis(16);
-        let (left, _) = projection.sample16(newer, later);
-        let step = (Projection::SPEED * 0.016) as f32;
+        let (left, _) = projection.sample64(newer, later);
+        let step = (Projection::FALL * 0.016) as f32;
         assert!(
-            (left[1] - (0.8 - step)).abs() < 1e-6,
+            (left[1] - (1. - step)).abs() < 1e-6,
             "smoothing restarted: {} instead of {}",
             left[1],
-            0.8 - step
+            1. - step
         );
     }
 
@@ -839,60 +810,64 @@ mod tests {
     #[test]
     fn scene_projection_preserves_channels_and_timestamp_without_old_generation_revival() {
         let now = Instant::now();
-        let mut value = SceneSpectrumSnapshot::zero(SpectrumState::Fresh, 3);
+        let mut value = SpectrumSnapshot::zero(SpectrumState::Fresh, 3);
         value.sequence = 1;
         value.captured_at = Some(now);
         value.left[1] = 0.8;
         value.right[15] = 0.6;
         let mut projection = Projection::default();
-        assert_eq!(projection.sample16(value, now), ([0.; 16], [0.; 16]));
-        let bands = projection.sample16(value, now + Duration::from_millis(60));
-        assert_eq!(bands.0[1], 0.8);
-        assert_eq!(bands.1[15], 0.6);
+        let bands = projection.sample64(value, now);
+        assert_eq!(bands.0[1], 1.);
+        assert_eq!(bands.1[15], 1.);
         assert_eq!(bands.1[1], 0.);
         assert_eq!(
-            projection.sample16(value, now + Duration::from_millis(251)),
-            ([0.; 16], [0.; 16])
+            projection.sample64(value, now + Duration::from_millis(251)),
+            ([0.; 64], [0.; 64])
         );
-        let unavailable = SceneSpectrumSnapshot::zero(SpectrumState::Unavailable, 4);
+        let unavailable = SpectrumSnapshot::zero(SpectrumState::Unavailable, 4);
         assert_eq!(
-            projection.sample16(unavailable, now + Duration::from_millis(252)),
-            ([0.; 16], [0.; 16])
+            projection.sample64(unavailable, now + Duration::from_millis(252)),
+            ([0.; 64], [0.; 64])
         );
         assert_eq!(
-            projection.sample16(value, now + Duration::from_millis(253)),
-            ([0.; 16], [0.; 16])
+            projection.sample64(value, now + Duration::from_millis(253)),
+            ([0.; 64], [0.; 64])
         );
     }
 
     #[test]
-    fn wide_resolutions_share_admission_smoothing_and_reset() {
+    fn all_resolutions_share_admission_smoothing_and_reset() {
         let now = Instant::now();
-        let mut value = SceneSpectrumSnapshot::zero(SpectrumState::Fresh, 1);
+        let mut value = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
         value.sequence = 1;
         value.captured_at = Some(now);
-        value.left32[31] = 0.9;
-        value.right32[0] = 0.3;
-        value.left64[63] = 0.6;
-        value.right64[1] = 1.;
+        value.left[60..].fill(0.4);
+        value.right[1] = 0.2;
         let mut projection = Projection::default();
-        assert_eq!(projection.sample(value, now), AudioSpectrum::SILENT);
-        // 18 units/s: 10 ms moves 0.18 toward every resolution's target.
-        let partial = projection.sample(value, now + Duration::from_millis(10));
-        assert!((partial.bands32[0][31] - 0.18).abs() < 1e-6);
-        assert!((partial.bands64[1][1] - 0.18).abs() < 1e-6);
-        assert!((partial.bands32[1][0] - 0.18).abs() < 1e-6);
-        let settled = projection.sample(value, now + Duration::from_millis(100));
-        assert_eq!(settled.bands32[0][31], 0.9);
-        assert_eq!(settled.bands32[1][0], 0.3);
-        assert_eq!(settled.bands64[0][63], 0.6);
-        assert_eq!(settled.bands64[1][1], 1.);
-        assert_eq!(settled.bands16, [[0.; 16]; 2]);
-        // An out-of-range wide band rejects the window and resets to silence.
+        // A beat is there in the frame that hears it.
+        let beat = projection.sample(value, now);
+        assert_eq!(beat.bands16[0][15], 1.);
+        assert_eq!(beat.bands32[1][0], 1.);
+        assert_eq!(beat.bands64[0][63], 1.);
+        assert_eq!(beat.bands64[0][1], 0.);
+        // 18 units/s: silence takes 0.18 off every resolution in 10 ms.
+        let mut silence = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
+        silence.sequence = 2;
+        silence.captured_at = Some(now + Duration::from_millis(40));
+        projection.sample(silence, now + Duration::from_millis(40));
+        let fading = projection.sample(silence, now + Duration::from_millis(50));
+        for level in [
+            fading.bands16[0][15],
+            fading.bands32[1][0],
+            fading.bands64[0][63],
+        ] {
+            assert!((level - 0.82).abs() < 1e-5, "{level}");
+        }
+        // A band that is not a level rejects the window and resets to silence.
         let mut invalid = value;
-        invalid.sequence = 2;
+        invalid.sequence = 3;
         invalid.captured_at = Some(now + Duration::from_millis(100));
-        invalid.left64[5] = 1.5;
+        invalid.left[5] = f32::NAN;
         assert_eq!(
             projection.sample(invalid, now + Duration::from_millis(110)),
             AudioSpectrum::SILENT
@@ -900,144 +875,106 @@ mod tests {
     }
 
     #[test]
-    fn smoothing_service_partitions_match_with_identical_target_admission_times() {
+    fn levels_do_not_depend_on_the_rate_of_frames() {
         let now = Instant::now();
-        let mut value = SceneSpectrumSnapshot::zero(SpectrumState::Fresh, 1);
-        value.sequence = 1;
-        value.captured_at = Some(now);
-        value.left = [1.; 16];
-        value.right = [0.6; 16];
-        let mut sixty = Projection::default();
-        let mut one_eighty = Projection::default();
-        sixty.sample16(value, now);
-        one_eighty.sample16(value, now);
-        for step in 1..=3 {
-            sixty.sample16(value, now + Duration::from_nanos(step * 16_666_666));
+        let window = |sequence: u64| {
+            let mut value = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
+            value.sequence = sequence;
+            value.captured_at = Some(now + Duration::from_millis(40) * (sequence - 1) as u32);
+            value.left = [[0.5, 0.1, 0.3, 0.][sequence as usize % 4]; 64];
+            value
+        };
+        let run = |rate: u64| {
+            let mut projection = Projection::default();
+            // Every window is met at the same time, whatever frames are in between.
+            for sequence in 1..=20 {
+                let start = 40_000 * (sequence - 1);
+                let frames = 40 * rate / 1000;
+                for frame in 0..frames {
+                    let at = now + Duration::from_micros(start + frame * 40_000 / frames);
+                    projection.sample(window(sequence), at);
+                }
+            }
+            projection.sample(window(20), now + Duration::from_millis(790))
+        };
+        let slow = run(50);
+        assert!(slow.bands16[0][0] > 0.1);
+        for (a, b) in slow.values().zip(run(200).values()) {
+            assert!((a - b).abs() < 1e-5, "{a} {b}");
         }
-        for step in 1..=9 {
-            one_eighty.sample16(value, now + Duration::from_nanos(step * 5_555_555));
-        }
-        let at = now + Duration::from_millis(50);
-        let a = sixty.sample16(value, at);
-        let b = one_eighty.sample16(value, at);
-        assert!((a.0[0] - b.0[0]).abs() < 0.000002);
-        assert!((a.0[0] - 0.9).abs() < 0.000002);
-        assert_eq!(a.1, [0.6; 16]);
-        let settled = sixty.sample16(value, now + Duration::from_millis(60));
-        assert_eq!(settled.0, [1.; 16]);
-        assert_eq!(
-            sixty.sample16(value, now + Duration::from_millis(60)),
-            settled
-        );
-        let mut silence = value;
-        silence.sequence = 2;
-        silence.captured_at = Some(now + Duration::from_millis(60));
-        silence.left.fill(0.);
-        silence.right.fill(0.);
-        assert_eq!(
-            sixty.sample16(silence, now + Duration::from_millis(60)),
-            settled
-        );
-        assert_eq!(
-            sixty.sample16(silence, now + Duration::from_millis(120)),
-            ([0.; 16], [0.; 16])
-        );
     }
     #[test]
     fn duplicate_reordered_stale_hole_and_generation_never_extend_freshness() {
         let now = Instant::now();
         let mut p = Projection::default();
-        let mut s = SceneSpectrumSnapshot::zero(SpectrumState::Fresh, 2);
+        let mut s = SpectrumSnapshot::zero(SpectrumState::Fresh, 2);
         s.sequence = 5;
         s.captured_at = Some(now);
-        s.left = [1.; 16];
-        p.sample16(s, now);
-        p.sample16(s, now + Duration::from_millis(60));
+        s.left = [1.; 64];
+        p.sample64(s, now);
+        p.sample64(s, now + Duration::from_millis(60));
         let mut duplicate = s;
         duplicate.captured_at = Some(now + Duration::from_millis(200));
         duplicate.left.fill(0.);
         assert_eq!(
-            p.sample16(duplicate, now + Duration::from_millis(200)).0,
-            [1.; 16]
+            p.sample64(duplicate, now + Duration::from_millis(200)).0,
+            [1.; 64]
         );
         assert_eq!(p.captured_at, Some(now));
         assert_eq!(p.sequence, 5);
         let mut reordered = duplicate;
         reordered.sequence = 4;
-        p.sample16(reordered, now + Duration::from_millis(201));
+        p.sample64(reordered, now + Duration::from_millis(201));
         assert_eq!(p.sequence, 5);
         assert_eq!(
-            p.sample16(s, now + Duration::from_millis(251)),
-            ([0.; 16], [0.; 16])
+            p.sample64(s, now + Duration::from_millis(251)),
+            ([0.; 64], [0.; 64])
         );
         let mut next = s;
         next.sequence = 6;
         next.captured_at = Some(now + Duration::from_millis(252));
-        p.sample16(next, now + Duration::from_millis(252));
-        let mut hole = SceneSpectrumSnapshot::zero(SpectrumState::Unavailable, 2);
+        p.sample64(next, now + Duration::from_millis(252));
+        let mut hole = SpectrumSnapshot::zero(SpectrumState::Unavailable, 2);
         hole.sequence = 6;
         assert_eq!(
-            p.sample16(hole, now + Duration::from_millis(253)),
-            ([0.; 16], [0.; 16])
+            p.sample64(hole, now + Duration::from_millis(253)),
+            ([0.; 64], [0.; 64])
         );
         assert_eq!(
-            p.sample16(next, now + Duration::from_millis(254)),
-            ([0.; 16], [0.; 16])
+            p.sample64(next, now + Duration::from_millis(254)),
+            ([0.; 64], [0.; 64])
         );
         assert!(
             p.captured_at.is_none(),
             "duplicate after hole cannot revive"
         );
-        let newer = SceneSpectrumSnapshot::zero(SpectrumState::Unavailable, 3);
-        p.sample16(newer, now + Duration::from_millis(255));
+        let newer = SpectrumSnapshot::zero(SpectrumState::Unavailable, 3);
+        p.sample64(newer, now + Duration::from_millis(255));
         assert_eq!(
-            p.sample16(next, now + Duration::from_millis(256)),
-            ([0.; 16], [0.; 16])
+            p.sample64(next, now + Duration::from_millis(256)),
+            ([0.; 64], [0.; 64])
         );
         assert_eq!(p.generation, Some(3));
-    }
-    #[test]
-    fn fresh_snapshot_after_unobserved_hole_resets_old_interpolation() {
-        let now = Instant::now();
-        let mut p = Projection::default();
-        let mut s = SceneSpectrumSnapshot::zero(SpectrumState::Fresh, 1);
-        s.sequence = 5;
-        s.captured_at = Some(now);
-        s.left = [1.; 16];
-        p.sample16(s, now);
-        assert_eq!(p.sample16(s, now + Duration::from_millis(60)).0, [1.; 16]);
-        let mut after = s;
-        after.sequence = 6;
-        after.reset_after = 5;
-        after.captured_at = Some(now + Duration::from_millis(70));
-        assert_eq!(
-            p.sample16(after, now + Duration::from_millis(70)),
-            ([0.; 16], [0.; 16])
-        );
-        assert_eq!(p.sequence, 6);
-        assert_eq!(p.reset_after, 5);
-        assert_eq!(
-            p.sample16(after, now + Duration::from_millis(130)).0,
-            [1.; 16]
-        );
     }
     #[test]
     fn backwards_service_time_does_not_retarget_or_double_elapsed() {
         let now = Instant::now();
         let mut p = Projection::default();
-        let mut s = SceneSpectrumSnapshot::zero(SpectrumState::Fresh, 1);
+        let mut s = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
         s.sequence = 1;
         s.captured_at = Some(now);
-        s.left = [1.; 16];
-        p.sample16(s, now);
-        let bands = p.sample16(s, now + Duration::from_millis(10));
+        s.left = [1.; 64];
+        p.sample64(s, now);
+        let bands = p.sample64(s, now + Duration::from_millis(10));
         let mut newer = s;
         newer.sequence = 2;
         newer.left.fill(0.);
-        assert_eq!(p.sample16(newer, now + Duration::from_millis(5)), bands);
+        assert_eq!(p.sample64(newer, now + Duration::from_millis(5)), bands);
         assert_eq!(p.sequence, 1);
-        let later = p.sample16(s, now + Duration::from_millis(20));
-        assert!((later.0[0] - 0.36).abs() < 0.000001);
+        p.sample64(newer, now + Duration::from_millis(20));
+        assert_eq!(p.sequence, 2);
+        let later = p.sample64(newer, now + Duration::from_millis(30));
+        assert!((later.0[0] - 0.82).abs() < 1e-5);
     }
 }
 

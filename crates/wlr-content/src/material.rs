@@ -521,6 +521,15 @@ impl AudioSpectrum {
             .copied()
     }
 
+    /// Every value of every resolution and channel, in the order of [`Self::values`].
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut f32> {
+        self.bands16
+            .iter_mut()
+            .flatten()
+            .chain(self.bands32.iter_mut().flatten())
+            .chain(self.bands64.iter_mut().flatten())
+    }
+
     /// Every value is finite and non-negative.
     pub fn is_valid(&self) -> bool {
         self.values().all(|value| value.is_finite() && value >= 0.)
