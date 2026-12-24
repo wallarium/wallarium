@@ -53,11 +53,6 @@ impl LaunchBudget {
         self.last = Some(now);
         true
     }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn exhausted(&self) -> bool {
-        self.starts >= MAX_OWED_LAUNCHES
-    }
 }
 
 /// Failure accounting of one restarted owner.
