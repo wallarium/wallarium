@@ -1800,6 +1800,8 @@ fn a_stopped_monitor_stays_stopped_until_a_wallpaper_is_chosen_for_it() {
     fixture.serve();
     let stopped = fixture.command("stop", &[]);
     assert!(stopped.status.success(), "{stopped:?}");
+    // The wallpapers were still coming up: their end is not what this is about.
+    retired(&fixture);
     fixture.stop_controller();
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
 
