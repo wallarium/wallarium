@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -74,6 +74,14 @@ struct Forwarding {
     /// Since when the sandbox takes no commands: it is ending, and its exit tells how.
     leaving: Option<Instant>,
 }
+/// What a supervisor with nothing to do waits for, besides the end of the sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Awaited {
+    commands: bool,
+    /// The sandbox takes what is queued for it.
+    room: bool,
+    deadline: Option<Instant>,
+}
 impl Forwarding {
     fn new(now: Instant) -> Self {
         Self {
@@ -119,6 +127,23 @@ impl Forwarding {
             now,
             observe,
         );
+    }
+    /// What makes the next [`Self::step`] do something. An end that is not awaited is left
+    /// out: its hang-up would be told again and again.
+    fn awaited(&self) -> Awaited {
+        if let Some(since) = self.leaving {
+            return Awaited {
+                commands: false,
+                room: false,
+                deadline: Some(since + LEAVING_LIMIT),
+            };
+        }
+        let reads = self.queued.len() < FORWARD_MAX;
+        Awaited {
+            commands: reads,
+            room: !self.queued.is_empty(),
+            deadline: reads.then(|| self.last_host + HOST_LEASE),
+        }
     }
     /// Moves commands from the host to the sandbox. True when the sandbox must be killed:
     /// the host is gone or silent and nobody needs the browser, or it hangs in its end.
@@ -616,13 +641,18 @@ pub(crate) fn bootstrap() -> Result<(), WebError> {
 fn supervise(
     child: &mut std::process::Child,
     source: &mut File,
-    sink: impl Write,
+    sink: impl Write + AsFd,
     read_counts: impl Fn() -> ResourceCounts,
     outcomes: supervisor::Reports,
     mut report_pipe: Option<File>,
     scope_ends_with_wrapper: bool,
 ) -> Result<i32, WebError> {
     let mut sink = Some(sink);
+    let ended = rustix::process::pidfd_open(
+        rustix::process::Pid::from_child(child),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .map_err(std::io::Error::from)?;
     let mut forwarding = Forwarding::new(Instant::now());
     loop {
         if let Some(status) = child.try_wait()? {
@@ -662,8 +692,37 @@ fn supervise(
             let _ = child.kill();
             child.wait()?; // try_wait returns this status on the next iteration.
         } else {
-            std::thread::sleep(Duration::from_millis(2));
+            await_work(&ended, source, sink.as_ref(), forwarding.awaited())?;
         }
+    }
+}
+
+/// Sleeps until the sandbox `ended` or something `awaited` came. It may return early.
+fn await_work(
+    ended: &OwnedFd,
+    source: &File,
+    sink: Option<&impl AsFd>,
+    awaited: Awaited,
+) -> Result<(), WebError> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut watched = Vec::with_capacity(3);
+    watched.push(PollFd::new(ended, PollFlags::IN));
+    if awaited.commands {
+        watched.push(PollFd::new(source, PollFlags::IN));
+    }
+    if awaited.room
+        && let Some(sink) = sink
+    {
+        watched.push(PollFd::new(sink, PollFlags::OUT));
+    }
+    let timeout = awaited
+        .deadline
+        .map(|deadline| Timespec::try_from(deadline.saturating_duration_since(Instant::now())))
+        .transpose()
+        .map_err(|_| WebError::Limit("supervisor deadline"))?;
+    match poll(&mut watched, timeout.as_ref()) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(error) => Err(std::io::Error::from(error).into()),
     }
 }
 

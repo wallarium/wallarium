@@ -370,13 +370,6 @@ count = 2
 
 [[exception]]
 check = "sleep"
-path = "crates/wlr-web/src/cef_caps.rs"
-reason = "CEF bootstrap polls for the child process to exit."
-debt = "web-poll-sleep"
-count = 1
-
-[[exception]]
-check = "sleep"
 path = "crates/wlr-web/src/cef_session.rs"
 reason = "The startup test helper polls for scope attestation."
 debt = "web-poll-sleep"
