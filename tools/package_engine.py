@@ -496,8 +496,9 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, interrupted=No
     else:
         lines.append(f"  order: systemctl --user stop {UNIT} (old launcher) -> files above"
                      " -> daemon-reload -> start (if previously running or with --start) -> check manager")
-    lines.append("What the service remembers in the format of another version is set aside as *.old-v<N>; "
-                 f"your settings, {loc['settings']}, stay as they are.")
+    lines.append("What the service remembers in the format of another version is set aside as *.old-v<N>"
+                 + (f"; your settings, {loc['settings']}, stay as they are."
+                    if os.path.lexists(loc["settings"]) else "."))
     if interrupted == release:
         lines.append(f"note: completing an interrupted install of {release}")
     elif interrupted is not None:

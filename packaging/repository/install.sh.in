@@ -473,6 +473,13 @@ install_home() {
 
 # ------------------------------------------------------------------ the end of the installation
 
+# A version without a settings file chose these wallpapers. It kept them in intent.json, which no later one reads.
+must_choose_again() {
+	settings=${XDG_CONFIG_HOME:-$HOME/.config}/wallarium/config.toml
+	[ ! -e "$settings" ] && [ ! -L "$settings" ] &&
+		grep -qs '"project"' "$HOME/.local/state/wallarium/intent.json"
+}
+
 # The service starts now in the user's desktop session, and not without one.
 start_service() {
 	[ "$(id -u)" != 0 ] && [ -n "${XDG_RUNTIME_DIR:-}" ] || return 1
@@ -495,8 +502,13 @@ finish_packages() {
 	elif [ "$fresh" = 1 ] || [ "${was_running:-0}" = 1 ]; then
 		start_service || say "Start the wallpaper service from your graphical session: wallarium-session start"
 	fi
-	if [ "$fresh" = 1 ]; then
+	if must_choose_again; then
+		say "Choose your wallpapers and settings again: those of the version before are not carried over, and the"
+		say "screen stays without wallpapers until then. Open Wallarium from the applications menu."
+	elif [ "$fresh" = 1 ]; then
 		say "Choose wallpapers in Wallarium from the applications menu."
+	fi
+	if [ "$fresh" = 1 ]; then
 		say "To start it at login: $GUIDE#start-with-your-session"
 	fi
 }
@@ -657,8 +669,13 @@ show_plan() {
 	if [ "$web" = 0 ] && [ -n "$have_web" ]; then say "  - remove $(echo "$have_web" | tr '\n' ' ')"; fi
 	if [ "$copy" = 1 ]; then
 		say "Then, without root:"
-		say "  - remove the copy of Wallarium from your home directory (~/.local/opt/wallarium); settings and"
-		say "    chosen wallpapers stay. To keep using that copy instead, run this command with --home"
+		if must_choose_again; then
+			say "  - remove the copy of Wallarium from your home directory (~/.local/opt/wallarium). You will have to"
+			say "    choose your wallpapers and settings again. To keep that way of installing, run this command with --home"
+		else
+			say "  - remove the copy of Wallarium from your home directory (~/.local/opt/wallarium); settings and"
+			say "    chosen wallpapers stay. To keep using that copy instead, run this command with --home"
+		fi
 	fi
 }
 
