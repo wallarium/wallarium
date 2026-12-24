@@ -8,8 +8,10 @@
 //! **Writing** never touches the file itself. The new text goes into a
 //! temporary file beside it and the two swap places. What comes out is looked
 //! at: if it is not the text the edit was made for, the person has saved in
-//! between, and the edit is made again on that text, forward, until what comes
-//! out is our own. Symbolic links stay, and so do mode, group and access list
+//! between. Then that very file goes back at once, and the edit is made again
+//! on what is in it. So our text without the person's last save is in place for
+//! two system calls, not for a write to the disk: whoever read it there and
+//! saved would undo the save. Symbolic links stay, and so do mode, group and access list
 //! (decision `architecture/settings-edits-cut-into-text`).
 
 use std::{
@@ -104,9 +106,13 @@ pub(crate) enum Step {
     /// Before the current text is read.
     Read,
     /// The new text is ready beside the file.
+    Prepared,
+    /// The file has just been found unchanged.
     Swap,
-    /// The files have changed places; what came out is not read yet.
+    /// The files have changed places; what came out is not looked at yet.
     Check,
+    /// The person's file is about to go back.
+    PutBack,
 }
 
 impl SettingsFile {
@@ -144,9 +150,7 @@ impl SettingsFile {
     ///
     /// # Errors
     ///
-    /// See [`UpdateError`]. The person's text is in the file in every case but
-    /// one: after [`ReadError::Interrupted`] it lies beside, and the next update
-    /// puts it back.
+    /// See [`UpdateError`]. The person's text is in the file in every case.
     pub fn update(
         &self,
         last_good: &str,
@@ -166,11 +170,12 @@ impl SettingsFile {
         loop {
             let place = Place::find_or_create(&self.path)?;
             let done = place.update(last_good, changes, waker, at)?;
-            // A link was put elsewhere meanwhile: the edit belongs there.
-            if let Some(result) = done
+            // Otherwise the person has saved, or a link was put elsewhere
+            // meanwhile: the edit belongs there.
+            if let Some(text) = done
                 && place.is_at(&self.path)
             {
-                return result;
+                return Ok(text);
             }
         }
     }
@@ -191,89 +196,72 @@ struct Place {
 }
 
 impl Place {
-    /// [`SettingsFile::update`] at this place. `None`: a link was put here
-    /// meanwhile, and nothing is written.
+    /// One attempt of [`SettingsFile::update`] at this place. `None`: the file
+    /// changed meanwhile, and it is as the person left it.
     fn update(
         &self,
         last_good: &str,
         changes: &[Change],
         waker: &Waker,
         at: &mut dyn FnMut(Step),
-    ) -> Result<Option<Result<String, UpdateError>>, UpdateError> {
+    ) -> Result<Option<String>, UpdateError> {
         // The service and the window take turns. A file system without locks
         // leaves them to the swap below, which loses nothing either.
         let _turn = self.lock();
-        self.recover(waker)?;
+        self.recover()?;
 
         at(Step::Read);
-        let mut base = last_good.as_bytes().to_vec();
-        // What the swap should bring out: the text the edit was made for.
-        let mut expected = self.read_text(waker)?;
-        if let Some(text) = &expected {
-            base.clone_from(text);
-        }
-        let mut written = false;
-        loop {
-            let (text, problems) = match changed(&base, changes) {
-                Ok(text) => (text.into_bytes(), None),
-                // The person has saved a text with errors over ours: it is put
-                // back as it is. Before the first swap there is nothing to undo.
-                Err(problems) if written => (base.clone(), Some(problems)),
-                Err(problems) => return Err(UpdateError::Invalid(problems)),
-            };
-            if expected.as_deref().unwrap_or_default() != text {
-                let fresh = self.prepare(&text, expected.as_deref().unwrap_or_default())?;
-                at(Step::Swap);
-                let swapped = if self.exists() {
-                    self.exchange(&fresh, expected.as_deref(), waker)?
-                } else {
-                    self.create(&fresh)?
-                };
-                match swapped {
-                    Swapped::Created => {}
-                    Swapped::Moved => {
-                        // The file came or went meanwhile. If it went, the
-                        // text at hand is still the latest one.
-                        self.discard(&fresh)?;
-                        expected = self.read_text(waker)?;
-                        if let Some(text) = &expected {
-                            base.clone_from(text);
-                        }
-                        continue;
-                    }
-                    Swapped::Exchanged => {
-                        if self.is_link(&fresh) {
-                            // Not a text of anybody: the link goes back.
-                            self.exchange(&fresh, None, waker)?;
-                            self.discard(&fresh)?;
-                            return Ok(None);
-                        }
-                        written = true;
-                        at(Step::Check);
-                        let out = match self.displaced(&fresh, waker) {
-                            Ok(out) => out,
-                            Err(error) => {
-                                if !matches!(error, UpdateError::Read(ReadError::Interrupted)) {
-                                    self.put_back(&fresh, &text, waker)?;
-                                }
-                                return Err(error);
-                            }
-                        };
-                        self.discard(&fresh)?;
-                        if !out.is_empty() && Some(&out) != expected.as_ref() {
-                            expected = Some(text);
-                            base = out;
-                            continue;
-                        }
-                    }
-                }
-                self.sync();
+        let current = match self.open()? {
+            Some(file) => {
+                let text = finished_text(&file, waker)?;
+                Some(Current { file, text })
             }
-            return Ok(Some(match problems {
-                Some(problems) => Err(UpdateError::Invalid(problems)),
-                None => Ok(String::from_utf8(text).expect("an edit of a text is a text")),
-            }));
+            None => None,
+        };
+        // An empty file is no text: a cut save, or a full disk.
+        let base = match &current {
+            Some(current) if !current.text.is_empty() => &current.text[..],
+            _ => last_good.as_bytes(),
+        };
+        let text = changed(base, changes).map_err(UpdateError::Invalid)?;
+        if current.as_ref().map_or(&[][..], |current| &current.text) == text.as_bytes() {
+            return Ok(Some(text));
         }
+
+        let fresh = self.prepare(text.as_bytes(), current.as_ref())?;
+        at(Step::Prepared);
+        // Writing to the disk takes its time; most saves are noticed here,
+        // before anything has moved.
+        if !self.holds(current.as_ref()) {
+            self.discard(&fresh.name)?;
+            return Ok(None);
+        }
+        at(Step::Swap);
+        let swapped = match &current {
+            Some(_) => self.exchange(&fresh.name),
+            None => swap::create(self.directory.as_fd(), &fresh.name, &self.name),
+        };
+        match swapped {
+            Ok(Swapped::Created) => {}
+            Ok(Swapped::Moved) => {
+                self.discard(&fresh.name)?;
+                return Ok(None);
+            }
+            Ok(Swapped::Exchanged) => {
+                at(Step::Check);
+                if !self.is_unchanged(&fresh.name, current.as_ref()) {
+                    self.put_back(&fresh, waker, at)?;
+                    return Ok(None);
+                }
+                self.discard(&fresh.name)?;
+            }
+            Err(error) => {
+                self.discard(&fresh.name)?;
+                return Err(not_written(error));
+            }
+        }
+        self.sync();
+        Ok(Some(text))
     }
 
     fn find(path: &Path) -> Result<Self, ReadError> {
@@ -340,39 +328,39 @@ impl Place {
         Ok(Some(file))
     }
 
-    fn read_text(&self, waker: &Waker) -> Result<Option<Vec<u8>>, ReadError> {
-        let Some(file) = self.open()? else {
-            return Ok(None);
-        };
-        // An empty file is no text: a cut save, or a full disk.
-        Ok(Some(finished_text(&file, waker)?).filter(|text| !text.is_empty()))
-    }
-
     /// Whether `path` still leads here.
     fn is_at(&self, path: &Path) -> bool {
         let id = |directory: &OwnedFd| {
             let info = rustix::fs::fstat(directory).ok()?;
-            Some((info.st_dev, info.st_ino))
+            Some(identity_of(&info))
         };
         Self::find(path)
             .is_ok_and(|now| now.name == self.name && id(&now.directory) == id(&self.directory))
     }
 
-    fn is_link(&self, name: &OsStr) -> bool {
-        rustix::fs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|info| rustix::fs::FileType::from_raw_mode(info.st_mode).is_symlink())
+    /// Whether the file in place is the one that was read (`None`: there was
+    /// none), and nobody has written into it since or does so now.
+    fn holds(&self, read: Option<&Current>) -> bool {
+        match read {
+            Some(_) => self.is_unchanged(&self.name, read),
+            None => identity(&self.directory, &self.name).is_none(),
+        }
     }
 
-    fn exists(&self) -> bool {
-        rustix::fs::statat(&self.directory, &self.name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    /// [`Self::holds`] for the file under another name.
+    fn is_unchanged(&self, name: &OsStr, read: Option<&Current>) -> bool {
+        read.is_some_and(|read| {
+            identity(&self.directory, name) == Some(read.identity())
+                && !matches!(lease::take(&read.file), Lease::Writing)
+                && text(&read.file).is_ok_and(|text| text == read.text)
+        })
     }
 
     /// Writes `text` into a new file beside, with the mode, group and access
     /// list of the file it is to replace.
-    fn prepare(&self, text: &[u8], replaced: &[u8]) -> Result<OsString, UpdateError> {
-        let old = open_regular(&self.directory, &self.name)?;
-        if let Some(old) = &old {
-            let info = rustix::fs::fstat(old)
+    fn prepare(&self, text: &[u8], replaced: Option<&Current>) -> Result<Fresh, UpdateError> {
+        if let Some(old) = replaced {
+            let info = rustix::fs::fstat(&old.file)
                 .map_err(io::Error::from)
                 .map_err(UpdateError::Io)?;
             // The owner's own mark counts too: a swap would go around it.
@@ -382,76 +370,92 @@ impl Place {
                 return Err(UpdateError::ReadOnly);
             }
         }
-        let name = self.fresh_name(text, replaced);
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-        let fresh = rustix::fs::openat(&self.directory, &name, flags, Mode::RUSR | Mode::WUSR)
+        let name = self.fresh_name(text, replaced.map_or(&[], |old| &old.text));
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let file = rustix::fs::openat(&self.directory, &name, flags, Mode::RUSR | Mode::WUSR)
             .map_err(not_written)?;
-        let mut fresh = File::from(fresh);
+        let mut file = File::from(file);
         let filled = (|| {
-            fresh.write_all(text)?;
-            if let Some(old) = &old {
-                copy_access(old, &fresh)?;
+            file.write_all(text)?;
+            if let Some(old) = replaced {
+                copy_access(&old.file, &file)?;
             }
-            fresh.sync_all()
+            file.sync_all()?;
+            // Open for reading only from here on: our own writing would look
+            // like the person's.
+            open_regular(&self.directory, &name).map_err(io::Error::other)
         })();
-        if let Err(error) = filled {
-            self.discard(&name)?;
-            return Err(UpdateError::Io(error));
+        match filled {
+            Ok(Some(file)) => Ok(Fresh {
+                name,
+                current: Current {
+                    file,
+                    text: text.to_vec(),
+                },
+            }),
+            Ok(None) => Err(UpdateError::Io(io::ErrorKind::NotFound.into())),
+            Err(error) => {
+                self.discard(&name)?;
+                Err(UpdateError::Io(error))
+            }
         }
-        Ok(name)
     }
 
-    /// Swaps the prepared file with the one in place, which should hold
-    /// `expected`.
-    fn exchange(
+    /// Swaps the prepared file with the one in place, just found unchanged.
+    fn exchange(&self, fresh: &OsStr) -> Result<Swapped, Errno> {
+        match swap::exchange(self.directory.as_fd(), fresh, &self.name) {
+            // A save from here to the next line is lost. A limit of file
+            // systems without the exchange (NFS, some FUSE).
+            Err(error) if swap::is_unsupported(error) => {
+                swap::replace(self.directory.as_fd(), fresh, &self.name)
+            }
+            swapped => swapped,
+        }
+    }
+
+    /// Puts the file that came out back into place. It is the person's: another
+    /// file, a link, or one that is written right now. If what comes out this
+    /// time is not our own text either, the person has saved once more, and that
+    /// file is the one to put back.
+    fn put_back(
         &self,
-        fresh: &OsStr,
-        expected: Option<&[u8]>,
+        fresh: &Fresh,
         waker: &Waker,
-    ) -> Result<Swapped, UpdateError> {
-        let swapped = swap::exchange(self.directory.as_fd(), fresh, &self.name);
-        let swapped = swapped.or_else(|error| {
-            if !swap::is_unsupported(error) {
-                return Err(error);
+        at: &mut dyn FnMut(Step),
+    ) -> Result<(), UpdateError> {
+        let name = &fresh.name;
+        // What is in place now; it should come out.
+        let mut placed = Placed::Ours;
+        loop {
+            at(Step::PutBack);
+            let incoming = identity(&self.directory, name);
+            match swap::exchange(self.directory.as_fd(), name, &self.name) {
+                Ok(Swapped::Exchanged) => {}
+                // Moved aside by an editor that is about to write a new one.
+                Ok(_) => match swap::create(self.directory.as_fd(), name, &self.name) {
+                    Ok(Swapped::Created) => return Ok(()),
+                    Ok(_) => continue,
+                    Err(error) => return Err(not_written(error)),
+                },
+                Err(error) => return Err(not_written(error)),
             }
-            // The last moment to notice a save; what comes after it is lost.
-            // A limit of file systems without the exchange (NFS, some FUSE).
-            if self.read_text(waker).ok().flatten().as_deref() != expected {
-                return Ok(Swapped::Moved);
+            let came_out = match placed {
+                Placed::Ours => self.is_unchanged(name, Some(&fresh.current)),
+                // An older save of the person, which the newer one replaces;
+                // but not while an editor still writes into it.
+                Placed::Theirs(older) if identity(&self.directory, name) == older => {
+                    if let Some(file) = open_regular(&self.directory, name).ok().flatten() {
+                        finished_text(&file, waker)?;
+                    }
+                    true
+                }
+                Placed::Theirs(_) => false,
+            };
+            if came_out {
+                return self.discard(name);
             }
-            swap::replace(self.directory.as_fd(), fresh, &self.name)
-        });
-        swapped.map_err(|error| self.gave_up(fresh, error))
-    }
-
-    fn create(&self, fresh: &OsStr) -> Result<Swapped, UpdateError> {
-        swap::create(self.directory.as_fd(), fresh, &self.name)
-            .map_err(|error| self.gave_up(fresh, error))
-    }
-
-    fn gave_up(&self, fresh: &OsStr, error: Errno) -> UpdateError {
-        match self.discard(fresh) {
-            Ok(()) => not_written(error),
-            Err(error) => error,
+            placed = Placed::Theirs(incoming);
         }
-    }
-
-    /// What the swap brought out, once nobody writes into it any more.
-    fn displaced(&self, name: &OsStr, waker: &Waker) -> Result<Vec<u8>, UpdateError> {
-        match open_regular(&self.directory, name)? {
-            Some(file) => Ok(finished_text(&file, waker)?),
-            // Taken away by somebody else: nothing to compare with.
-            None => Ok(Vec::new()),
-        }
-    }
-
-    /// Undoes a swap that brought out a file we cannot read: it is the person's.
-    fn put_back(&self, fresh: &OsStr, ours: &[u8], waker: &Waker) -> Result<(), UpdateError> {
-        self.exchange(fresh, Some(ours), waker)?;
-        if self.displaced(fresh, waker).is_ok_and(|out| out == ours) {
-            self.discard(fresh)?;
-        }
-        Ok(())
     }
 
     fn discard(&self, name: &OsStr) -> Result<(), UpdateError> {
@@ -489,28 +493,72 @@ impl Place {
     /// Cleans up after a program that ended in the middle of an update. Its
     /// file holds our own text, or the replaced one, or, if the person saved at
     /// that very moment, theirs: that one goes back into place.
-    fn recover(&self, waker: &Waker) -> Result<(), UpdateError> {
+    fn recover(&self) -> Result<(), UpdateError> {
         let prefix = self.fresh_prefix();
         let entries = rustix::fs::Dir::read_from(&self.directory).map_err(not_written)?;
         for entry in entries {
             let entry = entry.map_err(not_written)?;
             let name = OsStr::from_bytes(entry.file_name().to_bytes());
-            let Some((text, replaced)) = marks(name, &prefix) else {
+            let Some((ours, replaced)) = marks(name, &prefix) else {
                 continue;
             };
-            let left = mark(&self.displaced(name, waker)?);
-            if left != text && left != replaced && left != mark(b"") {
-                let current = self.read_text(waker)?.map(|text| mark(&text));
-                // Still our text: nobody has saved since.
-                if current == Some(text) {
-                    swap::replace(self.directory.as_fd(), name, &self.name).map_err(not_written)?;
-                    continue;
-                }
+            let mark_of = |name| {
+                let file = open_regular(&self.directory, name).ok().flatten()?;
+                Some(mark(&text(&file).ok()?))
+            };
+            let left = mark_of(name);
+            let known = [ours, replaced, mark(b"")].map(Some).contains(&left);
+            // Still our text in place: nobody has saved since.
+            if !known && mark_of(&self.name) == Some(ours) {
+                swap::replace(self.directory.as_fd(), name, &self.name).map_err(not_written)?;
+            } else {
+                self.discard(name)?;
             }
-            self.discard(name)?;
         }
         Ok(())
     }
+}
+
+/// A file and the text that was read from it.
+struct Current {
+    file: File,
+    text: Vec<u8>,
+}
+
+impl Current {
+    fn identity(&self) -> Identity {
+        let info = rustix::fs::fstat(&self.file).expect("an open file has a state");
+        identity_of(&info)
+    }
+}
+
+/// Our new text under its temporary name.
+struct Fresh {
+    name: OsString,
+    current: Current,
+}
+
+/// Whose file a swap has put into place.
+enum Placed {
+    Ours,
+    Theirs(Option<Identity>),
+}
+
+/// Tells files apart as long as one of them is open.
+type Identity = (u64, u64);
+
+fn identity_of(info: &Stat) -> Identity {
+    // The width of the fields differs between systems.
+    fn wide(number: impl TryInto<u64>) -> u64 {
+        number.try_into().unwrap_or(u64::MAX)
+    }
+    (wide(info.st_dev), wide(info.st_ino))
+}
+
+/// The entry `name` itself, a link not followed.
+fn identity(directory: &OwnedFd, name: &OsStr) -> Option<Identity> {
+    let info = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    Some(identity_of(&info))
 }
 
 const FRESH_SUFFIX: &str = ".wallarium";

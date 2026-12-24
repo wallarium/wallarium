@@ -30,7 +30,7 @@ enum Way {
 }
 
 const WAYS: [Way; 3] = [Way::Rename, Way::InPlace, Way::Aside];
-const STEPS: [Step; 3] = [Step::Read, Step::Swap, Step::Check];
+const STEPS: [Step; 4] = [Step::Read, Step::Prepared, Step::Swap, Step::Check];
 
 fn save(path: &Path, way: Way, text: &str) {
     let middle = text.floor_char_boundary(text.len() / 2);
@@ -161,30 +161,51 @@ fn a_save_at_any_moment_in_any_way_keeps_both() {
     }
 }
 
-/// The person's editor holds its own text: the second save has what the first had.
+/// The person's editor holds its own text: the second save has what the first
+/// had. The second one comes at the worst moments: over our text, and while the
+/// first is on its way back.
 #[test]
 fn two_saves_during_one_update_leave_the_second() {
-    for first in WAYS {
-        for second in WAYS {
-            let home = Home::with(TEXT);
-            let buffer = format!("{TEXT}# раз\n");
-            let mut step = 0;
-            let text = home.update_with(99, &mut |at| {
-                step += 1;
-                match (step, at) {
-                    (2, Step::Swap) => save(home.path(), first, &buffer),
-                    (3, Step::Check) => save(home.path(), second, &format!("{buffer}# два\n")),
-                    _ => {}
-                }
-            });
-            text.unwrap();
-            let text = home.text();
-            assert!(
-                text.contains("# раз\n# два"),
-                "{first:?} {second:?}\n{text}"
-            );
+    for moment in [Step::Check, Step::PutBack] {
+        for first in WAYS {
+            for second in WAYS {
+                let home = Home::with(TEXT);
+                let buffer = format!("{TEXT}# раз\n");
+                let mut saves = 0;
+                home.update_with(99, &mut |at| {
+                    if saves == 0 && at == Step::Swap {
+                        save(home.path(), first, &buffer);
+                        saves = 1;
+                    } else if saves == 1 && at == moment {
+                        save(home.path(), second, &format!("{buffer}# два\n"));
+                        saves = 2;
+                    }
+                })
+                .unwrap();
+                let text = home.text();
+                let context = format!("{moment:?} {first:?} {second:?}\n{text}");
+                assert_eq!(saves, 2, "{context}");
+                assert!(text.contains("# раз\n# два"), "{context}");
+                assert_eq!(home.left_over(), [""; 0], "{context}");
+            }
         }
     }
+}
+
+/// Nobody who reads the file at any moment finds it without the last save, but
+/// for the two calls between which it goes back.
+#[test]
+fn our_text_without_the_last_save_does_not_stay() {
+    let home = Home::with(TEXT);
+    let mut saved = false;
+    home.update_with(99, &mut |at| {
+        if at == Step::Swap && !std::mem::replace(&mut saved, true) {
+            save(home.path(), Way::Rename, &format!("{TEXT}# человек\n"));
+        } else if saved && !matches!(at, Step::Check | Step::PutBack) {
+            assert!(home.text().contains("# человек"), "{at:?}");
+        }
+    })
+    .unwrap();
 }
 
 /// `echo > file` that has begun before the swap ends after it.
@@ -235,6 +256,7 @@ fn a_wait_for_an_editor_can_be_ended_and_loses_nothing() {
         Err(UpdateError::Read(ReadError::Interrupted))
     ));
     let mut held = held.unwrap();
+    assert_eq!(home.left_over(), [""; 0], "nothing is left beside");
     held.write_all(b"[monitor.any]\nfps = 7\n# late\n").unwrap();
     drop(held);
     assert_eq!(
@@ -266,7 +288,7 @@ fn a_program_that_dies_leaves_the_persons_text() {
             }));
             assert!(died.is_err());
             let text = home.update(50).unwrap();
-            let saved = way.is_some() && step != Step::Read;
+            let saved = way.is_some() && step >= Step::Swap;
             assert_eq!(
                 text.contains("# человек"),
                 saved,
@@ -515,7 +537,15 @@ fn nothing_of_the_person_is_lost_in_a_race() {
             let start = buffer.find("# человек").unwrap();
             buffer.truncate(start);
             buffer += &format!("# человек {round}\n# конец\n");
-            save(home.path(), *dice.pick(&WAYS), &buffer);
+            let way = *dice.pick(&WAYS);
+            save(home.path(), way, &buffer);
+            // Nobody else saves, so each save is there from now on.
+            let text = home.file.read(&home.waker).unwrap();
+            let text = String::from_utf8(text).unwrap();
+            assert!(
+                text.contains(&format!("# человек {round}\n")),
+                "seed {seed} round {round} {way:?}\n{text}"
+            );
             if dice.below(3) == 0 {
                 thread::sleep(Duration::from_micros(300));
             }
