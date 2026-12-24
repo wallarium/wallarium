@@ -2101,7 +2101,7 @@ impl Server {
         {
             let restarting = group_id(key).is_some_and(|id| {
                 self.group_restarts(id)
-                    && !self.separating.contains(id)
+                    && !self.group_gives_way(id)
                     && !self.group_muted(id)
                     && self.shared_desired.as_ref().is_some_and(|shared| {
                         shared.specifications().iter().any(|specification| {

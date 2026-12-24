@@ -4216,7 +4216,6 @@ fn stopping_a_separating_member_discards_its_late_prepared_without_failing_its_s
     let pid = group.worker.owned.id();
     let server = &mut fixture.base.server;
     server.groups.insert("desk".into(), group);
-    server.separating.insert("desk".into());
     server.output_owners_invariant().unwrap();
     assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
 
@@ -5521,7 +5520,6 @@ fn retirement_of_the_previous_group_preserves_the_committed_members_state() {
     });
     assert_regrouped_active(&mut fixture, id, root);
     let server = fixture.server();
-    assert!(!server.separating.contains("desk"));
     let ticket = server.groups[id].members[0].expected.address.ticket;
     assert_eq!(server.groups[id].members[0].expected.address.output, "A");
     let a = &server.state.outputs["A"];
@@ -5627,7 +5625,6 @@ fn regrouping_with_a_reused_id_waits_for_the_retiring_root() {
     );
     let root = server.groups["desk"].worker.ticket;
     assert_ne!(root.request, old_root);
-    assert!(!server.separating.contains("desk"));
     prepare_group_frames(&mut fixture, "desk", root, &mut peer);
     present_group_frames(&mut fixture, "desk", root, 0, &mut peer);
     present_group_frames(&mut fixture, "desk", root, 1, &mut peer);
@@ -5677,7 +5674,7 @@ fn prepare_regrouping(fixture: &mut MbbFixture) -> (Ticket, UnixStream) {
     fixture.server().output_owners_invariant().unwrap();
     set_assignment_a(fixture.server(), shown);
     fixture.server().output_owners_invariant().unwrap();
-    assert!(fixture.server().separating.contains("desk"));
+    assert!(fixture.server().group_gives_way("desk"));
     assert_eq!(
         running_member(fixture.server(), "A"),
         (MemberStage::Active, false)

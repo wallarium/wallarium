@@ -2827,10 +2827,6 @@ struct Server {
     /// Content a Shared process refused after preparing it (decision
     /// `shared/auto-topology`, transition 7), read before anything is planned.
     refusals: topology_refusals::Refusals,
-    /// Running Shared generations, by group id, whose candidate refused its
-    /// content (decision `shared/refusal-cache`): each member keeps showing
-    /// until the separate process of its output presents.
-    separating: BTreeSet<String>,
     /// Wakes the dispatch loop for in-process sources without an fd of their
     /// own (desktop signal sources, audio actors). `serve` replaces it with the control
     /// queue's waker so one fd covers every such source.
@@ -3920,7 +3916,6 @@ impl Server {
             seen_outputs: output_registry::OutputRegistry::default(),
             output_source: output_registry::OutputSource::default(),
             refusals,
-            separating: BTreeSet::new(),
             waker: crate::wake::Waker::new().context("creating manager loop wake fd")?,
         })
     }

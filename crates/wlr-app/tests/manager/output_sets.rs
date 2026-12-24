@@ -649,7 +649,6 @@ fn removing_assignments_reports_only_the_failed_shared_member() {
         if separating {
             // The running members outlive their old plan and are released
             // by reconcile.
-            server.separating.insert("desk".to_owned());
             server.shared_desired = None;
         }
         let previous = owe_a_and_b(server);

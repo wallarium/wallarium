@@ -1282,11 +1282,8 @@ impl Server {
             // Make-before-break when the running generation shows and two
             // generations fit (rule 1): it keeps showing, each member
             // detaches at the first frame of its output's separate process
-            // (`launch_output`, `separating_member`). Otherwise it retires
-            // first.
-            if self.group_switch(id) == GroupSwitch::MakeBeforeBreak {
-                self.separating.insert(id.to_owned());
-            } else {
+            // (`launch_output`). Otherwise it retires first.
+            if self.group_switch(id) != GroupSwitch::MakeBeforeBreak {
                 result = crate::web::finish(result, self.retire_group(id));
             }
         }
@@ -1644,7 +1641,7 @@ impl Server {
                 // that took over must release the removed outputs by ticket.
                 self.reconcile_candidate_removal(&id, &intent.touched, failures);
             }
-            if self.separating.contains(&id) {
+            if next.group(&id).is_none() && previous.group(&id).is_none() {
                 // The remaining pictures belong to this generation until
                 // the next process takes over (decision `shared/output-owners`).
                 failures.step(|step| self.release_separating(&id, &next, &touched, step));
@@ -2449,19 +2446,14 @@ impl Server {
             // unless the refusal cache still requires a separate process.
             return Ok(!self.refused(&assignment, &super::topology::ProjectFacts::default()));
         }
-        if !self.candidates.contains_key(name) && self.separating_member(name).is_some() {
+        if !self.candidates.contains_key(name) && self.live_member(name).is_some() {
+            // A Shared process that the plan took the output out of still shows
+            // it: its content was refused there, or it committed after the change
+            // was accepted. Its picture stays until the next process has one.
             if !self.output_audio_launch_ready(&assignment) {
                 return Ok(false);
             }
             return self.start_separate(name, assignment);
-        }
-        if !self.candidates.contains_key(name)
-            && let Some((process, _)) = self.live_member(name)
-        {
-            // A Shared process that the plan took the output out of still shows
-            // it: it could have committed after the change was accepted.
-            self.apply_detach(&process, name)?;
-            return Ok(false);
         }
         if self.output_held_by_group(name) || self.candidates.contains_key(name) {
             return Ok(false);
@@ -2743,7 +2735,7 @@ impl Server {
     /// Starts the separate process of `name` next to its running Shared
     /// member (decision `shared/refusal-cache`, make-before-break): its
     /// ticket takes the output's candidate slot, the member keeps the
-    /// running one until this process presents (`separating_member`).
+    /// running one until this process presents.
     fn start_separate(&mut self, name: &str, assignment: Assignment) -> Result<bool> {
         if self.recovery.partial_output(name)
             || self.quarantine.iter().any(|worker| worker.output == name)
