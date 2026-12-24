@@ -946,10 +946,11 @@ fn property_control() -> (
     })
 }
 
-/// A reset of the graphics device often takes the compositor down with it; a run
-/// that was only asked to stop has no cause at all.
+/// A reset of the card often takes the compositor down with it. The other ends
+/// of the device are no reset, and a run that was only asked to stop has no cause.
 #[test]
-fn a_lost_device_outranks_a_lost_compositor_and_needs_a_failure() {
+fn only_a_lost_device_is_named_gpu_lost_and_only_for_a_failure() {
+    use wlr_render::DeviceEnd;
     let compositor = || {
         Err::<(), _>(anyhow::Error::from(
             wlr_platform::PlatformError::WaylandCompositorLost {
@@ -958,24 +959,32 @@ fn a_lost_device_outranks_a_lost_compositor_and_needs_a_failure() {
             },
         ))
     };
-    for (lost, result, cause) in [
-        (false, compositor(), Some("compositor-lost")),
-        (true, compositor(), Some("gpu-lost")),
+    let failed = || Err(anyhow::anyhow!("present failed"));
+    for (end, result, cause) in [
+        (None, failed(), None),
+        (None, compositor(), Some("compositor-lost")),
+        (Some(DeviceEnd::Lost), failed(), Some("gpu-lost")),
+        (Some(DeviceEnd::Lost), compositor(), Some("gpu-lost")),
+        (Some(DeviceEnd::Lost), Ok(()), None),
         (
-            true,
-            Err(anyhow::anyhow!("present failed")),
-            Some("gpu-lost"),
+            Some(DeviceEnd::OutOfMemory),
+            failed(),
+            Some("gpu-out-of-memory"),
         ),
-        (false, Err(anyhow::anyhow!("present failed")), None),
-        (true, Ok(()), None),
+        (
+            Some(DeviceEnd::OutOfMemory),
+            compositor(),
+            Some("compositor-lost"),
+        ),
+        (Some(DeviceEnd::Driver), failed(), None),
     ] {
         let (control, events) = property_control();
-        if lost {
-            control.gpu_lost();
+        if let Some(end) = end {
+            control.device_ended(end);
         }
         control.finish(&result).expect("terminal receipt");
         let receipt = events.try_recv().expect("receipt");
-        assert_eq!(receipt["cause"].as_str(), cause, "{lost} {result:?}");
+        assert_eq!(receipt["cause"].as_str(), cause, "{end:?} {result:?}");
     }
 }
 

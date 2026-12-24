@@ -624,9 +624,9 @@ impl Adapter {
         )))
     }
 
-    /// Whether wgpu reported the loss of the process's device.
-    pub(super) fn lost(&self) -> bool {
-        self.0.ensure_device_available().is_err()
+    /// How the process's device ended; `None` while it can be used.
+    pub(super) fn device_end(&self) -> Option<wlr_render::DeviceEnd> {
+        self.0.device_end()
     }
 
     /// A sink on `target`, its capabilities on the adapter and the GPU it
