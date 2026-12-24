@@ -68,7 +68,7 @@ impl FileTrouble {
         }
         let fault = match own? {
             Trouble::ReadOnly => Fault::ReadOnly,
-            Trouble::Mistake { first, more } => Fault::Mistake {
+            Trouble::Mistake { first, more, .. } => Fault::Mistake {
                 line: first.place.line,
                 why: Some(sentence(first)),
                 more: *more,
@@ -81,6 +81,16 @@ impl FileTrouble {
             window_waits,
             path: own_path.to_owned(),
         })
+    }
+
+    /// An empty file, for a program that needs what was in it.
+    pub fn empty(path: &Path) -> Self {
+        Self {
+            fault: Fault::Empty,
+            acting: None,
+            window_waits: false,
+            path: path.to_owned(),
+        }
     }
 
     /// What the service alone says: without the reason of a mistake.
@@ -154,20 +164,33 @@ impl FileTrouble {
         }
     }
 
+    /// More about it, if there is more.
+    fn why(&self) -> Option<&str> {
+        match &self.fault {
+            Fault::Mistake { why, .. } => why.as_deref(),
+            Fault::Unreadable(reason) => Some(reason.as_str()).filter(|reason| !reason.is_empty()),
+            Fault::ReadOnly | Fault::Empty | Fault::Missing => None,
+        }
+    }
+
+    /// What is wrong and why, for a command that cannot go on.
+    pub fn reason(&self) -> String {
+        let title = self.title();
+        match self.why() {
+            Some(why) => format!("{title}: {why}"),
+            None => title,
+        }
+    }
+
     /// The reason if there is one, what acts now, what waits, and where the file is.
     pub fn text(&self, home: Option<&Path>) -> String {
         let path = crate::paths::shown(&self.path, home);
-        let why = match &self.fault {
-            Fault::ReadOnly => {
-                return tr!(
-                    "Language, appearance and library are changed in the file itself: {}",
-                    path
-                );
-            }
-            Fault::Mistake { why, .. } => why.as_deref(),
-            Fault::Unreadable(reason) => Some(reason.as_str()).filter(|reason| !reason.is_empty()),
-            Fault::Empty | Fault::Missing => None,
-        };
+        if self.fault == Fault::ReadOnly {
+            return tr!(
+                "Language, appearance and library are changed in the file itself: {}",
+                path
+            );
+        }
         let more = match self.fault {
             Fault::Mistake { more, .. } if more > 0 => Some(tr!(
                 "More mistakes: {}. “wallarium config check” shows them all.",
@@ -185,7 +208,7 @@ impl FileTrouble {
             tr!("Until it is corrected, language, appearance and library cannot be changed in the window.")
         });
         let place = tr!("File: {}", path);
-        [why, more.as_deref(), acting, waits, Some(&place)]
+        [self.why(), more.as_deref(), acting, waits, Some(&place)]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -266,6 +289,7 @@ pub(crate) mod tests {
         let problems = wlr_config::read(text).problems;
         Trouble::Mistake {
             more: problems.len() - 1,
+            library: None,
             first: problems.into_iter().next().expect("a mistake"),
         }
     }
