@@ -650,9 +650,6 @@ msgstr "Кадры отправляются на экран с заданной 
 msgid "This wallpaper reacts to the mouse"
 msgstr "Эти обои реагируют на мышь"
 
-msgid "Parallax and interaction. Clicks on the wallpaper do not go to the desktop."
-msgstr "Параллакс и интерактив. Клики по обоям не уходят на рабочий стол."
-
 msgid "Off for all wallpapers in Settings"
 msgstr "Выключено для всех обоев в Настройках"
 
@@ -1634,9 +1631,6 @@ msgstr "{} — файл пакета"
 msgid "Speed of effects"
 msgstr "Скорость эффектов"
 
-msgid "How fast the wallpaper's animation, video and sound run. Applied right away."
-msgstr "Как быстро идут анимация, видео и звук обоев. Применяется сразу."
-
 msgid "Web wallpapers do not support changing the speed"
 msgstr "Веб-обои не поддерживают изменение скорости"
 
@@ -2192,3 +2186,21 @@ msgstr "Служба обоев не нашла эти обои."
 
 msgid "Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."
 msgstr "Проверьте, что папка обоев на месте и добавлена в библиотеку в настройках, и выберите обои снова."
+
+msgid "How fast the wallpaper's animation, video and sound run. Applied right away, on every monitor with this wallpaper."
+msgstr "Как быстро идут анимация, видео и звук обоев. Меняется сразу и на всех мониторах с этими обоями."
+
+msgid "Parallax and interaction; the same on every monitor with this wallpaper. Clicks on the wallpaper do not go to the desktop."
+msgstr "Параллакс и взаимодействие — одинаково на всех мониторах с этими обоями. Щелчки по обоям не попадают на рабочий стол."
+
+msgid "The same on every monitor with this wallpaper."
+msgstr "Одинаково на всех мониторах с этими обоями."
+
+msgid "The wallpaper service does not accept this value. Choose another one."
+msgstr "Служба обоев не принимает это значение. Выберите другое."
+
+msgid "This wallpaper does not have this option any more. Select the wallpaper again."
+msgstr "У этих обоев больше нет такой настройки. Выберите обои заново."
+
+msgid "The wallpaper service does not know this setting. Update the app and the engine to the same build."
+msgstr "Служба обоев не знает эту настройку. Обновите приложение и движок до одной сборки."

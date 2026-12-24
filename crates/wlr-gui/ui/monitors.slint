@@ -12,6 +12,7 @@ import { FadingDesktopMapBadge, DesktopNotices, DesktopText } from "desktop_warn
 import { PageNote } from "page_note.slint";
 import { FitCard } from "fit.slint";
 import { FocusTarget } from "focus.slint";
+import { Refused, RefusedNote } from "refused.slint";
 import { PlaybackRateCard, RateBackend } from "playback.slint";
 import { Check, MixedLine } from "checked.slint";
 import { KnobsBackend, MonitorDots, MultiKnobSlider } from "multi_knob_slider.slint";
@@ -846,6 +847,7 @@ export component MonitorsPage inherits Rectangle {
                                 kind: 0;
                             }
                             FrameRatePresets { }
+                            if Refused.at("monitor.fps") != "": RefusedNote { place: "monitor.fps"; }
                             Row {
                                 label: @tr("In step with the monitor");
                                 hint: @tr("Only rates that divide the monitor's refresh rate evenly: frames come at equal intervals, motion without jerks.");
@@ -905,6 +907,7 @@ export component MonitorsPage inherits Rectangle {
 
                         if Backend.monitor-has-assignment: Section {
                             title: @tr("Screen updates");
+                            subtitle: @tr("The same on every monitor with this wallpaper.");
                             Segmented {
                                 accessible-label: @tr("Screen updates");
                                 options: [@tr("On change"), @tr("Constant")];
@@ -915,6 +918,7 @@ export component MonitorsPage inherits Rectangle {
                                     Backend.settings-edited();
                                 }
                             }
+                            if Refused.at("wallpaper.frame_pacing") != "": RefusedNote { place: "wallpaper.frame_pacing"; }
                             Rectangle {
                                 property <string> source-help: @tr("A frame goes to the screen only when the picture changes: a still picture costs almost nothing.");
                                 property <string> fixed-help: @tr("Frames go to the screen at the set frame rate even when the picture is still. More load.");
@@ -961,6 +965,7 @@ export component MonitorsPage inherits Rectangle {
                                 shown: Backend.mixed-occ && Backend.edit-occ-mode != 1;
                                 values: Backend.mixed-occ-values;
                             }
+                            if Refused.at("monitor.when_covered") != "": RefusedNote { place: "monitor.when_covered"; }
                             PolicyRow {
                                 stacked: true;
                                 label: @tr("Fullscreen window");
@@ -980,10 +985,12 @@ export component MonitorsPage inherits Rectangle {
                                 shown: Backend.mixed-fs && Backend.edit-fs-mode != 1;
                                 values: Backend.mixed-fs-values;
                             }
+                            if Refused.at("monitor.when_fullscreen") != "": RefusedNote { place: "monitor.when_fullscreen"; }
                         }
 
                         if Backend.monitor-has-assignment && Backend.monitor-is-video: Section {
                             title: @tr("Advanced");
+                            subtitle: @tr("The same on every monitor with this wallpaper.");
                             Row {
                                 label: @tr("Video color conversion on the CPU (compatibility)");
                                 hint: @tr("Turn on if video colors are wrong or the video does not show. Uses more CPU.");
@@ -999,6 +1006,7 @@ export component MonitorsPage inherits Rectangle {
                                     }
                                 }
                             }
+                            if Refused.at("wallpaper.video_color") != "": RefusedNote { place: "wallpaper.video_color"; }
                         }
                         VerticalLayout {
                             VerticalLayout {
@@ -1044,7 +1052,7 @@ export component MonitorsPage inherits Rectangle {
                                                 pointer-hint := Text {
                                                     width: parent.width;
                                                     y: 0px;
-                                                    text: @tr("Parallax and interaction. Clicks on the wallpaper do not go to the desktop.");
+                                                    text: @tr("Parallax and interaction; the same on every monitor with this wallpaper. Clicks on the wallpaper do not go to the desktop.");
                                                     color: Theme.muted;
                                                     font-size: Theme.font-s;
                                                     wrap: word-wrap;
@@ -1078,6 +1086,7 @@ export component MonitorsPage inherits Rectangle {
                                         shown: Backend.mixed-pointer;
                                         values: Backend.mixed-pointer-values;
                                     }
+                                    if Refused.at("wallpaper.mouse") != "": RefusedNote { place: "wallpaper.mouse"; }
                                 }
                             }
                         }

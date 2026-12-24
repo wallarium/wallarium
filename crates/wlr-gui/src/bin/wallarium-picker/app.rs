@@ -45,6 +45,7 @@ use wlr_gui::{
     problem,
     prop_reset::{self, Reset},
     properties::{self, Property, PropertyKind},
+    refusals::Refusals,
     rejected,
     save_errors::{SaveErrors, UserFile},
     settings_keeper::{self, Keeper, News, Seen, Trouble},
@@ -54,7 +55,7 @@ use wlr_gui::{
 use wlr_host_env::steam::{Source, SourceKind, SteamLibraries};
 
 use crate::{
-    AppWindow, Backend, CardData, CardGridData, DetailsData, MonitorData, RejectedData,
+    AppWindow, Backend, CardData, CardGridData, DetailsData, MonitorData, Refused, RejectedData,
     ServiceBackend, SourceRow, ToastData,
     frame_stats::FrameStats,
     media::{self, FrameReady, Player, ThumbPool, ThumbReady},
@@ -733,6 +734,8 @@ pub struct App {
     /// Fresh status reads started by accepted-pending deadlines.
     pending_status: HashMap<Ticket, PendingStatus>,
     manager_edits: ManagerEdits,
+    /// Settings the service did not take, for the notes beside them.
+    refusals: Rc<RefCell<Refusals>>,
     applying: bool,
 
     // Details.
@@ -859,6 +862,7 @@ impl App {
         apply_language(prefs.language.resolve());
         backend.set_tags(view::strings([backend.get_all_tags_label()]));
 
+        let refusals = Rc::<RefCell<Refusals>>::default();
         let app = App {
             window: window.as_weak(),
             frame_stats: FrameStats::install(window),
@@ -916,6 +920,7 @@ impl App {
             pending: HashMap::new(),
             pending_status: HashMap::new(),
             manager_edits: ManagerEdits::default(),
+            refusals: Rc::clone(&refusals),
             applying: false,
             props: Vec::new(),
             typing: None,
@@ -981,6 +986,9 @@ impl App {
         app.borrow_mut().keep_settings();
         app.borrow_mut().say_lost_settings();
         knobs_ui::wire(window);
+        window
+            .global::<Refused>()
+            .on_text(move |place, _| refusals.borrow().at(&place).into());
         App::start_scan(&app.borrow());
         Ok(())
     }
@@ -2687,6 +2695,9 @@ impl App {
         if self.status.is_none() && matches!(action, Pending::FirstWallpaper { .. }) {
             return None;
         }
+        if matches!(request, Request::Change(_)) {
+            self.show_refusals(Refusals::default());
+        }
         let link = self.link.as_ref()?;
         let scope = CommandScope::for_request(&request, self.generation)?;
         let pending = PendingRequest::new(action, wanted, &self.views, &mut self.feedback);
@@ -2702,6 +2713,18 @@ impl App {
         self.pending.insert(ticket, pending);
         self.refresh_applying();
         Some(ticket)
+    }
+
+    /// Notes beside the settings that were not taken.
+    fn show_refusals(&self, refusals: Refusals) {
+        if *self.refusals.borrow() == refusals {
+            return;
+        }
+        self.refusals.replace(refusals);
+        if let Some(window) = self.window() {
+            let refused = window.global::<Refused>();
+            refused.set_turn(refused.get_turn().wrapping_add(1));
+        }
     }
 
     fn on_status(&mut self, status: Status, forget_source: Option<ForgetStatusSource>) -> bool {
@@ -2994,6 +3017,7 @@ impl App {
                 let Some(CommandToast::Error { code, error }) = failure_toast else {
                     return;
                 };
+                self.show_refusals(Refusals::of(&failure.refused));
                 if pending.takes_knob_back(&self.form) {
                     self.load_monitor_settings(false);
                 }

@@ -296,6 +296,13 @@ pub fn failure_key(failure: &Failure) -> ErrorKey {
     if let Some(rejection) = failure.rejection {
         return rejection_key(rejection);
     }
+    if let [refused] = &failure.refused[..] {
+        match refused.code.as_str() {
+            "unknown-property" => return ErrorKey::UnknownProperty,
+            "wrong-property-value" => return ErrorKey::TypeMismatch,
+            _ => {}
+        }
+    }
     if let Some(code) = failure.code {
         return code_key(code);
     }

@@ -12,6 +12,7 @@ import { FocusRing, FocusTarget } from "focus.slint";
 import { A11y } from "a11y.slint";
 import { Check } from "checked.slint";
 import { WallpaperSound } from "sound.slint";
+import { Refused, RefusedNote } from "refused.slint";
 
 // Monitors drawn in their desktop arrangement; a monitor whose wallpaper the
 // manager is restarting is veiled with "Restarting…". Each is chosen on its
@@ -963,9 +964,15 @@ export component DetailsPanel inherits Rectangle {
                                 selected => { Backend.preset-chosen(self.current-index); }
                             }
                         }
-                        for item in Backend.props: PropEditor {
-                            prop: item;
-                            editable: Backend.props-mode == 0;
+                        for item in Backend.props: VerticalLayout {
+                            spacing: 4px;
+                            PropEditor {
+                                prop: item;
+                                editable: Backend.props-mode == 0;
+                            }
+                            if Refused.at("property." + item.name) != "": RefusedNote {
+                                place: "property." + item.name;
+                            }
                         }
                         if Backend.playback-mode != 0: Row {
                             label: @tr("Speed of effects");

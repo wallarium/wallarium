@@ -5,6 +5,7 @@
 import { FocusTarget } from "focus.slint";
 import { Theme } from "theme.slint";
 import { Section, StatusNote } from "widgets.slint";
+import { Refused, RefusedNote } from "refused.slint";
 import { KnobRowData, KnobsBackend, MultiKnobSlider } from "multi_knob_slider.slint";
 
 export global RateBackend {
@@ -21,7 +22,7 @@ export global RateBackend {
 export component PlaybackRateCard inherits Section {
     property <KnobRowData> rate-row: KnobsBackend.rows[1];
     title: @tr("Speed of effects");
-    subtitle: RateBackend.mode == 3 ? @tr("How fast the wallpaper's animation, video and sound run. Applied right away.") : "";
+    subtitle: RateBackend.mode == 3 ? @tr("How fast the wallpaper's animation, video and sound run. Applied right away, on every monitor with this wallpaper.") : "";
 
     if RateBackend.mode == 1: Text {
         text: @tr("Web wallpapers do not support changing the speed");
@@ -73,6 +74,7 @@ export component PlaybackRateCard inherits Section {
             }
         }
     }
+    if Refused.at("wallpaper.speed") != "": RefusedNote { place: "wallpaper.speed"; }
     if RateBackend.mode == 3: StatusNote {
         has-icon: false;
         data: {
