@@ -2133,7 +2133,8 @@ impl Server {
         if self.quiesce.is_some() || self.recovery.shutdown_started() {
             return Ok(());
         }
-        if self.launches_wait_for_display() {
+        // Whoever calls: nothing starts beside a process of the previous manager.
+        if self.previous.is_some() || self.launches_wait_for_display() {
             return Ok(());
         }
         let around = self.planned_around_now();

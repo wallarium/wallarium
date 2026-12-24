@@ -318,3 +318,20 @@ fn a_stop_while_waiting_is_clean() {
         .unwrap();
     assert!(next.enabled.contains("A"));
 }
+
+/// Whoever asks for the owed launches: an output that owes a change its end is
+/// not started beside the old process.
+#[test]
+fn an_owed_launch_waits_for_the_previous_manager() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.scene_assignment("A");
+    fixture.install(vec![assignment]);
+    fixture.server.enabled.insert("A".into());
+    fixture.server.persist(None, true).unwrap();
+    let _display = Display::of(&fixture.server.directory.clone());
+    let mut next = next_service(&mut fixture);
+    next.owe_transactions(&BTreeSet::from(["A".to_owned()]));
+    assert!(!next.launches().is_empty(), "the launch is owed");
+    next.launch_owed(false).unwrap();
+    assert!(next.rejections.owes("A") && next.owns_nothing());
+}
