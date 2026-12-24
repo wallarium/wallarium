@@ -25,8 +25,8 @@ msgstr "Пауза"
 msgid "Playback resumed"
 msgstr "Воспроизведение продолжено"
 
-msgid "Wallpapers started"
-msgstr "Обои запущены"
+msgid "Wallpapers are on"
+msgstr "Обои включены"
 
 msgid "Recovery started"
 msgstr "Восстановление запущено"
@@ -2249,3 +2249,6 @@ msgstr "Выйти не удалось, попробуйте ещё раз"
 
 msgid "the wallpaper service still answers: it was not started as {}"
 msgstr "служба обоев всё ещё отвечает: она запущена не как {}"
+
+msgid "the window did not close: {}"
+msgstr "окно не закрылось: {}"

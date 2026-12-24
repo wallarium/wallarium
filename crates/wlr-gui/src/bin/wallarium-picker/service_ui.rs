@@ -108,7 +108,12 @@ fn probe_tray_host(window: Weak<AppWindow>) {
 
 /// Whether a service in this state is started for the window that opens.
 fn starts(state: &Outcome) -> bool {
-    *state == Outcome::State(UnitState::Inactive)
+    // One that is on its way out has been left before this window came; the start
+    // waits for its end.
+    matches!(
+        state,
+        Outcome::State(UnitState::Inactive | UnitState::Deactivating)
+    )
 }
 
 #[derive(Clone)]
@@ -227,11 +232,12 @@ mod tests {
 
     #[test]
     fn opening_the_window_starts_a_service_that_is_off_and_nothing_else() {
-        assert!(starts(&Outcome::State(UnitState::Inactive)));
+        for state in [UnitState::Inactive, UnitState::Deactivating] {
+            assert!(starts(&Outcome::State(state)));
+        }
         for state in [
             UnitState::Active,
             UnitState::Activating,
-            UnitState::Deactivating,
             UnitState::Failed,
             UnitState::Other("maintenance".into()),
         ] {

@@ -5,7 +5,7 @@
 
 use wlr_control::protocol::Request;
 
-use super::{Action, MenuEntry, Summary, Text};
+use super::{Action, MenuEntry, Summary, Text, leave::Way};
 use crate::service::{Action as ServiceAction, ServiceText, ServiceView};
 
 /// What a click on a menu line asks for.
@@ -60,16 +60,16 @@ impl Menu {
     /// Builds the menu from the manager summary and, when available, the service
     /// view: the wallpapers, the start of the service while nothing answers, and
     /// the way out at the end.
-    pub fn of(summary: &Summary, service: Option<&ServiceView>) -> Self {
+    pub fn of(summary: &Summary, service: Option<&ServiceView>, way: Way) -> Self {
         let connected = !summary.mood.is_offline();
         let mut lines: Vec<Line> = summary.menu().into_iter().map(Line::from).collect();
         if let Some(view) = service
             && !connected
         {
-            lines.push(start_line(view));
+            lines.push(start_line(view, way));
         }
         lines.push(Line::Separator);
-        lines.extend(service.and_then(leaving).map(Line::Note));
+        lines.extend(way.note().map(Line::Note));
         // A manager that is not our service goes on after us: no "Quit" then.
         let label = if service.is_some() || !connected {
             Text::Quit
@@ -78,7 +78,7 @@ impl Menu {
         };
         lines.push(Line::Item {
             label: label.get(),
-            enabled: service.is_none_or(|view| view.busy.is_none()),
+            enabled: way != Way::Leaving && service.is_none_or(|view| view.busy.is_none()),
             click: Click::Tray(Action::Quit),
         });
         Self { lines }
@@ -94,25 +94,15 @@ impl Menu {
 }
 
 /// Tooltip body: the wallpapers, and how the way out goes.
-pub fn description(summary: &Summary, service: Option<&ServiceView>) -> String {
+pub fn description(summary: &Summary, way: Way) -> String {
     let mut text = summary.description();
-    if let Some(note) = service.and_then(leaving) {
+    if let Some(note) = way.note() {
         text = format!("{}\n{text}", note.get());
     }
     text
 }
 
-/// How the way out goes; `None` when nobody has asked for it. The tray stops the
-/// service only to leave.
-pub fn leaving(view: &ServiceView) -> Option<Text> {
-    match view.busy {
-        Some(ServiceAction::Stop) => Some(Text::Leaving),
-        None if view.stop_failed => Some(Text::NotLeft),
-        _ => None,
-    }
-}
-
-fn start_line(view: &ServiceView) -> Line {
+fn start_line(view: &ServiceView, way: Way) -> Line {
     let label = if view.busy == Some(ServiceAction::Start) {
         ServiceText::Starting
     } else {
@@ -120,7 +110,7 @@ fn start_line(view: &ServiceView) -> Line {
     };
     Line::Item {
         label: label.get(),
-        enabled: view.can_start(false),
+        enabled: way != Way::Leaving && view.can_start(false),
         click: Click::Service(ServiceAction::Start),
     }
 }
@@ -132,7 +122,7 @@ pub enum Effect {
     OpenPicker(&'static str),
     /// Send a request to the wallpaper manager.
     Manager(Request),
-    /// Stop the service if it is ours, then [`super::leave::finish`] and exit.
+    /// [`super::leave::leave`], and exit once all is gone.
     Quit,
 }
 
@@ -151,11 +141,7 @@ pub fn effect(action: Action) -> Effect {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        model::Activity,
-        service::{ServiceError, UnitState},
-        tray::Mood,
-    };
+    use crate::{model::Activity, service::UnitState, tray::Mood};
 
     use super::*;
 
@@ -189,7 +175,7 @@ mod tests {
 
     /// What follows the lines about the wallpapers.
     fn tail(summary: &Summary, service: Option<&ServiceView>) -> Vec<Line> {
-        let lines = Menu::of(summary, service).lines;
+        let lines = Menu::of(summary, service, Way::Stays).lines;
         let own: Vec<Line> = summary.menu().into_iter().map(Line::from).collect();
         assert_eq!(lines[..own.len()], own);
         lines[own.len()..].to_vec()
@@ -271,32 +257,35 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_way_out_is_said_and_can_be_tried_again() {
-        let mut service = ServiceView::default();
-        service.connection(true);
-        service.begin(ServiceAction::Stop);
+    fn the_way_out_is_said_above_it() {
+        let service = ServiceView::default();
+        let end = |summary: &Summary, way| {
+            let lines = Menu::of(summary, Some(&service), way).lines;
+            lines[lines.len() - 3..].to_vec()
+        };
         assert_eq!(
-            tail(&running(), Some(&service)),
+            end(&running(), Way::Leaving),
             [
                 Line::Separator,
                 Line::Note(Text::Leaving),
                 quit(Text::Quit, false),
             ]
         );
-        let error = ServiceError::StillAnswers {
-            unit: "test.service".into(),
-        };
-        assert!(service.finish(ServiceAction::Stop, Err(error)).is_some());
         assert_eq!(
-            tail(&running(), Some(&service)),
+            end(&running(), Way::Failed),
             [
                 Line::Separator,
                 Line::Note(Text::NotLeft),
                 quit(Text::Quit, true),
-            ]
+            ],
+            "it can be tried again"
         );
-        service.begin(ServiceAction::Stop);
-        assert_eq!(leaving(&service), Some(Text::Leaving));
+        let leaving = Menu::of(&Summary::offline(), Some(&service), Way::Leaving);
+        assert!(
+            leaving.lines.contains(&start(ServiceText::Start, false)),
+            "nobody starts what is being stopped"
+        );
+        assert!(description(&running(), Way::Failed).starts_with(Text::NotLeft.get()));
     }
 
     #[test]

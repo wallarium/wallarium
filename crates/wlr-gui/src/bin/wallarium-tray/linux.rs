@@ -14,7 +14,8 @@ use wlr_gui::{
     link::{LinkEvent, ManagerLink, Offline},
     service::{self, Action, Outcome, Service, ServiceCapability, ServiceError, ServiceView},
     tray::{
-        Action as TrayAction, Mood, Summary, Text, leave,
+        Action as TrayAction, Mood, Summary, Text,
+        leave::{self, Left, Way},
         menu::{self, Click, Effect, Line, Menu},
         repeat::Repeats,
     },
@@ -23,6 +24,9 @@ use wlr_gui::{
 
 /// How long the first answer of the manager may hold the icon back.
 const FIRST_STATE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a new tray waits for one that is just leaving.
+const LEAVING: Duration = Duration::from_secs(5);
 
 /// Menu openings closer than this reuse the last `is-active` answer.
 const QUERY_INTERVAL: Duration = Duration::from_secs(2);
@@ -84,6 +88,8 @@ enum Message {
     MenuOpened,
     Service(Action),
     ServiceDone(Action, Result<Outcome, ServiceError>),
+    /// The way out has ended: well, or with what is still running.
+    Left(Result<Left, String>),
     /// A panel has just become able to show items.
     HostRegistered,
     /// The session's display closed: the user logged out.
@@ -98,6 +104,7 @@ struct Tray {
     repeats: usize,
     /// Present only when the service capability is available.
     service: Option<ServiceView>,
+    way: Way,
     icons: Icons,
     tx: Sender<Message>,
 }
@@ -117,7 +124,7 @@ impl Tray {
 
     /// What the icon tells: a way out that failed is a failure too.
     fn mood(&self) -> Mood {
-        if self.service.as_ref().is_some_and(|view| view.stop_failed) {
+        if self.way == Way::Failed {
             Mood::Error
         } else {
             self.summary.mood
@@ -170,7 +177,7 @@ impl ksni::Tray for Tray {
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: Text::Title.get().into(),
-            description: menu::description(&self.summary, self.service.as_ref()),
+            description: menu::description(&self.summary, self.way),
             icon_name: String::new(),
             // Without the spinner: every frame of it would be a new tooltip.
             icon_pixmap: self.announced(self.icons.for_mood(self.mood())),
@@ -189,7 +196,7 @@ impl ksni::Tray for Tray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        Menu::of(&self.summary, self.service.as_ref())
+        Menu::of(&self.summary, self.service.as_ref(), self.way)
             .lines
             .into_iter()
             .map(|line| match line {
@@ -279,20 +286,6 @@ fn notify_not_left(detail: String) {
     }
 }
 
-/// [`leave::stop`]; the result comes back as a message.
-fn stop_service(service: &Service, tx: &Sender<Message>) -> bool {
-    let tx = tx.clone();
-    match leave::stop(service, move |result| {
-        let _ = tx.send(Message::ServiceDone(Action::Stop, result));
-    }) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("wallarium-tray: {error}");
-            false
-        }
-    }
-}
-
 /// Runs `action` off the main loop; the result comes back as a message.
 fn run_service(service: &Service, action: Action, tx: &Sender<Message>) -> bool {
     let tx = tx.clone();
@@ -372,6 +365,25 @@ pub fn run() -> anyhow::Result<ExitCode> {
     let prefs = wlr_gui::settings_keeper::read_prefs();
     wlr_gui::i18n::set_language(prefs.language.resolve());
 
+    let runtime_dir = instance::dir();
+    let named = service::manager_is_named(socket.as_deref());
+    // Before the wait for the panel: a window that opens now finds a tray.
+    let _only = match runtime_dir.as_deref() {
+        // A tray for a manager of its own stands beside the user's.
+        Some(dir) if !named => match leave::only(dir, LEAVING) {
+            Ok(Some(only)) => Some(only),
+            Ok(None) => {
+                eprintln!("wallarium-tray: the icon is there already");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(error) => {
+                eprintln!("wallarium-tray: another icon would go unnoticed: {error}");
+                None
+            }
+        },
+        _ => None,
+    };
+
     if let Some(limit) = wait {
         match tray_host::wait_for_watcher(limit) {
             Ok(true) => {}
@@ -389,10 +401,8 @@ pub fn run() -> anyhow::Result<ExitCode> {
         }
     }
 
-    let runtime_dir = instance::dir();
-    leave::returned(runtime_dir.as_deref());
     let service = match service::capability() {
-        ServiceCapability::Available(_) if service::manager_is_named(socket.as_deref()) => {
+        ServiceCapability::Available(_) if named => {
             eprintln!("wallarium-tray: the manager was named: its service is not touched");
             None
         }
@@ -403,6 +413,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
         }
     };
     let mut view = service.as_ref().map(|_| ServiceView::default());
+    let mut way = Way::default();
     let mut last_query: Option<Instant> = None;
 
     let (tx, rx) = mpsc::channel::<Message>();
@@ -424,6 +435,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
         spin: 0,
         repeats: 0,
         service: view.clone(),
+        way,
         icons: Icons::load(),
         tx: tx.clone(),
     };
@@ -514,6 +526,9 @@ pub fn run() -> anyhow::Result<ExitCode> {
                 if let Some(view) = &mut view {
                     view.connection(!current.mood.is_offline());
                 }
+                if summary.mood.is_offline() && !current.mood.is_offline() {
+                    way.goes_on();
+                }
                 if current != summary {
                     summary = current;
                     repeats.changed(Instant::now());
@@ -522,21 +537,33 @@ pub fn run() -> anyhow::Result<ExitCode> {
             Message::Menu(action, token) => match menu::effect(action) {
                 Effect::OpenPicker(page) => {
                     open_gui(page, token.as_deref());
-                    continue;
+                    way.goes_on();
                 }
                 Effect::Manager(request) => {
                     link.send(request);
-                    continue;
+                    way.goes_on();
                 }
                 Effect::Quit => {
-                    let (Some(service), Some(state)) = (&service, &mut view) else {
-                        leave::finish(runtime_dir.as_deref());
-                        break;
-                    };
-                    if state.busy.is_some() || !stop_service(service, &tx) {
+                    if way == Way::Leaving {
                         continue;
                     }
-                    state.begin(Action::Stop);
+                    let left_tx = tx.clone();
+                    match leave::leave(service.clone(), runtime_dir.clone(), move |left| {
+                        let _ = left_tx.send(Message::Left(left));
+                    }) {
+                        Ok(()) => way = Way::Leaving,
+                        Err(error) => eprintln!("wallarium-tray: {error}"),
+                    }
+                }
+            },
+            Message::Left(left) => match left {
+                Ok(Left::Gone) => break,
+                Ok(Left::Back) => way = Way::Stays,
+                Err(why) => {
+                    eprintln!("wallarium-tray: {why}");
+                    way = Way::Failed;
+                    repeats.changed(Instant::now());
+                    notify_not_left(why);
                 }
             },
             Message::HostRegistered => {
@@ -564,23 +591,12 @@ pub fn run() -> anyhow::Result<ExitCode> {
                     continue;
                 }
                 state.begin(action);
+                way.goes_on();
             }
             Message::ServiceDone(action, result) => {
                 let Some(state) = &mut view else { continue };
-                match state.finish(action, result) {
-                    // The tray stops the service only to leave.
-                    None if action == Action::Stop => {
-                        leave::finish(runtime_dir.as_deref());
-                        break;
-                    }
-                    None => {}
-                    Some(error) => {
-                        eprintln!("wallarium-tray: {error}");
-                        if action == Action::Stop {
-                            repeats.changed(Instant::now());
-                            notify_not_left(error);
-                        }
-                    }
+                if let Some(error) = state.finish(action, result) {
+                    eprintln!("wallarium-tray: {error}");
                 }
             }
         }
@@ -589,6 +605,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
         handle.update(move |tray| {
             tray.summary = current;
             tray.service = current_view;
+            tray.way = way;
         });
     }
     drop(link);
@@ -828,6 +845,7 @@ mod tests {
             spin: 0,
             repeats: 0,
             service: None,
+            way: Way::Stays,
             icons: Icons::load(),
             tx,
         };
@@ -870,6 +888,7 @@ mod tests {
             spin: 0,
             repeats: 0,
             service: None,
+            way: Way::Stays,
             icons: Icons::load(),
             tx,
         };
@@ -971,13 +990,12 @@ mod tests {
             spin: 0,
             repeats: 0,
             service: Some(ServiceView::default()),
+            way: Way::Stays,
             icons: Icons::load(),
             tx,
         };
         assert_eq!(tray.mood(), Mood::Offline(Offline::NotRunning));
-        if let Some(view) = &mut tray.service {
-            view.stop_failed = true;
-        }
+        tray.way = Way::Failed;
         assert_eq!(tray.mood(), Mood::Error);
         let said = ksni::Tray::tool_tip(&tray).description;
         assert!(said.contains(Text::NotLeft.get()), "{said}");

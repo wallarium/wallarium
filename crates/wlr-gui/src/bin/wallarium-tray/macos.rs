@@ -74,7 +74,8 @@ use wlr_gui::{
         ServiceView,
     },
     tray::{
-        Action as TrayAction, Summary, Text, leave,
+        Action as TrayAction, Summary, Text,
+        leave::{self, Left, Way},
         menu::{self, Click, Effect, Line},
     },
 };
@@ -96,6 +97,9 @@ Exit codes: 0 “Quit” in the menu, 1 any error.
 /// The shortest gap between two service queries on menu opening, as on Linux.
 const QUERY_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long a new tray waits for one that is just leaving, as on Linux.
+const LEAVING: Duration = Duration::from_secs(5);
+
 /// What reaches the controller thread.
 enum Message {
     Link(Box<LinkEvent>),
@@ -104,6 +108,8 @@ enum Message {
     MenuOpened,
     Service(ServiceAction),
     ServiceDone(ServiceAction, Result<Outcome, ServiceError>),
+    /// The way out has ended: well, or with what is still running.
+    Left(Result<Left, String>),
 }
 
 pub fn run() -> anyhow::Result<ExitCode> {
@@ -139,9 +145,24 @@ pub fn run() -> anyhow::Result<ExitCode> {
         anyhow::bail!("NSApplication refused the Accessory activation policy");
     }
 
-    leave::returned(instance::dir().as_deref());
+    let named = service::manager_is_named(socket.as_deref());
+    let _only = match instance::dir() {
+        // A tray for a manager of its own stands beside the user's.
+        Some(dir) if !named => match leave::only(&dir, LEAVING) {
+            Ok(Some(only)) => Some(only),
+            Ok(None) => {
+                eprintln!("wallarium-tray: the icon is there already");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(error) => {
+                eprintln!("wallarium-tray: another icon would go unnoticed: {error}");
+                None
+            }
+        },
+        _ => None,
+    };
     let service = match service::capability() {
-        ServiceCapability::Available(_) if service::manager_is_named(socket.as_deref()) => None,
+        ServiceCapability::Available(_) if named => None,
         ServiceCapability::Available(service) => Some(service),
         ServiceCapability::Unavailable { reason, .. } => {
             eprintln!("wallarium-tray: service control unavailable: {reason}");
@@ -152,7 +173,11 @@ pub fn run() -> anyhow::Result<ExitCode> {
     let (tx, rx) = mpsc::channel::<Message>();
     let item = MenuBarItem::new(mtm, tx.clone());
     let view = service.as_ref().map(|_| ServiceView::default());
-    item.show(MenuBarView::of(&Summary::offline(), view.as_ref()));
+    item.show(MenuBarView::of(
+        &Summary::offline(),
+        view.as_ref(),
+        Way::default(),
+    ));
     TRAY.with_borrow_mut(|tray| *tray = Some(item));
 
     let link_tx = tx.clone();
@@ -195,11 +220,15 @@ fn control(
     // message changes the menu without a new snapshot.
     let mut summary = Summary::offline();
     let mut view = service.map(|_| ServiceView::default());
+    let mut way = Way::default();
     let mut last_query: Option<Instant> = None;
     while let Ok(message) = rx.recv() {
         match message {
             Message::Link(event) => match *event {
                 LinkEvent::Status(current) => {
+                    if summary.mood.is_offline() {
+                        way.goes_on();
+                    }
                     summary = Summary::of(&current);
                     if let Some(view) = &mut view {
                         view.connection(true);
@@ -223,21 +252,31 @@ fn control(
             Message::Menu(action) => match menu::effect(action) {
                 Effect::OpenPicker(page) => {
                     open_gui(page);
-                    continue;
+                    way.goes_on();
                 }
                 Effect::Manager(request) => {
                     link.send(request);
-                    continue;
+                    way.goes_on();
                 }
                 Effect::Quit => {
-                    let (Some(service), Some(state)) = (service, &mut view) else {
-                        leave::finish(instance::dir().as_deref());
-                        break;
-                    };
-                    if state.busy.is_some() || !stop_service(service, tx) {
+                    if way == Way::Leaving {
                         continue;
                     }
-                    state.begin(ServiceAction::Stop);
+                    let left_tx = tx.clone();
+                    match leave::leave(service.cloned(), instance::dir(), move |left| {
+                        let _ = left_tx.send(Message::Left(left));
+                    }) {
+                        Ok(()) => way = Way::Leaving,
+                        Err(error) => eprintln!("wallarium-tray: {error}"),
+                    }
+                }
+            },
+            Message::Left(left) => match left {
+                Ok(Left::Gone) => break,
+                Ok(Left::Back) => way = Way::Stays,
+                Err(why) => {
+                    eprintln!("wallarium-tray: {why}");
+                    way = Way::Failed;
                 }
             },
             Message::MenuOpened => {
@@ -262,21 +301,16 @@ fn control(
                     continue;
                 }
                 state.begin(action);
+                way.goes_on();
             }
             Message::ServiceDone(action, result) => {
                 let Some(state) = &mut view else { continue };
-                match state.finish(action, result) {
-                    // The tray stops the service only to leave.
-                    None if action == ServiceAction::Stop => {
-                        leave::finish(instance::dir().as_deref());
-                        break;
-                    }
-                    None => {}
-                    Some(error) => eprintln!("wallarium-tray: {error}"),
+                if let Some(error) = state.finish(action, result) {
+                    eprintln!("wallarium-tray: {error}");
                 }
             }
         }
-        let shown = MenuBarView::of(&summary, view.as_ref());
+        let shown = MenuBarView::of(&summary, view.as_ref(), way);
         DispatchQueue::main().exec_async(move || {
             TRAY.with_borrow(|tray| {
                 if let Some(tray) = tray {
@@ -293,20 +327,6 @@ fn run_service(service: &Service, action: ServiceAction, tx: &Sender<Message>) -
     let tx = tx.clone();
     match service.spawn(action, move |result| {
         let _ = tx.send(Message::ServiceDone(action, result));
-    }) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("wallarium-tray: {error}");
-            false
-        }
-    }
-}
-
-/// [`leave::stop`]; the result comes back as a message.
-fn stop_service(service: &Service, tx: &Sender<Message>) -> bool {
-    let tx = tx.clone();
-    match leave::stop(service, move |result| {
-        let _ = tx.send(Message::ServiceDone(ServiceAction::Stop, result));
     }) {
         Ok(()) => true,
         Err(error) => {

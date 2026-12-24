@@ -404,8 +404,6 @@ pub struct ServiceView {
     pub busy: Option<Action>,
     /// Last known unit state; `None` — not known.
     pub state: Option<UnitState>,
-    /// The last stop did not work: the service may still run.
-    pub stop_failed: bool,
 }
 
 impl ServiceView {
@@ -433,7 +431,6 @@ impl ServiceView {
 
     /// Records the start of `action`.
     pub fn begin(&mut self, action: Action) {
-        self.stop_failed = false;
         self.busy = Some(action);
     }
 
@@ -464,7 +461,6 @@ impl ServiceView {
             (Action::Query, Ok(Outcome::Done)) => None,
             (_, Err(error)) => {
                 self.state = None;
-                self.stop_failed |= action == Action::Stop;
                 Some(error.to_string())
             }
         }

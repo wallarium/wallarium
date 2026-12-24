@@ -224,13 +224,16 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         primary.serve(|message| match message {
             instance::Message::Launch(launch) => app::post(move |app| app.launch(launch)),
-            instance::Message::Quit => app::post(|app| {
-                app.shutdown();
+            instance::Message::Quit => {
+                // From this thread: an event loop that hangs would never get to it.
                 end_after(EXIT_DEADLINE);
-                if let Err(error) = slint::quit_event_loop() {
-                    eprintln!("wallarium-picker: closing the window: {error}");
-                }
-            }),
+                app::post(|app| {
+                    app.shutdown();
+                    if let Err(error) = slint::quit_event_loop() {
+                        eprintln!("wallarium-picker: closing the window: {error}");
+                    }
+                });
+            }
         })?;
     }
     if focus_search {
