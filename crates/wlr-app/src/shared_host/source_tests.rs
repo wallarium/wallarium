@@ -3891,6 +3891,54 @@ mod video_gpu {
         latest.expect("independent frame")
     }
 
+    /// A group whose outputs are ready waits for the manager with its source paused. The
+    /// frame it was ready with is there all along, and the source is not started again.
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and Vulkan"]
+    fn a_video_ready_to_show_keeps_its_first_frame_while_it_waits() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = clip(dir.path());
+        let gpu = Gpu::new(Gpu::instance(), None).expect("offscreen Vulkan device");
+        let mut core = core(vec![FPS]);
+        core.install(
+            FORMAT,
+            GroupProducer::Video(Box::new(VideoProducer::new(
+                wlr_render::FrameRenderer::new(&gpu, FORMAT).expect("renderer"),
+                playback(&path),
+            ))),
+            None,
+        )
+        .expect("install video");
+        // Nobody shows the source yet, one output is about to.
+        core.slot(0).bootstrap_candidate = true;
+        let until = Instant::now() + Duration::from_secs(20);
+        while !core.paused() {
+            assert!(
+                Instant::now() < until,
+                "the first frame ends the wait for it"
+            );
+            let now = Instant::now();
+            core.sync_pause(now).expect("pause");
+            core.service(now, None, 0).expect("service");
+            std::thread::sleep(MS);
+        }
+        for _ in 0..20 {
+            let now = Instant::now();
+            core.service(now, None, 0).expect("service");
+            core.sync_pause(now).expect("pause");
+            assert!(core.ready(0) && core.paused());
+        }
+        core.slot(0).attached = true;
+        core.sync_pause(Instant::now()).expect("resume");
+        let output = texture(&gpu, SIZES[0]);
+        assert!(
+            core.compose(0, &gpu, &output, (1, 1), FrameTiming::default(), None)
+                .expect("composition")
+                .is_some(),
+            "shown without waiting for another frame"
+        );
+    }
+
     #[test]
     #[ignore = "requires FFmpeg with libx264 and Vulkan; a paused Video source sleeps"]
     fn paused_video_source_has_no_service_deadline_and_resumes_at_once() {
