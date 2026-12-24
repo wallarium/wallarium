@@ -180,7 +180,7 @@ Waywallen берёт обои не только из Steam. linux-wallpaperengin
 |---|---|
 | ![Вкладка живых обоев: синие обои и синяя оболочка](docs/images/dms-blue.webp) | ![Та же вкладка: оранжевые обои и оранжевая оболочка](docs/images/dms-orange.webp) |
 
-Нужен DankMaterialShell 2.1 или новее. Для цветов установите `matugen` и выберите в настройках DMS тему **Wallarium**.
+Нужен DankMaterialShell 2.1 или новее. Для цветов установите `matugen`, а после первых живых обоев выберите в настройках DMS тему **Wallarium**.
 На другом рабочем столе то же делает [короткий скрипт](docs/user/ru/command-line.md#следить-за-обоями).
 
 ## Требования

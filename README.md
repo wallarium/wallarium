@@ -182,7 +182,7 @@ Change the wallpaper, and the shell and your programs change colour with it. The
 |---|---|
 | ![The Live wallpapers tab with a blue wallpaper and a blue shell](docs/images/dms-blue.webp) | ![The same tab with an orange wallpaper and an orange shell](docs/images/dms-orange.webp) |
 
-You need DankMaterialShell 2.1 or newer. For the colours, install `matugen` and choose the theme **Wallarium** in the DMS settings.
+You need DankMaterialShell 2.1 or newer. For the colours, install `matugen`; after the first live wallpaper, choose the theme **Wallarium** in the DMS settings.
 On another desktop, [a short script](docs/user/command-line.md#follow-the-wallpaper) does the same.
 
 ## Requirements
