@@ -138,8 +138,6 @@ impl Histogram {
 pub struct SimStats {
     /// Actual presents of acquired images.
     pub presents: u64,
-    /// Acquired images dropped without present.
-    pub released: u64,
     /// Acquisitions that timed out.
     pub acquire_timeouts: u64,
     /// Frame callbacks delivered to the loop.
@@ -189,7 +187,6 @@ impl SimStats {
     pub fn since(&self, earlier: &Self) -> Self {
         Self {
             presents: self.presents - earlier.presents,
-            released: self.released - earlier.released,
             acquire_timeouts: self.acquire_timeouts - earlier.acquire_timeouts,
             callbacks: self.callbacks - earlier.callbacks,
             attempts: self.attempts - earlier.attempts,
@@ -389,12 +386,13 @@ impl SimDisplay {
         }
     }
 
-    /// Returns an acquired image that will not be presented.
-    pub fn release(&self, image: usize) {
-        let mut state = self.lock();
-        if state.images[image] == Image::Acquired {
-            state.images[image] = Image::Free;
-            state.stats.released += 1;
+    /// New images replace the ring's: one acquired and never presented is free again.
+    /// Nothing else gives it back, as in a Vulkan swapchain.
+    pub fn replace_images(&self) {
+        for image in &mut self.lock().images {
+            if *image == Image::Acquired {
+                *image = Image::Free;
+            }
         }
     }
 

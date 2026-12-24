@@ -493,19 +493,28 @@ fn ring_releases_images_only_on_vblank_and_callbacks_follow_latch() {
     let display = display(100.0);
     let first = display.acquire().expect("first");
     let second = display.acquire().expect("second");
-    let third = display.acquire().expect("third");
     assert_ne!(first, second);
     display.present(first, None);
     display.present(second, None);
-    display.release(third);
     let now = Instant::now();
     let callback = display.callback_time(now);
     // Second image latches one vblank after the first.
     assert!(callback - now > Duration::from_millis(10));
     assert!(callback - now <= Duration::from_millis(20) + Duration::from_millis(1));
     let stats = display.stats();
-    assert_eq!((stats.presents, stats.released), (2, 1));
+    assert_eq!(stats.presents, 2);
     assert_eq!(stats.present_interval.count, 1);
+}
+
+#[test]
+fn an_acquired_image_comes_back_only_with_new_images() {
+    let display = display(100.0);
+    for _ in 0..IMAGES {
+        display.acquire().expect("a free image");
+    }
+    assert_eq!(display.acquire(), None);
+    display.replace_images();
+    assert!(display.acquire().is_some());
 }
 
 #[test]

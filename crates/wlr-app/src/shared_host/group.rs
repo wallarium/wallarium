@@ -367,7 +367,7 @@ impl<'start> Group<'start> {
         let target_confirms = single_control.is_some() && target.confirms_visual_withdrawal();
         let pointer_unavailable = target.pointer_input_unavailable();
         wlr_content::load_trace::mark("surface-attach");
-        let (sink, caps, gpu) = self.adapter.sink(target)?;
+        let (mut sink, caps, gpu) = self.adapter.sink(target)?;
         let physical = [size.physical.width, size.physical.height];
         validate_size(physical)?;
         let format = self.admit(&gpu, index, &caps.formats, size)?;

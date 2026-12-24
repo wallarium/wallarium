@@ -7,9 +7,9 @@
 //! the feature off every match has a single arm.
 use std::error::Error;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
 #[cfg(feature = "bench")]
-use std::{sync::Mutex, time::Instant};
+use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
 
 use wgpu::wgc::present::ConfigureSurfaceError;
 use wlr_platform::PresentOutcome;
@@ -62,22 +62,32 @@ impl From<Arc<wlr_platform::NativeTarget>> for OutputTarget {
     }
 }
 
-pub(crate) enum OutputSink {
+/// Owns the acquired image until it is presented. A Vulkan swapchain takes an image back
+/// only through a present (wgpu drops an unpresented one without returning it), so a frame
+/// given up after `acquire` leaves its image here for the next one.
+pub(crate) struct OutputSink {
+    /// Declared before the images' owner: it goes first.
+    acquired: Option<SinkFrame>,
+    images: SinkImages,
+}
+
+enum SinkImages {
     Surface(GpuSurface),
     #[cfg(feature = "bench")]
     Offscreen(OffscreenRing),
 }
 
-/// One acquired output image; dropping it without `present` releases it.
-pub(crate) enum SinkFrame {
+enum SinkFrame {
     Surface(wgpu::SurfaceTexture),
     #[cfg(feature = "bench")]
     Offscreen(OffscreenFrame),
 }
 
 /// Acquisition result in `wgpu::CurrentSurfaceTexture` terms.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Acquisition {
-    Ready(SinkFrame),
+    /// The sink holds an image to draw into: [`OutputSink::texture`].
+    Ready,
     Timeout,
     Occluded,
     Lost,
@@ -122,20 +132,24 @@ impl SurfaceState {
 impl OutputSink {
     /// Creates the sink for `target`, presented by `gpu`.
     pub(crate) fn create(gpu: &Gpu, target: OutputTarget) -> Result<Self, RenderError> {
-        match target {
-            OutputTarget::Native(target) => gpu.create_surface(target).map(Self::Surface),
+        let images = match target {
+            OutputTarget::Native(target) => SinkImages::Surface(gpu.create_surface(target)?),
             #[cfg(feature = "bench")]
-            OutputTarget::Sim(target) => Ok(Self::Offscreen(OffscreenRing::new(target.0))),
-        }
+            OutputTarget::Sim(target) => SinkImages::Offscreen(OffscreenRing::new(target.0)),
+        };
+        Ok(Self {
+            acquired: None,
+            images,
+        })
     }
 
     /// Surface capabilities; the offscreen ring offers the encoded UNORM formats
     /// with FIFO/opaque render-attachment support.
     pub(crate) fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
-        match self {
-            Self::Surface(surface) => surface.capabilities(adapter),
+        match &self.images {
+            SinkImages::Surface(surface) => surface.capabilities(adapter),
             #[cfg(feature = "bench")]
-            Self::Offscreen(_) => wgpu::SurfaceCapabilities {
+            SinkImages::Offscreen(_) => wgpu::SurfaceCapabilities {
                 formats: vec![
                     wgpu::TextureFormat::Bgra8Unorm,
                     wgpu::TextureFormat::Rgba8Unorm,
@@ -151,28 +165,29 @@ impl OutputSink {
     /// The frame this sink presented last; only the offscreen ring keeps it.
     #[cfg(all(test, feature = "bench"))]
     pub(crate) fn presented(&self) -> Option<wgpu::Texture> {
-        match self {
-            Self::Surface(_) => None,
-            Self::Offscreen(ring) => ring.presented(),
+        match &self.images {
+            SinkImages::Surface(_) => None,
+            SinkImages::Offscreen(ring) => ring.presented(),
         }
     }
 
-    /// Configures the sink; no acquired frame may survive this call.
+    /// Configures the sink with new images; the one acquired from the old ones goes.
     ///
     /// # Errors
     /// Returns device loss and configuration errors other than surface loss.
     pub(crate) fn configure(
-        &self,
+        &mut self,
         gpu: &Gpu,
         config: &wgpu::SurfaceConfiguration,
     ) -> Result<SurfaceState, RenderError> {
         gpu.ensure_device_available()?;
-        let state = match self {
-            Self::Surface(surface) => {
+        self.acquired = None;
+        let state = match &self.images {
+            SinkImages::Surface(surface) => {
                 checked_surface_configure(surface.device(), || surface.configure(config))?
             }
             #[cfg(feature = "bench")]
-            Self::Offscreen(ring) => {
+            SinkImages::Offscreen(ring) => {
                 ring.configure(&gpu.device, config);
                 SurfaceState::Configured
             }
@@ -182,36 +197,61 @@ impl OutputSink {
         Ok(state)
     }
 
-    /// Blocks like `get_current_texture` until an image is available or fails.
-    pub(crate) fn acquire(&self, gpu: &Gpu) -> Result<Acquisition, RenderError> {
+    /// Blocks like `get_current_texture` until an image is available or fails. The image of
+    /// a frame that was given up is available at once.
+    pub(crate) fn acquire(&mut self, gpu: &Gpu) -> Result<Acquisition, RenderError> {
         gpu.ensure_device_available()?;
-        Ok(match self {
-            Self::Surface(surface) => match surface.acquire() {
+        if self.acquired.is_some() {
+            return Ok(Acquisition::Ready);
+        }
+        let frame = match &self.images {
+            SinkImages::Surface(surface) => match surface.acquire() {
                 wgpu::CurrentSurfaceTexture::Success(frame)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                    Acquisition::Ready(SinkFrame::Surface(frame))
-                }
-                wgpu::CurrentSurfaceTexture::Timeout => Acquisition::Timeout,
-                wgpu::CurrentSurfaceTexture::Occluded => Acquisition::Occluded,
-                wgpu::CurrentSurfaceTexture::Lost => Acquisition::Lost,
-                wgpu::CurrentSurfaceTexture::Outdated => Acquisition::Outdated,
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => SinkFrame::Surface(frame),
+                wgpu::CurrentSurfaceTexture::Timeout => return Ok(Acquisition::Timeout),
+                wgpu::CurrentSurfaceTexture::Occluded => return Ok(Acquisition::Occluded),
+                wgpu::CurrentSurfaceTexture::Lost => return Ok(Acquisition::Lost),
+                wgpu::CurrentSurfaceTexture::Outdated => return Ok(Acquisition::Outdated),
                 error => {
                     // The callback can fire inside get_current_texture.
                     gpu.ensure_device_available()?;
-                    Acquisition::Failed(format!("{error:?}"))
+                    return Ok(Acquisition::Failed(format!("{error:?}")));
                 }
             },
             #[cfg(feature = "bench")]
-            Self::Offscreen(ring) => ring.acquire(),
-        })
+            SinkImages::Offscreen(ring) => match ring.acquire() {
+                Ok(frame) => SinkFrame::Offscreen(frame),
+                Err(refused) => return Ok(refused),
+            },
+        };
+        self.acquired = Some(frame);
+        Ok(Acquisition::Ready)
     }
 
-    /// Presents an acquired frame (native `queue.present` or synthetic queue).
-    pub(crate) fn present(&self, queue: &GpuQueue, frame: SinkFrame) {
-        match frame {
+    /// The acquired image.
+    ///
+    /// # Panics
+    /// Without one: the caller draws only after [`Acquisition::Ready`].
+    pub(crate) fn texture(&self) -> &wgpu::Texture {
+        match self.acquired.as_ref().expect("no image was acquired") {
+            SinkFrame::Surface(frame) => &frame.texture,
+            #[cfg(feature = "bench")]
+            SinkFrame::Offscreen(frame) => &frame.texture,
+        }
+    }
+
+    /// Presents the acquired image, whose content was produced at `produced_at` (recorded
+    /// by the synthetic display only).
+    ///
+    /// # Panics
+    /// Without an acquired image.
+    pub(crate) fn present(&mut self, queue: &GpuQueue, produced_at: std::time::Instant) {
+        #[cfg(not(feature = "bench"))]
+        let _ = produced_at;
+        match self.acquired.take().expect("no image was acquired") {
             SinkFrame::Surface(frame) => queue.present(frame),
             #[cfg(feature = "bench")]
-            SinkFrame::Offscreen(frame) => frame.present(),
+            SinkFrame::Offscreen(frame) => frame.present(produced_at),
         }
     }
 }
@@ -264,30 +304,10 @@ fn classify_surface_configure_error(error: &wgpu::Error) -> Result<SurfaceState,
     )))
 }
 
-impl SinkFrame {
-    pub(crate) fn texture(&self) -> &wgpu::Texture {
-        match self {
-            Self::Surface(frame) => &frame.texture,
-            #[cfg(feature = "bench")]
-            Self::Offscreen(frame) => &frame.texture,
-        }
-    }
-
-    /// Records the production time carried by another stamp (bench only).
-    #[inline(always)]
-    pub(crate) fn set_produced_at(&mut self, at: std::time::Instant) {
-        #[cfg(feature = "bench")]
-        if let Self::Offscreen(frame) = self {
-            frame.produced_at = Some(at);
-        }
-        #[cfg(not(feature = "bench"))]
-        let _ = at;
-    }
-}
-
-/// Two or three offscreen render targets released by the synthetic vblank.
+/// Offscreen render targets the synthetic vblank frees. As with a swapchain, only a present
+/// or a new configuration gives an acquired one back.
 #[cfg(feature = "bench")]
-pub(crate) struct OffscreenRing {
+struct OffscreenRing {
     display: Arc<wlr_platform::sim::SimDisplay>,
     textures: Mutex<Vec<wgpu::Texture>>,
 }
@@ -321,6 +341,7 @@ impl OffscreenRing {
             })
             .collect();
         *self.textures.lock().expect("offscreen ring poisoned") = textures;
+        self.display.replace_images();
     }
 
     /// The image presented last (tests read the submitted frame back).
@@ -334,55 +355,36 @@ impl OffscreenRing {
             .cloned()
     }
 
-    fn acquire(&self) -> Acquisition {
-        let Some(image) = self.display.acquire() else {
-            return Acquisition::Timeout;
-        };
+    fn acquire(&self) -> Result<OffscreenFrame, Acquisition> {
+        let image = self.display.acquire().ok_or(Acquisition::Timeout)?;
         let texture = self
             .textures
             .lock()
             .expect("offscreen ring poisoned")
             .get(image)
-            .cloned();
-        match texture {
-            Some(texture) => Acquisition::Ready(SinkFrame::Offscreen(OffscreenFrame {
-                texture,
-                image,
-                display: Arc::clone(&self.display),
-                produced_at: None,
-                presented: false,
-            })),
-            None => {
-                self.display.release(image);
+            .cloned()
+            .ok_or_else(|| {
                 Acquisition::Failed("offscreen ring acquired before configure".into())
-            }
-        }
+            })?;
+        Ok(OffscreenFrame {
+            texture,
+            image,
+            display: Arc::clone(&self.display),
+        })
     }
 }
 
 #[cfg(feature = "bench")]
-pub(crate) struct OffscreenFrame {
+struct OffscreenFrame {
     texture: wgpu::Texture,
     image: usize,
     display: Arc<wlr_platform::sim::SimDisplay>,
-    produced_at: Option<Instant>,
-    presented: bool,
 }
 
 #[cfg(feature = "bench")]
 impl OffscreenFrame {
-    fn present(mut self) {
-        self.presented = true;
-        self.display.present(self.image, self.produced_at);
-    }
-}
-
-#[cfg(feature = "bench")]
-impl Drop for OffscreenFrame {
-    fn drop(&mut self) {
-        if !self.presented {
-            self.display.release(self.image);
-        }
+    fn present(self, produced_at: std::time::Instant) {
+        self.display.present(self.image, Some(produced_at));
     }
 }
 

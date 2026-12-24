@@ -1624,7 +1624,7 @@ mod gpu {
         drop(dispatch);
         assert_eq!(outcome, PresentOutcome::Skipped);
         let stats = display.stats();
-        assert_eq!((stats.presents, stats.released), (0, 1));
+        assert_eq!(stats.presents, 0);
         presenter.shutdown().expect("detach offscreen output");
         source.leave(0).expect("retire the source");
     }
@@ -1718,7 +1718,7 @@ mod gpu {
             callback_jitter: Duration::ZERO,
             size: PhysicalSize { width, height },
         });
-        let sink = OutputSink::create(gpu, OutputTarget::Sim(SimTarget(Arc::clone(&display))))
+        let mut sink = OutputSink::create(gpu, OutputTarget::Sim(SimTarget(Arc::clone(&display))))
             .expect("offscreen sink");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1994,6 +1994,125 @@ mod gpu {
         source.leave(0).expect("retire the source");
     }
 
+    /// Every acquired image is presented, still held for the next frame or replaced with the
+    /// whole ring, whatever a frame was given up for. None is lost.
+    #[test]
+    #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
+    fn frames_given_up_after_acquire_never_use_up_the_images() {
+        use crate::manager::{Ticket, WorkerControl};
+        use crate::shared_host::single::SingleControl;
+        use serde_json::json;
+        use wlr_platform::{PhysicalSize, PresentOutcome, Presenter};
+
+        let ticket = Ticket {
+            request: 1,
+            connection: 1,
+        };
+        let (control, _events) = WorkerControl::for_test(ticket);
+        let (mut presenter, source, _gpu, display) = static_output(
+            Some(OutputControl::Single(SingleControl::new(
+                control.clone(),
+                false,
+            ))),
+            vec![60],
+        );
+        let activate = || {
+            let sequence = control.submission_identity().0;
+            control
+                .command_for_test(&json!({"command":"activate","sequence":sequence}))
+                .expect("activate the prepared output");
+        };
+        let revision = std::cell::Cell::new(0);
+        let set_policy = |paused: bool, cap: Option<u32>| {
+            revision.set(revision.get() + 1);
+            control
+                .command_for_test(&json!({"command":"desktop-pause","policy":{
+                    "request":ticket.request,"sequence":control.submission_identity().0,
+                    "revision":revision.get(),"paused":paused,"cap":cap,"members":null,
+                    "muted":false}}))
+                .expect("set the desktop policy");
+        };
+        // Images acquired, presented, and waits for an image that never came.
+        let images = || {
+            let stats = display.stats();
+            (
+                stats.acquire_wait.count,
+                stats.presents,
+                stats.acquire_timeouts,
+            )
+        };
+        let given_up = |presenter: &mut crate::shared_host::output::SharedOutputPresenter,
+                        paused: bool,
+                        cap: Option<u32>| {
+            set_policy(false, None);
+            presenter.update(Duration::ZERO).expect("follow the policy");
+            presenter.presentation_cap();
+            presenter.hold_commit(Some(Instant::now()));
+            presenter.before_hold_check = Some(Box::new({
+                let control = control.clone();
+                let next = revision.get() + 1;
+                revision.set(next);
+                move || {
+                    control
+                        .command_for_test(&json!({"command":"desktop-pause","policy":{
+                            "request":ticket.request,"sequence":control.submission_identity().0,
+                            "revision":next,"paused":paused,"cap":cap,"members":null,
+                            "muted":false}}))
+                        .expect("the policy changes while the frame is held");
+                }
+            }));
+            assert_eq!(
+                presenter.present(Duration::ZERO).expect("given up"),
+                PresentOutcome::Skipped
+            );
+        };
+        let shown = |presenter: &mut crate::shared_host::output::SharedOutputPresenter| {
+            set_policy(false, None);
+            presenter.update(Duration::ZERO).expect("follow the policy");
+            presenter.presentation_cap();
+            presenter.hold_commit(Some(Instant::now()));
+            assert_eq!(
+                presenter.present(Duration::ZERO).expect("allowed frame"),
+                PresentOutcome::Presented
+            );
+        };
+
+        activate();
+        for _ in 0..=wlr_platform::sim::IMAGES {
+            given_up(&mut presenter, false, Some(30));
+            given_up(&mut presenter, true, None);
+        }
+        assert_eq!(images(), (1, 0, 0), "one image waits for its frame");
+        shown(&mut presenter);
+        assert_eq!(images(), (1, 1, 0), "and is shown with it");
+
+        given_up(&mut presenter, false, Some(30));
+        assert_eq!(images(), (2, 1, 0));
+        let css_size = [SIZE[0] * 2, SIZE[1]];
+        presenter
+            .resize(wlr_platform::SurfaceSize {
+                physical: PhysicalSize {
+                    width: css_size[0],
+                    height: css_size[1],
+                },
+                css_size,
+                scale120: 120,
+            })
+            .expect("resize replaces the images");
+        presenter.update(Duration::ZERO).expect("prepare again");
+        activate();
+        for presented in 2..2 + wlr_platform::sim::IMAGES as u64 {
+            shown(&mut presenter);
+            assert_eq!(
+                images(),
+                (presented + 1, presented, 0),
+                "the image held at the resize went with the old ring"
+            );
+        }
+        presenter.shutdown().expect("detach offscreen output");
+        source.leave(0).expect("retire the source");
+    }
+
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
     fn held_present_rechecks_desktop_policy_before_committing() {
@@ -2063,13 +2182,13 @@ mod gpu {
             let stats = display.stats();
             if expected == PresentOutcome::Presented {
                 assert_eq!(presenter.hold_wakeups, 2, "policy event and deadline");
-                assert_eq!((stats.presents, stats.released), (1, 0));
+                assert_eq!(stats.presents, 1);
                 assert!(presenter.last_submission_time().expect("native commit") >= deadline);
                 assert!(!presenter.frame_pending());
             } else {
                 assert!(finished - started < Duration::from_millis(500));
                 assert!((1..=3).contains(&presenter.hold_wakeups));
-                assert_eq!((stats.presents, stats.released), (0, 1));
+                assert_eq!(stats.presents, 0);
                 assert!(presenter.last_submission_time().is_none());
                 if paused {
                     assert!(!presenter.presentation_allowed() && !presenter.frame_pending());
@@ -2203,10 +2322,10 @@ mod gpu {
             if change_own_cap {
                 assert_eq!(outcome, PresentOutcome::Skipped);
                 assert!(finished < deadline, "A's cap interrupted the hold");
-                assert_eq!((stats.presents, stats.released), (0, 1));
+                assert_eq!(stats.presents, 0);
             } else {
                 assert_eq!(outcome, PresentOutcome::Presented);
-                assert_eq!((stats.presents, stats.released), (1, 0));
+                assert_eq!(stats.presents, 1);
                 assert!(presenter.last_submission_time().expect("native commit") >= deadline);
                 assert!(control.desktop_muted());
             }
@@ -2700,8 +2819,9 @@ mod gpu {
                 callback_jitter: Duration::ZERO,
                 size: PhysicalSize { width, height },
             });
-            let sink = OutputSink::create(&gpu, OutputTarget::Sim(SimTarget(Arc::clone(&display))))
-                .expect("simulated output sink");
+            let mut sink =
+                OutputSink::create(&gpu, OutputTarget::Sim(SimTarget(Arc::clone(&display))))
+                    .expect("simulated output sink");
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: FORMAT,
