@@ -97,6 +97,11 @@ pub(super) fn shared_pool() -> Option<&'static FramePool> {
     frame_pool::shared(frame_pool::THREADS)
 }
 
+/// Items one chunk takes: all of them without workers.
+fn share(pool: Option<&FramePool>, items: usize) -> usize {
+    pool.map_or(items.max(1), |pool| pool.chunk_len(items))
+}
+
 /// Runs `process` on every chunk, on the workers if there are any.
 fn spread<C: Send>(
     pool: Option<&FramePool>,
@@ -318,17 +323,16 @@ impl Simulation {
         self.poses.resize(blocks.len(), Poses::ZERO);
         let mut timing = self.workers.timing;
         let pool = self.workers.pool(self.living.len());
-        let share = blocks
-            .len()
-            .div_ceil(pool.map_or(1, |pool| pool.current_num_threads() * 3))
-            .max(1);
+        let share = share(pool, blocks.len());
         spread(
             pool,
             &mut timing,
             blocks.chunks_mut(share).zip(self.poses.chunks_mut(share)),
             |(blocks, poses)| {
                 for (block, pose) in blocks.iter_mut().zip(poses) {
-                    *pose = block.advance(law, forces, at);
+                    if !block.is_empty() {
+                        *pose = block.advance(law, forces, at);
+                    }
                 }
             },
         );
@@ -336,7 +340,6 @@ impl Simulation {
         let lost = match self.rope {
             None => self.instances(at, atlas, pool, &mut timing, &mut result),
             Some(rope) => {
-                result.pages.clear();
                 result.instances.clear();
                 self.ribbon(rope, now, work, &mut result.instances)?;
                 !result.instances.iter().all(Instance::is_finite)
@@ -362,33 +365,20 @@ impl Simulation {
         let lost = AtomicBool::new(false);
         let count = self.living.len();
         result.instances.resize(count, Instance::EMPTY);
-        result
-            .pages
-            .resize(if atlas.is_some() { count } else { 0 }, 0);
-        let share = count
-            .div_ceil(pool.map_or(1, |pool| pool.current_num_threads() * 3))
-            .max(1);
-        let mut pages = result.pages.chunks_mut(share);
+        let share = share(pool, count);
         let chunks = self
             .living
             .chunks(share)
-            .zip(result.instances.chunks_mut(share))
-            .map(|(living, instances)| (living, instances, pages.next()));
-        spread(pool, timing, chunks, |(living, instances, mut pages)| {
-            for (at, (one, instance)) in living.iter().zip(instances).enumerate() {
-                let frame = atlas.map(|atlas| {
+            .zip(result.instances.chunks_mut(share));
+        spread(pool, timing, chunks, |(living, instances)| {
+            for (one, instance) in living.iter().zip(instances) {
+                let frame = atlas.map_or(atlas::FrameSample::single(0), |atlas| {
                     let (lifetime, draw) = self.cells.frame_draws(one.cell);
                     let age = now.saturating_sub(nanos(one.life.born));
                     self.frame_rule.frame(atlas, age, lifetime, draw)
                 });
-                *instance = Instance::new(
-                    &self.poses[one.cell.block()],
-                    one.cell.lane(),
-                    frame.as_ref(),
-                );
-                if let (Some(pages), Some(frame)) = (&mut pages, frame) {
-                    pages[at] = frame.current.page;
-                }
+                let poses = &self.poses[one.cell.block()];
+                *instance = Instance::new(poses, one.cell.lane(), frame);
                 if !instance.is_finite() {
                     lost.store(true, Ordering::Relaxed);
                 }
@@ -540,7 +530,7 @@ impl Simulation {
         let poses = self
             .poses_at(life, [Duration::from_secs_f32(age)], &mut 0)
             .unwrap();
-        Instance::new(&poses, 0, Some(frame))
+        Instance::new(&poses, 0, *frame)
     }
 
     pub fn state_at(&self, birth: u64, born: Duration, age: Duration) -> Option<Instance> {
@@ -550,6 +540,6 @@ impl Simulation {
             dies: born + self.schedule.emitter.life(self.schedule.seed, birth),
         };
         let poses = self.poses_at(life, [age], &mut 0).unwrap();
-        (born + age < life.dies).then(|| Instance::new(&poses, 0, None))
+        (born + age < life.dies).then(|| Instance::new(&poses, 0, atlas::FrameSample::single(0)))
     }
 }

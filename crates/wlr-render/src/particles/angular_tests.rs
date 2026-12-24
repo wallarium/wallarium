@@ -32,7 +32,6 @@ fn angular_dynamics_use_radians_constant_acceleration_and_one_speed_factor() {
                 "speed {speed}, axis {axis}: {actual:?} != {expected:?}"
             );
         }
-        assert_eq!(actual[3], 0., "rotation padding must remain zero");
     }
 }
 
@@ -41,10 +40,10 @@ fn angular_velocity_without_force_is_linear_and_absent_operator_is_static() {
     let mut system = spinning_system();
     system.angular_motion.as_mut().unwrap().acceleration = [0.; 3];
     let moving = Simulation::new(&system, SEED).unwrap();
-    assert_eq!(moving.particle(1, 0.).unwrap().rotation, [0.; 4]);
+    assert_eq!(moving.particle(1, 0.).unwrap().rotation, [0.; 3]);
     assert_eq!(
         moving.particle(1, 1.).unwrap().rotation,
-        [0.5, -0.25, 0.125, 0.]
+        [0.5, -0.25, 0.125]
     );
     system.angular_motion = None;
     system.rotation_min = [0.25, -0.5, 1.];

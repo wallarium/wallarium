@@ -229,8 +229,8 @@ fn numbers() -> Vec<(String, [f32; 14])> {
                 continue;
             }
             for (at, one) in shown.iter().take(4).enumerate() {
-                let [r, s, t, _] = one.rotation;
-                let [u, v, w, _] = one.velocity;
+                let [r, s, t] = one.rotation;
+                let [u, v, w] = one.velocity;
                 let ([x, y, z, size], [red, green, blue, alpha]) = (one.position_size, one.color);
                 rows.push((
                     format!("{name} {frame} {at}"),

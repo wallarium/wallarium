@@ -84,7 +84,7 @@ fn parsed_graph_applies_literal_factors_once_to_size_color_velocity_and_fade() {
         for (actual, expected) in instance.color.into_iter().zip([0.25, 0.5, 0.75, 0.1]) {
             assert!((actual - expected).abs() < 1e-7, "node={index}");
         }
-        assert_eq!(instance.rotation, [0.; 4]);
+        assert_eq!(instance.rotation, [0.; 3]);
     }
     let untreated = Simulation::new(&scene.particles[3], SEED).unwrap();
     assert_eq!(

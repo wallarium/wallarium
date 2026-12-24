@@ -59,7 +59,7 @@ mod counting {
     }
 }
 
-/// FNV-1a over the drawn output of one frame: instance bytes, then pages.
+/// FNV-1a over the drawn output of one frame: its instance bytes.
 fn digest(hash: &mut u64, snapshot: &Snapshot) {
     let mut feed = |bytes: &[u8]| {
         for &byte in bytes {
@@ -68,9 +68,6 @@ fn digest(hash: &mut u64, snapshot: &Snapshot) {
     };
     feed(&(snapshot.instances.len() as u64).to_le_bytes());
     feed(bytemuck::cast_slice(&snapshot.instances));
-    for &page in &snapshot.pages {
-        feed(&(page as u64).to_le_bytes());
-    }
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -192,8 +189,6 @@ impl Driver {
         simulation.set_model(self.state.params.model).unwrap();
         let snapshot = simulation.frame(time, playback, &mut 0).unwrap();
         consume(&snapshot);
-        // As `ParticleDraw::commit`: the prepared frame keeps a copy of pages.
-        std::hint::black_box(snapshot.pages.clone());
         if self.recycle {
             simulation.recycle(snapshot);
         }
@@ -213,15 +208,15 @@ fn run(system: &ParticleSystem, atlas: bool, recycle: bool) -> u64 {
 /// Digests of the present laws, bit for bit: no change of storage may alter them.
 /// What the laws themselves must give is in `recorded_tests`.
 const GOLDEN: &[(&str, u64)] = &[
-    ("pool", 0x9243ae244de5e5b4),
-    ("pool_atlas", 0x121d8f6b5db796c4),
-    ("pool_turbulence", 0x73d57fa5ea67de06),
-    ("pool_worldspace", 0x101fa1c7e5b4e8e5),
-    ("pool_rope_chain", 0xc92c8507dc2c4d4d),
-    ("pool_rope_trail", 0x79c6ecf9da51bb16),
-    ("rate_cached", 0xfcd40aa68934ea0b),
-    ("rate_atlas", 0xa556c30ce2047b28),
-    ("burst", 0xc15a30f6f16124d5),
+    ("pool", 0x7f7000dd6c37e224),
+    ("pool_atlas", 0x14377c7813cee55c),
+    ("pool_turbulence", 0x4f092726bc3eaac6),
+    ("pool_worldspace", 0xf385620e957bce65),
+    ("pool_rope_chain", 0x81247dc114e8ac8f),
+    ("pool_rope_trail", 0xc540a87293ac7b4d),
+    ("rate_cached", 0xa5630df8d5f4859b),
+    ("rate_atlas", 0xbebac16d019eb620),
+    ("burst", 0x4a978411b5e1da35),
     ("rate_zero", 0x52014397078ac885),
 ];
 
@@ -344,7 +339,6 @@ fn event_frame(
     let mut frames = frames.unwrap();
     for (state, snapshot) in states.iter_mut().zip(frames.drain(..)) {
         consume(&snapshot);
-        std::hint::black_box(snapshot.pages.clone());
         state.simulation.recycle(snapshot);
     }
     runtime.recycle(frames);
@@ -367,7 +361,7 @@ fn event_runtime_snapshots_match_the_pinned_digest() {
     assert_eq!(hash, EVENT_GOLDEN);
 }
 
-const EVENT_GOLDEN: u64 = 0x80c1e45d3b9317fe;
+const EVENT_GOLDEN: u64 = 0xee637cf85b8ee2ae;
 
 /// Before storage reuse the event runtime allocated 5.4 times per frame.
 #[test]

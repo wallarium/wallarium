@@ -56,13 +56,11 @@ fn segment(a: Point, b: Point, v: [f32; 2]) -> Option<Instance> {
     Some(Instance {
         position_size: [center[0] as f32, center[1] as f32, center[2] as f32, width],
         color: std::array::from_fn(|channel| (a.color[channel] + b.color[channel]) * 0.5),
-        uv_origin_x: [0., v[1], 1., 0.],
-        uv_y: [0., v[0] - v[1], 0., 0.],
+        rotation: [v[1], v[0], 0.],
         velocity: [
             (delta[0] / f64::from(width)) as f32,
             (delta[1] / f64::from(width)) as f32,
             (delta[2] / f64::from(width)) as f32,
-            0.,
         ],
         ..Instance::EMPTY
     })

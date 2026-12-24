@@ -19,6 +19,18 @@ struct Uniform {
 @group(0) @binding(4) var normal_sampler: sampler;
 @group(0) @binding(5) var scene_before_system: texture_2d<f32>;
 @group(0) @binding(6) var scene_sampler: sampler;
+// Where every frame of the atlas lies on its page.
+struct Frame {
+    origin: vec2<f32>,
+    basis_x: vec2<f32>,
+    basis_y: vec2<f32>,
+}
+@group(0) @binding(7) var<storage, read> frames: array<Frame>;
+
+fn frame_uv(index: u32, uv: vec2<f32>) -> vec2<f32> {
+    let frame = frames[index];
+    return frame.origin + uv.x * frame.basis_x + uv.y * frame.basis_y;
+}
 
 struct Output {
     @builtin(position) position: vec4<f32>,
@@ -60,12 +72,10 @@ fn scene_direction(model: mat4x4<f32>, direction: vec3<f32>) -> vec3<f32> {
 fn vertex(@builtin(vertex_index) vertex_id: u32,
           @location(0) position_size: vec4<f32>,
           @location(1) color: vec4<f32>,
-          @location(2) rotation: vec4<f32>,
-          @location(3) uv_origin_x: vec4<f32>,
-          @location(4) uv_y: vec4<f32>,
-          @location(5) velocity: vec4<f32>,
-          @location(6) uv_next: vec4<f32>,
-          @location(7) uv_next_basis: vec4<f32>) -> Output {
+          @location(2) rotation: vec3<f32>,
+          @location(3) shown: vec2<u32>,
+          @location(4) velocity: vec3<f32>,
+          @location(5) blend: f32) -> Output {
     var visible_model=params.model;
     var eye=params.eye_local.xyz;
     if params.atlas_format.w != 0u {
@@ -74,10 +84,8 @@ fn vertex(@builtin(vertex_index) vertex_id: u32,
             vec4<f32>(0.0,0.0,1.0,0.0),vec4<f32>(params.worldspace_camera.xyz,1.0));
         eye=vec3<f32>(0.0,0.0,1000.0)-params.worldspace_camera.xyz;
     }
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0),
-        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, 0.0));
-    let uv = corners[vertex_id];
+    // The corners of a strip: left and right, bottom first.
+    let uv = vec2<f32>(f32(vertex_id & 1u), 1.0 - f32(vertex_id >> 1u));
     var offset = vec3<f32>(
         (uv.x - 0.5) * position_size.w,
         (0.5 - uv.y) * position_size.w * params.texture_ratio.x, 0.0);
@@ -89,8 +97,8 @@ fn vertex(@builtin(vertex_index) vertex_id: u32,
     offset=vec3(cz*offset.x-sz*offset.y,sz*offset.x+cz*offset.y,offset.z);
     offset=vec3(offset.x,cx*offset.y-sx*offset.z,sx*offset.y+cx*offset.z);
     offset=vec3(cy*offset.x+sy*offset.z,offset.y,-sy*offset.x+cy*offset.z);
-    var tangent_right=rotated(vec3<f32>(1.0,0.0,0.0),rotation.xyz);
-    var tangent_up=rotated(vec3<f32>(0.0,1.0,0.0),rotation.xyz);
+    var tangent_right=rotated(vec3<f32>(1.0,0.0,0.0),rotation);
+    var tangent_up=rotated(vec3<f32>(0.0,1.0,0.0),rotation);
     // Upright/fixed sprites: the rotated quad maps onto the orientation basis
     // (common_particles.h `mul(mRotation, mat3(right, up, forward))`).
     if params.orientation_right.w != 0.0 {
@@ -100,8 +108,8 @@ fn vertex(@builtin(vertex_index) vertex_id: u32,
         tangent_up=basis*tangent_up;
     }
     if params.trail.w > 0.0 {
-        let up = finite_unit(velocity.xyz, vec3<f32>(0.0,1.0,0.0));
-        let stretch = clamp(length(velocity.xyz) * params.trail.x, params.trail.y, params.trail.z);
+        let up = finite_unit(velocity, vec3<f32>(0.0,1.0,0.0));
+        let stretch = clamp(length(velocity) * params.trail.x, params.trail.y, params.trail.z);
         let ray = finite_unit(position_size.xyz-eye, vec3<f32>(0.0,0.0,-1.0));
         var fallback = vec3<f32>(1.0,0.0,0.0);
         if abs(up.x) > 0.9 { fallback=vec3<f32>(0.0,0.0,1.0); }
@@ -138,9 +146,13 @@ fn vertex(@builtin(vertex_index) vertex_id: u32,
         out.position.x += params.raster_shift.x * out.position.w;
         out.position.y += params.raster_shift.y * out.position.w;
     }
-    out.uv = uv_origin_x.xy + uv.x * uv_origin_x.zw + uv.y * uv_y.xy;
-    out.uv_next = uv_next.xy + uv.x * uv_next_basis.xy + uv.y * uv_next_basis.zw;
-    out.frame_blend = uv_next.z;
+    out.uv = frame_uv(shown.x, uv);
+    out.uv_next = frame_uv(shown.y, uv);
+    out.frame_blend = blend;
+    if params.trail.w > 1.0 {
+        // A segment of a ribbon shows its own part of the length.
+        out.uv = vec2<f32>(uv.x, mix(rotation.x, rotation.y, uv.y));
+    }
     // Vertex alpha is a normalized attribute (decision `scene/particle-vertex-alpha-saturate`): an instance alpha
     // above one saturates before it scales the sprite's own alpha. RGB keeps
     // brightness/overbright above one.

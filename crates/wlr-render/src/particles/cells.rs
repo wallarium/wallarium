@@ -5,7 +5,7 @@ use super::{
     law::{Ages, Births, Forces, Law, Motion, Poses, STEPS_PER_SECOND, Track},
     math::{column, put},
 };
-use std::time::Duration;
+use std::{cmp::Reverse, collections::BinaryHeap, time::Duration};
 
 /// Cells of a block: enough for SIMD code, few enough for a small system.
 pub(super) const BLOCK: usize = 32;
@@ -100,6 +100,10 @@ impl<const N: usize> Block<N> {
         block
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.alive == [false; N]
+    }
+
     /// Takes the living to `now` and shows them there.
     pub fn advance(&mut self, law: &Law, forces: Option<&Forces>, now: u64) -> Poses<N> {
         let ages = Ages::new(std::array::from_fn(|lane| {
@@ -163,7 +167,8 @@ impl Cell {
 #[derive(Debug, Default)]
 pub(super) struct Cells {
     blocks: Vec<Block<BLOCK>>,
-    free: Vec<Cell>,
+    /// The lowest goes first, so that few blocks hold few particles.
+    free: BinaryHeap<Reverse<u32>>,
     used: u32,
 }
 
@@ -177,11 +182,8 @@ impl Cells {
     }
 
     pub fn put(&mut self, birth: &Birth, born: Duration) -> Cell {
-        let cell = self.free.pop().unwrap_or_else(|| {
-            let cell = Cell(self.used);
-            self.used += 1;
-            cell
-        });
+        let cell = Cell(self.free.pop().map_or(self.used, |Reverse(cell)| cell));
+        self.used = self.used.max(cell.0 + 1);
         if cell.block() == self.blocks.len() {
             self.blocks.push(Block::EMPTY);
         }
@@ -196,7 +198,7 @@ impl Cells {
 
     /// Gives the cell of a stopped particle to the next one born.
     pub fn free(&mut self, cell: Cell) {
-        self.free.push(cell);
+        self.free.push(Reverse(cell.0));
     }
 
     pub fn blocks_mut(&mut self) -> &mut [Block<BLOCK>] {

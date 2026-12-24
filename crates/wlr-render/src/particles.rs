@@ -98,59 +98,44 @@ fn frame_work_error() -> RenderError {
 }
 // A fixed seed makes captures independent of process addresses and frame cadence.
 const SEED: u64 = 0x57e1_9a4b_d13c_6027;
+/// A particle, or a segment of a ribbon, as the vertex shader reads it.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
 struct Instance {
     // Position and velocity use scene axes when the system is worldspace.
     position_size: [f32; 4],
     color: [f32; 4],
-    rotation: [f32; 4],
-    uv_origin_x: [f32; 4],
-    uv_y: [f32; 4],
-    velocity: [f32; 4],
-    // Next frame UV origin (xy) and blend weight (z).
-    uv_next: [f32; 4],
-    // Next frame UV axes, packed as basis_x (xy) and basis_y (zw).
-    uv_next_basis: [f32; 4],
+    /// A segment of a ribbon, which never turns, keeps here where its texture
+    /// begins and ends.
+    rotation: [f32; 3],
+    /// Frame of the atlas and the one after it.
+    frames: [u16; 2],
+    velocity: [f32; 3],
+    /// Weight of the second frame.
+    blend: f32,
 }
 
 impl Instance {
     const EMPTY: Self = Self {
         position_size: [0.; 4],
         color: [0.; 4],
-        rotation: [0.; 4],
-        uv_origin_x: [0., 0., 1., 0.],
-        uv_y: [0., 1., 0., 0.],
-        velocity: [0.; 4],
-        uv_next: [0.; 4],
-        uv_next_basis: [0.; 4],
+        rotation: [0.; 3],
+        frames: [0; 2],
+        velocity: [0.; 3],
+        blend: 0.,
     };
 
-    fn new<const N: usize>(
-        poses: &Poses<N>,
-        lane: usize,
-        frame: Option<&atlas::FrameSample>,
-    ) -> Self {
-        let three = |value: &math::Row3<N>, last: f32| {
-            let [x, y, z] = math::column(value, lane);
-            [x, y, z, last]
-        };
-        let mut instance = Self {
-            position_size: three(&poses.position, poses.size[lane]),
-            color: three(&poses.color, poses.alpha[lane]),
-            rotation: three(&poses.angle, 0.),
-            velocity: three(&poses.velocity, 0.),
-            ..Self::EMPTY
-        };
-        if let Some(frame) = frame {
-            let (current, next) = (&frame.current, &frame.next);
-            let pair = |[x, y]: [f32; 2], [z, w]: [f32; 2]| [x, y, z, w];
-            instance.uv_origin_x = pair(current.origin, current.basis_x);
-            instance.uv_y = pair(current.basis_y, [0.; 2]);
-            instance.uv_next = pair(next.origin, [frame.blend, 0.]);
-            instance.uv_next_basis = pair(next.basis_x, next.basis_y);
+    fn new<const N: usize>(poses: &Poses<N>, lane: usize, frame: atlas::FrameSample) -> Self {
+        let [x, y, z] = math::column(&poses.position, lane);
+        let [r, g, b] = math::column(&poses.color, lane);
+        Self {
+            position_size: [x, y, z, poses.size[lane]],
+            color: [r, g, b, poses.alpha[lane]],
+            rotation: math::column(&poses.angle, lane),
+            frames: [frame.current, frame.next],
+            velocity: math::column(&poses.velocity, lane),
+            blend: frame.blend,
         }
-        instance
     }
 
     fn is_finite(&self) -> bool {
@@ -165,9 +150,6 @@ impl Instance {
 #[derive(Debug, Default)]
 struct Snapshot {
     instances: Vec<Instance>,
-    /// Page of every instance, for atlases only. Instances stay in birth order and
-    /// are never regrouped by page.
-    pages: Vec<usize>,
 }
 
 #[repr(C)]
@@ -178,6 +160,7 @@ struct Uniform {
     projection: [f32; 4],
     texture_ratio: [f32; 4],
     atlas_format: [u32; 4],
+    /// Length factor, its limits, and 1 for trails or 2 for ribbons.
     trail: [f32; 4],
     eye_local: [f32; 4],
     refraction: [f32; 4],
@@ -578,10 +561,9 @@ fn longest_step(systems: &[ParticleDraw]) -> Duration {
 }
 
 impl ParticleDraw {
-    /// Uploads one snapshot, copies its atlas pages into the prepared frame
-    /// (one exact-size allocation, none without an atlas) and returns every
-    /// buffer to the simulation for the next frame.
-    fn commit(&mut self, gpu: &Gpu, snapshot: Snapshot) -> PreparedSystem {
+    /// Uploads one snapshot and returns its buffer to the simulation for the next
+    /// frame.
+    fn commit(&mut self, gpu: &Gpu, atlases: &[atlas::Draw], snapshot: Snapshot) -> PreparedSystem {
         if !snapshot.instances.is_empty() {
             gpu.queue.write_buffer(
                 &self.instances,
@@ -589,10 +571,15 @@ impl ParticleDraw {
                 bytemuck::cast_slice(&snapshot.instances),
             );
         }
-        let prepared = PreparedSystem {
-            count: snapshot.instances.len() as u32,
-            pages: snapshot.pages.clone(),
+        let count = snapshot.instances.len() as u32;
+        let runs = match self.source {
+            DrawSource::Atlas(index) if self.binds.len() > 1 => {
+                let frames = snapshot.instances.iter().map(|one| one.frames[0]);
+                atlases[index].playback.runs(frames)
+            }
+            DrawSource::Atlas(_) | DrawSource::Static(_) => vec![(0, count)],
         };
+        let prepared = PreparedSystem { count, runs };
         self.state.simulation.recycle(snapshot);
         prepared
     }
@@ -636,7 +623,8 @@ fn recycle_borrows<'b, T>(mut items: Vec<&mut T>) -> Vec<&'b mut T> {
 #[derive(Debug)]
 struct PreparedSystem {
     count: u32,
-    pages: Vec<usize>,
+    /// Neighbours drawn at once: the page they show and the end of the run.
+    runs: Vec<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -737,11 +725,22 @@ impl ParticleRenderer {
                 ))
             })
             .collect::<Result<Vec<_>, RenderError>>()?;
+        let frames_entry = wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let layout = gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("particle-bindings"),
                 entries: &[
+                    frames_entry,
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -766,6 +765,7 @@ impl ParticleRenderer {
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("particle-refraction-bindings"),
                     entries: &[
+                        frames_entry,
                         wgpu::BindGroupLayoutEntry {
                             binding: 0,
                             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -817,10 +817,12 @@ impl ParticleRenderer {
                     immediate_size: 0,
                 })
         });
+        let whole = atlas::frames_buffer(gpu, &[atlas::FrameUv::WHOLE])?;
         let request_pipeline = |blend, label, layout: &wgpu::PipelineLayout, fragment| {
             let (shader, layout) = (shader.clone(), layout.clone());
             builds.request(crate::authored::STAGE, move |gpu| {
                 gpu.create_pipeline(&Pipeline {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
                     label,
                     layout: &layout,
                     vertex: EntryPoint {
@@ -830,7 +832,7 @@ impl ParticleRenderer {
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x3, 3 => Uint16x2, 4 => Float32x3, 5 => Float32],
                     })],
                     fragment: EntryPoint {
                         module: &shader,
@@ -969,11 +971,19 @@ impl ParticleRenderer {
                             .collect(),
                     ),
                 };
+            let frames = match &source {
+                DrawSource::Static(_) => &whole,
+                DrawSource::Atlas(index) => &atlases[*index].frames,
+            };
             let binds = pairs
                 .into_iter()
                 .enumerate()
                 .map(|(page, (view, sampler))| {
                     let mut entries = vec![
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: frames.as_entire_binding(),
+                        },
                         wgpu::BindGroupEntry {
                             binding: 0,
                             resource: uniform.as_entire_binding(),
@@ -1176,7 +1186,7 @@ impl ParticleRenderer {
             }
             let mut prepared = Vec::with_capacity(frames.len());
             for (system, snapshot) in self.systems.iter_mut().zip(frames.drain(..)) {
-                prepared.push(system.commit(gpu, snapshot));
+                prepared.push(system.commit(gpu, &self.atlases, snapshot));
             }
             runtime.recycle(frames);
             return Ok(PreparedParticles {
@@ -1216,7 +1226,7 @@ impl ParticleRenderer {
         // Complete every bounded CPU solve before committing any GPU frame data.
         let mut systems = Vec::with_capacity(self.systems.len());
         for (system, snapshot) in self.systems.iter_mut().zip(frames.drain(..)) {
-            systems.push(system.commit(gpu, snapshot));
+            systems.push(system.commit(gpu, &self.atlases, snapshot));
         }
         self.frame_spare = frames;
         Ok(PreparedParticles {
@@ -1460,22 +1470,12 @@ impl ParticleRenderer {
         };
         pass.set_pipeline(pipeline.get());
         pass.set_vertex_buffer(0, system.instances.slice(..));
-        if prepared.pages.is_empty() {
-            pass.set_bind_group(0, &system.binds[0], &[]);
-            pass.draw(0..6, 0..prepared.count);
-        } else {
-            // Preserve contiguous birth-order runs and quantized blend stores.
-            let mut start = 0;
-            while start < prepared.pages.len() {
-                let page = prepared.pages[start];
-                let mut end = start + 1;
-                while end < prepared.pages.len() && prepared.pages[end] == page {
-                    end += 1;
-                }
-                pass.set_bind_group(0, &system.binds[page], &[]);
-                pass.draw(0..6, start as u32..end as u32);
-                start = end;
-            }
+        // Birth order holds: particles are never regrouped by page.
+        let mut start = 0;
+        for &(page, end) in &prepared.runs {
+            pass.set_bind_group(0, &system.binds[page as usize], &[]);
+            pass.draw(0..4, start..end);
+            start = end;
         }
         Ok(())
     }
@@ -1605,7 +1605,7 @@ fn make_uniform_with_atlases(
             (Some(trail), _) => [trail.length, trail.min_length, trail.max_length, 1.],
             // Rope segments carry `segment / width` as velocity; dividing by the
             // texture ratio makes each stretched quad span exactly its segment.
-            (None, Some(_)) => [extent[0] as f32 / extent[1] as f32, 0., f32::MAX, 1.],
+            (None, Some(_)) => [extent[0] as f32 / extent[1] as f32, 0., f32::MAX, 2.],
             (None, None) => [0.; 4],
         },
         eye_local: if !system.placement.worldspace
@@ -2100,7 +2100,7 @@ mod tests {
                 (20. ..=40.).contains(&radius),
                 "orthographic radius {radius}"
             );
-            assert_eq!(p.rotation, [0.2, 0.3, 0.4, 0.]);
+            assert_eq!(p.rotation, [0.2, 0.3, 0.4]);
         }
         let uniform = make_uniform(&system, [200, 100]).unwrap();
         assert_eq!(uniform.texture_ratio[1], 100.);

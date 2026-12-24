@@ -113,7 +113,7 @@ fn zero_drag_keeps_legacy_polynomial_bytes_rng_and_additive_oscillation() {
         .particle(1, 1.5)
         .unwrap();
     assert_eq!(particle.position_size[..3], [17.25, 17.25, 0.]);
-    assert_eq!(particle.rotation, [1.03125, 0., 0., 0.]);
+    assert_eq!(particle.rotation, [1.03125, 0., 0.]);
     zero.oscillation_scale = [0.5, 1.5];
     zero.oscillation_mask = [1., 2., 3.];
     zero.color_min = [0.1, 0.2, 0.3];

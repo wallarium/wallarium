@@ -212,9 +212,8 @@ fn a_force_authored_before_the_movement_moves_a_step_earlier() {
     }
     // Within the first step, and later.
     let (still, moving) = (shown(&after, 4_000_000), shown(&before, 4_000_000));
-    assert_eq!(still.0, 0.);
-    assert!(moving.0 > 0. && still.1 > 0.);
-    assert_eq!(still.1, moving.1);
+    assert_eq!(still, (0., 0.));
+    assert!(moving.0 > 0. && moving.1 > 0.);
     assert!(shown(&before, 40_000_000).0 > shown(&after, 40_000_000).0);
 }
 

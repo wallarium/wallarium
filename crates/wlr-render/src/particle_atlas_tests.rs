@@ -4,9 +4,9 @@ use super::*;
 
 fn playback() -> Playback {
     Playback {
+        pages: vec![0; 64],
         frames: (0..64)
             .map(|index| FrameUv {
-                page: 0,
                 origin: [(index % 8) as f32 / 8., (index / 8) as f32 / 8.],
                 basis_x: [0.125, 0.],
                 basis_y: [0., 0.125],
@@ -26,18 +26,14 @@ fn make_simulation_with(capacity: u32, prewarm: f32, multiplier: f32) -> Simulat
     config.sequence_multiplier = multiplier;
     Simulation::new(&config, SEED).unwrap()
 }
-fn origins(snapshot: &super::super::Snapshot) -> Vec<[f32; 2]> {
-    snapshot
-        .instances
-        .iter()
-        .map(|i| [i.uv_origin_x[0], i.uv_origin_x[1]])
-        .collect()
+fn shown(snapshot: &super::super::Snapshot) -> Vec<u16> {
+    snapshot.instances.iter().map(|one| one.frames[0]).collect()
 }
 #[test]
 fn sequence_is_stretched_over_lifetime_regardless_of_authored_duration() {
     let with_cycle = |seconds| {
         Playback::from_frames(
-            Playback::for_test(8).frames.into_iter(),
+            Playback::for_test(8).frames.into_iter().map(|uv| (0, uv)),
             Duration::from_secs(seconds),
         )
         .unwrap()
@@ -55,62 +51,51 @@ fn sequence_is_stretched_over_lifetime_regardless_of_authored_duration() {
         let age = Duration::from_millis(millis);
         let sample = short.frame_sequence(age, 4., multiplier, true);
         assert_eq!(sample, long.frame_sequence(age, 4., multiplier, true));
-        assert_eq!(sample.current, short.frames[index]);
-        assert_eq!(sample.next, short.frames[next]);
+        assert_eq!(sample.current, index);
+        assert_eq!(sample.next, next);
         assert!((sample.blend - blend).abs() < 1e-6, "{sample:?}");
     }
     let before = Duration::from_nanos(499_999_999);
-    assert_eq!(
-        short.frame_sequence(before, 4., 1., true).current,
-        short.frames[0]
-    );
+    assert_eq!(short.frame_sequence(before, 4., 1., true).current, 0);
 }
 
 #[test]
-fn snapshot_carries_the_next_origin_and_weight_only_blending_within_a_page() {
+fn an_instance_carries_the_next_frame_and_blends_only_within_a_page() {
     let mut playback = Playback::for_test(8);
     let simulation = make_simulation(64, 0.);
     let at = |playback: &Playback| {
         let sample = playback.frame_sequence(Duration::from_millis(125), 2., 1., true);
-        simulation.particle_with_frame(1, 0.125, &sample)
+        let one = simulation.particle_with_frame(1, 0.125, &sample);
+        (one.frames, one.blend)
     };
-    let first = at(&playback);
-    assert_eq!(first.uv_origin_x, [0., 0., 0.125, 0.]);
-    assert_eq!(first.uv_next, [0.125, 0., 0.5, 0.]);
-    playback.frames[1].page = 1;
-    assert_eq!(at(&playback).uv_next, [0.125, 0., 0., 0.]);
+    assert_eq!(at(&playback), ([0, 1], 0.5));
+    playback.pages[1] = 1;
+    assert_eq!(at(&playback), ([0, 1], 0.));
     let plain = simulation.particle(1, 0.125).unwrap();
-    assert_eq!(plain.uv_next, [0.; 4]);
-    assert_eq!(plain.uv_next_basis, [0.; 4]);
+    assert_eq!((plain.frames, plain.blend), ([0, 0], 0.));
 }
 
 #[test]
-fn snapshot_packs_the_rotated_next_frames_own_basis() {
-    let current = FrameUv {
-        page: 0,
-        origin: [0., 0.],
-        basis_x: [0.5, 0.],
-        basis_y: [0., 0.5],
-    };
-    let next = FrameUv {
-        page: 0,
-        origin: [0.5, 0.5],
+fn runs_join_neighbours_of_one_page_and_keep_the_order_of_birth() {
+    let mut playback = Playback::for_test(4);
+    playback.pages = vec![0, 0, 1, 2];
+    let runs = |frames: &[u16]| playback.runs(frames.iter().copied());
+    assert_eq!(runs(&[]), []);
+    assert_eq!(runs(&[1, 0, 1]), [(0, 3)]);
+    assert_eq!(runs(&[0, 2, 2, 1, 3]), [(0, 1), (1, 3), (0, 4), (2, 5)]);
+}
+
+/// The shader reads the frames as three pairs of numbers.
+#[test]
+fn the_shader_gets_the_signed_axes_of_a_turned_frame() {
+    let turned = FrameUv {
+        origin: [0.5, 0.25],
         basis_x: [0., -0.5],
-        basis_y: [0.5, 0.],
+        basis_y: [0.75, 0.],
     };
-    let playback = Playback::from_frames([current, next].into_iter(), Duration::from_secs(1))
-        .expect("valid two-frame playback");
-    let simulation = make_simulation(64, 0.);
-    let age = Duration::from_millis(500);
-    let sample = playback.frame_sequence(age, 2., 1., true);
-    let instance = &simulation.particle_with_frame(1, age.as_secs_f32(), &sample);
-    assert_eq!(instance.uv_next, [0.5, 0.5, 0.5, 0.]);
-    let next_basis = [0_f32, -0.5, 0.5, 0.];
-    // Location 7 follows the first 112 bytes of the uploaded vertex data.
     assert_eq!(
-        bytemuck::bytes_of(instance).get(112..),
-        Some(bytemuck::bytes_of(&next_basis)),
-        "the next-frame vertex attribute must carry frame 1's signed UV axes"
+        bytemuck::cast::<_, [f32; 6]>(turned),
+        [0.5, 0.25, 0., -0.5, 0.75, 0.]
     );
 }
 
@@ -130,15 +115,11 @@ fn actual_birth_ids_pool_and_stateless_keep_independent_duration_phase_repeat_re
         let half = simulation
             .snapshot_with_atlas(Duration::from_millis(500), Some(&playback))
             .unwrap();
-        assert_eq!(origins(&half), [[0., 0.125], [0., 0.]]);
+        assert_eq!(shown(&half), [8, 0]);
         let one = simulation
             .snapshot_with_atlas(Duration::from_secs(1), Some(&playback))
             .unwrap();
-        assert_eq!(
-            origins(&one),
-            [[0., 0.375], [0., 0.25], [0., 0.125], [0., 0.]]
-        );
-        assert_eq!(one.pages, [0, 0, 0, 0]);
+        assert_eq!(shown(&one), [24, 16, 8, 0]);
         let repeat = simulation
             .snapshot_with_atlas(Duration::from_secs(1), Some(&playback))
             .unwrap();
@@ -188,8 +169,8 @@ fn shader_local_r8_and_rg88_literals_distinguish_global_recolor_or_global_phase(
     assert_eq!(r8, [144, 96, 80]);
     let rg88 = [0.5f64, 1., 0.25].map(|c| (176. * c * 128. / 255.).round() as u8);
     assert_eq!(rg88, [44, 88, 22]);
-    // 8 vec4 instance attributes, 4 + 11 vec4 uniforms.
-    assert_eq!(std::mem::size_of::<super::super::Instance>(), 128);
+    // 4 vec4 of an instance, 4 + 11 vec4 uniforms.
+    assert_eq!(std::mem::size_of::<super::super::Instance>(), 64);
     assert_eq!(std::mem::size_of::<super::super::Uniform>(), 240);
 }
 
@@ -198,14 +179,11 @@ fn sequence_phase_is_bounded_for_extreme_ages_lifetimes_and_multipliers() {
     let playback = playback();
     let tiny = f32::from_bits(1);
     let exact_life = Duration::from_secs(4);
-    assert_eq!(
-        playback.frame_sequence(exact_life, 4., 1., true).current,
-        playback.frames[0]
-    );
+    assert_eq!(playback.frame_sequence(exact_life, 4., 1., true).current, 0);
     for lifetime in [tiny, 4., 3600.] {
         for multiplier in [tiny, 1., 1024.] {
             let sample = playback.frame_sequence(Duration::MAX, lifetime, multiplier, true);
-            assert!(playback.frames.contains(&sample.current));
+            assert!(sample.current < 64);
             assert!((0. ..=1.).contains(&sample.blend));
         }
     }
@@ -235,8 +213,7 @@ fn sequence_multiplier_changes_only_atlas_phase_in_pool_and_analytic_replay() {
             let first = changed
                 .snapshot_with_atlas(Duration::from_secs(1), Some(&playback))
                 .unwrap();
-            let expected = indices.map(|index| [(index % 8) as f32 / 8., (index / 8) as f32 / 8.]);
-            assert_eq!(origins(&first), expected);
+            assert_eq!(shown(&first), indices);
             assert_eq!(first.instances.len(), baseline.instances.len());
             for (a, b) in first.instances.iter().zip(&baseline.instances) {
                 assert_eq!(

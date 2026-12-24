@@ -96,9 +96,8 @@ fn random_frames_are_fixed_per_particle_and_cover_the_atlas() {
         let shown = simulation.snapshot_with_atlas(time, Some(&playback));
         let shown = shown.unwrap().instances;
         assert_eq!(shown.len(), 400);
-        assert!(shown.iter().all(|one| one.uv_next[2] == 0.));
-        let frames = shown.iter().map(|one| (one.uv_origin_x[0] * 1000.) as i32);
-        frames.collect::<Vec<_>>()
+        assert!(shown.iter().all(|one| one.blend == 0.));
+        shown.iter().map(|one| one.frames[0]).collect::<Vec<_>>()
     };
     let first = at(0);
     assert_eq!(first, at(900));
@@ -119,13 +118,13 @@ fn burst_particles_use_their_drawn_lifetimes_and_system_frame_blending() {
     assert_eq!(smooth.instances.len(), 2);
     // Both particles are born at time zero. Births 1 and 2 draw lifetimes
     // on opposite sides of 2.32 s, the frame 1/2 boundary at age 580 ms.
-    assert_eq!(smooth.instances[0].uv_origin_x[0], 2. / 8.);
-    assert_eq!(smooth.instances[1].uv_origin_x[0], 1. / 8.);
+    assert_eq!(smooth.instances[0].frames, [2, 3]);
+    assert_eq!(smooth.instances[1].frames, [1, 2]);
     for (birth, instance) in (1..).zip(&smooth.instances) {
         let life = sequence.schedule.emitter.life(SEED, birth).as_secs_f32();
         let expected = (age.as_secs_f64() / f64::from(life) * 8.).fract() as f32;
-        assert!(instance.uv_next[2] > 0.);
-        assert!((instance.uv_next[2] - expected).abs() < 1e-6);
+        assert!(instance.blend > 0.);
+        assert!((instance.blend - expected).abs() < 1e-6);
     }
 
     system.frame_blend = false;
@@ -135,8 +134,8 @@ fn burst_particles_use_their_drawn_lifetimes_and_system_frame_blending() {
         .unwrap();
     assert_eq!(stepped.instances.len(), smooth.instances.len());
     for (smooth, stepped) in smooth.instances.iter().zip(&stepped.instances) {
-        assert_eq!(stepped.uv_origin_x, smooth.uv_origin_x);
-        assert_eq!(stepped.uv_next[2], 0.);
+        assert_eq!(stepped.frames, smooth.frames);
+        assert_eq!(stepped.blend, 0.);
     }
 
     system.frame_blend = true;
@@ -146,10 +145,5 @@ fn burst_particles_use_their_drawn_lifetimes_and_system_frame_blending() {
         .snapshot_with_atlas(age, Some(&playback))
         .unwrap();
     assert_eq!(random.instances.len(), smooth.instances.len());
-    assert!(
-        random
-            .instances
-            .iter()
-            .all(|instance| instance.uv_next[2] == 0.)
-    );
+    assert!(random.instances.iter().all(|instance| instance.blend == 0.));
 }

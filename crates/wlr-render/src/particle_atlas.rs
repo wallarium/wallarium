@@ -1,25 +1,35 @@
 //! Once-per-renderer atlas metadata snapshot and once-per-page GPU ownership.
 use crate::{Gpu, ImageTarget, RenderError};
+use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
 use wlr_content::{ParticleAtlasFormat, PreparedAtlas};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Where a frame lies on its page, as the shader reads it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub(super) struct FrameUv {
-    pub page: usize,
     pub origin: [f32; 2],
     pub basis_x: [f32; 2],
     pub basis_y: [f32; 2],
 }
-/// The selected frame and its successor, each with its own atlas transform.
+impl FrameUv {
+    /// A sprite without an atlas is its own only frame.
+    pub(super) const WHOLE: Self = Self {
+        origin: [0.; 2],
+        basis_x: [1., 0.],
+        basis_y: [0., 1.],
+    };
+}
+/// The selected frame and its successor by their numbers in the atlas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FrameSample {
-    pub current: FrameUv,
-    pub next: FrameUv,
+    pub current: u16,
+    pub next: u16,
     /// Zero when the successor cannot be sampled from the current page.
     pub blend: f32,
 }
 impl FrameSample {
-    pub(super) fn single(current: FrameUv) -> Self {
+    pub(super) const fn single(current: u16) -> Self {
         Self {
             current,
             next: current,
@@ -30,6 +40,8 @@ impl FrameSample {
 #[derive(Debug)]
 pub(super) struct Playback {
     frames: Vec<FrameUv>,
+    /// Page of every frame.
+    pages: Vec<u32>,
 }
 impl Playback {
     fn new(source: &PreparedAtlas) -> Result<Self, RenderError> {
@@ -38,18 +50,18 @@ impl Playback {
         let frames = metadata.frames().iter().map(|frame| {
             let page = frame.page_index() as usize;
             let extent = source.pages()[page].info.storage.map(|n| n as f32);
-            FrameUv {
-                page,
+            let uv = FrameUv {
                 origin: std::array::from_fn(|i| frame.origin()[i] / extent[i]),
                 basis_x: std::array::from_fn(|i| frame.basis_x()[i] / extent[i]),
                 basis_y: std::array::from_fn(|i| frame.basis_y()[i] / extent[i]),
-            }
+            };
+            (page as u32, uv)
         });
         Self::from_frames(frames, metadata.cycle_duration())
     }
 
     fn from_frames(
-        regions: impl ExactSizeIterator<Item = FrameUv>,
+        regions: impl ExactSizeIterator<Item = (u32, FrameUv)>,
         authored_cycle: Duration,
     ) -> Result<Self, RenderError> {
         if authored_cycle.is_zero() || authored_cycle > Duration::from_secs(86_400) {
@@ -60,19 +72,23 @@ impl Playback {
         // SceneRenderer::new borrows Scene and owns the resulting GPU lifetime.
         // One bounded value snapshot per atlas is intentional; no page pixels or
         // per-system metadata are cloned and no shared mutability is introduced.
-        let mut frames = Vec::new();
+        let (mut frames, mut pages) = (Vec::new(), Vec::new());
         frames
             .try_reserve_exact(regions.len())
+            .and_then(|()| pages.try_reserve_exact(regions.len()))
             .map_err(|_| RenderError::Input("atlas playback metadata allocation".into()))?;
-        frames.extend(regions);
-        Ok(Self { frames })
+        for (page, uv) in regions {
+            frames.push(uv);
+            pages.push(page);
+        }
+        Ok(Self { frames, pages })
     }
     #[cfg(test)]
     pub(super) fn for_test(count: usize) -> Self {
         Self {
+            pages: vec![0; count],
             frames: (0..count)
                 .map(|index| FrameUv {
-                    page: 0,
                     origin: [index as f32 / count as f32, 0.],
                     basis_x: [1. / count as f32, 0.],
                     basis_y: [0., 1.],
@@ -80,10 +96,23 @@ impl Playback {
                 .collect(),
         }
     }
+    /// Runs of neighbours that show frames of one page: its number and the end of
+    /// the run.
+    pub(super) fn runs(&self, frames: impl Iterator<Item = u16>) -> Vec<(u32, u32)> {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (at, frame) in (1..).zip(frames) {
+            let page = self.pages[usize::from(frame)];
+            match runs.last_mut() {
+                Some((last, end)) if *last == page => *end = at,
+                _ => runs.push((page, at)),
+            }
+        }
+        runs
+    }
     /// `randomframe`: one fixed frame per particle from a unit draw in `[0, 1)`.
     pub(super) fn frame_random(&self, unit: f32) -> FrameSample {
         let index = (unit * self.frames.len() as f32) as usize;
-        FrameSample::single(self.frames[index.min(self.frames.len() - 1)])
+        FrameSample::single(index.min(self.frames.len() - 1) as u16)
     }
     pub(super) fn frame_sequence(
         &self,
@@ -93,7 +122,7 @@ impl Playback {
         frame_blend: bool,
     ) -> FrameSample {
         if multiplier == 0. {
-            return FrameSample::single(self.frames[0]);
+            return FrameSample::single(0);
         }
         // Work in f64 nanoseconds so live ages retain their full Duration
         // precision and even a subnormal f32 lifetime stays positive.
@@ -104,17 +133,16 @@ impl Playback {
         let position = phase * self.frames.len() as f64;
         let last = self.frames.len() - 1;
         let index = (position as usize).min(last);
-        let current = self.frames[index];
-        let next = self.frames[(index + 1).min(last)];
+        let next = (index + 1).min(last);
         // A draw binds one page, so it cannot sample a next frame on another.
-        let blend = if frame_blend && current.page == next.page {
+        let blend = if frame_blend && self.pages[index] == self.pages[next] {
             position.fract() as f32
         } else {
             0.
         };
         FrameSample {
-            current,
-            next,
+            current: index as u16,
+            next: next as u16,
             blend,
         }
     }
@@ -127,6 +155,8 @@ pub(super) struct Page {
 #[derive(Debug)]
 pub(super) struct Draw {
     pub playback: Playback,
+    /// The frames for the vertex shader.
+    pub frames: wgpu::Buffer,
     pub pages: Vec<Page>,
 }
 impl Draw {
@@ -142,13 +172,27 @@ impl Draw {
                 sampler: crate::authored::new_sampler(gpu, page.info.sampling)?,
             });
         }
-        Ok(Self { playback, pages })
+        Ok(Self {
+            frames: frames_buffer(gpu, &playback.frames)?,
+            playback,
+            pages,
+        })
     }
     pub(super) fn source_upload_count(&self) -> Option<u64> {
         self.pages.iter().try_fold(0u64, |n, page| {
             n.checked_add(page.target.source_uploads.snapshot()?)
         })
     }
+}
+pub(super) fn frames_buffer(gpu: &Gpu, frames: &[FrameUv]) -> Result<wgpu::Buffer, RenderError> {
+    crate::preparation::buffer_init(
+        &gpu.device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("particle-frames"),
+            contents: bytemuck::cast_slice(frames),
+            usage: wgpu::BufferUsages::STORAGE,
+        },
+    )
 }
 pub(super) fn format_code(format: ParticleAtlasFormat) -> u32 {
     match format {
@@ -204,7 +248,8 @@ pub(super) fn validate(source: &PreparedAtlas) -> Result<u64, RenderError> {
     //512MiB reservation; this is not a claim of exact driver/allocator RSS.
     let metadata_bytes = metadata
         .frame_count()
-        .checked_mul(std::mem::size_of::<FrameUv>())
+        // Kept here and in the buffer of the shader.
+        .checked_mul(2 * std::mem::size_of::<FrameUv>() + std::mem::size_of::<u32>())
         .and_then(|n| n.checked_add(std::mem::size_of::<Playback>()))
         .ok_or_else(|| RenderError::Input("atlas metadata reservation overflow".into()))?;
     bytes

@@ -156,8 +156,8 @@ fn rope_chain_connects_living_particles_and_trail_follows_history() {
     assert_eq!(snapshot.instances.len(), 27);
     let first = snapshot.instances[0];
     let last = snapshot.instances[26];
-    assert!((first.uv_origin_x[1] + first.uv_y[1] - 1.).abs() < 1e-6);
-    assert!(last.uv_origin_x[1].abs() < 1e-6);
+    assert!((first.rotation[1] - 1.).abs() < 1e-6);
+    assert!(last.rotation[0].abs() < 1e-6);
     // Straight vertical chain through ten points 10 px apart: 90 px in total.
     let mut total = 0_f32;
     for segment in &snapshot.instances {
@@ -188,8 +188,5 @@ fn rope_chain_connects_living_particles_and_trail_follows_history() {
         let w = segment.position_size[3];
         assert!((segment.velocity[0] * w + 5.).abs() < 1e-3);
     }
-    assert!(
-        snapshot.instances[0].uv_origin_x[1]
-            > snapshot.instances[0].uv_origin_x[1] + snapshot.instances[0].uv_y[1]
-    );
+    assert!(snapshot.instances[0].rotation[0] > snapshot.instances[0].rotation[1]);
 }

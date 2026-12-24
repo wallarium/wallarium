@@ -108,7 +108,7 @@ fn trail_velocity_basis_direct_profiles_and_snapshot_authority_are_bounded() {
     let sample = simulation
         .state_at(1, Duration::from_secs(1), Duration::ZERO)
         .unwrap();
-    assert_eq!(sample.velocity, [200., 0., 0., 0.]);
+    assert_eq!(sample.velocity, [200., 0., 0.]);
     assert_eq!(sample.position_size, [0., 0., 0., 1.]);
     let eye = local_eye([
         [2., 0., 0., 0.],

@@ -81,10 +81,7 @@ fn the_number_of_workers_changes_no_bit() {
             assert!(!expected.instances.is_empty(), "{name} at {time:?}");
             for simulation in &mut shared {
                 let (actual, work) = show(simulation);
-                assert!(
-                    actual.instances == expected.instances && actual.pages == expected.pages,
-                    "{name} at {time:?}"
-                );
+                assert!(actual.instances == expected.instances, "{name} at {time:?}");
                 assert_eq!(work, expected_work, "{name} at {time:?}");
                 simulation.recycle(actual);
             }

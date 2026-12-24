@@ -152,7 +152,7 @@ mod tests {
         let projection = |x: f32, y: f32| x * normal[0] + y * normal[1];
         for instance in first.iter().chain(&second) {
             let [x, y, z, size] = instance.position_size;
-            let [vx, vy, vz, _] = instance.velocity;
+            let [vx, vy, vz] = instance.velocity;
             assert!(instance.position_size.iter().all(|v| v.is_finite()));
             assert!(instance.velocity.iter().all(|v| v.is_finite()));
             assert!(projection(x - origin[0], y - origin[1]).abs() < 1e-5);
