@@ -1,0 +1,31 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+Acquire-By-Hash: yes
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Thu, 24 Dec 2026 22:15:06 +0000
+Description: Wallarium packages
+Label: Wallarium
+Origin: Wallarium
+Suite: stable
+SHA256:
+ 4b4e964596f58cfa182b7829a52baa8ba4d41e9ae525e00965bafa415b02f0f6             4580 main/binary-amd64/Packages
+ 7f958f6c1e7a6ebce7de557411fd347274bfb2cf5460d56e2cb4f3f8a5f09e81             2083 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCAAdFiEECzRVnrjXyoD9VaTcGibp2W4YyUUFAmstmWoACgkQGibp2W4Y
+yUU3vhAAhvS5Kr+ItK8G6hzp6uCCAOoaB+WZG/d+K7rATvZndg1p21HlROxXnqiL
+AWlmQX4krDE556prLhNm5eigz5soORafOo1XLiOKbKR/pOsBLmfSpL5z6DU82pNU
+XCg35cfp5BG8LTqvsCVqgQd8ux5jEnGTRkhV3KRLhVjdV+L2o4RsB5uctJL/rsTI
+h5uRT8+7bdKbOj7ILZjCuTK44Ok4X59SIpytwn0SrXL+eU7zGC1ak17QO4bgeMEN
++l6vOP+pHLeMp4AuphRFu1cT+9xTukPknmbImsxdqigv/ApbeX3aG6OKE5S3cW7Z
+izftsUZafa+aXOBr0lLzeVD5Q/vBgQks+p9rn4+6KtC/X9TRYv9F56vty6sk6xT7
+qPHr6xHILpdMqy1ykLemM8qxLlptxuQWisBVeKYF8mpAUTk1bX50JTf7AkD6tHCB
+UTcSt9H8ftA2rsXhcE7x8t7CaKzGjThcgSr1xE0kdIPHOYNn2iKdUOs2ngefD4jO
+WyqJLxtFKaRUqjqFzj7RnFdKG/8VwT04l3we5oQKDHb5GJqweQ7jqwgOD+x7oP31
+sEZTo1L1qPhtq/6Vi/QhA8rJPe2RVD3qhAqOF4seOcfpKn6sJH1FS+0rrCaoltnL
+4b76JrQ5JVX3woOq81U69A+kxchuvxdyJbnt0HeMzsZgnyhWNM8=
+=pC7i
+-----END PGP SIGNATURE-----

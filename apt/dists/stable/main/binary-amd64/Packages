@@ -1,0 +1,88 @@
+Package: wallarium-cef158
+Architecture: amd64
+Version: 158.0.7-1
+Priority: optional
+Section: libs
+Maintainer: Wallarium <wallarium@users.noreply.github.com>
+Installed-Size: 376763
+Depends: libasound2t64 (>= 1.0.17), libatk-bridge2.0-0t64 (>= 2.5.3), libatk1.0-0t64 (>= 2.32.0), libatspi2.0-0t64 (>= 2.9.90), libc6 (>= 2.34), libcairo2 (>= 1.14.0), libcups2t64 (>= 1.7.0), libdbus-1-3 (>= 1.9.14), libexpat1 (>= 2.1~beta3), libgbm1 (>= 21.1.0), libgcc-s1 (>= 4.2), libglib2.0-0t64 (>= 2.50.0), libnspr4 (>= 2:4.9-2~), libnss3 (>= 2:3.30), libpango-1.0-0 (>= 1.14.0), libudev1 (>= 183), libx11-6 (>= 2:1.4.99.1), libxcb1 (>= 1.9.2), libxcomposite1 (>= 1:0.4.5), libxdamage1 (>= 1:1.1), libxext6, libxfixes3, libxkbcommon0 (>= 0.5.0), libxrandr2, bubblewrap
+Enhances: wallarium
+Filename: wallarium-cef158_158.0.7-1_amd64.deb
+Size: 120975008
+MD5sum: abca9e11496a7bb86dacd5214e143a79
+SHA1: 07e190f11bf0e056a4e40b92e361ad14a3cde77f
+SHA256: 5640ce94bc2e138a0187e8feb69bd2ced27413e2938117c8e7ef5c5368d4fbb3
+SHA512: bf4317b04e25033d1584ef845e1732a73cc8d7693de4bb41bd77fbef58e43436118e64a86e4142b71b18cdcb339f2d1b28a6d514afcd0d289133c53d42bf23c6
+Homepage: https://cef-builds.spotifycdn.com/index.html
+Description: browser runtime for the web wallpapers of Wallarium
+ The official build of the Chromium Embedded Framework 158, the exact version
+ Wallarium is made for. It lives in the private directory of Wallarium and is
+ of no use to other programs.
+
+Package: wallarium-repository
+Architecture: amd64
+Version: 1-1
+Priority: optional
+Section: misc
+Maintainer: Wallarium <wallarium@users.noreply.github.com>
+Installed-Size: 3
+Filename: wallarium-repository_1-1_amd64.deb
+Size: 4036
+MD5sum: 42dad43b15ae72f65de61512ccf01ec7
+SHA1: c0eae8086c5988456a48d19112741f04f8e379c3
+SHA256: 5bb8de609db52032ea50d59b4a21dea61148986b5ade36be7fd85eaaaf155df4
+SHA512: 01002f13787db14ca4a60693922dee3fc554e01fc0f8541a0a07232d484ff3c07f3c47be38dee913b164ba7d6259f2fdb742abb0f7c861a4d6e423d7bd56ab5e
+Homepage: https://github.com/wallarium/wallarium
+Description: package repository of Wallarium
+ The address of the Wallarium repository for apt and the key it is signed with.
+ A new address or a new key arrives as an update of this package.
+
+Package: wallarium-web
+Architecture: amd64
+Version: 0.2.0-1
+Priority: optional
+Section: graphics
+Maintainer: Wallarium <wallarium@users.noreply.github.com>
+Installed-Size: 1
+Depends: wallarium (= 0.2.0-1), wallarium-cef158 (>= 158.0.7)
+Filename: wallarium-web_0.2.0-1_amd64.deb
+Size: 1720
+MD5sum: 01cb3af487ba5709ce704b7149f14f7d
+SHA1: 5bbbd3f415fd83d51969c77935e8801f7c7dd8ed
+SHA256: 40f0694eaf814fd02b26d16f221e9742b8720aa648dc08bfff7a6425d1101e93
+SHA512: b8b73b8f0bbf2e9d3511ea952108e2e25e1084f4b5d6552b601fc11283e87948ebc65f82d526b5ab700f5df9d57d5ddd12ecd250bad8611377601ab550925b0d
+Homepage: https://github.com/wallarium/wallarium
+Description: web wallpapers for Wallarium
+ This package has no files of its own. It brings the browser runtime that the
+ installed version of Wallarium works with, and updates bring the right one when
+ a new version needs another.
+
+Package: wallarium
+Architecture: amd64
+Version: 0.2.0-1
+Priority: optional
+Section: graphics
+Maintainer: Wallarium <wallarium@users.noreply.github.com>
+Installed-Size: 95031
+Depends: libc6 (>= 2.39), libfontconfig1 (>= 2.12.6), libgcc-s1 (>= 4.2), libpulse0 (>= 0.99.4), ffmpeg, libegl1, libgl1, libvulkan1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0, libxkbcommon0, libxrender1, systemd
+Recommends: dbus-user-session, mesa-vulkan-drivers | vulkan-icd, pipewire-pulse | pulseaudio
+Suggests: wallarium-web
+Filename: wallarium_0.2.0-1_amd64.deb
+Size: 25028020
+MD5sum: ff12a2814d1fd093b3abe94b3d09e6c2
+SHA1: f8ed1bd021eef00ee7792a3b8c77a3df73f81f60
+SHA256: c1638de4b7ac2a1fedd967d9af335f56c977d32e0de6a0c87199cfc70c7758a2
+SHA512: 29c566cea39f2ce4bb1888e981c59a85ace8c41ad0d82a1db6b4f9be2563e79628fd99d10c1bec75e8846def3035d0c1109f56e6ade238eb5ea6234b0f28f049
+Homepage: https://github.com/wallarium/wallarium
+Description: live wallpaper engine for Wayland desktops
+ Wallarium plays the scene, video and web wallpapers of a Wallpaper Engine
+ library from Steam as the desktop background. It has a wallpaper picker, a
+ tray icon and a systemd user service.
+ .
+ The package starts nothing by itself, with one exception: a Cinnamon, MATE or
+ XFCE session on X11 starts the service at the next login, through
+ /etc/xdg/autostart/wallarium.desktop.
+ .
+ An update restarts the service where it is running. Web wallpapers need the
+ wallarium-web package.
+

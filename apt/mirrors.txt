@@ -1,0 +1,2 @@
+https://wallarium.github.io/wallarium/apt/	type:index
+https://github.com/wallarium/wallarium/releases/download/packages/	type:deb

@@ -1,0 +1,85 @@
+{
+ "archive": {
+  "name": "wallarium-0.2.0-x86_64-linux.tar.zst",
+  "sha256": "31d97883213d4e5df272b6060ff3b9585958de4db0e74330c9132a72c29ff292"
+ },
+ "key": "0B34559EB8D7CA80FD55A4DC1A26E9D96E18C945",
+ "packages": {
+  "wallarium-0.2.0-1-x86_64.pkg.tar.zst": {
+   "family": "pacman",
+   "name": "wallarium",
+   "sha256": "6d79b732855b10d3954c74d07b41a96e37b24b84cb2385dcfb856e278b76a2d3",
+   "source": "6d79b732855b10d3954c74d07b41a96e37b24b84cb2385dcfb856e278b76a2d3"
+  },
+  "wallarium-0.2.0-1.x86_64.rpm": {
+   "family": "rpm",
+   "name": "wallarium",
+   "sha256": "d37f2845e36a5baaa63793bcc130162cc7b5071ba152451568b3100df3836f72",
+   "source": "6192c5be77a5eaa167aa145b7921e791199857299ab33d3fb433617c38cac41a"
+  },
+  "wallarium-cef158-158.0.7-1-x86_64.pkg.tar.zst": {
+   "family": "pacman",
+   "name": "wallarium-cef158",
+   "sha256": "3fdf7760d5a3424ce32309ce646c22c1d2cac2ecec2ed5dcfeb67379adf89906",
+   "source": "3fdf7760d5a3424ce32309ce646c22c1d2cac2ecec2ed5dcfeb67379adf89906"
+  },
+  "wallarium-cef158-158.0.7-1.x86_64.rpm": {
+   "family": "rpm",
+   "name": "wallarium-cef158",
+   "sha256": "c309a0ba6085e21da285e54572997eb97080e1146b0bff0f771e4d87cd092629",
+   "source": "d6faf8e40a8241739a19b89c4da03c4a1f90238d62223f8d8fbe02150c2cf469"
+  },
+  "wallarium-cef158_158.0.7-1_amd64.deb": {
+   "family": "deb",
+   "name": "wallarium-cef158",
+   "sha256": "5640ce94bc2e138a0187e8feb69bd2ced27413e2938117c8e7ef5c5368d4fbb3",
+   "source": "5640ce94bc2e138a0187e8feb69bd2ced27413e2938117c8e7ef5c5368d4fbb3"
+  },
+  "wallarium-repository-1-1-x86_64.pkg.tar.zst": {
+   "family": "pacman",
+   "name": "wallarium-repository",
+   "sha256": "b8fdff23115da7f704feb66068a06e49bae928e13bb172a0c146cdae326d350e",
+   "source": "b8fdff23115da7f704feb66068a06e49bae928e13bb172a0c146cdae326d350e"
+  },
+  "wallarium-repository-1-1.x86_64.rpm": {
+   "family": "rpm",
+   "name": "wallarium-repository",
+   "sha256": "9615a42c06b94512cbeeb2dd93c2acb4f677481063d5c11a035b630992a130d3",
+   "source": "ffbe558318e3352e7411700cb934a60500eb5afeda1d746a6517026af52e339d"
+  },
+  "wallarium-repository_1-1_amd64.deb": {
+   "family": "deb",
+   "name": "wallarium-repository",
+   "sha256": "5bb8de609db52032ea50d59b4a21dea61148986b5ade36be7fd85eaaaf155df4",
+   "source": "5bb8de609db52032ea50d59b4a21dea61148986b5ade36be7fd85eaaaf155df4"
+  },
+  "wallarium-web-0.2.0-1-x86_64.pkg.tar.zst": {
+   "family": "pacman",
+   "name": "wallarium-web",
+   "sha256": "9a186e7b4beb14bfb1d7bc9045a1d681d18c576d21ce21f803f221568b757f1e",
+   "source": "9a186e7b4beb14bfb1d7bc9045a1d681d18c576d21ce21f803f221568b757f1e"
+  },
+  "wallarium-web-0.2.0-1.x86_64.rpm": {
+   "family": "rpm",
+   "name": "wallarium-web",
+   "sha256": "56fa46cc2cebf876e2440866d51f0c7d3badc36be074484c458e274efbebab40",
+   "source": "a9efeacc7f87bce5c69fda12906ce6cd1c991c10f90cbeb5cc537b1f5ad51b1e"
+  },
+  "wallarium-web_0.2.0-1_amd64.deb": {
+   "family": "deb",
+   "name": "wallarium-web",
+   "sha256": "40f0694eaf814fd02b26d16f221e9742b8720aa648dc08bfff7a6425d1101e93",
+   "source": "40f0694eaf814fd02b26d16f221e9742b8720aa648dc08bfff7a6425d1101e93"
+  },
+  "wallarium_0.2.0-1_amd64.deb": {
+   "family": "deb",
+   "name": "wallarium",
+   "sha256": "c1638de4b7ac2a1fedd967d9af335f56c977d32e0de6a0c87199cfc70c7758a2",
+   "source": "c1638de4b7ac2a1fedd967d9af335f56c977d32e0de6a0c87199cfc70c7758a2"
+  }
+ },
+ "previous": {},
+ "release": 1,
+ "time": 1798150502,
+ "version": "0.2.0"
+}
