@@ -466,7 +466,7 @@ fn ended_wrapper(
         supervise(
             &mut child,
             &mut File::from(std::os::fd::OwnedFd::from(source)),
-            io::sink(),
+            File::options().write(true).open("/dev/null").unwrap(),
             || ResourceCounts::from_text(Some("oom 0\noom_kill 0\n"), Some("max 0\n")),
             supervisor::Reports::over(File::from(std::os::fd::OwnedFd::from(reports))),
             None,
@@ -474,6 +474,151 @@ fn ended_wrapper(
         )
     });
     (host, status, wrapper)
+}
+
+/// `supervise` on a thread of its own, with a sandbox that is `command`.
+struct Supervised {
+    host: io::PipeWriter,
+    /// What the sandbox writes.
+    passed_on: std::process::ChildStdout,
+    sandbox: rustix::process::Pid,
+    tid: i32,
+    wrapper: std::thread::JoinHandle<Result<i32, WebError>>,
+    _status: io::PipeReader,
+}
+impl Supervised {
+    fn new(command: &str, arguments: &[&str]) -> Self {
+        let (source, host) = io::pipe().unwrap();
+        let (status, reports) = io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&source, true).unwrap();
+        let mut child = Command::new(command)
+            .args(arguments)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let sandbox = rustix::process::Pid::from_child(&child);
+        let sink = child.stdin.take().unwrap();
+        rustix::io::ioctl_fionbio(&sink, true).unwrap();
+        let passed_on = child.stdout.take().unwrap();
+        let (told, tid) = std::sync::mpsc::channel();
+        let wrapper = std::thread::spawn(move || {
+            told.send(rustix::thread::gettid().as_raw_nonzero().get())
+                .unwrap();
+            supervise(
+                &mut child,
+                &mut File::from(std::os::fd::OwnedFd::from(source)),
+                sink,
+                || ResourceCounts::from_text(Some("oom 0\noom_kill 0\n"), Some("max 0\n")),
+                supervisor::Reports::over(File::from(std::os::fd::OwnedFd::from(reports))),
+                None,
+                false,
+            )
+        });
+        Self {
+            host,
+            passed_on,
+            sandbox,
+            tid: tid.recv().unwrap(),
+            wrapper,
+            _status: status,
+        }
+    }
+
+    /// It neither wakes nor runs for half a second. A thread that spins in `poll` never
+    /// leaves the processor by itself, so its switches alone would not show it.
+    fn assert_sleeps(&self) {
+        let task = |file| std::fs::read_to_string(format!("/proc/self/task/{}/{file}", self.tid));
+        let used = || {
+            let switches: u64 = task("status")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                .and_then(|count| count.trim().parse().ok())
+                .unwrap();
+            let ran: u64 = task("schedstat")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .and_then(|nanos| nanos.parse().ok())
+                .unwrap();
+            (switches, Duration::from_nanos(ran))
+        };
+        let before = used();
+        std::thread::sleep(Duration::from_millis(500));
+        let after = used();
+        let (switches, ran) = (after.0 - before.0, after.1 - before.1);
+        assert!(
+            switches <= 5 && ran < Duration::from_millis(100),
+            "{switches} wake-ups and {ran:?} of the processor in half a second without work"
+        );
+    }
+}
+
+/// A supervisor lives as long as the browser. It sleeps until the host writes, the sandbox
+/// takes what is queued or ends, and it does each of them at once.
+#[test]
+fn a_supervisor_sleeps_between_commands_and_passes_each_on() {
+    let mut supervised = Supervised::new("/bin/cat", &[]);
+    let mut answer = [0; 4];
+    supervised.host.write_all(b"warm").unwrap();
+    supervised.passed_on.read_exact(&mut answer).unwrap();
+    supervised.assert_sleeps();
+    supervised.host.write_all(b"next").unwrap();
+    supervised.passed_on.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"next");
+    let gone = Instant::now();
+    drop(supervised.host);
+    supervised.wrapper.join().unwrap().unwrap();
+    assert!(gone.elapsed() < HOST_LEASE / 2, "{:?}", gone.elapsed());
+}
+
+/// The sandbox takes nothing, the queue is full, and the host is gone: its hang-up cannot
+/// be acted on yet and must not be told over and over.
+#[test]
+fn a_supervisor_with_a_full_queue_sleeps_through_the_end_of_the_host() {
+    let mut supervised = Supervised::new("/bin/sleep", &["300"]);
+    // The pipe to the sandbox, the queue and the pipe of the host take what they can.
+    rustix::io::ioctl_fionbio(&supervised.host, true).unwrap();
+    let mut refused = 0;
+    while refused < 10 {
+        match supervised.host.write(&[7; 4096]) {
+            Ok(_) => refused = 0,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                refused += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let (_, stand_in) = io::pipe().unwrap();
+    drop(std::mem::replace(&mut supervised.host, stand_in));
+    supervised.assert_sleeps();
+    rustix::process::kill_process(supervised.sandbox, rustix::process::Signal::KILL).unwrap();
+    supervised.wrapper.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_supervisor_awaits_only_what_it_would_act_on() {
+    let began = Instant::now();
+    let mut forwarding = Forwarding::new(began);
+    let lease = Some(began + HOST_LEASE);
+    let awaited = |commands, room, deadline| Awaited {
+        commands,
+        room,
+        deadline,
+    };
+    assert_eq!(forwarding.awaited(), awaited(true, false, lease));
+    forwarding.queued.push(1);
+    assert_eq!(forwarding.awaited(), awaited(true, true, lease));
+    // The host's hang-up cannot be read yet, and a full queue is not the host's silence.
+    forwarding.queued.resize(FORWARD_MAX, 1);
+    assert_eq!(forwarding.awaited(), awaited(false, true, None));
+    forwarding.leaving = Some(began);
+    assert_eq!(
+        forwarding.awaited(),
+        awaited(false, false, Some(began + LEAVING_LIMIT))
+    );
 }
 
 /// systemd removes a scope with its last process, and its counters with it.
