@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn stored_cpu_reserve_cannot_become_native_queue_lead() {
     let now = Instant::now();
-    // One whole lead (150 ms, START_FRAMES) is the most ever accepted ahead.
+    // One whole lead (START_FRAMES) is the most ever accepted ahead.
     let lead = START_FRAMES;
     let block = BLOCK as u64;
     let connecting = PlaybackSnapshot::default();
@@ -12,7 +12,7 @@ fn stored_cpu_reserve_cannot_become_native_queue_lead() {
     assert!(!lead_available(&connecting, 96_000, now).unwrap());
     let mut playing = PlaybackSnapshot {
         state: PlaybackState::Playing,
-        played: Some(Duration::from_secs(2)),
+        consumed: Some(Duration::from_secs(2)),
         timing_at: Some(now),
         ..PlaybackSnapshot::default()
     };
@@ -573,6 +573,7 @@ fn native_evidence_newer_than_the_tick_is_fresh_not_missing() {
         generation: 7,
         state: PlaybackState::Playing,
         played: Some(Duration::from_secs(1)),
+        consumed: Some(Duration::from_secs(1)),
         timing_at: Some(now + Duration::from_micros(300)),
         ..PlaybackSnapshot::default()
     };
@@ -601,11 +602,11 @@ fn native_evidence_newer_than_the_tick_is_fresh_not_missing() {
 #[test]
 fn underrun_lead_counts_only_the_application_queue() {
     let now = Instant::now();
-    // Held audible position 100 ms, 200 ms accepted, 20 ms still queued in the
+    // Last reply at 100 ms, 200 ms accepted, 20 ms still queued in the
     // application: the server is empty, so 180 ms were consumed.
     let underrun = PlaybackSnapshot {
         state: PlaybackState::Underrun,
-        played: Some(Duration::from_millis(100)),
+        consumed: Some(Duration::from_millis(100)),
         timing_at: Some(now),
         queued_frames: 960,
         ..PlaybackSnapshot::default()
@@ -619,13 +620,13 @@ fn underrun_lead_counts_only_the_application_queue() {
     assert!(!lead_available(&queued, 9_600, now).unwrap());
     // Before any timing evidence the refill is still granted.
     let blind = PlaybackSnapshot {
-        played: None,
+        consumed: None,
         timing_at: None,
         ..underrun.clone()
     };
     assert!(lead_available(&blind, 4_800, now).unwrap());
-    // Paused is not an underrun: the lead counts from the held audible
-    // position (100 ms = 4800 frames), so one whole lead past it grants nothing.
+    // Paused is not an underrun: the lead counts from what the server
+    // took (100 ms = 4800 frames), so one whole lead past it grants nothing.
     let paused = PlaybackSnapshot {
         state: PlaybackState::Ready,
         ..underrun
@@ -696,7 +697,7 @@ fn running_stream_without_timing_counts_the_lead_from_written_frames() {
     let now = Instant::now();
     let blind = |queued: u64| PlaybackSnapshot {
         state: PlaybackState::Playing,
-        played: None,
+        consumed: None,
         timing_at: None,
         queued_frames: queued as usize,
         ..PlaybackSnapshot::default()

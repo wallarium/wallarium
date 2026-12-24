@@ -10,7 +10,7 @@
 
 use crate::{
     AudioError, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, QUEUE_FRAMES, SAMPLE_RATE,
-    frames::frame_time,
+    frames::{frame_time, saturating_frames},
 };
 use std::{
     collections::VecDeque,
@@ -200,6 +200,11 @@ pub struct PlaybackSnapshot {
     /// media correspondence unreliable: synchronized consumers must stop/restart the
     /// generation or fall back explicitly instead of resuming late media.
     pub played: Option<Duration>,
+    /// Media position the server has taken from the stream, on the timeline of `played`
+    /// and observed at `timing_at`. It is ahead of `played` by what the device holds:
+    /// about 20 ms for a speaker, 150 ms and more for Bluetooth. PCM past it is all that
+    /// keeps the stream from an underrun, so producers measure their lead from here.
+    pub consumed: Option<Duration>,
     /// Server-reported stream latency; None means timing has not arrived.
     pub latency: Option<Duration>,
     /// Time at which this worker observed the server timing.
@@ -223,6 +228,7 @@ impl Default for PlaybackSnapshot {
             recovery_reason: None,
             state: PlaybackState::Connecting,
             played: None,
+            consumed: None,
             latency: None,
             timing_at: None,
             queued_frames: 0,
@@ -1010,6 +1016,25 @@ impl UnderrunRecovery {
     }
 }
 
+/// The server's read position between its timing replies, which arrive up to
+/// 1.5 s apart. A playing server reads in real time, never past what was written.
+#[derive(Debug, Clone, Copy)]
+struct ServerRead {
+    frames: u64,
+    playing: bool,
+    at: Instant,
+}
+impl ServerRead {
+    fn frames(self, written: u64, now: Instant) -> u64 {
+        let since = if self.playing {
+            saturating_frames(now.saturating_duration_since(self.at))
+        } else {
+            0
+        };
+        self.frames.saturating_add(since).min(written)
+    }
+}
+
 const DESIRED_PREFILL_FRAMES: usize = SAMPLE_RATE as usize / 20;
 const SHORT_SOURCE_PREFILL_WAIT: Duration = Duration::from_millis(50);
 
@@ -1131,6 +1156,27 @@ fn record_underflow(
 #[cfg(test)]
 #[path = "playback_eos_tests.rs"]
 mod playback_eos_tests;
+
+#[cfg(test)]
+mod server_read_tests {
+    use super::*;
+
+    #[test]
+    fn the_server_read_position_runs_only_while_playing_and_within_the_written_pcm() {
+        let at = Instant::now();
+        let later = at + Duration::from_millis(100);
+        let mut read = ServerRead {
+            frames: 4_800,
+            playing: true,
+            at,
+        };
+        assert_eq!(read.frames(48_000, at), 4_800);
+        assert_eq!(read.frames(48_000, later), 9_600);
+        assert_eq!(read.frames(6_000, later), 6_000);
+        read.playing = false;
+        assert_eq!(read.frames(48_000, later), 4_800);
+    }
+}
 
 #[cfg(test)]
 mod retirement_tests {

@@ -6,10 +6,10 @@
 use super::{
     BLOCK_SAMPLES, BufferRequest, CHANNELS, DESIRED_PREFILL_FRAMES, GROUP_PROPERTY, GapVerdict,
     PLAYBACK_POLL, PlaybackFinishReport, PlaybackOptions, PlaybackRecoveryReason, PlaybackState,
-    PrefillGate, QUERY_POLL, QUEUE_FRAMES, RECOVERY_POLL, SAMPLE_RATE, Shared, UnderrunPolicy,
-    UnderrunRecovery, WorkerOutcome, check_finish_deadline, default_output_changed, finish_ready,
-    frame_time, gap_since, gap_verdict, group_property_matches, held_played, invalidate,
-    mute::MuteRamp, observe_underflows, prefill_gate, unix_millis,
+    PrefillGate, QUERY_POLL, QUEUE_FRAMES, RECOVERY_POLL, SAMPLE_RATE, ServerRead, Shared,
+    UnderrunPolicy, UnderrunRecovery, WorkerOutcome, check_finish_deadline, default_output_changed,
+    finish_ready, frame_time, gap_since, gap_verdict, group_property_matches, held_played,
+    invalidate, mute::MuteRamp, observe_underflows, prefill_gate, unix_millis,
 };
 use crate::{
     AudioError, BLOCK_FRAMES, OWNER_PROPERTY,
@@ -685,6 +685,7 @@ fn stream_loop(
     let mut recovery: Option<UnderrunRecovery> = None;
     let mut timing_request: Option<libpulse_binding::operation::Operation<dyn FnMut(bool)>> = None;
     let mut timing_requested_at: Option<Instant> = None;
+    let mut server_read: Option<(libpulse_binding::time::UnixTs, ServerRead)> = None;
     loop {
         if shared.cancelled.load(Ordering::Acquire) {
             break;
@@ -976,6 +977,20 @@ fn stream_loop(
             Latency::Positive(v) => Some(Duration::from_micros(v.0)),
             _ => None,
         };
+        let observed_at = Instant::now();
+        if let Some(info) = stream
+            .get_timing_info()
+            .filter(|info| info.read_index_corrupt == 0)
+            && server_read.is_none_or(|(reply, _)| reply != info.timestamp)
+            && let Ok(read) = u64::try_from(info.read_index)
+        {
+            let read = ServerRead {
+                frames: read / (CHANNELS * std::mem::size_of::<f32>()) as u64,
+                playing: info.playing != 0,
+                at: observed_at,
+            };
+            server_read = Some((info.timestamp, read));
+        }
         {
             let mut control = shared.control.lock().expect("playback lock poisoned");
             control.snapshot.state = if corked {
@@ -991,8 +1006,12 @@ fn stream_loop(
                     .map(|base| base + v.min(frame_time(control.accepted)))
             });
             control.snapshot.played = held_played(&control, estimate);
+            control.snapshot.consumed =
+                server_read.zip(control.base_pts).map(|((_, read), base)| {
+                    base + frame_time(read.frames(written_frames as u64, observed_at))
+                });
             control.snapshot.latency = latency;
-            control.snapshot.timing_at = Some(Instant::now());
+            control.snapshot.timing_at = Some(observed_at);
         }
         if pending_cork.as_ref().is_some_and(|operation| {
             operation.get_state() != libpulse_binding::operation::State::Running

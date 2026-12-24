@@ -91,12 +91,11 @@ fn loop_standby_lead(rate: u16) -> u64 {
 const PREFIX_FRAMES: usize = 4_800;
 // CPU reserve length is independent of accepted native playback lead.
 //
-// The lead is counted from the audible position, so it also pays for the
-// device latency (18-31 ms measured on PipeWire) and the server's reads of one
-// or two graph quanta at a time. 150 ms leaves the server about 95 ms of PCM:
-// a stall of the actor or producer up to ~90 ms is inaudible (100 ms left
-// ~50 ms). Decision `audio/startup-underrun-low-headroom`.
-const MAX_OUTPUT_LEAD: Duration = Duration::from_millis(150);
+// The lead is what the server has not taken yet. It pays for the server's reads
+// of one or two graph quanta at a time and for a stall of the actor or producer:
+// up to ~90 ms is inaudible (decision `audio/startup-underrun-low-headroom`). The
+// device latency comes on top of it, whatever it is (`audio/lead-from-server-read`).
+const MAX_OUTPUT_LEAD: Duration = Duration::from_millis(130);
 /// The native stream starts once one whole lead is accepted (start by fill),
 /// not after the 100 ms source prefix.
 const START_FRAMES: u64 = MAX_OUTPUT_LEAD.as_millis() as u64 * RATE / 1_000;
