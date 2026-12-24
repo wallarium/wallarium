@@ -495,7 +495,7 @@ mod tests {
         let lost = OutputStatus {
             desired: None,
             wallpaper: Some("123".into()),
-            last_failure: Some(Problem::new(ProblemCode::ActivationFailed, "old")),
+            last_failure: Some(Problem::new(ProblemCode::ActivationFailed, "broken shader")),
             ..monitor("A", "/w/new", Stage::Stopped)
         };
         let after = state(REVISION, vec![lost]);
@@ -505,7 +505,7 @@ mod tests {
             panic!("nothing is shown");
         };
         assert!(message.contains("wallpaper 123"), "{message}");
-        assert!(!message.contains("old"), "{message}");
+        assert!(!message.contains("shader"), "{message}");
     }
 
     /// Events lost on the way: the state after them tells.

@@ -215,7 +215,7 @@ fn handshake_announces_only_implemented_capabilities() {
     let mut fixture = Fixture::new();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let hello = harness.client().hello().unwrap();
-    assert_eq!(hello.contract, wlr_control::protocol::Contract::Protocol(3));
+    assert_eq!(hello.contract, wlr_control::protocol::Contract::PROTOCOL);
     assert!(hello.server.starts_with("wallarium/"));
     for capability in [
         Capability::AssignmentPrecondition,
@@ -254,7 +254,7 @@ fn unknown_protocol_version_is_refused_with_the_supported_range() {
     // or tray) and a newer one are refused alike, nothing runs.
     for (version, message) in [
         (2, "protocol 2 is not supported"),
-        (4, "protocol 4 is not supported"),
+        (5, "protocol 5 is not supported"),
     ] {
         let mut raw = Raw::connect(&harness.socket);
         raw.send(&json!({"hello":{"protocol":version,"client":"other"}}));
@@ -262,7 +262,7 @@ fn unknown_protocol_version_is_refused_with_the_supported_range() {
         assert_eq!(
             serde_json::from_str::<Value>(&line).unwrap(),
             json!({"error":{"code":"unsupported-protocol","message":message,
-                "supported":{"min":3,"max":3}}})
+                "supported":{"min":4,"max":4}}})
         );
         assert!(raw.line().is_none(), "connection closes after the refusal");
     }
