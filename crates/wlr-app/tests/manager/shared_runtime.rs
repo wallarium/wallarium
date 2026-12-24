@@ -38,10 +38,19 @@ fn restore_plans_shared_without_the_blocked_output() {
 
     let directory = server.directory.clone();
     let spare = fixture.root.join("spare-restore");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
-    fixture.server =
-        Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    fixture.server = Server::restore(
+        Store::reopen(&directory).unwrap(),
+        &directory,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
     fixture.server.installation = super::super::install::Installation::fixture(&fixture.root);
     assert!(fixture.server.launch_stop("A").is_some());
@@ -3202,9 +3211,19 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
     // new assignment for the returning monitor.
     let directory = server.directory.clone();
     let spare = fixture.base.root.join("spare");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     drop(std::mem::replace(&mut fixture.base.server, placeholder));
-    let mut next = Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    let mut next = Server::restore(
+        Store::reopen(&directory).unwrap(),
+        &directory,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     next.memory_roots = memory_roots(&fixture.base.root);
     assert!(!next.unclean_owner);
     assert!(
@@ -3294,9 +3313,19 @@ fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
 
     let directory = server.directory.clone();
     let spare = fixture.base.root.join("spare");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     drop(std::mem::replace(&mut fixture.base.server, placeholder));
-    let next = Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    let next = Server::restore(
+        Store::reopen(&directory).unwrap(),
+        &directory,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     assert!(!next.unclean_owner);
     assert_eq!(next.desired["C"], c);
     let required = next.recovery_requirement("C").unwrap();

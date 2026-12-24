@@ -376,8 +376,12 @@ fn restart_from_saved_store(fixture: &mut Fixture) {
         crate::config::Store::open(&fixture.root.join("other-state")).unwrap(),
     );
     drop(store);
-    fixture.server =
-        Server::restore(crate::config::Store::reopen(&state).unwrap(), &state, false).unwrap();
+    fixture.server = Server::restore(
+        crate::config::Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
     fixture.server.installation = super::super::install::Installation::fixture(&fixture.root);
 }

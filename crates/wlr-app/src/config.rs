@@ -913,6 +913,9 @@ pub(crate) fn recovery_state(bytes: &[u8]) -> Result<Value> {
 }
 
 /// Decodes and validates a current-version boot Store for restore or recovery.
+/// The session and the engine that the saved stops of wallpapers belong to.
+pub(crate) const STOPPED_IN_FIELD: &str = "stopped_in";
+
 pub(crate) fn parse_boot_state(bytes: &[u8]) -> Result<(Value, BootState)> {
     ensure!(bytes.len() <= MAX_BYTES, "manager state exceeds 1 MiB");
     let value: Value = serde_json::from_slice(bytes).context("parsing saved manager state")?;
@@ -926,7 +929,7 @@ pub(crate) fn parse_boot_state(bytes: &[u8]) -> Result<(Value, BootState)> {
         "runtime_active",
         "failures",
     ];
-    const OPTIONAL: [&str; 1] = [Wallpapers::RECENCY_FIELD];
+    const OPTIONAL: [&str; 2] = [Wallpapers::RECENCY_FIELD, STOPPED_IN_FIELD];
     let allowed: Vec<&str> = REQUIRED.into_iter().chain(OPTIONAL).collect();
     let fields = object(&value, &allowed)?;
     ensure!(

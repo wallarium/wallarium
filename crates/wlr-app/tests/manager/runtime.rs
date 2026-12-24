@@ -248,7 +248,12 @@ impl Fixture {
             .unwrap()
             .keep();
         let state = root.join("state");
-        let mut server = Server::restore(Store::open(&state).unwrap(), &state, false).unwrap();
+        let mut server = Server::restore(
+            Store::open(&state).unwrap(),
+            &state,
+            crate::desktop_id::DesktopId::for_test(1),
+        )
+        .unwrap();
         // CPU fixtures: the installation's helpers at fixed paths (decision `packaging/worker-paths-install-property`).
         server.installation = super::install::Installation::fixture(&root);
         write_ample_memory(&root);
@@ -4616,9 +4621,19 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
     // releases the Store lock.
     let directory = server.directory.clone();
     let spare = fixture.root.join("spare-restore");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
-    let mut next = Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    let mut next = Server::restore(
+        Store::reopen(&directory).unwrap(),
+        &directory,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     next.memory_roots = memory_roots(&fixture.root);
     next.restore_intent(&wlr_platform::StopToken::default())
         .unwrap();
@@ -4682,6 +4697,47 @@ fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
     }
 }
 
+/// A stop belongs to the session and the engine it was made in. In another one,
+/// or when nobody can tell, the wallpaper gets one more try.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_saved_stop_holds_only_in_its_session_and_engine() {
+    use crate::desktop_id::DesktopId;
+
+    let mut fixture = Fixture::new();
+    let assignment = fixture.scene_assignment("A");
+    fixture.install(vec![assignment]);
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    server
+        .test_stop("A", ProblemCode::RestartExhausted, "gave up")
+        .unwrap();
+    server.persist(None, false).unwrap();
+    let directory = server.directory.clone();
+    let path = directory.join("manager.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let spare = fixture.root.join("spare-restore");
+    let same = DesktopId::for_test(1);
+    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, same.clone()).unwrap();
+    drop(std::mem::replace(&mut fixture.server, placeholder));
+
+    let holds = |document: &Value, desktop: DesktopId| {
+        fs::write(&path, serde_json::to_vec(document).unwrap()).unwrap();
+        let server =
+            Server::restore(Store::reopen(&directory).unwrap(), &directory, desktop).unwrap();
+        assert!(server.state.outputs["A"].last_failure.is_some());
+        server.launch_stop("A").is_some()
+    };
+    assert!(holds(&saved, same.clone()));
+    assert!(!holds(&saved, DesktopId::for_test(2)), "another session");
+    let mut engine = saved.clone();
+    engine["stopped_in"]["engine"] = json!("another");
+    assert!(!holds(&engine, same.clone()), "another engine");
+    let mut unknown = saved.clone();
+    unknown.as_object_mut().unwrap().remove("stopped_in");
+    assert!(!holds(&unknown, same), "nobody can tell");
+}
+
 /// The census of the service does not answer for a Store that its last
 /// manager left marked as owning processes.
 #[cfg(target_os = "linux")]
@@ -4712,7 +4768,12 @@ fn the_census_alone_does_not_settle_a_doubt() {
 pub(super) fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
     let directory = fixture.server.directory.clone();
     let spare = fixture.root.join("spare-restore");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
     let store = Store::reopen(&directory).unwrap();
     let epoch = if attested {
@@ -4720,7 +4781,8 @@ pub(super) fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
     } else {
         service_recovery::bootstrap(&store, &directory).unwrap()
     };
-    let mut next = Server::restore(store, &directory, false).unwrap();
+    let mut next =
+        Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     next.enter_service(epoch, owned_scope::Recovery::default());
     next
 }
@@ -7375,10 +7437,19 @@ mod audio_withdrawal {
         let directory = server.directory.clone();
         let fixture = &mut handoff.fixture;
         let spare = fixture.root.join("spare-restore");
-        let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+        let placeholder = Server::restore(
+            Store::open(&spare).unwrap(),
+            &spare,
+            crate::desktop_id::DesktopId::for_test(1),
+        )
+        .unwrap();
         drop(std::mem::replace(&mut fixture.server, placeholder));
-        fixture.server =
-            Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+        fixture.server = Server::restore(
+            Store::reopen(&directory).unwrap(),
+            &directory,
+            crate::desktop_id::DesktopId::for_test(1),
+        )
+        .unwrap();
         fixture.server.memory_roots = memory_roots(&fixture.root);
         fixture.server.installation = install::Installation::fixture(&fixture.root);
         let server = &mut fixture.server;

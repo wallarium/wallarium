@@ -38,7 +38,12 @@ impl Running {
     /// [`Self::start`] with the socket path watch of `serve`.
     fn start_with(fixture: &mut Fixture, mut endpoint: Option<EndpointWatch>) -> Self {
         let spare = fixture.root.join("spare");
-        let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+        let placeholder = Server::restore(
+            Store::open(&spare).unwrap(),
+            &spare,
+            crate::desktop_id::DesktopId::for_test(1),
+        )
+        .unwrap();
         let mut server = std::mem::replace(&mut fixture.server, placeholder);
         let (sender, receiver) = mpsc::sync_channel(ControlQueue::MANAGER.capacity);
         let waker = Waker::new().unwrap();

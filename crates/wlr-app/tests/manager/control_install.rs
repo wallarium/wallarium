@@ -339,10 +339,19 @@ fn restore_of_current_intent_starts_with_the_installation_workers() {
     // A new manager on that Store, as `serve` builds it.
     let directory = fixture.server.directory.clone();
     let spare = fixture.root.join("spare-restore");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
-    let mut server =
-        Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    let mut server = Server::restore(
+        Store::reopen(&directory).unwrap(),
+        &directory,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     server.memory_roots = memory_roots(&fixture.root);
     server.installation = install::Installation::fixture(&fixture.root);
     server.engine = recording_engine(&fixture.root);

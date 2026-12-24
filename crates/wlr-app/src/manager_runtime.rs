@@ -1,5 +1,6 @@
 //! Concrete local manager controller and same-executable background workers.
 
+use crate::desktop_id::{DesktopId, Sameness};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -1776,6 +1777,22 @@ impl Launched {
     }
 }
 
+/// Where the stops of wallpapers were made. They say nothing about another
+/// session, nor about another engine.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoppedIn {
+    desktop: DesktopId,
+    engine: String,
+}
+
+impl StoppedIn {
+    /// What is not known for certain is decided for the person: one more try.
+    fn holds_in(&self, now: &Self) -> bool {
+        self.engine == now.engine && self.desktop.compare(&now.desktop) == Sameness::Same
+    }
+}
+
 /// How the graphics device ended a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GpuEnd {
@@ -2698,6 +2715,7 @@ struct Server {
     /// The stops as they were when the service began to leave: what fails
     /// afterwards is not the wallpaper's.
     leaving_stops: Option<BTreeMap<String, wlr_control::protocol::Problem>>,
+    stopped_in: StoppedIn,
     /// Event-loop exit in serve, or the start of shutdown for direct callers.
     stopping_since: Option<Instant>,
     /// The last manager-wide error (decision `protocol/status-error-codes`).
@@ -2970,7 +2988,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     drop(signal_write);
     let mut endpoint = EndpointWatch::new(&path)?;
     let accept_stop = wlr_platform::StopToken::default();
-    let mut server = Server::restore(store, directory, stale)?;
+    let mut server = Server::restore(store, directory, DesktopId::current())?;
     match media_source::Source::start(directory, server.waker.task()) {
         Ok(source) => server.media = Some(source),
         Err(error) => journal(&format!(
@@ -3696,7 +3714,7 @@ impl Server {
                 .chain(self.quarantine.iter())
                 .any(|worker| worker.exit.is_none() || worker.clean != Some(true))
     }
-    fn restore(store: Store, directory: &Path, _stale_socket: bool) -> Result<Self> {
+    fn restore(store: Store, directory: &Path, desktop_id: DesktopId) -> Result<Self> {
         let (saved, boot) = match store.read()? {
             Some(bytes) => parse_boot_state(&bytes)?,
             None => (Value::Null, BootState::default()),
@@ -3755,6 +3773,21 @@ impl Server {
             .collect();
         let wallpaper_keys =
             wallpapers::WallpaperKeys::default().refreshed(&desired, std::iter::empty());
+        let stopped_in = StoppedIn {
+            desktop: desktop_id,
+            engine: refusals.engine().to_owned(),
+        };
+        // Another session or another engine can show what failed here: the
+        // wallpaper gets one new try.
+        let kept = saved
+            .get(crate::config::STOPPED_IN_FIELD)
+            .is_some_and(|saved| {
+                <StoppedIn as serde::Deserialize>::deserialize(saved)
+                    .is_ok_and(|saved| saved.holds_in(&stopped_in))
+            });
+        if !kept {
+            stops.clear();
+        }
         let attempts = attempt::Attempts::restored(&desired, stops);
         Ok(Self {
             state,
@@ -3793,6 +3826,7 @@ impl Server {
             store_owed: false,
             saved_runtime_active: unclean,
             leaving_stops: None,
+            stopped_in,
             stopping_since: None,
             last_error: None,
             quiesce: None,
@@ -3920,6 +3954,7 @@ impl Server {
             "desired":desired,
             "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
         wallpapers.save_into(&mut doc)?;
+        self.save_stopped_in(&mut doc)?;
         match self.write_store(&mut doc, true)? {
             Durability::Durable => {
                 self.wallpaper_keys = wallpaper_keys;
@@ -3967,6 +4002,30 @@ impl Server {
                 bail!("new manager state is visible but durability is unknown: {reason}")
             }
         }
+    }
+
+    /// The saved stops of `document` hold in this session with this engine.
+    fn save_stopped_in(&mut self, document: &mut Value) -> Result<()> {
+        let stops = document["failures"].as_object().is_some_and(|failures| {
+            failures
+                .values()
+                .any(|failure| failure.get("recovery_required").is_some())
+        });
+        let fields = document
+            .as_object_mut()
+            .context("saved state is not an object")?;
+        if stops {
+            if self.stopped_in.desktop.is_partial() {
+                self.stopped_in.desktop = DesktopId::current();
+            }
+            fields.insert(
+                crate::config::STOPPED_IN_FIELD.into(),
+                serde_json::to_value(&self.stopped_in)?,
+            );
+        } else {
+            fields.remove(crate::config::STOPPED_IN_FIELD);
+        }
+        Ok(())
     }
 
     fn keep_leaving_stops(&mut self) {
@@ -5203,6 +5262,7 @@ impl Server {
             return Ok(());
         };
         let mut saved = saved.clone(); // Preserve the entire validated envelope and assignment order.
+        let before = saved.clone();
         let revision = quiesce
             .from_revision
             .checked_add(1)
@@ -5213,6 +5273,7 @@ impl Server {
             .as_object_mut()
             .context("saved failures missing")?
             .extend(self.saved_output_failures(true));
+        self.save_stopped_in(&mut saved)?;
         // A Shared quiesce certifies only after the genuine Shared
         // retirement; saved desired has no groups any more to tell it
         // (decision `shared/auto-topology`), runtime facts do (review K7-1).
@@ -5224,7 +5285,7 @@ impl Server {
                     .map(|bytes| serde_json::from_slice::<Value>(&bytes))
                     .transpose()?
                     .as_ref()
-                    == quiesce.saved.as_ref(),
+                    == Some(&before),
                 "Shared Store changed during accepted quiesce"
             );
             self.validate_shared_quiescent_terminal()?;
@@ -8093,9 +8154,10 @@ fn incomplete_v3_store_is_refused_by_recovery_and_runtime() {
             store.replace(&bytes).unwrap(),
             Durability::Durable
         ));
-        let runtime_error = Server::restore(store, &directory, false)
-            .err()
-            .unwrap_or_else(|| panic!("runtime accepted Store without {missing}"));
+        let runtime_error =
+            Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1))
+                .err()
+                .unwrap_or_else(|| panic!("runtime accepted Store without {missing}"));
         assert_eq!(runtime_error.to_string(), recovery_error.to_string());
     }
 }

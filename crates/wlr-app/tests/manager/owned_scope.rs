@@ -803,6 +803,46 @@ fn the_receipt_of_spent_video_memory_names_it_at_the_limit_too() {
     }
 }
 
+/// The picture of the previous wallpaper dies by itself while the next one still
+/// prepares. That stops the previous one, not the choice of the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_death_of_the_previous_process_does_not_stop_the_chosen_wallpaper() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    for unanswered in [false, true] {
+        let mut fixture = Fixture::new();
+        let (_, _, _peer) = showing_web(&mut fixture, true);
+        let next = Assignment {
+            output: "A".into(),
+            ..fixture.assignment("next")
+        };
+        let (candidate, _next_peer) = fixture.cpu_worker("A");
+        seam::hand_in_output_candidate(candidate);
+        let server = &mut fixture.server;
+        // The number of the showing process is taken.
+        server.state.reserve_group_root().unwrap();
+        server.poll().unwrap();
+        choose(server, &next);
+        let ticket = server.candidates["A"].ticket;
+        let old = server.active.get_mut("A").unwrap();
+        if unanswered {
+            old.owned.force_stop_for_test();
+        } else {
+            old.owned.request_stop().unwrap();
+        }
+        revision_wait_unobserved(old);
+        for _ in 0..3 {
+            server.poll().unwrap();
+        }
+        assert!(!server.active.contains_key("A"));
+        assert!(server.launch_stop("A").is_none(), "unanswered={unanswered}");
+        assert_eq!(server.desired["A"], next);
+        assert_eq!(server.candidates["A"].ticket, ticket);
+        assert!(server.rejections.owes("A"), "the change goes on");
+    }
+}
+
 /// The last allowed crash: the output now waits for the user, and the saved
 /// requirement says so. It named the end of the last process before, which a
 /// new service settles by itself, so the limit was lost with a restart.

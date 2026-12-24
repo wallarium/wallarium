@@ -36,7 +36,12 @@ impl SharedStoreFixture {
     }
     fn restore(&self) -> Server {
         let directory = self.directory();
-        let mut server = Server::restore(self.open(), &directory, false).unwrap();
+        let mut server = Server::restore(
+            self.open(),
+            &directory,
+            crate::desktop_id::DesktopId::for_test(1),
+        )
+        .unwrap();
         server.memory_roots = memory_roots(&directory);
         server.installation = crate::manager_runtime::install::Installation::fixture(&directory);
         server
@@ -160,9 +165,13 @@ fn shared_runtime_store_with_groups_refuses_before_rewriting_or_creating_owners(
         names
     };
     let before = entries();
-    let error = Server::restore(store, &fixture.directory(), false)
-        .err()
-        .expect("groups in desired state must refuse restore");
+    let error = Server::restore(
+        store,
+        &fixture.directory(),
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .err()
+    .expect("groups in desired state must refuse restore");
     assert!(
         error.to_string().contains("unknown config field"),
         "{error:#}"
@@ -192,7 +201,8 @@ fn older_boot_store_is_set_aside_before_restore() {
     fs::write(&backup, b"previous set-aside file").unwrap();
 
     store.prepare_boot_store().unwrap();
-    let mut server = Server::restore(store, &directory, false).unwrap();
+    let mut server =
+        Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     server.memory_roots = memory_roots(&directory);
     assert!(server.store.read().unwrap().is_none());
     assert_eq!(server.revision, 0);

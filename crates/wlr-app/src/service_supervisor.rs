@@ -383,7 +383,6 @@ impl PinnedProcess {
         let pid = pid.as_raw_pid() as u32;
         Ok(process(pid)?.map(|(_, start)| Self { pid, start, fd }))
     }
-    #[cfg(test)]
     pub(crate) fn lifetime(&self) -> Lifetime {
         Lifetime {
             pid: self.pid,
