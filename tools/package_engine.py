@@ -709,8 +709,9 @@ def add_parser(commands):
     child = commands.add_parser("engine-install", help=description, description=description)
     child.add_argument("--release-dir", required=True,
                        help="release directory (or its name) in the releases directory")
-    child.add_argument("--from-target", help="cargo target/release to assemble the release from "
-                                             "(the release directory must not exist yet)")
+    child.add_argument("--from-target", type=os.path.abspath,
+                       help="cargo target/release to assemble the release from "
+                            "(the release directory must not exist yet)")
     child.add_argument("--releases-dir", help="default ~/.local/opt/wallarium/releases")
     child.add_argument("--systemctl", help="systemctl binary (default: from PATH)")
     child.add_argument("--watch", type=int, default=DEFAULT_WATCH,
@@ -726,7 +727,7 @@ def run(args):
         require(1 <= args.watch <= 600, "--watch must be 1..600 seconds")
         result = install(args.release_dir, systemctl=args.systemctl,
                          watch=args.watch, dry_run=args.dry_run,
-                         target_dir=pkg.absolute(args.from_target) if args.from_target else None,
+                         target_dir=args.from_target,
                          releases_dir=args.releases_dir,
                          cef_runtime=args.cef_runtime, start=args.start)
     except (PackageError, OSError, UnicodeError, subprocess.TimeoutExpired) as error:

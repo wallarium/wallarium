@@ -538,8 +538,8 @@ Steam library is never touched.
 ## Installing a source build
 
 After [building from source](../../README.md#building-from-source), install the build as your user
-service and add the picker and tray. Run these from the repository; every command accepts
-`--dry-run` to print its plan first.
+service and add the picker and tray. Run these from the repository; `engine-install` and
+`gui-install` accept `--dry-run` to print their plan first.
 
 ```sh
 # Engine, helpers, launcher and systemd user unit; starts the service.

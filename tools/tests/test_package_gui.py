@@ -594,6 +594,16 @@ class CliTests(GuiFixture):
         self.assertEqual(run.returncode, 1)
         self.assertIn("missing GUI binary", run.stderr)
 
+    def test_the_documented_bundle_command_takes_relative_paths(self):
+        release = self.root / "releases/from-source"
+        release.mkdir()
+        run = subprocess.run(["/usr/bin/python3", str(TOOL), "gui-bundle", "--release-dir", str(release),
+                              "--target-dir", os.path.relpath(self.root / "target-rel-a", DATA.parents[2]),
+                              "--data-dir", "crates/wlr-gui/data"],
+                             cwd=DATA.parents[2], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue((release / "share" / package.GNOME_EXTENSION / "extension.js").is_file())
+
     def test_cli_auto_without_a_reachable_bus_skips_tray_autostart(self):
         # A session bus address that does not exist: the real check runs but never reaches the user's bus.
         runtime = self.root / "runtime"

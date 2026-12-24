@@ -1117,8 +1117,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     bundle = commands.add_parser("gui-bundle", help="add picker/tray binaries, data and notices to a release")
     bundle.add_argument("--release-dir", required=True, help="release directory to extend")
-    bundle.add_argument("--target-dir", required=True, help="cargo target/release with the two binaries")
-    bundle.add_argument("--data-dir", default=str(Path(__file__).resolve().parents[1] / "crates/wlr-gui/data"),
+    bundle.add_argument("--target-dir", required=True, type=os.path.abspath,
+                        help="cargo target/release with the two binaries")
+    bundle.add_argument("--data-dir", type=os.path.abspath,
+                        default=str(Path(__file__).resolve().parents[1] / "crates/wlr-gui/data"),
                         help="crates/wlr-gui/data of the checkout that built them")
     for command in ("gui-install", "gui-uninstall"):
         child = commands.add_parser(command, help=("install" if command == "gui-install" else "remove")
