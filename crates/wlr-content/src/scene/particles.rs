@@ -62,7 +62,8 @@ fn alpha_multiplier(instance: &Value, props: &Value, asset: &str) -> Result<f32,
 }
 
 /// The layer's Particle Instance settings (documented `IParticleSystemInstance`),
-/// applied once at every node of the static graph.
+/// applied once at every node of the static graph. Of them event children take the
+/// speed alone (decision `particles/layer-speed-reaches-event-children`).
 #[derive(Clone, Copy, Debug)]
 struct LayerModifiers {
     alpha: f32,
@@ -71,6 +72,7 @@ struct LayerModifiers {
     count: f32,
     /// Playback rate: the clock of the whole system.
     rate: f32,
+    /// Factor of velocities and forces, not of angles or time.
     speed: f32,
     size: f32,
     /// Instance colour, which replaces the colour the system would draw.
@@ -1408,7 +1410,10 @@ impl Loader<'_, '_> {
                 }
                 let first = self.systems.len();
                 let old = self.modifiers;
-                self.modifiers = instance_modifiers(&Value::Null, self.context.props, name)?;
+                self.modifiers = LayerModifiers {
+                    speed: old.speed,
+                    ..instance_modifiers(&Value::Null, self.context.props, name)?
+                };
                 let result = self.visit(child, child_asset, Some(model), Some(trigger));
                 self.modifiers = old;
                 result?;
