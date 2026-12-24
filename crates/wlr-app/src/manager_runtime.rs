@@ -142,6 +142,11 @@ pub(crate) mod output_registry;
 #[path = "manager_install.rs"]
 pub(crate) mod install;
 
+/// Not asked by the manager yet: that needs the one answer about launches.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "manager_desktop_guard.rs"]
+mod desktop_guard;
+
 #[path = "manager_control.rs"]
 mod control;
 
