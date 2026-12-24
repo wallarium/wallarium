@@ -118,28 +118,28 @@ Linux programs for Wallpaper Engine wallpapers, [Waywallen](https://github.com/w
 
 ![The same five wallpapers in Wallarium, Waywallen and linux-wallpaperengine](docs/images/comparison.jpg)
 
-Lower is better in every row.
+Lower is better in every row. In brackets: how much less (−) or more (+) Wallarium takes.
 
 | | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
 | **Start time, s** | | | |
-| Abstract Landscape, scene | **0.3** | 2.7 | 0.5 ¹ |
-| Knight, scene | **0.3** | 2.7 | 0.5 ¹ |
-| Animated Forest Snow, 4K video | **0.7** | 2.6 | 0.8 |
-| black_clock, web page | 0.8 | 3.1 | **0.7** |
-| Hexagon New, web page | **2.1** | 4.6 | black screen |
+| Abstract Landscape, scene | **0.3** | 2.7 (−89%) | 0.5 (−41%) ¹ |
+| Knight, scene | **0.3** | 2.7 (−89%) | 0.5 (−34%) ¹ |
+| Animated Forest Snow, 4K video | **0.7** | 2.6 (−75%) | 0.8 (−15%) |
+| black_clock, web page | 0.8 | 3.1 (−75%) | **0.7** (+10%) |
+| Hexagon New, web page | **2.1** | 4.6 (−55%) | black screen |
 | **CPU load, % of one core** | | | |
-| Abstract Landscape | **4** | 17 | 29 ¹ |
-| Knight | **3** | 18 | 24 ¹ |
-| Animated Forest Snow | **2** | 3 | 23 |
-| black_clock | **19** | 22 | 50 |
-| Hexagon New | 123 | 124 | black screen |
+| Abstract Landscape | **4** | 17 (−78%) | 29 (−87%) ¹ |
+| Knight | **3** | 18 (−84%) | 24 (−88%) ¹ |
+| Animated Forest Snow | **2** | 3 (−28%) | 23 (−91%) |
+| black_clock | **19** | 22 (−13%) | 50 (−62%) |
+| Hexagon New | 123 | 124 (±0%) | black screen |
 | **Memory use, MiB** | | | |
-| Abstract Landscape | **142** | 275 | 233 ¹ |
-| Knight | **146** | 294 | 228 ¹ |
-| Animated Forest Snow | **235** | 309 | 431 |
-| black_clock | **594** | 703 | 736 |
-| Hexagon New | **593** | 691 | black screen |
+| Abstract Landscape | **142** | 275 (−48%) | 233 (−39%) ¹ |
+| Knight | **146** | 294 (−50%) | 228 (−36%) ¹ |
+| Animated Forest Snow | **235** | 309 (−24%) | 431 (−45%) |
+| black_clock | **594** | 703 (−16%) | 736 (−19%) |
+| Hexagon New | **593** | 691 (−14%) | black screen |
 
 ¹ Rendered incorrectly: Abstract Landscape does not change its colours, and the clock in Knight is unreadable. Part of the work is not done, so the numbers are too low.
 
