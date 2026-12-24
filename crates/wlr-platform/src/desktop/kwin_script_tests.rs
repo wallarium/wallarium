@@ -87,6 +87,21 @@ fn kwin_scripts_outlive_a_stopped_manager_and_tell_it_the_last_state() {
 }
 
 #[test]
+fn kwin_scripts_deliver_the_next_change_after_an_error() {
+    for script in Script::all() {
+        script.run::<()>("host.manager = 'refuses'; host.change('lost'); advance(1000)");
+        script.run::<()>("host.manager = 'answers'; host.change('next'); advance(28000)");
+        // KWin does not tell the script about the error: it still waits.
+        assert_eq!(script.read(), ["first"], "{}", script.name);
+        script.run::<()>("advance(2000)");
+        assert_eq!(script.read(), ["first", "next"], "{}", script.name);
+        assert!(script.loaded(), "{}", script.name);
+        script.run::<()>("host.change('after'); advance(1000)");
+        assert_eq!(script.read(), ["first", "next", "after"], "{}", script.name);
+    }
+}
+
+#[test]
 fn kwin_scripts_unload_with_the_first_change_after_the_manager_is_gone() {
     for script in Script::all() {
         script.run::<()>("host.manager = 'gone'; advance(60000)");

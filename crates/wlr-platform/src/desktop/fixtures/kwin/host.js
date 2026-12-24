@@ -63,7 +63,7 @@ const host = {
     peer: ":1.42",
     plugin: "plugin",
     loaded: true,
-    manager: "answers", // or "stopped", or "gone"
+    manager: "answers", // or "refuses" (an error for every call), "stopped", "gone"
     waiting: [],
     read: [],
     change(activity) {
@@ -93,7 +93,7 @@ function callDBus(service, path, face, method, ...rest) {
     } else if (service === "org.kde.KWin" && method === "unloadScript" && argument === host.plugin) {
         host.loaded = false;
     } else if (service === host.peer) {
-        if (host.manager !== "gone") {
+        if (host.manager === "answers" || host.manager === "stopped") {
             host.waiting.push({ at: now, text: argument, reply });
         }
         if (host.manager === "answers") {
