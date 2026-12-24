@@ -40,46 +40,59 @@ pub enum Missing {
     #[error("not a wallpaper name")]
     BadName,
     /// None of these directories is a wallpaper.
-    #[error("no wallpaper in {}", .0.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join(", "))]
+    #[error("{}", not_found(.0))]
     NotFound(Vec<PathBuf>),
+}
+
+fn not_found(asked: &[PathBuf]) -> String {
+    if asked.is_empty() {
+        return "there is no Steam library and no folder with wallpapers to look in".to_owned();
+    }
+    let asked: Vec<_> = asked.iter().map(|dir| dir.display().to_string()).collect();
+    format!("no wallpaper in {}", asked.join(", "))
 }
 
 impl Places<'_> {
     /// The directory of the wallpaper called `name`: the first of these that
     /// holds a `project.json`.
     /// - A number: `<library>/steamapps/workshop/content/431960/<number>` in
-    ///   every Steam library, then `<folder>/<number>`.
-    /// - A folder name: `<folder>/<name>`, then `myprojects/<name>` of every
-    ///   Steam library.
+    ///   every Steam library, then as a folder of that name.
+    /// - A folder name: `<folder>/<name>`, or the own folder itself if it is
+    ///   called so, then `myprojects/<name>` of every Steam library.
     /// - A path: that directory.
     ///
     /// # Errors
     ///
     /// [`Missing`], with the places asked.
     pub fn find(&self, name: Name<'_>) -> Result<PathBuf, Missing> {
-        let folders = self.folders.iter().map(PathBuf::as_path);
         let asked: Vec<PathBuf> = match name {
-            Name::Workshop(number) => self
-                .steam
-                .dirs(SourceKind::Workshop)
-                .chain(folders)
-                .map(|dir| dir.join(number.to_string()))
-                .collect(),
-            Name::Folder(name) => {
-                if !is_one_component(name) {
-                    return Err(Missing::BadName);
-                }
-                folders
-                    .chain(self.steam.dirs(SourceKind::MyProjects))
-                    .map(|dir| dir.join(name))
-                    .collect()
+            Name::Workshop(number) => {
+                let name = number.to_string();
+                let workshop = self.steam.dirs(SourceKind::Workshop);
+                let mut asked: Vec<_> = workshop.map(|dir| dir.join(&name)).collect();
+                asked.extend(self.folders_called(&name));
+                asked
             }
+            Name::Folder(name) if is_one_component(name) => self.folders_called(name).collect(),
+            Name::Folder(_) => return Err(Missing::BadName),
             Name::Path(path) => vec![self.absolute(path).ok_or(Missing::BadName)?],
         };
         match asked.iter().find(|dir| dir.join("project.json").is_file()) {
             Some(found) => Ok(found.clone()),
             None => Err(Missing::NotFound(asked)),
         }
+    }
+
+    /// Where a project folder called `name` may be. An own folder can be one
+    /// project rather than hold several.
+    fn folders_called(&self, name: &str) -> impl Iterator<Item = PathBuf> {
+        let own = self.folders.iter().flat_map(move |folder| {
+            let itself = folder.file_name().is_some_and(|own| own == name);
+            [Some(folder.join(name)), itself.then(|| folder.clone())]
+        });
+        let my_projects = self.steam.dirs(SourceKind::MyProjects);
+        own.flatten()
+            .chain(my_projects.map(move |dir| dir.join(name)))
     }
 
     fn absolute(&self, path: &str) -> Option<PathBuf> {
@@ -171,15 +184,70 @@ mod tests {
             &format!("{SECOND}/22"),
             "own1/22",
             "own2/33",
+            &format!("{MY}/33"),
+            &format!("{MY}/34"),
         ]);
         let find = |number| machine.find(Name::Workshop(number));
         assert_eq!(find(11), Ok(format!("{SECOND}/11")));
         assert_eq!(find(22), Ok(format!("{FIRST}/22")));
         assert_eq!(find(33), Ok("own2/33".into()));
+        assert_eq!(find(34), Ok(format!("{MY}/34")));
         let Err(Missing::NotFound(asked)) = find(44) else {
             panic!("44 is nowhere");
         };
-        assert_eq!(asked.len(), 4, "both libraries and both folders: {asked:?}");
+        assert_eq!(
+            asked.len(),
+            6,
+            "Workshop, own folders, myprojects: {asked:?}"
+        );
+    }
+
+    #[test]
+    fn an_own_folder_may_be_the_project_itself() {
+        let mut machine = Machine::with(&["own/555", "own/aurora", "own/555/555"]);
+        let own = machine.root.path().join("own");
+        machine.folders = vec![own.join("aurora"), own.join("555")];
+        assert_eq!(
+            machine.find(Name::Folder("aurora")),
+            Ok("own/aurora".into())
+        );
+        assert_eq!(
+            machine.find(Name::Workshop(555)),
+            Ok("own/555/555".into()),
+            "what a folder holds comes first"
+        );
+        fs::remove_file(own.join("555/555/project.json")).expect("remove");
+        assert_eq!(machine.find(Name::Workshop(555)), Ok("own/555".into()));
+        assert!(machine.find(Name::Workshop(556)).is_err());
+        fs::remove_file(own.join("555/project.json")).expect("remove");
+        assert!(
+            machine.find(Name::Workshop(555)).is_err(),
+            "no project in it"
+        );
+    }
+
+    #[test]
+    fn a_failure_says_where_it_looked() {
+        let nowhere = Places {
+            steam: &SteamLibraries::default(),
+            folders: &[],
+            home: None,
+        };
+        let missing = nowhere
+            .find(Name::Workshop(5))
+            .expect_err("nowhere to look");
+        assert_eq!(
+            missing.to_string(),
+            "there is no Steam library and no folder with wallpapers to look in"
+        );
+        let folders = [PathBuf::from("/a"), PathBuf::from("/b")];
+        let missing = Places {
+            folders: &folders,
+            ..nowhere
+        }
+        .find(Name::Workshop(5));
+        let shown = missing.expect_err("no such folders").to_string();
+        assert_eq!(shown.replace('\\', "/"), "no wallpaper in /a/5, /b/5");
     }
 
     #[test]
