@@ -515,7 +515,7 @@ fn decode_gif(
 ) -> Result<RawImage, ContentError> {
     let canvas = canvas_bytes(metadata.extent, asset, limits)?;
     let scratch = scratch_bytes(canvas, asset)?;
-    let mut frames = FrameStoreBuilder::new(
+    let frames = FrameStoreBuilder::new(
         FrameLayout::rgba(metadata.extent),
         metadata.delays.len(),
         limits.decoded_bytes.min(limits.scene_decoded_bytes),

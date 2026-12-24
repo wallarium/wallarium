@@ -27,6 +27,18 @@ impl FramePool {
         self.0.current_num_threads()
     }
 
+    /// Processes all parts on the workers and waits for them. Every part is a job
+    /// of its own, so work that does not wait for all parts gets its turn.
+    pub fn run<P: Send>(&self, parts: Vec<P>, process: impl Fn(P) + Sync) {
+        let process = &process;
+        // The caller queues the parts: a worker would put them before all others.
+        self.0.in_place_scope(|scope| {
+            for part in parts {
+                scope.spawn(move |_| process(part));
+            }
+        });
+    }
+
     /// Runs `job` on a worker without waiting for it.
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         self.0.spawn(job);

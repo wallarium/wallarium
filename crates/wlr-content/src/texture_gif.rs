@@ -7,7 +7,9 @@
 //! shader samples the identity transform. Only axis-aligned integral frames are
 //! admitted.
 
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
+
+use wlr_cpu::frame_pool::{self, FramePool};
 
 use super::{
     Header, MipEntry, bc, decode_level, decompress_mip, read_header, read_mip_with_layout, rgba_len,
@@ -92,12 +94,65 @@ struct PageBlocks<'a> {
     size: [usize; 2],
 }
 
+/// Work of one round: the next page, or a shown frame of the current one.
+enum Part<'page, 'source> {
+    Page(&'page MipEntry<'source>),
+    Frame(usize, &'page Frame),
+}
+
+/// Expands a page into the layout its frames are cropped from.
+fn page_pixels(
+    page: &MipEntry<'_>,
+    header: &Header,
+    texels: TexelLayout,
+    asset: &str,
+    limits: Limits,
+) -> Result<Vec<u8>, ContentError> {
+    let pixels = decompress_mip(page.payload, page.compression, page.declared_len, asset)?;
+    if !texels.is_block_compressed() {
+        let [width, height] = page.extent;
+        let (format, flags, embedded) = (header.format, header.flags, header.embedded);
+        return decode_level(
+            pixels, width, height, format, flags, embedded, asset, limits,
+        )
+        .map(|image| image.rgba);
+    }
+    if pixels.len() != page.decoded_len {
+        return Err(invalid(
+            asset,
+            "spritesheet page length disagrees with its extent",
+        ));
+    }
+    Ok(pixels)
+}
+
+/// Copies one frame out of its page: its level and the canvas origin inside it.
+fn crop(
+    page: &[u8],
+    page_extent: [u32; 2],
+    origin: [u32; 2],
+    layout: FrameLayout,
+) -> (Vec<u8>, [u32; 2]) {
+    if layout.texels.is_block_compressed() {
+        let level = crop_blocks(page, page_extent, origin, layout);
+        return (level, origin.map(|side| side % BLOCK));
+    }
+    let level = crop_rows(
+        page,
+        page_extent[0] as usize * 4,
+        origin.map(|side| side as usize),
+        layout.extent.map(|side| side as usize),
+        4,
+    );
+    (level, [0; 2])
+}
+
 /// Decodes a spritesheet TEX into timed compressed frames.
 ///
 /// Pages and the frame table are validated before any page is decompressed.
-/// Pages are decoded one at a time and dropped after their frames are stored;
-/// the compressed frames, one expanded frame and the page in work stay within
-/// `limits.decoded_bytes`. Zero-duration frames are never shown by upstream's
+/// The frames of a page are stored by the shared frame pool while the next page
+/// is expanded, if both pages fit; the compressed frames, one expanded frame, the
+/// pages and the frames in work stay within `limits.decoded_bytes`. Zero-duration frames are never shown by upstream's
 /// subtraction walk and are dropped; when every duration is zero upstream shows
 /// frame zero forever (`fmod(t, 0)` is NaN), so the result is static.
 ///
@@ -138,56 +193,70 @@ pub(crate) fn decode_animated_texture(
         .collect::<Result<Vec<_>, _>>()?;
     let texels = page_texels(&header);
     let layout = frame_layout(extent, &shown, texels);
-    let mut store = FrameStoreBuilder::new(layout, shown.len(), limits.decoded_bytes, asset)?;
-    for (index, page) in pages.into_iter().enumerate() {
-        if !shown.iter().any(|frame| frame.page == index) {
-            continue;
-        }
+    let store = FrameStoreBuilder::new(layout, shown.len(), limits.decoded_bytes, asset)?;
+    let shown_on = |index: usize| {
+        let frames = shown.iter().enumerate();
+        frames.filter(move |(_, frame)| frame.page == index)
+    };
+    let mut pages = pages
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| shown_on(*index).next().is_some())
+        .peekable();
+    let pool = frame_pool::shared(frame_pool::THREADS);
+    let workers = pool.map_or(1, FramePool::current_num_threads);
+    let mut ahead = None;
+    while let Some((index, page)) = pages.next() {
         checkpoint()?;
-        store.admit(page.decoded_len)?;
-        let mut pixels = decompress_mip(page.payload, page.compression, page.declared_len, asset)?;
-        if !texels.is_block_compressed() {
-            pixels = decode_level(
-                pixels,
-                page.extent[0],
-                page.extent[1],
-                header.format,
-                header.flags,
-                header.embedded,
-                asset,
-                limits,
-            )?
-            .rgba;
-        } else if pixels.len() != page.decoded_len {
-            return Err(invalid(
-                asset,
-                "spritesheet page length disagrees with its extent",
-            ));
-        }
-        for (slot, frame) in shown.iter().enumerate() {
-            if frame.page != index {
-                continue;
+        // Every worker holds one cropped frame beside the page.
+        let held = page.decoded_len + workers.min(shown_on(index).count()) * store.level_bytes()?;
+        store.admit(held)?;
+        let pixels = match ahead.take() {
+            Some(pixels) => pixels,
+            None => page_pixels(page, &header, texels, asset, limits),
+        }?;
+        checkpoint()?;
+        // A page is one LZ4 stream, so the next one is expanded while the frames
+        // of this one are compressed. An embedded image stays on this thread,
+        // which knows the store of decoded pictures.
+        let next = pages.peek().map(|(_, next)| *next).filter(|next| {
+            pool.is_some()
+                && header.embedded == u32::MAX
+                && store.admit(held + next.decoded_len).is_ok()
+        });
+        let held = held + next.map_or(0, |next| next.decoded_len);
+        let expanded = OnceLock::new();
+        let failure = OnceLock::new();
+        let parts: Vec<_> = next
+            .map(Part::Page)
+            .into_iter()
+            .chain(shown_on(index).map(|(slot, frame)| Part::Frame(slot, frame)))
+            .collect();
+        let process = |part: Part<'_, '_>| match part {
+            Part::Page(next) => {
+                let pixels = page_pixels(next, &header, texels, asset, limits);
+                assert!(
+                    expanded.set(pixels).is_ok(),
+                    "one part expands the next page"
+                );
             }
-            checkpoint()?;
-            let (level, offset) = if texels.is_block_compressed() {
-                (
-                    crop_blocks(&pixels, page.extent, frame.origin, layout),
-                    frame.origin.map(|side| side % BLOCK),
-                )
-            } else {
-                (
-                    crop_rows(
-                        &pixels,
-                        page.extent[0] as usize * 4,
-                        frame.origin.map(|side| side as usize),
-                        extent.map(|side| side as usize),
-                        4,
-                    ),
-                    [0; 2],
-                )
-            };
-            store.set(slot, &level, offset, page.decoded_len)?;
+            Part::Frame(..) if failure.get().is_some() => {}
+            Part::Frame(slot, frame) => {
+                let (level, offset) = crop(&pixels, page.extent, frame.origin, layout);
+                if let Err(error) = store.set(slot, &level, offset, held) {
+                    // Any refusal of this page will do; the texture is refused.
+                    let _ = failure.set(error);
+                }
+            }
+        };
+        match pool {
+            Some(pool) => pool.run(parts, process),
+            None => parts.into_iter().for_each(process),
         }
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
+        ahead = expanded.into_inner();
     }
     checkpoint()?;
     let image = store.finish(&durations, AnimationRepeat::Infinite)?;

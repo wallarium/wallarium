@@ -36,7 +36,7 @@ fn frames_larger_than_a_chunk_return_exactly_in_any_order() {
     let layout = FrameLayout::rgba([1024, 576]);
     let bytes = 1024 * 576 * 4;
     let levels = [noise(bytes), vec![7; bytes], noise(bytes)];
-    let mut frames = builder(layout, 3, usize::MAX);
+    let frames = builder(layout, 3, usize::MAX);
     for index in [2, 0, 1] {
         frames.set(index, &levels[index], [0; 2], 0).unwrap();
     }
@@ -59,7 +59,7 @@ fn frames_larger_than_a_chunk_return_exactly_in_any_order() {
 fn retained_bytes_are_compressed_frames_and_one_expanded() {
     let layout = FrameLayout::rgba([256, 256]);
     let level = vec![3; 256 * 256 * 4];
-    let mut frames = builder(layout, 100, usize::MAX);
+    let frames = builder(layout, 100, usize::MAX);
     for index in 0..100 {
         frames.set(index, &level, [0; 2], 0).unwrap();
     }
@@ -79,7 +79,7 @@ fn budget_counts_the_store_and_what_the_caller_holds() {
     let layout = FrameLayout::rgba([16, 16]);
     let level = noise(1024);
     let filled = |limit| {
-        let mut frames = builder(layout, 2, limit);
+        let frames = builder(layout, 2, limit);
         for index in 0..2 {
             frames.set(index, &level, [0; 2], 100)?;
         }
@@ -105,7 +105,7 @@ fn a_single_frame_is_a_still_picture_whatever_its_duration() {
     };
     for duration in [Duration::ZERO, MS] {
         // The canvas is RGBA8, larger than the blocks.
-        let mut frames = builder(layout, 1, 5 * 4 * 4);
+        let frames = builder(layout, 1, 5 * 4 * 4);
         frames.set(0, &level, [2, 0], 0).unwrap();
         let image = frames.finish(&[duration], AnimationRepeat::Infinite);
         let Ok(RawImage::Static(image)) = image else {
@@ -114,7 +114,7 @@ fn a_single_frame_is_a_still_picture_whatever_its_duration() {
         assert_eq!([image.width, image.height], [5, 4]);
         assert_eq!(image.rgba, expected);
     }
-    let mut frames = builder(layout, 1, 5 * 4 * 4 - 1);
+    let frames = builder(layout, 1, 5 * 4 * 4 - 1);
     assert!(frames.set(0, &level, [2, 0], 0).is_err());
 }
 
@@ -125,14 +125,14 @@ fn malformed_frames_and_timing_are_refused() {
         storage: [8, 4],
         texels: TexelLayout::Bc1,
     };
-    let mut frames = builder(layout, 2, usize::MAX);
+    let frames = builder(layout, 2, usize::MAX);
     assert!(frames.set(0, &[0; 15], [0; 2], 0).is_err(), "short level");
     assert!(frames.set(0, &[0; 16], [4, 0], 0).is_err(), "outside");
     frames.set(0, &[0; 16], [0; 2], 0).unwrap();
     let result = frames.finish(&[MS; 2], AnimationRepeat::Infinite);
     assert!(result.is_err(), "a frame was never decoded");
     for durations in [[Duration::ZERO, MS], [MAX_CYCLE, MS]] {
-        let mut frames = builder(layout, 2, usize::MAX);
+        let frames = builder(layout, 2, usize::MAX);
         for index in 0..2 {
             frames.set(index, &[0; 16], [0; 2], 0).unwrap();
         }
@@ -147,7 +147,7 @@ fn malformed_frames_and_timing_are_refused() {
 #[test]
 fn the_following_frame_ends_with_a_finite_animation() {
     let store = |repeat| {
-        let mut frames = builder(FrameLayout::rgba([1, 1]), 3, 1024);
+        let frames = builder(FrameLayout::rgba([1, 1]), 3, 1024);
         for index in 0..3 {
             frames.set(index, &[index as u8; 4], [0; 2], 0).unwrap();
         }

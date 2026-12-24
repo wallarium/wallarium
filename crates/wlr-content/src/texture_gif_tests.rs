@@ -269,9 +269,56 @@ fn every_format_shows_the_same_pixels_as_its_decoded_page() {
 }
 
 #[test]
+fn pages_expanded_ahead_keep_every_frame_and_are_skipped_when_they_do_not_fit() {
+    // Five pages; the frames are listed out of page order and one is not shown.
+    let mut sheet = Sheet::grid(&[0.1]);
+    sheet.pages = vec![[4, 2]; 5];
+    sheet.frames = [3, 0, 4, 2, 0, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(index, page)| {
+            let x = (index % 2) as f32 * 2.;
+            let seconds = if index == 3 { 0. } else { 0.1 };
+            (page, seconds, [x, 0., 2., 0., 0., 2.])
+        })
+        .collect();
+    let data = sheet.bytes();
+    let expected: Vec<Vec<u8>> = [(3, 0), (0, 2), (4, 0), (0, 0), (1, 2)]
+        .into_iter()
+        .map(|(index, x)| crop_rows(&page([4, 2], index), 16, [x, 0], [2, 2], 4))
+        .collect();
+    let shown = |limits| -> Result<Vec<Vec<u8>>, ContentError> {
+        let RawImage::Animated(frames) = decode(&data, limits)?.0 else {
+            panic!("animated sheet");
+        };
+        Ok((0..frames.frame_count())
+            .map(|index| frames.rgba(index).rgba)
+            .collect())
+    };
+    assert_eq!(shown(Limits::default()).unwrap(), expected);
+    // One page fits with the frames, two do not.
+    let RawImage::Animated(frames) = decode(&data, Limits::default()).unwrap().0 else {
+        panic!("animated sheet");
+    };
+    let limits = Limits {
+        decoded_bytes: frames.retained_bytes() + 32 + 2 * 16,
+        ..Limits::default()
+    };
+    assert_eq!(shown(limits).unwrap(), expected);
+}
+
+#[test]
 fn a_broken_page_refuses_the_whole_texture() {
     let (short, _) = sheet_of(4, 2, &[0; 1008], None);
     assert!(decode(&short, Limits::default()).is_err());
+    // The second page is expanded while the frames of the first are stored.
+    let mut sheet = Sheet::grid(&[0.1, 0.1]);
+    sheet.pages = vec![[4, 2]; 2];
+    sheet.frames[1].0 = 1;
+    let mut data = sheet.bytes();
+    let table = data.len() - (9 + 4 + 2 * 32);
+    data.splice(table - 32 - 4..table, [0; 4]);
+    assert!(decode(&data, Limits::default()).is_err());
 }
 
 #[test]
@@ -280,8 +327,10 @@ fn budget_counts_compressed_frames_the_page_and_one_expanded_frame() {
     let RawImage::Animated(frames) = decode(&data, Limits::default()).unwrap().0 else {
         panic!("animated sheet");
     };
-    // The last frame is stored while the 64-byte page is still held.
-    let exact = frames.retained_bytes() + 64;
+    // The last frame is stored while the 64-byte page and a 16-byte crop per
+    // worker are still held.
+    let workers = frame_pool::shared(frame_pool::THREADS).map_or(1, FramePool::current_num_threads);
+    let exact = frames.retained_bytes() + 64 + workers.min(4) * 16;
     for (decoded_bytes, admitted) in [(exact, true), (exact - 1, false)] {
         let limits = Limits {
             decoded_bytes,

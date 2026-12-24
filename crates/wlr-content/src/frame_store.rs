@@ -1,6 +1,13 @@
 //! Compressed frames of an animated texture; only the shown one is expanded.
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{
+    num::NonZeroU32,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::{ContentError, DecodedImage, RawImage, TexelLayout, invalid};
 
@@ -273,6 +280,11 @@ impl FrameStore {
     }
 }
 
+fn fill<T>(slot: &OnceLock<T>, value: T, asset: &str) -> Result<(), ContentError> {
+    slot.set(value)
+        .map_err(|_| invalid(asset, "animation frame decoded twice"))
+}
+
 fn expand(stored: &[u8], raw: &mut [u8]) {
     let written = lz4_flex::block::decompress_into(stored, raw);
     assert_eq!(written.ok(), Some(raw.len()), "a chunk this store made");
@@ -295,17 +307,16 @@ pub(crate) fn crop_rows(
     out
 }
 
-/// Collects decoded frames in any order while their size stays in budget. A
-/// single frame is a still picture, so it is kept as one from the start.
+/// Collects decoded frames in any order and from any thread while their size
+/// stays in budget. A single frame is a still picture, so it is kept as one from the start.
 pub(crate) struct FrameStoreBuilder<'a> {
     layout: FrameLayout,
     frame_bytes: usize,
-    levels: Vec<StoredLevel>,
-    stored_bytes: usize,
-    still: Option<DecodedImage>,
+    levels: Vec<OnceLock<StoredLevel>>,
+    stored_bytes: AtomicUsize,
+    still: OnceLock<DecodedImage>,
     limit: usize,
     asset: &'a str,
-    scratch: Vec<u8>,
 }
 
 impl<'a> FrameStoreBuilder<'a> {
@@ -328,18 +339,17 @@ impl<'a> FrameStoreBuilder<'a> {
         Ok(Self {
             layout,
             frame_bytes: shown.bytes(asset)?,
-            levels: vec![StoredLevel::default(); count],
-            stored_bytes: 0,
-            still: None,
+            levels: vec![OnceLock::new(); count],
+            stored_bytes: AtomicUsize::new(0),
+            still: OnceLock::new(),
             limit,
             asset,
-            scratch: Vec::new(),
         })
     }
 
     /// Refuses `held` bytes of the caller that do not fit beside the frames.
     pub(crate) fn admit(&self, held: usize) -> Result<(), ContentError> {
-        let retained = self.stored_bytes + self.frame_bytes;
+        let retained = self.stored_bytes.load(Ordering::Relaxed) + self.frame_bytes;
         if retained
             .checked_add(held)
             .is_none_or(|total| total > self.limit)
@@ -355,9 +365,14 @@ impl<'a> FrameStoreBuilder<'a> {
         Ok(())
     }
 
-    /// Stores one frame; `held` are the bytes the caller keeps at this moment.
+    /// Raw bytes of one frame, for a caller that counts what it holds.
+    pub(crate) fn level_bytes(&self) -> Result<usize, ContentError> {
+        self.layout.bytes(self.asset)
+    }
+
+    /// Stores one frame; `held` are the bytes all callers keep at this moment.
     pub(crate) fn set(
-        &mut self,
+        &self,
         index: usize,
         level: &[u8],
         offset: [u32; 2],
@@ -371,27 +386,29 @@ impl<'a> FrameStoreBuilder<'a> {
                 .checked_add(extent[axis])
                 .is_some_and(|end| end <= storage[axis])
         });
-        if level.len() != self.layout.bytes(self.asset)? || !inside {
+        if level.len() != self.level_bytes()? || !inside {
             return Err(invalid(self.asset, "animation frame disagrees with canvas"));
         }
         self.admit(held)?;
         if self.levels.len() == 1 {
-            self.still = Some(self.layout.canvas(level, offset));
-            return Ok(());
+            return fill(&self.still, self.layout.canvas(level, offset), self.asset);
         }
         let chunk_bytes = self.layout.chunk_bytes(self.asset)?;
         let mut chunks = Vec::with_capacity(level.len().div_ceil(chunk_bytes));
+        let largest = chunk_bytes.min(level.len());
+        let mut scratch = vec![0; lz4_flex::block::get_maximum_output_size(largest)];
         for raw in level.chunks(chunk_bytes) {
-            self.scratch
-                .resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
-            let length = lz4_flex::block::compress_into(raw, &mut self.scratch)
+            let length = lz4_flex::block::compress_into(raw, &mut scratch)
                 .map_err(|error| invalid(self.asset, format!("frame compression: {error}")))?;
-            self.stored_bytes += length;
+            self.stored_bytes.fetch_add(length, Ordering::Relaxed);
             self.admit(held)?;
-            chunks.push(Box::from(&self.scratch[..length]));
+            chunks.push(Box::from(&scratch[..length]));
         }
-        self.levels[index] = StoredLevel { chunks, offset };
-        Ok(())
+        fill(
+            &self.levels[index],
+            StoredLevel { chunks, offset },
+            self.asset,
+        )
     }
 
     /// Returns the still picture of a single frame, or the animation. Its
@@ -403,7 +420,8 @@ impl<'a> FrameStoreBuilder<'a> {
     ) -> Result<RawImage, ContentError> {
         let missing = || invalid(self.asset, "animation frame was not decoded");
         if self.levels.len() == 1 {
-            return self.still.map(RawImage::Static).ok_or_else(missing);
+            let still = self.still.into_inner();
+            return still.map(RawImage::Static).ok_or_else(missing);
         }
         if durations.len() != self.levels.len() {
             return Err(invalid(self.asset, "animation frame count disagrees"));
@@ -411,9 +429,7 @@ impl<'a> FrameStoreBuilder<'a> {
         let mut cycle = Duration::ZERO;
         let mut frames = Vec::with_capacity(durations.len());
         for (level, &duration) in self.levels.into_iter().zip(durations) {
-            if level.chunks.is_empty() {
-                return Err(missing());
-            }
+            let level = level.into_inner().ok_or_else(missing)?;
             if duration.is_zero() {
                 return Err(invalid(
                     self.asset,
@@ -433,7 +449,7 @@ impl<'a> FrameStoreBuilder<'a> {
             repeat,
             cycle,
             frame_bytes: self.frame_bytes,
-            stored_bytes: self.stored_bytes,
+            stored_bytes: self.stored_bytes.into_inner(),
         }))
     }
 }
