@@ -6889,7 +6889,7 @@ impl Server {
     ) -> Result<bool> {
         let subject = rejection::Subject::Output(name.to_owned());
         let rejected = self.reject_assignment(&subject, code, reason);
-        if !matches!(rejected, Ok(true)) && !self.keep_what_shows(name) {
+        if !matches!(rejected, Ok(true)) && !self.keep_what_shows(&[name.to_owned()]).is_empty() {
             self.refuse_try(name, false, attempt::StopKind::of_refusal(code), problem);
         }
         // reject_assignment settles the owed events on error.

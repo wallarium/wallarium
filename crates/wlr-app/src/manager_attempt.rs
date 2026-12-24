@@ -1001,18 +1001,26 @@ impl Server {
         self.outdated_process(name).is_some()
     }
 
-    /// Another process of the wallpaper that `name` still shows came to nothing.
-    /// The picture stays, and nothing more is asked of its process. `false`: no
-    /// such process shows.
-    pub(super) fn keep_what_shows(&mut self, name: &str) -> bool {
-        let Some(generation) = self.outdated_process(name) else {
-            return false;
-        };
-        if let Some(worker) = self.live_sound_worker_mut(&generation) {
-            worker.files_changed = false;
-            worker.sound_rebuild = false;
+    /// Another process of the wallpaper that `names` still show came to nothing.
+    /// The pictures stay, and nothing more is asked of their processes. Returns
+    /// the others of `names`: no such process shows there.
+    pub(super) fn keep_what_shows<'a>(&mut self, names: &'a [String]) -> Vec<&'a String> {
+        // One process can show several of them: judge all before it is touched.
+        let mut others = Vec::new();
+        let mut kept = Vec::new();
+        for name in names {
+            match self.outdated_process(name) {
+                Some(generation) => kept.push(generation),
+                None => others.push(name),
+            }
         }
-        true
+        for generation in kept {
+            if let Some(worker) = self.live_sound_worker_mut(&generation) {
+                worker.files_changed = false;
+                worker.sound_rebuild = false;
+            }
+        }
+        others
     }
 
     /// The outputs that run separately until their next try.
