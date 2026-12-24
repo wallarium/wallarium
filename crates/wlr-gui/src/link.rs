@@ -45,14 +45,14 @@ const MAX_RECONNECT_PAUSE: Duration = Duration::from_secs(5);
 /// Most queued background inspections.
 const MAX_BACKGROUND_JOBS: usize = 4096;
 
-/// Capabilities required by the GUI's protocol 3 contract.
+/// Capabilities the application needs.
 pub const REQUIRED_CAPABILITIES: [Capability; 9] = [
     Capability::Status,
     Capability::Subscribe,
     Capability::ListOutputs,
     Capability::Inspect,
     Capability::Change,
-    Capability::SetProperty,
+    Capability::PreviewProperties,
     Capability::Fit,
     Capability::PlaybackRate,
     Capability::TransactionTerminal,

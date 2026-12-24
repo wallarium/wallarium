@@ -647,13 +647,7 @@ mod tests {
             &ServerFrame::Hello(ServerHello {
                 contract: wlr_control::protocol::Contract::PROTOCOL,
                 server: "test/1".into(),
-                capabilities: vec![
-                    Capability::SetAssignment,
-                    Capability::AssignmentPrecondition,
-                    Capability::Settings,
-                    Capability::WallpaperAudio,
-                    Capability::Change,
-                ],
+                capabilities: vec![Capability::Change],
             }),
         )
         .unwrap();
@@ -879,12 +873,9 @@ mod tests {
     }
 
     /// The CLI forms reach the manager as protocol commands: several
-    /// outputs as one set, `set-assignment` with its map, precondition and
-    /// wallpaper records, `set-wallpaper-audio`, `forget-output`,
-    /// `set-settings` with the complete section.
+    /// outputs as one set, `change`, `forget-output`.
     #[test]
     fn cli_forms_reach_the_manager_as_protocol_commands() {
-        let assignment = json!({"output":"A","project":"/p/a","fps":24});
         let cases = [
             (
                 json!({"command":"stop","outputs":["A","B"]}),
@@ -905,31 +896,6 @@ mod tests {
             (
                 json!({"command":"forget-output","outputs":["DP-9"]}),
                 json!({"type":"forget-output","outputs":["DP-9"]}),
-            ),
-            (
-                json!({"command":"set-assignment","outputs":null,"config":{
-                    "assignments":{"A":assignment},
-                    "expected_assignment":{"A":null}}}),
-                json!({"type":"set-assignment","assignments":{"A":assignment},
-                    "expected_assignment":{"A":null}}),
-            ),
-            (
-                json!({"command":"set-assignment","outputs":null,"config":{
-                    "assignments":{"A":assignment},
-                    "wallpapers":{"/p/a":{"audio":{"volume":30}}}}}),
-                json!({"type":"set-assignment","assignments":{"A":assignment},
-                    "wallpapers":{"/p/a":{"audio":{"volume":30}}}}),
-            ),
-            (
-                json!({"command":"set-wallpaper-audio","outputs":null,"config":{
-                    "wallpaper":"/p/a","audio":{"volume":40},"expected_audio":{"volume":26}}}),
-                json!({"type":"set-wallpaper-audio","wallpaper":"/p/a","audio":{"volume":40},
-                    "expected_audio":{"volume":26}}),
-            ),
-            (
-                json!({"command":"set-settings","outputs":null,
-                    "config":{"shared_processes":false}}),
-                json!({"type":"set-settings","manager":{"shared_processes":false}}),
             ),
         ];
         for (index, (cli, expected)) in cases.into_iter().enumerate() {
@@ -1013,113 +979,14 @@ mod tests {
         super::refused(error, false).unwrap_err().to_string()
     }
 
-    /// `set-settings` with single settings changes only those: the others are
-    /// sent back as status reports them.
-    #[test]
-    fn set_settings_with_single_settings_keeps_the_others() {
-        fn status(id: u64) -> Value {
-            json!({"id":id,"result":{"type":"status","revision":3,
-                "durability_unknown":false,"previous_owner_unconfirmed":false,
-                "last_error":null,"desktop_policy":{"mode":"auto"},"outputs":[],"wallpapers":[],
-                "installation":wlr_control::protocol::InstallationStatus::default(),
-                "settings":{"power":{"battery":{"mode":"pause"}},"shared_processes":true,
-                    "recent":{"for_s":3600}}}})
-        }
-        let directory = directory("shared-processes");
-        let manager = fake_manager(&directory, vec![status, refused]);
-        let result = run(
-            Some(&directory),
-            &json!({"command":"set-settings","outputs":null,
-                "change":{"shared_processes":false,"recent":{"keep":12}}}),
-        );
-        let requests = manager.join().unwrap();
-        let _ = std::fs::remove_dir_all(&directory);
-        assert!(result.is_err());
-        assert_eq!(requests[0], json!({"type":"status"}));
-        assert_eq!(
-            requests[1],
-            json!({"type":"set-settings","manager":{
-                "power":{"battery":{"mode":"pause"}},"shared_processes":false,
-                "recent":{"keep":12,"for_s":3600}}})
-        );
-    }
-
-    #[test]
-    fn set_settings_config_passes_automute_to_the_manager() {
-        let request = request_from_cli(&json!({
-            "command":"set-settings",
-            "outputs":null,
-            "config":{"audio":{"automute":false}},
-        }))
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            json!({"type":"set-settings","manager":{"audio":{"automute":false}}}),
-        );
-    }
-
-    #[test]
-    fn malformed_settings_config_never_builds_a_request() {
-        for (config, diagnostic) in [
-            (json!({"audio":{"automuet":false}}), "unknown field"),
-            (json!({"audio":null}), "manager.audio must be an object"),
-            (json!({"audio":{"automute":null}}), "manager.audio.automute"),
-            (json!({"shared_processes":null}), "manager.shared_processes"),
-            (json!({"recent":null}), "manager.recent must be an object"),
-            (json!({"recent":{"keep":-1}}), "manager.recent.keep"),
-            (json!({"recent":{"kept":1}}), "unknown field"),
-            (
-                json!({"power":{"idle":{"mode":"reduce","fps":null}}}),
-                "manager.power.idle.fps",
-            ),
-            (
-                json!({"power":{"idle":{"mode":"pause","after_s":null}}}),
-                "manager.power.idle.after_s",
-            ),
-            (
-                json!({"power":{"locked":{"mode":"reduce","fps":null}}}),
-                "manager.power.locked.fps",
-            ),
-            (
-                json!({"power":{"battery":{"mode":"reduce","fps":null}}}),
-                "manager.power.battery.fps",
-            ),
-            (json!({"power":{"idlee":{}}}), "unknown field"),
-            (
-                json!({"power":{"idle":{"mode":"pause","after_secs":60}}}),
-                "unknown field",
-            ),
-            (json!({"power":null}), "manager.power must be an object"),
-            (
-                json!({"power":{"idle":null}}),
-                "manager.power.idle must be an object",
-            ),
-            (Value::Null, "manager settings must be an object"),
-        ] {
-            let cli = json!({"command":"set-settings","outputs":null,"config":config});
-            let error =
-                request_from_cli(&cli).expect_err("malformed settings must fail before sending");
-            assert!(
-                format!("{error:#}").contains(diagnostic),
-                "{cli}: {error:#}"
-            );
-        }
-    }
-
     /// Before sending, the client rejects forms that the control protocol
-    /// disallows, including a repeated output, `set-assignment` with an output
-    /// keyed by another name or an unknown field, and a misspelt settings key.
+    /// disallows: a repeated output, an unknown part of a change, an empty one.
     #[test]
     fn malformed_forms_are_refused_before_sending() {
-        let assignment = |output: &str| json!({"output":output,"project":"/p/a"});
         for cli in [
             json!({"command":"stop","outputs":["A","A"]}),
-            json!({"command":"set-assignment","outputs":null,
-                "config":{"assignments":{"B":assignment("A")}}}),
-            json!({"command":"set-assignment","outputs":null,
-                "config":{"assignments":{"A":assignment("A")},"group":"desk"}}),
-            json!({"command":"set-settings","outputs":null,"config":{"shared_process":false}}),
+            json!({"command":"change","outputs":null,"config":{"monitor":[]}}),
+            json!({"command":"change","outputs":null,"config":{}}),
         ] {
             assert!(request_from_cli(&cli).is_err(), "{cli}");
         }

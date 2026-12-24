@@ -2,7 +2,7 @@
 //! are accepted. The manager applies the same (wlr-app `config::power` tests).
 use wlr_control::protocol::{
     FPS_RANGE, IdlePolicy, MAX_FPS, MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS, ManagerPower, OutputPower,
-    PowerMode, PowerPolicy, WallpaperAudio, WallpaperSettings, valid_output_name,
+    PowerMode, PowerPolicy, WallpaperAudio, valid_output_name,
 };
 
 #[test]
@@ -51,20 +51,6 @@ fn wallpaper_audio_canonical_form() {
     };
     assert_eq!(kept.clone().canonical(), kept);
     assert_eq!(kept.clone().canonical().canonical(), kept);
-    let settings = WallpaperSettings {
-        audio: WallpaperAudio {
-            volume: Some(0),
-            sink: Some("sink".into()),
-            ..WallpaperAudio::default()
-        },
-    };
-    assert_eq!(
-        settings.canonical().audio,
-        WallpaperAudio {
-            sink: Some("sink".into()),
-            ..WallpaperAudio::default()
-        }
-    );
 }
 
 #[test]
