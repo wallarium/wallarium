@@ -61,6 +61,19 @@ impl Sent {
         (!assignments.is_empty()).then_some(Self { assignments })
     }
 
+    /// What a change asks for on `outputs`, as the service holds it in the
+    /// `status` of its reply. `None`: a wallpaper on none of them.
+    pub fn held(status: &Status, outputs: impl IntoIterator<Item = String>) -> Option<Self> {
+        let assignments: BTreeMap<_, _> = outputs
+            .into_iter()
+            .filter_map(|name| {
+                let desired = output_status(Some(status), &name)?.desired.clone()?;
+                Some((name, desired.canonical()))
+            })
+            .collect();
+        (!assignments.is_empty()).then_some(Self { assignments })
+    }
+
     /// What the request assigns.
     pub fn assignments(&self) -> impl Iterator<Item = &Assignment> {
         self.assignments.values()
