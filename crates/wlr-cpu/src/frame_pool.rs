@@ -29,9 +29,12 @@ impl FramePool {
 
     /// Processes all parts on the workers and waits for them. Every part is a job
     /// of its own, so work that does not wait for all parts gets its turn.
-    pub fn run<P: Send>(&self, parts: Vec<P>, process: impl Fn(P) + Sync) {
+    ///
+    /// The caller takes the parts from the iterator and queues them: a worker would
+    /// put them before all others. The iterator may wait for earlier parts, so do
+    /// not call this on a worker.
+    pub fn run<P: Send>(&self, parts: impl IntoIterator<Item = P>, process: impl Fn(P) + Sync) {
         let process = &process;
-        // The caller queues the parts: a worker would put them before all others.
         self.0.in_place_scope(|scope| {
             for part in parts {
                 scope.spawn(move |_| process(part));
@@ -268,7 +271,7 @@ mod pool_tests {
         let done = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                pool.run((0..PARTS).collect(), |_| {
+                pool.run(0..PARTS, |_| {
                     std::thread::sleep(Duration::from_millis(5));
                     done.fetch_add(1, Ordering::Relaxed);
                 });

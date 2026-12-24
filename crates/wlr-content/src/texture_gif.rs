@@ -8,7 +8,8 @@
 //! admitted.
 
 use std::{
-    sync::{Mutex, OnceLock},
+    collections::VecDeque,
+    sync::{Condvar, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
@@ -97,11 +98,91 @@ struct PageBlocks<'a> {
     size: [usize; 2],
 }
 
-/// Work of one round: the next page, or shown frames of the current one while
-/// any are left.
+/// One job of a round: the next page, or a shown frame of the current one.
 enum Part<'page, 'source> {
     Page(&'page MipEntry<'source>),
-    Frames,
+    Frame(usize, &'page Frame),
+}
+
+/// What the jobs of one page hold. A page and one of its frames are always
+/// needed. Anything else begins only if everything that must be stored while it
+/// takes memory fits beside it even if nothing compresses: for one more frame the
+/// frames in work, for the next page every frame of this one that is not stored
+/// yet. So a sheet that fits when it is read in turn is never refused.
+struct Round<'store, 'asset> {
+    store: &'store FrameStoreBuilder<'asset>,
+    page_bytes: usize,
+    level_bytes: usize,
+    workers: usize,
+    work: Mutex<Work>,
+    /// A frame in work was stored.
+    stored: Condvar,
+}
+
+#[derive(Default)]
+struct Work {
+    frames: usize,
+    /// Bytes of the next page once it is begun.
+    ahead: usize,
+    /// Any refusal of a page will do; the texture is refused.
+    refused: Option<ContentError>,
+}
+
+impl Round<'_, '_> {
+    fn work(&self) -> MutexGuard<'_, Work> {
+        self.work.lock().expect("counting work cannot panic")
+    }
+
+    fn held(&self, work: &Work) -> usize {
+        self.page_bytes + work.ahead + work.frames * self.level_bytes
+    }
+
+    /// Takes the next job, waiting for a frame in work if nothing may begin yet.
+    fn next<'page, 'source>(
+        &self,
+        frames: &mut VecDeque<(usize, &'page Frame)>,
+        page: &mut Option<&'page MipEntry<'source>>,
+    ) -> Option<Part<'page, 'source>> {
+        let mut work = self.work();
+        while work.refused.is_none() {
+            if let Some(next) = *page {
+                let one = if work.frames == 0 {
+                    self.level_bytes
+                } else {
+                    0
+                };
+                let held = self.held(&work) + one + next.decoded_len;
+                if self.store.fits(work.frames + frames.len(), held) {
+                    work.ahead = next.decoded_len;
+                    *page = None;
+                    return Some(Part::Page(next));
+                }
+            }
+            let begins = work.frames == 0
+                || work.frames < self.workers
+                    && self
+                        .store
+                        .fits(work.frames + 1, self.held(&work) + self.level_bytes);
+            if begins || frames.is_empty() {
+                let (slot, frame) = frames.pop_front()?;
+                work.frames += 1;
+                return Some(Part::Frame(slot, frame));
+            }
+            work = self.stored.wait(work).expect("counting work cannot panic");
+        }
+        None
+    }
+
+    fn store(&self, slot: usize, level: &[u8], offset: [u32; 2]) {
+        let held = self.held(&self.work());
+        let result = self.store.set(slot, level, offset, held);
+        let mut work = self.work();
+        work.frames -= 1;
+        if let Err(error) = result {
+            work.refused = Some(error);
+        }
+        self.stored.notify_one();
+    }
 }
 
 /// Expands a page into the layout its frames are cropped from.
@@ -155,9 +236,7 @@ fn crop(
 ///
 /// Pages and the frame table are validated before any page is decompressed.
 /// The frames of a page are stored by the shared frame pool while the next page
-/// is expanded. A page and one of its frames in work are always needed; the next
-/// page and more frames at once only take room nothing else may need, so a sheet
-/// that fits in turn is never refused. All of it stays within `limits.decoded_bytes`. Zero-duration frames are never shown by upstream's
+/// is expanded, as far as `limits.decoded_bytes` allows (see [`Round`]). Zero-duration frames are never shown by upstream's
 /// subtraction walk and are dropped; when every duration is zero upstream shows
 /// frame zero forever (`fmod(t, 0)` is NaN), so the result is static.
 ///
@@ -235,21 +314,21 @@ fn decode_on(
         // A page is one LZ4 stream, so the next one is expanded while the frames
         // of this one are compressed. An embedded image stays on this thread,
         // which knows the store of decoded pictures.
-        let count = shown_on(index).count();
-        let room = store.room(count, held)?.unwrap_or(0);
-        let next = pages.peek().map(|(_, next)| *next).filter(|next| {
-            pool.is_some() && header.embedded == u32::MAX && next.decoded_len <= room
-        });
-        let ahead_bytes = next.map_or(0, |next| next.decoded_len);
-        let more = ((room - ahead_bytes) / level_bytes).min(workers.min(count) - 1);
-        let held = held + ahead_bytes + more * level_bytes;
-        let expanded = OnceLock::new();
-        let failure = OnceLock::new();
-        let frames = Mutex::new(shown_on(index));
-        let next_frame = || {
-            let mut frames = frames.lock().expect("taking a frame cannot panic");
-            frames.next().filter(|_| failure.get().is_none())
+        let mut next = pages
+            .peek()
+            .map(|(_, next)| *next)
+            .filter(|_| pool.is_some() && header.embedded == u32::MAX);
+        let mut frames = shown_on(index).collect();
+        let round = Round {
+            store: &store,
+            page_bytes: page.decoded_len,
+            level_bytes,
+            workers,
+            work: Mutex::default(),
+            stored: Condvar::new(),
         };
+        let expanded = OnceLock::new();
+        let parts = std::iter::from_fn(|| round.next(&mut frames, &mut next));
         let process = |part: Part<'_, '_>| match part {
             Part::Page(next) => {
                 let pixels = page_pixels(next, &header, texels, asset, limits);
@@ -258,26 +337,16 @@ fn decode_on(
                     "one part expands the next page"
                 );
             }
-            Part::Frames => {
-                while let Some((slot, frame)) = next_frame() {
-                    let (level, offset) = crop(&pixels, page.extent, frame.origin, layout);
-                    if let Err(error) = store.set(slot, &level, offset, held) {
-                        // Any refusal of this page will do; the texture is refused.
-                        let _ = failure.set(error);
-                    }
-                }
+            Part::Frame(slot, frame) => {
+                let (level, offset) = crop(&pixels, page.extent, frame.origin, layout);
+                round.store(slot, &level, offset);
             }
         };
-        let parts: Vec<_> = next
-            .map(Part::Page)
-            .into_iter()
-            .chain((0..=more).map(|_| Part::Frames))
-            .collect();
         match pool {
             Some(pool) => pool.run(parts, process),
-            None => parts.into_iter().for_each(process),
+            None => parts.for_each(process),
         }
-        if let Some(error) = failure.into_inner() {
+        if let Some(error) = round.work.into_inner().ok().and_then(|work| work.refused) {
             return Err(error);
         }
         ahead = expanded.into_inner();

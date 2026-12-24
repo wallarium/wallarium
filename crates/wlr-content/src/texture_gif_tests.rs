@@ -428,3 +428,39 @@ fn the_pool_never_refuses_a_sheet_that_fits_in_turn() {
         assert!(admitted > 0);
     }
 }
+
+#[test]
+fn more_frames_begin_as_soon_as_the_stored_ones_turn_out_small() {
+    let layout = FrameLayout::rgba([64, 64]);
+    let level = 64 * 64 * 4;
+    // Two frames beside the page of eight, but not eight that do not compress.
+    let limit = 8 * level + 6 * level;
+    let store = FrameStoreBuilder::new(layout, 8, limit, "sheet.tex").unwrap();
+    let round = Round {
+        store: &store,
+        page_bytes: 8 * level,
+        level_bytes: level,
+        workers: 4,
+        work: Mutex::default(),
+        stored: Condvar::new(),
+    };
+    let frame = Frame {
+        page: 0,
+        origin: [0; 2],
+        seconds: 1.,
+    };
+    let mut frames: VecDeque<_> = (0..8).map(|slot| (slot, &frame)).collect();
+    let mut begin = |expected: usize| {
+        let part = round.next(&mut frames, &mut None);
+        assert!(matches!(part, Some(Part::Frame(slot, _)) if slot == expected));
+    };
+    begin(0);
+    begin(1);
+    let work = round.work().frames;
+    assert_eq!(work, 2);
+    assert!(!store.fits(3, round.held(&round.work()) + level));
+    round.store(0, &vec![0; level], [0; 2]);
+    // The first one took next to nothing, so another two may be in work.
+    begin(2);
+    assert_eq!(round.work().frames, 2);
+}
