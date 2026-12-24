@@ -43,7 +43,7 @@ fn same_wallpaper_planner() {
                 }
             }
             let together = environment.shared_processes && environment.shared_capability;
-            let processes = parts
+            let processes: Vec<_> = parts
                 .into_iter()
                 .flat_map(|(_, outputs)| {
                     if together && outputs.len() > 1 {
@@ -62,7 +62,7 @@ fn same_wallpaper_planner() {
                     }
                 })
                 .collect();
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -682,7 +682,7 @@ fn no_second_merge_after_a_restart() {
                 outputs: together,
             });
         }
-        TopologyPlan { processes }
+        TopologyPlan::from_iter(processes)
     });
     let mut fixture = Fixture::new();
     let root = fixture.root.clone();

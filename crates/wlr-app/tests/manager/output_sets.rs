@@ -1087,7 +1087,7 @@ fn a_mixed_reset_leaves_the_transaction_to_apply_when_the_plan_changes() {
             calls.set(call + 1);
             // The restore selection keeps both members. Apply's plan, which
             // its commit reuses after accept, moves B to its own process.
-            let processes = if call < 1 {
+            let processes: Vec<_> = if call < 1 {
                 vec![PlannedProcess::Shared {
                     id: "desk".into(),
                     outputs: ["A", "B"].map(String::from).into(),
@@ -1104,7 +1104,7 @@ fn a_mixed_reset_leaves_the_transaction_to_apply_when_the_plan_changes() {
                     },
                 ]
             };
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         });
         let accepted = server.revision + 1;
         let reply = run_accepted(

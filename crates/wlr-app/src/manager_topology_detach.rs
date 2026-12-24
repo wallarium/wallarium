@@ -24,6 +24,7 @@
 use anyhow::{Result, ensure};
 
 use super::super::Server;
+use super::super::group_runtime::output_owners::Owner;
 use super::super::rejection::{Subject, launch_failure_code};
 
 impl Server {
@@ -43,14 +44,22 @@ impl Server {
         // is not what the plan wants any more.
         self.supersede_group_candidate(process)?;
         if self.output_requires_recovery(output) {
-            return self.release_group_member(process, output).map(drop);
+            // Nothing can replace its picture until `recover`: it stays.
+            return Ok(());
         }
         let wanted = self.enabled.contains(output);
         let assignment = self.desired.get(output).cloned();
-        let member = self
-            .live_member(output)
-            .filter(|(id, _)| id == process)
-            .is_some();
+        // The process of the plan may never have run: the output leaves the one
+        // that shows it, unless that one gives it the wanted wallpaper already.
+        let live = self.live_member(output).map(|(id, _)| id).filter(|id| {
+            id == process
+                || !(matches!(self.owners(output).preparing, Some(Owner::Member { .. }))
+                    || assignment
+                        .as_ref()
+                        .is_some_and(|wanted| self.group_member_shows(output, wanted)))
+        });
+        let member = live.is_some();
+        let process = live.as_deref().unwrap_or(process);
         let (Some(assignment), true, true) = (assignment, wanted, member) else {
             // Nothing to show, or no running member to replace: the member
             // (if any) leaves, an owed launch waits for the output.

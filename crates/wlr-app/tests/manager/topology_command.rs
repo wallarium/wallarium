@@ -54,7 +54,7 @@ pub(super) fn desk_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -157,7 +157,7 @@ fn running_recipe_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -275,7 +275,7 @@ fn desk_for_all_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }

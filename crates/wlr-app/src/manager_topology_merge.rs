@@ -177,7 +177,7 @@ impl Server {
     ) -> Desired {
         let groups = self
             .topology_plan(assignments, enabled, settings, answered)
-            .processes
+            .processes()
             .into_iter()
             .filter_map(|process| match process {
                 PlannedProcess::Shared { id, outputs } => Some(GroupEntry {
@@ -216,7 +216,7 @@ impl Server {
                 .enabled
                 .iter()
                 .filter(|name| self.output_requires_recovery(name))
-                .map(|name| (name.clone(), self.home(name)))
+                .map(|name| (name.clone(), self.home_as_planned(name, &self.desired)))
                 .collect(),
         }
     }
@@ -233,7 +233,7 @@ impl Server {
             self.desktop.manager(),
             &answered,
         )
-        .processes
+        .processes()
         .into_iter()
         .filter_map(|process| match process {
             PlannedProcess::Separate { output, reason } => Some((output, reason)),
@@ -269,7 +269,7 @@ impl Server {
         let blocked: BTreeMap<&String, Option<Home>> = enabled
             .iter()
             .filter(|name| !answered.contains(*name) && self.output_requires_recovery(name))
-            .map(|name| (name, self.home(name)))
+            .map(|name| (name, self.home_as_planned(name, assignments)))
             .collect();
         if blocked.is_empty() {
             return self.plan_outputs(assignments, enabled, settings);
@@ -277,30 +277,44 @@ impl Server {
         let mut launchable = enabled.clone();
         loop {
             let mut plan = self.plan_outputs(assignments, &launchable, settings);
-            let empty: Vec<String> = plan
-                .processes
-                .iter()
-                .filter_map(|process| match process {
-                    PlannedProcess::Shared { outputs, .. } => Some(outputs),
-                    PlannedProcess::Separate { .. } => None,
-                })
+            let left_out: Vec<String> = plan
+                .shared()
+                .values()
                 .filter(|outputs| outputs.iter().any(|name| !blocked.contains_key(name)))
                 .flatten()
                 .filter(|name| blocked.get(name) == Some(&None))
                 .cloned()
                 .collect();
-            if empty.is_empty() {
+            if left_out.is_empty() {
                 self.keep_blocked_pictures(&mut plan, assignments, &blocked);
                 return plan;
             }
-            launchable.retain(|name| !empty.contains(name));
+            launchable.retain(|name| !left_out.contains(name));
         }
     }
 
-    fn home(&self, name: &str) -> Option<Home> {
+    /// The process that shows `name`, or prepares it, with the wallpaper that
+    /// `assignments` gives it. One that shows another wallpaper is no reason to
+    /// stay: its id belongs to those who still want what it shows.
+    fn home_as_planned(
+        &self,
+        name: &str,
+        assignments: &BTreeMap<String, Assignment>,
+    ) -> Option<Home> {
         let owners = self.owners(name);
+        let wanted = assignments.get(name)?;
+        let facts = ProjectFacts::with_running(&self.groups);
         match owners.showing.or(owners.preparing)? {
-            Owner::Member { id, .. } => Some(Home::Shared(id.to_owned())),
+            Owner::Member { id, slot, .. } => {
+                let group = match slot {
+                    GroupSlot::Running => self.groups.get(id)?,
+                    GroupSlot::Candidate => self.group_candidates.get(id)?,
+                };
+                let (_, shown) = group.shown_members().find(|(member, _)| *member == name)?;
+                facts
+                    .same_recipe(shown, wanted)
+                    .then(|| Home::Shared(id.to_owned()))
+            }
             Owner::Independent { .. } => Some(Home::Separate(name.to_owned())),
             Owner::Launch => None,
         }
@@ -315,56 +329,47 @@ impl Server {
         assignments: &BTreeMap<String, Assignment>,
         blocked: &BTreeMap<&String, Option<Home>>,
     ) {
-        let running = self.running_recipes();
-        let facts = ProjectFacts::with_running(&self.groups);
         let mut ids = self.free_process_ids(plan);
-        let mut processes = Vec::new();
-        for process in std::mem::take(&mut plan.processes) {
-            let PlannedProcess::Shared { id, outputs } = process else {
-                processes.push(process);
-                continue;
-            };
+        for (id, outputs) in plan.shared().clone() {
             let homes: BTreeSet<&Home> = outputs
                 .iter()
                 .filter_map(|name| blocked.get(name)?.as_ref())
                 .collect();
             if homes.is_empty() || outputs.iter().all(|name| blocked.contains_key(name)) {
-                processes.push(PlannedProcess::Shared { id, outputs });
                 continue;
             }
-            let shows_as_planned = |name: &String| match self.home(name) {
-                Some(Home::Shared(id)) => running
-                    .get(&id)
-                    .zip(assignments.get(name))
-                    .is_none_or(|(shown, wanted)| facts.same_recipe(shown, wanted)),
-                _ => false,
-            };
-            let mut parts: BTreeMap<Option<Home>, Vec<String>> = BTreeMap::new();
-            for name in outputs {
-                let home = match blocked.get(&name) {
-                    Some(home) => home.clone(),
-                    None => self
-                        .home(&name)
-                        .filter(|home| homes.contains(home) && shows_as_planned(&name)),
+            let (stay, rest): (Vec<_>, Vec<_>) = outputs
+                .iter()
+                .map(|name| {
+                    let home = match blocked.get(name) {
+                        Some(home) => home.clone(),
+                        None => self.home_as_planned(name, assignments),
+                    };
+                    (name.clone(), home.filter(|home| homes.contains(home)))
+                })
+                .partition(|(_, home)| home.is_some());
+            // The others first: the id can be that of a home.
+            let rest: Vec<String> = rest.into_iter().map(|(name, _)| name).collect();
+            if rest.len() > 1 {
+                let id = if homes.contains(&Home::Shared(id.clone())) {
+                    ids.next().expect("ids never end")
+                } else {
+                    id
                 };
-                parts.entry(home).or_default().push(name);
+                plan.put(PlannedProcess::Shared { id, outputs: rest });
+            } else {
+                separate(rest).for_each(|process| plan.put(process));
             }
-            let id_taken = parts.contains_key(&Some(Home::Shared(id.clone())));
-            for (home, outputs) in parts {
-                let id = match home {
-                    Some(Home::Shared(home)) => home,
-                    None if outputs.len() > 1 && !id_taken => id.clone(),
-                    None if outputs.len() > 1 => ids.next().expect("ids never end"),
-                    _ => {
-                        processes.extend(separate(outputs));
-                        continue;
-                    }
-                };
-                processes.push(PlannedProcess::Shared { id, outputs });
+            for (name, home) in stay {
+                match home {
+                    Some(Home::Shared(id)) => plan.put(PlannedProcess::Shared {
+                        id,
+                        outputs: vec![name],
+                    }),
+                    _ => separate(vec![name]).for_each(|process| plan.put(process)),
+                }
             }
         }
-        processes.sort_by(|a, b| a.first_output().cmp(b.first_output()));
-        plan.processes = processes;
     }
 
     /// Internal ids that neither the current topology nor `plan` uses.
@@ -376,10 +381,7 @@ impl Server {
             .map(|group| group.id.clone())
             .chain(self.groups.keys().cloned())
             .collect();
-        used.extend(plan.processes.iter().filter_map(|process| match process {
-            PlannedProcess::Shared { id, .. } => Some(id.clone()),
-            PlannedProcess::Separate { .. } => None,
-        }));
+        used.extend(plan.shared().keys().cloned());
         (1_usize..)
             .map(|index| format!("auto-{index}"))
             .filter(move |id| !used.contains(id))
@@ -397,17 +399,14 @@ impl Server {
             pointer: settings.pointer,
             shared_capability: self.can_plan_shared(),
         };
-        let mut previous = self.desired_topology();
+        let mut previous = self.desired_topology().shared().clone();
         let facts = ProjectFacts::with_running(&self.groups).with_pointer_memo(self);
         let mut switching_absent: BTreeSet<&str> = BTreeSet::new();
         if environment.shared_processes && environment.shared_capability {
             // A whole group's new recipe is planned with its waiting members
             // too. Otherwise even two compatible outputs would split as soon
             // as one changed wallpaper while its monitor was unplugged.
-            for process in &previous.processes {
-                let PlannedProcess::Shared { outputs, .. } = process else {
-                    continue;
-                };
+            for outputs in previous.values() {
                 let mut absent = outputs
                     .iter()
                     .filter(|name| self.output_absent(name))
@@ -451,18 +450,10 @@ impl Server {
             self.reserve_absent_members(&mut plan, assignments, enabled, settings);
             return plan;
         }
-        let planned_ids: BTreeSet<String> = previous
-            .processes
-            .iter()
-            .filter_map(|process| match process {
-                PlannedProcess::Shared { id, .. } => Some(id.clone()),
-                PlannedProcess::Separate { .. } => None,
-            })
-            .collect();
         // A plan can replace a process while its members still show. Keep
         // that process eligible for its old recipe until the handoff.
         for (id, group) in &self.groups {
-            if planned_ids.contains(id) || group_retiring(group) {
+            if previous.contains_key(id) || group_retiring(group) {
                 continue;
             }
             let outputs = group
@@ -475,15 +466,12 @@ impl Server {
                     )
                 })
                 .map(|(name, _)| name.to_owned())
-                .collect::<Vec<_>>();
+                .collect::<BTreeSet<_>>();
             if !outputs.is_empty() {
-                previous.processes.push(PlannedProcess::Shared {
-                    id: id.clone(),
-                    outputs,
-                });
+                previous.insert(id.clone(), outputs);
             }
         }
-        let mut plan = plan_topology(&shown, &facts, environment, &refused, Some(&previous));
+        let mut plan = plan_topology(&shown, &facts, environment, &refused, &previous);
         self.reserve_absent_members(&mut plan, assignments, enabled, settings);
         plan
     }
@@ -509,44 +497,33 @@ impl Server {
             if members.is_empty() {
                 continue;
             }
-            let Some(outputs) = plan.processes.iter_mut().find_map(|process| match process {
-                PlannedProcess::Shared {
-                    id: planned,
-                    outputs,
-                } if *planned == id => Some(outputs),
-                _ => None,
-            }) else {
-                plan.processes.push(PlannedProcess::Shared {
-                    id,
-                    outputs: members,
-                });
-                continue;
-            };
+            let mut outputs: Vec<String> = plan
+                .shared()
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
             let seats = GroupLimits::MAX_MEMBERS - members.len();
-            let overflow = if outputs.len() > seats {
+            if outputs.len() > seats {
                 let previous = current.group(&id);
                 outputs
                     .sort_by_key(|name| previous.is_none_or(|group| !group.members.contains(name)));
-                outputs.split_off(seats)
-            } else {
-                Vec::new()
-            };
-            outputs.extend(members);
-            outputs.sort();
-            match overflow.len() {
-                0 => {}
-                1 => plan.processes.extend(separate(overflow)),
-                _ => {
-                    let id = ids.next().expect("ids never end");
-                    plan.processes.push(PlannedProcess::Shared {
-                        id,
+                let overflow = outputs.split_off(seats);
+                if overflow.len() == 1 {
+                    separate(overflow).for_each(|process| plan.put(process));
+                } else {
+                    plan.put(PlannedProcess::Shared {
+                        id: ids.next().expect("ids never end"),
                         outputs: overflow,
                     });
                 }
             }
+            plan.put(PlannedProcess::Shared {
+                id,
+                outputs: members,
+            });
         }
-        plan.processes
-            .sort_by(|a, b| a.first_output().cmp(b.first_output()));
     }
 
     /// The gone outputs (`Connection::Absent`) among the `enabled` ones that
@@ -638,7 +615,7 @@ impl Server {
                     reason: reason.clone(),
                 }),
         );
-        TopologyPlan { processes }
+        processes.into_iter().collect()
     }
 
     /// The topology in effect: the plan the current desired state carries.

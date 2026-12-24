@@ -56,6 +56,8 @@ struct World {
     /// A Shared process that refuses its wallpaper ends before its members
     /// exist: only its receipt says why.
     early_refusals: bool,
+    /// A process that does not answer a request to leave.
+    deaf: Option<u32>,
 }
 
 fn on(assignment: &Assignment, output: &str) -> Assignment {
@@ -118,6 +120,7 @@ impl World {
             launches: 0,
             sick_groups: false,
             early_refusals: false,
+            deaf: None,
         }
     }
 
@@ -211,6 +214,9 @@ impl World {
     /// The terminal receipt of `pid` and its exit. A group root whose outputs
     /// failed cannot call its end clean.
     fn leave(&mut self, pid: u32, request: u64, group: bool, error: Option<&str>) {
+        if self.deaf == Some(pid) {
+            return;
+        }
         let process = self.processes.get_mut(&pid).unwrap();
         if std::mem::replace(&mut process.receipt, true) {
             return;
@@ -1086,6 +1092,179 @@ fn the_neighbours_of_a_blocked_output_share_a_process_without_it() {
         assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
         assert_eq!(group(&mut world, name), group(&mut world, "A"));
     }
+}
+
+/// Every wish of three monitors against every set of blocked ones, from every
+/// way they can show: a process that has to launch has no blocked output, and a
+/// blocked picture that is still wanted stays in its process.
+#[test]
+fn every_plan_goes_around_the_blocked_outputs() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    let third = world.fixture.scene_assignment("third");
+    let wallpapers = [&first, &second, &third];
+    for shown in [[0, 0, 0], [0, 0, 1], [0, 1, 2]] {
+        for (name, wallpaper) in OUTPUTS.iter().zip(shown) {
+            world.assign(wallpapers[wallpaper], &[name]).unwrap();
+        }
+        world.settle("all show");
+        for (name, wallpaper) in OUTPUTS.iter().zip(shown) {
+            let wanted = Some(wallpapers[wallpaper].project.as_path());
+            assert_eq!(world.shows(name), wanted, "{shown:?}: {name}");
+        }
+        for wish in 0..27_usize {
+            let wish = [wish % 3, wish / 3 % 3, wish / 9];
+            for mask in 0..8_usize {
+                let what = format!("shown {shown:?}, wanted {wish:?}, blocked {mask:03b}");
+                check_plan_around(&mut world, &wallpapers, shown, wish, mask, &what);
+            }
+        }
+    }
+}
+
+fn check_plan_around(
+    world: &mut World,
+    wallpapers: &[&Assignment; 3],
+    shown: [usize; 3],
+    wish: [usize; 3],
+    mask: usize,
+    what: &str,
+) {
+    let blocked = |index: usize| mask & (1 << index) != 0;
+    let assignments: std::collections::BTreeMap<String, Assignment> = OUTPUTS
+        .iter()
+        .zip(wish)
+        .map(|(name, wallpaper)| ((*name).to_owned(), on(wallpapers[wallpaper], name)))
+        .collect();
+    let server = world.server();
+    let problem = crate::manager::problem(ProblemCode::CleanupUnconfirmed, "blocked");
+    for (index, name) in OUTPUTS.iter().enumerate() {
+        server
+            .state
+            .outputs
+            .get_mut(*name)
+            .unwrap()
+            .recovery_required = blocked(index).then(|| problem.clone());
+    }
+    let home = OUTPUTS.map(|name| match server.owners(name).showing {
+        Some(crate::manager_runtime::group_runtime::output_owners::Owner::Member {
+            id, ..
+        }) => Some(id.to_owned()),
+        _ => None,
+    });
+    let plan = server.planned(&assignments, &server.enabled);
+    for name in OUTPUTS {
+        server
+            .state
+            .outputs
+            .get_mut(name)
+            .unwrap()
+            .recovery_required = None;
+    }
+    let ids: std::collections::BTreeSet<&String> =
+        plan.groups.iter().map(|group| &group.id).collect();
+    assert_eq!(ids.len(), plan.groups.len(), "{what}: {:?}", plan.groups);
+    for (index, name) in OUTPUTS.iter().enumerate() {
+        let places = plan
+            .groups
+            .iter()
+            .filter(|group| group.members.iter().any(|member| member == name));
+        assert!(places.count() <= 1, "{what}: {:?}", plan.groups);
+        // Still wanted, still shown: a neighbour is no reason to move it.
+        if blocked(index) && wish[index] == shown[index] && home[index].is_some() {
+            let group = plan.group_of(name).unwrap_or_else(|| panic!("{what}"));
+            assert_eq!(
+                Some(&group.id),
+                home[index].as_ref(),
+                "{what}: {:?}",
+                plan.groups
+            );
+        }
+    }
+    for group in &plan.groups {
+        let members: Vec<usize> = OUTPUTS
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| group.members.iter().any(|member| member == *name))
+            .map(|(index, _)| index)
+            .collect();
+        for index in &members {
+            assert_eq!(wish[*index], wish[members[0]], "{what}: {:?}", plan.groups);
+        }
+        let needs = members.iter().filter(|index| blocked(**index)).count();
+        if needs != 0 && needs != members.len() {
+            for index in members {
+                assert!(
+                    wish[index] == shown[index] && home[index].as_ref() == Some(&group.id),
+                    "{what}: {:?}",
+                    plan.groups
+                );
+            }
+        }
+    }
+    // Two healthy outputs with one wallpaper share, blocked ones or not.
+    let healthy: Vec<usize> = (0..3).filter(|index| !blocked(*index)).collect();
+    for pair in healthy.windows(2) {
+        let [one, two] = [OUTPUTS[pair[0]], OUTPUTS[pair[1]]];
+        if wish[pair[0]] == wish[pair[1]] && mask == 0 {
+            assert!(plan.group_of(one).is_some(), "{what}: {:?}", plan.groups);
+            assert_eq!(
+                plan.group_of(one),
+                plan.group_of(two),
+                "{what}: {:?}",
+                plan.groups
+            );
+        }
+    }
+}
+
+/// A, B and C share a process. B and C get a second wallpaper, and C a third one
+/// before their new process shows: B, left alone with the second, shows it.
+#[test]
+fn an_output_left_alone_by_a_change_still_gets_its_wallpaper() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    let third = world.fixture.scene_assignment("third");
+    world.assign(&first, &OUTPUTS).unwrap();
+    world.settle("all show");
+    world.assign(&second, &["B", "C"]).unwrap();
+    world.step();
+    assert!(!world.server().group_candidates.is_empty(), "not over yet");
+    world.assign(&third, &["C"]).unwrap();
+    world.settle("C changed its mind");
+    let shown = [&first, &second, &third].map(|wallpaper| Some(wallpaper.project.as_path()));
+    assert_eq!(OUTPUTS.map(|name| world.shows(name)), shown);
+    assert!(world.server().launches.is_empty());
+}
+
+/// A, B and C share a process. A gets a third wallpaper and, before that shows,
+/// A and B a second one. The process that prepared the third never ends: A
+/// needs `recover`. B shows the second all the same, A and C keep their picture.
+#[test]
+fn a_candidate_that_never_ends_blocks_only_its_own_output() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    let third = world.fixture.scene_assignment("third");
+    world.assign(&first, &OUTPUTS).unwrap();
+    world.settle("all show");
+    world.assign(&third, &["A"]).unwrap();
+    let candidate = world.server().candidates["A"].owned.id();
+    world.deaf = Some(candidate);
+    world.assign(&second, &["A", "B"]).unwrap();
+    world.step();
+    let late = Instant::now() + Duration::from_secs(60);
+    world.server().poll_owned_recovery_at(late).unwrap();
+    world.note_launches();
+    world.settle("A gave up");
+    let server = world.server();
+    assert!(server.output_requires_recovery("A"));
+    assert!(server.recovery_requirement("B").is_none());
+    assert_eq!(world.shows("B"), Some(second.project.as_path()));
+    for name in ["A", "C"] {
+        assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
+    }
+    assert!(world.ends("B").contains(&TransactionPhase::Committed));
+    world.end(candidate, rustix::process::Signal::KILL);
 }
 
 /// Every monitor of a process waits for `recover`: the process stays planned,

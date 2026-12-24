@@ -621,12 +621,10 @@ fn accept_launch_behind_retiring_root(next_id: &str) -> RetiringRootLaunch {
     });
     let id = next_id.to_owned();
     crate::manager_runtime::topology_apply::merge::seam::plan_with(move |assignments, _, _| {
-        TopologyPlan {
-            processes: vec![PlannedProcess::Shared {
-                id: id.clone(),
-                outputs: assignments.keys().cloned().collect(),
-            }],
-        }
+        TopologyPlan::from_iter(vec![PlannedProcess::Shared {
+            id: id.clone(),
+            outputs: assignments.keys().cloned().collect(),
+        }])
     });
     fixture.runtime.base.low_memory();
 
@@ -3010,7 +3008,7 @@ fn planned_audio_replacement_group() -> String {
     use wlr_control::protocol::SeparateReason;
 
     plan_with(|assignments, _, _| {
-        let processes = match (assignments.get("A"), assignments.get("B")) {
+        let processes: Vec<_> = match (assignments.get("A"), assignments.get("B")) {
             (Some(a), Some(b)) if a.project == b.project => vec![PlannedProcess::Shared {
                 id: "desk".into(),
                 outputs: vec!["A".into(), "B".into()],
@@ -3023,7 +3021,7 @@ fn planned_audio_replacement_group() -> String {
                 })
                 .collect(),
         };
-        TopologyPlan { processes }
+        TopologyPlan::from_iter(processes)
     });
     "desk".into()
 }
@@ -4872,7 +4870,7 @@ fn finish_enabling_shared(reject_group: bool) {
 
     plan_with(|assignments, environment, _| {
         let outputs: Vec<_> = assignments.keys().cloned().collect();
-        let processes = if environment.shared_processes && environment.shared_capability {
+        let processes: Vec<_> = if environment.shared_processes && environment.shared_capability {
             vec![PlannedProcess::Shared {
                 id: "desk".into(),
                 outputs,
@@ -4886,7 +4884,7 @@ fn finish_enabling_shared(reject_group: bool) {
                 })
                 .collect()
         };
-        TopologyPlan { processes }
+        TopologyPlan::from_iter(processes)
     });
     // Start without any Shared roots, using the MBB fixture to reap the merge root.
     let (runtime_peer, running_peer) = UnixStream::pair().unwrap();

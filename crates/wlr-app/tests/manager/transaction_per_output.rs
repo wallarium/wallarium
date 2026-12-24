@@ -57,7 +57,7 @@ pub(super) fn desk_planner() {
                 },
             );
         }
-        TopologyPlan { processes }
+        TopologyPlan::from_iter(processes)
     });
 }
 
