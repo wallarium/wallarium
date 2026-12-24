@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/wlr-content", "crates/wlr-cpu", "crates/wlr-render", "crates/wlr-app", "crates/wlr-platform", "crates/wlr-web", "crates/wlr-video", "crates/wlr-video-hwdec", "crates/wlr-audio", "crates/wlr-script", "crates/wlr-script-protocol", "crates/wlr-control", "crates/wlr-config", "crates/wlr-shader-worker", "crates/wlr-host-env", "crates/wlr-gui", "crates/wlr-process"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false

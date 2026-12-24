@@ -120,7 +120,7 @@ manager он не заменяет (второй manager не уводит кл�
 Manager:
 
 ```json
-{"hello":{"protocol":4,"server":"wallarium/0.1.0",
+{"hello":{"protocol":4,"server":"wallarium/0.2.0",
   "capabilities":["status","subscribe","list-outputs","inspect","change","preview-properties"]}}
 ```
 
@@ -986,7 +986,7 @@ Outputs с одинаковыми обоями manager может показыв
 JSON-объекту в строке, без обёртки `event`. От себя команда добавляет только строку о самой службе:
 
 ```json
-{"type":"service","state":"running","server":"wallarium/0.1.0"}
+{"type":"service","state":"running","server":"wallarium/0.2.0"}
 {"type":"service","state":"stopped"}
 {"type":"service","state":"incompatible"}
 ```

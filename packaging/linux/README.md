@@ -1,8 +1,8 @@
 # Linux (x86_64): установка из архива
 
 Готовый архив релиза ставится в домашний каталог без root. Для Arch Linux есть
-пакеты AUR: `wallarium-bin` (тот же архив), `wallarium-git` (сборка из исходников) и
-`wallarium-cef158-bin` (браузер для Web-обоев), рецепты — в [packaging/aur](../aur).
+рецепты (в AUR они не опубликованы): `wallarium-bin` (тот же архив), `wallarium-git` (сборка из исходников) и
+`wallarium-cef158-bin` (браузер для Web-обоев), все — в [packaging/aur](../aur).
 Пакеты deb, rpm и pacman собираются [из того же архива](#пакеты-deb-rpm-и-pacman); пользователи получают их из
 [подписанных репозиториев](../repository) одной командой.
 
@@ -12,9 +12,9 @@
 `wallarium-<версия>-x86_64-linux.tar.zst` и файл `.sha256` рядом с ним:
 
 ```sh
-sha256sum -c wallarium-0.1.0-x86_64-linux.tar.zst.sha256
-tar --zstd -xf wallarium-0.1.0-x86_64-linux.tar.zst
-cd wallarium-0.1.0-x86_64-linux
+sha256sum -c wallarium-0.2.0-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.2.0-x86_64-linux.tar.zst
+cd wallarium-0.2.0-x86_64-linux
 ./install.sh
 ```
 
@@ -100,7 +100,7 @@ glibc 2.39 или новее, python3 (сам установщик), загру�
 
 ```sh
 tools/heavy.sh --exclusive packaging/linux/build-archive.sh
-tools/package.py aur-bin-update --archive dist-out/wallarium-0.1.0-x86_64-linux.tar.zst
+tools/package.py aur-bin-update --archive dist-out/wallarium-0.2.0-x86_64-linux.tar.zst
 ```
 
 `build-archive.sh` собирает бинари в контейнере Ubuntu 24.04 (`build/Containerfile`). Закреплено всё, от
@@ -134,7 +134,7 @@ tools/package.py aur-bin-update --archive dist-out/wallarium-0.1.0-x86_64-linux.
 
 ```sh
 tools/heavy.sh --exclusive packaging/linux/build-archive.sh
-tools/heavy.sh packaging/linux/build-packages.sh --archive dist-out/wallarium-0.1.0-x86_64-linux.tar.zst
+tools/heavy.sh packaging/linux/build-packages.sh --archive dist-out/wallarium-0.2.0-x86_64-linux.tar.zst
 ```
 
 Порядок релиза: архив, затем пакеты с CEF (без `--no-cef`), публикация архива и только потом

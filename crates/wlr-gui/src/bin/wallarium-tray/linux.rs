@@ -67,7 +67,7 @@ const USAGE: &str = "\
 usage: wallarium-tray [--socket PATH] [--wait-for-host SECONDS]
 
 Shows a tray icon for the live wallpapers. Needs a panel with a
-StatusNotifierItem host (KDE, waybar, DankMaterialShell, GNOME with the
+StatusNotifierItem host (KDE, waybar, Dux Modular Shell, GNOME with the
 \"AppIndicator and KStatusNotifierItem Support\" extension, …).
 
   --socket PATH            manager control socket (default: $WLR_CONTROL_SOCKET,

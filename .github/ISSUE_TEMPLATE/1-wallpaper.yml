@@ -59,7 +59,7 @@ body:
     attributes:
       label: Wallarium version
       description: "Picker: Settings, About. Or the release folder in `readlink -f \"$(command -v wallarium)\"`."
-      placeholder: 0.0.1
+      placeholder: 0.2.0
     validations:
       required: true
   - type: input
@@ -78,6 +78,7 @@ body:
         - Hyprland
         - Sway
         - KDE Plasma
+        - GNOME
         - Other (write it below)
     validations:
       required: true

@@ -1,285 +1,238 @@
 # Wallarium
 
-English | [Русский](README.ru.md)
+English · [Русский](README.ru.md) · **[Install](#quick-start)** · [Why Wallarium](#why-wallarium) · [Troubleshooting](docs/user/troubleshooting.md)
 
-**Your Wallpaper Engine library, live on the Linux desktop: scenes, videos and web wallpapers on GNOME, KDE Plasma, Hyprland, Sway and niri, at a fraction of the CPU and memory.**
+**Live wallpapers for Linux from your Wallpaper Engine library on Steam.**
 
 <p align="center">
-  <img src="docs/images/hero.webp" alt="Two Wallpaper Engine scenes rendered by Wallarium: a snowy cabin by a pond, then waves rolling under a purple sunset" width="960">
+  <img src="docs/images/hero.webp" alt="Wallarium on a desktop: the tray menu opens the library, a click changes the wallpaper from a snowy cabin to a purple sea, the colours of the shell follow, then comes a foggy forest with its own clock switched on, and the cabin again" width="960">
 </p>
 <p align="center"><sub>
-Rendered by Wallarium: <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2282120494">Winter Comfy</a> and <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255">Purple Ocean</a>, Steam Workshop wallpapers by their authors.
+<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2282120494">Winter Comfy</a>, <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255">Purple Ocean</a> and <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2142532648">Foggy Forest</a> from the Steam Workshop, chosen in Wallarium. The shell is Dux Modular Shell, and a plugin makes its colours follow the wallpaper.
 </sub></p>
 
-Wallarium is a live-wallpaper engine written in Rust on top of wgpu (Vulkan). It plays the
-wallpapers you already own in [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/)
-on Steam, straight from your Steam library, and comes with a picker window and a tray icon.
+Wallarium plays scene, video and web wallpapers from [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/).
+You pick them in the app window, and each monitor can have its own. Wallpaper Engine itself does not need to run.
+Wallarium is free and open source.
 
-- **Light on resources.** A 4K H.264 video across two monitors costs **8.5 % of one CPU core and
-  108 MiB**, against 64 % and about 500 MiB for linux-wallpaperengine on the same machine. Scenes use
-  about **half the CPU of Waywallen**. See [Performance](#performance), including where Wallarium loses.
-- **Your desktop, your distribution.** One engine for GNOME, KDE Plasma, Hyprland, Sway, niri and more, with
-  ready-made packages for Ubuntu, Debian and Fedora and an archive that also runs on Arch. See
-  [Supported systems](#supported-systems).
-- **A real picker.** Browse your Workshop subscriptions with animated previews, search, filters and
-  compatibility badges. Pick monitors on a map that follows your real layout, tweak the wallpaper's
-  own properties and presets, and set its sound.
-- **Tray icon.** Pause, resume, stop and start everything without opening a window.
-- **Out of your way.** Wallpapers pause on their own under fullscreen windows, when the screen is
-  locked and when you are idle. Covered monitors drop to 15 frames/s. On battery you choose: keep
-  going, slow down or pause.
-- **Sandboxed web wallpapers.** Web wallpapers run in an isolated Chromium (CEF) with no network
-  by default and no access to your files. Shaders and scripts from scenes are compiled and run in
-  separate sandboxed processes.
+**Is it for you?**
 
-> Wallarium 0.1.0 is an early public release. It runs every day on its developer's desktop, but
-> expect rough edges: see [Known limitations](#known-limitations).
-
-## Supported systems
-
-| | |
-|---|---|
-| ![Wallarium on Ubuntu 26.04 with GNOME 50, desktop icons on top of the wallpaper](docs/images/desktop-gnome.jpg) | ![Wallarium on Fedora 44 with KDE Plasma 6.8, desktop icons and panel on top of the wallpaper](docs/images/desktop-kde.jpg) |
-| Ubuntu 26.04, GNOME 50, [Abstract Landscape](https://steamcommunity.com/sharedfiles/filedetails/?id=1888636115) | Fedora 44, KDE Plasma 6.8, [Purple Ocean](https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255) |
-
-**Desktops**
-
-| Desktop | Status | Checked on |
-|---|---|---|
-| **niri** | Supported | Real hardware, every day |
-| **GNOME 49, 50, 51** (Wayland) | Supported through the bundled [GNOME Shell extension](docs/user/install.md#gnome) | GNOME 50 on Ubuntu 26.04 in a virtual machine; the extension also passes an automated check with two monitors on 49, 50 and 51 |
-| **KDE Plasma 6** (Wayland) | Supported; desktop icons stay visible with the bundled [Wallarium wallpaper type](docs/user/install.md#start-with-your-session) | Plasma 6.8 on Fedora 44 in a virtual machine |
-| **Hyprland** | Supported | Hyprland 0.57 in a virtual machine |
-| **Sway** | Supported | Sway 1.12 in a virtual machine |
-| **labwc** and other wlroots compositors | Supported; covered windows are not detected, only fullscreen ones | labwc 0.20 in a virtual machine |
-| Cinnamon, MATE, XFCE (X11) | Experimental | Simulated window managers only |
-| macOS | Coming soon | The first build runs on a real Mac; the picker and process handling are still being finished |
-| Windows | Not supported | |
-
-GNOME shows its own background in the overview and on the lock screen. While desktop icons are shown on
-GNOME, or the Wallarium wallpaper type is chosen on Plasma, the wallpaper does not react to the mouse.
-
-**Distributions** (x86-64)
-
-| Distribution | How to install | Notes |
-|---|---|---|
-| **Ubuntu 26.04** | [One command](#quick-start) | |
-| **Ubuntu 24.04** | [One command](#quick-start) | Its GNOME 46 is too old for the extension; use another desktop |
-| **Debian 13** | [One command](#quick-start) | Its GNOME 48 is too old for the extension; use another desktop |
-| **Fedora 44** | [One command](#quick-start) | HEVC video needs FFmpeg from RPM Fusion |
-| **Arch, CachyOS, EndeavourOS, Manjaro** | [One command](#quick-start) | Checked on Arch |
-| Others with glibc 2.39 or newer and systemd | [One command](#quick-start), installs into the home directory | Not tested |
-
-**Graphics:** NVIDIA (the developer's daily machine) and Intel (Arc: 71 of 73 Workshop scenes drew, hardware
-video decoding works) are checked on real hardware. AMD should work through Mesa and has not been tested.
-
-If you run Wallarium on something marked "virtual machine" or "not tested",
-[tell us how it went](https://github.com/wallarium/wallarium/discussions), good or bad.
-
-## Gallery
-
-All frames below were rendered by Wallarium at 1920×1080 (`wallarium capture`). The wallpapers
-belong to their authors; click a name to open its Steam Workshop page.
-
-| | |
-|---|---|
-| ![Abstract Landscape](docs/images/abstract-landscape.jpg) | ![Winter Comfy](docs/images/winter-comfy.jpg) |
-| [Abstract Landscape](https://steamcommunity.com/sharedfiles/filedetails/?id=1888636115) | [Winter Comfy](https://steamcommunity.com/sharedfiles/filedetails/?id=2282120494) |
-| ![Foggy Forest](docs/images/foggy-forest.jpg) | ![Loneliness](docs/images/loneliness.jpg) |
-| [Foggy Forest](https://steamcommunity.com/sharedfiles/filedetails/?id=2142532648) | [Loneliness](https://steamcommunity.com/sharedfiles/filedetails/?id=2275426628) |
-
-<p align="center"><img src="docs/images/picker.webp" alt="The Wallarium picker: Workshop catalog, preview and monitor map" width="960"></p>
-<p align="center"><sub>The picker: your Workshop library, a preview with the wallpaper's properties, and a map of your monitors.</sub></p>
+- **Desktop:** niri, GNOME 49–51, KDE Plasma 6, Hyprland or Sway. The GNOME in Ubuntu 24.04 and Debian 13 is too old. [Full list](#requirements)
+- **System:** Ubuntu 24.04, Debian 13, Fedora 44, Arch, their newer releases and derivatives; x86-64.
+- **Steam:** Wallpaper Engine in your library and a few wallpapers from the Workshop. Steam downloads them on Linux too.
+- **Wallpapers:** scenes, videos and web wallpapers. Most scenes and videos work; web wallpapers have no internet access.
+  Application wallpapers for Windows do not run.
 
 ## Quick start
 
-You need Wallpaper Engine in your Steam library (it is a Windows app, but Steam downloads it and your
-Workshop subscriptions on Linux too) and one of the [supported desktops](#supported-systems).
+**First,** install Wallpaper Engine in Steam on this computer and subscribe to a few wallpapers in the Workshop.
+[If Steam does not offer to install it](docs/user/install.md#before-you-start)
+
+**1. Install Wallarium.** Open a terminal in your graphical session and run this without `sudo`:
 
 ```sh
 curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
 ```
 
-On Ubuntu, Debian, Fedora, Arch and systems based on them this adds the signed Wallarium repository and
-installs the packages, so **new versions arrive with the updates of your system**. On other distributions,
-or without root, it installs the release archive into your home directory; the same command updates it. The
-script first shows what it is going to do, and asks whether you want web wallpapers (a browser runtime,
-120 MB more to download).
+The script shows what it is going to do and asks for confirmation. On Ubuntu, Debian, Fedora and Arch, Wallarium is then updated together
+with the system. On Arch, the installation also runs a full system upgrade.
+If you have no `curl`, as on a fresh Ubuntu or Debian: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`
 
-Without `curl`, as on a fresh Debian: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`.
-The repository is signed with the key `not created yet`<!-- key fingerprint -->; the script shows the same
+**GNOME only:** log out and back in, then run `gnome-extensions enable wallarium@wallarium.github.io`.
+
+**2. Pick a wallpaper.** Open **Wallarium** from the application menu. It finds your Steam library by itself. Pick a monitor and one of the suggested
+wallpapers, then press **Set on …**. The rest of your wallpapers are in the library: select one and press **Apply**.
+
+**3. Add it to autostart.** To get your wallpapers after every login, add `wallarium-session start` to the autostart of your desktop:
+[how to do it on each one](docs/user/install.md#start-with-your-session).
+
+> **Upgrading from 0.1.0?** Run the command from step 1 once, log out and back in, then pick your wallpapers and settings again.
+> Later updates keep them.
+
+<details>
+<summary><b>Other systems, web wallpapers, the signing key, installing by hand</b></summary>
+
+- **Ubuntu, Debian, Fedora, Arch and derivatives:** packages are installed from the signed Wallarium repository.
+- **Other distributions, or no root:** Wallarium is installed into your home directory. To update, run the command again; if you chose the home directory yourself, replace the final `sh` with `sh -s -- --home`.
+- **Web wallpapers** need a browser: 120 MB more to download, or 340 MB when installing into the home directory. The script asks whether to install it.
+
+The repository is signed with the key `0B34559EB8D7CA80FD55A4DC1A26E9D96E18C945`<!-- key fingerprint -->; the script shows the same
 fingerprint before it adds the key.
-To read the script first, or to install the files by hand, see
-[the installation guide](docs/user/install.md#one-command).
 
-**Then:**
+To read the script first, or to install Wallarium without it, see the [installation guide](docs/user/install.md#one-command).
 
-1. Installed from your desktop session, the wallpaper service is running already; otherwise start it there:
-   `wallarium-session start`. On GNOME, first log out and in, then
-   [switch on the extension](docs/user/install.md#gnome).
-2. Open **Wallarium** from your application menu (or run `wallarium-picker`). A short setup
-   wizard finds your Steam library and the Wallpaper Engine assets, and offers a few wallpapers
-   that are known to work.
-3. Pick a wallpaper, pick a monitor, press **Apply**.
-4. Make it start with your session: see [Autostart](docs/user/install.md#start-with-your-session).
+</details>
 
-Full instructions, including the optional web-wallpaper runtime and uninstalling:
-[docs/user/install.md](docs/user/install.md).
+## What you get
+
+<p align="center"><img src="docs/images/picker.webp" alt="The Wallarium window: a grid of wallpapers, a large preview and a map of two monitors" width="960"></p>
+
+- **Your whole library in one window:** search, filters, previews. You can close the window; the wallpapers keep running.
+- **A separate wallpaper for each monitor,** or one for all of them.
+- **Settings for each wallpaper:** colours, speed, sound and anything else its author made adjustable.
+- **A tray icon:** pause the wallpapers or turn them off. **Quit** closes Wallarium completely; the next start restores everything.
+- **All settings in one file.** You can read it, edit it and [copy it to another computer](docs/user/configuration.md#the-settings-file).
+
+| | |
+|---|---|
+| ![Ubuntu with GNOME: a colourful abstract landscape behind the dock and a desktop icon](docs/images/desktop-gnome.jpg) | ![Fedora with KDE Plasma: a purple ocean behind the panel and desktop icons](docs/images/desktop-kde.jpg) |
+| GNOME on Ubuntu, [Abstract Landscape](https://steamcommunity.com/sharedfiles/filedetails/?id=1888636115) | KDE Plasma on Fedora, [Purple Ocean](https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255) |
+| ![Fog over a green, wooded hillside](docs/images/foggy-forest.jpg) | ![A small lit cabin in the snow at night](docs/images/loneliness.jpg) |
+| [Foggy Forest](https://steamcommunity.com/sharedfiles/filedetails/?id=2142532648) | [Loneliness](https://steamcommunity.com/sharedfiles/filedetails/?id=2275426628) |
+
+## Why Wallarium
+
+Wallarium is for people who want live wallpapers on Linux without a long setup. It installs with one command, a wallpaper is applied in one click, and after that it just works. It starts
+quickly and puts little load on the system, and if a new wallpaper fails to start, the previous one stays on screen.
+
+- **Fast and light.** An ordinary scene is on screen in ~300 ms and uses 3–4 % of one CPU core.
+- **Everything in one app.** Scenes, videos and web wallpapers share one window and one tray icon. One line in the autostart, and your wallpapers start at
+  every login.
+- **If a wallpaper fails to start, the previous one stays,** and the window shows the reason. Wallpapers will not keep you from logging in either: if the desktop crashes twice within a
+  minute of wallpapers starting (up to four times on Linux kernels older than 6.15), they do not start automatically at the next login.
+- **Web wallpapers have no access to your files.** They run in an isolated browser with no access to files or the internet. Executables shipped inside
+  wallpapers are never run.
+- **Updated together with your system,** like the rest of your packages.
+
+### Why it is fast, light and reliable
+
+- **A static wallpaper puts almost no load on the system.** Wallarium sends a frame to the screen only when the picture has changed. The web clock black_clock, for example, produces 39
+  different frames a second in both Wallarium and Waywallen; Waywallen sends 50 frames for that, Wallarium 39.
+- **Pause under games, and battery saving.** Under a fullscreen window the wallpaper on that monitor is paused, and under windows that cover it the FPS is lowered. It is also paused on the lock screen and when you are
+  idle, and on battery if you turn that on. [The rules and support on each desktop](docs/user/configuration.md#power-rules)
+- **Video puts almost no load on the CPU.** H.264, HEVC and AV1 are decoded on the GPU when it supports them, and the frames stay in video memory. Our 4K test video used 2 % of one core.
+- **A repeat start is faster.** Compiled shaders and textures are cached on disk; the cache is at most 640 MiB. From the cache an ordinary scene opens in ~300 ms instead of ~500.
+- **Fast switching to recent wallpapers.** The last eight wallpapers stay loaded and paused for up to ten minutes, which is handy if each workspace has its own. Together they take at most a quarter
+  of your RAM. [Which wallpapers stay loaded](docs/user/configuration.md#recent-wallpapers)
+- **One wallpaper on several monitors, without doing the work twice.** Animation, particles, effects and scripts are computed once, and the final frame is put together for each monitor
+  separately, at its own resolution and refresh rate. It is not a stretched copy: the picture is as sharp on a 4K monitor as on a Full HD one, as far as the wallpaper itself allows. A video is decoded
+  once, and identical web wallpapers share one browser. The wallpaper settings on the monitors have to match; scenes that react to the mouse are computed for each monitor.
+- **A crash in one wallpaper does not affect the others.** Different wallpapers run in separate processes: the others keep running, and the crashed one is restarted.
+
+### Five ordinary wallpapers in three players
+
+We took five ordinary wallpapers of every type Wallarium supports: two scenes, a 4K video and two web pages. We ran them in Wallarium and in two other
+Linux programs for Wallpaper Engine wallpapers, [Waywallen](https://github.com/waywallen/waywallen) and
+[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine).
+
+![The same five wallpapers in Wallarium, Waywallen and linux-wallpaperengine](docs/images/comparison.jpg)
+
+Lower is better in every row.
+
+| | Wallarium | Waywallen | linux-wallpaperengine |
+|---|---:|---:|---:|
+| **Start time, s** | | | |
+| Abstract Landscape, scene | **0.3** | 2.7 | 0.5 ¹ |
+| Knight, scene | **0.3** | 2.7 | 0.5 ¹ |
+| Animated Forest Snow, 4K video | **0.7** | 2.6 | 0.8 |
+| black_clock, web page | 0.8 | 3.1 | **0.7** |
+| Hexagon New, web page | **2.1** | 4.6 | black screen |
+| **CPU load, % of one core** | | | |
+| Abstract Landscape | **4** | 17 | 29 ¹ |
+| Knight | **3** | 18 | 24 ¹ |
+| Animated Forest Snow | **2** | 3 | 23 |
+| black_clock | **19** | 22 | 50 |
+| Hexagon New | 123 | 124 | black screen |
+| **Memory use, MiB** | | | |
+| Abstract Landscape | **142** | 275 | 233 ¹ |
+| Knight | **146** | 294 | 228 ¹ |
+| Animated Forest Snow | **235** | 309 | 431 |
+| black_clock | **594** | 703 | 736 |
+| Hexagon New | **593** | 691 | black screen |
+
+¹ Rendered incorrectly: Abstract Landscape does not change its colours, and the clock in Knight is unreadable. Part of the work is not done, so the numbers are too low.
+
+### A heavy scene: DOOM Visualizer
+
+[DOOM Visualizer](https://steamcommunity.com/sharedfiles/filedetails/?id=1427088854) is a Workshop scene based on the game DOOM. Its letters and the fire around them react
+to the music playing on the computer; with loud music the fire is thousands of sparks, each moving independently. Only one other scene in our library is as heavy, so this one shows where each program
+hits its limit.
+
+We ran it in silence and with two tracks from the game, Bfg Division and Rip & Tear: the music determines how much has to be drawn. Hence the three columns.
+
+![DOOM Visualizer in silence and under two songs. The four rows are those of the table below](docs/images/doom.jpg)
+
+FPS: average and, in brackets, the worst second. Higher is smoother; the limit is 60.
+
+| | Silence | Bfg Division | Rip & Tear |
+|---|---:|---:|---:|
+| **Wallarium 0.2.0** | **60** (60) | **56–57** (49) | **55** (52) |
+| Waywallen 0.7.2 | 17 (17) | 16 (16) | 16 (16) |
+| linux-wallpaperengine a0ddce5: no fire or sparks ² | 59 (60) | 59 (60) | 59 (59) |
+| linux-wallpaperengine a0ddce5, earlier particle shader ² | 5 (5) | 5 (5) | 5 (5) |
+
+- **The cost.** With Bfg Division, Wallarium delivered 3.5 times as many frames as Waywallen, but with 2.3 times the CPU load and 1.8 times the memory use, and the graphics
+  card drew 71–74 W instead of 23 W.
+- **What it should look like.** In Wallpaper Engine 2.7.3, which we recorded for comparison, the fire goes out in silence and flares up with the music. Wallarium does the same, but with
+  Rip & Tear there is less fire than in the original. In Waywallen the fire burns in silence too.
+
+² The Wallpaper Engine update of 24 December 2026 shipped a new particle shader that this version does not support. With the earlier shader the fire is drawn, but it does not react to the music.
+
+### Where the others are better
+
+Waywallen can also take wallpapers from sources other than Steam. linux-wallpaperengine is a single program with no background service.
+
+<sub>One 2560×1440 monitor, niri, RTX 4070 SUPER, 60 FPS limit, repeat start with a warm cache; versions as in the DOOM table. DOOM: all measurements on 24 December 2026.
+The five wallpapers: Wallarium on 24 December, the others on the 23rd, on the same computer. [All results and the method](docs/user/benchmarks.md)</sub>
+
+## The colours of your wallpaper, in Dux Modular Shell (DMS)
+
+The [DMS plugin](https://github.com/wallarium/wallarium-dms) recolours the shell and your applications to match the current wallpaper. It also adds a
+**Live wallpapers** tab to the dash and an icon for the bar, so you can change the wallpaper without opening Wallarium.
+
+| | |
+|---|---|
+| ![The Live wallpapers tab with a blue wallpaper and a blue shell](docs/images/dms-blue.webp) | ![The same tab with an orange wallpaper and an orange shell](docs/images/dms-orange.webp) |
+
+You need DMS 2.1 or newer; before version 2 it was called DankMaterialShell. For the colours to work, install `matugen`; the **Wallarium** theme appears in the DMS settings after the first live wallpaper, and you select it there.
+On other desktops, [a short script](docs/user/command-line.md#follow-the-wallpaper) does the same.
 
 ## Requirements
 
-- **Linux on x86-64** with **glibc 2.39 or newer** and a Vulkan driver (Mesa for Intel and AMD, or the
-  NVIDIA driver).
-- A [supported desktop](#supported-systems): a Wayland compositor with layer-shell, or GNOME 49 or newer
-  with the bundled extension.
-- **systemd** user session (the engine runs as a user service).
-- **FFmpeg** (`ffmpeg`, `ffprobe`) for video wallpapers and scene sound; hardware
-  video decoding works with FFmpeg 6 to 9;
-  **PulseAudio** or **PipeWire** (with its PulseAudio server) for sound.
-- **bubblewrap** for the sandbox of web wallpapers.
-- **Wallpaper Engine on Steam.** Wallarium reads your Workshop subscriptions and the shared
-  `assets` folder of Wallpaper Engine; many scenes need it.
-- Web wallpapers additionally need the **CEF 158** browser runtime and a distribution with merged
-  `/usr` (Arch, Fedora, Debian 12+, Ubuntu and most current distributions). On Ubuntu 24.04 and 26.04
-  an installation from the archive starts them only after you
-  [add an AppArmor profile](docs/user/install.md#web-wallpapers-on-ubuntu); the deb package brings its own.
-- The tray icon needs a panel that shows StatusNotifierItem icons (Waybar, KDE, DankMaterialShell
-  and similar).
+| Desktop | Support | Tested on |
+|---|---|---|
+| **niri** | Yes | A real computer, daily |
+| **KDE Plasma 6** | Yes. Desktop icons are [turned on with one button](docs/user/install.md#kde-plasma) | Plasma 6.8 in a virtual machine |
+| **GNOME 49, 50, 51** | Yes, through [the extension](docs/user/install.md#gnome) that is installed with Wallarium | GNOME 50 in a virtual machine; the extension alone on all three versions |
+| **Hyprland, Sway** | Yes | Hyprland 0.57 and Sway 1.12 in virtual machines |
+| **labwc** and other wlroots desktops | Yes, but only fullscreen windows pause the wallpaper; under ordinary windows the FPS is not lowered | labwc 0.20 in a virtual machine |
+| Cinnamon, MATE, XFCE (X11) | Experimental | Simulated window managers only |
 
-## What works
+- **The GNOME in Ubuntu 24.04 and Debian 13** is too old. Use another desktop there.
+- **Graphics card:** a Vulkan driver is required. Tested on NVIDIA and Intel Arc. AMD should work but has not been tested.
+- **Other distributions:** glibc 2.39 or newer and systemd are required. Not tested.
+- **macOS** is in development; there is no release. Windows is not supported.
 
-| Wallpaper type | Status |
-|---|---|
-| **Scene** | Supported. Images, effects and authored shaders, particles, text, puppet animation, lighting, camera parallax, sound and audio-reactive effects, user properties and presets, SceneScript. Particles include trails, ropes and cursor-reactive effects (particles pulled towards or pushed away from the mouse). Not every scene works yet: unsupported features are refused with a clear reason instead of drawing garbage. Full list: [supported features](docs/user/features.md). |
-| **Video** | Supported. Hardware decoding through VA-API or Vulkan Video with a CPU fallback, looping, sound. HDR and high-bit-depth video are limited. |
-| **Web** | **Experimental.** HTML, CSS, JavaScript, Canvas and part of WebGL in a sandboxed browser, with properties, audio visualizers and mouse input. Slower than the other two types (see [Performance](#performance)). |
-| **Application** | **Not supported.** Wallarium never runs executables shipped inside wallpapers. Unity WebGL builds are treated as Web wallpapers. |
-
-The picker marks application wallpapers and presets without their base wallpaper as **Not supported**.
-When the engine finds an unsupported feature while checking a scene, the picker marks it the same
-way, shows why and disables **Apply**. If you press **Apply** before the check finishes and the
-engine refuses the scene, the previous wallpaper stays in place and the picker shows the reason.
-In the latest check of the developer's own library, 71 of 73 scenes loaded and drew. See
-[supported features](docs/user/features.md) and [compatibility](docs/user/compatibility.md).
-
-Desktops, distributions and graphics cards: [Supported systems](#supported-systems).
-
-## Performance
-
-![The same five wallpapers in three players](docs/images/comparison.jpg)
-
-Measured on 2026-12-23 with Wallarium 0.1.0 against the newest [Waywallen](https://github.com/waywallen/waywallen) (0.7.2, Wallpaper
-Engine plugin 0.4.3) and [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (git a0ddce5):
-two scenes, one 4K video and two web pages, limited to 60 fps, on an RTX 4070 SUPER with a 180 Hz monitor. The
-other two were measured in the morning, the final Wallarium build in the evening.
-
-**Wallarium is ahead of Waywallen in start time and memory on all five wallpapers**, and level with it on much of
-the rest. linux-wallpaperengine opens black_clock faster, but costs more on nearly everything else.
-
-| One monitor, warm caches | Wallarium | Waywallen | linux-wallpaperengine |
-|---|---:|---:|---:|
-| First picture: scenes / video, s | **0.3 / 0.7** | 2.7 / 2.6 | 0.5 / 0.8 |
-| First picture: black_clock / Hexagon New, s | 0.8 / **2.3** | 3.1 / 4.6 | **0.7** / black screen |
-| Memory: scenes / video, MiB | **140–144 / 235** | 274–294 / 309 | 227–233 / 430 |
-| Memory: black_clock / Hexagon New, MiB | **628 / 619** | 703 / 691 | 735 / black screen |
-| CPU: scenes / video, % of a core | **3–4 / 2** | 17–18 / 3 | 24–29 / 23 |
-
-**Level**
-
-- **Power for video:** +1.3 W over idle against +1.9 W in Waywallen; the gap is smaller than the spread of idle itself.
-- **Hexagon New against Waywallen:** power (+46 and +47 W), CPU (123 and 124 % of a core), frames (30 a second in both)
-  and energy per frame.
-- **black_clock against Waywallen:** 39 different frames a second in both; Waywallen sends 50 a second and Wallarium 40,
-  because it sends one only when the page changes. Power is level too: +7 and +10 W, with
-  overlapping ranges.
-- **Power for Abstract Landscape** against linux-wallpaperengine: +7 W each. Waywallen adds 9 W; on the Knight scene
-  Wallarium adds 2 W and the other two 6–7 W.
-
-**Behind**
-
-- **black_clock appears later** than in linux-wallpaperengine: 0.8 s against 0.7 s (0.84 against 0.70–0.75).
-- **Without the 60 fps limit** Waywallen sends more frames of black_clock: 162 a second against 113–114.
-- **niri works slightly harder** with Wallarium than with Waywallen on Abstract Landscape: 4.2 % of a core against 3.5–3.9 %
-  (measured in the morning with build 605db64, see the method).
-
-**linux-wallpaperengine draws both scenes incorrectly**, so its numbers there are for less work:
-
-- **Abstract Landscape** keeps one colour. The scene is made to cycle through all of them, which changes the whole picture all the
-  time; in linux-wallpaperengine only a few highlights and specks of dust move, about 1 % of the pixels.
-- **Knight** has no readable clock: it is drawn tiny at the bottom, lost among the flowers, instead of at the top.
-- **Hexagon New** is a black screen.
-
-Even so, on a real monitor Wallarium runs these scenes with less than two thirds of its memory, about an eighth of its CPU load and no
-more power. linux-wallpaperengine also redraws the 30 fps video 60 times a second, which is extra work. The video in all three
-matches the file.
-
-**Two monitors** were tested on virtual outputs only: no real second screen was driven, so take those numbers as a guide.
-They are from an earlier build of the same day (605db64). Scenes added the least power in Wallarium there too; Hexagon New ran at 29 and
-30 fps in Wallarium and Waywallen, and at 27 and 30 next to a scene on the other monitor, with overlapping ranges.
-
-All numbers and the method: [docs/user/benchmarks.md](docs/user/benchmarks.md).
-
-## Comparison
-
-- **[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine)** is the pioneer and the reference Wallarium
-  learned the formats from: one command-line program that also runs on X11. It opens black_clock fastest and has no window,
-  tray or service of its own.
-- **[Waywallen](https://github.com/waywallen/waywallen)** is a wallpaper manager with its own window and sources beyond Steam;
-  Wallpaper Engine support is a plugin.
-  Two differences we came across in version 0.7.2: the sparks along the sword in
-  [this scene](https://steamcommunity.com/sharedfiles/filedetails/?id=946001349) do not appear (nor do they in
-  linux-wallpaperengine); and in niri, with the `place-within-backdrop` rule that keeps the wallpaper visible in the
-  overview, the wallpaper does not get the mouse. Wallarium draws the sparks and gets the mouse with that rule too.
-- **Wallarium** starts sooner than Waywallen and takes less memory than both, and comes with a picker, a tray, a service that
-  restores your wallpapers, and power policies.
+Tried it on something else? [Tell us how it went](https://github.com/wallarium/wallarium/discussions).
 
 ## Known limitations
 
-- **Web wallpapers are experimental.** Pages with heavy canvas or WebGL effects can be very slow.
-  Identical web wallpapers on several monitors share one browser, so on monitors of the same size
-  and scale the cursor and hover effects over one monitor also appear on the other; switching the
-  shared process off gives each monitor its own browser at the cost of more CPU and memory.
-- **Not every scene works.** Some particle operators and shader features, 3D-tilted layers and 3D models
-  are still missing; a video inside a scene plays without its sound.
-  If the engine detects an unsupported feature during the scene load check, the picker marks the
-  scene as **Not supported** and shows the reason before you apply it; a scene with puppet physics
-  is marked **Partially supported** and names what is not played. See
-  [supported features](docs/user/features.md).
-- **Application wallpapers** (executables) are not supported and will not be.
-- **GNOME needs an extension.** It comes with Wallarium and needs GNOME 49 or newer. GNOME, KDE
-  Plasma, Hyprland, Sway and labwc were tested in a virtual machine only; niri is the only desktop
-  tested every day.
-- **Upgrades start clean.** A new version does not carry over the previous version's saved state if
-  its format changed: the old file is kept aside as `*.old-v<N>` and you pick your wallpapers again.
-- **Rare service crashes on shutdown or resume** are known and under investigation; the service
-  restarts itself after a crash.
-- **x86-64 Linux only** for now. macOS support is coming soon (see [supported systems](#supported-systems)); Windows is not supported.
-
-More symptoms and fixes: [docs/user/troubleshooting.md](docs/user/troubleshooting.md).
+- **Not every scene works.** 3D models, layers tilted in 3D and some particle effects are not supported. Such scenes are marked in the window, with the reason.
+  [What is supported](docs/user/features.md)
+- **Web wallpapers have no internet access,** so weather and news do not load in them. WebM, MP3, and MP4 with VP9 or AV1 are played; most MP4 files use H.264 or AAC, which
+  the browser does not have. Video wallpapers are not affected. Pages with heavy 3D graphics run below 60 FPS. Data that a page has saved is
+  lost when you change the wallpaper or log out. [All limitations](docs/user/features.md#web-wallpapers)
+- **Wallpapers do not react to the mouse** on GNOME while desktop icons are shown, and on Plasma while icons are turned on above the wallpaper.
+- **The service occasionally crashes on shutdown or on resume from sleep.** We are still looking for the cause. The service restarts by itself.
 
 ## Documentation
 
-- [Installation](docs/user/install.md): one command, packages, release archive, web runtime, autostart, updates, uninstall.
-- [Usage](docs/user/usage.md): the picker, the tray and the command line.
-- [The control socket](docs/user/control-socket.md): for programs that follow or control the wallpaper.
-- [Configuration](docs/user/configuration.md): frame rate, power policies, sound, where files live.
-- [Supported features](docs/user/features.md): a checklist of the scene, video and web features.
-- [Compatibility](docs/user/compatibility.md): what plays and what does not.
-- [Troubleshooting](docs/user/troubleshooting.md): logs and common problems.
-- [Benchmarks](docs/user/benchmarks.md): all measurements against other players and the method.
+| I want to… | |
+|---|---|
+| install, update or remove Wallarium | [Installation](docs/user/install.md) |
+| see what the window and the tray can do | [Using Wallarium](docs/user/usage.md) |
+| set up power saving and FPS, edit the settings file | [Configuration](docs/user/configuration.md) |
+| find out whether my wallpaper will work | [Supported features](docs/user/features.md) |
+| fix something | [Troubleshooting](docs/user/troubleshooting.md) |
+| control Wallarium from a script or a program | [Command line](docs/user/command-line.md), [control socket](docs/user/control-socket.md) |
+| see all the measurements | [Benchmarks](docs/user/benchmarks.md) |
 
-The [docs/](docs/README.md) folder also holds the design documents the project is built against
-(in Russian).
+Questions and ideas go to [discussions](https://github.com/wallarium/wallarium/discussions), problem reports to
+[issues](https://github.com/wallarium/wallarium/issues/new/choose).
 
 ## Building from source
 
-You need `git`, a C compiler, Python 3.11+, [rustup](https://rustup.rs), and the development
-files of PulseAudio, fontconfig and FFmpeg (`libpulse-dev`, `libfontconfig-dev`, `libavformat-dev`,
-`libavcodec-dev`, `libavutil-dev` on Debian and Ubuntu; included in the regular packages on Arch).
-Hardware decoding on NVIDIA also needs the Vulkan headers at build time (`vulkan-headers` on Arch,
-`libvulkan-dev` on Debian and Ubuntu) and FFmpeg 9. The Rust version is pinned in `rust-toolchain.toml`;
-`tools/bootstrap` installs it together with local copies of CMake and Ninja under `.local/` (it
-does not touch system packages), and `tools/dev` puts them on `PATH`.
+You need Git, C and C++ compilers, `pkg-config`, Python 3.11+ with venv, [rustup](https://rustup.rs) and the development packages of PulseAudio, fontconfig and FFmpeg.
 
 ```sh
 git clone https://github.com/wallarium/wallarium.git
@@ -288,51 +241,15 @@ tools/bootstrap
 tools/dev cargo build --release --locked --workspace --bins
 ```
 
-This builds `wallarium` (engine and service), its helper processes, `wallarium-picker` and
-`wallarium-tray` in `target/release/`. To install that build as your user service and add the
-picker and tray to the application menu, see
-[Installing a source build](docs/user/install.md#installing-a-source-build).
+The built programs are in `target/release/`. [Package names, a trial run, checks](CONTRIBUTING.md#building) ·
+[Install your build](docs/user/install-manual.md#installing-a-source-build) · [Design documents](docs/README.md)
 
-Try a wallpaper without installing anything:
+## License and thanks
 
-```sh
-W=~/.local/share/Steam/steamapps/workshop/content/431960/1888636115
-A=~/.local/share/Steam/steamapps/common/wallpaper_engine/assets
-target/release/wallarium preview "$W" --assets "$A" \
-  --shader-worker "$PWD/target/release/wlr-shader-worker" \
-  --script-worker "$PWD/target/release/wlr-script-worker"
-```
+Wallarium is free software under the [GNU GPL, version 3 or later](LICENSE). Third-party components have [their own licenses](THIRD-PARTY-NOTICES.md).
 
-A video wallpaper decodes on the GPU only with the decode helper of the build, otherwise
-on the CPU: add `--video-hwdec "$PWD/target/release/wlr-video-hwdec"`. An installed service takes
-the helper from its installation.
+Most of what Wallarium knows about the Wallpaper Engine formats comes from the
+[Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) project. Thanks to its authors and to the authors of the wallpapers shown here.
 
-Checks used by the project:
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo nextest run --workspace --all-features --locked
-```
-
-## License
-
-Wallarium is free software, licensed under the **GNU General Public License v3.0 or later**
-(GPL-3.0-or-later), see [LICENSE](LICENSE). Bundled third-party components keep their own
-licenses, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
-
-**Disclaimer.** Wallarium is an independent project. It is not affiliated with, endorsed by or
-connected to Wallpaper Engine, its developers, or Valve Corporation. "Wallpaper Engine" and "Steam"
-are trademarks of their respective owners. Wallarium ships no wallpapers and no Wallpaper Engine
-files: it plays the wallpapers from your own Steam library, which you obtain through Steam under
-its terms. The wallpapers shown in this README belong to their authors.
-
-## Acknowledgements
-
-- [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine): most of what
-  Wallarium knows about the Wallpaper Engine file formats, shaders and effects comes from studying
-  this project. Thank you.
-- The authors of the Workshop wallpapers shown here, and everyone who publishes wallpapers on the
-  Steam Workshop.
-- [wgpu](https://wgpu.rs), [CEF](https://bitbucket.org/chromiumembedded/cef), [FFmpeg](https://ffmpeg.org),
-  [Slint](https://slint.dev) and the many Rust crates Wallarium is built on.
+Wallarium is independent and not affiliated with or endorsed by Valve or the developers of Wallpaper Engine. “Steam” and “Wallpaper Engine” are trademarks of their
+owners. The wallpapers belong to their authors; Wallarium contains neither wallpapers nor Wallpaper Engine files.

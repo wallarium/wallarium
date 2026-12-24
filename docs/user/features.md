@@ -1,86 +1,93 @@
-# Supported features
+# What Wallarium plays
 
 English | [Русский](ru/features.md)
 
-This page lists which Wallpaper Engine features Wallarium plays. It is a checklist of engine
-capabilities, not of individual wallpapers: a wallpaper works when every feature it uses is
-supported. When a scene uses something from the unsupported part of the list, Wallarium refuses it
-with a reason instead of drawing it wrong; a hidden layer that uses such a feature is skipped with a
-warning instead. A few features are ignored rather than refused; the list says so where that is the
-case. How a refusal reaches you is described in [compatibility](compatibility.md).
+| Wallpaper | Plays? |
+|---|---|
+| **Scene** | Most do. If a scene needs something Wallarium does not have, it is refused with the reason |
+| **Video** | Yes, all formats usual in the Workshop |
+| **Web** | Yes, without access to the internet and [within some limits](#web-wallpapers) |
+| **Application** | No. Wallarium never runs programs from wallpapers |
 
-## Feature list
+- [If a wallpaper is refused](#if-a-wallpaper-is-refused)
+- [Scenes](#scenes)
+- [Videos](#videos)
+- [Web wallpapers](#web-wallpapers)
+- [Presets and your own projects](#presets-and-your-own-projects)
+- [The full list](#the-full-list), for authors and the curious
 
-A short overview. Items marked *(partial)* or with a note work with limits;
-the exact limits are in [Details](#details).
+## If a wallpaper is refused
 
-- [x] Layers
-  - [x] Image
-  - [x] Composition / Fullscreen
-  - [x] Text *(partial)*
-  - [x] Solid colour
-  - [x] Groups and hierarchy
-  - [x] Perspective *(flat only)*
-  - [x] Shape *(quad only)*
-  - [x] Video textures inside a scene *(no sound)*
-- [x] Effects
-  - [x] Built-in and authored shaders
-  - [x] Mouse position with delay
-  - [x] Parallax
-  - [x] Depth parallax
-  - [x] ColorBlendMode
-  - [x] Lighting *(no volumetric lights)*
-  - [x] Global bloom *(no HDR settings)*
-  - [x] Property animations
-- [x] Camera
-  - [x] Parallax
-  - [x] Shake
-  - [x] Zoom
-  - [ ] Path
-- [x] Audio
-  - [x] Loop
-  - [x] Random
-  - [x] Several files in order
-  - [x] Visualization
-  - [x] Sound control from SceneScript
-- [x] Particle system
-  - [x] Renderers (sprite, trail, rope)
-  - [x] Emitters *(one per system)*
-  - [x] Initializers *(the common ones)*
-  - [x] Operators *(the common ones)*
-  - [x] Control points
-    - [x] Mouse follow (attract and repel)
-  - [x] Children
-  - [x] Audio response
-- [x] Puppet
-  - [x] Mesh
-  - [x] Skeleton
-  - [x] Animation
-  - [ ] Attachments
-  - [ ] Bone simulation
-  - [ ] Shape animations
-  - [ ] Interactive
-- [ ] 3D model
-- [x] SceneScript (with cursor and media events)
-- [x] User properties
-- [x] Presets
-- [x] Video
-  - [x] Hardware decoding (VA-API, Vulkan Video on NVIDIA)
-  - [x] Transparent video
-  - [x] HDR *(tone mapped to SDR)*
-- [x] Web *(experimental)*
-  - [x] Wallpaper Engine web API
-  - [x] Mouse input
-  - [ ] Network access
-- [ ] Application wallpapers
+Wallarium checks the wallpaper you select at once and the rest of your library in the background, and marks each card:
 
-## Details
+- **Not supported:** it will not play. Point at the mark to see what is missing. If the reason names a part of a scene, such as
+  `particle operator capvelocity`, look for it in the [full list](#the-full-list).
+- **Partly works:** it plays, but the part named there is missing.
+- **Unavailable:** a web wallpaper without its browser. [How to add it](install.md#web-wallpapers)
 
-How to read the list:
+Sometimes the check is not finished when you press **Apply**, or the trouble shows only on the graphics card. Then you see **Wallpaper “…” was not
+applied**; the previous one stays, and **Details** has the reason.
 
-- [x] supported
-- [x] supported with limits (partial: the limits)
-- [ ] not supported
+A mark that is missing means that nothing was refused, not that every frame is the same as in Wallpaper Engine. If something looks different there,
+[tell us](troubleshooting.md#reporting-a-problem) and name the Workshop number.
+
+## Scenes
+
+**What works:** images and animated pictures, text, effects and the author's own shaders, particles, puppet animation, lighting, camera shake and parallax,
+sound and reaction to music, the mouse, the author's options, presets and scripts.
+
+**What a scene is refused for**
+
+- 3D models, layers tilted in 3D, volumetric light;
+- some particle systems: rare operators and initializers, more than one emitter in a system, a delayed or time-limited emitter;
+- changed copies of a few built-in effects: tint, pulse, god rays, water ripple;
+- text in scripts other than Latin, Cyrillic, Arabic and Chinese, Japanese or Korean, or with letter spacing;
+- animated PNG and WebP pictures; camera zoom that is animated or below 1; scripts of the old style;
+- pictures that take more memory than the limit allows (`BudgetExceeded`).
+
+**What is left out, and the scene plays without it**
+
+- physics of puppets and things attached to them: marked **Partly works**;
+- HDR settings of the glow: the ordinary glow is used;
+- particles that should come out at the mouse come out at their usual place;
+- a script that changes a running particle system, such as its speed with the music: it keeps the value it started with.
+
+## Videos
+
+- MP4, MKV, WebM, MOV and AVI with H.264, HEVC, VP8, VP9, AV1 and others, with sound, also transparent. On Fedora, HEVC needs
+  [the full FFmpeg](install.md#what-the-packages-do).
+- H.264, HEVC and AV1 are decoded by the graphics card if it can. The processor takes over when it cannot, and always decodes VP9.
+- HDR is shown in the ordinary range of brightness.
+- If a video breaks while it plays, its last picture stays until Wallarium has started it again.
+
+## Web wallpapers
+
+**What works:** HTML, CSS, JavaScript, Canvas, WebAssembly and part of WebGL; the wallpaper's options, reaction to music, title and cover of the current track, the mouse; video
+and sound files of the page, which start without a click: WebM, MP4 with VP9 or AV1, MP3, Ogg, FLAC and WAV.
+
+**The limits**
+
+- **No internet.** A page sees only its own files, so weather, news and online pictures stay empty.
+- **No H.264, HEVC or AAC** inside a page, and most MP4 files use them. Video wallpapers are not affected.
+- **Pages with heavy WebGL** run below 60 frames a second. Hexagon New, for example, reaches about 30 on an RTX 4070 SUPER.
+- **Only the left mouse button** and movement reach a page: no right click, no wheel, no keyboard.
+- **A page forgets** what it has saved for itself, such as a score, when you change the wallpaper or log out. The options you set in Wallarium
+  are kept.
+- **Unity WebGL** wallpapers are accepted, but have not been confirmed to play.
+
+A page that stands still costs almost nothing, because it sends a frame only when something changes.
+
+## Presets and your own projects
+
+- **A preset** is another wallpaper with other options, so you need that wallpaper too. If the card says **Base wallpaper … missing**, subscribe to the one with
+  that number.
+- **Your own projects** from the Wallpaper Engine editor are in the library with the others. Add more folders in **Settings → Library**.
+- If the base wallpaper of a preset is in a folder of your own, give that folder its Workshop number as a name and press **Rescan**.
+
+## The full list
+
+[x] is supported, [ ] is not. *Partial* names the limits. If a scene needs something that is not supported, it is refused, unless the list says otherwise; a
+hidden layer that needs it is only skipped.
 
 ### Scene
 
@@ -265,10 +272,11 @@ Children:
 ### Web
 
 - [x] HTML, CSS, JavaScript, Canvas, WebAssembly and part of WebGL in a sandboxed browser
-  (experimental)
 - [x] Wallpaper Engine web API: `wallpaperPropertyListener` (user and general properties, pause),
   audio listener, media listeners (status, properties, thumbnail, playback, timeline)
-- [x] Mouse input
+- [x] Mouse movement and the left button
+- [ ] Other mouse buttons, the wheel, the keyboard
+- [ ] Storage of the page (`localStorage`, IndexedDB) kept after a change of wallpaper or a new login
 - [x] Video and sound files of the page: WebM, MP4 with VP9 or AV1, MP3, Ogg, FLAC, WAV
 - [ ] H.264, HEVC and AAC inside a page
 - [ ] Network access (pages load only their own files)

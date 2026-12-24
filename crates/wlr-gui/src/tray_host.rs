@@ -2,7 +2,7 @@
 //!
 //! The tray is a StatusNotifierItem: it registers with
 //! `org.kde.StatusNotifierWatcher` on the session bus, which the panel (KDE,
-//! waybar, DankMaterialShell, GNOME with the AppIndicator extension) owns.
+//! waybar, Dux Modular Shell, GNOME with the AppIndicator extension) owns.
 //! Without that name the icon has nowhere to go: `wallarium-tray` exits with
 //! [`NO_HOST_EXIT`] and the picker's settings say why.
 //!

@@ -409,7 +409,7 @@ mod tests {
         assert!(unknown.contains("not found"), "{unknown}");
     }
 
-    /// DankMaterialShell cuts a line of the menu at about fifty letters.
+    /// Dux Modular Shell cuts a line of the menu at about fifty letters.
     #[test]
     fn a_note_fits_into_the_menu() {
         use crate::i18n::{Language, translate_in};
