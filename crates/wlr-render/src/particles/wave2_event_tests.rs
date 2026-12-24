@@ -246,3 +246,95 @@ fn continuous_spawn_child_stays_at_the_parent_birth_and_stops_at_parent_death() 
         .collect();
     assert_eq!(run(&live), xs, "cadence independent");
 }
+
+/// The clock of a prewarmed child is ahead by its prewarm once, not twice.
+#[test]
+fn a_prewarmed_spawn_child_starts_as_old_as_its_prewarm() {
+    let mut roots = [comet()];
+    let child = &mut roots[0].event_children[0];
+    child.trigger = ParticleEventTrigger::Spawn;
+    child.systems[0].start_time = 0.2;
+    child.systems[0].velocity_min = [100., 0., 0.];
+    child.systems[0].velocity_max = [100., 0., 0.];
+    let base = make_uniform(&roots[0], [400, 400]).unwrap().model[3][0];
+    let plan = Plan::new(&roots).unwrap();
+    let mut states = states(&plan, [400, 400]);
+    let mut runtime = plan.finish();
+    // The star is born at 1 s. Its child is at 0.25 s of its own clock then, with
+    // births at 0.1 and 0.2 s.
+    let frames = prepare(&mut runtime, &mut states, Duration::from_millis(1050));
+    let xs = trail_xs(&runtime, &frames);
+    assert_eq!(xs.len(), 2, "{xs:?}");
+    for (x, moved) in xs.iter().zip([5., 15.]) {
+        assert!((x - base - moved).abs() < 1e-3, "{xs:?}");
+    }
+}
+
+/// A parent that the sound pushes has no path but the one it has gone: computed
+/// anew with the sound of the moment it would be elsewhere. Its child goes where the
+/// parent is drawn, and stays where the parent died, also when the layer of a
+/// worldspace parent moves on.
+#[test]
+fn a_follower_goes_with_the_drawn_parent_and_stays_where_it_died() {
+    for worldspace in [false, true] {
+        let mut parent = comet();
+        parent.lifetime = [0.8; 2];
+        parent.emitter_origin = [20., 0., 0.];
+        parent.placement.worldspace = worldspace;
+        parent.control_points.vortices = vec![wlr_content::ParticleVortex {
+            center: [0.; 3],
+            axis: [0., 0., 1.],
+            infinite_axis: true,
+            distance: [0., 1000.],
+            speed: [900., 900.],
+            audio: Some(wlr_content::ParticleAudioResponse {
+                channels: wlr_content::ParticleAudioChannels::Left,
+                bands: [0, 15],
+                bounds: [0., 1.],
+                exponent: 1.,
+            }),
+        }];
+        let child = &mut parent.event_children[0].systems[0];
+        child.rate = 0.;
+        child.emission_burst = Some(1);
+        child.lifetime = [3.; 2];
+        child.placement.worldspace = false;
+        let roots = [parent];
+        let plan = Plan::new(&roots).unwrap();
+        let mut states = states(&plan, [400, 400]);
+        let mut runtime = plan.finish();
+        let (mut last, mut end) = ([f32::NAN; 2], None);
+        // Born at 1 s, dead at 1.8 s.
+        for frame in 1..150u32 {
+            let time = Duration::from_nanos(u64::from(frame) * 16_666_667);
+            let loud = (frame as f32 * 0.21).sin().abs();
+            for state in &mut states {
+                state.simulation.set_audio_spectrum(&[[loud; 16]; 2]);
+            }
+            if worldspace {
+                for state in &mut states {
+                    state.base_model[3][0] = frame as f32;
+                }
+            }
+            let frames = prepare(&mut runtime, &mut states, time);
+            // The first slot follows the first parent.
+            let child = [0, 1].map(|axis| states[1].params.model[3][axis]);
+            if (61..108).contains(&frame) {
+                let drawn = frames[0].instances[0].position_size;
+                for axis in 0..2 {
+                    let off = (child[axis] - drawn[axis]).abs();
+                    assert!(off < 1e-3, "{worldspace}, frame {frame}: {off}");
+                    last[axis] = drawn[axis];
+                }
+            } else if frame > 108 {
+                let end = *end.get_or_insert(child);
+                for axis in 0..2 {
+                    // A frame of flight at most, then not a step.
+                    assert!((end[axis] - last[axis]).abs() < 12., "{end:?} {last:?}");
+                    assert!((child[axis] - end[axis]).abs() < 1e-3, "frame {frame}");
+                }
+            }
+        }
+        assert!(end.is_some());
+    }
+}

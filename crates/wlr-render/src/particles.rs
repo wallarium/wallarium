@@ -52,6 +52,9 @@ mod orientation_tests;
 mod recorded_tests;
 #[path = "particles/rope.rs"]
 mod rope;
+#[cfg(test)]
+#[path = "particles/rope_tests.rs"]
+mod rope_tests;
 #[path = "particles/scene_clock.rs"]
 mod scene_clock;
 #[path = "particles/schedule.rs"]

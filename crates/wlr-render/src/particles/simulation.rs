@@ -543,3 +543,7 @@ impl Simulation {
         (born + age < life.dies).then(|| Instance::new(&poses, 0, atlas::FrameSample::single(0)))
     }
 }
+
+#[cfg(test)]
+#[path = "simulation_tests.rs"]
+mod tests;
