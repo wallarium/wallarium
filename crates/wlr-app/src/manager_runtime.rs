@@ -2908,6 +2908,21 @@ struct Quiesce {
 /// The boot-independent intent directory can seed a new boot store.
 fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     let store = Store::open(directory)?;
+    // The lock is held, so a socket here is what a manager left that has ended.
+    // At once: to `quiesce` a socket nobody listens on is a service that leaves.
+    let path = directory.join("manager.sock");
+    let stale = match fs::symlink_metadata(&path) {
+        Ok(info) => {
+            ensure!(
+                info.file_type().is_socket() && info.uid() == rustix::process::geteuid().as_raw(),
+                "manager endpoint is not an owned socket"
+            );
+            fs::remove_file(&path)?;
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
     store.prepare_boot_store()?;
     // A new boot starts with an empty boot Store: seed it from the saved
     // intent before the service epoch binds to it, so it is restored like a
@@ -2924,19 +2939,6 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     // Before listener, helper handshakes or any backend admission. The same
     // writer lock remains held through recovery and the entire new manager.
     let service_epoch = service_recovery::bootstrap(&store, directory)?;
-    let path = directory.join("manager.sock");
-    let stale = match fs::symlink_metadata(&path) {
-        Ok(info) => {
-            ensure!(
-                info.file_type().is_socket() && info.uid() == rustix::process::geteuid().as_raw(),
-                "manager endpoint is not an owned socket"
-            );
-            fs::remove_file(&path)?;
-            true
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
     let socket = listener(&path)?;
     let accept_wake = socket.try_clone()?;
     let mut stop = wlr_platform::StopToken::default();
