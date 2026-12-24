@@ -9,6 +9,7 @@ use crate::manager_runtime::WorkerStop;
 use crate::manager_runtime::control::WireCache;
 use crate::manager_runtime::controller_audio::Slot;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
+use crate::manager_runtime::group_runtime::transitions::Intent;
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::tests::{
     Fixture, changes, outputs, prepare_independent_ticket, reply_before_poll, run_accepted,
@@ -419,7 +420,7 @@ fn a_failed_separate_process_leaves_the_old_picture_without_a_new_process() {
 }
 
 /// Review K6-5: the separate process of A still prepares wallpaper B when
-/// `set-assignment` puts A back on the wallpaper its running member shows.
+/// A choice puts A back on the wallpaper its running member shows.
 /// The stale process retires before it could detach the member; the same
 /// root (same pid) keeps showing A. The clean exit leaves scope and sound
 /// to retire before the reselected assignment can commit.
@@ -520,7 +521,7 @@ fn a_stale_separate_process_retires_when_the_output_goes_back_to_the_shown_assig
     assert_eq!(
         committed_a(server),
         [revision],
-        "one committed for A, of set-assignment A"
+        "one committed for A, of its own choice"
     );
     assert!(server.events.iter().any(|event| matches!(event, Event::Transaction {
         output, revision: settled, phase: TransactionPhase::Committed, applied: Some(Applied::Live), ..
@@ -2173,7 +2174,7 @@ fn accepted_assignment_does_not_wait_for_the_full_socket_of_a_superseded_worker(
         ..
     } = reply
     else {
-        panic!("expected accepted set-assignment, got {reply:?}");
+        panic!("expected an accepted change, got {reply:?}");
     };
     assert!(revision > revision_b);
     assert_superseded(server, &[("A", revision_b)]);
@@ -5904,7 +5905,7 @@ fn set_assignment_a(server: &mut Server, assignment: Assignment) -> u64 {
     server
         .reconcile(
             &previous,
-            &crate::manager_runtime::group_runtime::Intent {
+            &crate::manager_runtime::group_runtime::transitions::Intent {
                 touched,
                 again: BTreeSet::new(),
                 start: true,

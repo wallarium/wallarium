@@ -11,7 +11,6 @@ use wlr_control::protocol::{Event, RejectedCode, SeparateReason, TransactionPhas
 use super::seam;
 use crate::config::Assignment;
 use crate::manager::{Connection, Phase};
-use crate::manager_runtime::control::ControlConn;
 use crate::manager_runtime::group_edit::GroupEntry;
 use crate::manager_runtime::group_runtime::transitions::seam as runtime;
 use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
@@ -159,7 +158,7 @@ fn transactions(server: &Server) -> Vec<(String, TransactionPhase, Option<Reject
         .collect()
 }
 
-/// `set-assignment` B on the wallpaper A shows: one Shared process A+B at
+/// The choice for B of the wallpaper A shows: one Shared process A+B at
 /// once. Two generations fit: a candidate prepares next to A's process,
 /// which keeps showing until the candidate's first frames.
 #[test]
@@ -247,7 +246,7 @@ fn a_merge_with_memory_below_the_estimate_is_break_before_make_with_the_reason()
     );
 }
 
-/// One `apply` of the same wallpaper on two free outputs: one Shared
+/// One choice of the same wallpaper on two free outputs: one Shared
 /// process, no separate launch or retirement on the way.
 #[test]
 fn one_apply_on_two_outputs_launches_one_process() {
@@ -297,12 +296,14 @@ fn turning_shared_processes_on_merges_with_an_event_per_output() {
     fixture.server.desktop.set_manager(settings).unwrap();
     running(&mut fixture, &[a.clone(), on(&a, "B"), c]);
     let server = &mut fixture.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":true}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(true),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     let accepted = server.revision;
     assert!(server.desktop.manager().shared_processes);
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
@@ -338,12 +339,14 @@ fn a_failed_merge_from_the_setting_restores_it() {
     fixture.server.desktop.set_manager(settings).unwrap();
     running(&mut fixture, &[a.clone(), on(&a, "B")]);
     let server = &mut fixture.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":true}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(true),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     let rolled = server
         .reject_assignment(
             &Subject::Group("a".into()),
@@ -753,7 +756,7 @@ fn no_second_merge_after_a_restart() {
     );
 }
 
-/// Review K0-1: an `apply` that turns `shared_processes` on and changes an
+/// Review K0-1: a change that turns `shared_processes` on and changes an
 /// assignment is one step planned with the NEW setting. B gets A's
 /// wallpaper: A and B merge at once (make-before-break), each output whose
 /// process changes owes its event, and both show until the first frames.
@@ -855,7 +858,7 @@ fn an_apply_turning_shared_processes_on_rolls_back_to_the_previous_setting() {
     );
 }
 
-/// Review F3 (a): an `apply` that only turns `shared_processes` on, with
+/// Review F3 (a): a change that only turns `shared_processes` on, with
 /// the assignments A and B already show, merges them by the new setting.
 #[test]
 fn an_apply_turning_shared_processes_on_alone_merges() {
@@ -880,7 +883,7 @@ fn an_apply_turning_shared_processes_on_alone_merges() {
     assert!(shows(server, "A") && shows(server, "B"));
 }
 
-/// Review F3 (2): `shared_processes` true -> false by `apply` detaches the
+/// Review F3 (2): `shared_processes` true -> false by a change detaches the
 /// outputs of a Shared process; each owes its event, and its fallback
 /// carries the previous setting (a failure before the first frame of its own
 /// process turns the setting back on and the plan merges it again).
@@ -983,7 +986,7 @@ fn a_merge_rollback_returns_the_output_to_its_previous_group() {
     );
 }
 
-/// Review F4: `set-settings` that fails after its Store write (here the
+/// Review F4: a change of the service that fails after its Store write (here the
 /// launch of the merged process) keeps the accepted setting in memory, as
 /// on disk and in the plan; each output it touched ends `failed` once.
 #[test]
@@ -998,12 +1001,14 @@ fn a_settings_commit_failing_after_the_write_keeps_the_setting() {
     let server = &mut fixture.server;
     server.enabled = ["A", "B"].map(String::from).into();
     let revision = server.revision;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":true}}),
-        )
-        .expect("the command is accepted even though the launch fails");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(true),
+            ..Default::default()
+        }),
+    )
+    .expect("the command is accepted even though the launch fails");
     assert_eq!(server.revision, revision + 1, "the change was written");
     assert!(
         server.desktop.manager().shared_processes,
@@ -1123,12 +1128,12 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
         br#"{"type":"video","file":"clip.mp4"}"#,
     )
     .unwrap();
-    let web = fixture.assignment("WEB");
-    let mut opted_out = on(&reading, "OPTED-OUT");
+    let web = fixture.web_assignment("WEB");
+    let mut opted_out = fixture.scene_assignment("OPTED-OUT");
     opted_out.pointer = false;
-    std::fs::write(
-        web.project.join("project.json"),
-        br#"{"type":"web","file":"index.html"}"#,
+    std::fs::copy(
+        reading.project.join("scene.json"),
+        opted_out.project.join("scene.json"),
     )
     .unwrap();
     running(
@@ -1150,12 +1155,14 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
         .collect();
 
     let server = &mut fixture.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"pointer":false}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            pointer: Some(false),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     assert!(!server.desktop.manager().pointer);
     assert_eq!(
         server
@@ -1175,12 +1182,14 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
         assert_eq!(server.rejections.owed(name), None);
     }
 
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"pointer":true}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            pointer: Some(true),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     for name in ["READING", "UNREADABLE", "WEB"] {
         assert!(
             server.active[name].launched.pointer_enabled,
@@ -1194,12 +1203,7 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
 #[test]
 fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
     let mut fixture = Fixture::new();
-    let web = fixture.assignment("A");
-    std::fs::write(
-        web.project.join("project.json"),
-        br#"{"type":"web","file":"index.html"}"#,
-    )
-    .unwrap();
+    let web = fixture.web_assignment("A");
     running(&mut fixture, &[web.clone(), on(&web, "B")]);
     for worker in fixture.server.active.values_mut() {
         worker.launched.takes_pointer = true;
@@ -1208,12 +1212,14 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
     runtime::record_separate_starts();
 
     let server = &mut fixture.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"pointer":false}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            pointer: Some(false),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     assert!(!server.desktop.manager().pointer);
     assert_eq!(runtime::separate_starts().len(), 2);
 

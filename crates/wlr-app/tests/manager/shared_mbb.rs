@@ -10,6 +10,7 @@
 //! (chunk 1), the path choice (chunk 3) and the sound handoff (chunk 4) are
 //! not exercised here: the fixture holds both generations itself.
 use super::*;
+use crate::manager_runtime::group_runtime::transitions::Intent;
 use crate::manager_runtime::group_runtime::{
     CANDIDATE_PREPARE_DEADLINE, CandidatePhase, GroupSwitch,
 };
@@ -262,7 +263,7 @@ impl MbbFixture {
     }
 
     /// The saved intent moves to the candidate's wallpaper and its fallback
-    /// is armed, as `set-assignment` on the group does.
+    /// is armed, as a choice for the group does.
     pub(super) fn arm(&mut self) -> std::path::PathBuf {
         let previous = self.server().desired_edit();
         let other = self.select_candidate_assignment();

@@ -9,10 +9,6 @@ use std::{fmt, num::NonZeroU16, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-/// Desired config version that adds `playback_rate` to assignments; version
-/// 9 ([`super::SHARED_PROCESSES_VERSION`]) follows it.
-pub const PLAYBACK_RATE_VERSION: u32 = 8;
-
 /// How far `rate · 100` may be from an integer and still count as on the grid:
 /// absorbs the binary representation of decimal input (`0.29 · 100`), never a
 /// third decimal (`1.005 · 100` is 0.5 away).

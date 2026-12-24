@@ -19,10 +19,7 @@ use wlr_control::protocol::SeparateReason;
 use super::super::Server;
 use super::super::group_edit::{Desired, GroupEntry};
 use super::super::group_runtime::output_owners::{GroupSlot, Owner};
-use super::super::group_runtime::{
-    GroupSwitch,
-    transitions::{CommitTopology, group_retiring},
-};
+use super::super::group_runtime::{GroupSwitch, transitions::group_retiring};
 use super::super::topology::{
     Environment, PlannedProcess, ProjectFacts, RefusalCache, TopologyFacts, TopologyPlan,
     plan_topology,
@@ -681,41 +678,6 @@ impl Server {
             GroupSwitch::MakeBeforeBreak => Ok(()),
             GroupSwitch::BreakBeforeMake => self.release_displaced(into, outputs),
         }
-    }
-
-    /// Applies the accepted settings globally. A change in Shared topology
-    /// uses the same durable commit as an apply carrying manager settings.
-    pub(in crate::manager_runtime) fn commit_settings(
-        &mut self,
-        conn: &mut super::super::control::ControlConn<'_>,
-        config: &serde_json::Value,
-    ) -> Result<()> {
-        let Some(next) = crate::config::power::ManagerPower::from_document(config)? else {
-            return conn.finish(self);
-        };
-        let previous = self.desktop.manager();
-        if next.shared_processes == previous.shared_processes && next.pointer == previous.pointer {
-            if next != previous {
-                self.persist_with_manager(next, self.runtime_active())?;
-            }
-            return conn.finish(self);
-        }
-        let current = self.desired_edit();
-        let work = self.prepare_desired_with_settings(
-            CommitTopology::Assignments(&current.assignments),
-            self.enabled.clone(),
-            &super::super::group_runtime::Intent {
-                touched: BTreeSet::new(),
-                again: BTreeSet::new(),
-                start: true,
-                asked: super::super::attempt::Asked::Edit,
-                chosen: BTreeSet::new(),
-            },
-            Some(next),
-            None,
-            &BTreeSet::new(),
-        )?;
-        conn.finish_before_worker_io(self, work)
     }
 }
 

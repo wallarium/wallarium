@@ -3,8 +3,8 @@
 //! to independent outputs. The CPU fixture runs synthetic group roots; a new
 //! generation's launch stops at the kernel admission, after the intent.
 use super::*;
-use crate::manager_runtime::control::ControlConn;
 use crate::manager_runtime::group_runtime::Launch;
+use crate::manager_runtime::group_runtime::transitions::Intent;
 use crate::manager_runtime::group_runtime::transitions::seam;
 use wlr_control::protocol::{ErrorCode, Transition};
 
@@ -534,12 +534,14 @@ fn merge_candidate() -> (crate::manager_runtime::tests::Fixture, Vec<UnixStream>
 
     let server = &mut fixture.server;
     server.recovery.test_capability(&fixture.root);
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":true}}),
-        )
-        .unwrap();
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(true),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
     assert_eq!(planned_group(server, &["A", "B"]), "desk");
     assert!(server.groups.is_empty());
     let candidate = &server.group_candidates["desk"];
@@ -715,7 +717,7 @@ fn another_wallpaper_rebuilds_the_running_group_inside_the_manager() {
     );
 }
 
-/// An `apply` of an output next to a running Shared process is no rule of
+/// A choice for an output next to a running Shared process is no rule of
 /// that process: accepted, the process keeps running and stays planned.
 #[test]
 fn independent_apply_next_to_a_running_group_is_not_refused() {
@@ -1636,7 +1638,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
         ..
     } = reply
     else {
-        panic!("expected set-settings status reply, received {reply:?}");
+        panic!("expected an accepted change, received {reply:?}");
     };
     let accepted = settings_status.revision;
     assert_eq!(accepted, revision + 1);

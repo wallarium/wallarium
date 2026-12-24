@@ -221,7 +221,7 @@ fn live_confirmation_in_a_full_store_evicts_the_oldest_remembered_sound() {
     let server = &mut fixture.server;
     let oldest_kept = remembered
         .iter()
-        .find(|key| server.wallpapers.contains(key))
+        .find(|key| server.wallpapers.oldest_first().any(|known| known == *key))
         .unwrap()
         .clone();
     server
@@ -245,11 +245,22 @@ fn live_confirmation_in_a_full_store_evicts_the_oldest_remembered_sound() {
         saved["confirmed"]["assignments"][0]["properties"]["caption"]["value"],
         json!("x".repeat(3000))
     );
-    assert!(!server.wallpapers.contains(&oldest_kept), "the oldest goes");
+    assert!(
+        !server
+            .wallpapers
+            .oldest_first()
+            .any(|known| *known == oldest_kept),
+        "the oldest goes"
+    );
     assert_eq!(
         state.wallpapers, server.wallpapers,
         "memory follows the Store"
     );
     let newest = remembered.last().unwrap();
-    assert!(server.wallpapers.contains(newest));
+    assert!(
+        server
+            .wallpapers
+            .oldest_first()
+            .any(|known| known == newest)
+    );
 }

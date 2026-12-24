@@ -84,7 +84,7 @@ fn renews_only_when_the_output_assignment_changes() {
 }
 
 /// Live incident 2026-11-20 (decision `groups/member-assignment-schema-v4`):
-/// `set-property` commit on a Shared process saved `properties` in the
+/// A property saved on a Shared process put `properties` in the
 /// common assignment, and the rebuilt process refused its own attach with
 /// `unknown config field "properties"`. The path here is the real one: the
 /// edit, the saved desired bytes (no groups, decision

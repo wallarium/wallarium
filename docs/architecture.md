@@ -380,8 +380,8 @@ FFI известны allocator, владелец и срок жизни.
   шрифтов выбираются по ОС, Linux или macOS. Web вне Linux отвечает «no isolated
   browser runtime».
 - На macOS LaunchAgent запускает `manager serve` с новым `--state-dir` на каждый
-  запуск. Общий `--intent-dir` сохраняет назначения и список включённых outputs
-  между запусками. Worker’ы показа наблюдают за выходом родительского manager и
+  запуск. Общий `--intent-dir` хранит `outputs.json` между запусками, настройки —
+  в `config.toml`. Worker’ы показа наблюдают за выходом родительского manager и
   останавливаются при его завершении. Сдерживание и проверка эпохи через cgroup2 и
   user-systemd доступны на Linux, поэтому на macOS manager назначает каждому output
   отдельный процесс. Без нативного аудиовыхода manager не выводит звук worker’ов и сообщает

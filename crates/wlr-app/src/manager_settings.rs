@@ -1282,9 +1282,8 @@ impl Server {
         for output in outputs {
             let group = self.desired_group_of(output);
             let key = group.map_or_else(|| output.clone(), |group| format!("@shared:{group}"));
-            let mode = wlr_control::protocol::ApplyMode::Preview;
             let revisions = &mut BTreeMap::new();
-            if let Err(error) = self.restore_previewed(&key, output, |_| true, mode, revisions) {
+            if let Err(error) = self.restore_previewed(&key, output, revisions) {
                 eprintln!("manager output {output}: taking a preview back: {error:#}");
             }
         }

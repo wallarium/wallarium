@@ -1187,53 +1187,6 @@ class ControlProtocolSource(unittest.TestCase):
         with self.assertRaises(engine.PackageError):
             engine.wlr_control_protocol("/nonexistent/envelope.rs")
 
-    def test_desired_version_follows_the_rust_chain(self):
-        # DESIRED_VERSION is a chain of feature versions across files of the protocol module.
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, root)
-        (root / "rate.rs").write_text("pub const RATE_VERSION: u32 = 8;\n")
-        (root / "assignment.rs").write_text("pub const DESIRED_VERSION: u32 = AUDIO_VERSION;\n"
-                                            "pub const AUDIO_VERSION: u32 = RATE_VERSION + 2;\n"
-                                            "pub const OTHER: u32 = 1 << 4;\n")
-        self.assertEqual(engine.wlr_control_desired(str(root)), 10)
-        for text in ("pub const DESIRED_VERSION: u32 = MISSING;\n",
-                     "pub const DESIRED_VERSION: u32 = DESIRED_VERSION + 1;\n",
-                     "pub const DESIRED_VERSION: u32 = OTHER;\npub const OTHER: u32 = 1 << 4;\n",
-                     "pub const DESIRED_VERSION: u32 = RATE_VERSION + 4294967295;\n",
-                     "pub const DESIRED_VERSION: u32 = 1;\npub const DESIRED_VERSION: u32 = 1;\n"):
-            with self.subTest(text=text), self.assertRaises(engine.PackageError):
-                (root / "assignment.rs").write_text(text)
-                engine.wlr_control_desired(str(root))
-        with self.assertRaises(engine.PackageError):
-            engine.wlr_control_desired("/nonexistent/protocol")
-
-    def test_desired_version_matches_the_rust_constant(self):
-        # An oracle independent of the parser under test: every `const NAME: u32 = EXPR;` of the real
-        # protocol module is handed to Python's own evaluator, which resolves names across files and
-        # does the arithmetic. A misread chain (10 instead of 11) or a lost link fails here.
-        definitions = {}
-        for path in sorted(Path(engine.PROTOCOL_DIR).glob("*.rs")):
-            for name, expression in re.findall(r"^\s*(?:pub(?:\([^)]*\))? )?const ([A-Z][A-Z0-9_]*): u32 = ([^;]+);",
-                                               path.read_text(), re.M):
-                definitions.setdefault(name, []).append(expression)
-        self.assertEqual(len(definitions.get("DESIRED_VERSION", [])), 1)
-        values = {}
-        progress = True
-        while progress:
-            progress = False
-            for name, expressions in definitions.items():
-                if name in values or len(expressions) != 1:
-                    continue
-                try:
-                    values[name] = eval(expressions[0], {"__builtins__": {}}, dict(values))
-                except (NameError, SyntaxError, TypeError):
-                    continue
-                progress = True
-        self.assertIn("DESIRED_VERSION", values)
-        self.assertEqual(engine.wlr_control_desired(), values["DESIRED_VERSION"])
-
-
-
 class ReleaseProtocol(unittest.TestCase):
     """A release from release-archive records its control protocol; the installer has no source then."""
 

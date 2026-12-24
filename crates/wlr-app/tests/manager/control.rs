@@ -228,7 +228,6 @@ fn handshake_announces_only_implemented_capabilities() {
         Capability::Subscribe,
         Capability::ListOutputs,
         Capability::Inspect,
-        Capability::Settings,
         Capability::Fit,
         Capability::PlaybackRate,
         Capability::TransactionTerminal,
@@ -760,6 +759,7 @@ fn the_core_is_spoken_beside_the_protocol() {
     let assignment = fixture.assignment("A");
     let project = assignment.project.clone();
     fixture.install(vec![assignment]);
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
 
     let mut raw = Raw::connect(&harness.socket);

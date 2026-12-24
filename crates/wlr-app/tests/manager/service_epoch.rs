@@ -1520,20 +1520,8 @@ fn recovered_restore_starts_an_independent_enabled_subset() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn start_after_logout_seeds_intent_and_creates_clean_service_epoch() {
+fn start_after_logout_creates_a_clean_service_epoch() {
     let fixture = Fixture::new();
-    let intent_dir = fixture.directory.join("intent");
-    let mut saved_intent = intent::IntentStore::open(&intent_dir).unwrap();
-    let enabled = BTreeSet::from(["Scene-A".to_owned(), "Scene-B".to_owned()]);
-    saved_intent
-        .record(intent::Intent {
-            desired: fixture.clean["desired"].clone(),
-            enabled: enabled.clone(),
-            wallpapers: crate::config::Wallpapers::default(),
-        })
-        .unwrap();
-    drop(saved_intent);
-
     let directory = fixture.directory.join("runtime-store");
     fs::DirBuilder::new()
         .mode(0o700)
@@ -1544,8 +1532,6 @@ fn start_after_logout_seeds_intent_and_creates_clean_service_epoch() {
     assert!(store.read().unwrap().is_none());
     assert!(store.read_service_epoch().unwrap().is_none());
 
-    let saved_intent = intent::IntentStore::open(&intent_dir).unwrap();
-    assert!(intent::seed_boot_store(&store, saved_intent.intent()).unwrap());
     let epoch = bootstrap_with(&store, &directory, |prior| {
         assert_eq!(prior, None);
         Ok(Current::synthetic(&store, &directory, 200))
@@ -1556,25 +1542,12 @@ fn start_after_logout_seeds_intent_and_creates_clean_service_epoch() {
     assert!(epoch.record["startup_replay_revision"].is_null());
     assert!(store.read_service_epoch().unwrap().is_some());
 
-    let (document, seed) = parse_boot_state(&store.read().unwrap().unwrap()).unwrap();
-    assert_eq!(document["desired"], saved_intent.intent().desired);
-    assert_eq!(seed.revision, 0);
-    assert!(!seed.runtime_active);
     write_ample_memory(&fixture.directory);
     let mut server =
         Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     server.memory_roots = memory_roots(&fixture.directory);
-    assert_eq!(server.revision, seed.revision);
-    assert_eq!(server.enabled, enabled);
-    for assignment in seed.desired.assignments {
-        let output = &assignment.output;
-        assert_eq!(
-            server.desired[output].value().unwrap(),
-            assignment.value().unwrap()
-        );
-        assert!(server.state.outputs[output].last_failure.is_none());
-        assert!(server.recovery_requirement(output).is_none());
-    }
+    // What to show, the settings file says.
+    assert!(server.desired.is_empty() && server.enabled.is_empty());
     assert!(!server.saved_runtime_active);
     assert!(!server.unclean_owner);
 }

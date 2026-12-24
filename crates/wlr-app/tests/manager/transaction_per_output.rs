@@ -13,9 +13,9 @@
 use super::mbb::MbbFixture;
 use super::*;
 use crate::manager_runtime::control_tests::fake_engine;
-#[cfg(target_os = "linux")]
-use crate::manager_runtime::group_runtime::Intent;
 use crate::manager_runtime::group_runtime::Launch;
+#[cfg(target_os = "linux")]
+use crate::manager_runtime::group_runtime::transitions::Intent;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::group_runtime::transitions::seam;
 #[cfg(target_os = "linux")]
@@ -442,7 +442,7 @@ fn a_failed_group_launch_inside_a_command_is_failed_events_not_an_error() {
     );
 }
 
-/// Review H N1: an accepted `apply` whose launch fails is answered
+/// Review H N1: an accepted change whose launch fails is answered
 /// `accepted`; the failure is the output's one `failed` event.
 #[test]
 fn an_independent_launch_failing_after_accept_is_one_failed_not_an_error() {
@@ -568,7 +568,7 @@ fn a_failed_reconcile_leaves_no_output_without_its_terminal_event() {
     }
 }
 
-/// `set-settings` (decision `protocol/v2-without-groups`): the outputs whose
+/// a change of the service (decision `protocol/v2-without-groups`): the outputs whose
 /// process changes are those whose Shared process differs, nobody else.
 #[cfg(target_os = "linux")]
 #[test]
@@ -584,7 +584,7 @@ fn a_settings_change_touches_only_outputs_whose_process_changes() {
 }
 
 /// Transition 5 with the setting (decision `protocol/v2-without-groups`):
-/// the Shared process a `set-settings` made fails before its first frame;
+/// the Shared process a change of the service made fails before its first frame;
 /// the fallback is the previous `shared_processes`, saved again, and each of
 /// its outputs ends with one `failed` of the rollback's revision.
 #[cfg(target_os = "linux")]
@@ -773,7 +773,7 @@ fn a_rollback_to_a_shown_wallpaper_keeps_it() {
 }
 
 /// A change that waited for the previous owner's
-/// retirement (a deferred `apply`, or one accepted during the backoff)
+/// retirement (a deferred change, or one accepted during the backoff)
 /// launches from the restart path; a launch that fails there ends the change
 /// with exactly one `failed`. U2: an unrecovered `last_error` does not hold
 /// that launch back: it is the user's change, not an automatic restart.
@@ -855,7 +855,7 @@ fn a_failed_launch_of_one_output_does_not_block_another() {
     assert!(fixture.server.revision > revision, "B accepted: {result:?}");
 }
 
-/// `running()` with `shared_processes` on and its `set-settings` fallback
+/// `running()` with `shared_processes` on and the fallback of that change
 /// (previous: off) armed for A and B.
 #[cfg(target_os = "linux")]
 fn settings_armed() -> RuntimeFixture {

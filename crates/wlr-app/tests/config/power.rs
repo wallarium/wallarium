@@ -295,7 +295,7 @@ fn shared_processes_is_on_by_default() {
         .unwrap();
     assert!(!off.shared_processes);
     assert_eq!(off.value(), json!({"power":{},"shared_processes":false}));
-    // A `set-settings` section has no version: the current one.
+    // The section alone has no version: the current one.
     assert!(
         !parse(json!({"manager":{"shared_processes":false}}))
             .unwrap()

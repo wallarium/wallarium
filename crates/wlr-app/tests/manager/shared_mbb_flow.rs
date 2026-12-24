@@ -1606,7 +1606,6 @@ fn a_member_output_back_after_activate_catches_up_before_the_old_retires() {
 /// next to the running one, which keeps showing.
 #[test]
 fn web_group_relaunches_when_its_pointer_policy_changes() {
-    use crate::manager_runtime::control::ControlConn;
     super::super::transaction_per_output::desk_planner();
     let mut runtime = restart_fixture_with(RuntimeFixture::web());
     let scopes = runtime.base.root.join("scopes");
@@ -1648,12 +1647,14 @@ fn web_group_relaunches_when_its_pointer_policy_changes() {
     let (replacement, _replacement_peer) = runtime.base.cpu_worker(RESTART_KEY);
     seam::hand_in_group_root(replacement, scopes.clone());
     let server = &mut runtime.base.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"pointer":false}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            pointer: Some(false),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     if let Some(unused) = seam::take_group_root(RESTART_KEY) {
         server.quarantine.push(unused.worker);
     }

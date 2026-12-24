@@ -1,4 +1,4 @@
-//! Wire form of manager assignments: the same JSON as the `desired.json` file.
+//! Wire form of manager assignments: as `status` tells them.
 //!
 //! These types mirror the format written and read by the manager store
 //! (`wlr-app` `config.rs` / `config_shared.rs`): the same keys, the same value
@@ -6,15 +6,11 @@
 //! only the wire shape; the manager validates values against the filesystem
 //! and the supported settings.
 
-use std::{
-    collections::BTreeMap,
-    ops::RangeInclusive,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, ops::RangeInclusive, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Fit, PLAYBACK_RATE_VERSION, PlaybackRate, Position, ShapeError};
+use super::{Fit, PlaybackRate, Position};
 
 /// Highest frame rate a desired state accepts: an assignment's `fps` and the
 /// `fps` of a `reduce` power policy.
@@ -715,28 +711,6 @@ impl WallpaperAudio {
     pub fn analysis_or_default(&self) -> bool {
         self.analysis.unwrap_or(Self::DEFAULT_ANALYSIS)
     }
-
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// Saved settings for one wallpaper (decision `audio/sound-belongs-to-wallpaper`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WallpaperSettings {
-    /// Audio playback and analysis. An absent `audio` uses its defaults.
-    #[serde(default, skip_serializing_if = "WallpaperAudio::is_default")]
-    pub audio: WallpaperAudio,
-}
-
-impl WallpaperSettings {
-    /// The settings with default audio values left out.
-    #[must_use]
-    pub fn canonical(self) -> Self {
-        Self {
-            audio: self.audio.canonical(),
-        }
-    }
 }
 
 /// `web` object of an assignment: browser options. Absent keys use defaults.
@@ -748,132 +722,4 @@ pub struct WebSettings {
     /// Browser rendering backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renderer_policy: Option<WebRendererPolicy>,
-}
-
-/// A whole desired state, as accepted by `apply`: the `desired.json` form of
-/// the current version [`DESIRED_VERSION`] only.
-///
-/// Assignments are per output; which outputs share a display process is the
-/// manager's choice (decision `shared/auto-topology`), so there are no
-/// groups. Any other version and a `groups` key are refused, on the wire and
-/// in files alike (decision `architecture/no-backward-compatibility`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawDesiredConfig", into = "RawDesiredConfig")]
-pub struct DesiredConfig {
-    /// Per-output assignments.
-    pub assignments: Vec<Assignment>,
-    /// Wallpaper settings keyed by the absolute, canonical base project directory.
-    /// Workshop presets use their base project's key. The manager resolves
-    /// the keys and refuses any key without an assignment with `invalid-request`.
-    /// An explicit empty record resets the saved sound to its defaults.
-    pub wallpapers: BTreeMap<PathBuf, WallpaperSettings>,
-    /// Machine-wide settings; `None` leaves them unchanged in `apply`.
-    pub manager: Option<ManagerSettings>,
-}
-
-impl DesiredConfig {
-    /// The assignments.
-    pub fn assignments(&self) -> &[Assignment] {
-        &self.assignments
-    }
-
-    /// The wallpaper settings.
-    pub fn wallpapers(&self) -> &BTreeMap<PathBuf, WallpaperSettings> {
-        &self.wallpapers
-    }
-
-    /// The `manager` section.
-    pub fn manager(&self) -> Option<&ManagerSettings> {
-        self.manager.as_ref()
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDesiredConfig {
-    version: u32,
-    assignments: Vec<Assignment>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    wallpapers: BTreeMap<PathBuf, WallpaperSettings>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    manager: Option<ManagerSettings>,
-}
-
-/// The only desired configuration version accepted by protocol 3.
-pub const DESIRED_VERSION: u32 = WALLPAPER_AUDIO_VERSION;
-
-/// Desired version 11 stores sound by base project in `wallpapers`
-/// (decision `audio/sound-belongs-to-wallpaper`).
-pub const WALLPAPER_AUDIO_VERSION: u32 = POINTER_TOGGLE_VERSION + 1;
-
-/// Desired version 10 adds the machine-wide and per-wallpaper `pointer` switches.
-pub const POINTER_TOGGLE_VERSION: u32 = SHARED_PROCESSES_VERSION + 1;
-
-/// Desired version 9 (decision `shared/auto-topology`): no `groups`,
-/// `manager.shared_processes` (absent reads as on).
-pub const SHARED_PROCESSES_VERSION: u32 = PLAYBACK_RATE_VERSION + 1;
-
-pub(super) fn check_wallpaper_keys<'a>(
-    mut keys: impl ExactSizeIterator<Item = &'a Path>,
-) -> Result<(), ShapeError> {
-    if keys.len() > MAX_OUTPUTS {
-        return Err(ShapeError(
-            "wallpapers must not have more entries than the assignment limit (32)",
-        ));
-    }
-    if !keys.all(Path::is_absolute) {
-        return Err(ShapeError("wallpaper keys must be absolute paths"));
-    }
-    Ok(())
-}
-
-impl TryFrom<RawDesiredConfig> for DesiredConfig {
-    type Error = ShapeError;
-
-    fn try_from(raw: RawDesiredConfig) -> Result<Self, ShapeError> {
-        // One version only (decision `architecture/no-backward-compatibility`).
-        if raw.version != DESIRED_VERSION {
-            return Err(ShapeError(
-                "the control protocol takes only the current desired config version",
-            ));
-        }
-        check_wallpaper_keys(raw.wallpapers.keys().map(PathBuf::as_path))?;
-        let wallpapers = raw
-            .wallpapers
-            .into_iter()
-            .map(|(key, settings)| (key, settings.canonical()))
-            .collect();
-        let mut assignments = raw.assignments;
-        for assignment in &mut assignments {
-            assignment.pointer = assignment
-                .pointer
-                .filter(|&pointer| pointer != Assignment::DEFAULT_POINTER);
-            if assignment
-                .playback_rate
-                .is_some_and(PlaybackRate::is_normal)
-            {
-                assignment.playback_rate = None;
-            }
-        }
-        Ok(Self {
-            assignments,
-            wallpapers,
-            manager: raw.manager,
-        })
-    }
-}
-
-impl From<DesiredConfig> for RawDesiredConfig {
-    fn from(config: DesiredConfig) -> Self {
-        Self {
-            version: DESIRED_VERSION,
-            assignments: config.assignments,
-            wallpapers: config
-                .wallpapers
-                .into_iter()
-                .map(|(key, settings)| (key, settings.canonical()))
-                .collect(),
-            manager: config.manager,
-        }
-    }
 }

@@ -414,13 +414,12 @@ impl OutputOffer {
 }
 
 impl super::Server {
-    /// Loads the registry from where it is saved (`serve`, once the
-    /// intent directory is known), keeping what this run already learned.
+    /// Loads the registry from where it is saved (`serve`), keeping what this run already learned.
     pub(crate) fn load_output_registry(&mut self) -> Result<()> {
-        let (mut saved, mut changed) = if let Some(intent) = &mut self.intent {
-            let state = intent
+        let (mut saved, mut changed) = if let Some(memory) = &mut self.memory {
+            let state = memory
                 .take_saved_outputs()
-                .context("the saved output registry is loaded once per intent directory")?;
+                .context("the saved output registry is loaded once")?;
             match state {
                 VersionedState::Current(value) => (OutputRegistry::decode(value)?, false),
                 // Keep the clean start authoritative after setting aside a file.
@@ -459,12 +458,11 @@ impl super::Server {
         Ok(())
     }
 
-    /// Saves the registry: next to the saved intent through the intent
-    /// writer when the manager has the boot-independent directory (a
-    /// failure is journaled there), else synchronously in the boot Store.
+    /// Saves the registry: by the writer of the directory that outlives
+    /// a boot, when the manager has one (a failure is journaled there), else synchronously in the boot Store.
     pub(crate) fn save_output_registry(&self) -> Result<()> {
         let bytes = self.seen_outputs.encode()?;
-        let Some(intent) = &self.intent else {
+        let Some(memory) = &self.memory else {
             return match self.store.replace_outputs(&bytes)? {
                 crate::config::Durability::Durable => Ok(()),
                 crate::config::Durability::VisibleNotSynced(reason) => {
@@ -474,14 +472,14 @@ impl super::Server {
                 }
             };
         };
-        intent.save_outputs(bytes);
+        memory.save_outputs(bytes);
         Ok(())
     }
 
     /// Remembers which outputs the last command left stopped. `all`: it was a
     /// stop of everything.
     pub(super) fn note_stopped(&mut self, all: bool) {
-        // Before the settings are read, nothing is known about the outputs.
+        // Before the start is over, nothing is known about the outputs.
         if self.settings.is_none() || !self.output_source.registry_loaded {
             return;
         }

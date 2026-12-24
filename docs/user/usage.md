@@ -188,8 +188,7 @@ service, until you stop it. It is meant for testing; for everyday use let the se
 
 The Linux service keeps its runtime state in your runtime directory. A service restart uses the
 same Store. When the runtime directory is removed at logout or reboot, the next start loads your
-saved wallpaper choices, settings, and enabled monitors. Previous failures and the temporary
-`desktop-policy` switch reset.
+settings file again. Stopped monitors stay stopped; previous failures are forgotten.
 
 ```sh
 wallarium manager status                    # monitors, wallpapers, state, problems

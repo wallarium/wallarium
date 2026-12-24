@@ -358,7 +358,11 @@ impl Fixture {
         }
         self.server.persist(None, false).unwrap();
         assert!(
-            keys.iter().any(|key| !self.server.wallpapers.contains(key)),
+            keys.iter().any(|key| !self
+                .server
+                .wallpapers
+                .oldest_first()
+                .any(|known| known == key)),
             "the Store needed room"
         );
         keys
@@ -2602,7 +2606,7 @@ fn repeated_signal_skips_the_graceful_window() {
 
 #[test]
 fn owed_launch_does_not_start_during_terminate() {
-    use group_runtime::{Intent, Launch};
+    use group_runtime::{Launch, transitions::Intent};
     use wlr_control::protocol::Reply;
 
     let mut fixture = Fixture::new();
@@ -8886,7 +8890,7 @@ fn failing_change(fixture: &mut Fixture, next: &Assignment) -> u64 {
     server.revision
 }
 
-/// Saves and arms the change like `apply` (decision
+/// Saves and arms the change as the service does (decision
 /// `manager/rollback-before-first-frame`). The candidate's preparation deadline
 /// has elapsed. The caller can register a terminal event for the saved revision.
 fn stage_failing_change(fixture: &mut Fixture, next: &Assignment) {

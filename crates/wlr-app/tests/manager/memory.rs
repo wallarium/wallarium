@@ -10,53 +10,53 @@ use std::{
 };
 
 use super::super::tests::{Fixture, changes, run_accepted};
+use serde_json::{Value, json};
 use wlr_control::protocol::{OutputSet, Request};
 
 /// How long a test waits for the writer or a gated write waits for its release.
 const WAIT: Duration = Duration::from_secs(10);
 
 /// The directory's real Store behind test probes: each write reports its
-/// file and bytes as it starts, optionally waits for a release, can fail
+/// bytes as it starts, optionally waits for a release, can fail
 /// once before reaching the Store, and reports that it returned.
 pub(crate) struct Probe {
     store: Store,
-    entered: mpsc::Sender<(IntentFile, Vec<u8>)>,
+    entered: mpsc::Sender<Vec<u8>>,
     release: Option<mpsc::Receiver<()>>,
-    fail_first: Option<IntentFile>,
-    returned: mpsc::Sender<IntentFile>,
+    fail_first: bool,
+    returned: mpsc::Sender<()>,
 }
 
-impl IntentSink for Probe {
-    fn write(&mut self, file: IntentFile, bytes: &[u8]) -> Result<Durability> {
-        let _ = self.entered.send((file, bytes.to_vec()));
+impl MemorySink for Probe {
+    fn write(&mut self, bytes: &[u8]) -> Result<Durability> {
+        let _ = self.entered.send(bytes.to_vec());
         let result = (|| {
             if let Some(release) = &self.release {
                 release
                     .recv_timeout(WAIT)
                     .context("the test did not release the write")?;
             }
-            if self.fail_first == Some(file) {
-                self.fail_first = None;
-                bail!("injected {file:?} write failure");
+            if std::mem::take(&mut self.fail_first) {
+                anyhow::bail!("injected write failure");
             }
-            self.store.write(file, bytes)
+            self.store.write(bytes)
         })();
-        let _ = self.returned.send(file);
+        let _ = self.returned.send(());
         result
     }
 }
 
-/// Waits until every write handed to `intent` has finished, at most until `deadline`.
-pub(crate) fn settle(intent: &IntentStore, deadline: Instant) -> Flush {
-    intent
+/// Waits until every write handed to `memory` has finished, at most until `deadline`.
+pub(crate) fn settle(memory: &Memory, deadline: Instant) -> Flush {
+    memory
         .shared
         .wait(deadline, &wlr_platform::StopToken::default())
 }
 
 /// The test side of a [`Probe`].
 pub(crate) struct Probes {
-    pub(crate) entered: mpsc::Receiver<(IntentFile, Vec<u8>)>,
-    pub(crate) returned: mpsc::Receiver<IntentFile>,
+    pub(crate) entered: mpsc::Receiver<Vec<u8>>,
+    pub(crate) returned: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
 }
 
@@ -67,22 +67,18 @@ impl Probes {
     }
 
     /// Every write started so far, waiting for the writer to settle first.
-    pub(crate) fn writes(&self, intent: &IntentStore) -> Vec<(IntentFile, Vec<u8>)> {
-        assert_eq!(settle(intent, Instant::now() + WAIT), Flush::Settled);
+    pub(crate) fn writes(&self, memory: &Memory) -> Vec<Vec<u8>> {
+        assert_eq!(settle(memory, Instant::now() + WAIT), Flush::Settled);
         self.entered.try_iter().collect()
     }
 }
 
 /// Opens `directory` with a [`Probe`]; `gated` writes wait for [`Probes::release`].
-pub(crate) fn probed(
-    directory: &Path,
-    gated: bool,
-    fail_first: Option<IntentFile>,
-) -> (IntentStore, Probes) {
+pub(crate) fn probed(directory: &Path, gated: bool, fail_first: bool) -> (Memory, Probes) {
     let (entered, entered_rx) = mpsc::channel();
     let (release_tx, release) = mpsc::channel();
     let (returned, returned_rx) = mpsc::channel();
-    let intent = IntentStore::open_with(directory, |store| Probe {
+    let memory = Memory::open_with(directory, |store| Probe {
         store,
         entered,
         release: gated.then_some(release),
@@ -95,7 +91,7 @@ pub(crate) fn probed(
         returned: returned_rx,
         release: release_tx,
     };
-    (intent, probes)
+    (memory, probes)
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -106,15 +102,15 @@ struct Dirs {
 impl Dirs {
     fn new() -> Self {
         let root = crate::memory_dir::root().join(format!(
-            "wlr-intent-{}-{}",
+            "wlr-memory-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs_mkdir(&root);
         Self { root }
     }
-    fn intent(&self) -> PathBuf {
-        self.root.join("intent")
+    fn memory(&self) -> PathBuf {
+        self.root.join("memory")
     }
 }
 impl Drop for Dirs {
@@ -150,8 +146,8 @@ fn a_write_does_not_block_the_accepted_reply() {
         "the accepted reply waited for the write"
     );
     probes.release();
-    let intent = fixture.server.intent.as_ref().unwrap();
-    assert_eq!(settle(intent, Instant::now() + WAIT), Flush::Settled);
+    let memory = fixture.server.memory.as_ref().unwrap();
+    assert_eq!(settle(memory, Instant::now() + WAIT), Flush::Settled);
     assert_eq!(stopped_in(&saved_file(&directory).unwrap()), json!(["A"]));
 }
 
@@ -160,18 +156,18 @@ fn a_write_does_not_block_the_accepted_reply() {
 #[test]
 fn the_latest_document_wins_while_a_write_is_in_flight() {
     let dirs = Dirs::new();
-    let (intent, probes) = probed(&dirs.intent(), true, None);
-    intent.save_outputs(seen("A"));
-    let (_, first) = probes.entered.recv_timeout(WAIT).unwrap();
-    intent.save_outputs(seen("B"));
-    intent.save_outputs(seen("C"));
+    let (memory, probes) = probed(&dirs.memory(), true, false);
+    memory.save_outputs(seen("A"));
+    let first = probes.entered.recv_timeout(WAIT).unwrap();
+    memory.save_outputs(seen("B"));
+    memory.save_outputs(seen("C"));
     probes.release();
     probes.release();
 
-    let rest = probes.writes(&intent).into_iter().map(|(_, bytes)| bytes);
+    let rest = probes.writes(&memory);
     let written: Vec<_> = std::iter::once(first).chain(rest).collect();
     assert_eq!(written, [seen("A"), seen("C")]);
-    assert_eq!(saved_file(&dirs.intent()), Some(seen("C")));
+    assert_eq!(saved_file(&dirs.memory()), Some(seen("C")));
 }
 
 /// A failed write leaves the file as it was; the same document handed over
@@ -179,46 +175,46 @@ fn the_latest_document_wins_while_a_write_is_in_flight() {
 #[test]
 fn a_failed_write_is_made_good_by_the_same_document() {
     let dirs = Dirs::new();
-    let (intent, probes) = probed(&dirs.intent(), false, Some(IntentFile::Outputs));
+    let (memory, probes) = probed(&dirs.memory(), false, true);
     for saved in [None, Some(seen("A"))] {
-        intent.save_outputs(seen("A"));
-        assert_eq!(probes.writes(&intent).len(), 1);
-        assert_eq!(saved_file(&dirs.intent()), saved);
+        memory.save_outputs(seen("A"));
+        assert_eq!(probes.writes(&memory).len(), 1);
+        assert_eq!(saved_file(&dirs.memory()), saved);
     }
 }
 
 #[test]
 fn flush_settles_a_slow_write_before_the_deadline() {
     let dirs = Dirs::new();
-    let (intent, probes) = probed(&dirs.intent(), true, None);
-    intent.save_outputs(seen("A"));
+    let (memory, probes) = probed(&dirs.memory(), true, false);
+    memory.save_outputs(seen("A"));
     probes.entered.recv_timeout(WAIT).unwrap();
     let release = probes.release.clone();
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
         release.send(()).unwrap();
     });
-    assert_eq!(settle(&intent, Instant::now() + WAIT), Flush::Settled);
+    assert_eq!(settle(&memory, Instant::now() + WAIT), Flush::Settled);
     releaser.join().unwrap();
-    assert_eq!(saved_file(&dirs.intent()), Some(seen("A")));
+    assert_eq!(saved_file(&dirs.memory()), Some(seen("A")));
 }
 
 #[test]
 fn flush_returns_pending_at_the_deadline() {
     let dirs = Dirs::new();
-    let (intent, probes) = probed(&dirs.intent(), true, None);
-    intent.save_outputs(seen("A"));
+    let (memory, probes) = probed(&dirs.memory(), true, false);
+    memory.save_outputs(seen("A"));
     probes.entered.recv_timeout(WAIT).unwrap();
     let start = Instant::now();
     assert_eq!(
-        settle(&intent, start + Duration::from_millis(50)),
+        settle(&memory, start + Duration::from_millis(50)),
         Flush::Pending
     );
     assert!(start.elapsed() < WAIT);
-    assert_eq!(saved_file(&dirs.intent()), None);
+    assert_eq!(saved_file(&dirs.memory()), None);
     probes.release();
-    assert_eq!(settle(&intent, Instant::now() + WAIT), Flush::Settled);
-    assert!(saved_file(&dirs.intent()).is_some());
+    assert_eq!(settle(&memory, Instant::now() + WAIT), Flush::Settled);
+    assert!(saved_file(&dirs.memory()).is_some());
 }
 
 /// The outputs a registry remembers as stopped.
@@ -232,11 +228,11 @@ fn server_stopping_a() -> (Fixture, Probes, PathBuf) {
     let mut fixture = Fixture::new();
     let assignments = vec![fixture.assignment("A"), fixture.assignment("B")];
     fixture.install(assignments);
-    let directory = fixture.root.join("intent");
-    let (intent, probes) = probed(&directory, true, None);
+    let directory = fixture.root.join("memory");
+    let (memory, probes) = probed(&directory, true, false);
     let server = &mut fixture.server;
     server.enabled = ["A", "B"].map(String::from).into();
-    server.intent = Some(intent);
+    server.memory = Some(memory);
     server.load_output_registry().unwrap();
     changes::follow(server, &[]);
     let request = Request::Stop {
@@ -248,11 +244,11 @@ fn server_stopping_a() -> (Fixture, Probes, PathBuf) {
     (fixture, probes, directory)
 }
 
-fn intent_flush_phase() -> String {
+fn memory_flush_phase() -> String {
     super::super::take_journal()
         .into_iter()
-        .find(|line| line.contains(r#""phase":"intent-flush""#))
-        .expect("the stop journals the intent flush")
+        .find(|line| line.contains(r#""phase":"memory-flush""#))
+        .expect("the stop journals the flush")
 }
 
 /// The service closes the directory before the quiesce reply: what it accepted
@@ -263,9 +259,9 @@ fn the_end_of_the_service_closes_the_directory_with_the_last_document() {
     probes.release();
     fixture
         .server
-        .finish_intent(Instant::now() + WAIT, &wlr_platform::StopToken::default());
-    assert!(fixture.server.intent.is_none());
-    assert!(intent_flush_phase().contains(r#""settled":true"#));
+        .finish_memory(Instant::now() + WAIT, &wlr_platform::StopToken::default());
+    assert!(fixture.server.memory.is_none());
+    assert!(memory_flush_phase().contains(r#""settled":true"#));
     assert_eq!(stopped_in(&saved_file(&directory).unwrap()), json!(["A"]));
 }
 
@@ -275,7 +271,7 @@ fn the_end_of_the_service_closes_the_directory_with_the_last_document() {
 fn stop_leaves_a_held_intent_write_at_the_deadline() {
     let (mut fixture, probes, directory) = server_stopping_a();
     let start = Instant::now();
-    fixture.server.finish_intent(
+    fixture.server.finish_memory(
         start + Duration::from_millis(50),
         &wlr_platform::StopToken::default(),
     );
@@ -284,26 +280,26 @@ fn stop_leaves_a_held_intent_write_at_the_deadline() {
         "{:?}",
         start.elapsed()
     );
-    assert!(fixture.server.intent.is_none());
-    assert!(intent_flush_phase().contains(r#""settled":false"#));
+    assert!(fixture.server.memory.is_none());
+    assert!(memory_flush_phase().contains(r#""settled":false"#));
     assert_eq!(saved_file(&directory), None);
     probes.release();
 }
 
-/// A repeated stop signal cuts the intent flush short.
+/// A repeated stop signal cuts the memory flush short.
 #[test]
 fn an_urgent_stop_cuts_the_intent_flush_short() {
     let (mut fixture, probes, _) = server_stopping_a();
     let urgent = wlr_platform::StopToken::default();
     urgent.stop();
     let start = Instant::now();
-    fixture.server.finish_intent(start + WAIT, &urgent);
+    fixture.server.finish_memory(start + WAIT, &urgent);
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "{:?}",
         start.elapsed()
     );
-    assert!(intent_flush_phase().contains(r#""settled":false"#));
+    assert!(memory_flush_phase().contains(r#""settled":false"#));
     probes.release();
 }
 
@@ -311,14 +307,14 @@ fn an_urgent_stop_cuts_the_intent_flush_short() {
 #[test]
 fn failed_registry_write_is_retried_at_close() {
     let dirs = Dirs::new();
-    let (intent, probes) = probed(&dirs.intent(), false, Some(IntentFile::Outputs));
+    let (memory, probes) = probed(&dirs.memory(), false, true);
     let bytes = b"{\"version\":1,\"outputs\":{}}\n".to_vec();
-    intent.save_outputs(bytes.clone());
-    assert_eq!(probes.writes(&intent).len(), 1);
-    let path = dirs.intent().join("outputs.json");
+    memory.save_outputs(bytes.clone());
+    assert_eq!(probes.writes(&memory).len(), 1);
+    let path = dirs.memory().join("outputs.json");
     assert!(!path.exists());
     assert_eq!(
-        intent.close(Instant::now() + WAIT, &wlr_platform::StopToken::default()),
+        memory.close(Instant::now() + WAIT, &wlr_platform::StopToken::default()),
         Flush::Settled
     );
     assert_eq!(probes.entered.try_iter().count(), 1, "written again");
@@ -327,9 +323,9 @@ fn failed_registry_write_is_retried_at_close() {
 
 struct Panicking;
 
-impl IntentSink for Panicking {
-    fn write(&mut self, _: IntentFile, _: &[u8]) -> Result<Durability> {
-        panic!("injected intent writer panic");
+impl MemorySink for Panicking {
+    fn write(&mut self, _: &[u8]) -> Result<Durability> {
+        panic!("injected writer panic");
     }
 }
 
@@ -337,14 +333,14 @@ impl IntentSink for Panicking {
 #[test]
 fn a_panicked_writer_does_not_hold_the_flush() {
     let dirs = Dirs::new();
-    let intent = IntentStore::open_with(&dirs.intent(), |_| Panicking).unwrap();
-    intent.save_outputs(seen("A"));
+    let memory = Memory::open_with(&dirs.memory(), |_| Panicking).unwrap();
+    memory.save_outputs(seen("A"));
     let start = Instant::now();
-    assert_eq!(settle(&intent, start + WAIT), Flush::Pending);
+    assert_eq!(settle(&memory, start + WAIT), Flush::Pending);
     assert!(start.elapsed() < WAIT / 2, "{:?}", start.elapsed());
     let start = Instant::now();
     assert_eq!(
-        intent.close(start + WAIT, &wlr_platform::StopToken::default()),
+        memory.close(start + WAIT, &wlr_platform::StopToken::default()),
         Flush::Pending
     );
     assert!(start.elapsed() < WAIT / 2);

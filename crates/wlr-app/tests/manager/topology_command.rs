@@ -7,7 +7,6 @@ use super::topology_detach::{
     bind, confirm, first_frame, hand_in, member, member_stopped, process, root, running,
 };
 use super::*;
-use crate::manager_runtime::control::ControlConn;
 use crate::manager_runtime::topology::{Environment, PlannedProcess, TopologyPlan};
 use crate::manager_runtime::topology_apply::merge::seam as plan;
 use wlr_control::protocol::{ProcessKind, SeparateReason, TransactionPhase};
@@ -59,7 +58,7 @@ pub(super) fn desk_planner() {
     );
 }
 
-/// `set-assignment` B with another recipe while "desk" runs A and B: B gets
+/// A change of B to another recipe while "desk" runs A and B: B gets
 /// a process of its own (make-before-break), A keeps its root generation and
 /// pid, its `process.id`, and gets no `transaction` event.
 fn b_leaves_by_command() -> RuntimeFixture {
@@ -161,7 +160,7 @@ fn running_recipe_planner() {
     );
 }
 
-/// Review K1b-2 on the command path: "desk" runs A and B; `set-assignment`
+/// Review K1b-2 on the command path: "desk" runs A and B; a change
 /// changes A's recipe. The plan gets the recipe "desk" shows now (not the
 /// desired one the command just saved), so A leaves for a process of its
 /// own (Detach, make-before-break) and B stays: no restart of B, no event
@@ -210,12 +209,14 @@ fn shared_processes_off_gives_the_lone_output_its_own_process() {
     let mut peer = hand_in(&mut fixture, "A");
     let server = &mut fixture.base.server;
     server.events = Default::default();
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":false}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(false),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     assert!(server.desired_edit().groups.is_empty());
     assert!(server.candidates.contains_key("A"));
     first_frame(server, &mut peer, "A");
@@ -292,7 +293,7 @@ fn running_shows(server: &Server, outputs: &[&str]) {
     }
 }
 
-/// `apply` of A's unchanged assignment: a command that plans the topology
+/// The choice of A's wallpaper once more: a command that plans the topology
 /// anew without changing anyone's intent.
 fn replan_by_command(server: &mut Server) {
     let request = changes::choose(std::slice::from_ref(&server.desired["A"]));

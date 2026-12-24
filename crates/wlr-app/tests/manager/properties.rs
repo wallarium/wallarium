@@ -1,22 +1,10 @@
 //! Manager property entry points over a real Store; no GPU or wallpaper process.
-use super::super::tests::Fixture;
+use super::super::{
+    control::error_body,
+    tests::{Fixture, changes, run_accepted},
+};
 use super::*;
-use wlr_content::ComboValue;
-
-/// Returns the plan or rejection for one value, committing it only in place.
-fn set_one(
-    server: &mut Server,
-    output: &str,
-    name: &str,
-    value: PropertyValue,
-) -> Result<std::result::Result<PropertyPlan, PropertyRejection>> {
-    let values = BTreeMap::from([(name.to_owned(), value)]);
-    let plan = server.plan_properties(output, &values)?;
-    if matches!(plan, Ok(PropertyPlan::InPlace)) {
-        server.commit_in_place(output, values)?;
-    }
-    Ok(plan)
-}
+use wlr_control::protocol::ErrorCode;
 
 /// Scene whose `tint`/`show` bind an image object and `glow` an effect uniform.
 fn scene_assignment(fixture: &mut Fixture, output: &str) -> Assignment {
@@ -56,49 +44,25 @@ fn saved(fixture: &Fixture) -> Value {
 }
 
 #[test]
-fn invalid_values_are_rejected_and_change_nothing() {
+fn invalid_values_are_refused_and_change_nothing() {
     let mut fixture = Fixture::new();
     let assignment = scene_assignment(&mut fixture, "CPU-1");
     fixture.install(vec![assignment]);
     let before = saved(&fixture);
+    let server = &mut fixture.server;
     for (name, value, code) in [
-        (
-            "nope",
-            PropertyValue::Bool(true),
-            RejectionCode::UnknownProperty,
-        ),
-        (
-            "tint",
-            PropertyValue::Bool(true),
-            RejectionCode::TypeMismatch,
-        ),
-        (
-            "glow",
-            PropertyValue::Number(5.0),
-            RejectionCode::OutOfRange,
-        ),
-        (
-            "mode",
-            PropertyValue::Combo(ComboValue::Text("c".into())),
-            RejectionCode::NoSuchOption,
-        ),
+        ("nope", json!(true), "unknown-property"),
+        ("tint", json!(true), "wrong-property-value"),
+        ("glow", json!(5), "wrong-property-value"),
+        ("mode", json!("c"), "wrong-property-value"),
     ] {
-        let plan = set_one(&mut fixture.server, "CPU-1", name, value).unwrap();
-        let Err(reason) = plan else {
-            panic!("{name}: expected rejection, got {plan:?}");
-        };
-        assert_eq!(reason.code, code, "{name}");
+        let request = changes::property(server, &["CPU-1"], &json!({name: value}));
+        let error = run_accepted(server, request).unwrap_err();
+        let error = error_body(&error, false);
+        assert_eq!(error.code, ErrorCode::ChangeRefused, "{name}");
+        assert!(error.message.contains(code), "{name}: {}", error.message);
     }
-    assert_eq!(saved(&fixture), before, "no Store write on rejection");
-    assert!(
-        set_one(
-            &mut fixture.server,
-            "CPU-9",
-            "tint",
-            PropertyValue::Bool(true)
-        )
-        .is_err()
-    );
+    assert_eq!(saved(&fixture), before, "no Store write on a refusal");
 }
 
 #[test]
@@ -109,11 +73,10 @@ fn in_place_change_is_stored_as_v3_and_sent_to_the_active_worker() {
     let (mut worker, mut peer) = fixture.cpu_worker("CPU-1");
     worker.stage = Stage::Active;
     fixture.server.active.insert("CPU-1".into(), worker);
+    fixture.server.enabled.insert("CPU-1".into());
     let red = PropertyValue::Color([1.0, 0.0, 0.0]);
-    assert!(matches!(
-        set_one(&mut fixture.server, "CPU-1", "tint", red.clone()).unwrap(),
-        Ok(PropertyPlan::InPlace)
-    ));
+    let request = changes::property(&fixture.server, &["CPU-1"], &json!({"tint": "#ff0000"}));
+    run_accepted(&mut fixture.server, request).unwrap();
     // Desired and confirmed carry the user value in the current schema.
     let state = saved(&fixture);
     for key in ["desired", "confirmed"] {
@@ -153,71 +116,7 @@ fn in_place_change_is_stored_as_v3_and_sent_to_the_active_worker() {
 }
 
 #[test]
-fn consumers_outside_image_objects_need_reprepare_and_store_nothing() {
-    let mut fixture = Fixture::new();
-    let assignment = scene_assignment(&mut fixture, "CPU-1");
-    fixture.install(vec![assignment]);
-    let before = saved(&fixture);
-    let plan = set_one(
-        &mut fixture.server,
-        "CPU-1",
-        "glow",
-        PropertyValue::Number(2.0),
-    )
-    .unwrap();
-    // The caller applies this assignment through the ordinary transaction.
-    let Ok(PropertyPlan::Reprepare { assignment, .. }) = plan else {
-        panic!("expected a reprepare plan for glow, got {plan:?}");
-    };
-    assert_eq!(saved(&fixture), before);
-    assert_eq!(assignment.properties["glow"], PropertyValue::Number(2.0));
-    let values = BTreeMap::from([("glow".to_owned(), PropertyValue::Number(9.0))]);
-    let rejection = fixture
-        .server
-        .plan_properties("CPU-1", &values)
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(rejection.code, RejectionCode::OutOfRange);
-}
-
-#[test]
-fn preset_selection_resolves_or_reports_unknown_preset() {
-    let mut fixture = Fixture::new();
-    let assignment = scene_assignment(&mut fixture, "CPU-1");
-    let base = assignment.project.clone();
-    fixture.install(vec![assignment]);
-    let preset = fixture.root.join("preset");
-    fs::create_dir(&preset).unwrap();
-    fs::write(
-        preset.join("project.json"),
-        br#"{"dependency":"base","preset":{"glow":3}}"#,
-    )
-    .unwrap();
-    let selected = fixture
-        .server
-        .select_preset("CPU-1", Some(preset.clone()))
-        .unwrap()
-        .unwrap();
-    assert_eq!(selected.preset.as_deref(), Some(preset.as_path()));
-    let resolved = crate::project_selection::resolve_assignment(&selected).unwrap();
-    assert_eq!(
-        resolved.value_source("glow"),
-        Some(wlr_content::ValueSource::Preset)
-    );
-    assert_eq!(resolved.base_root(), base.canonicalize().unwrap());
-    assert_eq!(
-        fixture
-            .server
-            .select_preset("CPU-1", Some(base))
-            .unwrap()
-            .unwrap_err()
-            .code,
-        RejectionCode::UnknownPreset
-    );
-}
-
-#[test]
-fn video_values_are_stored_in_place() {
+fn video_values_go_to_the_running_process() {
     let mut fixture = Fixture::new();
     let assignment = fixture.assignment("CPU-1");
     fs::write(
@@ -228,10 +127,16 @@ fn video_values_are_stored_in_place() {
     .unwrap();
     fixture.install(vec![assignment]);
     let value = PropertyValue::Color([0.0, 0.0, 1.0]);
-    assert!(matches!(
-        set_one(&mut fixture.server, "CPU-1", "schemecolor", value.clone()).unwrap(),
-        Ok(PropertyPlan::InPlace)
-    ));
+    let (mut worker, mut peer) = fixture.cpu_worker("CPU-1");
+    worker.stage = Stage::Active;
+    fixture.server.active.insert("CPU-1".into(), worker);
+    fixture.server.enabled.insert("CPU-1".into());
+    let blue = json!({"schemecolor": "#0000ff"});
+    let request = changes::property(&fixture.server, &["CPU-1"], &blue);
+    run_accepted(&mut fixture.server, request).unwrap();
+    let command = receive(&mut peer, 4096).unwrap();
+    assert_eq!(command["property"]["name"], "schemecolor");
+    assert!(fixture.server.candidates.is_empty());
     assert_eq!(
         fixture.server.desired["CPU-1"].properties["schemecolor"],
         value
@@ -239,16 +144,6 @@ fn video_values_are_stored_in_place() {
     assert_eq!(
         saved(&fixture)["desired"]["assignments"][0]["properties"]["schemecolor"],
         json!({"type":"color","value":[0.0,0.0,1.0]})
-    );
-    assert!(
-        set_one(
-            &mut fixture.server,
-            "CPU-1",
-            "schemecolor",
-            PropertyValue::Bool(true)
-        )
-        .unwrap()
-        .is_err()
     );
 }
 

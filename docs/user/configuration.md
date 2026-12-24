@@ -90,8 +90,7 @@ resumes exactly where it stopped.
   Hyprland from the compositor itself. Sway and labwc do not report a lock: they stop asking for
   frames, so the picture costs nothing, but the wallpaper's sound keeps playing.
 - **Save power automatically** in Settings switches off all automatic rules at once; your manual
-  pause stays. `wallarium manager desktop-policy` does the same from the command line until the next
-  reboot.
+  pause stays. In the file it is `automatic = false` in `[power]`.
 
 The same rules from the command line (see [Settings from the command line](#settings-from-the-command-line)):
 

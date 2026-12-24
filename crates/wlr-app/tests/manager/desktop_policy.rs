@@ -519,34 +519,9 @@ fn desktop_policy_manager_commands_preserve_intent_and_prune_replaced_domain() {
     fixture.server.desired.remove("B");
     fixture.server.poll_desktop_policy().unwrap();
     assert!(!fixture.server.desktop.paused("B", &power));
-    let error = Policy::parse_mode(&json!({"version":1,"mode":"off"}))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("version 2"), "{error}");
-    assert!(
-        Policy::parse_mode(&json!({"version":2,"mode":"auto","geometry_heuristic":true})).is_err()
-    );
-    assert_eq!(
-        Policy::parse_mode(&json!({"version":2,"mode":"auto"})).unwrap(),
-        Mode::Auto
-    );
-    let error = Policy::parse_mode(&json!({"version":2,"mode":"niri"}))
-        .unwrap_err()
-        .to_string();
-    assert_eq!(error, "unsupported desktop policy mode");
-    assert!(Policy::parse_mode(&json!({"version":3,"mode":"auto"})).is_err());
     assert_eq!(Mode::Auto.name(), "auto");
     fixture.server.desktop.mode = Mode::Auto;
     assert_eq!(fixture.server.desktop.status()["mode"], "auto");
-    let bytes = br#"{"version":2,"mode":"off"}"#;
-    assert!(matches!(
-        fixture.server.store.replace_desktop_policy(bytes).unwrap(),
-        Durability::Durable
-    ));
-    assert_eq!(
-        fixture.server.store.read_desktop_policy().unwrap().unwrap(),
-        bytes
-    );
     assert_eq!(fixture.server.store.read().unwrap(), before);
 }
 

@@ -803,7 +803,7 @@ fn a_change_of_sound_of_a_wallpaper_nobody_shows_stays_in_the_file() {
     let (_, outputs) = changed(set_audio(&mut fixture.server, &other, 40).unwrap());
     assert!(outputs.is_empty());
     assert_eq!(fixture.server.revision, before);
-    assert!(fixture.server.wallpapers.is_empty());
+    assert!(fixture.server.wallpapers.oldest_first().next().is_none());
     assert!(changes::text(&fixture.server).contains("volume = 40"));
 }
 

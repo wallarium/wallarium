@@ -3,6 +3,7 @@
 
 use super::*;
 use anyhow::Context as _;
+use serde_json::json;
 
 #[test]
 fn a_full_inspect_pool_is_busy() {

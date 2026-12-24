@@ -3338,7 +3338,6 @@ impl Server {
             asked: match activation {
                 Some(Activation::Start) => Asked::Start,
                 Some(Activation::Recover) => Asked::Recover,
-                _ if command.chooses() => Asked::Choice,
                 _ => Asked::Edit,
             },
             chosen: command.chosen().cloned().unwrap_or_default(),

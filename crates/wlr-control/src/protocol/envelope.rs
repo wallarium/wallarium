@@ -249,7 +249,6 @@ impl TryFrom<RawClientFrameIn> for ClientFrame {
         let request = raw
             .request
             .map(|request| {
-                super::strict::check_request(&request)?;
                 serde_json::from_value::<Request>(request)
                     .map_err(|error| FrameError(error.to_string()))
             })

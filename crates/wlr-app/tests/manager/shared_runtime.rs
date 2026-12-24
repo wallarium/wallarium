@@ -6306,7 +6306,7 @@ fn shared_runtime_member_frame_stats_publish_without_writing_store() {
     assert_eq!(server.revision, revision + 1, "rebinding writes the Store");
 }
 
-/// A fresh manager has no state for an output it never saw. `apply` of a new
+/// A fresh manager has no state for an output it never saw. The choice for a new
 /// Shared group registers its member outputs as the startup import does, so
 /// the launch reaches the spawn instead of failing on `unknown output`
 /// (decision `shared/apply-registers-group-outputs`).
@@ -6343,7 +6343,7 @@ fn shared_apply_on_a_fresh_manager_launches_like_the_import() {
     let result = server.commit_desired(
         &next,
         touched.clone(),
-        &crate::manager_runtime::group_runtime::Intent {
+        &crate::manager_runtime::group_runtime::transitions::Intent {
             touched,
             again: BTreeSet::new(),
             start: true,

@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Assignment, RefusedKey, RejectionCode, WallpaperAudio, envelope::ProtocolRange};
+use super::{RefusedKey, RejectionCode, envelope::ProtocolRange};
 
 /// Longest `message` the manager sends, in bytes.
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 2048;
@@ -126,15 +126,6 @@ pub struct ErrorBody {
     /// The keys that do not fit; only with [`ErrorCode::ChangeRefused`].
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     pub refused: Box<[RefusedKey]>,
-    /// The target's current assignment; only with [`ErrorCode::Conflict`],
-    /// absent there when the target has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignment: Option<Box<Assignment>>,
-    /// The wallpaper's current saved audio; only with [`ErrorCode::Conflict`]
-    /// of `set-wallpaper-audio`, `{}` when the wallpaper has no record
-    /// (decision `audio/sound-belongs-to-wallpaper`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<Box<WallpaperAudio>>,
 }
 
 impl ErrorBody {
@@ -157,8 +148,6 @@ impl ErrorBody {
             supported: None,
             rejection: None,
             refused: Box::default(),
-            assignment: None,
-            audio: None,
         }
     }
 }

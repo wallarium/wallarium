@@ -282,7 +282,7 @@ fn showing_a_parked_wallpaper_adopts_its_process() {
     let server = &mut fixture.server;
     server.latency.clock = latency::Clock::manual();
     let now = server.latency.clock.now();
-    server.latency.executing = Some(latency::Trace::new(7, "set-assignment", now, now));
+    server.latency.executing = Some(latency::Trace::new(7, "change", now, now));
     let ticket = server.state.begin(first.clone(), Instant::now()).unwrap();
     let worker = server.spawn(&first, ticket).unwrap();
     assert_eq!(worker.owned.id(), pid, "the parked process shows it");

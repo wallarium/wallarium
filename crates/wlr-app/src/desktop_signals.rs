@@ -52,7 +52,7 @@ mod environment;
 pub(crate) use environment::{Compositor, Environment, IdleEndpoint, LockEndpoint};
 
 /// Which sources the configuration can act on. Automatic reasons off
-/// (`desktop-policy off`) want none; otherwise a source is wanted while its
+/// (`automatic = false` in `[power]`) want none; otherwise a source is wanted while its
 /// policy is not `off` — for layout, while some assignment's `occluded` or
 /// `fullscreen` policy is not `off`. Playback observation needs automute and
 /// a generation with audible playback settings.
