@@ -27,6 +27,21 @@ impl FramePool {
         self.0.current_num_threads()
     }
 
+    /// Processes all parts on the workers and waits for them. Every part is a job
+    /// of its own, so work that does not wait for all parts gets its turn.
+    ///
+    /// The caller takes the parts from the iterator and queues them: a worker would
+    /// put them before all others. The iterator may wait for earlier parts, so do
+    /// not call this on a worker.
+    pub fn run<P: Send>(&self, parts: impl IntoIterator<Item = P>, process: impl Fn(P) + Sync) {
+        let process = &process;
+        self.0.in_place_scope(|scope| {
+            for part in parts {
+                scope.spawn(move |_| process(part));
+            }
+        });
+    }
+
     /// Runs `job` on a worker without waiting for it.
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         self.0.spawn(job);
@@ -248,6 +263,26 @@ pub fn broadcast_chunks<C: Send>(
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn frame_work_goes_before_queued_parts() {
+        const PARTS: usize = 64;
+        let pool = test_pool(2);
+        let done = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                pool.run(0..PARTS, |_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    done.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            while done.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            broadcast_chunks(&pool, 0..2, false, |_| {});
+            assert!(done.load(Ordering::Relaxed) < PARTS / 2);
+        });
+    }
 
     fn assert_partition(ranges: &[Range<usize>], len: usize) {
         let mut end = 0;

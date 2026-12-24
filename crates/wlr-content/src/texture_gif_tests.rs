@@ -269,9 +269,56 @@ fn every_format_shows_the_same_pixels_as_its_decoded_page() {
 }
 
 #[test]
+fn pages_expanded_ahead_keep_every_frame_and_are_skipped_when_they_do_not_fit() {
+    // Five pages; the frames are listed out of page order and one is not shown.
+    let mut sheet = Sheet::grid(&[0.1]);
+    sheet.pages = vec![[4, 2]; 5];
+    sheet.frames = [3, 0, 4, 2, 0, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(index, page)| {
+            let x = (index % 2) as f32 * 2.;
+            let seconds = if index == 3 { 0. } else { 0.1 };
+            (page, seconds, [x, 0., 2., 0., 0., 2.])
+        })
+        .collect();
+    let data = sheet.bytes();
+    let expected: Vec<Vec<u8>> = [(3, 0), (0, 2), (4, 0), (0, 0), (1, 2)]
+        .into_iter()
+        .map(|(index, x)| crop_rows(&page([4, 2], index), 16, [x, 0], [2, 2], 4))
+        .collect();
+    let shown = |limits| -> Result<Vec<Vec<u8>>, ContentError> {
+        let RawImage::Animated(frames) = decode(&data, limits)?.0 else {
+            panic!("animated sheet");
+        };
+        Ok((0..frames.frame_count())
+            .map(|index| frames.rgba(index).rgba)
+            .collect())
+    };
+    assert_eq!(shown(Limits::default()).unwrap(), expected);
+    // One page fits with the frames, two do not.
+    let RawImage::Animated(frames) = decode(&data, Limits::default()).unwrap().0 else {
+        panic!("animated sheet");
+    };
+    let limits = Limits {
+        decoded_bytes: frames.retained_bytes() + 32 + 2 * 16,
+        ..Limits::default()
+    };
+    assert_eq!(shown(limits).unwrap(), expected);
+}
+
+#[test]
 fn a_broken_page_refuses_the_whole_texture() {
     let (short, _) = sheet_of(4, 2, &[0; 1008], None);
     assert!(decode(&short, Limits::default()).is_err());
+    // The second page is expanded while the frames of the first are stored.
+    let mut sheet = Sheet::grid(&[0.1, 0.1]);
+    sheet.pages = vec![[4, 2]; 2];
+    sheet.frames[1].0 = 1;
+    let mut data = sheet.bytes();
+    let table = data.len() - (9 + 4 + 2 * 32);
+    data.splice(table - 32 - 4..table, [0; 4]);
+    assert!(decode(&data, Limits::default()).is_err());
 }
 
 #[test]
@@ -280,8 +327,9 @@ fn budget_counts_compressed_frames_the_page_and_one_expanded_frame() {
     let RawImage::Animated(frames) = decode(&data, Limits::default()).unwrap().0 else {
         panic!("animated sheet");
     };
-    // The last frame is stored while the 64-byte page is still held.
-    let exact = frames.retained_bytes() + 64;
+    // The last frame is stored while the 64-byte page and its 16-byte crop are
+    // still held; more workers must not need more.
+    let exact = frames.retained_bytes() + 64 + 16;
     for (decoded_bytes, admitted) in [(exact, true), (exact - 1, false)] {
         let limits = Limits {
             decoded_bytes,
@@ -341,4 +389,78 @@ fn video_textures_are_explicit_refusals() {
     let error = decode(&video.bytes(), Limits::default()).unwrap_err();
     assert!(matches!(error, ContentError::Unsupported { .. }));
     assert!(error.to_string().contains("video texture"));
+}
+
+#[test]
+fn the_pool_never_refuses_a_sheet_that_fits_in_turn() {
+    let pool = frame_pool::test_pool(4);
+    // Every frame alike: easy to compress. Noise: grows when compressed.
+    for noise in [false, true] {
+        let mut sheet = Sheet::grid(&[0.1]);
+        sheet.pages = vec![[128, 128]; 6];
+        sheet.frame = [32, 32];
+        sheet.frames = (0..24u32)
+            .map(|i| (i / 4, 0.1, [(i % 4 * 32) as f32, 0., 32., 0., 0., 32.]))
+            .collect();
+        let mut data = sheet.bytes();
+        if noise {
+            let first = 18 + 28 + 9 + 4;
+            for page in data[first..].as_chunks_mut::<{ 24 + 128 * 128 * 4 }>().0 {
+                for (i, byte) in (0u32..).zip(&mut page[24..]) {
+                    *byte = (i.wrapping_mul(2_654_435_761) >> 13) as u8;
+                }
+            }
+        }
+        let decode = |pool, decoded_bytes| {
+            let limits = Limits {
+                decoded_bytes,
+                ..Limits::default()
+            };
+            decode_on(pool, &data, "sheet.tex", limits, &mut || Ok(()))
+        };
+        let page = 128 * 128 * 4;
+        let mut admitted = 0;
+        for limit in (page..8 * page).step_by(4096) {
+            let in_turn = decode(None, limit).ok();
+            admitted += usize::from(in_turn.is_some());
+            assert_eq!(decode(Some(&pool), limit).ok(), in_turn, "limit {limit}");
+        }
+        assert!(admitted > 0);
+    }
+}
+
+#[test]
+fn more_frames_begin_as_soon_as_the_stored_ones_turn_out_small() {
+    let layout = FrameLayout::rgba([64, 64]);
+    let level = 64 * 64 * 4;
+    // Two frames beside the page of eight, but not eight that do not compress.
+    let limit = 8 * level + 6 * level;
+    let store = FrameStoreBuilder::new(layout, 8, limit, "sheet.tex").unwrap();
+    let round = Round {
+        store: &store,
+        page_bytes: 8 * level,
+        level_bytes: level,
+        workers: 4,
+        work: Mutex::default(),
+        stored: Condvar::new(),
+    };
+    let frame = Frame {
+        page: 0,
+        origin: [0; 2],
+        seconds: 1.,
+    };
+    let mut frames: VecDeque<_> = (0..8).map(|slot| (slot, &frame)).collect();
+    let mut begin = |expected: usize| {
+        let part = round.next(&mut frames, &mut None);
+        assert!(matches!(part, Some(Part::Frame(slot, _)) if slot == expected));
+    };
+    begin(0);
+    begin(1);
+    let work = round.work().frames;
+    assert_eq!(work, 2);
+    assert!(!store.fits(3, round.held(&round.work()) + level));
+    round.store(0, &vec![0; level], [0; 2]);
+    // The first one took next to nothing, so another two may be in work.
+    begin(2);
+    assert_eq!(round.work().frames, 2);
 }
