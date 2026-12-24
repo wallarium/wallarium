@@ -632,3 +632,7 @@ impl Server {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/manager/settings.rs"]
+mod tests;

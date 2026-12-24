@@ -1739,10 +1739,10 @@ mod session {
     }
 }
 
-/// A library with two videos and a settings file that shows the first one.
+/// A library with three videos and a settings file that shows the first one.
 fn settings_file(fixture: &mut Fixture) -> PathBuf {
     let library = fixture.root.join("library");
-    for name in ["aurora", "meadow"] {
+    for name in ["aurora", "meadow", "canyon"] {
         let project = library.join(name);
         fs::create_dir_all(&project).unwrap();
         fs::write(
@@ -1771,26 +1771,30 @@ fn settings_file(fixture: &mut Fixture) -> PathBuf {
     path
 }
 
-/// Waits until `CPU-1` is to show `wallpaper` and the service has nothing left
-/// to write.
-fn wait_for_wallpaper(fixture: &Fixture, output: &str, wallpaper: Option<&str>) {
+/// Waits until the service has wanted `wallpaper` on `CPU-1` and has nothing left
+/// to write. There is no display here, so a wallpaper fails soon after its start
+/// and the service goes back: then it is the rejected one.
+fn wait_for_wallpaper(fixture: &Fixture, wallpaper: &str) {
     let deadline = Instant::now() + CHILD_DEADLINE;
     loop {
         let status = controller_state(fixture);
-        let shown = status
-            .outputs
-            .iter()
-            .find(|one| one.name == output)
-            .and_then(|one| one.desired.as_ref())
-            .and_then(|assignment| assignment.project.file_name()?.to_str());
+        let output = status.outputs.iter().find(|one| one.name == "CPU-1");
+        let wanted = output.is_some_and(|output| {
+            let desired = output.desired.as_ref().map(|one| one.project.as_path());
+            let rejected = output.last_rejected.as_ref();
+            let rejected = rejected.map(|one| Path::new(&one.project));
+            desired
+                .into_iter()
+                .chain(rejected)
+                .any(|project| project.ends_with(wallpaper))
+        });
         let config = status.config.as_ref().unwrap();
-        let saved = config.state == wlr_control::protocol::ConfigState::Saved {};
-        if shown == wallpaper && saved {
+        if wanted && config.state == (wlr_control::protocol::ConfigState::Saved {}) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "{output} is not to show {wallpaper:?}: {status:?}\n{}",
+            "CPU-1 was never to show {wallpaper}: {status:?}\n{}",
             fs::read_to_string(fixture.root.join("serve.log")).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -1802,7 +1806,7 @@ fn the_service_shows_what_the_settings_file_says_and_a_change_reaches_the_file()
     let mut fixture = Fixture::new();
     let path = settings_file(&mut fixture);
     fixture.serve();
-    wait_for_wallpaper(&fixture, "CPU-1", Some("aurora"));
+    wait_for_wallpaper(&fixture, "aurora");
 
     let request = serde_json::json!({"monitors":[
         {"outputs":["CPU-1"],"set":{"wallpaper":"meadow","fps":25}}]});
@@ -1811,33 +1815,20 @@ fn the_service_shows_what_the_settings_file_says_and_a_change_reaches_the_file()
     assert!(changed.status.success(), "{changed:?}");
     let reply: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
     assert_eq!(reply["outputs"], serde_json::json!(["CPU-1"]), "{reply}");
-    wait_for_wallpaper(&fixture, "CPU-1", Some("meadow"));
+    let output = &reply["status"]["outputs"][0];
+    assert_eq!(output["name"], "CPU-1", "{reply}");
+    let project = Path::new(output["desired"]["project"].as_str().unwrap());
+    assert!(project.ends_with("meadow"), "{reply}");
+    assert_eq!(output["desired"]["fps"], 25, "{reply}");
+    wait_for_wallpaper(&fixture, "meadow");
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("# mine\n"), "{text}");
     assert!(text.contains("wallpaper = \"meadow\" # calm"), "{text}");
     assert!(text.contains("fps = 25"), "{text}");
 
-    // A cut save is no wish for the defaults.
-    fs::write(&path, b"").unwrap();
-    let until = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < until {
-        wait_for_wallpaper(&fixture, "CPU-1", Some("meadow"));
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let request = serde_json::json!({"monitors":[{"outputs":["CPU-1"],"set":{"fps":26}}]});
-    let request = write_json(&fixture, "change.json", &request);
-    let changed = fixture.command("change", &[&request]);
-    assert!(changed.status.success(), "{changed:?}");
-    wait_for_wallpaper(&fixture, "CPU-1", Some("meadow"));
-    let text = fs::read_to_string(&path).unwrap();
-    assert!(text.starts_with("# mine\n"), "{text}");
-    assert!(text.contains("fps = 26"), "{text}");
-
     // What the person saves acts as well.
-    fs::write(&path, text.replace("meadow", "aurora")).unwrap();
-    wait_for_wallpaper(&fixture, "CPU-1", Some("aurora"));
-    fs::write(&path, text.replace("\"meadow\"", "\"none\"")).unwrap();
-    wait_for_wallpaper(&fixture, "CPU-1", None);
+    fs::write(&path, text.replace("meadow", "canyon")).unwrap();
+    wait_for_wallpaper(&fixture, "canyon");
 
     // A refusal names the key and changes nothing.
     let before = fs::read_to_string(&path).unwrap();
@@ -1851,6 +1842,5 @@ fn the_service_shows_what_the_settings_file_says_and_a_change_reaches_the_file()
         "{refused:?}"
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
-    wait_for_wallpaper(&fixture, "CPU-1", None);
     fixture.stop_controller();
 }
