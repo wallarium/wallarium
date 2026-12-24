@@ -2654,7 +2654,6 @@ struct Server {
     memory_roots: wlr_host_env::memory::Roots,
     group_terminal: std::collections::VecDeque<group_runtime::TerminalRecord>,
     /// Sound health of each Shared group in its restart episode (decision `groups/exhausted-sound-failures-start-silent`).
-    group_audio: BTreeMap<String, group_runtime::GroupAudioHealth>,
     /// Launches owed after accepted changes, started once their outputs are
     /// free (decision `groups/running-change-internal-action`).
     /// The outputs the plan in effect goes around or keeps apart.
@@ -3771,7 +3770,6 @@ impl Server {
             group_candidates: BTreeMap::new(),
             memory_roots: wlr_host_env::memory::Roots::system(),
             group_terminal: std::collections::VecDeque::new(),
-            group_audio: BTreeMap::new(),
             planned_around: BTreeSet::new(),
             active: BTreeMap::new(),
             candidates: BTreeMap::new(),
@@ -5342,7 +5340,16 @@ impl Server {
             owned_scope::LaunchSource::Spare(spare) => spare.token.clone(),
             owned_scope::LaunchSource::Parked(parked) => parked.token.clone(),
         };
-        let sound = self.wallpaper_audio_for(assignment);
+        let saved_sound = self.wallpaper_audio_for(assignment);
+        let silent = self.silent_for([assignment.output.as_str()]);
+        let sound = if silent {
+            crate::config::WallpaperAudio {
+                volume: 0,
+                ..saved_sound.clone()
+            }
+        } else {
+            saved_sound.clone()
+        };
         let (hosted, audio_receiver) = self
             .hosted_source(assignment, &sound, ticket, &token, None)?
             .unzip();
@@ -5364,7 +5371,8 @@ impl Server {
             self.quarantine_failed_launch(worker, &error);
             return Err(error);
         }
-        worker.launched.sound = sound;
+        worker.launched.sound = saved_sound;
+        worker.launched.silent = silent;
         worker.transaction_revision = self.rejections.owed(&assignment.output);
         Ok(worker)
     }

@@ -1431,7 +1431,7 @@ impl Server {
         if wanted.is_empty() {
             return Ok(GroupPlan::Retire);
         }
-        if group_retiring(group) || group.error.is_some() || self.group_muted(id) {
+        if group_retiring(group) || group.error.is_some() || group.worker.sound_rebuild {
             return Ok(GroupPlan::Relaunch);
         }
         // Every wanted member must run in this generation already; the
@@ -1660,7 +1660,7 @@ impl Server {
             // A generation that runs without sound is restarted for it; the
             // running one is silent, and a candidate equal to it would
             // count as already running once the sound is requested below.
-            let muted = self.group_muted(&id);
+            let muted = group.worker.sound_rebuild;
             let plan = match self.plan_group(group, &next, &self.enabled) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -1735,12 +1735,6 @@ impl Server {
                     }
                 }
             });
-        }
-        // A changed or restarted group sounds again (decision `groups/exhausted-sound-failures-start-silent`).
-        for entry in &next.groups {
-            if entry.members.iter().any(|m| touched.contains(m)) && intent.start {
-                self.group_audio.remove(&entry.id);
-            }
         }
         if intent.start {
             for name in &touched {
@@ -2365,10 +2359,6 @@ impl Server {
             return Ok(false);
         }
         self.admit_launch(&names)?;
-        if !names.iter().any(|name| self.fails_in_a_row(name)) {
-            // Not a restart: the sound gets another chance.
-            self.group_audio.remove(id);
-        }
         for member in &specification.members {
             self.state.recovered(&member.output)?;
         }

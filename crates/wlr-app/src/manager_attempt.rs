@@ -115,9 +115,11 @@ pub(super) enum StopKind {
 }
 
 /// What ended a process that showed a wallpaper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProcessEnd {
     Failed,
+    /// Its sound failed, and with it the process: what the sound said.
+    Sound(String),
     CompositorLost,
     /// The graphics device was lost. `through_sleep`: by a process that lived
     /// through a sleep of the machine.
@@ -652,14 +654,6 @@ impl Attempts {
             && !matches!(self.wanted.state, State::Stopped(_))
     }
 
-    /// The limit is reached because of the sound alone: one more series without
-    /// it, from `now`.
-    pub(super) fn try_silent(&mut self, now: Instant) {
-        self.wanted.failures.failures = 0;
-        self.wanted.failures.running_since = None;
-        self.wanted.state = State::Paused { until: now };
-    }
-
     /// When the pause ends.
     pub(super) fn resumes_at(&self) -> Option<Instant> {
         match self.wanted.state {
@@ -800,6 +794,22 @@ impl Server {
         self.state.failed(name, ProblemCode::LaunchFailed, reason)
     }
 
+    /// The next process for the outputs `names` starts without sound: it failed
+    /// for each of them until the limit (decision
+    /// `groups/exhausted-sound-failures-start-silent`).
+    pub(super) fn silent_for<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut names = names.into_iter().peekable();
+        names.peek().is_some() && names.all(|name| self.sound_fault(name).is_some())
+    }
+
+    /// Why the wallpaper of `name` runs without sound.
+    pub(super) fn sound_fault(&self, name: &str) -> Option<&SoundFault> {
+        match self.attempts.get(name)?.sound() {
+            Sound::Silent(fault) => Some(fault),
+            Sound::Normal | Sound::Failed(_) => None,
+        }
+    }
+
     /// The user stopped `name`: nothing starts there by itself any more.
     pub(super) fn end_pause(&mut self, name: &str) {
         if let Some(attempts) = self.attempts.get_mut(name) {
@@ -859,7 +869,7 @@ impl Server {
         let stopped = attempts.waits_for_recover().is_some();
         let limit = |failures: u8, window: usize| {
             let what = match end {
-                ProcessEnd::Failed | ProcessEnd::GpuLost { .. } => "failed",
+                ProcessEnd::Failed | ProcessEnd::Sound(_) | ProcessEnd::GpuLost { .. } => "failed",
                 ProcessEnd::CompositorLost => "lost its compositor",
                 ProcessEnd::GpuOutOfMemory => "ran out of video memory or failed",
             };
@@ -892,7 +902,18 @@ impl Server {
                 return;
             }
         } else {
-            attempts.fail(number, now, problem, None);
+            let sound = match end {
+                ProcessEnd::Sound(reason) => Some(reason),
+                _ => None,
+            };
+            let sounded = !matches!(attempts.sound(), Sound::Silent(_));
+            attempts.fail(number, now, problem, sound);
+            if sounded && let Sound::Silent(fault) = attempts.sound() {
+                eprintln!(
+                    "manager output {name}: sound failed {} times; running without sound: {}",
+                    fault.failures, fault.last
+                );
+            }
         }
         let Some(attempts) = self.attempts.get(name) else {
             return;
@@ -1137,6 +1158,9 @@ impl Server {
     /// The sound of what shows on `name` failed and was taken off. A command
     /// about the output brings it back with another process.
     fn restore_sound(&mut self, name: &str) {
+        if let Some(attempts) = self.attempts.get_mut(name) {
+            attempts.sound_changed();
+        }
         if let Some(worker) = self
             .active
             .get_mut(name)
@@ -1146,9 +1170,8 @@ impl Server {
         }
         let group = self.live_member(name).map(|(id, _)| id);
         if let Some(id) = group {
-            self.group_audio.remove(&id);
             if let Some(group) = self.groups.get_mut(&id)
-                && group.worker.launched.silent
+                && group.worker.wallpaper_sound_disabled()
             {
                 group.worker.sound_rebuild = true;
             }
@@ -1256,8 +1279,15 @@ impl Server {
                 self.process_failed(name, number, ProcessEnd::Failed, now);
             }
         }
-        if let Some(id) = group_id(key) {
-            self.silence_after_failures(id, &names, now);
+    }
+
+    /// One more failure of `key`, by its sound.
+    pub(super) fn test_sound_failed(&mut self, key: &str, now: Instant) {
+        for name in self.test_outputs(key) {
+            if let Some(number) = self.attempts_of(&name).map(|attempts| attempts.number()) {
+                let end = ProcessEnd::Sound("PulseAudio playback underrun".into());
+                self.process_failed(&name, number, end, now);
+            }
         }
     }
 

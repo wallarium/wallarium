@@ -284,6 +284,8 @@ struct Generation {
     retirement_observation: Option<String>,
     compositor_lost: bool,
     gpu_end: Option<GpuEnd>,
+    /// The fault of its sound that ended it.
+    sound_fault: Option<String>,
     force_at: Option<Instant>,
     /// Its scope has to be empty by then, killed or not; later the end is in
     /// doubt.
@@ -540,6 +542,7 @@ impl Recovery {
                 retirement_observation: None,
                 compositor_lost: false,
                 gpu_end: None,
+                sound_fault: None,
                 force_at: None,
                 proof_due: None,
                 failed: false,
@@ -753,6 +756,12 @@ impl Recovery {
             {
                 generation.close(worker.error.as_deref(), Instant::now());
             }
+        }
+    }
+    /// The sound of generation `request` is what ends it.
+    pub(super) fn sound_failed(&mut self, request: u64, reason: &str) {
+        if let Some(generation) = self.generations.get_mut(&request) {
+            generation.sound_fault = Some(bounded_reason(reason));
         }
     }
     pub(super) fn failed_active(&mut self, worker: &Worker) {
@@ -1277,7 +1286,10 @@ impl Server {
             },
             Some(GpuEnd::OutOfMemory) => ProcessEnd::GpuOutOfMemory,
             None if generation.compositor_lost => ProcessEnd::CompositorLost,
-            None => ProcessEnd::Failed,
+            None => generation
+                .sound_fault
+                .take()
+                .map_or(ProcessEnd::Failed, ProcessEnd::Sound),
         };
         let names = match group_id(&proof.output) {
             Some(_) => self.outputs_held_by_root(proof.request),
@@ -1292,12 +1304,10 @@ impl Server {
             if proof.clean != Some(true) && self.retry_armed(name) {
                 self.stop_armed_retry(name);
             } else if failed {
-                self.process_failed(name, number, end, now);
+                self.process_failed(name, number, end.clone(), now);
             }
         }
-        if failed && let Some(id) = group_id(&proof.output) {
-            self.silence_after_failures(id, &names, now);
-        }
+        if failed && let Some(id) = group_id(&proof.output) {}
     }
     /// Retires a proven-extinct candidate or superseded generation
     /// (decision `shared/group-candidate-generation-scope`): its receipt is
@@ -2060,6 +2070,7 @@ impl Recovery {
                 retirement_observation: None,
                 compositor_lost: false,
                 gpu_end: None,
+                sound_fault: None,
                 force_at: None,
                 proof_due: None,
                 failed: false,

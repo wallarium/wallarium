@@ -41,6 +41,7 @@ fn generation(output: &str, request: u64) -> Generation {
         counted: false,
         compositor_lost: false,
         gpu_end: None,
+        sound_fault: None,
         doubt: None,
     }
 }

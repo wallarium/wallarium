@@ -1351,24 +1351,6 @@ impl Completion {
 /// without sound after its sound kept failing (decision `groups/exhausted-sound-failures-start-silent`).
 pub(super) const AUDIO_DISABLED_CODE: &str = "audio-disabled-after-failures";
 
-/// Sound health of a Shared group within its restart episode (decision `groups/exhausted-sound-failures-start-silent`).
-/// Lives until the next explicit user action on the group, not in the Store:
-/// a manager restart starts the group with sound.
-#[derive(Debug, Default)]
-pub(super) struct GroupAudioHealth {
-    /// Failures of this episode caused by the group's sound, and the last one.
-    audio_failures: u32,
-    last_audio: Option<String>,
-    /// A failure that was not the sound's: the limit is not lifted.
-    other_failure: bool,
-    /// The group runs without sound: failures and last reason that led there.
-    /// Set once per episode; a later exhaustion does not mute again.
-    silenced: Option<(u32, String)>,
-    /// Since when the running generation plays without sound because its
-    /// sound failed in place (decision `groups/sound-failure-keeps-picture`); `None` for a launch without
-    /// sound (decision `groups/exhausted-sound-failures-start-silent`).
-    detached_at: Option<Instant>,
-}
 pub(super) struct GroupWorker {
     pub(super) specification: GroupSpecification,
     owner: Assignment,
@@ -3278,12 +3260,10 @@ impl Server {
         }
         group.terminal.audio_detached = true;
         group.dirty = true;
-        let health = self.group_audio.entry(id.to_owned()).or_default();
-        health.audio_failures = health.audio_failures.saturating_add(1);
-        let text = super::bounded_reason(reason);
-        health.last_audio = Some(text.clone());
-        health.silenced = Some((health.audio_failures, text));
-        health.detached_at = Some(Instant::now());
+        group.worker.audio_detached = Some(controller_audio::Detached {
+            reason: super::bounded_reason(reason),
+            since: Instant::now(),
+        });
         eprintln!(
             "manager shared group {id}: {AUDIO_DISABLED_CODE}: sound failed, the picture keeps running without sound: {reason}"
         );
@@ -3346,10 +3326,6 @@ impl Server {
             if crashed_now {
                 // No fault of the wallpaper or its sound: the bounded restart
                 // shows the same assignment, first frame or not.
-                self.group_audio
-                    .entry(group.specification.id.clone())
-                    .or_default()
-                    .other_failure = true;
                 self.group_failed(group);
             }
             let outputs = self.generation_outputs(group);
@@ -3362,16 +3338,9 @@ impl Server {
             }
         } else if crashed_now {
             group.crashed = true;
-            let health = self
-                .group_audio
-                .entry(group.specification.id.clone())
-                .or_default();
-            match audio {
-                Some(audio) => {
-                    health.audio_failures = health.audio_failures.saturating_add(1);
-                    health.last_audio = Some(super::bounded_reason(audio));
-                }
-                None => health.other_failure = true,
+            if let Some(audio) = audio {
+                self.recovery
+                    .sound_failed(group.worker.ticket.request, audio);
             }
             eprintln!(
                 "manager shared group {}: failed: {reason}",
@@ -3589,7 +3558,7 @@ impl Server {
             .iter()
             .map(|member| member.output.clone())
             .collect();
-        let muted = self.group_muted(&specification.id);
+        let muted = self.silent_for(member_names.iter().map(String::as_str));
         let mut owner = specification.members[0].clone();
         owner.output = format!("@shared:{}", specification.id);
         // One wallpaper per group (the recipe names its base project). A
@@ -4136,39 +4105,6 @@ impl Server {
                 && group.error.is_none()
         })
     }
-    /// The limit of group `id` is reached and every failure was its sound's:
-    /// one more series without sound instead of an empty desktop (decision
-    /// `groups/exhausted-sound-failures-start-silent`).
-    pub(super) fn silence_after_failures(&mut self, id: &str, names: &[String], now: Instant) {
-        let limit = |name: &String| {
-            self.attempts
-                .get(name)
-                .and_then(|attempts| attempts.waits_for_recover())
-                .is_some_and(|stop| stop.kind == StopKind::Limit)
-        };
-        if names.is_empty() || !names.iter().all(limit) {
-            return;
-        }
-        let Some(health) = self.group_audio.get_mut(id).filter(|health| {
-            health.audio_failures > 0 && !health.other_failure && health.silenced.is_none()
-        }) else {
-            return;
-        };
-        let reason = health.last_audio.take().unwrap_or_default();
-        eprintln!(
-            "manager shared group {id}: sound failed {} times; running without sound: {reason}",
-            health.audio_failures
-        );
-        *health = GroupAudioHealth {
-            silenced: Some((health.audio_failures, reason)),
-            ..GroupAudioHealth::default()
-        };
-        for name in names {
-            if let Some(attempts) = self.attempts.get_mut(name) {
-                attempts.try_silent(now);
-            }
-        }
-    }
     /// The process of `group` ended by itself. That is a failure of what it
     /// showed, not of the outputs it was taken off before.
     fn group_failed(&mut self, group: &GroupWorker) {
@@ -4203,11 +4139,12 @@ impl Server {
             .flat_map(|group| &group.members)
             .any(|member| member.expected.address.output == output && !member_detached(member))
     }
-    /// The group `id` is launched without sound (decision `groups/exhausted-sound-failures-start-silent`).
+    /// The process of group `id` runs without its sound, which failed, and no
+    /// command asked for it since.
     pub(super) fn group_muted(&self, id: &str) -> bool {
-        self.group_audio
-            .get(id)
-            .is_some_and(|health| health.silenced.is_some())
+        self.groups.get(id).is_some_and(|group| {
+            group.worker.wallpaper_sound_disabled() && !group.worker.sound_rebuild
+        })
     }
     /// Status warning of a running group without sound: its error and
     /// a `restart` record with the same audio problem code.
@@ -4220,8 +4157,18 @@ impl Server {
     )> {
         use crate::manager::bounded_problem;
         use wlr_control::protocol::ProblemCode;
-        let health = self.group_audio.get(id)?;
-        let (failures, reason) = health.silenced.as_ref()?;
+        let group = self.groups.get(id)?;
+        let detached = group.worker.audio_detached.as_ref();
+        let fault = self
+            .desired_outputs_of(id)
+            .iter()
+            .find_map(|name| self.sound_fault(name))
+            .filter(|_| group.worker.launched.silent);
+        let (failures, reason) = match (detached, fault) {
+            (Some(detached), _) => (1, &detached.reason),
+            (None, Some(fault)) => (fault.failures, &fault.last),
+            (None, None) => return None,
+        };
         let project = self
             .shared_desired
             .as_ref()?
@@ -4233,7 +4180,7 @@ impl Server {
             .project
             .display()
             .to_string();
-        if health.detached_at.is_some() {
+        if detached.is_some() {
             // Silenced in place (decision `groups/sound-failure-keeps-picture`): nothing was restarted.
             let error = bounded_problem(
                 ProblemCode::AudioDisabledAfterFailures,
@@ -4259,7 +4206,7 @@ impl Server {
         let restart = wlr_control::protocol::ProcessRestart {
             state: wlr_control::protocol::RestartState::Restarted,
             project,
-            failures: *failures,
+            failures,
             limit: u32::from(crate::restart_policy::MAX_FAILURES),
             window_failures: u32::try_from(window).unwrap_or(u32::MAX),
             window_limit: u32::try_from(crate::restart_policy::MAX_WINDOW_FAILURES)
@@ -4293,10 +4240,18 @@ impl Server {
             attempts: Some(failures),
             mute_reason: None,
         };
-        if let Some(health) = group.and_then(|id| self.group_audio.get(id))
-            && let Some((failures, reason)) = &health.silenced
+        if let Some(id) = group
+            && let Some(group) = self.groups.get(id)
         {
-            return Some(disabled(reason, health.detached_at, *failures));
+            if let Some(detached) = &group.worker.audio_detached {
+                return Some(disabled(&detached.reason, Some(detached.since), 1));
+            }
+            let names = self.desired_outputs_of(id);
+            if group.worker.launched.silent
+                && let Some(fault) = names.iter().find_map(|name| self.sound_fault(name))
+            {
+                return Some(disabled(&fault.last, None, fault.failures));
+            }
         }
         // An independent output whose sound was detached in place (decision
         // `audio/independent-sound-failure-keeps-picture`): its released slot is no longer the truth.
@@ -4307,6 +4262,15 @@ impl Server {
                 .and_then(|worker| worker.audio_detached.as_ref())
         {
             return Some(disabled(&detached.reason, Some(detached.since), 1));
+        }
+        if group.is_none()
+            && self
+                .active
+                .get(key)
+                .is_some_and(|worker| worker.launched.silent)
+            && let Some(fault) = self.sound_fault(key)
+        {
+            return Some(disabled(&fault.last, None, fault.failures));
         }
         let slot = self.audio.get(key)?;
         Some(match slot.degraded() {

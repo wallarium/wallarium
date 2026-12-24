@@ -5476,17 +5476,16 @@ fn poll_member_outputs(server: &mut Server) {
 /// CPU capability refuses a real launch).
 #[cfg(target_os = "linux")]
 fn mute(server: &mut Server) {
-    server.group_audio.insert(
-        "desk".into(),
-        GroupAudioHealth {
-            silenced: Some((5, "PulseAudio playback underrun".into())),
-            ..GroupAudioHealth::default()
-        },
-    );
+    let now = Instant::now();
+    while !server.silent_for(["A", "B"]) {
+        assert!(!server.test_exhausted(RESTART_KEY));
+        server.test_sound_failed(RESTART_KEY, now);
+    }
+    assert!(server.test_take_restart(RESTART_KEY, now));
     if let Some(group) = server.groups.get_mut("desk") {
         group.worker.launched.silent = true;
+        assert!(server.group_muted("desk"));
     }
-    assert!(server.group_muted("desk"));
 }
 
 /// Applies the edited assignments of the process containing A through the
@@ -5525,69 +5524,63 @@ fn planned_group(server: &Server, outputs: &[&str]) -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn shared_sound_failures_exhaust_into_one_launch_without_sound() {
-    use wlr_control::protocol::RestartState;
     let mut fixture = restart_fixture();
-    let root = fixture.base.root.clone();
     let proved = retired_after_sound_failure(&mut fixture);
     let server = &mut fixture.base.server;
-    for failure in 2..=5u64 {
-        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure));
+    let desired = server.shared_desired.clone();
+    let second = |failure| proved + Duration::from_secs(failure);
+    for failure in 2..=4 {
+        server.test_sound_failed(RESTART_KEY, second(failure));
+    }
+    assert!(!server.silent_for(["A", "B"]), "the limit is not reached");
+    server.test_sound_failed(RESTART_KEY, second(5));
+    assert!(server.silent_for(["A", "B"]), "one series without sound");
+    assert!(!server.test_exhausted(RESTART_KEY));
+    assert!(server.test_take_restart(RESTART_KEY, second(5)), "at once");
+
+    // Its failures take the ordinary way to the limit, whatever they are.
+    for failure in 6..=10 {
+        assert!(!server.test_exhausted(RESTART_KEY));
+        server.test_sound_failed(RESTART_KEY, second(failure));
     }
     assert!(server.test_exhausted(RESTART_KEY));
-    let desired = server.shared_desired.clone();
-    // Not qualified to launch: nothing changes yet.
-    server.test_restart(Instant::now()).unwrap();
-    assert!(!server.group_muted("desk"));
-    server.recovery.test_capability(&root);
-    server.test_restart(Instant::now()).unwrap();
-    assert!(server.group_muted("desk"), "one launch without sound");
-    assert!(
-        !server.test_exhausted(RESTART_KEY),
-        "the launch continued the episode"
-    );
-    // The CPU capability refuses its kernel admission: an ordinary blocked
-    // restart, never a second launch without sound.
-    let status = server.wire_status(&mut super::super::control::WireCache::default());
-    assert_eq!(
-        process_restart(&status, "A").unwrap().state,
-        RestartState::Blocked
-    );
-    // The muted launch hands the worker no volume; desired is not changed.
-    assert_eq!(server.shared_desired, desired);
+    assert_eq!(server.shared_desired, desired, "the wanted sound stays");
 }
 
+/// A picture without sound is better than an empty monitor, also when the sound
+/// was only one of the faults. Without a fault of the sound its limit stops it.
 #[cfg(target_os = "linux")]
 #[test]
-fn shared_failure_without_sound_and_mixed_failures_take_the_ordinary_path() {
-    // A failure that is not the sound's: the exhausted limit stays.
-    let mut fixture = restart_fixture();
-    let root = fixture.base.root.clone();
-    let group = fixture.group.take().unwrap();
-    let proved = crash_and_retire(&mut fixture, group);
-    let server = &mut fixture.base.server;
-    for failure in 2..=5u64 {
-        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure));
+fn a_mixed_series_tries_without_sound_and_one_without_sound_faults_stops() {
+    for sound_failed in [true, false] {
+        let mut fixture = restart_fixture();
+        let server = &mut fixture.base.server;
+        let now = Instant::now();
+        if sound_failed {
+            server.test_sound_failed(RESTART_KEY, now);
+        } else {
+            server.test_failed(RESTART_KEY, now);
+        }
+        for _ in 1..crate::restart_policy::MAX_FAILURES {
+            server.test_failed(RESTART_KEY, now);
+        }
+        assert_eq!(server.silent_for(["A", "B"]), sound_failed);
+        assert_eq!(server.test_exhausted(RESTART_KEY), !sound_failed);
     }
-    server.group_audio.get_mut("desk").unwrap().audio_failures = 4;
-    server.recovery.test_capability(&root);
-    server.test_restart(Instant::now()).unwrap();
-    assert!(!server.group_muted("desk"));
-    assert!(server.test_exhausted(RESTART_KEY));
+}
 
-    // Muted already: a later exhaustion, sound failures or not, does not
-    // mute again; it stays exhausted until the user acts.
+/// One output that is not tired of the sound gives the shared process its sound.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_silent_wallpaper_sounds_again_beside_one_that_sounds() {
     let mut fixture = restart_fixture();
-    let root = fixture.base.root.clone();
-    let proved = retired_after_sound_failure(&mut fixture);
     let server = &mut fixture.base.server;
-    for failure in 2..=5u64 {
-        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure));
+    for _ in 0..crate::restart_policy::MAX_FAILURES {
+        server.test_sound_failed("A", Instant::now());
     }
-    server.group_audio.get_mut("desk").unwrap().silenced = Some((5, "earlier".into()));
-    server.recovery.test_capability(&root);
-    server.test_restart(Instant::now()).unwrap();
-    assert!(server.test_exhausted(RESTART_KEY));
-    assert!(server.groups.is_empty());
+    assert!(server.silent_for(["A"]));
+    assert!(!server.silent_for(["B"]));
+    assert!(!server.silent_for(["A", "B"]));
 }
 
 /// A running muted group: a new generation after the retired sound failure.
@@ -5601,16 +5594,15 @@ fn running_muted_group(fixture: &mut RuntimeFixture) -> u64 {
     // As the fallback launch leaves it (decision `groups/exhausted-sound-failures-start-silent`).
     let server = &mut fixture.base.server;
     for failure in 2..=5u64 {
-        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure));
+        server.test_sound_failed(RESTART_KEY, proved + Duration::from_secs(failure));
     }
-    let names = server.desired_outputs_of("desk");
-    server.silence_after_failures("desk", &names, proved + Duration::from_secs(5));
     assert!(server.test_take_restart(RESTART_KEY, proved + Duration::from_secs(5)));
-    let muted = synthetic_restarted_group(fixture, &specification, &owner);
+    let mut muted = synthetic_restarted_group(fixture, &specification, &owner);
+    muted.worker.launched.silent = true;
     let request = muted.worker.ticket.request;
     let server = &mut fixture.base.server;
     server.groups.insert("desk".into(), muted);
-    mute(server);
+    assert!(server.group_muted("desk"));
     request
 }
 
@@ -5789,7 +5781,7 @@ fn sound_returns_on_start() {
     assert!(server.quarantine.is_empty(), "retired root reaped");
     server.launch_owed(false).unwrap();
     assert!(!server.launches().contains(&owed), "launch consumed");
-    assert!(!server.group_audio.contains_key("desk"));
+    assert!(!server.silent_for(["A", "B"]));
     assert!(
         server.state.outputs["A"]
             .last_failure
