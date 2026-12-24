@@ -523,3 +523,28 @@ fn a_process_whose_name_goes_to_a_neighbour_keeps_its_picture() {
         }
     }
 }
+
+/// A shows its wallpaper in a process of its own when the one it was to share
+/// with C is refused. A was not refused anything, and what shows can be stopped.
+#[test]
+fn a_refused_neighbour_takes_no_wallpaper_away() {
+    for passes in 0..10 {
+        let what = format!("{passes} passes");
+        let mut world = World::new();
+        world.sick_groups = true;
+        let [first, _] = world.good.clone();
+        world.assign(&first, &["A"]).unwrap();
+        for _ in 0..passes {
+            world.step();
+        }
+        world.assign(&first, &["C"]).unwrap();
+        world.settle_past_backoff(&what);
+        for name in ["A", "C"] {
+            let wanted = world.server().desired.contains_key(name);
+            assert_eq!(world.shows(name).is_some(), wanted, "{what}: {name}");
+        }
+        if passes > 5 {
+            world.all_show(&["A"], &first, &what);
+        }
+    }
+}

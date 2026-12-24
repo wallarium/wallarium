@@ -2030,6 +2030,22 @@ impl Server {
         })
     }
 
+    /// A process of its own shows the wanted wallpaper on `name`, or was told to.
+    pub(super) fn has_its_own_process(&self, name: &str) -> bool {
+        let shows_alone = matches!(
+            self.owners(name).showing,
+            Some(Owner::Independent {
+                slot: IndependentSlot::Active,
+                ..
+            })
+        ) && self.output_shows_its_wallpaper(name);
+        let coming = self.candidate_holds_the_only_picture(name)
+            && self.candidates.get(name).is_some_and(|worker| {
+                self.candidate_assignment(name, worker.ticket) == self.desired.get(name)
+            });
+        shows_alone || coming
+    }
+
     /// [`member_serves`] for callers outside this module.
     pub(in crate::manager_runtime) fn member_serves(
         &self,
@@ -2118,6 +2134,27 @@ impl Server {
             .collect()
     }
 
+    /// Ends what shows on outputs without a wallpaper: a refused change can take
+    /// the only one away while a process of it goes on.
+    fn end_unwanted(&mut self) {
+        let unwanted: Vec<String> = self
+            .active
+            .iter()
+            .chain(&self.candidates)
+            .filter(|(name, worker)| {
+                !self.desired.contains_key(*name)
+                    && live_independent_worker(worker)
+                    && !self.recovery.closed(worker.ticket)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in unwanted {
+            if let Err(error) = self.retire_independent(&name, None) {
+                eprintln!("manager output {name}: ending what nobody wants: {error:#}");
+            }
+        }
+    }
+
     /// Starts every owed launch whose outputs, process, scope and audio are
     /// free; drops the ones no longer wanted. A launch that fails ends the
     /// owed change of each of its outputs `failed` (decision
@@ -2143,6 +2180,7 @@ impl Server {
             self.replan();
         }
         self.follow_live_edits();
+        self.end_unwanted();
         for launch in self.launches() {
             let launched = match &launch {
                 Launch::Group(id) => self.launch_group(id),

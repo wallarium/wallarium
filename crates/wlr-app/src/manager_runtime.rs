@@ -4679,7 +4679,7 @@ impl Server {
         if activation == Some(Activation::Recover) {
             for assignment in &assignments {
                 self.recover_output(&assignment.output);
-                if !self.shows_undisturbed(&assignment.output) {
+                if self.owners(&assignment.output).showing.is_none() {
                     self.state.recovered(&assignment.output);
                 }
             }
@@ -5225,18 +5225,6 @@ impl Server {
                 .recovery
                 .group_generations(name)
                 .all(|request| request == worker.ticket.request)
-    }
-
-    /// The process of `name` shows, and no other one is on its way or in doubt.
-    fn shows_undisturbed(&self, name: &str) -> bool {
-        self.standing_doubt(name).is_none()
-            && !self.candidates.contains_key(name)
-            && !self.quarantine.iter().any(|worker| worker.output == name)
-            && self.active.get(name).is_some_and(|worker| {
-                worker.stage == Stage::Active
-                    && !worker.failed_or_finished()
-                    && !self.recovery.closed(worker.ticket)
-            })
     }
 
     fn spawn(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<Worker> {

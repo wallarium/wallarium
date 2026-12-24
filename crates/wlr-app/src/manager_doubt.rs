@@ -205,7 +205,7 @@ impl Server {
     /// [`Self::answer_doubts`], and the output takes a wallpaper again. A stop
     /// of its launches is the matter of [`Self::follow_command`].
     pub(super) fn answer_recovery(&mut self, name: &str) {
-        if self.output_requires_recovery(name) && !self.shows_undisturbed(name) {
+        if self.output_requires_recovery(name) && self.owners(name).showing.is_none() {
             self.state.recovered(name);
         }
         self.answer_doubts(name);

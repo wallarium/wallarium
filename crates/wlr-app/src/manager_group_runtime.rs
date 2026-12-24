@@ -2452,7 +2452,20 @@ impl Server {
         candidate.worker.trace_handoff("candidate-aborted");
         // The outputs whose current change this candidate carries: a
         // candidate of an older assignment ends nobody's change.
-        let outputs = self.generation_outputs(candidate);
+        let mut outputs = self.generation_outputs(candidate);
+        if refused {
+            // An output whose own process has the wallpaper up was not refused
+            // it: only sharing was. It goes on alone.
+            let own;
+            (own, outputs) = outputs
+                .into_iter()
+                .partition(|name| self.has_its_own_process(name));
+            for name in own {
+                if let Some(attempts) = self.attempts_of(&name) {
+                    attempts.part(attempts.number());
+                }
+            }
+        }
         let rejected = self.reject_outputs(&outputs, code, reason)?;
         // A newer command, a stop or a fallback holds the armed fallback
         // (`holding_fallback`): that is no refusal of the assignment.
@@ -3877,9 +3890,11 @@ impl Server {
                 }
                 for member in specification.members {
                     // The process that ended never showed this output. What
-                    // shows it keeps its frame, monitor and state (decision
-                    // `shared/no-candidate-without-output`).
-                    if self.other_process_shows(&member.output) {
+                    // shows it, or prepares for it, keeps its frame, monitor and
+                    // state (decision `shared/no-candidate-without-output`).
+                    if self.other_process_shows(&member.output)
+                        || self.owners(&member.output).has_process()
+                    {
                         continue;
                     }
                     self.state.failed(
