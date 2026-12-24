@@ -1232,8 +1232,7 @@ fn recreate_stops_when_retirement_records_a_late_task_limit() {
     let _status = status_pipe(&mut owner);
     resource_counters(&mut owner, false);
     owner.instance.startup_deadline_ns = u64::MAX;
-    owner.instance.first_paint =
-        Some(Instant::now() - UI_HEARTBEAT_BUDGET - Duration::from_millis(1));
+    owner.instance.first_paint = Some(Instant::now() - PAGE_BUDGET - Duration::from_millis(1));
     let error = owner
         .view_mut(crate::CefViewId::FIRST)
         .unwrap()
@@ -2387,7 +2386,7 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
         // The OOM case also exercises EOF at the heartbeat watchdog deadline.
         if oom {
             owner.instance.first_paint =
-                Some(Instant::now() - UI_HEARTBEAT_BUDGET - Duration::from_millis(1));
+                Some(Instant::now() - PAGE_BUDGET - Duration::from_millis(1));
         }
         assert!(matches!(
             owner
