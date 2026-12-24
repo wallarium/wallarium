@@ -85,6 +85,15 @@ pub(super) fn in_revision_order(
     changes
 }
 
+/// By output: the properties to save, and the values its process gets.
+pub(super) type LiveChanges = BTreeMap<
+    String,
+    (
+        BTreeMap<String, PropertyValue>,
+        Vec<(String, PropertyValue)>,
+    ),
+>;
+
 /// How a validated set of values reaches the running wallpaper.
 #[derive(Debug)]
 pub(super) enum PropertyPlan {
@@ -384,6 +393,24 @@ impl Server {
             .cloned()
             .collect();
         effective_values(assignment, names)
+    }
+
+    /// Saves the properties of `changes` in one revision and sends each running
+    /// separate process what is new for it. Neither a new value nor a default that
+    /// comes back needs another process.
+    pub(super) fn commit_live(&mut self, changes: LiveChanges) -> Result<()> {
+        let outputs: Vec<&str> = changes.keys().map(String::as_str).collect();
+        self.store_assignments(&outputs, |assignment| {
+            let (properties, _) = &changes[&assignment.output];
+            assignment.properties.clone_from(properties);
+        })?;
+        let mut revisions = BTreeMap::new();
+        for (output, (_, values)) in changes {
+            for (name, value) in values {
+                self.send_live(&output, &name, value, false, &mut revisions)?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns matching previews to their saved values without changing
