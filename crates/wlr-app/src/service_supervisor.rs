@@ -417,6 +417,14 @@ impl PinnedProcess {
             starttime: self.start,
         }
     }
+    /// SIGKILL to exactly this process.
+    pub(crate) fn kill(&self) -> Result<()> {
+        match rustix::process::pidfd_send_signal(&self.fd, rustix::process::Signal::KILL) {
+            // It has ended already.
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(error) => Err(error).context("killing it"),
+        }
+    }
     /// Readable once the process has ended.
     pub(crate) fn exit_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         use std::os::fd::AsFd as _;

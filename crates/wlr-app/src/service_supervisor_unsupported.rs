@@ -84,6 +84,9 @@ impl PinnedProcess {
     pub(crate) fn lifetime(&self) -> Lifetime {
         match self.0 {}
     }
+    pub(crate) fn kill(&self) -> Result<()> {
+        match self.0 {}
+    }
     pub(crate) fn exit_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         match self.0 {}
     }
