@@ -459,7 +459,7 @@ fn more_frames_begin_as_soon_as_the_stored_ones_turn_out_small() {
     let work = round.work().frames;
     assert_eq!(work, 2);
     assert!(!store.fits(3, round.held(&round.work()) + level));
-    round.store(0, &vec![0; level], [0; 2]);
+    round.in_work(0).store(&vec![0; level], [0; 2]);
     // The first one took next to nothing, so another two may be in work.
     begin(2);
     assert_eq!(round.work().frames, 2);
@@ -513,16 +513,50 @@ fn a_frame_that_ends_late_is_not_charged_for_those_that_ended_before() {
     // The first frame is compressed for a long time.
     let late = store.pack(&pixels, [0; 2]).unwrap();
     for slot in 1..4 {
-        round.store(slot, &pixels, [0; 2]);
+        round.in_work(slot).store(&pixels, [0; 2]);
     }
     let mut slot = 4;
     while store.fits(2, round.held(&round.work()) + level) {
         begin();
-        round.store(slot, &pixels, [0; 2]);
+        round.in_work(slot).store(&pixels, [0; 2]);
         slot += 1;
     }
     assert!(slot > 4, "others took the room of those that ended");
     assert!(round.work().refused.is_none());
     let held = round.held(&round.work());
     store.put(0, late, held).unwrap();
+}
+
+#[test]
+fn a_panicking_job_ends_the_round_and_reaches_the_caller() {
+    let (sender, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let layout = FrameLayout::rgba([2, 2]);
+        let store = FrameStoreBuilder::new(layout, 8, 1 << 20, "sheet.tex").unwrap();
+        let round = Round {
+            store: &store,
+            page_bytes: 64,
+            level_bytes: 16,
+            // One frame at a time, so the caller waits for the panicking one.
+            workers: 1,
+            work: Mutex::default(),
+            stored: Condvar::new(),
+        };
+        let frame = Frame {
+            page: 0,
+            origin: [0; 2],
+            seconds: 1.,
+        };
+        let mut frames: VecDeque<_> = (0..8).map(|slot| (slot, &frame)).collect();
+        let parts = std::iter::from_fn(|| round.next(&mut frames, &mut None));
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            frame_pool::test_pool(2).run(parts, |_| {
+                let _in_work = round.in_work(0);
+                panic!("a job fails");
+            });
+        }));
+        let _ = sender.send((ended.is_err(), round.work().frames));
+    });
+    let ended = done.recv_timeout(Duration::from_secs(20));
+    assert_eq!(ended, Ok((true, 0)), "the caller must not wait for ever");
 }

@@ -19,7 +19,7 @@ use super::{
     Header, MipEntry, bc, decode_level, decompress_mip, read_header, read_mip_with_layout, rgba_len,
 };
 use crate::assets::Reader;
-use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_FRAMES, crop_rows};
+use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_FRAMES, PackedFrame, crop_rows};
 use crate::{
     AnimationRepeat, ContentError, Limits, RawImage, TexelLayout, TextureSampling, invalid,
     unsupported,
@@ -126,6 +126,48 @@ struct Work {
     ahead: usize,
     /// Any refusal of a page will do; the texture is refused.
     refused: Option<ContentError>,
+    /// A job panicked. No other begins, and the pool passes the panic on.
+    panicked: bool,
+}
+
+/// A frame in work. It ends in one step whatever happens to it, because the
+/// caller waits for that: with its bytes stored, or by a panic with nothing.
+struct InWork<'round, 'store, 'asset> {
+    round: &'round Round<'store, 'asset>,
+    slot: usize,
+    /// The compressed frame, or why there is none.
+    packed: Option<Result<PackedFrame, ContentError>>,
+}
+
+impl InWork<'_, '_, '_> {
+    /// Compresses the frame, which needs no budget, and ends it.
+    fn store(mut self, level: &[u8], offset: [u32; 2]) {
+        self.packed = Some(self.round.store.pack(level, offset));
+    }
+}
+
+impl Drop for InWork<'_, '_, '_> {
+    /// Counting the bytes, giving back the buffer and the check are one step: a
+    /// sum read before the compression would still charge for frames that ended
+    /// meanwhile, whose room others have taken.
+    fn drop(&mut self) {
+        let Self { round, slot, .. } = *self;
+        let mut work = round.work();
+        let result = match self.packed.take() {
+            Some(packed) => {
+                packed.and_then(|frame| round.store.put(slot, frame, round.held(&work)))
+            }
+            None => {
+                work.panicked = true;
+                Ok(())
+            }
+        };
+        work.frames -= 1;
+        if let Err(error) = result {
+            work.refused = Some(error);
+        }
+        round.stored.notify_one();
+    }
 }
 
 impl Round<'_, '_> {
@@ -144,7 +186,7 @@ impl Round<'_, '_> {
         page: &mut Option<&'page MipEntry<'source>>,
     ) -> Option<Part<'page, 'source>> {
         let mut work = self.work();
-        while work.refused.is_none() {
+        while work.refused.is_none() && !work.panicked {
             if let Some(next) = *page {
                 let one = if work.frames == 0 {
                     self.level_bytes
@@ -173,18 +215,12 @@ impl Round<'_, '_> {
         None
     }
 
-    /// Stores a frame in work. Counting its bytes, giving back its buffer and the
-    /// check are one step: a sum read before the compression would still charge
-    /// for frames that ended meanwhile, whose room others have taken.
-    fn store(&self, slot: usize, level: &[u8], offset: [u32; 2]) {
-        let packed = self.store.pack(level, offset);
-        let mut work = self.work();
-        let result = packed.and_then(|frame| self.store.put(slot, frame, self.held(&work)));
-        work.frames -= 1;
-        if let Err(error) = result {
-            work.refused = Some(error);
+    fn in_work(&self, slot: usize) -> InWork<'_, '_, '_> {
+        InWork {
+            round: self,
+            slot,
+            packed: None,
         }
-        self.stored.notify_one();
     }
 }
 
@@ -341,8 +377,9 @@ fn decode_on(
                 );
             }
             Part::Frame(slot, frame) => {
+                let in_work = round.in_work(slot);
                 let (level, offset) = crop(&pixels, page.extent, frame.origin, layout);
-                round.store(slot, &level, offset);
+                in_work.store(&level, offset);
             }
         };
         match pool {
