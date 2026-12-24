@@ -1258,12 +1258,12 @@ impl GroupMember {
         })
     }
 
-    /// Past the presentation gate, waiting to be committed.
     /// It was told to show: its frame can be up before the word of it comes.
     pub(super) fn may_have_a_frame(&self) -> bool {
         matches!(self.stage, MemberStage::Submitted | MemberStage::Confirming)
     }
 
+    /// Past the presentation gate, waiting to be committed.
     fn first_frame_confirmed(&self) -> bool {
         self.stage == MemberStage::Confirming && self.actual_confirmed
     }
@@ -2033,7 +2033,9 @@ impl Server {
             // frame; a member that lost its output meanwhile waits for it.
             let presented =
                 activated().next().is_some() && activated().all(GroupMember::first_frame_confirmed);
-            if presented {
+            // An output of the replaced process that this one does not take waits
+            // for a process of its own (`Server::loses_its_process`).
+            if presented && !self.waits_for_left_behind(candidate) {
                 // The group's sound moves to the candidate first: a cut
                 // without overlap once its prepared source is ready, or the
                 // old sound ends with its generation (decision
@@ -2183,12 +2185,13 @@ impl Server {
             .filter(|member| !member.stop_requested)
             .map(|member| member.expected.address.output.clone())
             .collect();
-        let shown = Shown::by_group(candidate).context("the candidate has no frame yet")?;
-        let released = self.release_displaced(
-            &candidate.specification.id,
-            &joined,
-            Some(Claim::Successor(shown)),
-        );
+        let mut released = Ok(());
+        let id = &candidate.specification.id;
+        for name in joined {
+            let shown = Shown::by_group(candidate, &name).context("it has no frame yet")?;
+            let step = self.release_displaced(id, &[name], Some(Claim::Successor(shown)));
+            released = crate::web::finish(released, step);
+        }
         let Some(replaces) = candidate.replaces else {
             return released;
         };
@@ -2206,19 +2209,59 @@ impl Server {
         ));
         let mut result = released;
         for index in 0..running.members.len() {
-            if running.members[index].stop_requested {
+            let member = &running.members[index];
+            if member.stop_requested {
                 continue;
             }
+            // The others have no picture to keep (`Self::left_behind_by`).
+            let leave = Shown::by_group(candidate, &member.expected.address.output)
+                .map_or_else(Leave::without_a_picture, Leave::to_successor);
             let nonce = self
                 .revision
                 .checked_add(1)
                 .context("member stop nonce exhausted")?;
-            result = crate::web::finish(
-                result,
-                running.stop_member(index, nonce, Leave::to_successor(shown)),
-            );
+            result = crate::web::finish(result, running.stop_member(index, nonce, leave));
         }
         result
+    }
+
+    /// The outputs that show in the generation `candidate` replaces and that it
+    /// does not take.
+    fn left_behind_by<'a>(&'a self, candidate: &'a GroupWorker) -> impl Iterator<Item = &'a str> {
+        let running = self
+            .groups
+            .get(candidate.process_id())
+            .filter(|group| Some(group.worker.ticket.request) == candidate.replaces);
+        running
+            .into_iter()
+            .flat_map(GroupWorker::live_addresses)
+            .filter(|address| {
+                !candidate.has_output(&address.output) && self.picture_must_stay(address)
+            })
+            .map(|address| address.output.as_str())
+    }
+
+    /// Some output of the replaced process has no successor yet. One that is
+    /// planned for this very process, which cannot take it any more, gets its own
+    /// until its next try.
+    fn waits_for_left_behind(&mut self, candidate: &GroupWorker) -> bool {
+        let left: Vec<String> = self.left_behind_by(candidate).map(str::to_owned).collect();
+        for name in &left {
+            if self.desired_group_of(name).as_deref() == Some(candidate.process_id())
+                && let Some(attempts) = self.attempts_of(name)
+            {
+                attempts.part(attempts.number());
+            }
+        }
+        !left.is_empty()
+    }
+
+    /// The process that shows `name` is being replaced by one without it.
+    pub(super) fn loses_its_process(&self, name: &str) -> bool {
+        self.group_candidates
+            .values()
+            .filter(|candidate| !candidate.stopping)
+            .any(|candidate| self.left_behind_by(candidate).any(|output| output == name))
     }
 
     /// The generation `candidate` replaces is still in `groups`, or a
@@ -2538,15 +2581,11 @@ impl Server {
                     } else {
                         wlr_control::protocol::RejectedCode::ActivationFailed
                     };
+                    candidate.worker.error.get_or_insert_with(|| reason.clone());
+                    let failed = Leave::failed(&candidate.worker);
                     result = crate::web::finish(
                         result,
-                        self.abort_candidate(
-                            &mut candidate,
-                            true,
-                            Leave::failed(&reason),
-                            code,
-                            &reason,
-                        ),
+                        self.abort_candidate(&mut candidate, true, failed, code, &reason),
                     );
                 }
             }
@@ -3353,7 +3392,8 @@ impl Server {
                     .get_or_insert_with(|| bounded(&error));
             }
         } else {
-            let _ = group.stop(Leave::failed(&reason));
+            let failed = Leave::failed(&group.worker);
+            let _ = group.stop(failed);
         }
         let mut result = Ok(());
         let mut rolled_back = false;
@@ -3830,7 +3870,7 @@ impl Server {
                         reason.unwrap_or(super::owned_scope::UNREPORTED_END),
                     )?;
                     self.state.cancel(&member.output);
-                    self.state.group_member_unbound(&member.output)?;
+                    self.state.group_member_left(&member.output)?;
                     self.state.recovered(&member.output);
                 }
             }
@@ -5175,7 +5215,7 @@ impl Server {
                     .revision
                     .checked_add(1)
                     .context("member stop nonce exhausted")?;
-                group.stop_member(index, nonce, Leave::failed(&reason))?;
+                group.stop_member(index, nonce, Leave::too_late())?;
             }
         }
         let finished = group.members.iter().all(member_detached)

@@ -5490,7 +5490,7 @@ fn poll_member_outputs(server: &mut Server) {
         assert_eq!(server.seen_outputs.connected(name), Some(true));
         assert_eq!(
             server.state.outputs[name].connection,
-            crate::manager::Connection::Absent,
+            crate::manager::Connection::Unknown,
             "the watch does not supply a worker binding"
         );
     }
@@ -5763,8 +5763,9 @@ fn sound_returns_on_start() {
     assert!(server.revision > revision, "start was accepted");
     assert!(!server.group_muted("desk"));
 
-    // A running muted group: Start retires it (a stop, not a failure) and
-    // starts it again with sound once it is gone.
+    // A running muted group: Start replaces it (a stop, not a failure) by one
+    // with sound.
+    super::transitions::seam::assume_candidate_starts(true);
     let mut fixture = restart_fixture();
     let root = fixture.base.root.clone();
     let request = running_muted_group(&mut fixture);
@@ -5773,8 +5774,7 @@ fn sound_returns_on_start() {
     run_accepted(server, Request::Start { outputs: None })
         .expect("start of a running group needs no new generation offer");
     assert!(!server.group_muted("desk"), "sound requested again");
-    // The muted generation is not at fault, and the new one is owed. It waits
-    // for the first frame of this one, which still prepares.
+    // The muted generation is not at fault, and the new one is owed.
     let group = &server.groups["desk"];
     assert!(!group.crashed && group.error.is_none());
     let owed = crate::manager_runtime::group_runtime::Launch::Group("desk".into());

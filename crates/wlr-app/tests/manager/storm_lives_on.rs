@@ -383,3 +383,119 @@ fn command_during_a_change(names: &[&str], dies: bool, command: Meanwhile, passe
         assert_eq!(world.launches - before, 1, "{what}: it joins the change");
     }
 }
+
+/// A left a shared process, and its own one has not said a word yet: its monitor
+/// is there all the same, and a wallpaper for everybody gets one process.
+#[test]
+fn a_monitor_whose_process_starts_is_planned_with_the_others() {
+    for passes in 0..14 {
+        let what = format!("{passes} passes");
+        let mut world = World::new();
+        let [first, second] = world.good.clone();
+        world.assign(&first, &["A", "B"]).unwrap();
+        world.settle(&what);
+        world.assign(&second, &["A"]).unwrap();
+        for _ in 0..passes {
+            world.step();
+        }
+        world.assign(&first, &OUTPUTS).unwrap();
+        world.settle_past_backoff(&what);
+        world.all_show(&OUTPUTS, &first, &what);
+        let shown = world.pids_of("A").0;
+        for name in OUTPUTS {
+            assert_eq!(world.pids_of(name).0, shown, "{what}: {name}");
+        }
+    }
+}
+
+/// Why the last process failed is told after the restart too, until the wallpaper
+/// has run well for a minute or is chosen anew.
+#[test]
+fn the_last_failure_is_told_after_the_restart() {
+    for names in SHARES {
+        for chosen_anew in [false, true] {
+            let mut world = World::new();
+            let [first, second] = world.good.clone();
+            world.assign(&first, names).unwrap();
+            world.settle("shown");
+            world.kill_shown("A");
+            world.settle_past_backoff("restarted");
+            world.all_show(names, &first, "restarted");
+            let told = |world: &mut World| {
+                let output = &world.server().state.outputs["A"];
+                output
+                    .last_failure
+                    .as_ref()
+                    .map(|failure| failure.code.clone())
+            };
+            assert_eq!(
+                told(&mut world),
+                Some(ProblemCode::ProcessExited),
+                "{names:?}"
+            );
+            if chosen_anew {
+                world.assign(&second, names).unwrap();
+                world.settle("another one");
+            } else {
+                let server = world.server();
+                server.observe_running_outputs(Instant::now());
+                server.observe_running_outputs(Instant::now() + Duration::from_secs(61));
+            }
+            assert_eq!(told(&mut world), None, "{names:?}, {chosen_anew}");
+        }
+    }
+}
+
+/// A leaves the process it shares with B for the one of C while that process is
+/// being replaced for another volume. B shows until it has a process of its own.
+#[test]
+fn a_neighbour_that_is_left_behind_keeps_its_picture() {
+    for (shares, joins) in [(["A", "B"], "C"), (["A", "C"], "B")] {
+        for passes in 0..14 {
+            let what = format!("{shares:?}, {joins}, {passes} passes");
+            let mut world = World::new();
+            let [first, second] = world.good.clone();
+            world.assign(&first, &shares).unwrap();
+            world.assign(&second, &[joins]).unwrap();
+            world.settle(&what);
+            world.volume("A", 40).unwrap();
+            for _ in 0..passes {
+                world.step();
+            }
+            world.assign(&second, &["A"]).unwrap();
+            world.settle_past_backoff(&what);
+            world.all_show(&["A", joins], &second, &what);
+            world.all_show(&[shares[1]], &first, &what);
+            let dark: Vec<_> = world.darkened.iter().map(ToString::to_string).collect();
+            assert!(dark.is_empty(), "{what}: {dark:?}");
+        }
+    }
+}
+
+/// All three get the wallpaper of A and B, and the volume of B is changed while
+/// the process for all prepares: C has only its frame, A and B only the old one.
+#[test]
+fn a_volume_changed_during_a_merge_leaves_no_monitor_dark() {
+    for passes in 0..14 {
+        let what = format!("{passes} passes");
+        let mut world = World::new();
+        let [first, _] = world.good.clone();
+        world.assign(&first, &["A", "B"]).unwrap();
+        world.settle(&what);
+        world.assign(&first, &OUTPUTS).unwrap();
+        for _ in 0..passes {
+            world.step();
+        }
+        world.volume("B", 40).unwrap();
+        world.settle_past_backoff(&what);
+        world.all_show(&OUTPUTS, &first, &what);
+        let dark: Vec<_> = world.darkened.iter().map(ToString::to_string).collect();
+        assert!(dark.is_empty(), "{what}: {dark:?}");
+        for name in OUTPUTS {
+            assert!(
+                world.server().rejections.owed(name).is_none(),
+                "{what}: {name}"
+            );
+        }
+    }
+}

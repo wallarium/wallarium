@@ -181,6 +181,15 @@ pub(crate) enum Connection {
     Present,
 }
 
+impl Connection {
+    fn after_a_leave(self) -> Self {
+        match self {
+            Self::Present => Self::Unknown,
+            known => known,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     WaitingForOutput,
@@ -465,12 +474,24 @@ impl Manager {
         output.running = false;
         Ok(())
     }
+    /// The member on `name` lost its output.
     pub(crate) fn group_member_unbound(&mut self, name: &str) -> Result<()> {
+        self.group_member_off(name, Connection::Absent)
+    }
+
+    /// The member on `name` left it. That tells nothing about the monitor: what
+    /// was known to be away still is, what was there may be.
+    pub(crate) fn group_member_left(&mut self, name: &str) -> Result<()> {
+        let output = self.outputs.get(name).context("unknown group member")?;
+        self.group_member_off(name, output.connection.after_a_leave())
+    }
+
+    fn group_member_off(&mut self, name: &str, connection: Connection) -> Result<()> {
         let output = self.outputs.get_mut(name).context("unknown group member")?;
         // A running member withdrawn next to a bound candidate leaves the
         // output connected: the candidate is on it.
         if !output.candidate_bound() {
-            output.connection = Connection::Absent;
+            output.connection = connection;
         }
         output.running = false;
         if let Some(pending) = &mut output.pending {
@@ -516,12 +537,12 @@ impl Manager {
             return Ok(());
         }
         if output.pending.is_none() {
-            return self.group_member_unbound(name);
+            return self.group_member_left(name);
         }
         // An independent candidate that waits for the output keeps waiting.
         output.running = false;
         if !output.candidate_bound() {
-            output.connection = Connection::Absent;
+            output.connection = output.connection.after_a_leave();
         }
         Ok(())
     }
@@ -607,7 +628,6 @@ impl Manager {
             output.pending.is_none(),
             "cancel and retire the previous candidate before replacing it"
         );
-        output.last_failure = None;
         let pending = output.open(self.requests.next()?, assignment, now);
         Ok(output.pending.insert(pending).ticket)
     }
@@ -741,7 +761,7 @@ impl Manager {
         if output.pending.is_some() || output.candidate.is_some() {
             return Ok(());
         }
-        self.group_member_unbound(name)
+        self.group_member_left(name)
     }
 
     /// The last failure of the output: `code` names the cause, `reason` is

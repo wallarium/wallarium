@@ -1746,9 +1746,26 @@ fn forget_output_forgets_only_disconnected_monitors() {
         }
         thread::sleep(Duration::from_millis(20));
     };
+    // Nothing will prove that end. Forgetting it once more answers for it.
+    client
+        .request(forget(&["GONE"]))
+        .expect("a process that did not end cleanly is no reason to refuse");
+    let gone = loop {
+        let Reply::Status(status) = client.request(Request::Status {}).unwrap() else {
+            panic!("status");
+        };
+        if status.outputs.iter().all(|output| output.name != "GONE") {
+            break true;
+        }
+        if Instant::now() > deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     let errors = Arc::clone(&harness.poll_errors);
     let server = harness.finish();
     assert_eq!(*errors.lock().unwrap(), Vec::<String>::new(), "poll failed");
+    assert!(gone, "it is not told of any more");
     let reappeared = reappeared.expect("the unacknowledged cleanup is reported");
     assert_eq!(reappeared.stage, WireStage::RecoveryRequired);
     assert_eq!(reappeared.desired, None, "the assignment stays forgotten");

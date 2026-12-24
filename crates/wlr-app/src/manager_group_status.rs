@@ -53,7 +53,7 @@ impl Server {
                 .iter()
                 .filter(|member| !member_detached(member))
                 .map(|member| &member.expected.address.output)
-                .filter(|output| !self.forgetting.contains(*output))
+                .filter(|output| !self.forgotten(output))
                 .cloned()
                 .collect()
         })

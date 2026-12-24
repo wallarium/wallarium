@@ -1600,7 +1600,7 @@ fn empty_and_blocked(world: &mut World, wallpaper: &Assignment, blocked: &[&str]
 }
 
 /// The monitor in the middle waits for `recover`. A `start` of the others
-/// gives them one process without it, and its own `recover` brings it back.
+/// gives them one process without it, and its own `start` brings it back.
 #[test]
 fn the_neighbours_of_a_blocked_output_share_a_process_without_it() {
     let mut world = World::new();
@@ -1617,20 +1617,15 @@ fn the_neighbours_of_a_blocked_output_share_a_process_without_it() {
     assert_eq!(world.shows("A"), Some(first.project.as_path()));
     assert_eq!(world.shows("C"), Some(first.project.as_path()));
     assert_eq!(world.shows("B"), None);
-    let outputs = Some(OutputSet::one("B").unwrap());
     let before = world.launches;
-    world.command(Request::Start { outputs }).unwrap();
-    let revision = world.server().revision;
-    world.settle("B still waits for recover");
+    world.start().unwrap();
+    world.settle("a start of all leaves B alone");
     assert_eq!(world.launches, before);
-    let ended = world.server().events.iter().any(|event| {
-        matches!(event, Event::Transaction { output, revision: of, code: Some(code), .. }
-            if output == "B" && *of == revision && *code == wlr_control::protocol::RejectedCode::RecoveryRequired)
-    });
-    assert!(ended, "the start of B is answered with its stop");
+    assert_eq!(world.shows("B"), None);
 
-    world.recover().unwrap();
-    world.settle("recovered");
+    let outputs = Some(OutputSet::one("B").unwrap());
+    world.command(Request::Start { outputs }).unwrap();
+    world.settle("a start of B by name is another try");
     for name in OUTPUTS {
         assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
         assert_eq!(group(&mut world, name), group(&mut world, "A"));

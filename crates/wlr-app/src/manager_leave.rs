@@ -20,6 +20,9 @@ pub(super) enum Claim {
     /// The one retry of a shared process that ran out of a resource (decision
     /// `shared/group-make-before-break`).
     RetryForResources,
+    /// The content of the candidate is not for a shared process (decision
+    /// `shared/auto-topology`, transition 7).
+    ContentRefused,
     /// A process that leaves holds the output, or no display answers: nothing
     /// can prepare beside the picture (decision `shared/detach-make-before-break`).
     OutputHeld,
@@ -35,8 +38,10 @@ impl Shown {
         (worker.stage.irreversible_handoff() || worker.stage == Stage::Active).then_some(Self(()))
     }
 
-    pub(super) fn by_group(candidate: &GroupWorker) -> Option<Self> {
-        candidate.candidate_took_over().then_some(Self(()))
+    /// `candidate` has the output `name`: its frame, or its place when the
+    /// monitor is away.
+    pub(super) fn by_group(candidate: &GroupWorker, name: &str) -> Option<Self> {
+        (candidate.candidate_took_over() && candidate.has_output(name)).then_some(Self(()))
     }
 }
 
@@ -47,6 +52,9 @@ enum Reason {
     MonitorAway,
     ServiceStops,
     Failed,
+    SoundFailed,
+    TooLate,
+    WithdrawnBefore,
     LeavesAlready,
     Claimed(Claim),
 }
@@ -57,14 +65,37 @@ enum Reason {
 pub(super) struct Leave(Reason);
 
 impl Leave {
-    /// The process failed as `why` says: it serves its output no more.
-    pub(super) fn failed(why: &str) -> Self {
-        debug_assert!(!why.is_empty(), "a failure without a word");
+    /// `worker` said that it failed, or its end was seen.
+    pub(super) fn failed(worker: &Worker) -> Self {
+        debug_assert!(
+            worker.error.is_some() || worker.closed || worker.exit.is_some(),
+            "a process without a failure is said to have failed"
+        );
         Self(Reason::Failed)
+    }
+
+    /// The hosted sound of the candidate failed, and it cannot show without it.
+    pub(super) fn for_its_sound() -> Self {
+        Self(Reason::SoundFailed)
+    }
+
+    /// A step of the process that the manager waited for did not come in time.
+    pub(super) fn too_late() -> Self {
+        Self(Reason::TooLate)
+    }
+
+    /// The picture was withdrawn already, for a handoff of the sound that failed.
+    pub(super) fn after_its_withdrawal() -> Self {
+        Self(Reason::WithdrawnBefore)
     }
 
     pub(super) fn to_successor(shown: Shown) -> Self {
         Self(Reason::Claimed(Claim::Successor(shown)))
+    }
+
+    /// It shows nothing that has to stay.
+    pub(super) fn without_a_picture() -> Self {
+        Self(Reason::NoPicture)
     }
 
     /// `worker` was asked to go before, or its end was seen.
@@ -125,6 +156,16 @@ impl Server {
         } else {
             Some(Leave(Reason::NoPicture))
         }
+    }
+
+    /// The member at `address` shows an output that is to show, and no other
+    /// process does.
+    pub(super) fn picture_must_stay(&self, address: &MemberAddress) -> bool {
+        let name = &address.output;
+        self.member_has_the_picture(address)
+            && self.enabled.contains(name)
+            && self.desired.contains_key(name)
+            && !self.output_absent(name)
     }
 
     /// Whether the separate processes of `name` may leave.

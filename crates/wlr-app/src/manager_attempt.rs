@@ -356,7 +356,7 @@ impl Attempts {
 
     /// `start`: another try, unless the wallpaper waits for `recover`. The
     /// failures of the last hour stay.
-    pub(super) fn start(&mut self) -> Result<(), &Stop> {
+    pub(super) fn start(&mut self) {
         if self.waits_for_recover().is_none() {
             let window = self.wanted.failures.recent.clone();
             let progress = self.wanted.progress;
@@ -368,7 +368,6 @@ impl Attempts {
                 self.wanted.progress = progress;
             }
         }
-        self.waits_for_recover().map_or(Ok(()), Err)
     }
 
     /// The user's `stop` ends a pause: nothing starts by itself any more. A
@@ -601,7 +600,10 @@ pub(crate) enum Asked {
     Recover,
     /// A document or a setting: a try only where the wallpaper became another.
     Edit,
+    /// These outputs by name: whoever presses it wants another try.
     Start,
+    /// Whatever is off and may start.
+    StartAll,
 }
 
 impl Server {
@@ -620,9 +622,9 @@ impl Server {
         let now = Instant::now();
         for name in named {
             self.restore_sound(name);
-            if asked == Asked::Start {
+            if matches!(asked, Asked::Start | Asked::StartAll) {
                 // Whoever starts a wallpaper gives the process before it time.
-                self.answer_doubts(name);
+                self.answer_recovery(name);
             }
             if asked == Asked::Choice {
                 self.reread_files(name);
@@ -639,16 +641,25 @@ impl Server {
                 self.attempts.insert(name.clone(), Attempts::new(of));
                 continue;
             };
+            let before = attempts.number();
             match asked {
                 _ if !named.contains(name) => attempts.resume_with_neighbour(),
                 Asked::Choice | Asked::Recover => attempts.choose(refusal_key(wanted)),
-                Asked::Start => {
-                    // One that waits for `recover` keeps its stop: the change
-                    // ends with that reason.
-                    let _ = attempts.start();
+                Asked::Start if attempts.waits_for_recover().is_some() => {
+                    attempts.choose(refusal_key(wanted));
                 }
+                // One that waits for `recover` keeps its stop: the change ends
+                // with that reason.
+                Asked::Start | Asked::StartAll => attempts.start(),
                 Asked::Edit if changed => attempts.edit(refusal_key(wanted), now),
                 Asked::Edit => attempts.resume_with_neighbour(),
+            }
+            if attempts.number() != before
+                && attempts.waits_for_recover().is_none()
+                && let Some(output) = self.state.outputs.get_mut(name)
+            {
+                // Nothing is held against a new try.
+                output.last_failure = None;
             }
         }
         // What shows already answers for this command.
@@ -1252,6 +1263,13 @@ impl Server {
             .collect();
         for (name, attempts) in &mut self.attempts {
             attempts.observe(attempts.number(), running.contains(name), now);
+            if running.contains(name)
+                && attempts.failures().0 == 0
+                && let Some(output) = self.state.outputs.get_mut(name)
+            {
+                // It has run well since: that is over.
+                output.last_failure = None;
+            }
         }
     }
 

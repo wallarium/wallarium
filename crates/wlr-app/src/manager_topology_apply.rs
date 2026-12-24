@@ -48,10 +48,6 @@ impl Server {
     ) {
         for action in actions {
             match action {
-                TopologyAction::Merge { into, outputs }
-                | TopologyAction::Launch(PlannedProcess::Shared { id: into, outputs }) => {
-                    failures.record(&outputs, self.apply_merge(&into, &outputs));
-                }
                 TopologyAction::Detach { process, output } => {
                     failures.record([&output], self.apply_detach(&process, &output));
                 }
@@ -66,8 +62,11 @@ impl Server {
                 }
                 // A separate process whose output has no assignment or is
                 // disabled was stopped by its command; an absent one waits.
+                // What a new or changed Shared process needs is owed to it
+                // (`launch_group`), and it chooses how it takes the outputs.
                 TopologyAction::Keep(_)
-                | TopologyAction::Launch(PlannedProcess::Separate { .. })
+                | TopologyAction::Merge { .. }
+                | TopologyAction::Launch(_)
                 | TopologyAction::Retire(PlannedProcess::Separate { .. }) => {}
             }
         }
