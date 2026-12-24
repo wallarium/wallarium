@@ -261,6 +261,26 @@ pub fn broadcast_chunks<C: Send>(
 mod pool_tests {
     use super::*;
 
+    #[test]
+    fn frame_work_goes_before_queued_parts() {
+        const PARTS: usize = 64;
+        let pool = test_pool(2);
+        let done = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                pool.run((0..PARTS).collect(), |_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    done.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            while done.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            broadcast_chunks(&pool, 0..2, false, |_| {});
+            assert!(done.load(Ordering::Relaxed) < PARTS / 2);
+        });
+    }
+
     fn assert_partition(ranges: &[Range<usize>], len: usize) {
         let mut end = 0;
         for range in ranges {

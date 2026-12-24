@@ -327,10 +327,9 @@ fn budget_counts_compressed_frames_the_page_and_one_expanded_frame() {
     let RawImage::Animated(frames) = decode(&data, Limits::default()).unwrap().0 else {
         panic!("animated sheet");
     };
-    // The last frame is stored while the 64-byte page and a 16-byte crop per
-    // worker are still held.
-    let workers = frame_pool::shared(frame_pool::THREADS).map_or(1, FramePool::current_num_threads);
-    let exact = frames.retained_bytes() + 64 + workers.min(4) * 16;
+    // The last frame is stored while the 64-byte page and its 16-byte crop are
+    // still held; more workers must not need more.
+    let exact = frames.retained_bytes() + 64 + 16;
     for (decoded_bytes, admitted) in [(exact, true), (exact - 1, false)] {
         let limits = Limits {
             decoded_bytes,
@@ -390,4 +389,42 @@ fn video_textures_are_explicit_refusals() {
     let error = decode(&video.bytes(), Limits::default()).unwrap_err();
     assert!(matches!(error, ContentError::Unsupported { .. }));
     assert!(error.to_string().contains("video texture"));
+}
+
+#[test]
+fn the_pool_never_refuses_a_sheet_that_fits_in_turn() {
+    let pool = frame_pool::test_pool(4);
+    // Every frame alike: easy to compress. Noise: grows when compressed.
+    for noise in [false, true] {
+        let mut sheet = Sheet::grid(&[0.1]);
+        sheet.pages = vec![[128, 128]; 6];
+        sheet.frame = [32, 32];
+        sheet.frames = (0..24u32)
+            .map(|i| (i / 4, 0.1, [(i % 4 * 32) as f32, 0., 32., 0., 0., 32.]))
+            .collect();
+        let mut data = sheet.bytes();
+        if noise {
+            let first = 18 + 28 + 9 + 4;
+            for page in data[first..].as_chunks_mut::<{ 24 + 128 * 128 * 4 }>().0 {
+                for (i, byte) in (0u32..).zip(&mut page[24..]) {
+                    *byte = (i.wrapping_mul(2_654_435_761) >> 13) as u8;
+                }
+            }
+        }
+        let decode = |pool, decoded_bytes| {
+            let limits = Limits {
+                decoded_bytes,
+                ..Limits::default()
+            };
+            decode_on(pool, &data, "sheet.tex", limits, &mut || Ok(()))
+        };
+        let page = 128 * 128 * 4;
+        let mut admitted = 0;
+        for limit in (page..8 * page).step_by(4096) {
+            let in_turn = decode(None, limit).ok();
+            admitted += usize::from(in_turn.is_some());
+            assert_eq!(decode(Some(&pool), limit).ok(), in_turn, "limit {limit}");
+        }
+        assert!(admitted > 0);
+    }
 }

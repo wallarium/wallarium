@@ -7,7 +7,10 @@
 //! shader samples the identity transform. Only axis-aligned integral frames are
 //! admitted.
 
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use wlr_cpu::frame_pool::{self, FramePool};
 
@@ -94,10 +97,11 @@ struct PageBlocks<'a> {
     size: [usize; 2],
 }
 
-/// Work of one round: the next page, or a shown frame of the current one.
+/// Work of one round: the next page, or shown frames of the current one while
+/// any are left.
 enum Part<'page, 'source> {
     Page(&'page MipEntry<'source>),
-    Frame(usize, &'page Frame),
+    Frames,
 }
 
 /// Expands a page into the layout its frames are cropped from.
@@ -151,8 +155,9 @@ fn crop(
 ///
 /// Pages and the frame table are validated before any page is decompressed.
 /// The frames of a page are stored by the shared frame pool while the next page
-/// is expanded, if both pages fit; the compressed frames, one expanded frame, the
-/// pages and the frames in work stay within `limits.decoded_bytes`. Zero-duration frames are never shown by upstream's
+/// is expanded. A page and one of its frames in work are always needed; the next
+/// page and more frames at once only take room nothing else may need, so a sheet
+/// that fits in turn is never refused. All of it stays within `limits.decoded_bytes`. Zero-duration frames are never shown by upstream's
 /// subtraction walk and are dropped; when every duration is zero upstream shows
 /// frame zero forever (`fmod(t, 0)` is NaN), so the result is static.
 ///
@@ -160,6 +165,18 @@ fn crop(
 /// Rejects malformed headers/tables/pages, rotated or fractional frames, frames
 /// outside their page, budgets, and propagates every checkpoint error.
 pub(crate) fn decode_animated_texture(
+    data: &[u8],
+    asset: &str,
+    limits: Limits,
+    checkpoint: &mut impl FnMut() -> Result<(), ContentError>,
+) -> Result<(RawImage, TextureSampling), ContentError> {
+    let pool = frame_pool::shared(frame_pool::THREADS);
+    decode_on(pool, data, asset, limits, checkpoint)
+}
+
+/// [`decode_animated_texture`] on the workers of `pool`, or in turn without one.
+fn decode_on(
+    pool: Option<&FramePool>,
     data: &[u8],
     asset: &str,
     limits: Limits,
@@ -203,13 +220,12 @@ pub(crate) fn decode_animated_texture(
         .enumerate()
         .filter(|(index, _)| shown_on(*index).next().is_some())
         .peekable();
-    let pool = frame_pool::shared(frame_pool::THREADS);
     let workers = pool.map_or(1, FramePool::current_num_threads);
+    let level_bytes = store.level_bytes()?;
     let mut ahead = None;
     while let Some((index, page)) = pages.next() {
         checkpoint()?;
-        // Every worker holds one cropped frame beside the page.
-        let held = page.decoded_len + workers.min(shown_on(index).count()) * store.level_bytes()?;
+        let held = page.decoded_len + level_bytes;
         store.admit(held)?;
         let pixels = match ahead.take() {
             Some(pixels) => pixels,
@@ -219,19 +235,21 @@ pub(crate) fn decode_animated_texture(
         // A page is one LZ4 stream, so the next one is expanded while the frames
         // of this one are compressed. An embedded image stays on this thread,
         // which knows the store of decoded pictures.
+        let count = shown_on(index).count();
+        let room = store.room(count, held)?.unwrap_or(0);
         let next = pages.peek().map(|(_, next)| *next).filter(|next| {
-            pool.is_some()
-                && header.embedded == u32::MAX
-                && store.admit(held + next.decoded_len).is_ok()
+            pool.is_some() && header.embedded == u32::MAX && next.decoded_len <= room
         });
-        let held = held + next.map_or(0, |next| next.decoded_len);
+        let ahead_bytes = next.map_or(0, |next| next.decoded_len);
+        let more = ((room - ahead_bytes) / level_bytes).min(workers.min(count) - 1);
+        let held = held + ahead_bytes + more * level_bytes;
         let expanded = OnceLock::new();
         let failure = OnceLock::new();
-        let parts: Vec<_> = next
-            .map(Part::Page)
-            .into_iter()
-            .chain(shown_on(index).map(|(slot, frame)| Part::Frame(slot, frame)))
-            .collect();
+        let frames = Mutex::new(shown_on(index));
+        let next_frame = || {
+            let mut frames = frames.lock().expect("taking a frame cannot panic");
+            frames.next().filter(|_| failure.get().is_none())
+        };
         let process = |part: Part<'_, '_>| match part {
             Part::Page(next) => {
                 let pixels = page_pixels(next, &header, texels, asset, limits);
@@ -240,15 +258,21 @@ pub(crate) fn decode_animated_texture(
                     "one part expands the next page"
                 );
             }
-            Part::Frame(..) if failure.get().is_some() => {}
-            Part::Frame(slot, frame) => {
-                let (level, offset) = crop(&pixels, page.extent, frame.origin, layout);
-                if let Err(error) = store.set(slot, &level, offset, held) {
-                    // Any refusal of this page will do; the texture is refused.
-                    let _ = failure.set(error);
+            Part::Frames => {
+                while let Some((slot, frame)) = next_frame() {
+                    let (level, offset) = crop(&pixels, page.extent, frame.origin, layout);
+                    if let Err(error) = store.set(slot, &level, offset, held) {
+                        // Any refusal of this page will do; the texture is refused.
+                        let _ = failure.set(error);
+                    }
                 }
             }
         };
+        let parts: Vec<_> = next
+            .map(Part::Page)
+            .into_iter()
+            .chain((0..=more).map(|_| Part::Frames))
+            .collect();
         match pool {
             Some(pool) => pool.run(parts, process),
             None => parts.into_iter().for_each(process),

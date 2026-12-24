@@ -365,6 +365,22 @@ impl<'a> FrameStoreBuilder<'a> {
         Ok(())
     }
 
+    /// Bytes left beside `held` of the caller once `frames` more are stored,
+    /// however badly they compress; `None` when that may not fit.
+    pub(crate) fn room(&self, frames: usize, held: usize) -> Result<Option<usize>, ContentError> {
+        let level = self.level_bytes()?;
+        let chunk = self.layout.chunk_bytes(self.asset)?;
+        let bound = lz4_flex::block::get_maximum_output_size;
+        let largest = level / chunk * bound(chunk) + bound(level % chunk);
+        let stored = self.stored_bytes.load(Ordering::Relaxed);
+        Ok(largest
+            .checked_mul(frames)
+            .and_then(|bytes| bytes.checked_add(stored))
+            .and_then(|bytes| bytes.checked_add(self.frame_bytes))
+            .and_then(|bytes| bytes.checked_add(held))
+            .and_then(|bytes| self.limit.checked_sub(bytes)))
+    }
+
     /// Raw bytes of one frame, for a caller that counts what it holds.
     pub(crate) fn level_bytes(&self) -> Result<usize, ContentError> {
         self.layout.bytes(self.asset)
