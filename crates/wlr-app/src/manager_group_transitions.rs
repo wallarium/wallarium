@@ -3331,6 +3331,9 @@ impl Server {
                 "private automatic subset is startup Apply only"
             );
         }
+        // The peers of a wallpaper chosen again start anew with it.
+        let mut chosen_now = command.chosen().cloned().unwrap_or_default();
+        chosen_now.extend(again.iter().cloned());
         let intent = Intent {
             touched,
             again,
@@ -3340,7 +3343,7 @@ impl Server {
                 Some(Activation::Recover) => Asked::Recover,
                 _ => Asked::Edit,
             },
-            chosen: command.chosen().cloned().unwrap_or_default(),
+            chosen: chosen_now,
         };
         if activation == Some(Activation::Recover) {
             // Recovery changed the output state after planning.
@@ -3371,7 +3374,8 @@ impl Server {
                     return work(server);
                 }
                 let mut failures = server.retire_removed(&removed);
-                let revisions = work(server);
+                // First: what cannot be taken off is the failure of that output, and
+                // the others go on.
                 failures.merge(server.reconcile_removal(
                     &current,
                     &Intent {
@@ -3382,6 +3386,7 @@ impl Server {
                         chosen: BTreeSet::new(),
                     },
                 ));
+                let revisions = work(server);
                 server.track_shared_removal(revision, &removed, failures);
                 revisions
             };

@@ -679,20 +679,7 @@ impl World {
     /// The user's command; a refusal is an answer too.
     fn command(&mut self, request: Request) -> Result<()> {
         let what = format!("{request:?}");
-        let mut result = run_accepted(self.server(), request.clone());
-        // As the loop does: a change waits for an output that is still busy.
-        for _ in 0..500 {
-            let busy = result.as_ref().is_err_and(|error| {
-                let code = crate::manager_runtime::control::error_code(error, false);
-                code == wlr_control::protocol::ErrorCode::PendingTransaction
-            });
-            if !busy || !matches!(request, Request::Change(_)) {
-                break;
-            }
-            self.step();
-            result = run_accepted(self.server(), request.clone());
-        }
-        let result = result.map(|reply| {
+        let result = run_accepted(self.server(), request).map(|reply| {
             if let ServerFrame::Result {
                 reply: Reply::Accepted { revision, .. } | Reply::Changed { revision, .. },
                 ..
