@@ -440,9 +440,10 @@ fn a_change_of_the_service_retires_the_spare() {
     poll_until(&mut fixture, connected);
     crate::manager_runtime::tests::run_accepted(
         &mut fixture.server,
-        crate::manager_runtime::tests::changes::service(
-            &wlr_control::protocol::ManagerSettings::default(),
-        ),
+        crate::manager_runtime::tests::changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(false),
+            ..Default::default()
+        }),
     )
     .unwrap();
     assert!(fixture.server.recovery.spares.spare().is_none());

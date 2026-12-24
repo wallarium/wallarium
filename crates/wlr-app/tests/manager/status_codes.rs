@@ -312,7 +312,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
     )
     .unwrap();
     let ServerFrame::Result {
-        reply: Reply::Status(status),
+        reply: Reply::Changed { status, .. },
         ..
     } = reply
     else {
