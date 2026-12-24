@@ -192,8 +192,9 @@ fn an_emitter_hears_the_loudest_band_and_the_mean_of_the_channels() {
     let mut spectrum = [[0.; 16]; 2];
     // Louder, but outside of the range.
     spectrum[0][6] = 9.;
-    // The last band of the range counts, whatever is quiet beside it.
+    // The last band of the range counts, and a quieter one beside it adds nothing.
     spectrum[0][5] = 1.;
+    spectrum[0][4] = 0.5;
     assert_eq!(audio.response(&spectrum), 0.5);
     spectrum[1][2] = 1.;
     assert_eq!(audio.response(&spectrum), 1.);
