@@ -344,10 +344,11 @@ impl Server {
         previous_enabled: &BTreeSet<String>,
         touched: &BTreeSet<String>,
     ) {
-        let next = self.desired_edit();
         for name in touched {
             let before = previous.assignments.get(name);
-            let after = next.assignments.get(name);
+            // The accepted assignment itself: the groups beside a separate output
+            // learn of it with the write that follows.
+            let after = self.desired.get(name);
             if before == after {
                 continue;
             }

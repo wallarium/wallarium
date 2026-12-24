@@ -2043,3 +2043,20 @@ fn a_start_while_a_refused_process_leaves_is_answered() {
     told.shared = SharedHealth::Refuses;
     live_through(&told);
 }
+
+/// A process that answers at once refuses its wallpaper in the same pass.
+#[test]
+fn a_wallpaper_refused_at_once_goes_back_to_the_one_before() {
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::First, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(0)),
+            (choose(Wallpaper::Second, &["C"]), Pause::Rest),
+            (choose(Wallpaper::Broken, &["C"]), Pause::Passes(0)),
+        ],
+    );
+    told.start_up = 0;
+    told.shortage = Shortage::Device;
+    live_through(&told);
+}
