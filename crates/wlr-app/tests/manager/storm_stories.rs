@@ -1093,6 +1093,10 @@ fn judge(
         if at_last && output.stage != Stage::Active && output.recovery.is_none() {
             return Err("shows a wallpaper, and its status denies it".into());
         }
+        let known = output.desired.as_ref();
+        if at_last && known.is_none_or(|known| *picture != *known.project) {
+            return Err("shows a wallpaper that its status has forgotten".into());
+        }
         return if *picture == last.project
             || !at_last
             || (earlier && (refused || wish.recovered || output.recovery.is_some()))
@@ -1171,21 +1175,88 @@ fn kind(said: &str) -> String {
     words.filter(named).collect::<Vec<_>>().join(" ")
 }
 
-/// The same complaint from fewer acts, for whoever has to understand it.
-fn shorten(mut story: Story) -> (Story, String) {
-    let mut said = complaint(&story).expect("a story that goes wrong");
-    let mut index = 0;
-    while index < story.acts.len() {
-        let mut shorter = story.clone();
-        shorter.acts.remove(index);
-        let shorter_said = complaint(&shorter).filter(|other| kind(other) == kind(&said));
-        if let Some(complaint) = shorter_said {
-            (story, said) = (shorter, complaint);
-        } else {
-            index += 1;
+/// `story` with one thing less, the largest first.
+fn simpler(story: &Story) -> Vec<Story> {
+    let mut all = Vec::new();
+    let mut with = |change: &dyn Fn(&mut Story)| {
+        let mut other = story.clone();
+        change(&mut other);
+        if other.to_string() != story.to_string() {
+            all.push(other);
+        }
+    };
+    let acts = 0..story.acts.len();
+    for index in acts.clone() {
+        with(&|story| drop(story.acts.remove(index)));
+    }
+    with(&|story| story.early_refusals = false);
+    with(&|story| story.shared = SharedHealth::Shows);
+    with(&|story| story.scarce = false);
+    with(&|story| story.lingers = 0);
+    with(&|story| story.start_up = story.start_up.saturating_sub(1));
+    for index in acts {
+        with(&|story| {
+            if let Act::Choose { dies, .. } = &mut story.acts[index].0 {
+                *dies = None;
+            }
+        });
+        for monitor in OUTPUTS {
+            with(&|story| {
+                if let Act::Choose { on, .. }
+                | Act::Stop(on)
+                | Act::Start(on)
+                | Act::StartAndDies(on, _)
+                | Act::Edit(_, on)
+                | Act::Recover(on)
+                | Act::Remove(on)
+                | Act::Unplug(on) = &mut story.acts[index].0
+                    && on.len() > 1
+                {
+                    on.retain(|name| *name != monitor);
+                }
+            });
+        }
+        for less in [0, 2, 1] {
+            let less = |passes: usize| {
+                if less == 0 {
+                    0
+                } else {
+                    passes.saturating_sub(less)
+                }
+            };
+            with(&|story| {
+                if let Pause::Passes(passes) = &mut story.acts[index].1 {
+                    *passes = less(*passes);
+                }
+            });
+            with(&|story| {
+                if let Act::Choose {
+                    dies: Some((_, _, after)),
+                    ..
+                }
+                | Act::StartAndDies(_, after) = &mut story.acts[index].0
+                {
+                    *after = less(*after);
+                }
+            });
         }
     }
-    (story, said)
+    all
+}
+
+/// The same complaint from less, for whoever has to understand it. What the
+/// manager says of the shortest story comes last.
+fn shorten(mut story: Story) -> (Story, String) {
+    let mut said = complaint(&story).expect("a story that goes wrong");
+    while let Some((shorter, complaint)) = simpler(&story).into_iter().find_map(|shorter| {
+        let complaint = complaint(&shorter).filter(|other| kind(other) == kind(&said))?;
+        Some((shorter, complaint))
+    }) {
+        (story, said) = (shorter, complaint);
+    }
+    eprintln!("storm: the shortest story from its beginning");
+    let again = complaint(&story);
+    (story, again.unwrap_or(said))
 }
 
 /// Tells the stories of `seeds`; each that goes wrong is shortened first.
