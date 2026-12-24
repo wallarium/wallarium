@@ -606,7 +606,8 @@ impl Feedback {
                     }
                     // The outcome is still open: it shows, or the manager gives up.
                     Stage::Failed
-                        if crate::model::restart_due(o) && confirms(o.desired.as_ref(), sent) => {}
+                        if crate::model::restarts_itself(o)
+                            && confirms(o.desired.as_ref(), sent) => {}
                     Stage::Failed | Stage::RecoveryRequired
                         if confirms(o.desired.as_ref(), sent) =>
                     {
@@ -1946,14 +1947,26 @@ mod tests {
             assert_eq!(window.feedback.snapshot(&st), []);
             assert!(window.feedback.is_waiting(batch), "{state:?}");
         }
-        // The manager gives up.
-        st.outputs[0].stage = Stage::RecoveryRequired;
-        st.outputs[0].process = Some(crate::test_support::restarting(RestartState::Exhausted));
-        assert!(matches!(
-            window.feedback.snapshot(&st)[..],
-            [Notice::NotStarted { .. }]
-        ));
-        assert!(!window.feedback.is_waiting(batch));
+        // The manager gives up: the limit, or a process it cannot be sure of.
+        for (stage, state) in [
+            (Stage::RecoveryRequired, RestartState::Exhausted),
+            (Stage::RecoveryRequired, RestartState::Blocked),
+            (Stage::Failed, RestartState::Blocked),
+        ] {
+            let mut window = terminal();
+            let batch = window.apply(&["eDP-1"], "/w/new", 11);
+            window.feedback.lagged();
+            st.outputs[0].stage = Stage::Failed;
+            st.outputs[0].process = Some(crate::test_support::restarting(RestartState::Retiring));
+            assert_eq!(window.feedback.snapshot(&st), []);
+            st.outputs[0].stage = stage;
+            st.outputs[0].process = Some(crate::test_support::restarting(state));
+            assert!(matches!(
+                window.feedback.snapshot(&st)[..],
+                [Notice::NotStarted { .. }]
+            ));
+            assert!(!window.feedback.is_waiting(batch), "{stage:?} {state:?}");
+        }
     }
 
     #[test]

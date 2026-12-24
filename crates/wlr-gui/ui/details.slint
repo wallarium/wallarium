@@ -77,7 +77,7 @@ export component MonitorMap inherits Rectangle {
     // The backend updates monitor rows in place, keeping the tile instances mounted.
     for m[i] in root.monitors: Rectangle {
         property <bool> picked: m.selected;
-        property <bool> restarting: m.reconfiguring || m.restart-due;
+        property <bool> restarting: m.reconfiguring || m.restarts-itself;
         property <bool> has-desktop-badge: m.desktop.notices.length > 0;
         property <int> fps-variant: root.show-fps && m.connected && !restarting && m.fps != ""
             ? A11y.fps-pill(self.width, self.height, fps-full.preferred-width, fps-short.preferred-width,

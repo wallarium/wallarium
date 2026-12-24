@@ -103,9 +103,9 @@ export struct MonitorData {
     power-reason: int,
     // The manager rebuilds what shows here (`transition: reconfiguring`).
     reconfiguring: bool,
-    // The wallpaper failed and starts again by itself (model::restart_due);
+    // The wallpaper failed and starts again by itself (model::restarts_itself);
     // the controls stay.
-    restart-due: bool,
+    restarts-itself: bool,
     // The manager rolled back an assignment of the monitor
     // (src/rejected.rs); key 0 without one.
     rejected: RejectedData,

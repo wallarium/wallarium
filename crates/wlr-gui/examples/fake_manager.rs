@@ -61,7 +61,7 @@
 //! `--reconfiguring OUTPUT[:PERIOD_MS]` starts OUT in a reconfiguring transition.
 //! With a period, the transition toggles every PERIOD_MS and publishes status.
 //! `--restart OUTPUT=STATE` shows a failed wallpaper in that state of its automatic
-//! restart: `retiring` and `waiting` start again by themselves, `exhausted` and
+//! restart: `retiring`, `waiting` and `restarted` start again by themselves, `exhausted` and
 //! `blocked` need `recover`.
 //!
 //! Sound analysis (`--analysis MODE`): without it a running Scene or Web
@@ -562,7 +562,10 @@ fn main() -> anyhow::Result<()> {
         let message = "display process ended: signal 11 (SIGSEGV)";
         out.failure = Some(Problem::new(ProblemCode::ProcessExited, message));
         out.generation = None;
-        out.stage = Stage::Failed;
+        out.stage = match restart {
+            RestartState::Restarted => Stage::Preparing,
+            _ => Stage::Failed,
+        };
         let given_up = match restart {
             RestartState::Exhausted => Some(ProblemCode::RestartExhausted),
             RestartState::Blocked => Some(ProblemCode::RestartBlocked),

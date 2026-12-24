@@ -34,21 +34,26 @@ pub fn presents(stage: Stage) -> bool {
 }
 
 /// Whether the manager starts the failed wallpaper of this output again by
-/// itself: its process still ends or the pause before the next attempt runs.
-/// The stage is `failed` meanwhile, but there is nothing for the user to do;
-/// once the manager gives up, it is `recovery-required`.
-pub fn restart_due(output: &OutputStatus) -> bool {
-    output.stage == Stage::Failed
-        && output
-            .process
-            .as_ref()
-            .and_then(|process| process.restart.as_ref())
-            .is_some_and(|restart| {
-                matches!(
-                    restart.state,
-                    RestartState::Retiring | RestartState::Waiting
-                )
-            })
+/// itself: its process still ends, the pause before the next attempt runs, or
+/// the attempt has begun and shows nothing yet. There is nothing for the user
+/// to do; once the manager gives up, the restart is `blocked` or `exhausted`.
+pub fn restarts_itself(output: &OutputStatus) -> bool {
+    let Some(restart) = output.process.as_ref().and_then(|p| p.restart.as_ref()) else {
+        return false;
+    };
+    match restart.state {
+        RestartState::Retiring | RestartState::Waiting => output.stage == Stage::Failed,
+        RestartState::Restarted => starts(output.stage),
+        RestartState::Exhausted | RestartState::Blocked => false,
+    }
+}
+
+/// The stages from the start of a wallpaper to its first frame.
+fn starts(stage: Stage) -> bool {
+    matches!(
+        stage,
+        Stage::PreparingContent | Stage::Preparing | Stage::Prepared | Stage::Activating
+    )
 }
 
 /// What the assigned outputs do now — the "showing N of M" of the tray and the
@@ -75,7 +80,7 @@ pub struct Activity {
     /// again by itself.
     pub failed: usize,
     /// Assigned outputs whose wallpaper failed and is about to start again
-    /// ([`restart_due`]).
+    /// ([`restarts_itself`]).
     pub restarting: usize,
     /// Assigned outputs that wait for an explicit `recover` (`recovery-required`).
     pub recovery: usize,
@@ -118,19 +123,21 @@ impl Activity {
             .iter()
             .filter(|o| !matches!(o.stage, Stage::Stopped | Stage::WaitingForOutput))
             .collect();
-        let restarting = assigned.iter().filter(|o| restart_due(o)).count();
+        let restarting = assigned.iter().filter(|o| restarts_itself(o)).count();
         let rebuilt = |o: &&&OutputStatus| o.transition.is_some() && o.stage == Stage::Retiring;
         Self {
             assigned: assigned.len(),
             showing: count(&[Stage::Active]),
-            starting: count(&[
-                Stage::PreparingContent,
-                Stage::Preparing,
-                Stage::Prepared,
-                Stage::Activating,
-            ]) + assigned.iter().filter(rebuilt).count(),
+            starting: assigned
+                .iter()
+                .filter(|o| starts(o.stage) && !restarts_itself(o))
+                .count()
+                + assigned.iter().filter(rebuilt).count(),
             stopping: count(&[Stage::Retiring]) - assigned.iter().filter(rebuilt).count(),
-            failed: count(&[Stage::Failed]) - restarting,
+            failed: assigned
+                .iter()
+                .filter(|o| o.stage == Stage::Failed && !restarts_itself(o))
+                .count(),
             restarting,
             recovery: count(&[Stage::RecoveryRequired]),
             waiting: assigned
@@ -268,17 +275,17 @@ impl OutputView {
             .is_some_and(|status| status.transition.is_some())
     }
 
-    /// Whether the failed wallpaper starts again by itself ([`restart_due`]).
+    /// Whether the failed wallpaper starts again by itself ([`restarts_itself`]).
     /// Unlike [`Self::reconfiguring`], the controls stay: the pause before an
     /// attempt can be long, and another wallpaper may be chosen meanwhile.
-    pub fn restart_due(&self) -> bool {
-        self.status.as_ref().is_some_and(restart_due)
+    pub fn restarts_itself(&self) -> bool {
+        self.status.as_ref().is_some_and(restarts_itself)
     }
 
     /// The overall tone for status chips.
     pub fn tone(&self) -> Tone {
         match self.stage() {
-            Stage::Failed if self.restart_due() => Tone::Busy,
+            Stage::Failed if self.restarts_itself() => Tone::Busy,
             Stage::Failed | Stage::RecoveryRequired => Tone::Error,
             _ if self.reconfiguring() => Tone::Busy,
             _ if self.desired().is_some() && !self.is_connected() => Tone::Warning,
@@ -743,7 +750,7 @@ mod tests {
     fn a_wallpaper_that_starts_again_by_itself_is_not_a_failure() {
         for state in [RestartState::Retiring, RestartState::Waiting] {
             let output = restarting("DP-1", Stage::Failed, state);
-            assert!(restart_due(&output), "{state:?}");
+            assert!(restarts_itself(&output), "{state:?}");
             assert_eq!(
                 Activity::of(std::slice::from_ref(&output)).headline(),
                 Headline::Restarting
@@ -770,14 +777,53 @@ mod tests {
             (Stage::Failed, RestartState::Exhausted),
             (Stage::Failed, RestartState::Blocked),
             (Stage::Failed, RestartState::Restarted),
+            (Stage::Preparing, RestartState::Exhausted),
             (Stage::Active, RestartState::Restarted),
         ] {
             assert!(
-                !restart_due(&restarting("DP-1", stage, state)),
+                !restarts_itself(&restarting("DP-1", stage, state)),
                 "{stage:?} {state:?}"
             );
         }
-        assert!(!restart_due(&output_status("DP-1", Stage::Failed)));
+        assert!(!restarts_itself(&output_status("DP-1", Stage::Failed)));
+    }
+
+    /// The label does not jump between the pause, the attempt and the next pause.
+    #[test]
+    fn an_attempt_that_has_begun_is_still_the_restart() {
+        for stage in all_stages().into_iter().filter(|stage| starts(*stage)) {
+            let output = restarting("DP-1", stage, RestartState::Restarted);
+            assert!(restarts_itself(&output), "{stage:?}");
+            let activity = Activity::of(&[output]);
+            assert_eq!((activity.starting, activity.restarting), (0, 1));
+            assert_eq!(activity.headline(), Headline::Restarting, "{stage:?}");
+        }
+        let first = Activity::of(&[output_status("DP-1", Stage::Preparing)]);
+        assert_eq!(first.headline(), Headline::Starting);
+    }
+
+    /// A process that does not end in time: the manager doubts it, and says so.
+    #[test]
+    fn a_restart_that_the_manager_gives_up_becomes_a_failure() {
+        for stage in [Stage::Failed, Stage::RecoveryRequired] {
+            let view = |stage, state| OutputView {
+                name: "DP-1".into(),
+                info: None,
+                status: Some(restarting("DP-1", stage, state)),
+            };
+            assert_eq!(
+                view(Stage::Failed, RestartState::Retiring).tone(),
+                Tone::Busy
+            );
+            let blocked = view(stage, RestartState::Blocked);
+            assert_eq!(blocked.tone(), Tone::Error);
+            assert!(!blocked.restarts_itself(), "the card has its button");
+            let activity = Activity::of(&[blocked.status.clone().expect("status")]);
+            assert!(matches!(
+                activity.headline(),
+                Headline::Failed | Headline::NeedsRecovery
+            ));
+        }
     }
 
     #[test]

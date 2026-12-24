@@ -19,7 +19,7 @@ import { KnobsBackend, MonitorDots, MultiKnobSlider } from "multi_knob_slider.sl
 component StatusChip inherits Rectangle {
     in property <MonitorData> m;
     property <string> rebuilding: @tr("Restarting…");
-    property <bool> restarting: m.reconfiguring || m.restart-due;
+    property <bool> restarting: m.reconfiguring || m.restarts-itself;
     property <length> indicator-size: 12px;
     property <length> side-padding: 10px;
     property <length> icon-gap: 7px;
@@ -325,15 +325,15 @@ component MonitorError inherits Notice {
     init => { if root.shown { root.last-monitor = root.monitor; } }
     changed monitor => { if root.shown { root.last-monitor = root.monitor; } }
     changed identity => { if root.shown { root.details = false; } }
-    shown: monitor.error-key != 0 || monitor.restart-due;
+    shown: monitor.error-key != 0 || monitor.restarts-itself;
     // Only when it is up to the user: a wallpaper that starts again by itself is not.
-    property <bool> can-recover: !displayed.restart-due && (displayed.stage == 8 || displayed.stage == 9);
+    property <bool> can-recover: !displayed.restarts-itself && (displayed.stage == 8 || displayed.stage == 9);
     Callout {
-        tone: root.displayed.restart-due ? 0 : root.can-recover ? 3 : 2;
-        title: root.displayed.restart-due ? @tr("The wallpaper is restarting…") : root.displayed.stage == 9 ? @tr("Recovery needed") : root.displayed.stage == 8 ? @tr("Display failure") : @tr("Message from the wallpaper service");
+        tone: root.displayed.restarts-itself ? 0 : root.can-recover ? 3 : 2;
+        title: root.displayed.restarts-itself ? @tr("The wallpaper is restarting…") : root.displayed.stage == 9 ? @tr("Recovery needed") : root.displayed.stage == 8 ? @tr("Display failure") : @tr("Message from the wallpaper service");
         text: ErrorText.what(root.displayed.error-key);
         Text {
-            text: root.displayed.restart-due ? @tr("It starts again by itself; there is nothing to press. If it keeps failing, the “Recover” button appears here.")
+            text: root.displayed.restarts-itself ? @tr("It starts again by itself; there is nothing to press. If it keeps failing, the “Recover” button appears here.")
                 : ErrorText.todo(root.displayed.error-key);
             color: Theme.muted;
             font-size: Theme.font-s;
@@ -381,7 +381,7 @@ component MonitorNoticeDock inherits ScrollView {
     out property <length> card-width: max(0px, root.content-width - 14px);
     height: min(root.height-limit, notices.preferred-height);
     visible: self.height > 0px;
-    enabled: monitor.error-key != 0 || monitor.restart-due || monitor.rejected.key != 0
+    enabled: monitor.error-key != 0 || monitor.restarts-itself || monitor.rejected.key != 0
         || monitor.reconfiguring || monitor.desktop.notices.length > 0;
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
@@ -555,7 +555,8 @@ export component MonitorsPage inherits Rectangle {
                             text: root.activity();
                             color: root.online && (Backend.headline == 1 || Backend.headline == 2) ? Theme.danger : Theme.muted;
                             font-size: Theme.font-s;
-                            overflow: elide;
+                            // The count is the news here: beside the buttons it goes to a second line.
+                            wrap: word-wrap;
                         }
                     }
                     if !root.compact: BulkActions {

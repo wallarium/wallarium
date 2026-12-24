@@ -14,7 +14,7 @@ use crate::{
         project::{ProjectType, read_project},
     },
     link::Offline,
-    model::{Activity, restart_due},
+    model::{Activity, restarts_itself},
     problem, tr,
 };
 use std::path::Path;
@@ -52,8 +52,8 @@ pub struct Summary {
     pub failures: Vec<(String, String)>,
     /// Monitors whose wallpaper the manager is restarting (`transition`).
     pub reconfiguring: Vec<String>,
-    /// Monitors whose failed wallpaper starts again by itself ([`restart_due`]).
-    pub restart_due: Vec<String>,
+    /// Monitors whose failed wallpaper starts again by itself ([`restarts_itself`]).
+    pub restarts_itself: Vec<String>,
 }
 
 /// What a tray menu item does.
@@ -129,7 +129,7 @@ impl Summary {
             activity: Activity::default(),
             failures: Vec::new(),
             reconfiguring: Vec::new(),
-            restart_due: Vec::new(),
+            restarts_itself: Vec::new(),
         }
     }
 
@@ -150,7 +150,7 @@ impl Summary {
             .outputs
             .iter()
             .filter(|o| match o.stage {
-                Stage::Failed => !restart_due(o),
+                Stage::Failed => !restarts_itself(o),
                 Stage::RecoveryRequired => true,
                 // Wanted but not running, and the manager knows why: a wallpaper that
                 // was not restored, for one. Stopped by the user it is not `enabled`; an
@@ -200,14 +200,14 @@ impl Summary {
             activity,
             failures,
             reconfiguring: names(&|o| o.transition.is_some()),
-            restart_due: names(&restart_due),
+            restarts_itself: names(&restarts_itself),
         }
     }
 
     /// Whether a wallpaper is restarting, for a change or after a failure: the
     /// icon shows it.
     pub fn is_restarting(&self) -> bool {
-        !self.reconfiguring.is_empty() || !self.restart_due.is_empty()
+        !self.reconfiguring.is_empty() || !self.restarts_itself.is_empty()
     }
 
     /// Whether every output that could show is paused manually.
@@ -225,7 +225,7 @@ impl Summary {
             lines[0] = tr!("Waiting for monitor: {}", waiting.join(", "));
         }
         if self.is_restarting() {
-            let names = [&self.reconfiguring[..], &self.restart_due[..]].concat();
+            let names = [&self.reconfiguring[..], &self.restarts_itself[..]].concat();
             lines.push(tr!("Restarting: {}", names.join(", ")));
         }
         lines.join("\n")
@@ -270,7 +270,7 @@ impl Summary {
         if !self.reconfiguring.is_empty() {
             menu.push(MenuEntry::Note(Text::ReconfiguringNote.get()));
         }
-        if !self.restart_due.is_empty() {
+        if !self.restarts_itself.is_empty() {
             menu.push(MenuEntry::Note(Text::RestartDueNote.get()));
         }
         if let Mood::Offline(offline) = self.mood {
@@ -727,12 +727,17 @@ mod tests {
         let both = Summary::of(&status(vec![due.clone(), failed]));
         assert_eq!((both.mood, both.failures.len()), (Mood::Error, 1));
 
-        due.stage = Stage::RecoveryRequired;
-        due.process = Some(crate::test_support::restarting(
-            wlr_control::protocol::RestartState::Exhausted,
-        ));
-        let given_up = Summary::of(&status(vec![due]));
-        assert_eq!(given_up.mood, Mood::Error);
-        assert!(!given_up.is_restarting());
+        use wlr_control::protocol::RestartState;
+        for (stage, state) in [
+            (Stage::RecoveryRequired, RestartState::Exhausted),
+            (Stage::RecoveryRequired, RestartState::Blocked),
+            (Stage::Failed, RestartState::Blocked),
+        ] {
+            due.stage = stage;
+            due.process = Some(crate::test_support::restarting(state));
+            let given_up = Summary::of(&status(vec![due.clone()]));
+            assert_eq!(given_up.mood, Mood::Error, "{stage:?} {state:?}");
+            assert!(!given_up.is_restarting());
+        }
     }
 }

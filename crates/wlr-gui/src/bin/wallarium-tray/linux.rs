@@ -770,7 +770,7 @@ mod tests {
             summary: Summary {
                 mood: Mood::Running,
                 reconfiguring: vec!["DP-1".into()],
-                restart_due: Vec::new(),
+                restarts_itself: Vec::new(),
                 ..Summary::offline()
             },
             spin: 0,

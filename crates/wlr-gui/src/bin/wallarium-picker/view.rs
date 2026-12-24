@@ -266,7 +266,7 @@ pub fn monitor(
         power_cap: power.1,
         power_reason: power.2,
         reconfiguring: view.reconfiguring(),
-        restart_due: view.restart_due(),
+        restarts_itself: view.restarts_itself(),
         rejected: rejected(marks.rejected),
         process: view
             .status

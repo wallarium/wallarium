@@ -418,7 +418,7 @@ mod tests {
             },
             Summary {
                 reconfiguring: vec!["A".into()],
-                restart_due: Vec::new(),
+                restarts_itself: Vec::new(),
                 ..running()
             },
         ];
