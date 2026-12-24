@@ -104,7 +104,9 @@ quickly and puts little load on the system, and if a new wallpaper fails to star
 - **A repeat start is faster.** Compiled shaders and textures are cached on disk; the cache is at most 640 MiB. From the cache an ordinary scene opens in ~300 ms instead of ~500.
 - **Fast switching to recent wallpapers.** The last eight wallpapers stay loaded and paused for up to ten minutes, which is handy if each workspace has its own. Together they take at most a quarter
   of your RAM. [Which wallpapers stay loaded](docs/user/configuration.md#recent-wallpapers)
-- **The same wallpaper on several monitors is rendered once,** if its settings match. The exception is scenes that react to the mouse: they are rendered for each monitor separately.
+- **One wallpaper on several monitors, without doing the work twice.** Animation, particles, effects and scripts are computed once, and the final frame is put together for each monitor
+  separately, at its own resolution and refresh rate. It is not a stretched copy: the picture is as sharp on a 4K monitor as on a Full HD one, as far as the wallpaper itself allows. A video is decoded
+  once, and identical web wallpapers share one browser. The wallpaper settings on the monitors have to match; scenes that react to the mouse are computed for each monitor.
 - **A crash in one wallpaper does not affect the others.** Different wallpapers run in separate processes: the others keep running, and the crashed one is restarted.
 
 ### Five ordinary wallpapers in three players
