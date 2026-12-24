@@ -655,11 +655,9 @@ impl Server {
                 Asked::Edit => attempts.resume_with_neighbour(),
             }
             if attempts.number() != before
-                && attempts.waits_for_recover().is_none()
                 && let Some(output) = self.state.outputs.get_mut(name)
             {
-                // Nothing is held against a new try.
-                output.last_failure = None;
+                output.failure_before = output.last_failure.clone();
             }
         }
         // What shows already answers for this command.
@@ -784,7 +782,14 @@ impl Server {
             return false;
         };
         let retried = attempts.retry_armed();
+        let first = !attempts.has_shown() && attempts.failures().0 == 0;
         attempts.show(attempts.number());
+        if first && let Some(output) = self.state.outputs.get_mut(name) {
+            let before = output.failure_before.take();
+            output
+                .last_failure
+                .take_if(|last| before.as_ref() == Some(last));
+        }
         retried
     }
 

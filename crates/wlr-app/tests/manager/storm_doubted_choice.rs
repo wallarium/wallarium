@@ -153,13 +153,24 @@ fn a_choice_after_a_process_that_never_ended_is_shown_or_explained() {
     }
 }
 
-#[test]
-#[ignore = "long: half a second a case"]
-fn a_choice_with_neighbours_after_a_process_that_never_ended() {
-    for mates in [&["A", "B"][..], &["A", "C"], &["A", "B", "C"]] {
-        for then in THEN {
-            ends_well(mates, false, then);
-            ends_well(mates, true, then);
-        }
+fn with_neighbours(mates: &[&str]) {
+    for then in THEN {
+        ends_well(mates, false, then);
+        ends_well(mates, true, then);
     }
+}
+
+#[test]
+fn a_choice_with_b_after_a_process_that_never_ended() {
+    with_neighbours(&["A", "B"]);
+}
+
+#[test]
+fn a_choice_with_c_after_a_process_that_never_ended() {
+    with_neighbours(&["A", "C"]);
+}
+
+#[test]
+fn a_choice_with_both_after_a_process_that_never_ended() {
+    with_neighbours(&["A", "B", "C"]);
 }

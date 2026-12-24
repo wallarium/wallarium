@@ -275,6 +275,9 @@ pub(crate) struct Output {
     pub generation: u64,
     pub running: bool,
     pub last_failure: Option<Problem>,
+    /// The last failure when the present try was asked for: it is over once that
+    /// try shows. One since then is about the process before it, and stays.
+    pub(crate) failure_before: Option<Problem>,
 }
 
 impl Output {
@@ -321,6 +324,7 @@ impl Default for Output {
             generation: 0,
             running: false,
             last_failure: None,
+            failure_before: None,
         }
     }
 }

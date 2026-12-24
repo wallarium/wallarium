@@ -2024,3 +2024,22 @@ fn a_volume_during_a_refusal_leaves_a_wallpaper_that_can_be_chosen() {
     told.early_refusals = true;
     live_through(&told);
 }
+
+/// The shared process refused every wallpaper, and what is left of it still goes
+/// when A, which shows, and B are started.
+#[test]
+fn a_start_while_a_refused_process_leaves_is_answered() {
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::Second, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(0)),
+            (choose(Wallpaper::Second, &["C"]), Pause::Rest),
+            (Act::StartAndDies(vec!["A", "B"], 0), Pause::Passes(1)),
+        ],
+    );
+    told.start_up = 4;
+    told.lingers = 5;
+    told.shared = SharedHealth::Refuses;
+    live_through(&told);
+}
