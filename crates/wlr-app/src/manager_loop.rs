@@ -99,6 +99,9 @@ pub(super) fn run(
             ));
             failed = true;
         }
+        if let Some(change) = server.take_held_change() {
+            server.answer_dispatch(change, stop);
+        }
         let consumed = match inputs.receiver.try_next_control() {
             Ok(Some(dispatch)) => {
                 if let Some(dispatch) = dispatch {
@@ -260,6 +263,9 @@ impl Server {
             return Some(now);
         }
         let tick = Some(now + POLL_TICK);
+        if self.held_change.is_some() {
+            return tick;
+        }
         // A make-before-break candidate is transient: its phases, prepare
         // deadline and memory watch are observed by polling.
         if !self.candidates.is_empty()

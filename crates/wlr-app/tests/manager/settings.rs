@@ -18,7 +18,7 @@ impl Fixture {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("config.toml");
         std::fs::write(&path, GOOD).unwrap();
-        let desk = Desk::new(&path, None).unwrap();
+        let desk = Desk::new(&path, None, None).unwrap();
         desk.set_monitors(both(Some(true)));
         desk.take_text(Ok(GOOD.into()));
         Self { desk, directory }
@@ -94,7 +94,7 @@ fn an_unreadable_file_at_the_start_is_not_an_empty_one() {
     let fixture = Fixture::new("unreadable");
     let directory = fixture.directory.join("folder.toml");
     std::fs::create_dir(&directory).unwrap();
-    let desk = Desk::new(&directory, None).unwrap();
+    let desk = Desk::new(&directory, None, None).unwrap();
     desk.read_file();
     assert_eq!(desk.state().text(), None);
     let refused = desk.prepare(&SettingsChange::default()).err().unwrap();
@@ -112,7 +112,7 @@ fn the_copy_acts_when_the_file_gives_no_text_at_the_start() {
     let fixture = Fixture::new("copy");
     let copy = fixture.directory.join("last-good.toml");
     let path = fixture.directory.join("config.toml");
-    let start = || Desk::new(&path, Some(copy.clone())).unwrap();
+    let start = || Desk::new(&path, Some(copy.clone()), None).unwrap();
     let desk = start();
     desk.read_file();
     desk.copy(GOOD);

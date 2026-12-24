@@ -209,7 +209,7 @@ impl Server {
         let assignment = self.desired.get(output);
         let desired = assignment.filter(|_| self.enabled.contains(output));
         let mut taking_over = false;
-        let mut candidate_member_owns_output = false;
+        let mut candidate_prepares = false;
         if let Some(worker) = self.candidates.get(output).filter(|worker| {
             live_independent_worker(worker) && !self.recovery.closed(worker.ticket)
         }) {
@@ -238,6 +238,7 @@ impl Server {
                 taking_over = true;
                 visit(Role::Showing, owner);
             } else if wanted && (worker.stage == Stage::AudioHandoff || sound_matches()) {
+                candidate_prepares = true;
                 visit(Role::Preparing, owner);
             }
         }
@@ -293,10 +294,12 @@ impl Server {
                         Role::Showing
                     } else if slot == GroupSlot::Running
                         && member.stage == MemberStage::Waiting
-                        && candidate_member_owns_output
+                        && candidate_prepares
                     {
-                        // The running member can bind again if the candidate
-                        // is refused. Until then, its ticket has no authority.
+                        // Its monitor went away while a candidate prepares it, in
+                        // a shared process or in one of its own. The member can
+                        // bind again if that is refused; until then its ticket
+                        // has no authority.
                         continue;
                     } else if wanted() {
                         Role::Preparing
@@ -304,7 +307,7 @@ impl Server {
                         continue;
                     };
                     if slot == GroupSlot::Candidate {
-                        candidate_member_owns_output = true;
+                        candidate_prepares = true;
                     }
                     visit(
                         role,

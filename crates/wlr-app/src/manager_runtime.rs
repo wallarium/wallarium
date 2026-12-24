@@ -2794,6 +2794,8 @@ struct Server {
     intent: Option<intent::IntentStore>,
     /// The person's settings file (`serve --settings`).
     settings: Option<std::sync::Arc<settings::Desk>>,
+    /// A change that waits for an output to be free of its earlier process.
+    held_change: Option<settings::HeldChange>,
     /// The start-up restore step is over: from now on every committed change
     /// is also recorded in `intent`.
     intent_restored: bool,
@@ -3097,7 +3099,11 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
     server.intent_restored = true;
     // What the restore has started stays where the file asks for the same.
     if let Some(path) = settings {
-        server.follow_settings(path, intent_directory)?;
+        let copy = intent_directory.map(|directory| directory.join(settings::COPY));
+        let home = wlr_host_env::user_dirs::home(wlr_host_env::user_dirs::Os::CURRENT, &|name| {
+            std::env::var_os(name)
+        });
+        server.follow_settings(settings::Desk::new(path, copy, home)?)?;
     }
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
     let front = std::sync::Arc::new(control::Front::new(
@@ -3908,6 +3914,7 @@ impl Server {
             service_epoch: None,
             intent: None,
             settings: None,
+            held_change: None,
             intent_restored: false,
             installation: install::Installation::unconfigured(),
             desktop,
@@ -6882,7 +6889,7 @@ impl Server {
     ) -> Result<bool> {
         let subject = rejection::Subject::Output(name.to_owned());
         let rejected = self.reject_assignment(&subject, code, reason);
-        if !matches!(rejected, Ok(true)) && !self.keep_what_shows(name) {
+        if !matches!(rejected, Ok(true)) && !self.keep_what_shows(&[name.to_owned()]).is_empty() {
             self.refuse_try(name, false, attempt::StopKind::of_refusal(code), problem);
         }
         // reject_assignment settles the owed events on error.

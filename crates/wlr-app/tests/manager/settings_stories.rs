@@ -2,7 +2,7 @@
 //! the server with the scripted processes of the launch storm.
 
 use super::*;
-use crate::manager_runtime::control::ControlConn;
+use crate::manager_runtime::{control::ControlConn, settings::Desk};
 use wlr_config::{Monitor, OneMonitor};
 use wlr_control::protocol::ConfigState;
 
@@ -56,8 +56,9 @@ impl Story {
 
     fn start(&mut self) {
         let server = self.world.server();
-        let directory = self.path.parent();
-        server.follow_settings(&self.path, directory).unwrap();
+        let copy = self.path.with_file_name("last-good.toml");
+        let desk = Desk::new(&self.path, Some(copy), None).unwrap();
+        server.follow_settings(desk).unwrap();
         let desk = server.settings.as_ref().unwrap();
         desk.set_monitors(monitors(&["A", "B"]));
         self.run(400);
@@ -254,4 +255,29 @@ fn the_wallpaper_shown_last_comes_when_the_one_of_the_file_fails_at_the_start() 
         Some(place(&story.world.broken)),
         "the name of the file"
     );
+}
+
+/// The file names a wallpaper that is not here: the one on screen stays, and what
+/// the file says about it still acts.
+#[test]
+fn the_wallpaper_on_screen_keeps_its_settings_while_the_file_names_a_missing_one() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    let shown = place(&story.world.good[0]);
+    let text = story.text().replacen(&shown, "/nowhere/at/all", 1);
+    fs::write(&story.path, &text).unwrap();
+    assert_eq!(story.run(300), 0);
+    assert!(story.shows("A", &shown));
+
+    story.change(json!({"wallpapers": [{"wallpaper": shown, "set": {"volume": 30}}]}));
+    story.run(300);
+    assert!(story.text().contains("volume = 30"), "{}", story.text());
+    let status = crate::manager_runtime::control::initial_snapshot(&story.world.fixture.server);
+    let output = status.outputs.iter().find(|output| output.name == "A");
+    let output = output.unwrap();
+    assert_eq!(output.wallpaper.as_deref(), Some("/nowhere/at/all"));
+    assert!(output.absent.is_some());
+    let mut known = status.wallpapers.iter();
+    let sound = known.find(|known| known.key == Path::new(&shown)).unwrap();
+    assert_eq!(sound.name.as_deref(), Some(shown.as_str()));
+    assert_eq!(sound.audio.volume, Some(30));
 }

@@ -98,48 +98,86 @@ fn a_restart_that_dies_early_is_tried_again() {
     }
 }
 
-/// The files of the shown wallpaper changed and it is chosen again. What reads
-/// them dies before its first frame: the old picture stays, for the neighbours
-/// too, nothing asks for `recover`, and another choice tries again.
+/// How the process that reads the changed files ends before its first frame.
+#[derive(Clone, Copy, Debug)]
+enum BadEnd {
+    Killed,
+    Exits,
+    Refuses,
+}
+
+/// The files of the shown wallpaper changed and it is chosen again, everywhere
+/// or on one monitor. What reads them ends before its first frame: the old
+/// picture stays, for the neighbours too, nothing asks for `recover`, and
+/// another choice tries again.
 #[test]
 fn changed_files_that_do_not_show_leave_the_picture() {
-    for names in SHARES {
-        let what = format!("{names:?}");
-        let mut world = World::new();
-        let [first, _] = world.good.clone();
-        world.assign(&first, names).unwrap();
-        world.settle(&what);
-        let old = world.pids_of("A").0;
-        let project = first.project.join("project.json");
-        let mut document: Value =
-            serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
-        document["title"] = json!("another");
-        std::fs::write(&project, serde_json::to_vec(&document).unwrap()).unwrap();
-
-        world.assign(&first, &["A"]).unwrap();
-        for _ in 0..200 {
-            if world.pids_of("A").1.is_some() {
-                break;
-            }
-            world.step();
+    for end in [BadEnd::Killed, BadEnd::Exits, BadEnd::Refuses] {
+        for (names, chosen) in [
+            (SHARES[0], SHARES[0]),
+            (SHARES[1], SHARES[0]),
+            (SHARES[1], SHARES[1]),
+        ] {
+            changed_files_do_not_show(end, names, chosen);
         }
-        let next = world.pids_of("A").1.expect("the files are read again");
-        world.end(next, rustix::process::Signal::KILL);
-        world.settle_past_backoff(&what);
-        world.all_show(names, &first, &what);
-        assert_eq!(world.pids_of("A").0, old, "{what}: the same process");
-        assert_eq!(
-            world.ends("A").pop(),
-            Some(TransactionPhase::Failed),
-            "{what}"
-        );
-        world.recover().unwrap();
+    }
+}
 
-        world.assign(&first, &["A"]).unwrap();
-        world.settle_past_backoff(&what);
-        world.all_show(names, &first, &what);
-        assert_ne!(world.pids_of("A").0, old, "{what}: the new files show");
-        assert_eq!(world.ends("A").pop(), Some(TransactionPhase::Committed));
+fn changed_files_do_not_show(end: BadEnd, names: &[&str], chosen: &[&str]) {
+    let what = format!("{end:?}, {chosen:?} of {names:?}");
+    let mut world = World::new();
+    let [first, _] = world.good.clone();
+    world.assign(&first, names).unwrap();
+    world.settle(&what);
+    let old = world.pids_of("A").0;
+    let project = first.project.join("project.json");
+    let mut document: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    document["title"] = json!("another");
+    std::fs::write(&project, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    world.assign(&first, chosen).unwrap();
+    for _ in 0..200 {
+        if world.pids_of("A").1.is_some() {
+            break;
+        }
+        world.step();
+    }
+    let next = world.pids_of("A").1.expect("the files are read again");
+    match end {
+        BadEnd::Killed => world.end(next, rustix::process::Signal::KILL),
+        BadEnd::Exits => world.end(next, rustix::process::Signal::TERM),
+        BadEnd::Refuses => {
+            let request = world.processes[&next].request;
+            let why = Some("the wallpaper cannot be read");
+            world.leave(next, request, names.len() > 1, why);
+        }
+    }
+    world.settle_past_backoff(&what);
+    world.all_show(names, &first, &what);
+    for name in names {
+        assert_eq!(
+            world.pids_of(name).0,
+            old,
+            "{what}: {name}, the same process"
+        );
+        assert!(!world.server().launch_blocked(name), "{what}: {name}");
+    }
+    for name in chosen {
+        let told = world.ends(name).pop();
+        assert_eq!(told, Some(TransactionPhase::Failed), "{what}: {name}");
+    }
+    world.recover().unwrap();
+
+    world.assign(&first, chosen).unwrap();
+    world.settle_past_backoff(&what);
+    world.all_show(names, &first, &what);
+    for name in chosen {
+        assert_ne!(
+            world.pids_of(name).0,
+            old,
+            "{what}: {name}, the new files show"
+        );
+        assert_eq!(world.ends(name).pop(), Some(TransactionPhase::Committed));
     }
 }
 
