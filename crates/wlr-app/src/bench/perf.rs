@@ -13,7 +13,9 @@
 //!   with `inherit` also counts every thread it (transitively) spawns later,
 //!   and a read sums the live children. Threads that existed before the open
 //!   and were spawned by other threads are not counted, so `bench cell` opens
-//!   it first, on the thread that then builds everything.
+//!   it first, on the thread that then builds everything. Child processes
+//!   inherit it as well: the sum covers the script worker and FFmpeg, unlike the
+//!   CPU time of `threads`, which is the bench process alone.
 //! - **one event per core PMU** on hybrid CPUs (`cpu_core`, `cpu_atom`,
 //!   `cpu_lowpower`): a generic hardware event counts only on one core type;
 //!   per-PMU events are summed. Instructions are architectural and add up
