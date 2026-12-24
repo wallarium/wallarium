@@ -178,8 +178,6 @@ class LinuxInstall(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("already", again.stdout)
 
-        (self.home / ".config/wallarium").mkdir(parents=True)
-        (self.home / ".config/wallarium/desired.json").write_text("{}")
         store = self.runtime / "wallarium/store"
         store.mkdir(parents=True)
         (store / "manager.json").touch()
@@ -194,13 +192,46 @@ class LinuxInstall(unittest.TestCase):
         self.assertFalse((self.home / ".local/share/applications/wallarium-picker.desktop").exists())
         for name in ("wallarium", "wallarium-picker", "wallarium-tray"):
             self.assertFalse(os.path.lexists(self.home / ".local/bin" / name), name)
-        self.assertTrue((self.home / ".config/wallarium/desired.json").exists())
         self.assertFalse(store.exists())
         self.assertTrue(discovery.is_symlink())
 
-        purged = self.run_script("uninstall.sh", "--purge")
-        self.assertEqual(purged.returncode, 0, purged.stdout + purged.stderr)
-        self.assertFalse((self.home / ".config/wallarium").exists())
+    def test_the_settings_of_the_user_are_never_changed_and_only_a_purge_removes_them(self):
+        text = b'[monitor.any]\nwallpaper = 1 # mine\r\n'
+        dotfiles = self.home / "dotfiles/wallarium"
+        elsewhere = self.home / "xdg"
+        for kind in ("file", "read-only", "link", "folder is a link", "elsewhere"):
+            with self.subTest(kind=kind):
+                base = elsewhere if kind == "elsewhere" else self.home / ".config"
+                environ = {"XDG_CONFIG_HOME": str(elsewhere)} if kind == "elsewhere" else {}
+                folder, settings = base / "wallarium", base / "wallarium/config.toml"
+                shutil.rmtree(dotfiles, ignore_errors=True)
+                dotfiles.mkdir(parents=True)
+                base.mkdir(exist_ok=True)
+                if kind == "folder is a link":
+                    folder.symlink_to(dotfiles)
+                else:
+                    folder.mkdir()
+                if kind == "link":
+                    (dotfiles / "config.toml").write_bytes(text)
+                    settings.symlink_to(dotfiles / "config.toml")
+                else:
+                    settings.write_bytes(text)
+                if kind == "read-only":
+                    settings.chmod(0o400)
+                before = (settings.lstat().st_ino, settings.lstat().st_mtime_ns, settings.stat().st_mode)
+                for script in ("install.sh", "install.sh", "uninstall.sh"):
+                    options = ("--no-cef", "--no-start", "--skip-checks") if script == "install.sh" else ()
+                    done = self.run_script(script, *options, **environ)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertIn(str(settings), done.stdout)
+                    self.assertEqual(settings.read_bytes(), text)
+                    self.assertEqual((settings.lstat().st_ino, settings.lstat().st_mtime_ns, settings.stat().st_mode),
+                                     before)
+                purged = self.run_script("uninstall.sh", "--purge", **environ)
+                self.assertEqual(purged.returncode, 0, purged.stdout + purged.stderr)
+                self.assertFalse(os.path.lexists(folder))
+                if "link" in kind:
+                    self.assertEqual((dotfiles / "config.toml").read_bytes(), text, "the target is the user's")
 
     def release_copies(self, *names):
         """Unpack this release under other names; the release directory."""

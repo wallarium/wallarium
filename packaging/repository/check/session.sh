@@ -40,15 +40,20 @@ check "--home" script --home --no-web
 [ -n "$(compgen -G "/home/user/.local/opt/wallarium/releases/*/bin/wallarium")" ] && [ "$(unit FragmentPath)" = /home/user/.config/systemd/user/wallarium.service ] &&
 	pass "  the archive is installed for the user" || fail "  the archive is installed for the user"
 check "the same command again" script --home
-as_user mkdir -p /home/user/.config/niri /home/user/.local/state/wallarium
+as_user mkdir -p /home/user/.config/niri /home/user/.config/wallarium /home/user/dotfiles /home/user/.local/state/wallarium
 echo 'spawn-at-startup "/home/user/.local/bin/wallarium-session" "start"' | as_user tee /home/user/.config/niri/config.kdl >/dev/null
 echo keep | as_user tee /home/user/.local/state/wallarium/chosen >/dev/null
+# The settings are a file of the user, here a link into their dotfiles.
+echo '# mine' | as_user tee /home/user/dotfiles/config.toml >/dev/null
+as_user ln -s /home/user/dotfiles/config.toml /home/user/.config/wallarium/config.toml
+settings() { [ -L /home/user/.config/wallarium/config.toml ] && [ "$(cat /home/user/.config/wallarium/config.toml)" = '# mine' ]; }
 
 check "from the archive to the packages" script
 grep -q 'remove the copy of Wallarium' /tmp/log && pass "  announced" || fail "  announced"
 [ ! -e /home/user/.local/opt/wallarium ] && [ ! -e /home/user/.config/systemd/user/wallarium.service ] &&
 	[ ! -e /home/user/.local/share/wallarium/install.json ] && pass "  no second copy" || fail "  no second copy"
-[ "$(cat /home/user/.local/state/wallarium/chosen)" = keep ] && pass "  the saved state stays" || fail "  the saved state stays"
+[ "$(cat /home/user/.local/state/wallarium/chosen)" = keep ] && pass "  what the service remembers stays" || fail "  what the service remembers stays"
+settings && pass "  the settings stay" || fail "  the settings stay"
 [ "$(readlink /home/user/.local/bin/wallarium-session)" = /usr/bin/wallarium-session ] && pass "  the path in the autostart still works" ||
 	fail "  the path in the autostart still works"
 [ "$(unit FragmentPath)" = /usr/lib/systemd/user/wallarium.service ] && pass "  the service is that of the package" || fail "  the service is that of the package"
@@ -112,4 +117,5 @@ for _ in $(seq 20); do after=$(unit MainPID); [ "$after" != "$before" ] && [ "$a
 [ "$(unit ActiveState)" = active ] && [ "$before" != "$after" ] && pass "  the service of the other user was restarted" || fail "  the service of the other user was restarted"
 check "removal with the service running" script --remove
 [ "$(unit ActiveState)" = inactive ] && pass "  it was stopped" || fail "  it was stopped"
+settings && pass "  the settings stay" || fail "  the settings stay"
 exit $failed

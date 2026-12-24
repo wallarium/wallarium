@@ -138,12 +138,13 @@ def locations(environ, releases_dir=None):
         "home": home or "/",
         "launcher": home + "/.local/bin/" + LAUNCHER,
         "unit": config + "/systemd/user/" + UNIT,
-        # The launcher imports this file under HOME, independently of XDG_CONFIG_HOME.
-        "desired": home + "/.config/wallarium/desired.json",
+        # The user's own; named to them and never opened here.
+        "settings": config + "/wallarium/config.toml",
         "install": install,
         "pending": os.path.join(os.path.dirname(install), "engine-install-pending.json"),
         "store": runtime.rstrip("/") + "/wallarium/store",
-        "intent": home + "/.local/state/wallarium/intent.json",
+        # What the service remembers on this machine: the --intent-dir of the launcher.
+        "memory": home + "/.local/state/wallarium",
         "releases": pkg.absolute(releases_dir or home + "/.local/opt/wallarium/releases"),
     }
 
@@ -506,8 +507,8 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, interrupted=No
     else:
         lines.append(f"  order: systemctl --user stop {UNIT} (old launcher) -> files above"
                      " -> daemon-reload -> start (if previously running or with --start) -> check manager")
-    lines.append("State of another version is set aside as *.old-v<N>. "
-                 "Choose wallpapers again after a clean start.")
+    lines.append("What the service remembers in the format of another version is set aside as *.old-v<N>; "
+                 f"your settings, {loc['settings']}, stay as they are.")
     if interrupted == release:
         lines.append(f"note: completing an interrupted install of {release}")
     elif interrupted is not None:
@@ -521,9 +522,9 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, interrupted=No
 
 
 def set_aside_files(loc):
-    """The paths and inodes of regular set-aside files in the manager's state directories."""
+    """The paths and inodes of regular set-aside files in the directories the service writes for itself."""
     files = set()
-    directories = {os.path.dirname(loc["intent"]), loc["store"], os.path.dirname(loc["desired"])}
+    directories = (loc["memory"], loc["store"])
     for directory in directories:
         try:
             entries = os.scandir(directory)

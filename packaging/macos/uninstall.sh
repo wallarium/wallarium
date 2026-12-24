@@ -6,7 +6,7 @@
 # Stops and removes the LaunchAgent, the binaries in
 # ~/Applications/Wallarium, the manager's per-start state under $TMPDIR/wallarium-store and
 # install.json (only when it names that engine). User data stays unless --purge is given:
-# logs (~/Library/Logs/wallarium), saved assignments and other data
+# logs (~/Library/Logs/wallarium), the settings in config.toml and what the manager remembers
 # (~/Library/Application Support/wallarium) and caches
 # (~/Library/Caches/wallarium). Safe to run again.
 #
