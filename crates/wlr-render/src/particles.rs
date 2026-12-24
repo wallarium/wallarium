@@ -2723,3 +2723,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         assert!(make_uniform(&system, [200, 100]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "particles/authored_field_tests.rs"]
+mod authored_field_tests;

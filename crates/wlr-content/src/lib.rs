@@ -1194,7 +1194,7 @@ pub struct ParticleControlPointAttract {
     pub origin: [f32; 3],
     /// Signed acceleration. Positive values attract, and negative values repel.
     pub scale: f32,
-    /// Authored distance threshold. The effective radius is half this value.
+    /// Distance at which the force, strongest at the point, has faded to nothing.
     pub threshold: f32,
     /// Whether this operator precedes the first authored `movement` operator.
     /// False applies the force after movement, including when none was authored.
