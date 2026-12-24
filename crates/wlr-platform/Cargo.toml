@@ -45,6 +45,10 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGWindowLevel"] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CADisplayLink"] }
 
+# The KWin scripts run in the tests (decision `platform/kwin-script-peer`).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rquickjs.workspace = true
+
 [features]
 # Synthetic vblank Platform and structural counters for the offscreen bench.
 sim = []

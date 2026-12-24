@@ -3,7 +3,7 @@
 // of what KWin shows. It only reads: it never changes a window, an output or
 // a setting, and it decides nothing; the manager classifies the snapshot.
 //
-// Events only (`coalesced` in kwin_peer.js, which precedes this text): a
+// Events only (`feed` in kwin_peer.js, which precedes this text): a
 // changed window, desktop, activity or output sends one snapshot. An
 // interactive move or resize sends once, when it ends.
 const PATH = "/io/github/wallarium/KWinLayout";
@@ -78,7 +78,7 @@ function snapshot() {
     });
 }
 
-const schedule = coalesced(() => deliver(PATH, INTERFACE, "Snapshot", snapshot()));
+const schedule = feed(PATH, INTERFACE, "Snapshot", snapshot);
 
 function watch(window) {
     window.frameGeometryChanged.connect(() => {

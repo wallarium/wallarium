@@ -74,7 +74,7 @@ const MAX_ASKS: u32 = 10;
 const SCRIPT: &str = include_str!("kwin_desktop.js");
 
 /// The script part for a set of transparent outputs (`None`: not known yet).
-fn script(transparent: Option<&BTreeSet<String>>) -> String {
+pub(super) fn script(transparent: Option<&BTreeSet<String>>) -> String {
     let rules = serde_json::to_string(&transparent).expect("a set of strings serializes");
     SCRIPT.replace("\"__TRANSPARENT__\"", &rules)
 }

@@ -81,7 +81,7 @@ function report() {
     return JSON.stringify({ version: 1, script: PLUGIN, activity: workspace.currentActivity, outputs: outputs });
 }
 
-const schedule = coalesced(() => deliver(PATH, INTERFACE, "Desktop", report()));
+const schedule = feed(PATH, INTERFACE, "Desktop", report);
 
 function watch(window) {
     if (isWallpaper(window) || isPlasma(window)) {
