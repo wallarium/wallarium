@@ -72,6 +72,7 @@ pub(crate) struct Pipeline<'a> {
     pub(crate) buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
     pub(crate) fragment: EntryPoint<'a>,
     pub(crate) target: wgpu::ColorTargetState,
+    pub(crate) topology: wgpu::PrimitiveTopology,
 }
 
 impl Pipeline<'_> {
@@ -89,7 +90,10 @@ impl Pipeline<'_> {
                 compilation_options: Default::default(),
                 buffers: self.buffers,
             },
-            primitive: Default::default(),
+            primitive: wgpu::PrimitiveState {
+                topology: self.topology,
+                ..Default::default()
+            },
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {

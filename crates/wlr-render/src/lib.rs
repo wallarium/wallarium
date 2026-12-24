@@ -5406,6 +5406,7 @@ fn scene_pipeline_with_mask(
     write_mask: wgpu::ColorWrites,
 ) -> wgpu::RenderPipeline {
     gpu.create_pipeline(&Pipeline {
+        topology: wgpu::PrimitiveTopology::TriangleList,
         label: "scene-pass",
         layout,
         vertex: EntryPoint {

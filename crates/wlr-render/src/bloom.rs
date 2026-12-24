@@ -248,6 +248,7 @@ impl Bloom {
             let (shader, layout) = (shader.clone(), pipeline_layout.clone());
             builds.request(STAGE, move |gpu| {
                 gpu.create_pipeline(&Pipeline {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
                     label: entry,
                     layout: &layout,
                     vertex: EntryPoint {

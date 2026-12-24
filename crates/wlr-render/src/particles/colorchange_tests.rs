@@ -1,4 +1,5 @@
 use super::*;
+use wlr_content::ParticleColorChange;
 
 fn config() -> ParticleSystem {
     let mut particle = super::tests::system();

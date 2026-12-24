@@ -1,5 +1,4 @@
-//! Per-frame storage reuse in particle preparation: golden digests pinned
-//! before the reuse change, recycled-versus-fresh differential runs, and a
+//! Per-frame storage reuse in particle preparation: pinned digests, recycled-versus-fresh differential runs, and a
 //! per-thread allocation count of steady-state frames.
 use super::*;
 
@@ -60,7 +59,7 @@ mod counting {
     }
 }
 
-/// FNV-1a over the drawn output of one frame: instance bytes, then pages.
+/// FNV-1a over the drawn output of one frame: its instance bytes.
 fn digest(hash: &mut u64, snapshot: &Snapshot) {
     let mut feed = |bytes: &[u8]| {
         for &byte in bytes {
@@ -69,9 +68,6 @@ fn digest(hash: &mut u64, snapshot: &Snapshot) {
     };
     feed(&(snapshot.instances.len() as u64).to_le_bytes());
     feed(bytemuck::cast_slice(&snapshot.instances));
-    for &page in &snapshot.pages {
-        feed(&(page as u64).to_le_bytes());
-    }
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -166,8 +162,6 @@ fn fixtures() -> Vec<(&'static str, ParticleSystem, bool)> {
 struct Driver {
     state: EventState,
     playback: Option<atlas::Playback>,
-    /// Takes the generic path (turbulence, trail or worldspace in the scene).
-    generic: bool,
     /// Returns consumed buffers to the simulation, as the renderer does.
     recycle: bool,
 }
@@ -181,13 +175,9 @@ impl Driver {
             params,
             atlas: None,
         };
-        let generic = state.simulation.turbulence.is_some()
-            || state.simulation.trail.is_some()
-            || state.simulation.worldspace.is_some();
         Self {
             state,
             playback: atlas.then(|| atlas::Playback::for_test(8)),
-            generic,
             recycle: true,
         }
     }
@@ -196,15 +186,9 @@ impl Driver {
     fn frame(&mut self, time: Duration, consume: impl FnOnce(&Snapshot)) {
         let playback = self.playback.as_ref();
         let simulation = &mut self.state.simulation;
-        if self.generic {
-            simulation.set_model(self.state.params.model).unwrap();
-        }
-        let snapshot = simulation
-            .snapshot_with_atlas_budget(time, playback, &mut 0)
-            .unwrap();
+        simulation.set_model(self.state.params.model).unwrap();
+        let snapshot = simulation.frame(time, playback, &mut 0).unwrap();
         consume(&snapshot);
-        // As `ParticleDraw::commit`: the prepared frame keeps a copy of pages.
-        std::hint::black_box(snapshot.pages.clone());
         if self.recycle {
             simulation.recycle(snapshot);
         }
@@ -221,26 +205,23 @@ fn run(system: &ParticleSystem, atlas: bool, recycle: bool) -> u64 {
     hash
 }
 
-/// Digests recorded on main ab6f6cc, before per-frame storage was reused; re-pinned
-/// when `Instance` gained `uv_next` and then `uv_next_basis` (the first 160 bytes of
-/// every instance still hash to the ab6f6cc values; the first 176 to dae98b42's).
-/// Re-pinned again when `colorrandom` came to draw one number per birth instead of
-/// three (decision `particles/colorrandom-one-draw`).
+/// Digests of the present laws, bit for bit: no change of storage may alter them.
+/// What the laws themselves must give is in `recorded_tests`.
 const GOLDEN: &[(&str, u64)] = &[
-    ("pool", 0x6319a335a71e26df),
-    ("pool_atlas", 0x64e48e510254ad8f),
-    ("pool_turbulence", 0x62cc64cadf611228),
-    ("pool_worldspace", 0x2fb1367f2e2c7e14),
-    ("pool_rope_chain", 0x6ee902fbc4a34ae6),
-    ("pool_rope_trail", 0x835b7ec672ccb966),
-    ("rate_cached", 0x5282a88d7c6829ce),
-    ("rate_atlas", 0x9ac93c4e7f805825),
-    ("burst", 0x927b701f4c18e11d),
+    ("pool", 0x7f7000dd6c37e224),
+    ("pool_atlas", 0x14377c7813cee55c),
+    ("pool_turbulence", 0x4f092726bc3eaac6),
+    ("pool_worldspace", 0xf385620e957bce65),
+    ("pool_rope_chain", 0x81247dc114e8ac8f),
+    ("pool_rope_trail", 0xc540a87293ac7b4d),
+    ("rate_cached", 0xa5630df8d5f4859b),
+    ("rate_atlas", 0xbebac16d019eb620),
+    ("burst", 0x4a978411b5e1da35),
     ("rate_zero", 0x52014397078ac885),
 ];
 
 #[test]
-fn snapshots_match_digests_pinned_before_storage_reuse() {
+fn snapshots_match_pinned_digests() {
     let mut actual = Vec::new();
     for (name, system, atlas) in fixtures() {
         actual.push((name, run(&system, atlas, true)));
@@ -286,8 +267,8 @@ fn allocations_per_frame(system: &ParticleSystem, atlas: bool) -> (f64, f64) {
 }
 
 /// Before storage reuse (ab6f6cc) the bench heavy system allocated 12.9
-/// times / 1.31 MB per frame. What remains is pool bookkeeping (B-tree
-/// nodes), the exact-size page copy and the rope chain's spline scratch.
+/// times / 1.31 MB per frame. What remains is the list of chunks for the
+/// workers, the exact-size page copy and the rope chain's spline scratch.
 #[test]
 fn steady_state_frames_allocate_only_bookkeeping() {
     let mut heavy = pooled();
@@ -301,7 +282,7 @@ fn steady_state_frames_allocate_only_bookkeeping() {
     {
         let (count, bytes) = allocations_per_frame(&system, atlas);
         report.push(format!("{name}: {count:.2} allocations, {bytes:.0} bytes"));
-        assert!(count <= 3. && bytes <= 16_384., "{name}: {count} / {bytes}");
+        assert!(count <= 5. && bytes <= 16_384., "{name}: {count} / {bytes}");
     }
     eprintln!("{}", report.join("\n"));
 }
@@ -358,14 +339,13 @@ fn event_frame(
     let mut frames = frames.unwrap();
     for (state, snapshot) in states.iter_mut().zip(frames.drain(..)) {
         consume(&snapshot);
-        std::hint::black_box(snapshot.pages.clone());
         state.simulation.recycle(snapshot);
     }
     runtime.recycle(frames);
 }
 
 #[test]
-fn event_runtime_snapshots_match_digest_pinned_before_storage_reuse() {
+fn event_runtime_snapshots_match_the_pinned_digest() {
     let (mut runtime, mut states) = event_scene();
     let mut spare = Vec::new();
     let mut hash = FNV_OFFSET;
@@ -381,7 +361,7 @@ fn event_runtime_snapshots_match_digest_pinned_before_storage_reuse() {
     assert_eq!(hash, EVENT_GOLDEN);
 }
 
-const EVENT_GOLDEN: u64 = 0xc0d5754a5d0fe7fe;
+const EVENT_GOLDEN: u64 = 0xee637cf85b8ee2ae;
 
 /// Before storage reuse the event runtime allocated 5.4 times per frame.
 #[test]

@@ -2299,6 +2299,7 @@ fn pipeline(
         });
     let buffers = vertex_layout.map(Some);
     gpu.create_pipeline(&Pipeline {
+        topology: wgpu::PrimitiveTopology::TriangleList,
         label: "authored-ready-linked-program",
         layout: &layout,
         vertex: EntryPoint {
