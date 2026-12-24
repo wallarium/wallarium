@@ -329,8 +329,9 @@ fn a_follower_goes_with_the_drawn_parent_and_stays_where_it_died() {
             } else if frame > 108 {
                 let end = *end.get_or_insert(child);
                 for axis in 0..2 {
-                    // A frame of flight at most, then not a step.
-                    assert!((end[axis] - last[axis]).abs() < 12., "{end:?} {last:?}");
+                    // One frame of flight at most: from 100 units/s, 900 units/s² for
+                    // 0.8 s give 820, or 13.7 in a frame. Then not a step.
+                    assert!((end[axis] - last[axis]).abs() < 14., "{end:?} {last:?}");
                     assert!((child[axis] - end[axis]).abs() < 1e-3, "frame {frame}");
                 }
             }

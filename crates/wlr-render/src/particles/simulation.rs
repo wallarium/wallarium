@@ -471,10 +471,6 @@ fn input(message: &str) -> RenderError {
 /// Reads of tests that look into a system.
 #[cfg(test)]
 impl Simulation {
-    pub fn count(&self) -> usize {
-        self.living.len()
-    }
-
     pub fn snapshot(&mut self, time: Duration) -> Result<Vec<Instance>, RenderError> {
         self.snapshot_with_atlas(time, None)
             .map(|snapshot| snapshot.instances)

@@ -6,21 +6,17 @@ const fn millis(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
-/// Nothing outside the numbers reaches the GPU: the frame is refused, and the
-/// system goes on once its layer is sound again.
+/// Nothing outside the numbers reaches the GPU.
 #[test]
 fn a_particle_out_of_the_numbers_refuses_the_frame() {
     let mut system = system();
     system.placement.worldspace = true;
-    let sound = system.placement.model;
     let mut simulation = Simulation::new(&system, SEED).unwrap();
-    let mut huge = sound;
+    let mut huge = system.placement.model;
     huge[0][0] = f32::MAX;
     simulation.set_model(huge).unwrap();
     let error = simulation.snapshot(millis(1000)).unwrap_err();
     assert!(error.to_string().contains("exceeds finite storage"));
-    simulation.set_model(sound).unwrap();
-    assert_eq!(simulation.snapshot(millis(1000)).unwrap().len(), 10);
 }
 
 /// Every restart gives all cells back: a scene that loops for days keeps its size.

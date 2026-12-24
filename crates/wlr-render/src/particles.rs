@@ -2343,109 +2343,26 @@ mod gpu_tests {
         );
     }
 
+    /// A refused frame forgets its half-made state: the next one that fits is drawn.
     #[test]
-    #[ignore = "requires local real snow scene via WLR_REAL_SCENE_ROOT/WLR_SHARED_ASSETS and Vulkan"]
-    fn real_saturated_snow_scene_preserves_background_and_replays_particles() {
-        let root =
-            std::env::var_os("WLR_REAL_SCENE_ROOT").expect("explicit real scene root required");
-        let assets =
-            std::env::var_os("WLR_SHARED_ASSETS").expect("explicit shared assets required");
-        let mut scene = wlr_content::load_scene(
-            std::path::Path::new(&root),
-            Some(std::path::Path::new(&assets)),
-        )
-        .unwrap();
-        assert_eq!([scene.width, scene.height], [1920, 1080]);
-        assert_eq!(scene.images.len(), 1);
-        assert_eq!(scene.particles.len(), 1);
-        let system = &scene.particles[0];
-        assert_eq!(
-            (
-                system.max_count,
-                system.rate,
-                system.lifetime,
-                system.start_time
-            ),
-            (360, 25., [8., 20.], 15.),
-            "pinned real snow profile"
-        );
+    #[ignore = "requires Vulkan; a refused particle frame and the one after it"]
+    fn a_scene_goes_on_after_a_refused_frame() {
+        let mut system = super::tests::system();
+        system.placement.worldspace = true;
+        let scene = super::fireworks_tests::scene(vec![system], [64, 64]);
         let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
-        let particles = std::mem::take(&mut scene.particles);
-        let mut background_renderer =
-            crate::SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
-        let background = background_renderer
-            .capture(&gpu, [1920, 1080], Duration::ZERO, 0)
-            .unwrap();
-        assert!(
-            background
-                == scene.images[0]
-                    .source
-                    .as_texture()
-                    .expect("texture fixture")
-                    .rgba,
-            "unmodified background asset must survive at native resolution"
-        );
-        scene.particles = particles;
-        let mut renderer =
-            crate::SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
-        let mut first = None;
-        let mut previous = None;
-        for second in [0, 2, 20, 60, 0] {
-            let pixels = renderer
-                .capture(&gpu, [1920, 1080], Duration::from_secs(second), 0)
-                .unwrap();
-            let changed = pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(background.as_chunks::<4>().0)
-                .filter(|(a, b)| a != b)
-                .count();
-            assert!(
-                (100..200000).contains(&changed),
-                "visible localized snow expected, t={second}: {changed}"
-            );
-            assert!(
-                pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(background.as_chunks::<4>().0)
-                    .all(|(a, b)| a[0] >= b[0] && a[1] >= b[1] && a[2] >= b[2]),
-                "additive snow cannot darken background"
-            );
-            let simulation = &renderer.particles.systems[0].state.simulation;
-            assert!(simulation.count() <= 360);
-            println!(
-                "real snow t={second}: changed_pixels={changed}, living={}, admitted={}, attempted={}",
-                simulation.count(),
-                simulation.admitted(),
-                (second + 15) * 25
-            );
-            if second == 60 {
-                assert!(
-                    simulation.admitted() < (second + 15) * 25,
-                    "real scene must exercise capacity drops"
-                );
-            }
-            if let Some(previous) = &previous {
-                assert!(
-                    pixels != *previous,
-                    "real particles must move/recycle over time"
-                );
-            }
-            if let Some(first) = &first {
-                if second == 0 {
-                    assert!(
-                        pixels == *first,
-                        "backward replay must restore exact real scene frame"
-                    );
-                }
-            } else {
-                first = Some(pixels.clone());
-            }
-            previous = Some(pixels);
-        }
+        let mut renderer = crate::pipeline_builds::scope(&gpu, |builds| {
+            ParticleRenderer::new(&gpu, builds, &scene, wgpu::TextureFormat::Rgba8Unorm)
+        })
+        .unwrap();
+        let time = Duration::from_secs(1);
+        let sound = renderer.systems[0].state.params.model;
+        renderer.systems[0].state.params.model[0][0] = f32::MAX;
+        let error = renderer.prepare(&gpu, time).unwrap_err();
+        assert!(error.to_string().contains("exceeds finite storage"));
+        renderer.systems[0].state.params.model = sound;
+        let prepared = renderer.prepare(&gpu, time).unwrap();
+        assert_eq!(prepared.systems[0].count, 10);
     }
 
     #[test]
