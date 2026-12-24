@@ -177,6 +177,15 @@ impl Story {
         self.world.server().finish_settings(far);
     }
 
+    /// Lets the service take what the file says by now.
+    fn read_all(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let desk = self.world.server().settings.clone().unwrap();
+        while !desk.has_read(&self.text()) && Instant::now() < deadline {
+            self.run(1);
+        }
+    }
+
     fn runs(&self, output: &str) -> bool {
         self.world.fixture.server.enabled.contains(output)
     }

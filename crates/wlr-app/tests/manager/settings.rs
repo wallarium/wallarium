@@ -33,7 +33,8 @@ impl Fixture {
         let change = serde_json::from_value(change).unwrap();
         let prepared = self.desk.prepare(&change).ok().unwrap();
         let outputs = outputs.iter().map(|&output| output.to_owned());
-        self.desk.adopted(prepared, revision, &outputs.collect());
+        let outputs = outputs.collect();
+        self.desk.adopted(prepared, revision, &outputs, &outputs);
     }
 
     fn text(&self) -> String {
@@ -269,7 +270,7 @@ fn a_wallpaper_written_during_a_change_is_still_chosen() {
     let text = "[monitor.DP-1]\nwallpaper = \"/w/other\"\n";
     fixture.desk.take_text(Ok(text.into()));
     let outputs = BTreeSet::from(["DP-2".to_owned()]);
-    fixture.desk.adopted(prepared, 7, &outputs);
+    fixture.desk.adopted(prepared, 7, &outputs, &outputs);
     assert!(fixture.desk.state().by_hand.contains("DP-1"));
 }
 

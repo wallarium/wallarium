@@ -728,8 +728,14 @@ impl Desk {
     }
 
     /// The service wants it since `revision`. It goes into the file once all of
-    /// `outputs` have shown it.
-    fn adopted(&self, prepared: Prepared, revision: u64, outputs: &BTreeSet<String>) {
+    /// `outputs` have shown it. `owing`: every output that owes a picture.
+    fn adopted(
+        &self,
+        prepared: Prepared,
+        revision: u64,
+        outputs: &BTreeSet<String>,
+        owing: &BTreeSet<String>,
+    ) {
         let mut state = self.state();
         state.resolved = Some(prepared.resolved);
         state.absent = prepared.absent;
@@ -748,7 +754,7 @@ impl Desk {
             .into_iter()
             .partition::<BTreeSet<_>, _>(|output| prepared.chosen.contains(output));
         state.by_hand = later;
-        for output in outputs {
+        for output in owing {
             let resolved = state.resolved.as_ref();
             let planned = resolved.and_then(|resolved| resolved.monitors.get(output));
             let shows = planned.and_then(Planned::wallpaper).is_some();
@@ -1597,8 +1603,13 @@ impl Server {
         }
         previewed.extend(self.preview_keys(&prepared.properties));
         self.end_previews(previewed);
-        touched.retain(|output| self.rejections.owes(output));
-        desk.adopted(prepared, self.revision, &touched);
+        // Also what was on its way before: after a start the service goes on with what it
+        // wanted, and the file asks for the same.
+        let monitors = prepared.resolved.monitors.keys();
+        let owing = monitors.filter(|output| self.rejections.owes(output));
+        let owing: BTreeSet<_> = owing.cloned().collect();
+        touched.retain(|output| owing.contains(output));
+        desk.adopted(prepared, self.revision, &touched, &owing);
         if !plan.postponed.is_empty() {
             desk.try_again();
         }
@@ -1835,6 +1846,13 @@ impl Server {
 
 #[cfg(test)]
 impl Desk {
+    /// The service wants what `text` of the file says.
+    pub(super) fn has_read(&self, text: &str) -> bool {
+        let state = self.state();
+        let read = state.settled.as_deref() == Some(text);
+        read && !state.stale && !state.taken && state.offer.is_none()
+    }
+
     /// The desk of `path` with the plan of its text acting, without its thread.
     pub(super) fn acting(path: &Path, monitors: &[&str]) -> (Arc<Self>, Vec<Assignment>) {
         let desk = Self::new(path, None, None).unwrap();

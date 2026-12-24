@@ -5,7 +5,7 @@
 use super::*;
 
 /// Orders that once ended wrong.
-const KNOWN: [u64; 7] = [1001, 1026, 2010, 3008, 3038, 4026, 5032];
+const KNOWN: [u64; 8] = [1001, 1026, 2010, 3008, 3038, 4026, 5032, 8020];
 
 struct Random(u64);
 
@@ -174,6 +174,9 @@ fn play(seed: u64, disturbed: bool) -> Vec<String> {
             8 => {
                 let monitor = &mut expected[one];
                 trace.push(format!("stop {}", monitor.output));
+                // A wallpaper that the person has just written, and nobody has read yet,
+                // would count as written after the stop.
+                story.read_all();
                 match story.world.stop(&[monitor.output]) {
                     Ok(()) => {
                         monitor.stopped = true;
