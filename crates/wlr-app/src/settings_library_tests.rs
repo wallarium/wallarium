@@ -112,6 +112,25 @@ fn a_preset_is_shown_over_its_base_with_the_sound_of_the_base() {
     assert_eq!(resolved.base_root(), base);
 }
 
+/// A preset of a preset is shown over the wallpaper at the end of the chain, up to
+/// the start of the process.
+#[test]
+fn a_preset_of_a_preset_reaches_the_wallpaper_below_both() {
+    let home = Home::new();
+    let base = home.workshop(10, &scene());
+    home.workshop(11, &json!({"preset": {"size": 4}, "dependency": "10"}));
+    let preset = home.workshop(12, &json!({"preset": {"size": 5}, "dependency": "11"}));
+    let resolved = home.resolve("[monitor.any]\nwallpaper = 12\n");
+    let Planned::Show { assignment, .. } = &resolved.monitors["DP-1"] else {
+        panic!("{resolved:?}");
+    };
+    assert_eq!(assignment.preset.as_ref(), Some(&preset));
+    assert_eq!(assignment.project, base);
+    let taken = crate::config::Assignment::from_wire(assignment).expect("a valid assignment");
+    let resolved = crate::project_selection::resolve_assignment(&taken).expect("it resolves");
+    assert_eq!(resolved.base_root(), base);
+}
+
 #[test]
 fn own_folders_are_found_by_name_and_by_path() {
     let home = Home::new();
