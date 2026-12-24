@@ -157,4 +157,45 @@ mod settings {
             assert!(!error.contains("no wallpaper in the library"), "{error}");
         }
     }
+
+    /// Shells ask for the library all the time: after "Quit" that must not bring the
+    /// service or the tray back.
+    #[test]
+    fn the_commands_without_a_window_start_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = home("quiet");
+        let (wallpaper, library) = own_library(&dir);
+        let launcher = dir.join("launcher");
+        let started = dir.join("started");
+        std::fs::write(
+            &launcher,
+            format!("#!/bin/sh\necho >> {:?}\n", started.to_str().unwrap()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data = dir.join("data/wallarium");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("install.json"),
+            format!(
+                r#"{{"version":2,"service_unit":"wallarium-test-none.service","launcher":{:?}}}"#,
+                launcher.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        // What "Quit" of the tray leaves for the next window.
+        let run = dir.join("run/wallarium");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mark = run.join("tray.quit");
+        std::fs::write(&mark, "").unwrap();
+
+        let listed = with_settings(&dir, &library, &["--list"]);
+        assert!(listed.status.success(), "{listed:?}");
+        let put = with_settings(&dir, &library, &["--put", &wallpaper, "--all-monitors"]);
+        assert!(!put.status.success(), "no service runs: {put:?}");
+        assert!(!started.exists(), "the service was started");
+        assert!(mark.exists(), "the tray was brought back");
+    }
 }

@@ -28,7 +28,7 @@
 //! Differences from Linux, on purpose:
 //!
 //! - A click on the item opens the menu (the macOS convention for menu-bar
-//!   items); "Open the wallpaper picker" is its first line. Linux opens the
+//!   items); "Choose wallpaper" is its first line. Linux opens the
 //!   picker on a left click.
 //! - The icon is an SF Symbol per state, not the application icon with a
 //!   badge (see [`crate::menu_bar::Icon`]); no spinner animation while the
@@ -41,9 +41,8 @@
 //! Things to check first on real hardware are marked like this one: the item
 //! appears without a Dock icon, the menu opens and its actions reach the
 //! manager, the icon changes with the state while the menu is open, the
-//! service items follow `launchctl` (the confirming submenu opens, a stop
-//! takes the wallpapers down, a start brings the link back), and "Remove the
-//! tray icon" ends the process with exit code 0.
+//! start of the service brings the link back, and "Quit" stops the service
+//! (`launchctl bootout`), closes the window and ends the process with exit code 0.
 
 use std::{
     cell::RefCell,
@@ -68,6 +67,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSString, ns_string};
 use wlr_gui::{
+    instance,
     link::{LinkEvent, ManagerLink},
     service::{
         self, Action as ServiceAction, Outcome, Service, ServiceCapability, ServiceError,
@@ -75,6 +75,7 @@ use wlr_gui::{
     },
     tray::{
         Action as TrayAction, Summary, Text,
+        leave::{self, Left, Way},
         menu::{self, Click, Effect, Line},
     },
 };
@@ -90,11 +91,14 @@ Shows an item for the live wallpapers in the macOS menu bar.
                  then $TMPDIR/wallarium/manager.sock)
   WLR_GUI_BIN     path of wallarium-picker (default: next to this binary)
 
-Exit codes: 0 quit from the menu, 1 any error.
+Exit codes: 0 “Quit” in the menu, 1 any error.
 ";
 
 /// The shortest gap between two service queries on menu opening, as on Linux.
 const QUERY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long a new tray waits for one that is just leaving, as on Linux.
+const LEAVING: Duration = Duration::from_secs(5);
 
 /// What reaches the controller thread.
 enum Message {
@@ -104,6 +108,8 @@ enum Message {
     MenuOpened,
     Service(ServiceAction),
     ServiceDone(ServiceAction, Result<Outcome, ServiceError>),
+    /// The way out has ended: well, or with what is still running.
+    Left(Result<Left, String>),
 }
 
 pub fn run() -> anyhow::Result<ExitCode> {
@@ -139,7 +145,24 @@ pub fn run() -> anyhow::Result<ExitCode> {
         anyhow::bail!("NSApplication refused the Accessory activation policy");
     }
 
+    let named = service::manager_is_named(socket.as_deref());
+    let _only = match instance::dir() {
+        // A tray for a manager of its own stands beside the user's.
+        Some(dir) if !named => match leave::only(&dir, LEAVING) {
+            Ok(Some(only)) => Some(only),
+            Ok(None) => {
+                eprintln!("wallarium-tray: the icon is there already");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(error) => {
+                eprintln!("wallarium-tray: another icon would go unnoticed: {error}");
+                None
+            }
+        },
+        _ => None,
+    };
     let service = match service::capability() {
+        ServiceCapability::Available(_) if named => None,
         ServiceCapability::Available(service) => Some(service),
         ServiceCapability::Unavailable { reason, .. } => {
             eprintln!("wallarium-tray: service control unavailable: {reason}");
@@ -150,7 +173,11 @@ pub fn run() -> anyhow::Result<ExitCode> {
     let (tx, rx) = mpsc::channel::<Message>();
     let item = MenuBarItem::new(mtm, tx.clone());
     let view = service.as_ref().map(|_| ServiceView::default());
-    item.show(MenuBarView::of(&Summary::offline(), view.as_ref()));
+    item.show(MenuBarView::of(
+        &Summary::offline(),
+        view.as_ref(),
+        Way::default(),
+    ));
     TRAY.with_borrow_mut(|tray| *tray = Some(item));
 
     let link_tx = tx.clone();
@@ -167,8 +194,8 @@ pub fn run() -> anyhow::Result<ExitCode> {
         .spawn(move || control(&rx, &tx, &link, service.as_ref()))
         .context("starting the tray controller thread")?;
 
-    // Returns after `stop_app`, which the controller asks for on "Remove the
-    // tray icon". [not verified on a Mac]
+    // Returns after `stop_app`, which the controller asks for on "Quit".
+    // [not verified on a Mac]
     app.run();
 
     // Takes the item down on the main thread before the controller is joined
@@ -182,8 +209,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
 
 /// The controller loop: the manager link, the menu actions and the service,
 /// as in `linux.rs`. Every change goes to the main thread as one
-/// [`MenuBarView`]. Ends on "Remove the tray icon" by stopping the
-/// application.
+/// [`MenuBarView`]. Ends on "Quit" by stopping the application.
 fn control(
     rx: &Receiver<Message>,
     tx: &Sender<Message>,
@@ -194,11 +220,15 @@ fn control(
     // message changes the menu without a new snapshot.
     let mut summary = Summary::offline();
     let mut view = service.map(|_| ServiceView::default());
+    let mut way = Way::default();
     let mut last_query: Option<Instant> = None;
     while let Ok(message) = rx.recv() {
         match message {
             Message::Link(event) => match *event {
                 LinkEvent::Status(current) => {
+                    if summary.mood.is_offline() {
+                        way.goes_on();
+                    }
                     summary = Summary::of(&current);
                     if let Some(view) = &mut view {
                         view.connection(true);
@@ -219,16 +249,36 @@ fn control(
                 }
                 _ => continue,
             },
-            Message::Menu(action) => {
-                match menu::effect(action) {
-                    Effect::OpenPicker(page) => open_gui(page),
-                    Effect::Manager(request) => {
-                        link.send(request);
-                    }
-                    Effect::Quit => break,
+            Message::Menu(action) => match menu::effect(action) {
+                Effect::OpenPicker(page) => {
+                    open_gui(page);
+                    way.goes_on();
                 }
-                continue;
-            }
+                Effect::Manager(request) => {
+                    link.send(request);
+                    way.goes_on();
+                }
+                Effect::Quit => {
+                    if way == Way::Leaving {
+                        continue;
+                    }
+                    let left_tx = tx.clone();
+                    match leave::leave(service.cloned(), instance::dir(), move |left| {
+                        let _ = left_tx.send(Message::Left(left));
+                    }) {
+                        Ok(()) => way = Way::Leaving,
+                        Err(error) => eprintln!("wallarium-tray: {error}"),
+                    }
+                }
+            },
+            Message::Left(left) => match left {
+                Ok(Left::Gone) => break,
+                Ok(Left::Back) => way = Way::Stays,
+                Err(why) => {
+                    eprintln!("wallarium-tray: {why}");
+                    way = Way::Failed;
+                }
+            },
             Message::MenuOpened => {
                 let (Some(service), Some(state)) = (service, &mut view) else {
                     continue;
@@ -251,6 +301,7 @@ fn control(
                     continue;
                 }
                 state.begin(action);
+                way.goes_on();
             }
             Message::ServiceDone(action, result) => {
                 let Some(state) = &mut view else { continue };
@@ -259,7 +310,7 @@ fn control(
                 }
             }
         }
-        let shown = MenuBarView::of(&summary, view.as_ref());
+        let shown = MenuBarView::of(&summary, view.as_ref(), way);
         DispatchQueue::main().exec_async(move || {
             TRAY.with_borrow(|tray| {
                 if let Some(tray) = tray {
@@ -446,8 +497,7 @@ impl MenuBarItem {
     }
 
     /// Replaces the menu lines with those of `view`. The action of a line is
-    /// looked up by its tag (the index) when it is clicked; the confirming
-    /// item of a submenu carries the tag of its line.
+    /// looked up by its tag (the index) when it is clicked.
     fn fill_menu(&self, view: &MenuBarView) {
         let mtm = self.mtm;
         self.menu.removeAllItems();
@@ -458,29 +508,12 @@ impl MenuBarItem {
             let item = match *line {
                 Line::Separator => NSMenuItem::separatorItem(mtm),
                 Line::Note(text) => {
-                    let item = menu_item(mtm, text, None);
+                    let item = menu_item(mtm, text.get(), None);
                     item.setEnabled(false);
                     item
                 }
                 Line::Item { label, enabled, .. } => {
                     let item = self.action_item(label, tag);
-                    item.setEnabled(enabled);
-                    item
-                }
-                Line::Confirm {
-                    label,
-                    enabled,
-                    confirm,
-                    ..
-                } => {
-                    let item = menu_item(mtm, label, None);
-                    let submenu =
-                        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(label));
-                    submenu.setAutoenablesItems(false);
-                    submenu.addItem(&self.action_item(confirm, tag));
-                    // The item retains its submenu; removeAllItems drops our
-                    // menu's references to both (AppKit may hold its own).
-                    item.setSubmenu(Some(&submenu));
                     item.setEnabled(enabled);
                     item
                 }

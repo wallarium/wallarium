@@ -86,6 +86,33 @@ pub struct Launch {
     pub activation_token: Option<String>,
 }
 
+/// What one process tells the running window, as one line.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    /// Do what a second launch was asked for: a [`Launch`] in JSON.
+    Launch(Launch),
+    /// Close, the user leaves Wallarium: the word `quit`.
+    Quit,
+}
+
+/// How [`close`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// No window is open.
+    Gone,
+    /// Another window has been opened meanwhile; it was left alone.
+    Another,
+}
+
+/// Where the window's lock and socket are: `$WLR_GUI_RUNTIME_DIR`, else
+/// [`runtime_dir`].
+pub fn dir() -> Option<PathBuf> {
+    std::env::var_os("WLR_GUI_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(runtime_dir)
+}
+
 /// The private runtime directory shared with the manager link.
 pub fn runtime_dir() -> Option<PathBuf> {
     std::env::var_os(wlr_control::discovery::RUNTIME_DIR_ENV)
@@ -114,7 +141,7 @@ pub enum AcquireError {
 }
 
 #[cfg(unix)]
-pub use unix::{Primary, acquire};
+pub use unix::{Primary, acquire, close, ensure_private_dir, window};
 
 #[cfg(unix)]
 mod unix {
@@ -132,10 +159,18 @@ mod unix {
 
     use rustix::fs::{FlockOperation, flock};
 
-    use super::{AcquireError, Instance, LOCK_FILE, Launch, MAX_MESSAGE_BYTES, SOCKET_FILE};
+    use super::{
+        AcquireError, Closed, Instance, LOCK_FILE, Launch, MAX_MESSAGE_BYTES, Message, SOCKET_FILE,
+    };
 
     /// How long a second launch waits for the first one to start listening.
     const FORWARD_WAIT: Duration = Duration::from_secs(3);
+
+    /// [`Message::Quit`] on the wire.
+    const QUIT: &str = "quit";
+
+    /// How long a window may take to close: its own deadline is a second.
+    const CLOSE_WAIT: Duration = Duration::from_secs(3);
 
     /// The first instance: holds the lock for its lifetime.
     #[derive(Debug)]
@@ -145,21 +180,27 @@ mod unix {
     }
 
     impl Primary {
-        /// Serves activation requests on a background thread, calling
-        /// `on_launch` for each valid request from this user.
+        /// Serves requests on a background thread, calling `on_message` for
+        /// each valid one from this user.
         ///
         /// # Errors
         ///
         /// If the thread cannot be spawned.
-        pub fn serve(self, on_launch: impl Fn(Launch) + Send + 'static) -> io::Result<()> {
+        pub fn serve(self, on_message: impl Fn(Message) + Send + 'static) -> io::Result<()> {
             let Self { _lock, listener } = self;
             thread::Builder::new()
                 .name("wlr-gui-instance".into())
                 .spawn(move || {
                     let _lock = _lock;
+                    // Whoever asked the window to quit waits for these to close, which
+                    // the end of this process does.
+                    let mut quitting = Vec::new();
                     for stream in listener.incoming().flatten() {
-                        if let Some(launch) = read_request(&stream) {
-                            on_launch(launch);
+                        if let Some(message) = read_request(&stream) {
+                            if message == Message::Quit {
+                                quitting.push(stream);
+                            }
+                            on_message(message);
                         }
                     }
                 })?;
@@ -172,7 +213,7 @@ mod unix {
         wlr_control::peer_uid(stream).is_ok_and(|uid| uid == rustix::process::geteuid().as_raw())
     }
 
-    fn read_request(stream: &UnixStream) -> Option<Launch> {
+    fn read_request(stream: &UnixStream) -> Option<Message> {
         if !same_user(stream) {
             return None;
         }
@@ -181,7 +222,10 @@ mod unix {
         BufReader::new(stream.take(MAX_MESSAGE_BYTES))
             .read_line(&mut line)
             .ok()?;
-        serde_json::from_str(line.trim_end()).ok()
+        match line.trim_end() {
+            QUIT => Some(Message::Quit),
+            launch => serde_json::from_str(launch).ok().map(Message::Launch),
+        }
     }
 
     /// Becomes the primary instance or forwards `launch` to the running one.
@@ -226,6 +270,67 @@ mod unix {
         }
     }
 
+    /// The process of the window of `dir`, if one is open.
+    ///
+    /// # Errors
+    ///
+    /// The window cannot be asked.
+    pub fn window(dir: &Path) -> io::Result<Option<i32>> {
+        Ok(connect(dir)?.map(|(_, process)| process))
+    }
+
+    /// The window of `dir` and its process. The lock is not tried: a window that
+    /// starts at that moment would take it for another window.
+    fn connect(dir: &Path) -> io::Result<Option<(UnixStream, i32)>> {
+        use io::ErrorKind::{ConnectionRefused, NotFound};
+        match UnixStream::connect(dir.join(SOCKET_FILE)) {
+            Ok(stream) if same_user(&stream) => {
+                let process = wlr_control::peer_pid(&stream)?.as_raw_nonzero().get();
+                Ok(Some((stream, process)))
+            }
+            Ok(_) => Err(foreign()),
+            // The socket of a window that has ended stays.
+            Err(error) if matches!(error.kind(), NotFound | ConnectionRefused) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn foreign() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the GUI socket belongs to another user",
+        )
+    }
+
+    /// Closes the window that `process` shows and waits until it has ended: that
+    /// closes its end of the connection. A window of another process stays.
+    ///
+    /// # Errors
+    ///
+    /// The window cannot be told, or is still there after some seconds.
+    pub fn close(dir: &Path, process: Option<i32>) -> io::Result<Closed> {
+        let Some((mut window, shown)) = connect(dir)? else {
+            return Ok(Closed::Gone);
+        };
+        if process != Some(shown) {
+            return Ok(Closed::Another);
+        }
+        window.set_write_timeout(Some(Duration::from_secs(2)))?;
+        window.write_all(format!("{QUIT}\n").as_bytes())?;
+        window.set_read_timeout(Some(CLOSE_WAIT))?;
+        let ended = window.read(&mut [0]);
+        // The end of the connection alone proves nothing: a window that does not
+        // know the word drops it and stays.
+        match (ended, connect(dir)?) {
+            (_, None) => Ok(Closed::Gone),
+            (_, Some((_, now))) if now != shown => Ok(Closed::Another),
+            _ => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the window is still open",
+            )),
+        }
+    }
+
     /// Sends `launch` as one JSON line to the primary, waiting for it to
     /// start listening.
     fn forward(socket: &Path, launch: &Launch) -> io::Result<()> {
@@ -256,10 +361,7 @@ mod unix {
             match UnixStream::connect(socket) {
                 Ok(mut stream) => {
                     if !same_user(&stream) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "the GUI socket belongs to another user",
-                        ));
+                        return Err(foreign());
                     }
                     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
                     return stream.write_all(&message);
@@ -270,7 +372,12 @@ mod unix {
         }
     }
 
-    fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    /// Creates `dir` private (0700), or checks that it is.
+    ///
+    /// # Errors
+    ///
+    /// It cannot be created, or others may use it.
+    pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -323,6 +430,26 @@ pub fn acquire(_dir: &Path, _launch: &Launch) -> Result<Instance, AcquireError> 
     )))
 }
 
+/// No window can be asked on this platform.
+///
+/// # Errors
+///
+/// Never.
+#[cfg(not(unix))]
+pub fn window(_dir: &Path) -> io::Result<Option<i32>> {
+    Ok(None)
+}
+
+/// See [`window`].
+///
+/// # Errors
+///
+/// Never.
+#[cfg(not(unix))]
+pub fn close(_dir: &Path, _process: Option<i32>) -> io::Result<Closed> {
+    Ok(Closed::Gone)
+}
+
 /// Why [`acquire`] refuses on this platform.
 #[cfg(not(unix))]
 pub const UNSUPPORTED_REASON: &str = "single-instance activation is implemented for Linux and macOS \
@@ -341,7 +468,10 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         primary
-            .serve(move |launch| tx.send(launch).expect("send"))
+            .serve(move |message| match message {
+                Message::Launch(launch) => tx.send(launch).expect("send"),
+                Message::Quit => panic!("nobody has quit"),
+            })
             .expect("serve");
         rx
     }
@@ -355,7 +485,10 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         primary
-            .serve(move |launch| tx.send(launch).expect("send"))
+            .serve(move |message| match message {
+                Message::Launch(launch) => tx.send(launch).expect("send"),
+                Message::Quit => panic!("nobody has quit"),
+            })
             .expect("serve");
         // Live report: `--select` and `--all-monitors` of a second launch were lost.
         let launch = Launch {

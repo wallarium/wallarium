@@ -8,15 +8,15 @@ use wlr_gui::{
     service::ServiceView,
     tray::{
         Mood, Summary, Text,
-        menu::{Click, Menu},
+        leave::Way,
+        menu::{self, Click, Menu},
     },
 };
 
 /// One state of the menu-bar item: menu lines, tooltip and icon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuBarView {
-    /// The menu lines in order; the `NSMenuItem` tag of a line (and of the
-    /// confirming item in its submenu) is its index.
+    /// The menu lines in order; the `NSMenuItem` tag of a line is its index.
     pub menu: Menu,
     /// The tooltip of the status-bar button.
     pub tooltip: String,
@@ -42,12 +42,12 @@ pub struct Icon {
 impl MenuBarView {
     /// The view of a tray summary and, when the service capability is
     /// available, what is known about the service.
-    pub fn of(summary: &Summary, service: Option<&ServiceView>) -> Self {
+    pub fn of(summary: &Summary, service: Option<&ServiceView>, way: Way) -> Self {
         Self::new(
-            Menu::of(summary, service),
+            Menu::of(summary, service, way),
             summary.mood,
             summary.is_restarting(),
-            &summary.description(),
+            &menu::description(summary, way),
         )
     }
 
@@ -61,8 +61,7 @@ impl MenuBarView {
     }
 
     /// What the clicked item with `tag` does; `None` for a note, a separator,
-    /// a disabled line or a tag that is not in this menu. A confirming line
-    /// answers for the item in its submenu, which carries the same tag.
+    /// a disabled line or a tag that is not in this menu.
     pub fn action(&self, tag: isize) -> Option<Click> {
         let index = usize::try_from(tag).ok()?;
         self.menu.click(index)
@@ -141,7 +140,7 @@ mod tests {
             (Offline::OtherVersion, Text::OtherVersion),
             (Offline::NoAddress, Text::NoAddress),
         ] {
-            let view = MenuBarView::of(&Summary::offline_of(offline), None);
+            let view = MenuBarView::of(&Summary::offline_of(offline), None, Way::Stays);
             assert_eq!(
                 view.tooltip,
                 format!("{}\n{}", Text::Title.get(), text.get())
@@ -153,9 +152,9 @@ mod tests {
     #[test]
     fn only_new_menu_lines_rebuild_the_menu() {
         let summary = Summary::offline();
-        let shown = MenuBarView::of(&summary, None);
+        let shown = MenuBarView::of(&summary, None, Way::Stays);
         let tooltip_only = MenuBarView::new(
-            Menu::of(&summary, None),
+            Menu::of(&summary, None, Way::Stays),
             summary.mood,
             summary.is_restarting(),
             Text::Stopped.get(),
@@ -163,13 +162,17 @@ mod tests {
         assert!(shown.same_menu(&tooltip_only));
         assert_ne!(shown, tooltip_only, "the tooltip still changes");
 
-        let other_version = MenuBarView::of(&Summary::offline_of(Offline::OtherVersion), None);
+        let other_version = MenuBarView::of(
+            &Summary::offline_of(Offline::OtherVersion),
+            None,
+            Way::Stays,
+        );
         assert!(!shown.same_menu(&other_version));
     }
 
     #[test]
     fn tags_outside_the_menu_do_nothing() {
-        let view = MenuBarView::of(&Summary::offline(), None);
+        let view = MenuBarView::of(&Summary::offline(), None, Way::Stays);
         for tag in [-1, isize::MIN, isize::MAX] {
             assert_eq!(view.action(tag), None, "tag {tag}");
         }

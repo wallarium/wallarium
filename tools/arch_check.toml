@@ -77,6 +77,12 @@ debt = "none"
 
 [[exception]]
 check = "spawn"
+path = "crates/wlr-gui/src/tray/leave.rs"
+reason = "The window brings the tray back as a separate desktop app that outlives it."
+debt = "none"
+
+[[exception]]
+check = "spawn"
 path = "crates/wlr-gui/src/bin/wallarium-tray/macos.rs"
 reason = "The macOS tray starts the picker as a separate desktop app."
 debt = "none"
