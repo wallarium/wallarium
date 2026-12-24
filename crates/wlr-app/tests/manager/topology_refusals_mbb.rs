@@ -1558,6 +1558,7 @@ fn a_failed_assignment_rolls_back_to_the_picture_reselected_during_preparation()
                     again: BTreeSet::new(),
                     start: true,
                     asked: crate::manager_runtime::attempt::Asked::Edit,
+                    chosen: BTreeSet::new(),
                 },
             )
             .unwrap();
@@ -1666,6 +1667,7 @@ fn a_failed_apply_restores_the_saved_assignment_of_a_stopped_output() {
                 again: BTreeSet::new(),
                 start: false,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -1767,6 +1769,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
                 again: BTreeSet::new(),
                 start: false,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -1956,6 +1959,7 @@ fn an_edit_does_not_restart_a_wallpaper_that_spent_its_hour() {
             again: BTreeSet::new(),
             start: true,
             asked,
+            chosen: BTreeSet::new(),
         };
         server.commit_desired(&next, touched, &intent).unwrap();
         assert_eq!(server.launch_stop("A").is_some(), stays, "{asked:?}");
@@ -1998,6 +2002,7 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
                 again: BTreeSet::new(),
                 start: false,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -5716,6 +5721,7 @@ fn regroup_with_c(fixture: &mut MbbFixture, id: &str) {
                 again: BTreeSet::new(),
                 start: true,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             &mut BTreeMap::new(),
         )
@@ -5922,6 +5928,7 @@ fn set_assignment_a(server: &mut Server, assignment: Assignment) -> u64 {
                 again: BTreeSet::new(),
                 start: true,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             &mut BTreeMap::new(),
         )

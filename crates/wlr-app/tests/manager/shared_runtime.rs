@@ -6374,6 +6374,7 @@ fn shared_apply_on_a_fresh_manager_launches_like_the_import() {
             again: BTreeSet::new(),
             start: true,
             asked: crate::manager_runtime::attempt::Asked::Edit,
+            chosen: BTreeSet::new(),
         },
     );
     assert!(server.revision > 0, "apply was accepted: {result:?}");

@@ -66,6 +66,9 @@ pub(crate) struct Intent {
     pub(crate) start: bool,
     /// What the user asked of them.
     pub(crate) asked: Asked,
+    /// Outputs of `touched` the user chose a wallpaper for, whatever was asked
+    /// about the others.
+    pub(crate) chosen: BTreeSet<String>,
 }
 
 fn reconciliation_outputs(previous: &Desired, next: &Desired, intent: &Intent) -> BTreeSet<String> {
@@ -2888,6 +2891,8 @@ impl Server {
         blocked_sound_outputs: &BTreeSet<String>,
     ) -> Result<bool> {
         let selected = command.outputs();
+        let removed = command.removed().cloned().unwrap_or_default();
+        self.check_removal(&removed)?;
         let restore = matches!(
             command,
             ManagerCommand::Apply {
@@ -3012,6 +3017,8 @@ impl Server {
             if let Some(subset) = startup_subset {
                 enabled.clone_from(subset);
             }
+            assignments.retain(|name, _| !removed.contains(name));
+            enabled.retain(|name| !removed.contains(name));
             let launchable = (restore || !blocked_sound_outputs.is_empty()).then(|| {
                 enabled
                     .iter()
@@ -3036,6 +3043,7 @@ impl Server {
             || !self.launches().is_empty()
             || !planned.groups.is_empty()
             || setting_changes
+            || !removed.is_empty()
             || self.candidates.keys().any(|name| recovers_handoff(name));
         match &incoming {
             Some(RuntimeConfig::Independent(config)) => {
@@ -3051,7 +3059,7 @@ impl Server {
                         || self.output_held_by_group(name)
                         || self.launch_owed_for(name)
                 });
-                if !concerned && !setting_changes {
+                if !concerned && !setting_changes && removed.is_empty() {
                     return Ok(false);
                 }
             }
@@ -3118,7 +3126,9 @@ impl Server {
                     .cloned()
                     .collect();
                 ensure!(
-                    !touched.is_empty() || self.pending_wallpapers.is_some(),
+                    !touched.is_empty()
+                        || self.pending_wallpapers.is_some()
+                        || command.sets_manager(),
                     control::Refusal::new(
                         ErrorCode::UnknownOutput,
                         "no selected output assignments"
@@ -3239,20 +3249,51 @@ impl Server {
                 _ if command.chooses() => Asked::Choice,
                 _ => Asked::Edit,
             },
+            chosen: command.chosen().cloned().unwrap_or_default(),
         };
         if activation == Some(Activation::Recover) {
             // Recovery changed the output state after planning.
             let revisions = self.commit_desired(&planned, enabled, &intent)?;
             conn.finish_with_property_revisions(self, revisions)?;
         } else {
-            let work = self.prepare_desired_with_settings(
+            let confirmed = self.take_confirmed(&removed);
+            let prepared = self.prepare_desired_with_settings(
                 CommitTopology::Planned(&planned),
                 enabled,
                 &intent,
                 settings,
                 launchable.as_ref(),
                 blocked_sound_outputs,
-            )?;
+            );
+            let work = match prepared {
+                Ok(work) => work,
+                Err(error) => {
+                    if !self.uncertain {
+                        self.restore_confirmed(confirmed);
+                    }
+                    return Err(error);
+                }
+            };
+            let revision = self.revision;
+            let work = move |server: &mut Server| {
+                if removed.is_empty() {
+                    return work(server);
+                }
+                let mut failures = server.retire_removed(&removed);
+                let revisions = work(server);
+                failures.merge(server.reconcile_removal(
+                    &current,
+                    &Intent {
+                        touched: removed.clone(),
+                        again: BTreeSet::new(),
+                        start: false,
+                        asked: Asked::Edit,
+                        chosen: BTreeSet::new(),
+                    },
+                ));
+                server.track_shared_removal(revision, &removed, failures);
+                revisions
+            };
             if activation == Some(Activation::Apply) {
                 conn.finish_before_worker_io(self, work)?;
             } else {
@@ -3452,6 +3493,7 @@ impl Server {
             again: intent.again.clone(),
             start: intent.start,
             asked: intent.asked,
+            chosen: intent.chosen.clone(),
         };
         if let Err(error) = self.set_desired(next) {
             (self.shared_desired, self.desired, self.enabled) = before;
@@ -3502,7 +3544,13 @@ impl Server {
             // Each touched output owes the new revision after its older
             // change ends (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&intent.touched);
-            self.follow_command(named, &intent.touched, &before.1, intent.asked);
+            self.follow_command(
+                named,
+                &intent.touched,
+                &before.1,
+                intent.asked,
+                &intent.chosen,
+            );
             // A new intent replaces the one whose failure required
             // recovery, as `recover` does (`check_transition` let it in).
             // A requirement next to a pending transaction (the cleanup that

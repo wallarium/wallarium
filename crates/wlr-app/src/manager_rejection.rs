@@ -1558,6 +1558,9 @@ impl Server {
             let accepted = restore.accepted;
             self.emit_superseded(&output, previous.revision, accepted);
         }
+        if let Some(settings) = &self.settings {
+            settings.ended(&output, revision, phase, code);
+        }
         self.emit(protocol::Event::Transaction {
             output,
             phase,

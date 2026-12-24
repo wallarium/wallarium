@@ -2645,6 +2645,7 @@ fn owed_launch_does_not_start_during_terminate() {
                 again: BTreeSet::new(),
                 start: false,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             &mut BTreeMap::new(),
         )
@@ -5079,7 +5080,13 @@ fn a_wallpaper_being_replaced_is_not_restarted() {
     server.begin_tries(running.request, &["A".to_owned()]);
     server.wallpaper_shown("A");
     server.desired.insert("A".into(), next.clone());
-    server.follow_command(&names, &names, &before, attempt::Asked::Choice);
+    server.follow_command(
+        &names,
+        &names,
+        &before,
+        attempt::Asked::Choice,
+        &BTreeSet::new(),
+    );
     server.persist(None, true).unwrap();
     candidate.ticket = server.state.begin(next, Instant::now()).unwrap();
     candidate.stage = Stage::Preparing;

@@ -471,6 +471,8 @@ impl Server {
                     config: json!({"version":WIRE_VERSION,"assignments":values}),
                     outputs: Some(outputs),
                     origin: ApplyOrigin::Requested,
+                    removed: BTreeSet::new(),
+                    chosen: BTreeSet::new(),
                 },
                 stop,
             )
@@ -698,6 +700,8 @@ impl Server {
                 config: json!({"version":WIRE_VERSION,"assignments":[assignment.value()?]}),
                 outputs: Some(BTreeSet::from([output.to_owned()])),
                 origin: ApplyOrigin::Requested,
+                removed: BTreeSet::new(),
+                chosen: BTreeSet::new(),
             },
             stop,
         )?;

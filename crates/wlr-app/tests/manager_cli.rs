@@ -1759,7 +1759,7 @@ fn settings_file(fixture: &mut Fixture) -> PathBuf {
     fs::set_permissions(seen_path, fs::Permissions::from_mode(0o600)).unwrap();
     let path = fixture.root.join("config.toml");
     let text = format!(
-        "# mine\n[library]\nfolders = [\"{}\"]\n\n[monitor.CPU-1]\nwallpaper = \"aurora\" # calm\n",
+        "# mine\n[library]\nfolders = [\"{}\"]\n\n[monitor.CPU-1]\nwallpaper = \"aurora\" # calm\n\n[monitor.CPU-2]\nwallpaper = \"meadow\"\n",
         library.display()
     );
     fs::write(&path, text).unwrap();
@@ -1802,32 +1802,53 @@ fn wait_for_wallpaper(fixture: &Fixture, wallpaper: &str) {
 }
 
 #[test]
-fn the_service_shows_what_the_settings_file_says_and_a_change_reaches_the_file() {
+fn the_service_follows_the_settings_file_and_undoes_a_change_that_fails() {
     let mut fixture = Fixture::new();
     let path = settings_file(&mut fixture);
+    let before = fs::read_to_string(&path).unwrap();
     fixture.serve();
     wait_for_wallpaper(&fixture, "aurora");
 
-    let request = serde_json::json!({"monitors":[
-        {"outputs":["CPU-1"],"set":{"wallpaper":"meadow","fps":25}}]});
+    // Everything a change names is accepted in one revision.
+    let request = serde_json::json!({
+        "monitors":[
+            {"outputs":["CPU-1"],"set":{"wallpaper":"meadow","fps":25}},
+            {"outputs":["CPU-2"],"set":{"wallpaper":"none"}}],
+        "wallpapers":[{"wallpaper":"meadow","set":{"volume":30}}],
+        "input":{"mouse":false}});
     let request = write_json(&fixture, "change.json", &request);
     let changed = fixture.command("change", &[&request]);
     assert!(changed.status.success(), "{changed:?}");
     let reply: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
     assert_eq!(reply["outputs"], serde_json::json!(["CPU-1"]), "{reply}");
-    let output = &reply["status"]["outputs"][0];
-    assert_eq!(output["name"], "CPU-1", "{reply}");
-    let project = Path::new(output["desired"]["project"].as_str().unwrap());
+    let status = &reply["status"];
+    assert_eq!(status["revision"], reply["revision"], "{reply}");
+    let outputs = &status["outputs"];
+    let project = Path::new(outputs[0]["desired"]["project"].as_str().unwrap());
     assert!(project.ends_with("meadow"), "{reply}");
-    assert_eq!(output["desired"]["fps"], 25, "{reply}");
+    assert_eq!(outputs[0]["desired"]["fps"], 25, "{reply}");
+    assert!(outputs[1]["desired"].is_null(), "{reply}");
+    assert_eq!(status["settings"]["pointer"], false, "{reply}");
+    assert_eq!(status["wallpapers"][0]["audio"]["volume"], 30, "{reply}");
+
+    // There is no display to show it on: all of it is undone, and the file was
+    // never touched.
     wait_for_wallpaper(&fixture, "meadow");
     let text = fs::read_to_string(&path).unwrap();
-    assert!(text.starts_with("# mine\n"), "{text}");
-    assert!(text.contains("wallpaper = \"meadow\" # calm"), "{text}");
-    assert!(text.contains("fps = 25"), "{text}");
+    assert_eq!(text, before);
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    while controller_state(&fixture).settings.pointer == Some(false) {
+        assert!(
+            Instant::now() < deadline,
+            "the change is not undone: {:?}\n{}",
+            controller_state(&fixture),
+            fs::read_to_string(fixture.root.join("serve.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     // What the person saves acts as well.
-    fs::write(&path, text.replace("meadow", "canyon")).unwrap();
+    fs::write(&path, text.replace("aurora", "canyon")).unwrap();
     wait_for_wallpaper(&fixture, "canyon");
 
     // A refusal names the key and changes nothing.

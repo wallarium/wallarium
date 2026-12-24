@@ -327,6 +327,7 @@ fn a_superseded_candidate_ends_each_older_debt() {
                 again: BTreeSet::new(),
                 start: true,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         )
         .expect("a newer candidate is owed");
@@ -561,6 +562,7 @@ fn a_failed_reconcile_leaves_no_output_without_its_terminal_event() {
             again: BTreeSet::new(),
             start: true,
             asked: crate::manager_runtime::attempt::Asked::Edit,
+            chosen: BTreeSet::new(),
         },
     );
     result.expect("accepted: the failure is per output, not the answer");
@@ -1117,6 +1119,7 @@ fn a_failed_reconcile_fails_each_output_without_a_launch() {
                 again: BTreeSet::new(),
                 start: true,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         )
         .expect("accepted: the failure is per output, not the answer");

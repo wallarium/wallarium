@@ -605,6 +605,7 @@ impl Server {
         touched: &BTreeSet<String>,
         previous: &BTreeMap<String, Assignment>,
         asked: Asked,
+        chosen: &BTreeSet<String>,
     ) {
         #[cfg(test)]
         self.test_bind_tries();
@@ -622,6 +623,11 @@ impl Server {
                 let of = refusal_key(wanted);
                 self.attempts.insert(name.clone(), Attempts::new(of));
                 continue;
+            };
+            let asked = if chosen.contains(name) {
+                Asked::Choice
+            } else {
+                asked
             };
             match asked {
                 _ if !named.contains(name) => attempts.resume_with_neighbour(),
