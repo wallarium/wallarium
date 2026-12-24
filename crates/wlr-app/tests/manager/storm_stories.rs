@@ -540,10 +540,17 @@ impl Person {
         if on.is_empty() {
             return;
         }
-        // A refused choice leaves a stopped monitor stopped, as the window says.
+        // A refused choice leaves a monitor that was off as it was. Any other one
+        // that is off now went off by itself, and the person still wants it on.
         for output in self.status() {
-            if let Some(wish) = self.wishes.get_mut(output.name.as_str()) {
-                wish.on &= output.enabled;
+            let name = output.name.as_str();
+            let refused = self.wishes.get(name).is_some_and(|wish| {
+                let last = wish.choices.last();
+                wish.choices.iter().any(|choice| !choice.was_on)
+                    && last.is_some_and(|last| self.refused_since(name, last.revision))
+            });
+            if refused && !output.enabled {
+                self.wishes.get_mut(name).unwrap().on = false;
             }
         }
         if matches!(edit, Edit::FrameRate) {
@@ -1085,6 +1092,12 @@ fn judge(
         ran_out,
     } = scene;
     let last = wish.choices.last().filter(|_| wish.on);
+    // The status is asked what it says, not believed: only the person switches a
+    // monitor off, or a refusal of what was chosen for one that was off.
+    let back_to_off = refused && wish.choices.iter().any(|choice| !choice.was_on);
+    if at_last && last.is_some() && !output.enabled && !back_to_off {
+        return Err("is switched off, and nobody did that".into());
+    }
     if [&output.last_failure, &output.recovery]
         .into_iter()
         .flatten()
