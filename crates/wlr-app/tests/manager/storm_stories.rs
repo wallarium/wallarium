@@ -390,6 +390,7 @@ impl Story {
 }
 
 /// One choice of a person for a monitor that has not been on it since.
+#[derive(Debug)]
 struct Choice {
     project: PathBuf,
     /// Revision of the accepted command.
@@ -401,7 +402,7 @@ struct Choice {
 }
 
 /// What a person wants of one monitor.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Wish {
     on: bool,
     /// The last one, and those before it back to the one last seen there.
@@ -450,6 +451,9 @@ impl Person {
             given_up: Vec::new(),
         };
         person.report_monitors();
+        // The service knows its monitors before anybody can give a command: a
+        // wallpaper for the only one it knows would be one for all.
+        person.world.step();
         person
     }
 
@@ -536,6 +540,12 @@ impl Person {
         if on.is_empty() {
             return;
         }
+        // A refused choice leaves a stopped monitor stopped, as the window says.
+        for output in self.status() {
+            if let Some(wish) = self.wishes.get_mut(output.name.as_str()) {
+                wish.on &= output.enabled;
+            }
+        }
         if matches!(edit, Edit::FrameRate) {
             self.given_up = self.given_up_on(&on);
         }
@@ -557,13 +567,17 @@ impl Person {
         };
         for ((name, project), came_after) in on.into_iter().zip(projects).zip(came_after) {
             let wish = self.wishes.get_mut(name).unwrap();
+            if !wish.on {
+                // It is kept for later: only a choice or `start` starts what
+                // the person has stopped.
+                continue;
+            }
             wish.choices.push(Choice {
                 project,
                 revision,
                 was_on: wish.on,
                 came_after,
             });
-            wish.on = true;
             wish.recovered = false;
             self.asked.push((name, revision));
         }
@@ -939,7 +953,7 @@ impl Person {
             if let Err(wrong) = judge(wish, &output, picture, scene) {
                 let when = if at_last { "at last" } else { "at rest" };
                 panic!(
-                    "{what}{when} {} {wrong}: {}; told {}",
+                    "{what}{when} {} {wrong}: {}; told {}; wished {wish:?}",
                     output.name,
                     in_brief(&output, picture),
                     self.told(&output.name)
@@ -1259,14 +1273,18 @@ fn shorten(mut story: Story) -> (Story, String) {
     (story, again.unwrap_or(said))
 }
 
-/// Tells the stories of `seeds`; each that goes wrong is shortened first.
+/// Tells the stories of `seeds`; the first that go wrong are shortened.
 fn tell(seeds: std::ops::Range<u64>) {
     let mut wrong = Vec::new();
     for seed in seeds {
         let story = Story::told_by(seed);
         if let Some(said) = complaint(&story) {
-            let (_, shortest) = shorten(story);
-            eprintln!("storm seed {seed}: {said}\nin short: {shortest}");
+            eprintln!("storm seed {seed}: {said}");
+            // That takes many runs of the story: a few show what is wrong.
+            if wrong.len() < 2 {
+                let (_, shortest) = shorten(story);
+                eprintln!("in short: {shortest}");
+            }
             wrong.push(seed);
         }
     }
