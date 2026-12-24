@@ -130,7 +130,8 @@ fn edits_do_not_restart_a_crashing_wallpaper_for_ever() {
     assert!(now.duration_since(start) < FAILURE_WINDOW);
     assert_eq!(processes, MAX_WINDOW_FAILURES);
     assert!(attempts.waits_for_recover().is_some());
-    assert!(attempts.start().is_err());
+    attempts.start();
+    assert!(attempts.waits_for_recover().is_some());
     attempts.choose(key("chosen"));
     assert!(is_fresh(&attempts));
 }
@@ -141,7 +142,8 @@ fn start_tries_again_unless_the_wallpaper_waits_for_recover() {
     for before in states(now) {
         let mut attempts = in_state(before.clone(), now);
         let waits = matches!(&before, State::Stopped(stop) if stop.kind.needs_recover());
-        assert_eq!(attempts.start().is_err(), waits, "{before:?}");
+        attempts.start();
+        assert_eq!(attempts.waits_for_recover().is_some(), waits, "{before:?}");
         if waits {
             assert_eq!(attempts.wanted.state, before);
         } else {
@@ -173,7 +175,7 @@ fn a_failure_of_an_earlier_try_changes_no_later_one() {
     let crashed = attempts.begin();
     attempts.show(crashed);
     attempts.stop();
-    attempts.start().unwrap();
+    attempts.start();
     attempts.fail(crashed, now, problem("crash"), None);
     assert!(is_fresh(&attempts));
     // A process that was replaced ends badly, long after another shows.
@@ -305,7 +307,7 @@ fn the_next_try_may_share_again() {
     let next: [fn(&mut Attempts, Instant); 3] = [
         |attempts, _| attempts.choose(key("x")),
         |attempts, now| attempts.edit(key("y"), now),
-        |attempts, _| assert!(attempts.start().is_ok()),
+        |attempts, _| attempts.start(),
     ];
     for next in next {
         let mut attempts = attempts.clone();
@@ -543,7 +545,7 @@ fn a_second_loss_of_the_graphics_device_within_the_hour_stops_the_wallpaper() {
     type Next = fn(&mut Attempts, Instant);
     let next: [(Next, bool); 3] = [
         (|attempts, now| attempts.edit(key("y"), now), true),
-        (|attempts, _| assert!(attempts.start().is_ok()), true),
+        (|attempts, _| attempts.start(), true),
         (|attempts, _| attempts.choose(key("x")), false),
     ];
     for (next, stopped) in next {
@@ -554,7 +556,7 @@ fn a_second_loss_of_the_graphics_device_within_the_hour_stops_the_wallpaper() {
         assert_eq!(stops(&attempts), stopped, "only a choice forgets it");
         if stopped {
             // The button works each time, and each time gives one try.
-            assert!(attempts.start().is_ok());
+            attempts.start();
             assert_eq!(*attempts.state(), State::Ready);
             let number = attempts.begin();
             attempts.lose_gpu(number, minute, false, problem("lost"), problem("twice"));

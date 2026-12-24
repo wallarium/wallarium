@@ -13,14 +13,12 @@
 //! and the process starts on free outputs.
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
 use wlr_control::protocol::SeparateReason;
 
 use super::super::Server;
 use super::super::group_edit::{Desired, GroupEntry};
 use super::super::group_runtime::output_owners::{GroupSlot, Owner};
-use super::super::group_runtime::{GroupSwitch, transitions::group_retiring};
-use super::super::leave::Claim;
+use super::super::group_runtime::transitions::group_retiring;
 use super::super::topology::{
     Environment, PlannedProcess, ProjectFacts, RefusalCache, TopologyFacts, TopologyPlan,
     plan_topology,
@@ -638,50 +636,6 @@ impl Server {
     /// The topology in effect: the plan the current desired state carries.
     pub(crate) fn desired_topology(&self) -> TopologyPlan {
         self.topology_of(&self.desired_edit(), &self.enabled)
-    }
-
-    /// `outputs` join the Shared process of internal group `into` (new or
-    /// running; transition 1). The process's launch is owed; it starts a
-    /// candidate next to what the outputs show and takes them off their
-    /// previous processes after its first frames (`launch_group`,
-    /// `RetiringOld`). Break-before-make (nothing to keep, or two generations
-    /// do not fit): the outputs leave their previous processes now and the
-    /// process starts once they are free. A running `into` whose generation
-    /// must change is retired or replaced by its own reconcile.
-    pub(in crate::manager_runtime) fn apply_merge(
-        &mut self,
-        into: &str,
-        outputs: &[String],
-    ) -> Result<()> {
-        // A rollback can put a member back in the process that still shows
-        // its assignment. There is no handoff to start for that member.
-        if outputs.iter().all(|name| {
-            matches!(
-                self.owners(name).showing,
-                Some(Owner::Member { id, slot: GroupSlot::Running, .. }) if id == into
-            ) && self
-                .desired
-                .get(name)
-                .is_some_and(|assignment| self.group_member_shows(name, assignment))
-        }) {
-            return Ok(());
-        }
-        // The owed launch will choose its switch once the withdrawn output
-        // has completed its handoff. Even a merge that cannot fit must wait.
-        if outputs.iter().any(|name| {
-            self.candidates
-                .get(name)
-                .is_some_and(|worker| self.completing_audio_visual_handoff(name, worker.ticket))
-        }) {
-            return Ok(());
-        }
-        match self.merge_switch(into, outputs) {
-            // The owed launch does the rest (`launch_group`).
-            GroupSwitch::MakeBeforeBreak | GroupSwitch::Apart => Ok(()),
-            GroupSwitch::BreakBeforeMake => {
-                self.release_displaced(into, outputs, Some(Claim::NoRoom))
-            }
-        }
     }
 }
 

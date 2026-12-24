@@ -4601,7 +4601,11 @@ impl Server {
                 &touched,
                 &previous_desired,
                 if activation == Some(Activation::Start) {
-                    attempt::Asked::Start
+                    if selected.is_some() {
+                        attempt::Asked::Start
+                    } else {
+                        attempt::Asked::StartAll
+                    }
                 } else if activation == Some(Activation::Recover) {
                     attempt::Asked::Recover
                 } else {
@@ -5599,9 +5603,10 @@ impl Server {
 
     /// Never loses the live owned child of a launch whose setup failed.
     fn quarantine_failed_launch(&mut self, mut worker: Worker, error: &anyhow::Error) {
-        let reason = bounded(error);
-        let _ = stop_worker(&mut worker, Leave::failed(&reason));
-        worker.error = Some(reason);
+        worker.error = Some(bounded(error));
+        let failed = Leave::failed(&worker);
+        let _ = stop_worker(&mut worker, failed);
+        worker.error = Some(bounded(error));
         self.quarantine.push(worker);
     }
 
@@ -6072,7 +6077,9 @@ impl Server {
             if let Err(error) = result {
                 let diagnostic = worker.retirement_diagnostic("active worker observation failed");
                 if worker.stop != WorkerStop::Escalated {
-                    let _ = stop_worker(&mut worker, Leave::failed(&diagnostic));
+                    worker.error.get_or_insert_with(|| diagnostic.clone());
+                    let failed = Leave::failed(&worker);
+                    let _ = stop_worker(&mut worker, failed);
                 }
                 let (code, diagnostic) =
                     worker.failure(ProblemCode::ObservationFailed, &diagnostic);
@@ -6084,7 +6091,7 @@ impl Server {
                     if self.leaves_doubt(&worker) {
                         self.doubt_end(worker.ticket.request, code.clone(), &diagnostic);
                     }
-                    self.state.cancel(&name);
+                    self.state.cancel_ticket(&name, worker.ticket);
                     self.state
                         .failed(&name, code, &diagnostic)
                         .map(|()| worker.stop_failures.mark_recorded())
@@ -6235,11 +6242,11 @@ impl Server {
             let refusal = if compositor_failed && !audio_handoff {
                 if let Err(error) = &result {
                     // It did not end by itself, or did not say how.
-                    let reason = bounded(error);
+                    worker.error.get_or_insert_with(|| bounded(error));
                     if !self.recovery.bounds_own_stop(&worker) {
-                        let _ = stop_worker(&mut worker, Leave::failed(&reason));
+                        let failed = Leave::failed(&worker);
+                        let _ = stop_worker(&mut worker, failed);
                     }
-                    worker.error.get_or_insert(reason);
                     if worker.stage != Stage::CleanupUnconfirmed {
                         worker.stage = Stage::Failed;
                     }
@@ -6414,7 +6421,9 @@ impl Server {
                     Ok(())
                 };
                 if !self.recovery.bounds_own_stop(&worker) {
-                    let _ = stop_worker(&mut worker, Leave::failed(&failed));
+                    worker.error.get_or_insert(failed);
+                    let failed = Leave::failed(&worker);
+                    let _ = stop_worker(&mut worker, failed);
                 }
                 if worker.stage != Stage::CleanupUnconfirmed {
                     worker.stage = Stage::Failed;
@@ -6544,7 +6553,7 @@ impl Server {
         } else if !retiring {
             let diagnostic = worker.retirement_diagnostic(unexpected);
             let (code, diagnostic) = worker.failure(ProblemCode::ProcessExited, &diagnostic);
-            self.state.cancel(name);
+            self.state.cancel_ticket(name, worker.ticket);
             if self.shows_an_earlier_try(name, worker) || self.restart_pending(name) {
                 self.state.failed(name, code, &diagnostic)?;
             } else {
@@ -6565,7 +6574,7 @@ impl Server {
             if self.leaves_doubt(worker) {
                 self.doubt_end(worker.ticket.request, code.clone(), &diagnostic);
             }
-            self.state.cancel(name);
+            self.state.cancel_ticket(name, worker.ticket);
             self.state.failed(name, code, &diagnostic)?;
             (true, None)
         };
@@ -6950,8 +6959,7 @@ impl Server {
             // replacement's teardown independently of the member's barrier.
             self.state.cancel_ticket(name, worker.ticket);
             self.cancel_controller_candidate(name);
-            let late = Leave::failed("the Shared member did not leave in time");
-            if let Err(error) = stop_worker(worker, late) {
+            if let Err(error) = stop_worker(worker, Leave::too_late()) {
                 eprintln!("manager output {name}: stopping blocked replacement: {error:#}");
             }
             return Ok(());

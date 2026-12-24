@@ -875,9 +875,9 @@ impl Server {
 
     /// `forget-output` (decision `protocol/v2-without-groups`): forgets
     /// disconnected monitors and their assignments in the offered revision.
-    /// One connected output refuses the whole set with
-    /// `output-connected`, and one that needs recovery with
-    /// `recovery-required` (as `remove-assignment`), changing nothing.
+    /// One connected output refuses the whole set with `output-connected`,
+    /// changing nothing. A process that has not ended yet is no reason to
+    /// refuse: the record goes when its end is proven.
     /// A forgotten output's pending change ends with `failed` and code
     /// `superseded`, naming the offered revision in its message. A worker
     /// waiting for the monitor is stopped. Only a failed stop emits a
@@ -890,7 +890,7 @@ impl Server {
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
         for name in outputs.as_slice() {
-            if self.forgetting.contains(name)
+            if self.forgotten(name)
                 || (!self.desired.contains_key(name)
                     && !self.state.outputs.contains_key(name)
                     && !self.seen_outputs.contains(name))
@@ -902,21 +902,14 @@ impl Server {
                 .into());
             }
             // The same judgement status shows as `connected`.
-            if self.output_connected(name) {
+            let forgotten_before =
+                self.forgetting.contains(name) && self.seen_outputs.connected(name).is_none();
+            if self.output_connected(name) && !forgotten_before {
                 return Err(Refusal::new(
                     ErrorCode::OutputConnected,
                     format!(
                         "output {name} is connected; only a disconnected monitor can be forgotten"
                     ),
-                )
-                .into());
-            }
-            if self.output_requires_recovery(name)
-                || self.quarantine.iter().any(|worker| worker.output == *name)
-            {
-                return Err(Refusal::new(
-                    ErrorCode::RecoveryRequired,
-                    format!("output {name} requires recovery before it can be forgotten"),
                 )
                 .into());
             }
@@ -946,6 +939,7 @@ impl Server {
             registry_changed |= self.seen_outputs.forget(name);
             self.supersede_transaction(name);
             self.forget_attempts(name);
+            self.answer_doubts(name);
             self.rejections.forget(name);
             self.forgetting.insert(name.clone());
             for worker in self
@@ -1024,11 +1018,22 @@ impl Server {
         }
     }
 
+    /// A forgotten output that the status no longer tells of.
+    pub(in crate::manager_runtime) fn forgotten(&self, name: &str) -> bool {
+        self.forgetting.contains(name) && !self.cleanup_unconfirmed(name)
+    }
+
+    /// A process of `name` has ended without a proof, or may not have ended.
+    fn cleanup_unconfirmed(&self, name: &str) -> bool {
+        self.output_requires_recovery(name)
+            || self.quarantine.iter().any(|worker| worker.output == name)
+    }
+
     /// On poll after `forget-output` replies, drops the hidden state record
     /// once the output has no independent workers or Shared members holding
     /// it. Worker cleanup records its outcome there (review K0-4 of
-    /// decision `protocol/v2-without-groups`). An unconfirmed cleanup keeps
-    /// the record and the output reappears with `recovery_required`.
+    /// decision `protocol/v2-without-groups`). While a cleanup is unconfirmed
+    /// the record stays and the output is told of with `recovery_required`.
     /// The cleanup is saved separately from the accepted command.
     pub(super) fn settle_forgotten(&mut self) -> Result<()> {
         let done: Vec<String> = self
@@ -1038,17 +1043,14 @@ impl Server {
                 !self.active.contains_key(*name)
                     && !self.candidates.contains_key(*name)
                     && !self.output_held_by_group(name)
+                    && !self.cleanup_unconfirmed(name)
             })
             .cloned()
             .collect();
         let mut removed = false;
         for name in done {
             self.forgetting.remove(&name);
-            let unconfirmed = self.output_requires_recovery(&name)
-                || self.quarantine.iter().any(|worker| worker.output == name);
-            if !unconfirmed {
-                removed |= self.state.outputs.remove(&name).is_some();
-            }
+            removed |= self.state.outputs.remove(&name).is_some();
         }
         if removed && !self.uncertain {
             self.persist(None, self.runtime_active())?;
@@ -1376,7 +1378,7 @@ impl Server {
                 .filter(|name| self.state.outputs.contains_key(*name)),
         );
         // Hide forgotten outputs while their state records await cleanup.
-        names.retain(|name| !self.forgetting.contains(*name));
+        names.retain(|name| !self.forgotten(name));
         // The process each output runs in: the running Shared processes
         // first (the runtime topology), then the planned ones not running
         // yet.
@@ -1387,7 +1389,7 @@ impl Server {
             .flat_map(|group| {
                 group.members.into_iter().filter_map(move |member| {
                     let output = member.output;
-                    (!self.forgetting.contains(&output)
+                    (!self.forgotten(&output)
                         && !self.running_group_member_detached(&group.id, &output))
                     .then(|| (output, group.id.clone()))
                 })

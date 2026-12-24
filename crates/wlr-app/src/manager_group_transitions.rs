@@ -345,8 +345,8 @@ fn selected_candidate_outputs(candidate: &GroupWorker, touched: &BTreeSet<String
 const SUPERSEDED: &str = "superseded by a newer command";
 const REPLACEMENT_FAILED: &str = "the process with the changed files or the sound did not show";
 pub(super) const STOPPED: &str = "stopped";
-/// A candidate that ran out of something or cannot go on leaves whatever it shows.
-const FAILED: Option<Claim> = Some(Claim::RetryForResources);
+/// A candidate that ran out of something leaves whatever it shows.
+const NO_RESOURCES: Option<Claim> = Some(Claim::RetryForResources);
 const KEPT_APART: &str = "its outputs stay apart";
 const RESOURCE_FALLBACK: &str = "retried break-before-make after a resource failure";
 
@@ -1323,7 +1323,7 @@ impl Server {
             // The new process was only to read changed files or to bring the
             // sound back: the picture is not taken off for that.
             let result = self
-                .retire_group_candidate(id, FAILED, REPLACEMENT_FAILED)
+                .retire_group_candidate(id, NO_RESOURCES, REPLACEMENT_FAILED)
                 .map(drop);
             self.keep_what_shows(&names);
             let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
@@ -1337,7 +1337,7 @@ impl Server {
             // Only the processes would change there: what shows is not taken off
             // for that.
             let result = self
-                .retire_group_candidate(id, FAILED, KEPT_APART)
+                .retire_group_candidate(id, NO_RESOURCES, KEPT_APART)
                 .map(drop);
             self.keep_apart(id, &names);
             return result;
@@ -1349,7 +1349,7 @@ impl Server {
             // The wallpaper is the same, with another sound: one more failure
             // of its process, and the picture stays.
             let result = self
-                .retire_group_candidate(id, FAILED, REPLACEMENT_FAILED)
+                .retire_group_candidate(id, NO_RESOURCES, REPLACEMENT_FAILED)
                 .map(drop);
             for name in &names {
                 if let Some(number) = self.attempts_of(name).map(|attempts| attempts.number()) {
@@ -1373,7 +1373,9 @@ impl Server {
         recipe: &Assignment,
         reason: &str,
     ) -> Result<()> {
-        let mut result = self.retire_group_candidate(id, FAILED, reason).map(drop);
+        let mut result = self
+            .retire_group_candidate(id, Some(Claim::ContentRefused), reason)
+            .map(drop);
         if self
             .groups
             .get(id)
@@ -1403,14 +1405,17 @@ impl Server {
     /// its output while others keep theirs only waits for it (decision
     /// `shared/group-candidate-absent-output`).
     pub(crate) fn group_candidate_waits(&mut self, id: &str, reason: &str) -> Result<()> {
-        self.retire_group_candidate(id, FAILED, reason).map(drop)
+        self.retire_group_candidate(id, Some(Claim::OutputHeld), reason)
+            .map(drop)
     }
 
     /// The candidate of group `id` retires without a rejection and the same
     /// assignment starts break-before-make: the running generation retires
     /// with the member stop, the owed launch starts it once it is gone.
     fn break_before_make_after_candidate(&mut self, id: &str, reason: &str) -> Result<()> {
-        let mut result = self.retire_group_candidate(id, FAILED, reason).map(drop);
+        let mut result = self
+            .retire_group_candidate(id, NO_RESOURCES, reason)
+            .map(drop);
         if self
             .groups
             .get(id)
@@ -1920,23 +1925,9 @@ impl Server {
                 {
                     self.retire_unplanned_members(&id, &next, failures);
                 }
-                GroupPlan::Relaunch => {
-                    // The new generation is owed either way; `launch_group`
-                    // starts it as a candidate next to the running generation
-                    // (make-before-break) or once the running one is gone.
-                    let wanted = next.group(&id).is_some() && intent.start;
-                    if !(group_retiring(&self.groups[&id])
-                        || (wanted && self.group_switch(&id) != GroupSwitch::BreakBeforeMake))
-                    {
-                        self.detach_members(
-                            (GroupSlot::Running, &id),
-                            self.revision,
-                            |_| true,
-                            Some(Claim::NoRoom),
-                            failures,
-                        );
-                    }
-                }
+                // The new generation is owed, and `launch_group` chooses how it
+                // takes the outputs.
+                GroupPlan::Relaunch => {}
                 GroupPlan::Retire => {
                     if !group_retiring(&self.groups[&id]) {
                         self.retire_unplanned_members(&id, &next, failures);
@@ -2107,7 +2098,8 @@ impl Server {
             matches!(self.owners(name).preparing, Some(Owner::Member { .. }))
                 && !self.refused(assignment, &super::topology::ProjectFacts::default())
         };
-        !prepares && !self.output_shows_its_wallpaper(name) && !member_prepares()
+        let shows = self.output_shows_its_wallpaper(name) && !self.loses_its_process(name);
+        !prepares && !shows && !member_prepares()
     }
 
     /// The outputs the plan goes around now, and those it keeps apart.
@@ -2655,7 +2647,7 @@ impl Server {
             }
             return Ok(true);
         }
-        if member_shows {
+        if member_shows && !self.loses_its_process(name) {
             // A running group member shows it already, as a running
             // independent worker would (review K6-4: a rolled-back separate
             // process leaves the member showing the restored assignment).
@@ -3208,6 +3200,10 @@ impl Server {
             (_, ManagerCommand::Recover { .. }) => process_outputs
                 .clone()
                 .unwrap_or_else(|| current.assignments.keys().cloned().collect()),
+            (_, ManagerCommand::Start { outputs: Some(_) }) => {
+                let names = current.assignments.keys();
+                names.filter(|name| selects(name)).cloned().collect()
+            }
             _ => BTreeSet::new(),
         };
         // An `apply` with a `manager` section plans with the setting it
@@ -3479,7 +3475,8 @@ impl Server {
             again,
             start: true,
             asked: match activation {
-                Some(Activation::Start) => Asked::Start,
+                Some(Activation::Start) if selected.is_some() => Asked::Start,
+                Some(Activation::Start) => Asked::StartAll,
                 Some(Activation::Recover) => Asked::Recover,
                 _ => Asked::Edit,
             },

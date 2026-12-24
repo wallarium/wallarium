@@ -2077,10 +2077,11 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
             .iter()
             .any(|record| record.generation == root)
     );
-    // A's binding was released by the retired root as well as its scope.
+    // A's binding was released by the retired root as well as its scope. That
+    // tells nothing about its monitor.
     assert_eq!(
         server.state.outputs["A"].connection,
-        crate::manager::Connection::Absent
+        crate::manager::Connection::Unknown
     );
 
     let previous_problem = Problem::new(ProblemCode::RestartBlocked, OLD_FAILURE);
