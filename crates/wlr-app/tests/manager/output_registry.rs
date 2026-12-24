@@ -244,7 +244,7 @@ fn a_forgotten_monitor_does_not_return_from_the_boot_registry() {
 }
 
 #[test]
-fn a_forgotten_monitor_stays_forgotten_without_an_memory_directory() {
+fn a_forgotten_monitor_stays_forgotten_without_a_directory_of_the_service() {
     let mut fixture = Fixture::new();
     let name = "DP-1";
     live(&mut fixture.server, &[info(name, "U2720Q", 59_997)]);
