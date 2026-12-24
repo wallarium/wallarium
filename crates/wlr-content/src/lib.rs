@@ -928,8 +928,8 @@ pub struct ParticleRefraction {
     pub amount: f32,
 }
 
-/// Spectrum channels averaged by an audio-driven emitter (`audioprocessingmode`
-/// 1/2/3, the `audioprocessingoptions` combo of `pulse`).
+/// Spectrum channels that drive a particle system (`audioprocessingmode` 1/2/3,
+/// the `audioprocessingoptions` combo of `pulse`). Stereo is the mean of both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParticleAudioChannels {
     Left,
@@ -937,9 +937,10 @@ pub enum ParticleAudioChannels {
     Stereo,
 }
 
-/// Emitter rate or operator strength scaled by the audio response of `effects/pulse` (decision `particles/sound-emitter-pulse-law`):
-/// the mean of the selected 16-band spectrum bands (inclusive), then
-/// `smoothstep(bounds)`, then `saturate(pow(·, exponent))`.
+/// Emitter rate or operator strength scaled by the sound (decision
+/// `particles/sound-emitter-loudest-band`): the loudest of the selected 16-band
+/// spectrum bands (inclusive) of each channel, then `smoothstep(bounds)`, then
+/// `saturate(pow(·, exponent))`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticleAudioResponse {
     pub channels: ParticleAudioChannels,
@@ -966,15 +967,14 @@ impl ParticleAudioResponse {
     /// Response in `0..=1` for one `[left, right]` 16-band spectrum frame.
     pub fn response(self, spectrum: &[[f32; 16]; 2]) -> f32 {
         let bands = self.bands[0] as usize..=self.bands[1] as usize;
-        let count = (self.bands[1] - self.bands[0] + 1) as f32;
-        let left: f32 = spectrum[0][bands.clone()].iter().sum();
-        let right: f32 = spectrum[1][bands].iter().sum();
-        let mean = match self.channels {
-            ParticleAudioChannels::Left => left / count,
-            ParticleAudioChannels::Right => right / count,
-            ParticleAudioChannels::Stereo => (left + right) / (count * 2.),
+        let [left, right] =
+            spectrum.map(|channel| channel[bands.clone()].iter().copied().fold(0., f32::max));
+        let level = match self.channels {
+            ParticleAudioChannels::Left => left,
+            ParticleAudioChannels::Right => right,
+            ParticleAudioChannels::Stereo => (left + right) / 2.,
         };
-        let t = ((mean - self.bounds[0]) / (self.bounds[1] - self.bounds[0])).clamp(0., 1.);
+        let t = ((level - self.bounds[0]) / (self.bounds[1] - self.bounds[0])).clamp(0., 1.);
         let eased = t * t * (3. - 2. * t);
         let response = eased.powf(self.exponent);
         if response.is_finite() {
@@ -1197,7 +1197,7 @@ pub struct ParticleControlPointAttract {
     pub origin: [f32; 3],
     /// Signed acceleration. Positive values attract, and negative values repel.
     pub scale: f32,
-    /// Authored distance threshold. The effective radius is half this value.
+    /// Distance at which the force, strongest at the point, has faded to nothing.
     pub threshold: f32,
     /// Whether this operator precedes the first authored `movement` operator.
     /// False applies the force after movement, including when none was authored.

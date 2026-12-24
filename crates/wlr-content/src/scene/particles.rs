@@ -283,6 +283,10 @@ pub(super) fn child_reference<'a>(
 /// engine's own presets omit them (`dust_motes_0`, `ember_small`).
 const DEFAULT_RATE: f32 = 10.;
 const DEFAULT_DISTANCE: f32 = 256.;
+/// An emitter spreads over the plane of the scene unless it says otherwise. Depth
+/// would not show in a flat scene, but the forces would: a point of attraction
+/// measures it, and neighbours on the screen would drift apart in the turbulence.
+const DEFAULT_DIRECTIONS: [f32; 3] = [1., 1., 0.];
 
 fn box_shape(
     emitter: &Value,
@@ -756,9 +760,10 @@ fn refraction_normal(
     Ok(crate::ParticleNormalMap { texture, encoding })
 }
 
-/// Audio response of an emitter or operator (decision `particles/sound-emitter-pulse-law`). Mode 0 (the combo default) leaves the
-/// other fields inert. Absent fields take the defaults the engine documents for an
-/// emitter (bands 0..1, bounds 0.8..1); the exponent is 1.
+/// Audio response of an emitter or operator (decision `particles/sound-emitter-loudest-band`).
+/// Mode 0 (the combo default) leaves the other fields inert. Absent bands and bounds
+/// take the defaults the engine documents for an emitter (0..1 and 0.8..1), an absent
+/// exponent the measured one.
 fn audio_response(
     component: &Value,
     props: &Value,
@@ -791,7 +796,7 @@ fn audio_response(
             props,
             asset,
         )?,
-        exponent: number(component.get("audioprocessingexponent"), 1., props, asset)?,
+        exponent: number(component.get("audioprocessingexponent"), 2., props, asset)?,
     };
     if !audio.is_valid() {
         return Err(invalid(
@@ -1977,7 +1982,7 @@ fn parse_node(
         size_oscillation: None,
         color_change: None,
         alpha_multiplier: modifiers.alpha,
-        directions: vector(emitter.get("directions"), [1.0; 3], props, name)?,
+        directions: vector(emitter.get("directions"), DEFAULT_DIRECTIONS, props, name)?,
         sign: vector(emitter.get("sign"), [0.0; 3], props, name)?,
         lifetime: [1.0; 2],
         lifetime_exponent: 1.,

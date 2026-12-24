@@ -247,7 +247,8 @@ impl Vortex {
     }
 }
 
-/// `controlpointattract` of one frame.
+/// `controlpointattract` of one frame: the push fades from the centre to nothing
+/// at `radius`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Attraction {
     pub center: [f32; 3],
@@ -264,7 +265,8 @@ impl Attraction {
             self.center[2] - at[2],
         ];
         let distance = dot(way, way).sqrt();
-        let share = select(distance > NO_DIRECTION, self.scale / distance, 0.);
+        let strength = self.scale * (1. - distance / self.radius);
+        let share = select(distance > NO_DIRECTION, strength / distance, 0.);
         let share = select(distance < self.radius, share, 0.);
         [way[0] * share, way[1] * share, way[2] * share]
     }

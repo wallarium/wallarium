@@ -164,3 +164,26 @@ fn the_lowest_bands_hear_a_bass_drum() {
     assert!(beats.iter().all(|level| *level > 0.9), "{beats:?}");
     assert!(rests.iter().all(|level| *level < 0.2), "{rests:?}");
 }
+
+/// The tones that told on the original which bands an emitter listens to.
+#[test]
+fn tones_of_60_and_140_hz_sound_in_the_first_and_the_second_band() {
+    for (hz, band) in [(60., 0), (140., 1)] {
+        let mut analyzer = crate::SpectrumAnalyzer::new(1);
+        let mut loudness = RecentLoudness::new();
+        let start = Instant::now();
+        let mut levels = [0.; 16];
+        for window in 0..70_u32 {
+            let pcm: Vec<f32> = (0..2048)
+                .flat_map(|i| {
+                    let time = f64::from(window * 2048 + i) / 48_000.;
+                    [0.3 * (std::f64::consts::TAU * hz * time).sin() as f32; 2]
+                })
+                .collect();
+            let snapshot = analyzer.push(&pcm, start + WINDOW * window).unwrap();
+            levels = loudness.levels(&snapshot.unwrap()).bands16[0];
+        }
+        assert!((levels[band] - 1.).abs() < 0.05, "{hz}: {levels:?}");
+        assert!(levels[1 - band] < 0.1, "{hz}: {levels:?}");
+    }
+}

@@ -77,7 +77,7 @@ impl Field {
                         offset: point.offset,
                         origin: operator.origin,
                         scale: operator.scale,
-                        radius: operator.threshold * 0.5,
+                        radius: operator.threshold,
                         before_movement: operator.before_movement,
                     })
                     .ok_or_else(|| input("invalid bounded particle pointer attraction"))

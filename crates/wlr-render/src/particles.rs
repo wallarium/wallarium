@@ -1107,7 +1107,7 @@ impl ParticleRenderer {
     }
 
     /// Samples every audio-driven emitter's response for the next prepared
-    /// frame; the rate stays constant over that frame's interval (decision `particles/sound-emitter-pulse-law`).
+    /// frame; the rate stays constant over that frame's interval (decision `particles/sound-emitter-loudest-band`).
     pub(crate) fn set_audio_spectrum(&mut self, bands16: &[[f32; 16]; 2]) {
         for draw in &mut self.systems {
             draw.state.simulation.set_audio_spectrum(bands16);
@@ -2723,3 +2723,7 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         assert!(make_uniform(&system, [200, 100]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "particles/authored_field_tests.rs"]
+mod authored_field_tests;

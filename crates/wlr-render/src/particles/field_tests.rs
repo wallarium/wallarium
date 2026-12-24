@@ -43,7 +43,7 @@ fn an_attraction_waits_for_the_pointer_and_follows_it_in_the_axes_of_the_layer()
     // translation gives (16,-16,1). Inverse rotation/scale gives (-8,-4,2)
     // in simulation axes, then the operator origin adds (1,-2,1).
     assert_eq!(attraction.center, [-7., -6., 3.]);
-    assert_eq!((attraction.radius, attraction.scale), (32., 120.));
+    assert_eq!((attraction.radius, attraction.scale), (64., 120.));
     // Center (128,21,4) for this one: (28,-39,4), (16,-31,1), (-15.5,-4,2).
     let mut field = Field::new(&attracted([0.; 3], true), SEED).unwrap();
     field.set_pointer(Some([POINTER[0], 0.125]), SCENE_SIZE);

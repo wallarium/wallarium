@@ -117,6 +117,10 @@ fn noisy() -> ParticleSystem {
     noisy
 }
 
+/// How far a force that fades by a hundredth of a percent on the way takes a
+/// particle from where an even one took it.
+const EVEN_PULL: f32 = 5e-3;
+
 fn pulled() -> ParticleSystem {
     let mut pulled = rich();
     pulled.control_points.points[0] = ParticleControlPoint {
@@ -128,8 +132,9 @@ fn pulled() -> ParticleSystem {
         .map(|before_movement| ParticleControlPointAttract {
             control_point: 0,
             origin: [1., 2., 0.],
+            // The former solver knew an even force; so wide a point gives nearly one.
             scale: if before_movement { 90. } else { -150. },
-            threshold: 200.,
+            threshold: 1_000_000.,
             before_movement,
         })
         .to_vec();
@@ -278,7 +283,11 @@ fn particles_go_where_the_former_solver_took_them() {
             };
             // Between two steps the velocity takes the force of the last one, not
             // that of the moment. Nothing but the length of a trail shows it.
-            let allowed: f32 = if at >= 11 { 0.5 } else { 1e-3 };
+            let allowed: f32 = match at {
+                11.. => 0.5,
+                ..3 if name.contains("pulled") => EVEN_PULL,
+                _ => 1e-3,
+            };
             let allowed = allowed.max(before.abs() * 2e-5);
             if off > allowed {
                 wrong.push(format!("{name}, value {at}: {now} was {before}"));
