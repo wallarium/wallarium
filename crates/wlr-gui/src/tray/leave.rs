@@ -109,7 +109,16 @@ fn leave_with(
 ) -> Result<Left, String> {
     let still_open = |error: io::Error| tr!("the window did not close: {}", error);
     let window = dir.map_or(Ok(None), instance::window).map_err(still_open)?;
-    stop().map_err(|error| error.to_string())?;
+    if let Err(error) = stop() {
+        // A window that opens meanwhile starts the service, which cancels the stop:
+        // no failure, but the person's last word.
+        let opened = dir.and_then(|dir| instance::window(dir).ok().flatten());
+        if opened.is_none() || opened == window {
+            return Err(error.to_string());
+        }
+        start().map_err(|error| error.to_string())?;
+        return Ok(Left::Back);
+    }
     let Some(dir) = dir else {
         return Ok(Left::Gone);
     };
@@ -332,6 +341,27 @@ mod tests {
         assert_eq!(leave_with(Some(&dir), opens, start), Ok(Left::Back));
         assert_eq!(started.get(), 1, "its service runs again");
         assert!(!take(&dir), "this tray is the one");
+        let told = told.expect("the window");
+        assert!(told.try_recv().is_err(), "nobody closed it");
+    }
+
+    /// The start by the new window cancels the stop, which systemd calls a failure.
+    #[test]
+    fn a_stop_canceled_by_a_new_window_is_no_failure() {
+        let root = TempDir::new();
+        let dir = root.path().join("rt");
+        let started = Cell::new(0);
+        let start = || {
+            started.set(started.get() + 1);
+            Ok(())
+        };
+        let mut told = None;
+        let canceled = || {
+            told = Some(window(&dir));
+            Err(failure())
+        };
+        assert_eq!(leave_with(Some(&dir), canceled, start), Ok(Left::Back));
+        assert_eq!(started.get(), 1, "its service runs");
         let told = told.expect("the window");
         assert!(told.try_recv().is_err(), "nobody closed it");
     }
