@@ -526,7 +526,7 @@ fn a_rate_change_switches_picture_and_sound_at_one_output_frame() {
 #[test]
 fn rapid_rate_changes_merge_with_one_in_flight() {
     let mut scenario = Scenario::new(3_000);
-    // 200 is written at once and audible only ~150 ms later; the requests
+    // 200 is written at once and audible only one lead later; the requests
     // in between wait and merge.
     scenario.rates = vec![(1_000, 200), (1_030, 300), (1_040, 150), (1_050, 250)];
     let run = run(&scenario);

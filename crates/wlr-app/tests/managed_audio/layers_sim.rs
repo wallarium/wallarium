@@ -145,7 +145,7 @@ impl Harness {
                 // As in production: the producer worker keeps pumping while the
                 // timeline prefix fills and the stream opens, so every voice
                 // channel is full (VOICE_CHUNKS, ~240 ms) before the first mix,
-                // more than the 150 ms start lead mixed up front (decision `audio/startup-underrun-low-headroom`).
+                // more than one start lead mixed up front (decision `audio/startup-underrun-low-headroom`).
                 while feeder.pump().unwrap() {}
                 Some(feeder)
             }

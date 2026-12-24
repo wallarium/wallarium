@@ -2613,17 +2613,27 @@ fn logical(clock: Observation, handoff: &Handoff) -> Observation {
     }
 }
 
+/// The audible frame.
 fn observed_frame(snapshot: &PlaybackSnapshot, now: Instant) -> Result<Option<u64>> {
-    let Some((played, at)) = snapshot.played.zip(snapshot.timing_at) else {
+    frame_now(snapshot.played, snapshot, now)
+}
+
+/// The frame a position of the snapshot has reached by `now`.
+fn frame_now(
+    position: Option<Duration>,
+    snapshot: &PlaybackSnapshot,
+    now: Instant,
+) -> Result<Option<u64>> {
+    let Some((position, at)) = position.zip(snapshot.timing_at) else {
         return Ok(None);
     };
     let Some(age) = evidence_age(now, at) else {
         return Ok(None);
     };
     let position = if snapshot.state == PlaybackState::Playing {
-        played.checked_add(age)
+        position.checked_add(age)
     } else {
-        Some(played)
+        Some(position)
     }
     .ok_or_else(|| anyhow::anyhow!("native clock overflow"))?;
     checked_frames(position)
@@ -2689,6 +2699,10 @@ fn lead_available(snapshot: &PlaybackSnapshot, accepted: u64, now: Instant) -> R
     lead_available_from(snapshot, accepted, 0, now)
 }
 
+/// Whether one more block fits the lead over what the server has taken. The
+/// device's own latency is not part of the lead: media it already holds cannot
+/// feed the server (decision `audio/lead-from-server-read`).
+///
 /// `base`: logical frame the native stream started at (0 until a restart).
 fn lead_available_from(
     snapshot: &PlaybackSnapshot,
@@ -2698,19 +2712,20 @@ fn lead_available_from(
 ) -> Result<bool> {
     // In an underrun the server holds nothing: every natively written frame
     // was consumed, so the lead is only the application queue. Measuring it
-    // from the held (audible) position would refuse the very refill that ends
-    // the hold.
+    // from an older timing reply would refuse the very refill that ends the
+    // hold.
     //
-    // A running stream before its first timing reply has no audible position
-    // at all. Refusing PCM until it arrives starved the server on start (the
+    // A running stream before its first timing reply has no known position at
+    // all. Refusing PCM until it arrives starved the server on start (the
     // 100 ms prefix played out first); the lead is counted from the written
     // frames there too, so the application queue stays one lead deep and the
     // native buffer is bounded by the server's own request.
     let written = accepted.saturating_sub(snapshot.queued_frames as u64);
-    let played = match observed_frame(snapshot, now)? {
+    let taken = match frame_now(snapshot.consumed, snapshot, now)? {
         _ if snapshot.state == PlaybackState::Underrun => written,
-        Some(frame) => frame.min(accepted),
-        None if snapshot.played.is_none() => {
+        // The server cannot have taken what the application queue still holds.
+        Some(frame) => frame.min(written),
+        None if snapshot.consumed.is_none() => {
             if snapshot.state == PlaybackState::Playing {
                 written
             } else {
@@ -2722,7 +2737,7 @@ fn lead_available_from(
     let next = accepted
         .checked_add(BLOCK as u64)
         .ok_or_else(|| anyhow::anyhow!("native lead overflow"))?;
-    Ok(frame_time(next - played) <= MAX_OUTPUT_LEAD)
+    Ok(frame_time(next - taken) <= MAX_OUTPUT_LEAD)
 }
 
 #[cfg(test)]

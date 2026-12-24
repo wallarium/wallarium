@@ -13,6 +13,7 @@
 //! position stays at the dry point and resumes once PCM past it exists;
 //! timing replies then report the held position, so `played` never goes back.
 //! Under `Retire` the generation fails exactly like the native stream.
+//! The device plays what the server took [`SimulatedOutput::set_device_latency`] later.
 use crate::{
     AudioError, PlaybackFinishReport, PlaybackRecoveryReason, PlaybackRetirement, PlaybackSnapshot,
     PlaybackState, QUEUE_FRAMES, SubmitStatus, UnderrunPolicy,
@@ -42,7 +43,11 @@ struct State {
     now: Instant,
     /// Server time consumed up to.
     clock: Instant,
-    /// Audible media time since the first accepted frame.
+    /// Media time the server took since the first accepted frame.
+    taken: Duration,
+    /// How far the device is behind the server.
+    device_latency: Duration,
+    /// Audible media time; a growing device latency holds it, as the native stream does.
     position: Duration,
     accepted: u64,
     base_pts: Option<Duration>,
@@ -60,8 +65,8 @@ struct State {
     /// pre-gap timing until the next timing reply.
     gap_hold: bool,
     underruns: u64,
-    /// Latest timing reply (audible media time, observed at).
-    evidence: Option<(Duration, Instant)>,
+    /// Latest timing reply (audible media time, media time taken, observed at).
+    evidence: Option<(Duration, Duration, Instant)>,
     /// A timing reply landing after the owner read `now`, before its snapshot.
     race_at: Option<Instant>,
     /// Timing replies arrive only from this instant on (slow first timing).
@@ -112,13 +117,13 @@ impl State {
                 // Silence until PCM past the dry point exists; then play on from
                 // the held position (the server never skips media). A sealed
                 // stream has no more PCM: the drain is complete.
-                self.stalled = end <= self.position;
+                self.stalled = end <= self.taken;
                 if self.stalled && self.sealed_at_end() {
                     self.stalled = false;
                     self.drained = true;
                 }
             } else {
-                let next = self.position + (to - self.clock);
+                let next = self.taken + (to - self.clock);
                 if next >= end && self.sealed_at_end() {
                     // Consuming the sealed final frame is the drain, not an underrun.
                     self.drained = true;
@@ -133,15 +138,18 @@ impl State {
                         }
                     }
                 }
-                self.position = next.min(end);
+                self.taken = next.min(end);
             }
         }
+        self.position = self
+            .position
+            .max(self.taken.saturating_sub(self.device_latency));
         self.clock = to;
     }
     fn refresh(&mut self, at: Instant) {
         self.advance(at);
         if self.started && self.evidence_from.is_none_or(|from| at >= from) {
-            self.evidence = Some((self.position, at));
+            self.evidence = Some((self.position, self.taken, at));
             self.gap_hold = false;
         }
     }
@@ -171,6 +179,8 @@ impl SimulatedOutput {
             policy: UnderrunPolicy::Retire,
             now: start,
             clock: start,
+            taken: Duration::ZERO,
+            device_latency: Duration::ZERO,
             position: Duration::ZERO,
             accepted: 0,
             base_pts: None,
@@ -254,9 +264,19 @@ impl SimulatedOutput {
     pub fn delay_timing_until(&self, from: Instant) {
         self.state().evidence_from = Some(from);
     }
-    /// Audible media time since the first accepted frame, as the server played it.
+    /// Play everything the server takes `latency` later from now on, as after
+    /// a change of the device behind the same sink.
+    pub fn set_device_latency(&self, latency: Duration) {
+        self.state().device_latency = latency;
+    }
+    /// Audible media time since the first accepted frame.
     pub fn position(&self) -> Duration {
         self.state().position
+    }
+    /// Accepted media the server has not taken yet: all the PCM anyone holds.
+    pub fn unread(&self) -> Duration {
+        let state = self.state();
+        state.end().saturating_sub(state.taken)
     }
     /// Running-stream underruns so far.
     pub fn underruns(&self) -> u64 {
@@ -313,7 +333,7 @@ impl SimulatedOutput {
             }
         }
         let frames = (samples.len() / crate::CHANNELS) as u64;
-        if state.accepted + frames - saturating_frames(state.position) > QUEUE_FRAMES as u64 {
+        if state.accepted + frames - saturating_frames(state.taken) > QUEUE_FRAMES as u64 {
             return Ok(SubmitStatus::Full);
         }
         state.base_pts.get_or_insert(pts);
@@ -392,9 +412,13 @@ impl SimulatedOutput {
             played: state
                 .base_pts
                 .zip(state.evidence)
-                .map(|(base, (played, _))| base + played),
+                .map(|(base, (played, _, _))| base + played),
+            consumed: state
+                .base_pts
+                .zip(state.evidence)
+                .map(|(base, (_, taken, _))| base + taken),
             latency: None,
-            timing_at: state.evidence.map(|(_, at)| at),
+            timing_at: state.evidence.map(|(_, _, at)| at),
             // The model hands every accepted frame to the server at once: the
             // application queue is always empty, as for a well-serviced worker.
             queued_frames: 0,

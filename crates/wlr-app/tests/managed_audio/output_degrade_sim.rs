@@ -353,7 +353,7 @@ fn a_long_stall_degrades_runs_on_wall_clock_and_resynchronises() {
         total: Duration::from_secs(6),
     });
     assert!(run.fault.is_none(), "{:?}", run.fault);
-    // The server ran dry once the 150 ms lead and the 20 ms reserve played
+    // The server ran dry once the lead and the 20 ms reserve played
     // (~1170 ms); the hold lasted DEGRADE_AFTER, then one Degraded.
     assert_eq!(run.degraded.len(), 1, "{:?}", run.degraded);
     let (at, reason, attempt, since_ms) = run.degraded[0];

@@ -3,8 +3,9 @@
 //! Each layer is one voice. Its PCM is decoded off this thread (see `feeder`) and
 //! arrives on a bounded per-voice channel; the voice consumes it only while it
 //! plays, so a stopped or paused layer keeps its position or its pre-rolled start.
-//! The mixer runs inside the actor's `pump`, at most `MAX_OUTPUT_LEAD` ahead of the
-//! audible position, so a script command is heard within that lead. The media
+//! The mixer runs inside the actor's `pump`, at most `MAX_OUTPUT_LEAD` ahead of what
+//! the server has taken, so a script command is heard within that lead and the
+//! latency of the device. The media
 //! timeline (output frames, cut receipts, clock) is the reserve's and never waits
 //! for a voice: a starving voice is silent, the stream is not (decision `audio/mixing-in-output-actor`).
 //!

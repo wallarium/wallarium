@@ -144,6 +144,10 @@ struct HandoffRig {
 
 impl HandoffRig {
     fn new(gain: Gain) -> Self {
+        Self::on_device(gain, Duration::ZERO)
+    }
+
+    fn on_device(gain: Gain, latency: Duration) -> Self {
         let now = Instant::now();
         let key = SourceKey::new(1, 1).unwrap();
         let (active, release) = Worker::cpu_held(key);
@@ -151,6 +155,7 @@ impl HandoffRig {
         clock.set_nonblocking(true).unwrap();
         let (sender, events) = mpsc::sync_channel(64);
         let sink = SimulatedOutput::new(now).unwrap();
+        sink.set_device_latency(latency);
         sink.capture();
         let mut recovery = Recovery::simulated(vec![Ok(sink.clone())]);
         recovery.source = Source::Recipe(Arc::new(continuation_recipe("text-unicode")));
@@ -320,6 +325,50 @@ impl HandoffRig {
             }
         }
         panic!("the continuation never submitted a cut fragment");
+    }
+}
+
+impl HandoffRig {
+    /// Plays for `time`; once a second the actor misses 90 ms, which the lead
+    /// has to outlast on any device.
+    fn play_with_stalls(&mut self, time: Duration) {
+        const STALL: Duration = Duration::from_millis(90);
+        let end = self.now + time;
+        while self.now < end {
+            let next = self.now + Duration::from_secs(1) - STALL;
+            while self.now < next {
+                self.tick(true);
+                assert!(
+                    self.sink.unread() <= MAX_OUTPUT_LEAD,
+                    "{:?} of PCM ahead of the server",
+                    self.sink.unread()
+                );
+            }
+            self.now += STALL;
+        }
+        self.tick(true);
+        assert!(self.actor.fault.is_none(), "{:?}", self.actor.fault);
+    }
+}
+
+/// Decision `audio/lead-from-server-read`: a Bluetooth device that plays 145 ms late took
+/// almost the whole lead, and the sound broke several times a second.
+#[test]
+fn the_latency_of_the_device_takes_nothing_from_the_lead() {
+    for latency in [0, 60, 100, 145, 200, 300].map(Duration::from_millis) {
+        let mut rig = HandoffRig::on_device(Gain::new(1., false).unwrap(), latency);
+        rig.play_with_stalls(Duration::from_secs(5));
+        assert_eq!(rig.sink.underruns(), 0, "device latency {latency:?}");
+    }
+}
+
+#[test]
+fn the_lead_follows_a_device_latency_that_changes_while_playing() {
+    let mut rig = HandoffRig::new(Gain::new(1., false).unwrap());
+    for latency in [0, 145, 0].map(Duration::from_millis) {
+        rig.sink.set_device_latency(latency);
+        rig.play_with_stalls(Duration::from_secs(3));
+        assert_eq!(rig.sink.underruns(), 0, "after a change to {latency:?}");
     }
 }
 
