@@ -6123,15 +6123,19 @@ mod recovery_tests {
                 CefViewport::new([128, 96], 120).unwrap(),
             )
             .unwrap();
-            native_frame(&mut owner, geometry_corners);
+            let paint = native_frame(&mut owner, geometry_corners);
+            owner
+                .view_mut(crate::CefViewId::FIRST)
+                .unwrap()
+                .recycle_paint(paint)
+                .unwrap();
             println!("\nDAILY_SCOPE={}", owner.instance.scope().unwrap());
             std::io::stdout().flush().unwrap();
             loop {
-                owner
-                    .view_mut(crate::CefViewId::FIRST)
-                    .unwrap()
-                    .poll_frame()
-                    .unwrap();
+                let mut page = owner.view_mut(crate::CefViewId::FIRST).unwrap();
+                if let CefPoll::Frame(paint) = page.poll_frame().unwrap() {
+                    page.recycle_paint(paint).unwrap();
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
