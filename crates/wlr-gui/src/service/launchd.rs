@@ -73,7 +73,7 @@ fn capability_at(
     })?;
     let backend =
         Launchd::new(launchctl, label, uid, home).map_err(ServiceCapability::unavailable)?;
-    Ok((backend, install))
+    Ok((backend, install.selected))
 }
 
 /// The resolved `launchctl`, the job and where its property list is.
@@ -180,7 +180,9 @@ impl Launchd {
         verb: &'static str,
         args: &[&str],
     ) -> Result<Finished, ServiceError> {
-        common::run_tool(&self.launchctl, args, verb, call.deadline, call.timeout)
+        let mut command = std::process::Command::new(&self.launchctl);
+        command.args(args);
+        common::run_tool(command, verb, call.deadline, call.timeout)
     }
 }
 

@@ -16,7 +16,6 @@ Scenarios (a Shared group on both virtual outputs):
   d. SIGKILL five times in a row: the unit ends failed with start-limit-hit.
 """
 import argparse
-import configparser
 import json
 import os
 from pathlib import Path
@@ -38,20 +37,27 @@ SERVICE_KEYS = ("Type", "KillMode", "Delegate", "DelegateSubgroup", "TimeoutStar
 
 def release_properties(text):
     """`-p` properties of the release unit for a transient service."""
-    parser = configparser.ConfigParser(interpolation=None, strict=True)
-    parser.optionxform = str
-    parser.read_string(text)
-    properties = []
-    for section, keys in (("Unit", UNIT_KEYS), ("Service", SERVICE_KEYS)):
-        for key in keys:
-            require(key in parser[section], f"release unit has no [{section}] {key}")
-            properties.append((key, parser[section][key]))
-    for action in ("ExecStart", "ExecStop"):
-        require(parser["Service"][action].endswith(
-            {"ExecStart": " serve", "ExecStop": " stop"}[action]),
-            f"release unit {action} is not the launcher contract")
+    # Not an INI file: a unit may name a key more than once (`ConditionEnvironment=`).
+    settings, section = {}, None
+    for line in text.splitlines():
+        if line.startswith("["):
+            section = line.strip("[]")
+        elif "=" in line and not line.startswith(("#", ";")):
+            key, value = line.split("=", 1)
+            settings.setdefault((section, key), []).append(value)
+
+    def single(section, key):
+        values = settings.get((section, key), [])
+        require(len(values) == 1, f"release unit has {len(values)} values of [{section}] {key}")
+        return values[0]
+
+    properties = [(key, single(section, key))
+                  for section, keys in (("Unit", UNIT_KEYS), ("Service", SERVICE_KEYS)) for key in keys]
+    for action, verb in (("ExecStart", "serve"), ("ExecStop", "stop")):
+        require(single("Service", action).endswith(f" {verb}"),
+                f"release unit {action} is not the launcher contract")
     # The manager restores its saved intent at serve (decisions `manager/serve-starts-saved-intent`, `manager/service-contract-no-execstartpost`).
-    require("ExecStartPost" not in parser["Service"], "release unit has an ExecStartPost")
+    require(("Service", "ExecStartPost") not in settings, "release unit has an ExecStartPost")
     return properties
 
 

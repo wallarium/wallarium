@@ -114,7 +114,7 @@ To read the script first, or to install the files by hand, see
 
 **Then:**
 
-1. On Wayland the wallpaper service is running already; elsewhere start it from your graphical session:
+1. Installed from your desktop session, the wallpaper service is running already; otherwise start it there:
    `wallarium-session start`. On GNOME, first log out and in, then
    [switch on the extension](docs/user/install.md#gnome).
 2. Open **Wallarium** from your application menu (or run `wallarium-picker`). A short setup

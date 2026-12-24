@@ -8,13 +8,18 @@
 [Unit]
 Description=Wallarium session
 After=graphical-session-pre.target
+# Without a display there is nothing to do: a start from a console or over SSH before the login is
+# skipped, and the one at login finds no service in its way.
+ConditionEnvironment=|WAYLAND_DISPLAY
+ConditionEnvironment=|DISPLAY
 PartOf=graphical-session.target
 # Five starts in 60 s, then the unit stays failed (start-limit-hit).
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
-Type=exec
+# Started once the control socket answers.
+Type=notify
 ExecStart=%h/.local/bin/wallarium-session serve
 ExecStop=%h/.local/bin/wallarium-session stop
 KillMode=control-group
@@ -22,8 +27,8 @@ Delegate=yes
 DelegateSubgroup=manager
 TimeoutStartSec=45
 TimeoutStopSec=30
-# The service leaves by itself when its session ends, and says so at once: a start by the next session
-# then waits for it (decision `manager/service-leaves-with-the-session`).
+# The service says when it is ready, and when it leaves by itself because its session has ended: a start
+# by the next session then waits for it (decision `manager/service-leaves-with-the-session`).
 NotifyAccess=main
 UMask=0077
 # The manager exits 0 on every orderly path (quiesce, a stop from systemd) and

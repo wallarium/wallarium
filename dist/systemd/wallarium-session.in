@@ -1,33 +1,31 @@
 #!/bin/sh
 # Release launcher (decisions `groups/service-attestation-by-contract`, `manager/intent-stored-outside-boot-store`, `manager/serve-starts-saved-intent`, `manager/service-contract-no-execstartpost`). Installed as
 # ~/.local/bin/wallarium-session, mode 0700, with @ENGINE@ replaced by
-# the absolute path of the installed `wallarium`.
-# serve and stop use the private Store at $XDG_RUNTIME_DIR/wallarium/store.
+# the absolute path of the installed `wallarium` and @UNIT@ by the name of its unit.
+# `start` is the one command of a login, on every desktop (decision `packaging/one-login-command`);
+# `session` is its older name.
+# serve and stop are the unit's. They use the private Store at $XDG_RUNTIME_DIR/wallarium/store.
 # It lasts until the runtime directory is removed at logout or reboot.
 # The user's saved intent remains under ~/.local/state/wallarium. To apply desired.json, run
 # `wallarium manager apply --config ...`.
 set -eu
 engine='@ENGINE@'
+unit='@UNIT@'
 intent="$HOME/.local/state/wallarium"
 unset WLR_SCENE_AUDIO_TRACE
-# The session variables the manager reads (display, desktop, compositor IPC for the window layout),
-# only those set here; in a Wayland session the compositor sockets that are not set are cleared, so
-# a stale one from an earlier session does not pick the wrong compositor.
-import_session() {
-  set --
-  stale=''
-  for name in WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE; do
-    if eval "[ -n \"\${$name:-}\" ]"; then
-      set -- "$@" "$name"
-    else
-      case $name in NIRI_SOCKET|SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE) stale="$stale $name" ;; esac
-    fi
+# Hands the variables of this session that the service reads to the user's systemd: those named in $1 and
+# $2 that are set here. Of those in $2 the ones that are not set are cleared: what an earlier session left
+# would pick the wrong display or compositor.
+hand_over() {
+  set='' stale=''
+  for name in $1 $2; do
+    if eval "[ -n \"\${$name:-}\" ]"; then set="$set $name"; continue; fi
+    case " $2 " in *" $name "*) stale="$stale $name" ;; esac
   done
-  if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "$stale" ]; then
-    # shellcheck disable=SC2086 # names without spaces, one argument each
-    systemctl --user unset-environment $stale
-  fi
-  if [ "$#" -gt 0 ]; then systemctl --user import-environment "$@"; fi
+  # shellcheck disable=SC2086 # names without spaces, one argument each
+  [ -z "$stale" ] || systemctl --user unset-environment $stale
+  # shellcheck disable=SC2086
+  systemctl --user import-environment $set
 }
 case "${1:-start}" in
   serve|stop)
@@ -50,38 +48,18 @@ case "${1:-start}" in
     mkdir -p -m 0700 -- "$intent"
     exec "$engine" manager serve --state-dir "$state" --intent-dir "$intent" ;;
   stop) exec "$engine" manager quiesce --state-dir "$state" ;;
-  start)
-    import_session
-    exec systemctl --user start wallarium.service ;;
-  session)
-    # Desktops without graphical-session.target: sway and other wlroots compositors, X11 desktops
-    # through XDG autostart. Fresh session environment, restart (a unit left from an earlier
-    # session keeps the old one), then hold the display and, when it is gone, stop the service if it
-    # still runs there: a later session may have restarted it on its own display (decisions
-    # `platform/session-ends-with-display`, `platform/x11-service-env-from-launcher`,
-    # `platform/x11-xdg-autostart`).
+  start|session)
+    compositors='NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE'
     if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-      import_session
-      display=WAYLAND_DISPLAY=$WAYLAND_DISPLAY
+      # DISPLAY is Xwayland's there and not ours to change.
+      hand_over 'WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE' "$compositors"
     else
-      : "${DISPLAY:?session needs WAYLAND_DISPLAY or DISPLAY}"
-      systemctl --user unset-environment WAYLAND_DISPLAY NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
-      systemctl --user import-environment DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
-      display=DISPLAY=$DISPLAY
+      case "${DISPLAY:-}" in
+        # An X server of this machine.
+        :* | unix/*) hand_over DISPLAY "WAYLAND_DISPLAY $compositors XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE" ;;
+        # None, or one over the network (ssh -X): the user's systemd may know the display of a session.
+      esac
     fi
-    systemctl --user restart wallarium.service
-    "$engine" manager hold-display
-    # The process, not the invocation: systemd restarts a crashed manager as a new one. Without a
-    # process the service is stopped or waits for such a restart, and both end here.
-    # A process that dies between the two reads leaves no environment: ask for its successor.
-    for _ in 1 2 3 4 5; do
-      pid=$(systemctl --user show -P MainPID wallarium.service)
-      [ "$pid" != 0 ] || break
-      environment=$({ tr '\0' '\n' < "/proc/$pid/environ"; } 2>/dev/null) || environment=
-      [ -z "$environment" ] || break
-      sleep 1
-    done
-    [ "$pid" = 0 ] || printf '%s\n' "$environment" | grep -qxF "$display" || exit 0
-    exec systemctl --user stop wallarium.service ;;
-  *) echo 'usage: wallarium-session [start|serve|stop|session]' >&2; exit 2 ;;
+    exec systemctl --user start "$unit" ;;
+  *) echo 'usage: wallarium-session [start|serve|stop]' >&2; exit 2 ;;
 esac

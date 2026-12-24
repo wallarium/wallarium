@@ -115,7 +115,7 @@ elif verb == "start":
         put("active", "failed")
         print("fake start failed", file=sys.stderr)
         sys.exit(1)
-    if get("active") != "active":
+    if get("active") != "active" and not (state / "no-session").exists():
         start(launcher_engine())
 '''
 
@@ -827,7 +827,7 @@ class EngineInstall(InstallFixture):
             result, text = self.run_install()
         self.assertEqual(result["status"], "installed-not-started", text)
         self.assertIn(f"note: completing an interrupted install of {self.new}", text)
-        self.assertIn(f"--user start {engine.UNIT}", text)
+        self.assertIn(f"{self.launcher} start", text)
         write.assert_not_called()
         actions = {"stop", "daemon-reload", "reset-failed", "start"}
         self.assertEqual([call["verb"] for call in self.calls() if call["verb"] in actions],
@@ -914,7 +914,7 @@ class FirstInstall(InstallFixture):
         self.assertEqual(self.install_json.read_bytes(), record)
         self.assertEqual([call["verb"] for call in self.calls() if call["verb"] != "is-active"],
                          ["daemon-reload"])
-        self.assertIn(f"--user start {engine.UNIT}", text)
+        self.assertIn(f"{self.launcher} start", text)
         self.assertFalse(self.pending.exists())
 
     def test_first_install_with_start_starts_and_checks_the_manager(self):
@@ -931,6 +931,24 @@ class FirstInstall(InstallFixture):
             self.assertEqual(call["install"], json.loads(record))
         self.assertEqual(self.probes, [("hello", str(self.store)),
                                        ("status", self.bin(self.new, "wallarium"), str(self.store))])
+        self.assertFalse(self.pending.exists())
+
+    def test_the_start_hands_over_the_session_of_the_installer(self):
+        self.make_release(self.new.name)
+        result, text = self.run_install(start=True, environ={**self.environ, "WAYLAND_DISPLAY": "wayland-1"})
+        self.assertEqual(result["status"], "installed", text)
+        verbs = [call["verb"] for call in self.calls()]
+        self.assertLess(verbs.index("reset-failed"), verbs.index("import-environment"))
+        self.assertLess(verbs.index("import-environment"), verbs.index("start"))
+
+    def test_a_start_without_a_session_is_no_failure(self):
+        self.make_release(self.new.name)
+        (self.fake / "active").write_text("inactive")
+        (self.fake / "no-session").touch()
+        result, text = self.run_install(start=True)
+        self.assertEqual(result, {"status": "installed-starts-at-login", "release": str(self.new)}, text)
+        self.assertIn(f"it starts at login, with: {self.launcher} start", text)
+        self.assertNotIn("import-environment", [call["verb"] for call in self.calls()])
         self.assertFalse(self.pending.exists())
 
     def test_first_install_from_target_assembles_the_release(self):

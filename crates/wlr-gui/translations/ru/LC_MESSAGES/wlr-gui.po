@@ -1970,6 +1970,9 @@ msgstr "{} не ответил за {} с — состояние службы н
 msgid "could not create a thread to control the wallpaper service: {}"
 msgstr "не удалось создать поток для управления службой обоев: {}"
 
+msgid "the display of this session does not answer (see: journalctl --user -u {})"
+msgstr "дисплей этого сеанса не отвечает (подробности: journalctl --user -u {})"
+
 msgid "could not start the wallpaper service: {}"
 msgstr "не удалось запустить службу обоев: {}"
 

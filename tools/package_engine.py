@@ -155,12 +155,15 @@ def read(path, label, absent=True, limit=MAX_JSON_FILE):
 # ---------------------------------------------------------------- pure parts
 
 
-def render_launcher(template, engine):
-    """Substitute the engine line only; the template's comment that names @ENGINE@ stays."""
+def render_launcher(template, engine, unit=UNIT):
+    """Substitute the engine and unit lines only; the template's comment that names both stays."""
     text = template.decode("utf-8")
-    require(text.count("\nengine='@ENGINE@'\n") == 1, "launcher template must have one engine='@ENGINE@' line")
-    require("'" not in engine and "\n" not in engine, f"unsupported character in engine path: {engine!r}")
-    return text.replace("\nengine='@ENGINE@'\n", f"\nengine='{engine}'\n").encode()
+    for name, value in (("engine", engine), ("unit", unit)):
+        line = f"\n{name}='@{name.upper()}@'\n"
+        require(text.count(line) == 1, f"launcher template must have one {line.strip()} line")
+        require("'" not in value and "\n" not in value, f"unsupported character in {name}: {value!r}")
+        text = text.replace(line, f"\n{name}='{value}'\n")
+    return text.encode()
 
 
 def release_workers(release, target_dir=None):
@@ -183,6 +186,11 @@ class Systemd:
         if check and result.returncode != 0:
             raise PackageError(f"{' '.join(command)} failed ({result.returncode}): {result.stderr.strip()[-400:]}")
         return result
+
+    def start(self, launcher, environ):
+        """The start of a login, through the launcher: it hands over the session of `environ`, if it has one."""
+        environ = {**environ, "PATH": f"{os.path.dirname(self.systemctl)}:{environ.get('PATH', os.defpath)}"}
+        return subprocess.run([launcher, "start"], capture_output=True, text=True, timeout=90, env=environ)
 
     def active(self):
         return self.run("is-active", UNIT, check=False).stdout.strip()
@@ -620,14 +628,14 @@ def install(release, environ=None, systemctl=None, watch=DEFAULT_WATCH, dry_run=
         pkg.atomic_write(pending_path, pkg.encode(pending), 0o600)
 
     result = switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc, status, hello,
-                            protocol=protocol, active=active, first_install=first_install,
+                            environ=environ, protocol=protocol, active=active, first_install=first_install,
                             completing=completing, start=pending["start"])
     os.unlink(pending_path)
     return result
 
 
 def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc, status, hello,
-                   *, protocol, active, first_install, completing, start):
+                   *, environ, protocol, active, first_install, completing, start):
     if active:
         log(out, f"stopping {UNIT} (old launcher)")
         systemd.run("stop", UNIT, check=False)
@@ -661,20 +669,25 @@ def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc
         log(out, f"wrote {path}")
     systemd.run("daemon-reload")
     if not start:
-        log(out, f"{UNIT} installed without starting it. "
-                 f"Start: {systemd.systemctl} --user start {UNIT}")
+        log(out, f"{UNIT} installed without starting it. Start it from your session: {loc['launcher']} start")
         return {"status": "installed-not-started", "release": release}
 
     try:
         systemd.run("reset-failed", UNIT, check=False)
-        started = systemd.run("start", UNIT, check=False)
+        started = systemd.start(loc["launcher"], environ)
     except (OSError, subprocess.TimeoutExpired) as error:
-        reason = f"systemctl start: {error}"
+        reason = f"starting the service: {error}"
     else:
+        # A start that worked and left nothing running found no desktop session: systemd skipped it, or
+        # the display it was given is gone and the service left.
+        if started.returncode == 0 and systemd.active() in ("inactive", "deactivating"):
+            log(out, f"{UNIT} is installed. There is no desktop session for it now; it starts at login, "
+                     f"with: {loc['launcher']} start")
+            return {"status": "installed-starts-at-login", "release": release}
         pid, outputs, (warnings, advice), reason = wait_for_manager(
             systemd, engine, loc["store"], protocol, watch, sleep, proc, status, hello)
         if reason is not None and started.returncode != 0:
-            reason += f"; systemctl start exited {started.returncode}: {started.stderr.strip()[-400:]}"
+            reason += f"; the start exited with {started.returncode}: {started.stderr.strip()[-400:]}"
     if reason is not None:
         log(out, f"the new release did not come up: {reason}; nothing was rolled back. "
                  f"See: journalctl --user -u {UNIT} -b")
@@ -738,7 +751,8 @@ def run(args):
     for step in result.get("advice", ()):
         print(step, file=sys.stderr)
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["status"] in ("installed", "already-installed", "dry-run", "installed-not-started") else 3
+    return 0 if result["status"] in ("installed", "already-installed", "dry-run", "installed-not-started",
+                                    "installed-starts-at-login") else 3
 
 
 def main(argv=None):

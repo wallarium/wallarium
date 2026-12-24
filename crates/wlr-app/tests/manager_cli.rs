@@ -1616,6 +1616,7 @@ mod session {
         let mut fixture = Fixture::new();
         let mut session = Session::begin(&mut fixture);
         fixture.serve();
+        assert_eq!(session.told(CHILD_DEADLINE).as_deref(), Some("READY=1"));
         session.crash();
         assert_eq!(session.told(Duration::from_millis(1500)), None);
         assert!(fixture.command("status", &[]).status.success(), "it stays");
@@ -1651,6 +1652,8 @@ mod session {
             .spawn()
             .unwrap();
         fixture.child = Some(child);
+        // To systemd a service that ends before it was ready has failed.
+        assert_eq!(session.told(CHILD_DEADLINE).as_deref(), Some("READY=1"));
         assert_eq!(session.told(CHILD_DEADLINE).as_deref(), Some("STOPPING=1"));
         let status = fixture.wait_until_it_leaves();
         assert!(status.success(), "{status}");

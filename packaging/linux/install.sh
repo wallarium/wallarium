@@ -411,35 +411,10 @@ gui_install() {
 # What stands in the way of the second step has to be known before the first one switches the engine.
 gui_install --check || die "gui-install would fail; the engine and the menu entries are as they were"
 
-engine_start=$start
-if [ "$start" = 1 ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-	engine_start=0
-	if [ -n "${DISPLAY:-}" ]; then
-		say "X11 session: the service is not started now; start it with: wallarium-session session"
-	else
-		say "no graphical session here: the service is not started; start it from your session: wallarium-session start"
-	fi
-fi
-if [ "$engine_start" = 1 ]; then
-	# The same session variables the launcher's 'start' passes, so the service finds the compositor.
-	stale='' imported=''
-	for name in WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE; do
-		if eval "[ -n \"\${$name:-}\" ]"; then
-			imported="$imported $name"
-		else
-			case $name in NIRI_SOCKET | SWAYSOCK | HYPRLAND_INSTANCE_SIGNATURE) stale="$stale $name" ;; esac
-		fi
-	done
-	# shellcheck disable=SC2086 # names without spaces, one argument each
-	[ -z "$stale" ] || "$sysctl" --user unset-environment $stale || true
-	# shellcheck disable=SC2086
-	"$sysctl" --user import-environment $imported || true
-fi
-
 set -- engine-install --release-dir "$release"
 [ -z "$systemctl" ] || set -- "$@" --systemctl "$systemctl"
 [ "$with_cef" = 0 ] || set -- "$@" --cef-runtime "$cef_dir"
-[ "$engine_start" = 0 ] || set -- "$@" --start
+[ "$start" = 0 ] || set -- "$@" --start
 if ! "$python" -I -B "$installer" "$@" 2>"$work/engine.err"; then
 	cat "$work/engine.err" >&2
 	die "engine-install failed"
@@ -499,8 +474,8 @@ if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   n
 say "Start the service from your graphical session: wallarium-session start"
 case ":${XDG_CURRENT_DESKTOP:-}:" in
 *:niri:*) say "  at login, in the niri config: spawn-at-startup \"wallarium-session\" \"start\"" ;;
-*:Hyprland:*) say "  at login, in hyprland.lua: hl.on(\"hyprland.start\", function() hl.exec_cmd(\"wallarium-session session\") end)" ;;
-*:sway:*) say "  at login, in the Sway config: exec wallarium-session session" ;;
+*:Hyprland:*) say "  at login, in hyprland.lua: hl.on(\"hyprland.start\", function() hl.exec_cmd(\"wallarium-session start\") end)" ;;
+*:sway:*) say "  at login, in the Sway config: exec wallarium-session start" ;;
 *:KDE:*)
 	say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session"
 	say "  to see the desktop icons over the wallpaper, switch them on in Wallarium: Settings,"

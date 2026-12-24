@@ -83,9 +83,10 @@ package() {
 
   # Launcher: the release template with the installed engine path; root-owned 0755 (decision
   # `groups/service-attestation-by-contract`).
-  sed "s|@ENGINE@|${_libdir}/bin/wallarium|" share/systemd/wallarium-session.in > "${srcdir}/wallarium-session"
+  sed -e "s|@ENGINE@|${_libdir}/bin/wallarium|" -e "s|@UNIT@|wallarium.service|" share/systemd/wallarium-session.in > "${srcdir}/wallarium-session"
   grep -qx "engine='${_libdir}/bin/wallarium'" "${srcdir}/wallarium-session"
-  _absent '@ENGINE@' "${srcdir}/wallarium-session"
+  grep -qx "unit='wallarium.service'" "${srcdir}/wallarium-session"
+  _absent '@ENGINE@\|@UNIT@' "${srcdir}/wallarium-session"
   install -Dm0755 "${srcdir}/wallarium-session" "${pkgdir}${_libdir}/wallarium-session"
 
   # Unit: the release unit with the launcher path (decision `manager/service-contract-no-execstartpost`).

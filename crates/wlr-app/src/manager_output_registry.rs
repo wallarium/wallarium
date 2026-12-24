@@ -288,7 +288,7 @@ impl OutputSource {
 /// slow disk say, while the next session already starts the service.
 fn session_over() {
     #[cfg(target_os = "linux")]
-    crate::service_supervisor::notify_stopping();
+    crate::service_supervisor::NOTICES.stopping();
 }
 
 impl Default for OutputSource {

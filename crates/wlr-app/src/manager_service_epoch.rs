@@ -170,7 +170,7 @@ fn supported_policy(properties: &BTreeMap<String, String>) -> Result<()> {
             && get("ExecStopPost")?.is_empty()
             && get("ExecCondition")?.is_empty()
             && get("ExecReload")?.is_empty()
-            && matches!(get("Type")?, "exec" | "simple"),
+            && matches!(get("Type")?, "notify" | "exec" | "simple"),
         "unsupported service admission policy"
     );
     Ok(())
@@ -390,6 +390,18 @@ fn matches_store(record: &Value, document: &Value) -> bool {
 /// change here alone is an upgrade, not a different service.
 const INSTALLED: [&str; 3] = ["engine", "launcher_bytes", "fragment_bytes"];
 
+/// Whether two loaded units run and stop the service alike. How systemd learns
+/// that the start is over (`Type=`) says nothing about whose processes were
+/// there or whether they are gone, and an update of the unit may change it.
+fn same_policy(old: &Value, now: &Value) -> bool {
+    let without_type = |policy: &Value| {
+        let mut policy = policy.as_object()?.clone();
+        policy.remove("Type");
+        Some(policy)
+    };
+    without_type(old).is_some_and(|old| without_type(now) == Some(old))
+}
+
 /// Checks that the prior epoch belongs to this very service and that its
 /// kernel scope is extinct. Returns the installed files that changed since
 /// (empty: ordinary crash recovery). Every other identity key must be equal;
@@ -417,7 +429,6 @@ fn validate_prior(
         "parent",
         "store",
         "directory",
-        "policy",
         "launcher",
     ] {
         ensure!(
@@ -425,6 +436,10 @@ fn validate_prior(
             "service epoch identity changed: {key}"
         );
     }
+    ensure!(
+        same_policy(&old["policy"], &now["policy"]),
+        "service epoch identity changed: policy"
+    );
     let mut changed = Vec::new();
     for key in INSTALLED {
         ensure!(
@@ -651,6 +666,10 @@ impl Epoch {
             .as_object()
             .context("missing attested service policy")?
         {
+            // An update may have replaced it while the service ran ([`same_policy`]).
+            if key == "Type" {
+                continue;
+            }
             if key == "ExecStartPost" {
                 let observed = start_post_policy(state.get(key).map(String::as_str));
                 ensure!(

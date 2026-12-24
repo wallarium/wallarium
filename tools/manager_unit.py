@@ -80,9 +80,8 @@ def scene_workers(bins):
 
 
 def render_launcher(engine, unit):
-    """The release launcher for `engine`, its unit name replaced by `unit`."""
-    template = LAUNCHER_TEMPLATE.read_bytes().replace(b"wallarium.service", unit.encode())
-    return package_engine.render_launcher(template, str(engine)).decode()
+    """The release launcher for `engine` and `unit`."""
+    return package_engine.render_launcher(LAUNCHER_TEMPLATE.read_bytes(), str(engine), unit).decode()
 
 
 def desired(project, outputs, fps=30):
