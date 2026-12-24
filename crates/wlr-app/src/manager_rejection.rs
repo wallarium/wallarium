@@ -29,7 +29,6 @@
 //! moves a debt to the output's next process without an intermediate
 //! `failed`. A Shared process ([`Subject::Group`]) is only the
 //! internal key of the runtime: each member settles its own output's debt.
-use super::attempt::AttemptNumber;
 use super::doubt::Holder;
 use super::*;
 use crate::manager_runtime::group_edit::Desired;
@@ -135,9 +134,10 @@ pub(crate) struct Rejected {
     message: String,
     revision: u64,
     at: Instant,
-    /// The try that the output went back to. A frame of it, for a neighbour or
-    /// after a crash, is not the next successful assignment.
-    back_to: Option<AttemptNumber>,
+    /// The person has chosen again since. Only a frame of that is the next successful
+    /// assignment: what the output went back to can show anew for a neighbour, after a
+    /// crash, or because of `start`.
+    answered: bool,
 }
 
 /// Armed fallbacks, recorded rejections and owed terminal events, per output.
@@ -837,17 +837,14 @@ impl Server {
             return;
         };
         let fallback = self.rejections.fallbacks.remove(&name);
-        if applied == protocol::Applied::FirstFrame {
-            let number = self.attempts.get(&name).map(|attempts| attempts.number());
-            self.rejections
-                .rejected
-                .retain(|output, rejected| *output != name || rejected.back_to == number);
-            if fallback.is_some() {
-                // Cleanup delayed settlement past the frame's Store write.
-                // The next write can prune sound kept only for this fallback.
-                self.store_owed = true;
-                self.waker.wake();
-            }
+        self.rejections
+            .rejected
+            .retain(|output, rejected| *output != name || !rejected.answered);
+        if applied == protocol::Applied::FirstFrame && fallback.is_some() {
+            // Cleanup delayed settlement past the frame's Store write.
+            // The next write can prune sound kept only for this fallback.
+            self.store_owed = true;
+            self.waker.wake();
         }
         self.settle_settings_output(&name);
         self.emit_one(
@@ -858,6 +855,43 @@ impl Server {
             None,
             Some(applied),
         );
+    }
+
+    /// `output` does not show the `assignment` chosen for it since `revision`, because
+    /// the change was undone. What a rollback has said about it itself stays.
+    pub(super) fn note_rejected(
+        &mut self,
+        output: &str,
+        assignment: &Assignment,
+        revision: u64,
+        message: &str,
+    ) {
+        let project = assignment.project.display().to_string();
+        let said = self.rejections.rejected.get(output).is_some_and(|said| {
+            said.revision >= revision
+                && (&said.project, &said.preset) == (&project, &assignment.preset)
+        });
+        if said {
+            return;
+        }
+        let rejected = Rejected {
+            code: protocol::RejectedCode::ActivationFailed,
+            project,
+            preset: assignment.preset.clone(),
+            message: bounded_message(message),
+            revision,
+            at: Instant::now(),
+            answered: false,
+        };
+        self.rejections.rejected.insert(output.to_owned(), rejected);
+        self.state.outputs.entry(output.to_owned()).or_default();
+    }
+
+    /// The person has chosen a wallpaper for `output`: its frame ends the rejection.
+    pub(super) fn answer_rejection(&mut self, output: &str) {
+        if let Some(rejected) = self.rejections.rejected.get_mut(output) {
+            rejected.answered = true;
+        }
     }
 
     /// Whether the showing process can satisfy the accepted assignment live.
@@ -1457,7 +1491,6 @@ impl Server {
             eprintln!("manager: topology of the rollback of {outputs:?}: {error:#}");
         }
         for (name, fallback) in restore {
-            let back_to = self.attempts.get(&name).map(|attempts| attempts.number());
             self.rejections.rejected.insert(
                 name,
                 Rejected {
@@ -1467,7 +1500,7 @@ impl Server {
                     message: message.clone(),
                     revision: self.revision,
                     at: Instant::now(),
-                    back_to,
+                    answered: false,
                 },
             );
         }

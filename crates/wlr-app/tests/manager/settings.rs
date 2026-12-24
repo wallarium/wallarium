@@ -55,6 +55,12 @@ impl Fixture {
     fn failed(&self, output: &str, revision: u64, code: RejectedCode) {
         let phase = TransactionPhase::Failed;
         self.desk.ended(output, revision, phase, None, Some(code));
+        // The service has gone back and has nothing on its way.
+        self.desk.judge(|_| Stand {
+            owed: None,
+            wanted: None,
+            progress: Progress::Shows,
+        });
     }
 }
 
@@ -204,18 +210,18 @@ fn a_change_that_fails_on_one_monitor_is_undone_on_all() {
     assert_eq!(fixture.settled(), GOOD);
 }
 
-/// Two quick choices: the first was never seen, so a failure of the second leads
-/// back to what the file says.
+/// Two quick changes: the second fails and is undone alone. The first is wanted again,
+/// and is written only once it was seen.
 #[test]
-fn a_choice_nobody_has_seen_goes_with_the_one_that_replaces_it() {
+fn a_failed_change_leaves_the_one_before_it() {
     let fixture = Fixture::new("replaced");
     fixture.accept(25, &["DP-1"], 4);
     fixture.failed("DP-1", 4, RejectedCode::Superseded);
     assert_eq!(fixture.settled(), GOOD, "not shown, not written");
     fixture.accept(26, &["DP-1"], 5);
-    assert_eq!(fixture.desk.state().pending.len(), 1);
     fixture.failed("DP-1", 6, RejectedCode::ActivationFailed);
-    assert_eq!(fixture.text(), GOOD);
+    assert!(fixture.text().contains("fps = 25"), "{}", fixture.text());
+    assert_eq!(fixture.settled(), GOOD);
 }
 
 /// A stop, a monitor that is unplugged and the end of the session leave a choice
@@ -226,7 +232,11 @@ fn a_choice_that_cannot_be_shown_now_is_written() {
     fixture.accept(25, &["DP-2"], 4);
     fixture.failed("DP-2", 4, RejectedCode::Superseded);
     fixture.desk.state().stale = false;
-    fixture.desk.follow_taken_over(|_| None);
+    fixture.desk.follow_taken_over(|_| Stand {
+        owed: None,
+        wanted: None,
+        progress: Progress::Rests,
+    });
     assert!(fixture.settled().contains("fps = 25"));
 
     let fixture = Fixture::new("recover");
@@ -290,4 +300,26 @@ fn what_the_file_offers_does_not_hold_up_a_client() {
     assert!(since.elapsed() < TURN_WAIT);
     assert_eq!(prepared.resolved.monitors.len(), 2);
     assert!(desk.state().stale, "offered again if this one is refused");
+}
+
+/// A client reads the file in the moment between the write of the service and its note
+/// of it: what it finds there is not the person's hand.
+#[test]
+fn a_write_seen_by_another_reader_is_the_services_own() {
+    let fixture = Fixture::new("own");
+    let desk = &fixture.desk;
+    let change = json!({"monitors": [{"outputs": ["DP-1"], "set": {"wallpaper": "/w/one"}}]});
+    let change = serde_json::from_value(change).unwrap();
+    let prepared = desk.prepare(&change).ok().unwrap();
+    desk.adopted(prepared, 4, &BTreeSet::new(), &BTreeSet::new());
+    let written = fixture.settled();
+    let number = desk.state().pending[0].number;
+    desk.state().writing = BTreeSet::from([number]);
+    desk.take_text(Ok(format!("# mine\n{written}").into()));
+    let state = desk.state();
+    assert!(state.pending.is_empty() && state.by_hand.is_empty());
+    assert_eq!(
+        state.settled.as_deref(),
+        Some(&*format!("# mine\n{written}"))
+    );
 }

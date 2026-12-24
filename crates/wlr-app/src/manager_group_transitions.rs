@@ -2014,7 +2014,7 @@ impl Server {
 
     /// Some process shows the wanted wallpaper on `name`, whichever it is
     /// planned for.
-    fn output_shows_its_wallpaper(&self, name: &str) -> bool {
+    pub(in crate::manager_runtime) fn output_shows_its_wallpaper(&self, name: &str) -> bool {
         self.desired.get(name).is_some_and(|assignment| {
             self.member_shows_frame(name, assignment)
                 || self.active.get(name).is_some_and(|worker| {
