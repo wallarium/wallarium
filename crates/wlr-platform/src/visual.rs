@@ -1,9 +1,6 @@
 //! Sticky native visual withdrawal; protocol ordering is not scanout feedback.
 use crate::SurfaceSize;
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Native identity scoped by the owning App worker/ticket, not across processes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,15 +43,14 @@ pub enum VisualFence {
 }
 
 static CONNECTION: AtomicU64 = AtomicU64::new(0);
-const WAIT: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 enum Phase {
     Live,
-    Pending {
-        request: VisualWithdrawalRequest,
-        deadline: Instant,
-    },
+    /// Until the compositor answers, however long that takes: who asked for the
+    /// withdrawal judges when it is late (decision
+    /// `shared/one-judge-of-a-withdrawal`).
+    Pending(VisualWithdrawalRequest),
     Withdrawn {
         _receipt: VisualWithdrawalReceipt,
     },
@@ -129,11 +125,7 @@ impl VisualLifecycle {
     pub(crate) fn fenced(&self) -> bool {
         !matches!(self.phase, Phase::Live)
     }
-    pub(crate) fn begin(
-        &mut self,
-        request: VisualWithdrawalRequest,
-        now: Instant,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn begin(&mut self, request: VisualWithdrawalRequest) -> Result<(), &'static str> {
         // Even a rejected withdrawal cannot reopen this visual identity.
         if self.fenced() {
             return Err("duplicate or stale visual withdrawal");
@@ -142,14 +134,11 @@ impl VisualLifecycle {
         if request.sequence == 0 || self.binding != Some(request.expected) {
             return self.check();
         }
-        let deadline = now
-            .checked_add(WAIT)
-            .ok_or("visual withdrawal deadline overflow")?;
-        self.phase = Phase::Pending { request, deadline };
+        self.phase = Phase::Pending(request);
         Ok(())
     }
     pub(crate) fn invalidate(&mut self, reason: &'static str) {
-        if matches!(self.phase, Phase::Pending { .. }) {
+        if self.pending() {
             self.phase = Phase::Failed(reason);
         }
     }
@@ -160,31 +149,15 @@ impl VisualLifecycle {
             Ok(())
         }
     }
-    pub(crate) fn pending_deadline(&self) -> Option<Instant> {
-        match self.phase {
-            Phase::Pending { deadline, .. } => Some(deadline),
-            _ => None,
-        }
-    }
-    pub(crate) fn expire(&mut self, now: Instant) -> Result<(), &'static str> {
-        if self
-            .pending_deadline()
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.invalidate("visual withdrawal protocol timeout");
-        }
-        self.check()
+    pub(crate) fn pending(&self) -> bool {
+        matches!(self.phase, Phase::Pending(_))
     }
     pub(crate) fn complete(
         &mut self,
         request: VisualWithdrawalRequest,
-        now: Instant,
     ) -> Result<Option<VisualWithdrawalReceipt>, &'static str> {
-        self.expire(now)?;
-        let Phase::Pending {
-            request: pending, ..
-        } = self.phase
-        else {
+        self.check()?;
+        let Phase::Pending(pending) = self.phase else {
             return Ok(None);
         };
         if pending != request || self.binding != Some(request.expected) {
@@ -229,38 +202,37 @@ mod tests {
     #[test]
     fn sync_receipt_requires_exact_request_and_identity_once() {
         let (mut visual, request) = active();
-        let now = Instant::now();
-        visual.begin(request, now).unwrap();
+        visual.begin(request).unwrap();
         assert!(visual.fenced());
         let mut wrong = request;
         wrong.sequence += 1;
-        assert!(visual.complete(wrong, now).unwrap().is_none());
+        assert!(visual.complete(wrong).unwrap().is_none());
         wrong = request;
         wrong.expected.connection_generation += 1;
-        assert!(visual.complete(wrong, now).unwrap().is_none());
+        assert!(visual.complete(wrong).unwrap().is_none());
         wrong = request;
         wrong.expected.surface_generation += 1;
-        assert!(visual.complete(wrong, now).unwrap().is_none());
+        assert!(visual.complete(wrong).unwrap().is_none());
         wrong = request;
         wrong.expected.geometry_revision += 1;
-        assert!(visual.complete(wrong, now).unwrap().is_none());
+        assert!(visual.complete(wrong).unwrap().is_none());
         wrong = request;
         wrong.expected.size.scale120 += 1;
-        assert!(visual.complete(wrong, now).unwrap().is_none());
+        assert!(visual.complete(wrong).unwrap().is_none());
         assert_eq!(
-            visual.complete(request, now).unwrap(),
+            visual.complete(request).unwrap(),
             Some(VisualWithdrawalReceipt {
                 request,
                 binding: request.expected
             })
         );
-        assert!(visual.complete(request, now).unwrap().is_none());
+        assert!(visual.complete(request).unwrap().is_none());
         assert!(visual.new_target().is_err());
-        assert!(visual.begin(request, now).is_err());
+        assert!(visual.begin(request).is_err());
         assert!(visual.fenced());
     }
     #[test]
-    fn timeout_and_native_failure_are_permanent_without_late_ack() {
+    fn native_failure_is_permanent_without_late_ack() {
         for reason in [
             "output removed",
             "surface closed",
@@ -268,18 +240,12 @@ mod tests {
             "run deadline",
         ] {
             let (mut visual, request) = active();
-            let now = Instant::now();
-            visual.begin(request, now).unwrap();
+            visual.begin(request).unwrap();
             visual.invalidate(reason);
-            assert_eq!(visual.complete(request, now).unwrap_err(), reason);
+            assert_eq!(visual.complete(request).unwrap_err(), reason);
             assert!(visual.new_target().is_err());
             assert!(visual.fenced());
         }
-        let (mut visual, request) = active();
-        let now = Instant::now();
-        visual.begin(request, now).unwrap();
-        assert!(visual.complete(request, now + WAIT).is_err());
-        assert!(visual.complete(request, now + WAIT + WAIT).is_err());
     }
     #[test]
     fn always_on_geometry_and_checked_generation_do_not_depend_on_pointer_policy() {
@@ -291,7 +257,7 @@ mod tests {
             visual.geometry(changed).unwrap().unwrap().geometry_revision,
             2
         );
-        assert!(visual.begin(request, Instant::now()).is_err());
+        assert!(visual.begin(request).is_err());
         assert!(visual.fenced());
         let (mut visual, _) = active();
         visual.generation = u64::MAX;
@@ -301,7 +267,7 @@ mod tests {
         assert!(visual.geometry(changed).is_err());
         let (mut visual, mut request) = active();
         request.sequence = 0;
-        assert!(visual.begin(request, Instant::now()).is_err());
+        assert!(visual.begin(request).is_err());
         assert!(visual.fenced());
     }
 }

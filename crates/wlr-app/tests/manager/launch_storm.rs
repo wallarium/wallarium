@@ -1139,6 +1139,57 @@ fn a_start_owes_nothing_to_an_output_removed_while_its_change_prepared() {
     );
 }
 
+/// Another wallpaper replaces a shared one, and the process on its way out ends
+/// with an error, as with a compositor that does not answer it. The new one
+/// shows: nothing is wrong with the manager, and the next change goes through.
+#[test]
+fn the_bad_end_of_a_replaced_process_is_no_error_of_the_manager() {
+    for asked_to_stop in [false, true] {
+        replaced_process_ends_badly(asked_to_stop);
+    }
+}
+
+/// `asked_to_stop`: the root itself was, not only its members.
+fn replaced_process_ends_badly(asked_to_stop: bool) {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A", "B"]).unwrap();
+    world.settle("both show");
+    let old = world.server().groups["auto-1"].worker.owned.id();
+    world.assign(&second, &["A", "B"]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let leaving = |world: &mut World| {
+        let mut groups = world.server().groups.values();
+        groups.any(|group| {
+            let asked = group.members.iter().all(|member| member.stop_requested);
+            group.worker.owned.id() == old && asked && (group.stopping || !asked_to_stop)
+        })
+    };
+    while !leaving(&mut world) {
+        assert!(Instant::now() < deadline, "the old process stays");
+        world.step();
+    }
+    world.end(old, rustix::process::Signal::KILL);
+    while world
+        .server()
+        .groups
+        .values()
+        .any(|group| group.worker.owned.id() == old)
+    {
+        assert!(Instant::now() < deadline, "the old process is held");
+        world.server().poll().expect("no error of the manager");
+        world.step();
+    }
+    world.settle("the second wallpaper");
+    for name in ["A", "B"] {
+        assert_eq!(world.shows(name), Some(second.project.as_path()), "{name}");
+        assert!(!world.server().output_requires_recovery(name), "{name}");
+    }
+    world.assign(&first, &["A"]).unwrap();
+    world.settle("the next change");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+}
+
 /// Orders of user commands and process ends, chosen by a fixed generator.
 /// After each run the desktop settles: launches end, and every enabled
 /// output on a plugged monitor shows its wallpaper or says why not.

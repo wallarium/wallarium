@@ -346,7 +346,7 @@ where
             state.drain();
             state
                 .visual
-                .expire(now)
+                .check()
                 .map_err(|error| appkit("visual withdrawal", error))?;
             if options.stop.is_stopped() {
                 break StopReason::Requested;
@@ -639,7 +639,6 @@ where
                         .callback_requested
                         .filter(|_| visible)
                         .map(|requested| requested + CALLBACK_STALL),
-                    state.visual.pending_deadline(),
                     pending_initialization.as_ref().map(|(_, expires)| *expires),
                     close_deadline,
                     renderer.as_ref().and(meter.next_tick()),
@@ -675,7 +674,7 @@ fn refuse_withdrawal<R: Presenter>(
     request: VisualWithdrawalRequest,
 ) -> PlatformError {
     // Pending first, so the failure below is permanent for this identity.
-    if let Err(error) = visual.begin(request, Instant::now()) {
+    if let Err(error) = visual.begin(request) {
         return appkit("visual withdrawal", error);
     }
     let fence = renderer.fence_visual(request);
