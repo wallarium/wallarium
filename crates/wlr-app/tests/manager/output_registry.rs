@@ -31,7 +31,7 @@ fn status(server: &Server) -> Status {
 pub(in crate::manager_runtime) mod played {
     use super::super::{LiveOutputs, Watched};
     use crate::manager_runtime::Server;
-    use wlr_platform::{OutputsError, OutputsSnapshot, WatchedOutputs};
+    use wlr_platform::{OutputsSnapshot, WatchedOutputs};
 
     /// A watch that a test plays: it never changes by itself.
     struct Played(OutputsSnapshot);
@@ -64,12 +64,11 @@ pub(in crate::manager_runtime) mod played {
 
     /// Nobody listens under the display's name from now on.
     pub(in crate::manager_runtime) fn no_display(server: &mut Server) {
-        server.output_source.connect = Box::new(|_| {
-            Err(OutputsError::NoDisplay {
-                backend: "Wayland",
-                source: "connection refused".into(),
-            })
-        });
+        let over = OutputsSnapshot {
+            revision: 1,
+            outputs: WatchedOutputs::SessionOver,
+        };
+        display_answers(server, over);
     }
 }
 

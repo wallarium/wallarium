@@ -6,21 +6,27 @@
 //! mode, transform from a RandR rotation, `Xft.dpi` from `RESOURCE_MANAGER`,
 //! the background window's EWMH hints), tested without an X server.
 
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{num::NonZeroU32, os::unix::net::UnixStream, sync::Arc, time::Duration};
 
 use x11rb::{
     connection::Connection as _,
     errors::{ConnectError, ConnectionError, LibxcbLoadError, ReplyError, ReplyOrIdError},
     protocol::{
+        Event,
         randr::{self, ConnectionExt as _},
         shape::{self, ConnectionExt as _},
         xproto::{self, ConnectionExt as _},
     },
+    reexports::x11rb_protocol::xauth::get_auth,
+    rust_connection::{DefaultStream, RustConnection},
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
 };
 
-use crate::{OutputTransform, PhysicalSize, PlatformError, SurfaceSize, platform::physical_size};
+use crate::{
+    OutputTransform, PhysicalSize, PlatformError, SurfaceSize, display_session::Lost,
+    platform::physical_size,
+};
 
 /// Instance and class in `WM_CLASS`.
 pub(crate) const APPLICATION: &str = "wallarium";
@@ -122,9 +128,17 @@ fn load_error(error: &LibxcbLoadError) -> X11Error {
 /// Classifies a failed connect: every connect failure (display name, socket,
 /// authentication, setup) means the window system is unavailable.
 fn connect_error(error: &ConnectError) -> X11Error {
+    let message = match error {
+        // libxcb tells neither which of the two it was nor the server's words.
+        ConnectError::UnknownError => {
+            "the X server does not answer or refuses this client (see DISPLAY and XAUTHORITY)"
+                .into()
+        }
+        error => error.to_string(),
+    };
     X11Error::Unreachable {
         stage: "connect",
-        message: error.to_string(),
+        message,
     }
 }
 
@@ -191,20 +205,7 @@ impl Display {
             .map_err(|error| request_error("atoms", error))?
             .reply()
             .map_err(|error| request_error("atoms", error))?;
-        let randr = connection
-            .randr_query_version(RANDR_VERSION.0, RANDR_VERSION.1)
-            .map_err(|error| request_error("RandR", error))?
-            .reply()
-            .map_err(|error| request_error("RandR", error))?;
-        if (randr.major_version, randr.minor_version) < RANDR_VERSION {
-            return Err(X11Error::failed(
-                "RandR",
-                format!(
-                    "version {}.{} is older than the required 1.3",
-                    randr.major_version, randr.minor_version
-                ),
-            ));
-        }
+        require_randr(&connection)?;
         Ok(Self {
             connection: Arc::new(connection),
             screen,
@@ -236,110 +237,19 @@ impl Display {
         Ok(())
     }
 
-    /// Subscribes the root window to output changes and `RESOURCE_MANAGER`.
+    /// [`watch_root`] on this display.
     pub(crate) fn watch_root(&self) -> Result<(), X11Error> {
-        self.connection
-            .randr_select_input(
-                self.root,
-                randr::NotifyMask::SCREEN_CHANGE
-                    | randr::NotifyMask::CRTC_CHANGE
-                    | randr::NotifyMask::OUTPUT_CHANGE,
-            )
-            .map_err(|error| request_error("RandR events", error))?
-            .check()
-            .map_err(|error| request_error("RandR events", error))?;
-        self.connection
-            .change_window_attributes(
-                self.root,
-                &xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(xproto::EventMask::PROPERTY_CHANGE),
-            )
-            .map_err(|error| request_error("root events", error))?
-            .check()
-            .map_err(|error| request_error("root events", error))
+        watch_root(&*self.connection, self.root)
     }
 
-    /// The connected outputs with a CRTC, in RandR order, at most [`MAX_OUTPUTS`].
+    /// [`outputs`] of this display.
     pub(crate) fn outputs(&self) -> Result<Vec<RandrOutput>, X11Error> {
-        let stage = "RandR outputs";
-        let resources = self
-            .connection
-            .randr_get_screen_resources_current(self.root)
-            .map_err(|error| request_error(stage, error))?
-            .reply()
-            .map_err(|error| request_error(stage, error))?;
-        let timestamp = resources.config_timestamp;
-        // Pipeline every output request, then every CRTC request: two round trips.
-        let infos = resources
-            .outputs
-            .iter()
-            .take(MAX_OUTPUTS)
-            .map(|output| self.connection.randr_get_output_info(*output, timestamp))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| request_error(stage, error))?
-            .into_iter()
-            .map(|cookie| cookie.reply())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| request_error(stage, error))?;
-        let active: Vec<_> = infos
-            .into_iter()
-            .filter(|info| info.connection == randr::Connection::CONNECTED && info.crtc != 0)
-            .collect();
-        let crtcs = active
-            .iter()
-            .map(|info| self.connection.randr_get_crtc_info(info.crtc, timestamp))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| request_error(stage, error))?
-            .into_iter()
-            .map(|cookie| cookie.reply())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| request_error(stage, error))?;
-        Ok(active
-            .into_iter()
-            .zip(crtcs)
-            .filter(|(_, crtc)| crtc.mode != 0 && crtc.width > 0 && crtc.height > 0)
-            .map(|(info, crtc)| {
-                let mode = resources.modes.iter().find(|mode| mode.id == crtc.mode);
-                RandrOutput {
-                    name: String::from_utf8_lossy(&info.name).into_owned(),
-                    geometry: CrtcGeometry {
-                        x: crtc.x,
-                        y: crtc.y,
-                        width: crtc.width,
-                        height: crtc.height,
-                    },
-                    mode_size: mode.map(|mode| (mode.width, mode.height)),
-                    refresh_mhz: mode.and_then(|mode| {
-                        refresh_mhz(
-                            mode.dot_clock,
-                            mode.htotal,
-                            mode.vtotal,
-                            u32::from(mode.mode_flags),
-                        )
-                    }),
-                    transform: transform(u16::from(crtc.rotation)),
-                }
-            })
-            .collect())
+        outputs(&*self.connection, self.root)
     }
 
-    /// The global scale in 1/120 units from `Xft.dpi` in `RESOURCE_MANAGER`;
-    /// 120 when it is absent or unusable. X11 has no per-output scale.
+    /// [`scale120`] of this display.
     pub(crate) fn scale120(&self) -> Result<u32, X11Error> {
-        let reply = self
-            .connection
-            .get_property(
-                false,
-                self.root,
-                xproto::AtomEnum::RESOURCE_MANAGER,
-                xproto::AtomEnum::STRING,
-                0,
-                RESOURCE_MANAGER_LONGS,
-            )
-            .map_err(|error| request_error("RESOURCE_MANAGER", error))?
-            .reply()
-            .map_err(|error| request_error("RESOURCE_MANAGER", error))?;
-        Ok(xft_dpi(&reply.value).map_or(120, scale120_from_dpi))
+        scale120(&*self.connection, self.root)
     }
 
     /// Creates, decorates and maps the background or preview window. The
@@ -857,6 +767,241 @@ pub(crate) fn preview_pixels(
         width: u16::try_from(physical.width).map_err(|_| PlatformError::Geometry)?,
         height: u16::try_from(physical.height).map_err(|_| PlatformError::Geometry)?,
     })
+}
+
+/// Requires RandR 1.3, which every X server the product targets has.
+pub(crate) fn require_randr(
+    connection: &impl x11rb::connection::Connection,
+) -> Result<(), X11Error> {
+    let randr = connection
+        .randr_query_version(RANDR_VERSION.0, RANDR_VERSION.1)
+        .map_err(|error| request_error("RandR", error))?
+        .reply()
+        .map_err(|error| request_error("RandR", error))?;
+    if (randr.major_version, randr.minor_version) < RANDR_VERSION {
+        return Err(X11Error::failed(
+            "RandR",
+            format!(
+                "version {}.{} is older than the required 1.3",
+                randr.major_version, randr.minor_version
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Subscribes the root window to output changes and `RESOURCE_MANAGER`.
+pub(crate) fn watch_root(
+    connection: &impl x11rb::connection::Connection,
+    root: xproto::Window,
+) -> Result<(), X11Error> {
+    connection
+        .randr_select_input(
+            root,
+            randr::NotifyMask::SCREEN_CHANGE
+                | randr::NotifyMask::CRTC_CHANGE
+                | randr::NotifyMask::OUTPUT_CHANGE,
+        )
+        .map_err(|error| request_error("RandR events", error))?
+        .check()
+        .map_err(|error| request_error("RandR events", error))?;
+    connection
+        .change_window_attributes(
+            root,
+            &xproto::ChangeWindowAttributesAux::new()
+                .event_mask(xproto::EventMask::PROPERTY_CHANGE),
+        )
+        .map_err(|error| request_error("root events", error))?
+        .check()
+        .map_err(|error| request_error("root events", error))
+}
+
+/// The connected outputs with a CRTC, in RandR order, at most [`MAX_OUTPUTS`].
+pub(crate) fn outputs(
+    connection: &impl x11rb::connection::Connection,
+    root: xproto::Window,
+) -> Result<Vec<RandrOutput>, X11Error> {
+    let stage = "RandR outputs";
+    let resources = connection
+        .randr_get_screen_resources_current(root)
+        .map_err(|error| request_error(stage, error))?
+        .reply()
+        .map_err(|error| request_error(stage, error))?;
+    let timestamp = resources.config_timestamp;
+    // Pipeline every output request, then every CRTC request: two round trips.
+    let infos = resources
+        .outputs
+        .iter()
+        .take(MAX_OUTPUTS)
+        .map(|output| connection.randr_get_output_info(*output, timestamp))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| request_error(stage, error))?
+        .into_iter()
+        .map(|cookie| cookie.reply())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| request_error(stage, error))?;
+    let active: Vec<_> = infos
+        .into_iter()
+        .filter(|info| info.connection == randr::Connection::CONNECTED && info.crtc != 0)
+        .collect();
+    let crtcs = active
+        .iter()
+        .map(|info| connection.randr_get_crtc_info(info.crtc, timestamp))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| request_error(stage, error))?
+        .into_iter()
+        .map(|cookie| cookie.reply())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| request_error(stage, error))?;
+    Ok(active
+        .into_iter()
+        .zip(crtcs)
+        .filter(|(_, crtc)| crtc.mode != 0 && crtc.width > 0 && crtc.height > 0)
+        .map(|(info, crtc)| {
+            let mode = resources.modes.iter().find(|mode| mode.id == crtc.mode);
+            RandrOutput {
+                name: String::from_utf8_lossy(&info.name).into_owned(),
+                geometry: CrtcGeometry {
+                    x: crtc.x,
+                    y: crtc.y,
+                    width: crtc.width,
+                    height: crtc.height,
+                },
+                mode_size: mode.map(|mode| (mode.width, mode.height)),
+                refresh_mhz: mode.and_then(|mode| {
+                    refresh_mhz(
+                        mode.dot_clock,
+                        mode.htotal,
+                        mode.vtotal,
+                        u32::from(mode.mode_flags),
+                    )
+                }),
+                transform: transform(u16::from(crtc.rotation)),
+            }
+        })
+        .collect())
+}
+
+/// The global scale in 1/120 units from `Xft.dpi` in `RESOURCE_MANAGER`;
+/// 120 when it is absent or unusable. X11 has no per-output scale.
+pub(crate) fn scale120(
+    connection: &impl x11rb::connection::Connection,
+    root: xproto::Window,
+) -> Result<u32, X11Error> {
+    let reply = connection
+        .get_property(
+            false,
+            root,
+            xproto::AtomEnum::RESOURCE_MANAGER,
+            xproto::AtomEnum::STRING,
+            0,
+            RESOURCE_MANAGER_LONGS,
+        )
+        .map_err(|error| request_error("RESOURCE_MANAGER", error))?
+        .reply()
+        .map_err(|error| request_error("RESOURCE_MANAGER", error))?;
+    Ok(xft_dpi(&reply.value).map_or(120, scale120_from_dpi))
+}
+
+/// How the X server refuses a client it has no room for.
+const NO_ROOM: &[u8] = b"Maximum number of clients reached";
+
+/// This process as a client of one X session, over one connection after
+/// another.
+pub(crate) struct SessionClient {
+    display: u16,
+    screen: usize,
+    /// The name and the data of the authorization the server has accepted.
+    accepted: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl SessionClient {
+    pub(crate) fn new(display: u16, screen: usize) -> Self {
+        Self {
+            display,
+            screen,
+            accepted: None,
+        }
+    }
+
+    /// The root window of the session's screen.
+    pub(crate) fn root(&self, connection: &RustConnection) -> xproto::Window {
+        // The introduction fails for a screen the server does not have.
+        connection.setup().roots[self.screen].root
+    }
+
+    /// Introduces this process to the server at the other end of `stream`: with
+    /// the authorization it has accepted before, else with that of the
+    /// environment. A display manager can reset its server instead of ending
+    /// it, and gives the next session an authorization of its own.
+    ///
+    /// # Errors
+    /// [`Lost::Replaced`] when the server does not accept any more what it has
+    /// accepted before, [`Lost::Refused`] when it did not accept this client in
+    /// the first place, [`Lost::Closed`] when it went away meanwhile.
+    pub(crate) fn connect(&mut self, stream: UnixStream) -> Result<RustConnection, Lost> {
+        let introduce = || {
+            let (stream, (family, address)) = DefaultStream::from_unix_stream(stream)?;
+            let authorization = self.accepted.clone().unwrap_or_else(|| {
+                // As x11rb itself: without a readable one, try without any.
+                let found = get_auth(family, &address, self.display);
+                found.ok().flatten().unwrap_or_default()
+            });
+            let (name, data) = authorization.clone();
+            RustConnection::connect_to_stream_with_auth_info(stream, self.screen, name, data)
+                .map(|connection| (connection, authorization))
+        };
+        match introduce() {
+            Ok((connection, authorization)) => {
+                self.accepted = Some(authorization);
+                Ok(connection)
+            }
+            Err(ConnectError::IoError(_)) => Err(Lost::Closed),
+            Err(ConnectError::SetupFailed(refusal)) if refusal.reason.starts_with(NO_ROOM) => {
+                Err(Lost::Refused)
+            }
+            Err(ConnectError::SetupFailed(_) | ConnectError::SetupAuthenticate(_))
+                if self.accepted.is_some() =>
+            {
+                Err(Lost::Replaced)
+            }
+            Err(_) => Err(Lost::Refused),
+        }
+    }
+}
+
+/// Hands every event of `connection` to `event` until `stop` becomes readable.
+/// Once the queue is empty, `drained` runs before the thread sleeps; it returns
+/// whether it asked the server something, which may have queued events.
+///
+/// # Errors
+/// How the connection was lost.
+pub(crate) fn follow_events(
+    connection: &RustConnection,
+    stop: &UnixStream,
+    mut event: impl FnMut(&Event),
+    mut drained: impl FnMut() -> Result<bool, X11Error>,
+) -> Result<(), Lost> {
+    // Whatever fails on a connection its server has closed failed for that.
+    let lost = || {
+        if crate::wayland_watch::hung_up(connection.stream()) {
+            Lost::Closed
+        } else {
+            Lost::Refused
+        }
+    };
+    loop {
+        while let Some(next) = connection.poll_for_event().map_err(|_| lost())? {
+            event(&next);
+        }
+        if drained().map_err(|_| lost())? {
+            continue;
+        }
+        connection.flush().map_err(|_| lost())?;
+        if !crate::desktop::x11::wait(stop, connection.stream()).map_err(|_| lost())? {
+            return Ok(());
+        }
+    }
 }
 
 /// Runs `connect` on its own thread and waits at most `timeout`: libxcb has no

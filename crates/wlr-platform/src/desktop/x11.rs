@@ -836,7 +836,7 @@ fn outputs(
 
 /// Waits until the connection is readable or `stop` is shut down; false
 /// only when stopped.
-pub(super) fn wait(stop: &UnixStream, connection: &impl AsFd) -> Result<bool, DesktopError> {
+pub(crate) fn wait(stop: &UnixStream, connection: &impl AsFd) -> Result<bool, DesktopError> {
     let mut fds = [
         PollFd::new(stop, PollFlags::IN),
         PollFd::new(connection, PollFlags::IN),

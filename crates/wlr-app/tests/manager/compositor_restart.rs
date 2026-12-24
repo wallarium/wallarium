@@ -354,7 +354,7 @@ fn a_command_without_a_display_ends_failed_and_starts_nothing() {
     let failed = failures(server);
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0].0, "A");
-    assert!(failed[0].1.contains("no Wayland display"), "{failed:?}");
+    assert!(failed[0].1.contains("nobody listens"), "{failed:?}");
     let shown = server.state.outputs["A"].last_failure.as_ref().unwrap();
     assert_eq!(shown.code, ProblemCode::LaunchFailed);
     assert_eq!(shown.message.as_deref(), Some(failed[0].1.as_str()));

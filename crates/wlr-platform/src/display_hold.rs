@@ -1,35 +1,20 @@
 //! The end of a desktop session: [`hold_display`] keeps one idle connection
-//! to the session's display and returns when that display is gone.
-//!
-//! In Wayland a closed connection is not the end by itself, see
-//! [`crate::wayland_session`]. An X server takes its session with it, so there
-//! the close is the end.
+//! to the session's display and returns when that display is gone for good
+//! ([`crate::display_session`]).
 //!
 //! Desktops that never start `graphical-session.target` (sway and other
 //! wlroots compositors, Cinnamon, XFCE, MATE) give systemd no sign of a
 //! logout; the display connection is one everywhere (decision
-//! `platform/session-ends-with-display`). Nothing is asked of the server:
-//! the caller sleeps in a blocking read, no polling.
+//! `platform/session-end-is-a-dead-socket`). Nothing is asked of the server:
+//! the caller sleeps in `poll`, without a timeout.
 
 /// Why the display could not be held to its end.
 #[derive(Debug, thiserror::Error)]
 pub enum DisplayHoldError {
-    /// The Wayland display could not be reached.
+    /// The display could not be reached at first.
     #[cfg(target_os = "linux")]
-    #[error("connecting to the Wayland display")]
-    WaylandConnect(#[from] std::io::Error),
-    /// The Wayland connection failed without being closed.
-    #[cfg(target_os = "linux")]
-    #[error("Wayland display connection failed")]
-    Wayland(#[source] wayland_client::DispatchError),
-    /// The X display could not be reached.
-    #[cfg(target_os = "linux")]
-    #[error("connecting to the X display")]
-    X11Connect(#[from] x11rb::errors::ConnectError),
-    /// The X connection failed without being closed.
-    #[cfg(target_os = "linux")]
-    #[error("X display connection failed")]
-    X11(#[source] x11rb::errors::ConnectionError),
+    #[error("no session to hold")]
+    Unreachable(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
     /// No display to hold on this OS (decision `platform/cfg-module-boundary`).
     #[error("no Wayland or X11 display on this OS")]
     Unsupported,
@@ -38,56 +23,44 @@ pub enum DisplayHoldError {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::DisplayHoldError;
-    use crate::{backend::Backend, wayland_session::WaylandSession};
+    use crate::display_session::{DisplayError, DisplaySession, Protocol, silent};
+    use crate::x11::{SessionClient, follow_events};
     use std::os::unix::net::UnixStream;
-    use wayland_client::Connection;
-    use x11rb::{errors::ConnectionError, rust_connection::RustConnection};
 
     /// Connects to the display of this session (Wayland or X11, chosen as
     /// for the wallpaper) and returns once that display is gone.
     ///
     /// # Errors
-    /// The display was unreachable at first or a connection failed in another
-    /// way than being closed: the session may still be alive.
+    /// The display was unreachable at first.
     pub fn hold_display() -> Result<(), DisplayHoldError> {
-        match Backend::from_env() {
-            Backend::X11 => hold_x11(&RustConnection::connect(None)?.0),
-            Backend::Wayland => hold_wayland(WaylandSession::from_env()?),
-        }
+        hold(DisplaySession::from_env())
     }
 
     /// Holds one connection after another until the session is over.
-    pub(super) fn hold_wayland(session: WaylandSession) -> Result<(), DisplayHoldError> {
-        // Nobody stops the hold.
-        let (_running, stop) = UnixStream::pair()?;
-        session.follow(&stop, wait_for_close)
-    }
-
-    /// Returns only with the error that ended the connection.
-    fn wait_for_close(connection: &Connection) -> Result<(), DisplayHoldError> {
-        struct Nothing;
-        // Only wl_display can send events here; a protocol error among them
-        // is reported by the dispatch.
-        let mut queue = connection.new_event_queue::<Nothing>();
-        loop {
-            queue
-                .blocking_dispatch(&mut Nothing)
-                .map_err(DisplayHoldError::Wayland)?;
-        }
-    }
-
-    pub(super) fn hold_x11(
-        connection: &impl x11rb::connection::Connection,
+    pub(super) fn hold(
+        session: Result<DisplaySession, DisplayError>,
     ) -> Result<(), DisplayHoldError> {
-        loop {
-            match connection.wait_for_event() {
-                // Nothing is selected; the server may still send events every
-                // client gets (MappingNotify). They carry no lifetime meaning.
-                Ok(_) => {}
-                Err(ConnectionError::IoError(_)) => return Ok(()),
-                Err(error) => return Err(DisplayHoldError::X11(error)),
+        let unreachable = |error| DisplayHoldError::Unreachable(error);
+        let session = session.map_err(|error| unreachable(error.into()))?;
+        // Nobody stops the hold.
+        let (_running, stop) = UnixStream::pair().map_err(|error| unreachable(error.into()))?;
+        match session.protocol() {
+            Protocol::Wayland => {
+                session.follow(&stop, |stream| silent(&stream, &stop, None).map(drop))
             }
-        }
+            // Only a client the server has accepted learns that it was reset
+            // for another session.
+            Protocol::X11 { display, screen } => {
+                let mut client = SessionClient::new(display, screen);
+                session.follow(&stop, |stream| {
+                    let connection = client.connect(stream)?;
+                    // Nothing is selected; the events every client gets
+                    // (MappingNotify) carry no lifetime meaning.
+                    follow_events(&connection, &stop, |_| {}, || Ok(false))
+                })
+            }
+        };
+        Ok(())
     }
 }
 

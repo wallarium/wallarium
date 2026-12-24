@@ -5,7 +5,7 @@
 //! timeout. The version-1 request respects idle inhibitors, so a video player
 //! that inhibits idle keeps the session active. When the compositor crashed and
 //! starts again on the same socket, the monitor connects and asks again
-//! (`crate::wayland_session`). The latest state is a bounded snapshot; dropping
+//! (`crate::display_session`). The latest state is a bounded snapshot; dropping
 //! the monitor stops and joins the thread.
 
 use std::time::Duration;
@@ -35,7 +35,7 @@ use wayland_client::{
 };
 
 #[cfg(target_os = "linux")]
-use crate::wayland_session::WaylandSession;
+use crate::display_session::{DisplayError, DisplaySession, Lost};
 
 /// Latest observation. `idle: None` means unknown (not connected, no global,
 /// connection lost): such a source sets no reason.
@@ -75,11 +75,11 @@ impl IdleMonitor {
     /// # Errors
     /// Only thread or wake-up creation; Wayland failures are reported in the snapshot.
     pub fn start(timeout: Duration, wake: Option<std::task::Waker>) -> std::io::Result<Self> {
-        Self::watch(WaylandSession::from_env, timeout, wake)
+        Self::watch(DisplaySession::wayland_from_env, timeout, wake)
     }
 
     fn watch(
-        session: impl FnOnce() -> io::Result<WaylandSession> + Send + 'static,
+        session: impl FnOnce() -> Result<DisplaySession, DisplayError> + Send + 'static,
         timeout: Duration,
         wake: Option<std::task::Waker>,
     ) -> io::Result<Self> {
@@ -110,21 +110,23 @@ impl IdleMonitor {
                     return;
                 };
                 // The snapshot already tells how the last connection ended.
-                let _ = session.follow(&stopped, |connection| {
-                    watch_connection(connection, &stopped, millis, |idle| {
+                session.follow(&stopped, |stream| {
+                    let connection = Connection::from_socket(stream).map_err(|_| Lost::Refused)?;
+                    let watched = watch_connection(&connection, &stopped, millis, |idle| {
                         publish(Some(idle), "connected");
-                    })
-                    .inspect_err(|error| {
-                        let missing = error.kind() == io::ErrorKind::Unsupported;
-                        publish(
-                            None,
-                            if missing {
-                                "unavailable"
-                            } else {
-                                "disconnected"
-                            },
-                        );
-                    })
+                    });
+                    match watched {
+                        Ok(()) => Ok(()),
+                        // This compositor has none to offer.
+                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                            publish(None, "unavailable");
+                            Ok(())
+                        }
+                        Err(_) => {
+                            publish(None, "disconnected");
+                            Err(crate::wayland_watch::lost(&connection))
+                        }
+                    }
                 });
             })?;
         Ok(Self {

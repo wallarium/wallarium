@@ -14,11 +14,13 @@ use std::{
     cell::Cell,
     io,
     ops::ControlFlow,
-    os::unix::net::UnixStream,
+    os::{fd::AsFd, unix::net::UnixStream},
     rc::Rc,
     time::{Duration, Instant},
 };
 use wayland_client::{Connection, EventQueue, backend::WaylandError};
+
+use crate::display_session::Lost;
 
 /// Whether `error` says that the compositor closed the connection. Its
 /// refusals are something else: a protocol error, or for an error of
@@ -36,16 +38,20 @@ pub(crate) fn closed(error: &WaylandError) -> bool {
     ))
 }
 
-/// Whether the compositor has closed its end by now. The kernel knows as soon
-/// as it happens, before anybody has read the connection. Never waits.
-pub(crate) fn hung_up(connection: &Connection) -> bool {
-    let backend = connection.backend();
-    let mut ends = [PollFd::from_borrowed_fd(
-        backend.poll_fd(),
-        PollFlags::empty(),
-    )];
+/// Whether the server has closed its end of `connection` by now. The kernel
+/// knows as soon as it happens, before anybody has read it. Never waits.
+pub(crate) fn hung_up(connection: &impl AsFd) -> bool {
+    let mut ends = [PollFd::new(connection, PollFlags::empty())];
     poll(&mut ends, Some(&Timespec::default())).is_ok()
         && ends[0].revents().contains(PollFlags::HUP)
+}
+
+/// How `connection`, on which something failed, was lost.
+pub(crate) fn lost(connection: &Connection) -> Lost {
+    match connection.backend().last_error() {
+        Some(error) if closed(&error) => Lost::Closed,
+        _ => Lost::Refused,
+    }
 }
 
 /// Sleeps for `duration`; false if `stop` became readable meanwhile.

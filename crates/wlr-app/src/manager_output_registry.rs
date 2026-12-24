@@ -6,7 +6,7 @@
 //! intent (the boot-independent directory), else in the boot Store, never in
 //! desired. Only `forget-output` removes an entry; the manager forgets
 //! nothing by itself. Whether a monitor is connected now is not saved: it
-//! is known only while a live source (the Wayland output watch) reports.
+//! is known only while a live source (the output watch) reports.
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -372,11 +372,14 @@ impl super::Server {
         Ok(())
     }
 
-    /// Starts the live output watch; without one (X11, no display, other
+    /// Starts the live output watch; without one (no display named, another
     /// OS) the registry learns from one-shot enumerations instead, the
     /// first one right now on its own thread.
     pub(crate) fn start_output_watch(&mut self) {
         let Err(error) = self.output_source.connect(&self.waker) else {
+            if self.output_source.session_over() {
+                eprintln!("manager: nobody listens on the display of this session");
+            }
             return;
         };
         eprintln!("manager: no output watch ({error}); outputs are learned from enumerations");
@@ -427,9 +430,14 @@ impl super::Server {
         if !self.output_source.session_over() || !self.rejections.waiting() {
             return;
         }
-        if let Err(error) = self.output_source.connect(&self.waker) {
+        let gone = match self.output_source.connect(&self.waker) {
+            Err(error) => Some(error.to_string()),
+            Ok(()) if self.output_source.session_over() => Some("nobody listens on it".to_owned()),
+            Ok(()) => None,
+        };
+        if let Some(gone) = gone {
             self.fail_waiting_transactions(&format!(
-                "the desktop session ended and no other display answers: {error}"
+                "the desktop session ended and no other display answers: {gone}"
             ));
             return;
         }
