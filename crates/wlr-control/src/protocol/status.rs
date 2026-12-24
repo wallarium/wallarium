@@ -60,6 +60,37 @@ pub struct ConfigStatus {
     /// Its mistakes; then an earlier text acts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<ConfigProblem>,
+    /// Present while the file gives no valid text, and an earlier one acts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_text: Option<EarlierText>,
+}
+
+/// An earlier text of the settings acts instead of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlierText {
+    /// What is wrong with the file.
+    pub because: EarlierTextCause,
+    /// When the text that acts was saved, in seconds since 1970 (UTC). Absent if
+    /// the service has none: then what it showed before stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_at: Option<u64>,
+    /// More about [`EarlierTextCause::Unreadable`] (English, free text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Why the settings file does not act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EarlierTextCause {
+    /// It has mistakes: [`ConfigStatus::problems`].
+    Mistakes,
+    /// It is empty: a save was cut short, or the disk is full.
+    Empty,
+    /// It was there and is gone.
+    Missing,
+    /// It cannot be read.
+    Unreadable,
 }
 
 /// How the settings file and the service agree.

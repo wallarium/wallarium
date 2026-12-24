@@ -227,7 +227,8 @@ fn an_empty_file_at_the_start_leaves_the_wallpapers() {
     story.start();
     let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
     assert!(story.shows("A", &first) && story.shows("B", &second));
-    assert!(matches!(story.state(), ConfigState::Failed { .. }));
+    let desk = story.world.fixture.server.settings.as_ref();
+    assert!(desk.unwrap().status().earlier_text.is_some());
 }
 
 /// The wallpaper of the file fails right after the start, with nothing to go back

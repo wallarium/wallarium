@@ -3439,7 +3439,6 @@ impl Server {
                 .require_group_capability()
                 .map_err(|error| refusal(ErrorCode::NotSupported, format!("{error:#}")))?;
         }
-        let current = self.desired_edit();
         if activation == Activation::Apply
             && settings_outputs.is_empty()
             && !self.changes_wallpaper_sound()
