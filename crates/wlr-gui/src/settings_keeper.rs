@@ -13,7 +13,8 @@ use std::{
 };
 
 use wlr_config::{
-    Change, Problem, ProblemKind, ReadError, Settings, SettingsFile, UpdateError, words,
+    Change, Problem, ProblemKind, ReadError, SectionKind, Settings, SettingsFile, UpdateError,
+    words,
 };
 use wlr_control::socket_watch::Waker;
 
@@ -115,6 +116,7 @@ impl Seen {
         let valid = text
             .as_ref()
             .ok()
+            .filter(|text| !text.is_empty())
             .and_then(|text| wlr_config::read(text).settings);
         let seen = Self::of(&file, text);
         Self {
@@ -155,6 +157,10 @@ pub fn read_library_prefs() -> anyhow::Result<Prefs> {
     };
     let seen = Seen::now(&path);
     let trouble = match seen.trouble.clone() {
+        // A cut save, or a full disk: the folders were in the text that is lost.
+        None | Some(Trouble::ReadOnly) if seen.exists && seen.settings.is_none() => {
+            Some(FileTrouble::empty(&path))
+        }
         None | Some(Trouble::ReadOnly) => None,
         Some(Trouble::Mistake { first, library, .. }) => {
             // Nothing is known of a text that is no TOML.
@@ -167,10 +173,11 @@ pub fn read_library_prefs() -> anyhow::Result<Prefs> {
                     more: 0,
                     library: None,
                 })
+                .and_then(|trouble| FileTrouble::of(None, Some(&trouble), &path))
         }
-        unreadable => unreadable,
+        unreadable => FileTrouble::of(None, unreadable.as_ref(), &path),
     };
-    if let Some(trouble) = FileTrouble::of(None, trouble.as_ref(), &path) {
+    if let Some(trouble) = trouble {
         anyhow::bail!("{}: {}", path.display(), trouble.reason());
     }
     Ok(prefs_of(&seen))
@@ -184,17 +191,17 @@ fn prefs_of(seen: &Seen) -> Prefs {
         .unwrap_or_default()
 }
 
-/// Whether the mistake is in the section that names the folders, or in its header.
+/// Whether the mistake may hide the folders: it is in their section, a key of that
+/// section stands elsewhere, or a section is called what nobody knows.
 fn hides_library(problem: &Problem) -> bool {
     const LIBRARY: &str = "library";
     let inside = |key: &str| key.split('.').next() == Some(LIBRARY);
     problem.key.as_deref().is_some_and(inside)
-        || matches!(
-            problem.kind,
-            ProblemKind::UnknownSection {
-                similar: Some(LIBRARY)
-            }
-        )
+        || match &problem.kind {
+            ProblemKind::BelongsTo { sections } => sections.contains(&SectionKind::Library),
+            ProblemKind::UnknownSection { similar } => similar.is_none_or(|name| name == LIBRARY),
+            _ => false,
+        }
 }
 
 /// What the keeper tells the application.
