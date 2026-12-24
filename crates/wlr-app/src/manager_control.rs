@@ -13,7 +13,7 @@
 //! * **Snapshot.** After every loop iteration the loop publishes a typed
 //!   [`Status`] ([`Publisher`]); subscribers get it as `status-changed`,
 //!   followed by the iteration's other events (`property-applied`).
-//! * **Properties.** `set-property`, `select-preset`, `reset-properties`,
+//! * **Previews.** `preview-properties`,
 //!   `revert-preview` and the preview coalescing live in
 //!   `manager_control_properties.rs`.
 
