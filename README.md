@@ -70,7 +70,7 @@ GNOME, or the Wallarium wallpaper type is chosen on Plasma, the wallpaper does n
 | **Arch, CachyOS, EndeavourOS, Manjaro** | [One command](#quick-start) | Checked on Arch |
 | Others with glibc 2.39 or newer and systemd | [One command](#quick-start), installs into the home directory | Not tested |
 
-**Graphics:** NVIDIA (the developer's daily machine) and Intel (Arc: 70 of 73 Workshop scenes drew, hardware
+**Graphics:** NVIDIA (the developer's daily machine) and Intel (Arc: 71 of 73 Workshop scenes drew, hardware
 video decoding works) are checked on real hardware. AMD should work through Mesa and has not been tested.
 
 If you run Wallarium on something marked "virtual machine" or "not tested",
@@ -159,7 +159,7 @@ The picker marks application wallpapers and presets without their base wallpaper
 When the engine finds an unsupported feature while checking a scene, the picker marks it the same
 way, shows why and disables **Apply**. If you press **Apply** before the check finishes and the
 engine refuses the scene, the previous wallpaper stays in place and the picker shows the reason.
-In the latest check of the developer's own library, 68 of 70 scenes loaded and drew. See
+In the latest check of the developer's own library, 71 of 73 scenes loaded and drew. See
 [supported features](docs/user/features.md) and [compatibility](docs/user/compatibility.md).
 
 Desktops, distributions and graphics cards: [Supported systems](#supported-systems).
@@ -168,7 +168,7 @@ Desktops, distributions and graphics cards: [Supported systems](#supported-syste
 
 ![The same five wallpapers in three players](docs/images/comparison.jpg)
 
-Measured on 2026-12-23 against the newest [Waywallen](https://github.com/waywallen/waywallen) (0.7.2, Wallpaper
+Measured on 2026-12-23 with Wallarium 0.1.0 against the newest [Waywallen](https://github.com/waywallen/waywallen) (0.7.2, Wallpaper
 Engine plugin 0.4.3) and [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (git a0ddce5):
 two scenes, one 4K video and two web pages, limited to 60 fps, on an RTX 4070 SUPER with a 180 Hz monitor. The
 other two were measured in the morning, the final Wallarium build in the evening.
@@ -226,6 +226,10 @@ All numbers and the method: [docs/user/benchmarks.md](docs/user/benchmarks.md).
   tray or service of its own.
 - **[Waywallen](https://github.com/waywallen/waywallen)** is a wallpaper manager with its own window and sources beyond Steam;
   Wallpaper Engine support is a plugin.
+  Two differences we came across in version 0.7.2: the sparks along the sword in
+  [this scene](https://steamcommunity.com/sharedfiles/filedetails/?id=946001349) do not appear (nor do they in
+  linux-wallpaperengine); and in niri, with the `place-within-backdrop` rule that keeps the wallpaper visible in the
+  overview, the wallpaper does not get the mouse. Wallarium draws the sparks and gets the mouse with that rule too.
 - **Wallarium** starts sooner than Waywallen and takes less memory than both, and comes with a picker, a tray, a service that
   restores your wallpapers, and power policies.
 
@@ -235,8 +239,8 @@ All numbers and the method: [docs/user/benchmarks.md](docs/user/benchmarks.md).
   Identical web wallpapers on several monitors share one browser, so on monitors of the same size
   and scale the cursor and hover effects over one monitor also appear on the other; switching the
   shared process off gives each monitor its own browser at the cost of more CPU and memory.
-- **Not every scene works.** Some particle operators, shader features, 3D-tilted layers, 3D models
-  and video textures inside scenes are still missing.
+- **Not every scene works.** Some particle operators and shader features, 3D-tilted layers and 3D models
+  are still missing; a video inside a scene plays without its sound.
   If the engine detects an unsupported feature during the scene load check, the picker marks the
   scene as **Not supported** and shows the reason before you apply it; a scene with puppet physics
   is marked **Partially supported** and names what is not played. See
