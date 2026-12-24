@@ -31,7 +31,6 @@
 //! internal key of the runtime: each member settles its own output's debt.
 use super::doubt::Holder;
 use super::*;
-use crate::manager_runtime::attempt::StopKind;
 use crate::manager_runtime::group_edit::Desired;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
@@ -1424,10 +1423,8 @@ impl Server {
             let Some(attempts) = self.attempts_of(name) else {
                 continue;
             };
-            let kind = StopKind::of_refusal(code);
-            let problem = crate::manager::problem(protocol::ProblemCode::ActivationFailed, reason);
             let refused = attempts.number();
-            attempts.go_back(of, kind, problem);
+            attempts.go_back(of);
             if fallback.stopped.is_some() {
                 self.recovery.supersede_try(name, refused);
             }

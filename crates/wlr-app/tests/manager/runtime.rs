@@ -9825,7 +9825,6 @@ fn second_destructive_failure_after_automatic_retry_requires_recovery() {
                 "{lines:?}"
             );
         } else {
-            let due = now + Duration::from_secs(1);
             assert!(
                 server.launch_owed_for(OUTPUT),
                 "confirmed destructive failure should allow one automatic retry"

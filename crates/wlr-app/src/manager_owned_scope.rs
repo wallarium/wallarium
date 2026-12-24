@@ -15,8 +15,6 @@ pub(super) use parked::{EvictReason, PARK_LIMIT, ParkedReport};
 pub(super) use spare::LaunchSource;
 
 // Restart policy (decision `groups/unified-restart-backoff-policy`).
-#[cfg(test)]
-use crate::restart_policy::MAX_RETRY_DELAY;
 use crate::restart_policy::{RETRY_DELAY, STABLE_RUN};
 const FORCE_DELAY: Duration = Duration::from_secs(2);
 const MAX_LIVE_GENERATIONS: usize = 96;
@@ -1307,7 +1305,6 @@ impl Server {
                 self.process_failed(name, number, end.clone(), now);
             }
         }
-        if failed && let Some(id) = group_id(&proof.output) {}
     }
     /// Retires a proven-extinct candidate or superseded generation
     /// (decision `shared/group-candidate-generation-scope`): its receipt is

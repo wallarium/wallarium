@@ -2945,18 +2945,17 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     // The lock is held, so a socket here is what a manager left that has ended.
     // At once: to `quiesce` a socket nobody listens on is a service that leaves.
     let path = directory.join("manager.sock");
-    let stale = match fs::symlink_metadata(&path) {
+    match fs::symlink_metadata(&path) {
         Ok(info) => {
             ensure!(
                 info.file_type().is_socket() && info.uid() == rustix::process::geteuid().as_raw(),
                 "manager endpoint is not an owned socket"
             );
             fs::remove_file(&path)?;
-            true
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
-    };
+    }
     store.prepare_boot_store()?;
     // A new boot starts with an empty boot Store: seed it from the saved
     // intent before the service epoch binds to it, so it is restored like a

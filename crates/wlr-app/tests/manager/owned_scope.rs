@@ -885,7 +885,7 @@ fn a_crash_at_the_restart_limit_requires_recovery_for_the_limit() {
 #[test]
 fn web_browser_force_kill_waits_for_reap_and_release_waits_for_empty_scope() {
     let mut fixture = Fixture::new();
-    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let (_, ticket, _peer) = showing_web(&mut fixture, true);
     let scope = fixture.root.join(format!("web-{}", ticket.request));
     let events = scope.join("cgroup.events");
     let kill = scope.join("cgroup.kill");
@@ -1104,7 +1104,7 @@ fn web_browser_scope_create_error_withdraws_capability() {
 #[test]
 fn web_browser_scope_is_proven_only_by_its_removal() {
     let mut fixture = Fixture::new();
-    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let (_, ticket, _peer) = showing_web(&mut fixture, true);
     let scope = fixture.root.join(format!("web-{}", ticket.request));
     let late = scope.join("wlr-web-0123456789abcdef0123456789abcdef.scope");
     fs::create_dir(&late).unwrap();
@@ -1202,7 +1202,7 @@ fn deferred_apply_after_compositor_loss_is_launched() {
     server.poll_owned_recovery().unwrap();
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(server.candidates.contains_key("A"));
-    assert!(!server.fails_in_a_row("A"));
+    assert!(server.attempts["A"].failures().0 == 0);
 }
 
 /// During quiesce an orphaned browser of a reaped worker root is killed at

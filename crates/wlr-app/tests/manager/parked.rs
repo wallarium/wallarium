@@ -258,7 +258,14 @@ fn a_change_parks_the_previous_process() {
         format!("worker-{}", old_ticket.request)
     );
     assert!(recovery.parked_deadline().is_some(), "the window is open");
-    assert!(!fixture.server.fails_in_a_row("A"), "parking is no failure");
+    assert!(
+        fixture
+            .server
+            .attempts
+            .get("A")
+            .is_none_or(|attempts| attempts.failures().0 == 0),
+        "parking is no failure"
+    );
     assert!(!exited(&recovery.parked.parked[0].root), "still alive");
 }
 
@@ -735,7 +742,13 @@ fn a_parked_process_that_dies_leaves_without_an_episode() {
         recovery.parked.parked.is_empty() && settled(recovery)
     });
     let recovery = &fixture.server.recovery;
-    assert!(!fixture.server.fails_in_a_row("A"));
+    assert!(
+        fixture
+            .server
+            .attempts
+            .get("A")
+            .is_none_or(|attempts| attempts.failures().0 == 0)
+    );
     assert!(!recovery.shutdown_unclean());
     assert!(recovery.generations.is_empty());
 }

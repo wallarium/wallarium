@@ -5444,7 +5444,7 @@ fn the_receipt_of_a_shared_process_names_what_the_device_did() {
             let expected = if failure == 1 {
                 RestartState::Waiting
             } else {
-                second.clone()
+                second
             };
             let named = if expected == RestartState::Blocked {
                 ProblemCode::GpuLost

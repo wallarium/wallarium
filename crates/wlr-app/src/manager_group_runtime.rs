@@ -4819,7 +4819,6 @@ impl Server {
                 member.frame_stats = None;
                 let output = member.expected.address.output.clone();
                 self.release_member_binding(preparing_candidate, &member.expected.address)?;
-                if !preparing_candidate && self.separating.contains(&group.specification.id) {}
                 group
                     .worker
                     .trace_handoff(&format!("member-unbound-cancelled:{output}"));
@@ -5410,7 +5409,6 @@ impl Server {
                 member.applied_interval = None;
                 member.frame_stats = None;
                 self.release_member_binding(preparing_candidate, address)?;
-                if !preparing_candidate && self.separating.contains(&group.specification.id) {}
             }
             MemberEvent::MemberFailed(reason) => {
                 member.deadline = None;
@@ -5427,7 +5425,6 @@ impl Server {
                     member.expected.withdrawal = None;
                     member.doubt = None;
                     self.release_member_binding(preparing_candidate, address)?;
-                    if !preparing_candidate && self.separating.contains(&group.specification.id) {}
                     return Ok(());
                 }
                 member.stage = MemberStage::Failed;
