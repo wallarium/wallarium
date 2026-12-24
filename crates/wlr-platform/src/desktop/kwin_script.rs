@@ -3,7 +3,8 @@
 //!
 //! The text of every script is [`PEER`] (how it talks to this process) and
 //! its own part, with the connection's unique bus name and the plugin name
-//! filled in. A script whose deliveries stop being answered unloads itself.
+//! filled in. A script unloads itself when that bus name is gone; a manager that
+//! does not answer for a while keeps its scripts.
 use std::{
     fs,
     io::Write,
@@ -209,3 +210,7 @@ pub(crate) fn write_script(
     file.write_all(text.as_bytes())?;
     Ok(path)
 }
+
+#[cfg(test)]
+#[path = "kwin_script_tests.rs"]
+mod tests;

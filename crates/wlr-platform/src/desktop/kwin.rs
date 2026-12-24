@@ -13,7 +13,7 @@
 //! this adapter writes the script with the connection's unique name into the
 //! private runtime directory, `loadScript`s it under a plugin name derived
 //! from that name and `start`s it. A stopped monitor unloads the script, and
-//! a script whose snapshots stop being answered unloads itself.
+//! a script whose monitor is no longer on the bus unloads itself.
 use std::{os::unix::net::UnixStream, path::Path};
 
 use super::DesktopError;
