@@ -19,6 +19,11 @@ thiserror.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
+# The language from the OS settings (`locale`); other systems read the locale
+# variables themselves.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sys-locale.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

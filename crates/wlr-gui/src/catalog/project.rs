@@ -138,7 +138,7 @@ pub enum ProjectError {
 /// Reads and parses `dir/project.json` with the size limit.
 ///
 /// A FIFO, socket or device in place of the file is refused without blocking
-/// ([`crate::untrusted_file`]).
+/// ([`wlr_host_env::untrusted_file`]).
 ///
 /// # Errors
 ///
@@ -150,7 +150,7 @@ pub fn read_project(dir: &Path) -> Result<ProjectMeta, ProjectError> {
         path: path.clone(),
         source,
     };
-    let file = crate::untrusted_file::open_regular(&path).map_err(read_error)?;
+    let file = wlr_host_env::untrusted_file::open_regular(&path).map_err(read_error)?;
     let mut bytes = Vec::new();
     file.take(MAX_PROJECT_JSON_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -394,14 +394,19 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn fifo_project_json_is_refused_without_blocking() {
-        use crate::untrusted_file::tests::{mkfifo, returns_in_time};
         let dir = TempDir::new();
-        mkfifo(&dir.path().join("project.json"));
-        let path = dir.path().to_owned();
-        let result = returns_in_time(move || read_project(&path).map(drop));
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            dir.path().join("project.json"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .expect("mkfifo");
+        let result = read_project(dir.path()).map(drop);
         assert!(matches!(result, Err(ProjectError::Read { .. })));
     }
 

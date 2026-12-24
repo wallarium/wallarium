@@ -12,6 +12,8 @@
 //! - [`boot`]: the kernel boot ID (Linux; Unsupported elsewhere).
 //! - [`user_dirs`]: per-user cache and config directories by the rules of each
 //!   OS, and a private directory below such a base, opened without symlinks (Unix).
+//! - [`locale`]: the language of the system's messages.
+//! - [`untrusted_file`]: a regular file opened without waiting on a FIFO or device.
 //! - [`scene_cache`]: the disk cache of scene-load results, owned by the
 //!   display process (Unix; Unsupported elsewhere).
 //!
@@ -39,10 +41,12 @@ mod executable;
 mod install;
 #[cfg(target_os = "linux")]
 mod kernel_file;
+pub mod locale;
 pub mod memory;
 pub mod scene_cache;
 mod service_start;
 pub mod timezone;
+pub mod untrusted_file;
 pub mod user_dirs;
 
 use std::path::PathBuf;

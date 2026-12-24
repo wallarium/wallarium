@@ -1,5 +1,5 @@
-//! Opening files from untrusted folders (Workshop, user libraries) so that a
-//! FIFO, socket or device in place of a file cannot block the reader
+//! Opening files other programs and people put in place (Workshop, user
+//! libraries, the settings file) so that a FIFO, socket or device in place of a file cannot block the reader
 //! (decision `gui/untrusted-files-open-nonblocking`).
 //!
 //! On Unix the file is opened with `O_NONBLOCK` (opening a FIFO for reading
@@ -53,51 +53,34 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-#[cfg(all(test, unix))]
-pub(crate) mod tests {
-    use std::{io::Read, path::Path, sync::mpsc, time::Duration};
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::Read;
 
     use super::*;
-    use crate::test_support::TempDir;
 
-    /// Makes a FIFO at `path`.
-    pub(crate) fn mkfifo(path: &Path) {
+    #[test]
+    fn a_fifo_and_a_directory_are_refused_without_blocking() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fifo = dir.path().join("project.json");
         rustix::fs::mknodat(
             rustix::fs::CWD,
-            path,
+            &fifo,
             rustix::fs::FileType::Fifo,
             rustix::fs::Mode::from_raw_mode(0o600),
             0,
         )
         .expect("mkfifo");
-    }
-
-    /// Runs `read` on a thread and fails if it does not return within 5 s
-    /// (a blocked `open` of a FIFO never returns).
-    pub(crate) fn returns_in_time<T: Send + 'static>(
-        read: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(read());
-        });
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("the read blocked on a FIFO")
-    }
-
-    #[test]
-    fn a_fifo_is_refused_without_blocking() {
-        let dir = TempDir::new();
-        let path = dir.path().join("project.json");
-        mkfifo(&path);
-        let result = returns_in_time(move || open_regular(&path).map(drop));
-        let error = result.expect_err("a FIFO is not a regular file");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        // Would block forever if opened without O_NONBLOCK.
+        for path in [&fifo, dir.path()] as [&Path; 2] {
+            let error = open_regular(path).expect_err("not a regular file");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]
     fn a_regular_file_reads_normally() {
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("a.json");
         std::fs::write(&path, b"{}").expect("write");
         let mut text = String::new();
@@ -106,6 +89,5 @@ pub(crate) mod tests {
             .read_to_string(&mut text)
             .expect("read");
         assert_eq!(text, "{}");
-        assert!(open_regular(dir.path()).is_err(), "a directory");
     }
 }
