@@ -487,16 +487,7 @@ impl WebView {
     }
 }
 
-/// Whether `view` can be shown: the browser confirmed its activity after a
-/// resume, and its canvas or staged paint shows the current publication.
-fn activation_readiness(playback: &WebPlayback, view: &WebView) -> Result<bool, RenderError> {
-    Ok(playback
-        .desktop_presentation_allowed(&view.page)
-        .map_err(input)?
-        && showable(playback, view)? != Showable::No)
-}
-
-/// Where `view` has a paint to show now.
+/// Where `view` has a paint to show now. A paused browser changes nothing about it.
 fn showable(playback: &WebPlayback, view: &WebView) -> Result<Showable, RenderError> {
     let page = &view.page;
     Ok(match &view.admission {
@@ -791,7 +782,7 @@ impl WebProducer {
             std::array::from_fn(|slot| self.table.canvas(slot));
         let mut ready = CanvasSet::default();
         for view in &self.views {
-            if activation_readiness(&self.playback, view)? {
+            if showable(&self.playback, view)? != Showable::No {
                 ready.insert(view.canvas)?;
             }
         }
@@ -876,14 +867,13 @@ impl WebProducer {
         Ok(())
     }
 
-    /// Ready to present `canvas`: the browser confirmed its activity after a
-    /// resume, and the canvas or its view's staged paint shows the current
+    /// Ready to present `canvas`: it or its view's staged paint shows the current
     /// publication.
     pub(super) fn prepared_for_activation(&self, canvas: CanvasId) -> bool {
         // An unknown page is not ready. It cannot first appear here: the same
         // pass already ran `update`, where it failed the source.
         self.view(canvas)
-            .is_some_and(|view| activation_readiness(&self.playback, view).unwrap_or(false))
+            .is_some_and(|view| showable(&self.playback, view).is_ok_and(|at| at != Showable::No))
     }
 
     /// Uploads the staged paint of `canvas`'s view, if any, and returns the
@@ -1104,10 +1094,28 @@ impl WebProducer {
 
     /// Pauses or resumes the browser. Every view keeps its last paint: a
     /// surface that comes back before the browser saw the pause gets no new
-    /// one from a page that does not change.
-    pub(super) fn set_desktop_paused(&mut self, paused: bool) {
+    /// one from a page that does not change. A paused browser gets its staged
+    /// paints back, so the only one a view can show goes into the canvas first:
+    /// an output that waits for the manager's word shows it at once.
+    ///
+    /// # Errors
+    /// The paint cannot be uploaded.
+    pub(super) fn set_desktop_paused(&mut self, paused: bool) -> Result<(), RenderError> {
         if self.desktop_paused == paused {
-            return;
+            return Ok(());
+        }
+        if paused {
+            let gpu = Arc::clone(&self.gpu);
+            for index in 0..self.views.len() {
+                if showable(&self.playback, &self.views[index])? == Showable::Staged
+                    && let Some(paint) = self
+                        .playback
+                        .take_frame(&self.views[index].page)
+                        .map_err(input)?
+                {
+                    self.upload(&gpu, index, paint)?;
+                }
+            }
         }
         self.playback.set_desktop_paused(paused);
         if !paused {
@@ -1116,6 +1124,7 @@ impl WebProducer {
             }
         }
         self.desktop_paused = paused;
+        Ok(())
     }
 
     /// Lets the browser paint as often as the fastest output shows frames. While

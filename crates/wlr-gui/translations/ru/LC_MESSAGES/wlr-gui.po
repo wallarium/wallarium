@@ -1825,6 +1825,18 @@ msgstr "Уберите обои или сначала отключите мон�
 msgid "The wallpaper process ended unexpectedly."
 msgstr "Процесс обоев неожиданно завершился."
 
+msgid "The graphics card was reset twice while this wallpaper was running. It is stopped so that it does not disturb the desktop. The cause may be another wallpaper, a game or the driver."
+msgstr "Видеокарта дважды сбрасывалась, пока шли эти обои. Они остановлены, чтобы не мешать рабочему столу. Причина может быть в других обоях, в игре или в драйвере."
+
+msgid "Press “Start” to try again, or choose another wallpaper."
+msgstr "Нажмите «Запустить», чтобы попробовать ещё раз, или выберите другие обои."
+
+msgid "There was not enough video memory."
+msgstr "Не хватило видеопамяти."
+
+msgid "Close a game or another heavy program, or choose a lighter wallpaper."
+msgstr "Закройте игру или тяжёлую программу либо выберите обои полегче."
+
 msgid "The wallpaper was stopped because its browser reached its memory limit."
 msgstr "Обои остановлены, потому что их браузер достиг лимита памяти."
 

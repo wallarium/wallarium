@@ -702,6 +702,19 @@ mod views {
         }))
     }
 
+    /// A project whose page paints all the time.
+    pub(super) fn animated_project() -> tempfile::TempDir {
+        let project = tempfile::tempdir().expect("project directory");
+        std::fs::write(
+            project.path().join("static.html"),
+            "<!doctype html><style>body{margin:0}</style><script>let n=0;(function f(){\
+             document.documentElement.style.background=`rgb(${n++%256},79,157)`;\
+             requestAnimationFrame(f)})()</script>",
+        )
+        .expect("page");
+        project
+    }
+
     /// A running Web source with a participant for each surface of `sizes`.
     pub(super) fn web_source(
         gpu: &Arc<Gpu>,
@@ -992,15 +1005,7 @@ fn web_views_follow_output_viewports_in_one_browser() {
 #[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a Vulkan adapter"]
 fn an_animated_page_keeps_its_first_paint_until_it_is_drawn() {
     use views::*;
-    let project = std::env::temp_dir().join(format!("wlr-first-paint-{}", std::process::id()));
-    std::fs::create_dir_all(&project).expect("project directory");
-    std::fs::write(
-        project.join("static.html"),
-        "<!doctype html><style>body{margin:0}</style><script>let n=0;(function f(){\
-         document.documentElement.style.background=`rgb(${n++%256},79,157)`;\
-         requestAnimationFrame(f)})()</script>",
-    )
-    .expect("page");
+    let project = animated_project();
     let stop = StopToken::default();
     let audio = crate::audio::AudioOptions {
         volume: 0,
@@ -1008,7 +1013,7 @@ fn an_animated_page_keeps_its_first_paint_until_it_is_drawn() {
     };
     let size = surface([1920, 1080], 120);
     let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan adapter"));
-    let source = web_source(&gpu, web_start(&project, &audio, &stop), &[size]);
+    let source = web_source(&gpu, web_start(project.path(), &audio, &stop), &[size]);
     until(&source, "the first paint", |core| core.ready(0));
     let mut away = 0;
     for _ in 0..400 {
@@ -1024,7 +1029,68 @@ fn an_animated_page_keeps_its_first_paint_until_it_is_drawn() {
     let [_, green, blue] = centre(&gpu, &shown);
     assert!(near([0, green, blue], [0, 79, 157]));
     source.leave(0).expect("the source retires");
-    std::fs::remove_dir_all(project).expect("remove the project");
+}
+
+/// A group whose outputs are ready waits for the manager with its source paused. The page
+/// rests meanwhile and is not started again, and every output shows the picture it was
+/// ready with as soon as it may, before the page has woken up.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a Vulkan adapter"]
+fn outputs_ready_to_show_keep_their_picture_while_they_wait() {
+    use views::*;
+    let project = animated_project();
+    let stop = StopToken::default();
+    let audio = crate::audio::AudioOptions {
+        volume: 0,
+        ..Default::default()
+    };
+    let sizes = [surface([1920, 1080], 120), surface([1280, 720], 180)];
+    let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan adapter"));
+    let source = web_source(&gpu, web_start(project.path(), &audio, &stop), &sizes);
+    let mut core = source.lock();
+    let show = |core: &mut SourceCore, shown: bool| {
+        for slot in 0..sizes.len() {
+            let member = core.slot(slot);
+            member.attached = shown;
+            member.active = shown;
+            member.bootstrap_candidate = true;
+        }
+    };
+    // Nobody shows the source yet, both outputs are about to.
+    show(&mut core, false);
+    let turn = |core: &mut SourceCore| {
+        let now = Instant::now();
+        core.service(now, None, 0).expect("service");
+        core.sync_pause(now).expect("pause");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let deadline = Instant::now() + WAIT;
+    while !core.paused() {
+        assert!(Instant::now() < deadline, "both pictures end the wait");
+        turn(&mut core);
+    }
+    let mut lost = 0;
+    for _ in 0..500 {
+        turn(&mut core);
+        lost += u32::from(!(core.paused() && core.ready(0) && core.ready(1)));
+    }
+    assert_eq!(lost, 0, "turns without the pictures or the rest, of 500");
+    show(&mut core, true);
+    core.sync_pause(Instant::now()).expect("resume");
+    for (slot, size) in sizes.into_iter().enumerate() {
+        let shown = output(&gpu, size);
+        assert!(
+            compose(&mut core, &gpu, slot, &shown).is_some(),
+            "output {slot} shows at once"
+        );
+        let [_, green, blue] = centre(&gpu, &shown);
+        assert!(near([0, green, blue], [0, 79, 157]));
+    }
+    drop(core);
+    for slot in 0..sizes.len() {
+        source.leave(slot).expect("an output leaves");
+    }
 }
 
 /// A surface that goes and comes back shows the page's last paint, also when

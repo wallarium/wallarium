@@ -253,10 +253,7 @@ impl GroupProducer {
                 producer.set_desktop_paused(paused);
                 Ok(())
             }
-            Self::Web(producer) => {
-                producer.set_desktop_paused(paused);
-                Ok(())
-            }
+            Self::Web(producer) => producer.set_desktop_paused(paused),
         }
     }
 

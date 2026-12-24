@@ -983,6 +983,11 @@ impl Drop for WakeOnWireExit<'_> {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum WorkerFailureCause {
     CompositorLost,
+    /// The graphics device was lost: usually the driver reset it. It wins over a
+    /// lost compositor, which such a reset often takes down as well.
+    GpuLost,
+    /// Video memory ran out and the device could not go on.
+    GpuOutOfMemory,
 }
 
 impl WorkerFailureCause {
@@ -1089,6 +1094,8 @@ struct WorkerState {
     /// Why the control thread takes no more commands: the first one refused.
     refused_command: std::sync::OnceLock<String>,
     exhausted: std::sync::OnceLock<ResourceLimit>,
+    /// How the process's graphics device ended, if it did before the run.
+    device_end: std::sync::OnceLock<wlr_render::DeviceEnd>,
     /// The source's preparation was cut short: its failure is no verdict
     /// about the wallpaper.
     preparation_interrupted: AtomicBool,
@@ -1755,6 +1762,7 @@ impl WorkerControl {
             finished: AtomicBool::new(false),
             refused_command: std::sync::OnceLock::new(),
             exhausted: std::sync::OnceLock::new(),
+            device_end: std::sync::OnceLock::new(),
             preparation_interrupted: AtomicBool::new(false),
             owned_work_started: AtomicBool::new(false),
             containment: std::sync::OnceLock::new(),
@@ -2357,6 +2365,25 @@ impl WorkerControl {
         let _ = self.0.exhausted.set(limit);
     }
 
+    /// Records how the graphics device ended: it explains the run's failure,
+    /// whichever error came out of it first.
+    pub(crate) fn device_ended(&self, end: wlr_render::DeviceEnd) {
+        let _ = self.0.device_end.set(end);
+    }
+
+    /// Why the run failed, for the manager. A lost card outranks a lost
+    /// compositor, which its reset often takes down; spent memory does not.
+    fn failure_cause(&self, error: &anyhow::Error) -> Option<WorkerFailureCause> {
+        use wlr_render::DeviceEnd;
+        let device = self.0.device_end.get();
+        if device == Some(&DeviceEnd::Lost) {
+            return Some(WorkerFailureCause::GpuLost);
+        }
+        WorkerFailureCause::from_error(error).or_else(|| {
+            (device == Some(&DeviceEnd::OutOfMemory)).then_some(WorkerFailureCause::GpuOutOfMemory)
+        })
+    }
+
     pub(crate) fn preparation_interrupted(&self) {
         self.0
             .preparation_interrupted
@@ -2402,7 +2429,7 @@ impl WorkerControl {
         if let Some(cause) = result
             .as_ref()
             .err()
-            .and_then(WorkerFailureCause::from_error)
+            .and_then(|error| self.failure_cause(error))
         {
             receipt["cause"] = json!(cause);
         }

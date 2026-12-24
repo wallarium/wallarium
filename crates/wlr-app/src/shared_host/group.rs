@@ -250,9 +250,12 @@ impl<'start> Group<'start> {
                 error.get_or_insert(failure);
             }
             if let Some(error) = &error {
-                if WorkerFailureCause::from_error(error).is_some() {
-                    // A connection loss ends the group. Report it once, on the
-                    // root's receipt, after all participants and the source retire.
+                if WorkerFailureCause::from_error(error).is_some()
+                    || self.adapter.device_end().is_some()
+                {
+                    // The end of the connection or of the one device ends the
+                    // group. Report it once, on the root's receipt, after all
+                    // participants and the source retire.
                     for stop in &self.stops {
                         stop.stop();
                     }
@@ -773,6 +776,13 @@ pub(super) fn run(
         }
         Err(outputs_error(failures, group.several))
     });
+    // Whatever error came first, the end of the device explains it.
+    if result.is_err()
+        && let Some(end) = group.adapter.device_end()
+        && let Some(control) = &group.source_control
+    {
+        control.device_ended(end);
+    }
     if let Some(summary) = summary.filter(|_| !independent) {
         summary.emit(result.is_err());
     }
