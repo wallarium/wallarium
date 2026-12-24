@@ -10,6 +10,7 @@ import { ServiceSection } from "service.slint";
 import { LibraryText, Onboarding, WizardButton } from "onboarding.slint";
 import { AppearanceSection } from "a11y.slint";
 import { FocusTarget } from "focus.slint";
+import { SettingsFileTrouble } from "settings_file.slint";
 import { Refused, RefusedNote } from "refused.slint";
 
 component Card inherits Rectangle {
@@ -142,15 +143,7 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
 
-                if !root.file-editable: Callout {
-                    tone: Backend.settings-trouble == 1 ? 0 : 2;
-                    title: Backend.settings-trouble == 1 ? @tr("The settings file is read-only")
-                        : Backend.settings-trouble == 2 ? @tr("There is a mistake in the settings file")
-                        : @tr("The settings file cannot be read");
-                    text: Backend.settings-trouble == 1 ? @tr("Language, appearance and library are changed in the file itself: {}", Backend.settings-file)
-                        : Backend.settings-trouble == 2 ? @tr("Line {} of {}. Until it is corrected, language, appearance and library cannot be changed here. “wallarium config check” explains every mistake.", Backend.settings-mistake-line, Backend.settings-file)
-                        : Backend.settings-file + ": " + Backend.settings-unreadable;
-                }
+                if !root.file-editable: SettingsFileTrouble { }
 
                 Card {
                     // Both names, so the switch is found in a language one cannot read.

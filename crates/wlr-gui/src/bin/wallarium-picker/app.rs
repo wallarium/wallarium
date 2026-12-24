@@ -2181,18 +2181,16 @@ impl App {
             return;
         }
         // What the user has not applied yet stays; the other fields follow.
-        let kept = self
-            .edited_settings()
-            .filter(|_| same_form && has && dirty)
-            .map(|edited| {
-                let changed = self.form.changed_fields(&edited, &self.still_mixed());
-                (edited, changed)
-            });
-        match current_name {
-            Some(_) => self.form.fill(self.status.as_ref(), &checked),
-            None => self.form.clear(),
-        }
-        self.fill_fields(reset_mixed_slots, kept.as_ref());
+        let edited = self.edited_settings().filter(|_| same_form && dirty);
+        let still_mixed = self.still_mixed();
+        let edit = edited.as_ref().map(|edited| (edited, &still_mixed));
+        let outputs = if current_name.is_some() {
+            &checked[..]
+        } else {
+            &[]
+        };
+        let shown = self.form.follow(self.status.as_ref(), outputs, edit);
+        self.fill_fields(reset_mixed_slots, &shown);
     }
 
     fn refresh_pointer_available(&mut self) {
@@ -2241,27 +2239,14 @@ impl App {
         }
     }
 
-    /// Sets the edit fields to what the form was filled with, but for the
-    /// fields of `kept`, which the user has changed and not applied.
-    fn fill_fields(
-        &mut self,
-        reset_mixed_slots: bool,
-        kept: Option<&(Settings, BTreeSet<wlr_gui::multi_edit::Field>)>,
-    ) {
+    /// Sets the edit fields to what the form shows.
+    fn fill_fields(&mut self, reset_mixed_slots: bool, shown: &wlr_gui::precondition::Shown) {
         self.refresh_settings_reconfiguring();
-        let mut s = self.form.loaded().cloned().unwrap_or_default();
-        if let Some((edited, changed)) = kept {
-            s = wlr_gui::multi_edit::merged(&s, edited, changed);
-        }
-        let mut f = view::fields_of(&s);
+        let mut f = view::fields_of(&shown.settings);
         // A field that differs between the checked monitors picks no value:
         // segments and lists choose none, sliders and switches say «different».
         use wlr_gui::multi_edit::{Field, values_line};
-        let mut mixed = self.form.mixed().clone();
-        if let Some((_, changed)) = kept {
-            mixed.retain(|field| !changed.contains(field));
-        }
-        let dirty = kept.is_some_and(|_| self.form.changed(&s, &mixed));
+        let mixed = &shown.mixed;
         let own = self.form.own();
         let values = |field: Field, previous: SharedString| {
             if mixed.contains(&field) {
@@ -2315,7 +2300,7 @@ impl App {
             b.set_edit_fs_mode(f.fullscreen.0);
             b.set_edit_fs_fps(f.fullscreen.1);
             b.set_edit_fit(f.fit.0);
-            b.set_settings_dirty(dirty);
+            b.set_settings_dirty(shown.dirty);
         });
         self.refresh_expected();
         self.refresh_knobs();
@@ -2690,17 +2675,9 @@ impl App {
     /// or one the service shows.
     fn wallpaper_name(&self, dir: &Path) -> Option<String> {
         let entry = self.entries.iter().find(|entry| entry.dir == dir);
-        entry.and_then(|entry| entry.name.clone()).or_else(|| {
-            let status = self.status.as_ref()?;
-            let shown = status.outputs.iter().find(|output| {
-                let desired = output.desired.as_ref();
-                desired.is_some_and(|desired| assign::shown_dir(desired) == dir)
-            });
-            let sound = || status.wallpapers.iter().find(|sound| sound.key == dir);
-            shown
-                .and_then(|output| output.wallpaper.clone())
-                .or_else(|| sound()?.name.clone())
-        })
+        entry
+            .and_then(|entry| entry.name.clone())
+            .or_else(|| change::name_in(self.status.as_ref()?, dir))
     }
 
     /// Queues a command.
@@ -2973,7 +2950,6 @@ impl App {
             if matches!(action, Pending::Settings { .. }) {
                 self.reset_knob_mixed_lines();
                 self.backend(|b| {
-                    b.set_settings_dirty(false);
                     if !b.get_mixed_presentation() {
                         b.set_mixed_presentation_values(SharedString::new());
                     }
@@ -4046,9 +4022,21 @@ impl App {
                 kind: Kind::Settings,
                 label,
             } => self.toast(1, 28, &label, ""),
-            Notice::NotFound { output, wallpaper } => {
-                let wallpaper = wallpaper.unwrap_or_default();
-                self.push_toast(2, 27, ErrorKey::WallpaperNotFound, &output, &wallpaper);
+            Notice::NotFound {
+                output,
+                wallpaper,
+                why,
+            } => {
+                use wlr_control::protocol::AbsentCode;
+                let (error, detail) = match why {
+                    Some(why)
+                        if matches!(why.code, AbsentCode::Unsupported | AbsentCode::Broken) =>
+                    {
+                        (ErrorKey::PreflightFailed, why.reason)
+                    }
+                    _ => (ErrorKey::WallpaperNotFound, wallpaper),
+                };
+                self.push_toast(2, 27, error, &output, &detail.unwrap_or_default());
             }
             Notice::NotStarted {
                 output,

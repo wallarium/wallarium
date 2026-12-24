@@ -135,6 +135,21 @@ impl Edit {
     }
 }
 
+/// What the settings file calls the wallpaper in `dir`, if `status` shows it or
+/// keeps its sound.
+pub fn name_in(status: &Status, dir: &Path) -> Option<String> {
+    // `wallpaper` of an output is the one of the file, which it may not show.
+    let mut showing = status.outputs.iter().filter(|o| o.absent.is_none());
+    let shown = showing.find(|output| {
+        let desired = output.desired.as_ref();
+        desired.is_some_and(|desired| shown_dir(desired) == dir)
+    });
+    let sound = || status.wallpapers.iter().find(|sound| sound.key == dir);
+    shown
+        .and_then(|output| output.wallpaper.clone())
+        .or_else(|| sound()?.name.clone())
+}
+
 /// Own values of wallpapers on `outputs`, as `status` shows them there. `values`
 /// says which of a wallpaper; `null` returns to the wallpaper's value.
 ///
@@ -412,5 +427,43 @@ mod tests {
             serde_json::to_value(change).expect("JSON"),
             json!({"wallpaper": "a", "set": {"volume": 40}})
         );
+    }
+
+    /// The file names 777, which is not here; the monitor still shows `/w/old`,
+    /// and an edit of that one must not go to 777.
+    #[test]
+    fn a_missing_wallpaper_does_not_lend_its_name_to_the_one_on_screen() {
+        use wlr_control::protocol::{AbsentCode, AbsentWallpaper, OutputStatus, WallpaperStatus};
+
+        let output = |name: &str, wallpaper: &str, dir: &str| OutputStatus {
+            name: name.into(),
+            wallpaper: Some(wallpaper.into()),
+            desired: Some(on(name, dir)),
+            ..OutputStatus::default()
+        };
+        let mut status = Status {
+            outputs: vec![
+                OutputStatus {
+                    absent: Some(AbsentWallpaper {
+                        code: AbsentCode::NotFound,
+                        base: None,
+                        reason: None,
+                    }),
+                    ..output("DP-1", "777", "/w/old")
+                },
+                output("DP-2", "12", "/w/b"),
+            ],
+            ..crate::test_support::empty_status()
+        };
+        let name = |status: &Status, dir: &str| name_in(status, Path::new(dir));
+        assert_eq!(name(&status, "/w/old"), None);
+        assert_eq!(name(&status, "/w/b").as_deref(), Some("12"));
+        status.wallpapers.push(WallpaperStatus {
+            key: "/w/old".into(),
+            name: Some("old".into()),
+            audio: WallpaperAudio::default(),
+            sound: None,
+        });
+        assert_eq!(name(&status, "/w/old").as_deref(), Some("old"));
     }
 }

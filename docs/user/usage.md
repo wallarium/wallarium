@@ -62,8 +62,9 @@ several monitors show the same wallpaper, the service may draw it once for all o
 [shared process](configuration.md#shared-process)); you do not have to choose.
 
 After a change the service may keep the previous scene or video loaded and paused, so that going
-back to it on the same monitor does not load it again. Kept wallpapers use memory: at most 5 per
-monitor and 8 in all, for up to 10 minutes after the last change. If memory is short at the moment
+back to it on the same monitor does not load it again. Kept wallpapers use memory: 8 on all
+monitors together, for 10 minutes after the last change, unless you
+[set it otherwise](configuration.md#recent-wallpapers). If memory is short at the moment
 of the change, the previous wallpaper is closed at once. Web wallpapers, wallpapers drawn by a shared
 process and, when hardware decoding is installed, videos are not kept.
 
