@@ -3,14 +3,10 @@ use super::*;
 use crate::desktop::fixtures::{Answer, FakeSessionBus, GNOME_FEED, temp_dir, wait_until};
 use std::path::PathBuf;
 
-const EXTENSION_JS: &str =
-    include_str!("../../../dist/gnome/wallarium@wallarium.github.io/extension.js");
-const WINDOWS_JS: &str =
-    include_str!("../../../dist/gnome/wallarium@wallarium.github.io/wallpaperWindows.js");
-const FEED_JS: &str =
-    include_str!("../../../dist/gnome/wallarium@wallarium.github.io/layoutFeed.js");
-const METADATA: &str =
-    include_str!("../../../dist/gnome/wallarium@wallarium.github.io/metadata.json");
+const EXTENSION_JS: &str = include_str!("../../wlr-gui/data/gnome/extension.js");
+const WINDOWS_JS: &str = include_str!("../../wlr-gui/data/gnome/wallpaperWindows.js");
+const FEED_JS: &str = include_str!("../../wlr-gui/data/gnome/layoutFeed.js");
+const METADATA: &str = include_str!("../../wlr-gui/data/gnome/metadata.json");
 
 fn bus_path(name: &str) -> PathBuf {
     temp_dir(name).join("bus")

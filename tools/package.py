@@ -11,6 +11,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import struct
@@ -93,7 +94,8 @@ def regular(fd, label):
 #
 # A release directory carries `bin/wallarium-picker`, `bin/wallarium-tray`,
 # their data under `share/gui/` and notices under `share/licenses/`.
-# `gui-install` writes launcher entries, icons and `install.json` under the XDG data home.
+# `gui-install` writes launcher entries, icons, the Plasma wallpaper type, the GNOME Shell extension and
+# `install.json` under the XDG data home, and deletes what the release before had and this one has not.
 # The picker, tray and manager read `install.json`. The installer adds a marked block to the niri
 # config only with `--niri-autostart` (by default only when a
 # StatusNotifierWatcher is on the session bus: `--tray-autostart`, decision `gui/tray-autostart-install-flag`).
@@ -108,6 +110,12 @@ GUI_PNG_SIZES = (22, 32, 48, 64, 128, 256)
 PLASMA_WALLPAPER = "plasma/wallpapers/io.github.wallarium"
 PLASMA_FILES = {"plasma/metadata.json": "metadata.json", "plasma/main.qml": "contents/ui/main.qml",
                 "plasma/Announce.qml": "contents/ui/Announce.qml", "plasma/main.xml": "contents/config/main.xml"}
+# The extension through which GNOME Shell shows the wallpaper (decision
+# `platform/gnome-desktop-window-and-extension`). It has the same place under `share` of a release and
+# under the data home. The Shell reads it at login, and switching it on is the user's choice.
+GNOME_UUID = "wallarium@wallarium.github.io"
+GNOME_EXTENSION = "gnome-shell/extensions/" + GNOME_UUID
+GNOME_FILES = ("metadata.json", "extension.js", "layoutFeed.js", "wallpaperWindows.js")
 GUI_LICENSES = ("Slint-Royalty-free-2.0.md", "ksni-UNLICENSE.txt")
 GUI_STATE = "wallarium/gui-install.json"
 ROLE_PATHS = {"engine": "bin/wallarium"}
@@ -150,6 +158,7 @@ def gui_release_files():
     for size in GUI_PNG_SIZES:
         rows[f"share/gui/icons/{GUI_ICON}-{size}.png"] = f"icons/{GUI_ICON}-{size}.png"
     rows.update({"share/gui/" + name: name for name in PLASMA_FILES})
+    rows.update({f"share/{GNOME_EXTENSION}/{name}": "gnome/" + name for name in GNOME_FILES})
     for name in GUI_LICENSES:
         rows["share/licenses/" + name] = "licenses/" + name
     return rows
@@ -730,7 +739,53 @@ def gui_targets(data_home):
             f"share/gui/icons/{GUI_ICON}-{size}.png"
     for source, target in PLASMA_FILES.items():
         rows[f"{data_home}/{PLASMA_WALLPAPER}/{target}"] = "share/gui/" + source
+    for name in GNOME_FILES:
+        rows[f"{data_home}/{GNOME_EXTENSION}/{name}"] = f"share/{GNOME_EXTENSION}/{name}"
     return rows
+
+
+def real_place(path):
+    """The path with the links of its directory resolved: one installed file has one such name, however
+    the data home was spelled."""
+    folder, name = os.path.split(path)
+    return os.path.join(os.path.realpath(folder), name)
+
+
+def vanished_changes(recorded, installed):
+    """(changes, notes): delete what gui-install recorded and the list `installed` no longer names. A file
+    changed since then stays."""
+    changes, notes = [], []
+    for path in sorted(set(recorded) - {real_place(path) for path in installed}):
+        if not os.path.lexists(path):
+            continue
+        change = Change(path, None) if os.path.isfile(path) and not os.path.islink(path) else None
+        if change is not None and hashlib.sha256(change.before).hexdigest() == recorded[path]:
+            changes.append(change)
+        else:
+            notes.append(f"left in place (no longer part of Wallarium, but changed since it was installed): {path}")
+    return changes, notes
+
+
+def remove_empty_folders(data_home):
+    """The wallpaper type and the extension are directories: an empty one would stay in the folder where
+    Plasma or GNOME looks for them."""
+    for package in (PLASMA_WALLPAPER, GNOME_EXTENSION):
+        for folder, _, _ in os.walk(f"{data_home}/{package}", topdown=False):
+            with contextlib.suppress(OSError):
+                os.rmdir(folder)
+
+
+def gnome_notes(data_home, changes, environ):
+    """What is left to the user where GNOME Shell is installed."""
+    environ = os.environ if environ is None else environ
+    if shutil.which("gnome-shell", path=environ.get("PATH", "")) is None:
+        return []
+    extension = f"{data_home}/{GNOME_EXTENSION}"
+    inside = os.path.realpath(extension) + "/"
+    changed = any(real_place(change.path).startswith(inside) and change.kind != "unchanged" for change in changes)
+    return [f"GNOME (49 or newer) shows wallpapers only through the Wallarium extension, {extension}: "
+            + ("log out and in, so that GNOME loads it, then " if changed else "")
+            + f"switch it on with: gnome-extensions enable {GNOME_UUID}"]
 
 
 class Change:
@@ -930,13 +985,17 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
         notes.append(f"niri config not found ({niri}); tray autostart not configured")
     changes.append(Change(install_path, record))
     installed_rows[install_path] = hashlib.sha256(record).hexdigest()
+    previous = gui_state(locations["data_home"])
+    vanished, vanished_notes = vanished_changes(previous["files"] if previous is not None else {}, installed_rows)
+    changes.extend(vanished)
+    notes.extend(vanished_notes)
+    notes.extend(gnome_notes(locations["data_home"], changes, environ))
     if service_unit is None:
         notes.append(f"install.json: no service unit; the picker and tray offer no service start/stop ({install_path})")
     elif locations["unit_dir"] and not os.path.lexists(locations["unit_dir"] + "/" + service_unit):
         notes.append(f"service unit {service_unit} not found in {locations['unit_dir']}; install it from "
                      "dist/systemd (packaging.md) or pass --service-unit/--no-service")
     state = {"version": 1, "release": release_dir, "files": installed_rows, "niri_config": managed_niri}
-    previous = gui_state(locations["data_home"])
     if managed_niri is None and previous is not None:
         state["niri_config"] = previous.get("niri_config")
     changes.append(Change(locations["data_home"] + "/" + GUI_STATE, encode(state), 0o600))
@@ -956,6 +1015,7 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
         return {**result, "release": release_dir, "tray_autostart": tray_allowed}
     with gui_lock(locations["data_home"]):
         result = run_gui(title, changes, notes, False, out)
+        remove_empty_folders(locations["data_home"])
         if tray_unit is not None and result["status"] == "unchanged" and old_trays:
             # Files unchanged: the running tray is left as it is.
             out.write("note: files unchanged; the running tray is left as it is\n")
@@ -975,6 +1035,7 @@ def gui_state(data_home):
     value = decode(data)
     fields(value, {"version", "release", "files", "niri_config"}, "GUI install state")
     require(value["version"] == 1 and isinstance(value["files"], dict), "unsupported GUI install state")
+    value["files"] = {real_place(absolute(path)): digest for path, digest in value["files"].items()}
     return value
 
 
@@ -1000,13 +1061,14 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
     locations = gui_locations(data_home, niri_config, environ)
     state = gui_state(locations["data_home"])
     recorded = state["files"] if state is not None else {}
-    changes, notes = [], []
-    for path in [*gui_targets(locations["data_home"]), locations["data_home"] + "/" + INSTALL_FILE]:
+    installed = [*gui_targets(locations["data_home"]), locations["data_home"] + "/" + INSTALL_FILE]
+    changes, notes = vanished_changes(recorded, installed)
+    for path in installed:
         change = Change(path, None)
         if change.before is None:
             continue
         digest_now = hashlib.sha256(change.before).hexdigest()
-        managed = recorded.get(path) == digest_now or (
+        managed = recorded.get(real_place(path)) == digest_now or (
             path.endswith(".desktop") and (GUI_RELEASE_KEY + "=").encode() in change.before)
         if managed:
             changes.append(change)
@@ -1035,10 +1097,7 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
             for note in stop_trays(tray_control or TrayControl(environ), os.path.dirname(state["release"])):
                 out.write(note + "\n")
         result = run_gui(title, changes, notes, False, out)
-        # A wallpaper type is a directory: an empty one would stay in Plasma's folder.
-        for folder in ("/contents/ui", "/contents/config", "/contents", ""):
-            with contextlib.suppress(OSError):
-                os.rmdir(locations["data_home"] + "/" + PLASMA_WALLPAPER + folder)
+        remove_empty_folders(locations["data_home"])
         return result
 
 
@@ -1063,7 +1122,8 @@ def main():
                         help="crates/wlr-gui/data of the checkout that built them")
     for command in ("gui-install", "gui-uninstall"):
         child = commands.add_parser(command, help=("install" if command == "gui-install" else "remove")
-                                    + " launcher entries, icons and (with --niri-autostart) the niri tray block")
+                                    + " launcher entries, icons, the Plasma wallpaper type, the GNOME Shell "
+                                    "extension and (with --niri-autostart) the niri tray block")
         if command == "gui-install":
             child.add_argument("--release-dir", required=True, help="release with bin/wallarium-picker, bin/wallarium-tray")
         child.add_argument("--niri-autostart", action="store_true",

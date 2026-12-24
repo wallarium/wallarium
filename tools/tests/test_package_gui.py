@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -313,6 +314,131 @@ class UninstallTests(GuiFixture):
         self.assertEqual(result["status"], "dry-run")
         self.assertIn(f"-spawn-at-startup \"{self.release}/bin/wallarium-tray\"", text)
         self.assertEqual(snapshot(self.home, self.dotfiles), before)
+
+
+class ExtensionTests(GuiFixture):
+    """The GNOME Shell extension, and files that a new release no longer has."""
+
+    def setUp(self):
+        super().setUp()
+        self.extension = self.data / "gnome-shell/extensions/wallarium@wallarium.github.io"
+
+    def without(self, name):
+        """A release that no longer has the extension file `name`."""
+        files = tuple(row for row in package.GNOME_FILES if row != name)
+        return patch.object(package, "GNOME_FILES", files)
+
+    def recorded(self):
+        return json.loads((self.data / package.GUI_STATE).read_text())["files"]
+
+    def test_lists_name_every_file_of_the_data_directories(self):
+        self.assertEqual({path.name for path in (DATA / "gnome").iterdir()}, set(package.GNOME_FILES))
+        self.assertEqual({"plasma/" + path.name for path in (DATA / "plasma").iterdir()}, set(package.PLASMA_FILES))
+        self.assertEqual(json.loads((DATA / "gnome/metadata.json").read_text())["uuid"], self.extension.name)
+
+    def test_plan_install_and_repeat(self):
+        _, text = self.install(dry_run=True)
+        for name in package.GNOME_FILES:
+            self.assertIn(f"create    {self.extension / name}\n", text)
+        self.assertFalse(self.extension.exists())
+        self.install()
+        for name in package.GNOME_FILES:
+            self.assertEqual((self.extension / name).read_bytes(), (DATA / "gnome" / name).read_bytes())
+            self.assertIn(str(self.extension / name), self.recorded())
+        self.assertEqual(self.install()[0]["status"], "unchanged")
+
+    def test_the_user_is_told_what_to_do_only_where_gnome_shell_is(self):
+        self.assertNotIn("gnome-extensions", self.install(environ={"HOME": str(self.home), "PATH": ""})[1])
+        self.uninstall()
+        shell = self.root / "bin/gnome-shell"
+        shell.parent.mkdir()
+        shell.write_text("#!/bin/sh\n")
+        shell.chmod(0o755)
+        environ = {"HOME": str(self.home), "PATH": str(shell.parent)}
+        command = f"gnome-extensions enable {self.extension.name}"
+        first, again = self.install(environ=environ)[1], self.install(environ=environ)[1]
+        self.assertIn(command, first)
+        self.assertIn("log out and in", first)
+        self.assertIn(command, again)
+        self.assertNotIn("log out and in", again)
+
+    def test_files_that_an_earlier_installer_copied_are_taken_over(self):
+        # Before this list existed, install.sh copied the extension and gui-install.json did not name it.
+        self.install()
+        state = self.data / package.GUI_STATE
+        value = json.loads(state.read_text())
+        value["files"] = {path: digest for path, digest in value["files"].items() if "/gnome-shell/" not in path}
+        state.write_text(json.dumps(value))
+        _, text = self.install()
+        self.assertIn(f"unchanged {self.extension / 'extension.js'}\n", text)
+        self.assertIn(str(self.extension / "extension.js"), self.recorded())
+        self.uninstall()
+        self.assertFalse(self.extension.exists())
+
+    def test_a_file_the_new_release_does_not_have_is_deleted(self):
+        self.install()
+        gone = self.extension / "layoutFeed.js"
+        with self.without(gone.name):
+            _, text = self.install(dry_run=True)
+            self.assertIn(f"delete    {gone}\n", text)
+            self.assertTrue(gone.exists())
+            self.assertEqual(self.install()[0]["status"], "applied")
+            self.assertFalse(gone.exists())
+            self.assertTrue((self.extension / "extension.js").exists())
+            self.assertNotIn(str(gone), self.recorded())
+            self.assertEqual(self.install()[0]["status"], "unchanged")
+
+    def test_a_changed_file_the_new_release_does_not_have_stays_and_is_named(self):
+        for replace in (lambda path: path.write_text("// mine\n"),
+                        lambda path: (path.unlink(), path.symlink_to("/dev/null")),
+                        lambda path: (path.unlink(), path.mkdir(), (path / "mine").touch())):
+            self.install()
+            kept = self.extension / "layoutFeed.js"
+            replace(kept)
+            before = snapshot(kept.parent)[str(kept)]
+            with self.without(kept.name):
+                _, text = self.install()
+            self.assertIn(f"changed since it was installed): {kept}\n", text)
+            self.assertEqual(snapshot(kept.parent)[str(kept)], before)
+            shutil.rmtree(kept) if kept.is_dir() else kept.unlink()
+
+    def test_folders_emptied_by_an_update_are_removed(self):
+        self.install()
+        files = {source: target for source, target in package.PLASMA_FILES.items() if "config" not in target}
+        with patch.object(package, "PLASMA_FILES", files):
+            self.install()
+        self.assertFalse((self.data / package.PLASMA_WALLPAPER / "contents/config").exists())
+        self.assertTrue((self.data / package.PLASMA_WALLPAPER / "contents/ui/main.qml").exists())
+
+    def test_the_data_home_under_another_name_loses_nothing(self):
+        self.install()
+        link = self.root / "same-data"
+        link.symlink_to(self.data)
+        options = {"niri_config": str(self.config), "environ": {"HOME": str(self.home)}, "tray_control": FakeTray()}
+        package.gui_install(str(self.release), data_home=str(link), out=io.StringIO(),
+                            sni_probe=lambda environ: (True, "fake"), **options)
+        for name in package.GNOME_FILES:
+            self.assertTrue((self.extension / name).is_file(), name)
+        self.assertTrue((self.data / package.INSTALL_FILE).is_file())
+        self.uninstall()
+        self.assertFalse(self.extension.exists())
+
+    def test_uninstall_deletes_the_extension_but_not_a_changed_file(self):
+        self.install()
+        self.uninstall()
+        self.assertFalse(self.extension.exists())
+        self.install()
+        mine = self.extension / "extension.js"
+        mine.write_text("// mine\n")
+        _, text = self.uninstall()
+        self.assertIn(f"left in place (not written by gui-install or changed since): {mine}", text)
+        self.assertEqual([path.name for path in self.extension.iterdir()], [mine.name])
+
+    def test_uninstall_deletes_recorded_files_it_no_longer_knows(self):
+        self.install()
+        with self.without("layoutFeed.js"):
+            self.uninstall()
+        self.assertFalse(self.extension.exists())
 
 
 class InstallFileTests(GuiFixture):

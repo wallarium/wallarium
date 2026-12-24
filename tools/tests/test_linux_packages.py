@@ -47,7 +47,7 @@ class StageRelease(unittest.TestCase):
         self.assertEqual({path.name for path in (self.root / LIBDIR[1:] / "bin").iterdir()}, set(BINARIES))
         extension = self.root / "usr/share/gnome-shell/extensions/wallarium@wallarium.github.io"
         self.assertEqual({path.name for path in extension.iterdir()},
-                         {path.name for path in (REPO / "dist/gnome" / extension.name).iterdir()})
+                         {path.name for path in (REPO / "crates/wlr-gui/data/gnome").iterdir()})
         launcher = self.root / LIBDIR[1:] / "wallarium-session"
         self.assertIn(f"\nengine='{LIBDIR}/bin/wallarium'\n", launcher.read_text())
         self.assertIn(f"\nExecStart={LIBDIR}/wallarium-session serve\n",

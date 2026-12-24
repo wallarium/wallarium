@@ -587,8 +587,14 @@ exec /bin/rm "$@"
                 done = self.run_script("install.sh", "--no-start", *options, PATH=path)
                 self.assertEqual("package binutils" in done.stderr, required, done.stderr)
 
-    def test_the_gnome_extension_goes_only_where_gnome_shell_is(self):
+    def test_the_gnome_extension_is_installed_updated_and_removed(self):
         extension = self.home / ".local/share/gnome-shell/extensions/wallarium@wallarium.github.io"
+        # Where GNOME Shell is not on the PATH the extension is still there, for a GNOME that comes later.
+        done = self.run_script("install.sh", "--no-cef", "--no-start", "--skip-checks",
+                               PATH=self.path_without("gnome-shell"))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("gnome-extensions enable", done.stdout)
+        shutil.rmtree(extension)
         (self.stub / "gnome-shell").write_text("#!/bin/sh\nexit 1\n")
         (self.stub / "gnome-shell").chmod(0o755)
         done = self.install()
@@ -596,11 +602,11 @@ exec /bin/rm "$@"
         self.assertEqual(json.loads((extension / "metadata.json").read_text())["uuid"], extension.name)
         self.assertIn("log out and in", done.stdout)
         self.assertIn(f"gnome-extensions enable {extension.name}", done.stdout)
-        # Unchanged files need no new login; a stale file does not survive.
+        # Unchanged files need no new login.
         self.assertNotIn("log out and in", self.install().stdout)
-        (extension / "old.js").touch()
-        self.assertIn("log out and in", self.install().stdout)
-        self.assertFalse((extension / "old.js").exists())
+        # The archive's uninstall.sh takes the whole directory, also what gui-uninstall leaves to the user.
+        (extension / "extension.js").write_text("// mine\n")
+        (extension / "notes.txt").touch()
         self.assertEqual(self.run_script("uninstall.sh").returncode, 0)
         self.assertFalse(extension.exists())
 

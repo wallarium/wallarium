@@ -225,7 +225,7 @@ cd wallarium-0.1.0-x86_64-linux
 - ставит запускатель службы `~/.local/bin/wallarium-session` и пользовательский юнит systemd
   `~/.config/systemd/user/wallarium.service`;
 - добавляет в меню приложений **Wallarium** (окно выбора) и **Wallarium (значок в трее)**, а в KDE
-  Plasma — тип обоев **Wallarium**;
+  Plasma — тип обоев **Wallarium**; кладёт расширение Wallarium для GNOME Shell;
 - записывает сведения об установке в `~/.local/share/wallarium/install.json`;
 - создаёт ссылки на `wallarium`, `wallarium-picker` и `wallarium-tray` в `~/.local/bin`;
 - в сеансе Wayland запускает службу и трей (`--no-start` это пропускает;
@@ -437,9 +437,9 @@ Wallarium выберите другой тип.
 
 **GNOME 49 или новее, Wayland.** GNOME не даёт программам рисовать позади окон,
 поэтому в комплекте Wallarium есть небольшое расширение GNOME Shell: оно ставит туда окно обоев и
-сообщает, какие мониторы закрыты окнами. Архив релиза ставит его, если в системе есть GNOME Shell
-(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`); пакеты AUR, deb и rpm ставят
-его всегда и для всех пользователей
+сообщает, какие мониторы закрыты окнами. Архив релиза и собственная сборка ставят его вам
+(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`), пакеты AUR, deb и rpm — для всех
+пользователей
 (`/usr/share/gnome-shell/extensions/wallarium@wallarium.github.io`).
 
 Что проверено: рабочий стол целиком — в GNOME 50 с одним монитором (Ubuntu 26.04 в виртуальной
@@ -528,8 +528,8 @@ NoDisplay=true
    **Arch:** `sudo pacman -Rn wallarium wallarium-web wallarium-cef158 wallarium-repository` (по рецепту:
    `wallarium-bin` или `wallarium-git`). Строка в `/etc/pacman.conf` уходит вместе с пакетом.
    **Архив релиза:** запустите `./uninstall.sh` из архива. Он остановит службу и удалит выпуски,
-   запускатель, юнит, runtime-хранилище, пункты меню, значки и среду CEF. `./uninstall.sh --purge` удалит
-   также настройки и сохранённые обои.
+   запускатель, юнит, runtime-хранилище, пункты меню, значки и среду CEF, а каталоги типа обоев Plasma и
+   расширения GNOME — целиком, вместе с вашими правками в них. `./uninstall.sh --purge` удалит также настройки и сохранённые обои.
 3. По желанию удалите настройки и сохранённое состояние: `~/.config/wallarium`,
    `~/.cache/wallarium`, `~/.local/share/wallarium` и `~/.local/state/wallarium`.
    После остановки службы можно также удалить её runtime-хранилище
@@ -547,7 +547,8 @@ NoDisplay=true
 python3 tools/package.py engine-install --release-dir wallarium-dev \
   --from-target target/release --start
 
-# Окно выбора и трей из того же выпуска; добавьте --niri-autostart, чтобы трей запускался с niri.
+# Окно выбора, трей, тип обоев Plasma и расширение GNOME из того же выпуска; добавьте
+# --niri-autostart, чтобы трей запускался с niri.
 REL=~/.local/opt/wallarium/releases/wallarium-dev
 python3 tools/package.py gui-bundle --release-dir "$REL" \
   --target-dir target/release --data-dir crates/wlr-gui/data
@@ -556,4 +557,5 @@ python3 tools/package.py gui-install --release-dir "$REL"
 
 Чтобы включить веб-обои, добавьте к `engine-install` `--cef-runtime /absolute/path/to/cef158`
 (как устроен каталог, см. [Среда CEF](#веб-обои-среда-cef)). Для более новой сборки снова
-запустите `engine-install` с новым именем `--release-dir`; `gui-uninstall` убирает пункты меню.
+запустите `engine-install` с новым именем `--release-dir`; `gui-uninstall` убирает пункты меню,
+тип обоев Plasma и расширение GNOME, кроме файлов, которые вы изменили.

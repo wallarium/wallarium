@@ -221,7 +221,7 @@ checks these and the other system dependencies and lists anything missing, then:
 - installs the service launcher `~/.local/bin/wallarium-session` and the systemd user unit
   `~/.config/systemd/user/wallarium.service`;
 - adds **Wallarium** (the picker) and **Wallarium tray** to your application menu, and the wallpaper
-  type **Wallarium** to KDE Plasma;
+  type **Wallarium** to KDE Plasma, and the Wallarium extension for GNOME Shell;
 - records the installation in `~/.local/share/wallarium/install.json`;
 - links `wallarium`, `wallarium-picker` and `wallarium-tray` into `~/.local/bin`;
 - on a Wayland session, starts the service and the tray (`--no-start` skips that;
@@ -436,9 +436,9 @@ Wallarium.
 
 **GNOME 49 or newer, Wayland.** GNOME lets no program draw behind the windows, so
 Wallarium comes with a small GNOME Shell extension that puts its window there and reports covered and
-fullscreen monitors. The release archive installs it when GNOME Shell is present
-(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`); the AUR, deb and rpm packages
-always install it, for all users
+fullscreen monitors. The release archive and a source build install it for you
+(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`), the AUR, deb and rpm packages
+for all users
 (`/usr/share/gnome-shell/extensions/wallarium@wallarium.github.io`).
 
 What has been tested: the whole desktop on GNOME 50 with one monitor (Ubuntu 26.04 in a virtual
@@ -527,7 +527,8 @@ Steam library is never touched.
    **Arch:** `sudo pacman -Rn wallarium wallarium-web wallarium-cef158 wallarium-repository` (from a recipe:
    `wallarium-bin` or `wallarium-git`). The line in `/etc/pacman.conf` goes with the package.
    **Release archive:** run `./uninstall.sh` from the archive. It stops the service and removes the
-   releases, launcher, unit, runtime Store, menu entries, icons and the CEF runtime.
+   releases, launcher, unit, runtime Store, menu entries, icons and the CEF runtime, and the folders of the
+   Plasma wallpaper type and the GNOME extension with everything in them, your changes included.
    `./uninstall.sh --purge` removes settings and saved wallpapers too.
 3. Optionally remove your settings and saved state: `~/.config/wallarium`, `~/.cache/wallarium`,
    `~/.local/share/wallarium` and `~/.local/state/wallarium`. After stopping the service you can
@@ -545,7 +546,8 @@ service and add the picker and tray. Run these from the repository; every comman
 python3 tools/package.py engine-install --release-dir wallarium-dev \
   --from-target target/release --start
 
-# Picker and tray from the same release; add --niri-autostart to start the tray with niri.
+# Picker, tray, Plasma wallpaper type and GNOME extension from the same release; add --niri-autostart
+# to start the tray with niri.
 REL=~/.local/opt/wallarium/releases/wallarium-dev
 python3 tools/package.py gui-bundle --release-dir "$REL" \
   --target-dir target/release --data-dir crates/wlr-gui/data
@@ -554,4 +556,5 @@ python3 tools/package.py gui-install --release-dir "$REL"
 
 Add `--cef-runtime /absolute/path/to/cef158` to `engine-install` to enable web wallpapers (see
 [the CEF runtime](#web-wallpapers-the-cef-runtime) for the folder layout). For a newer build, run
-`engine-install` again with a new `--release-dir` name; `gui-uninstall` removes the menu entries.
+`engine-install` again with a new `--release-dir` name; `gui-uninstall` removes the menu
+entries, the Plasma wallpaper type and the GNOME extension, except files you changed.

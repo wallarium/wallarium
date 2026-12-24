@@ -38,12 +38,12 @@ glibc 2.39 или новее, python3 (сам установщик), загру�
    включается), `~/.local/share/wallarium/install.json`. Для установки нужен
    абсолютный `XDG_RUNTIME_DIR`. В сеансе Wayland сервис запускается.
 4. Ставит окно выбора обоев и трей (`gui-install`): пункты меню и значки в
-   `~/.local/share`, тип обоев «Wallarium» для KDE Plasma; трей запускается, если в сеансе
-   есть область уведомлений.
-5. Если в системе есть GNOME Shell, кладёт расширение
-   `~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io` и пишет, как его
-   включить; сам не включает.
-6. Создаёт ссылки `~/.local/bin/{wallarium,wallarium-picker,wallarium-tray}`.
+   `~/.local/share`, тип обоев «Wallarium» для KDE Plasma, расширение GNOME Shell
+   `~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`; трей запускается, если в сеансе
+   есть область уведомлений. Тип и расширение ставятся и там, где Plasma или GNOME нет. Если GNOME Shell
+   есть, `gui-install` пишет, как включить расширение и нужно ли для этого войти заново; сам не включает.
+   Файл прежнего выпуска, которого в новом нет, удаляется, если его не меняли.
+5. Создаёт ссылки `~/.local/bin/{wallarium,wallarium-picker,wallarium-tray}`.
 
 Флаги:
 
@@ -84,7 +84,9 @@ glibc 2.39 или новее, python3 (сам установщик), загру�
 Сохранённое состояние другой версии откладывается как `*.old-v<N>`, обои выбираются заново.
 
 `./uninstall.sh` останавливает сервис и трей и удаляет релизы, launcher, unit, пункты меню,
-значки, CEF и рабочий Store в runtime-каталоге. Настройки и выбранные обои
+значки, CEF и рабочий Store в runtime-каталоге. Каталоги типа обоев Plasma и расширения GNOME удаляются
+целиком, вместе с файлами, которые вы изменили или добавили; отдельная команда `gui-uninstall`
+изменённые файлы оставляет. Настройки и выбранные обои
 (`~/.config/wallarium`, `~/.local/state/wallarium`) остаются.
 `--purge` удаляет их, кэш и оставшийся прежний дисковый Store.
 
