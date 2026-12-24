@@ -367,6 +367,65 @@ fn a_stop_while_waiting_counts_beside_the_settings() {
     assert_eq!(registry["stopped"], json!({"outputs": ["A"]}));
 }
 
+/// A client that changes the settings meanwhile is told at once what the service
+/// waits for, and nothing of the change stays. Later the same change is taken.
+#[test]
+fn a_change_while_waiting_is_refused_with_the_reason() {
+    use crate::manager_runtime::settings::Desk;
+
+    let mut fixture = Fixture::new();
+    let assignment = fixture.scene_assignment("A");
+    let wallpaper = assignment.project.clone();
+    fixture.install(vec![assignment]);
+    fixture.server.enabled.insert("A".into());
+    fixture.server.persist(None, true).unwrap();
+    let mut display = Display::of(&fixture.server.directory.clone());
+    let file = fixture.root.join("config.toml");
+    // The file asks for something new, so its own offer waits as well.
+    let text = format!("[monitor.A]\nwallpaper = {wallpaper:?}\nfps = 44\n");
+    fs::write(&file, &text).unwrap();
+    let mut next = next_service(&mut fixture);
+    let monitor = json!({"name":"A","scale":1.0,"transform":"normal"});
+    let monitor = serde_json::from_value(monitor).unwrap();
+    next.seen_outputs.observe(&[monitor], true);
+    let desk = Desk::new(&file, None, None).unwrap();
+    next.follow_settings(std::sync::Arc::clone(&desk)).unwrap();
+    let stop = wlr_platform::StopToken::default();
+    next.begin_with_settings(&stop).unwrap();
+
+    let change = json!({"monitors": [{"outputs": ["A"], "set": {"fps": 50}}]});
+    let change = serde_json::from_value(change).unwrap();
+    let ask = |next: &mut Server| {
+        let prepared = desk.prepare(&change).map_err(|error| {
+            control::Refusal::new(error.code, format!("before the loop: {}", error.message))
+        })?;
+        next.adopt(&mut control::ControlConn::internal(), prepared, &stop)
+    };
+    let asked = Instant::now();
+    let error = ask(&mut next).unwrap_err();
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}: {error:#}",
+        asked.elapsed()
+    );
+    assert_eq!(
+        control::error_code(&error, false),
+        ErrorCode::RecoveryRequired,
+        "{error:#}"
+    );
+    let message = format!("{error:#}");
+    let waits_for = next.previous.as_ref().unwrap().message();
+    assert!(message.contains(waits_for), "{message}");
+    assert!(message.contains("try again"), "{message}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+
+    display.end();
+    next.poll_previous(&stop);
+    assert!(next.previous.is_none());
+    ask(&mut next).unwrap();
+    assert_eq!(next.desired["A"].fps, 50);
+}
+
 /// An old process ends like the manager's own: by itself, or by force after as
 /// long. Its age proves whose it is.
 #[test]
