@@ -56,7 +56,7 @@ wallpapers, then press **Set on …**. The rest of your wallpapers are in the li
 - **Other distributions, or no root:** Wallarium is installed into your home directory. To update, run the command again; if you chose the home directory yourself, replace the final `sh` with `sh -s -- --home`.
 - **Web wallpapers** need a browser: 120 MB more to download, or 340 MB when installing into the home directory. The script asks whether to install it.
 
-The repository is signed with the key `not created yet`<!-- key fingerprint -->; the script shows the same
+The repository is signed with the key `0B34559EB8D7CA80FD55A4DC1A26E9D96E18C945`<!-- key fingerprint -->; the script shows the same
 fingerprint before it adds the key.
 
 To read the script first, or to install Wallarium without it, see the [installation guide](docs/user/install.md#one-command).
