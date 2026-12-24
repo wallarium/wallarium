@@ -1093,6 +1093,26 @@ fn cli_change_takes_several_monitors_or_none() {
     fixture.stop_controller();
 }
 
+/// A chosen wallpaper that is not here fails the command by its name, also where
+/// the previous one stays (docs/behavior/control.md, `change`).
+#[test]
+fn cli_change_names_a_wallpaper_that_is_not_here() {
+    let mut fixture = Fixture::new();
+    serve_with_settings(&mut fixture);
+    let missing = fixture.change(&serde_json::json!({"monitors":[
+        {"outputs":["CPU-1"],"set":{"wallpaper":"nowhere"}}]}));
+    let reply: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    let output = named(&reply["status"], "CPU-1");
+    assert_eq!(output["absent"]["code"], "not-found", "{reply}");
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("CPU-1") && stderr.contains("nowhere"),
+        "{stderr}"
+    );
+    fixture.stop_controller();
+}
+
 /// `change` changes the settings it names and keeps the others; `null` is the
 /// default again. A number out of range is refused and changes nothing.
 #[test]
