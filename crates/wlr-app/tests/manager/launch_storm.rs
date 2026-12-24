@@ -1643,6 +1643,28 @@ fn a_launch_owed_again_and_again_ends_with_a_reason() {
     assert_eq!(world.shows("A"), Some(other.project.as_path()));
 }
 
+/// A and B share a process, and only A was given too many of them. A stops with
+/// the reason; B has a count of its own and shows on.
+#[test]
+fn spent_launches_of_one_output_leave_its_neighbour_showing() {
+    let mut world = World::new();
+    let [first, _] = world.good.clone();
+    world.assign(&first, &["A", "B"]).unwrap();
+    world.settle("both show");
+    let server = world.server();
+    let attempts = server.attempts_of("A").unwrap();
+    let limit = crate::manager::problem(ProblemCode::LaunchFailed, "test");
+    while attempts.launch(Instant::now(), true, limit.clone()) {}
+    let root = server.groups.values().next().unwrap().worker.owned.id();
+    world.end(root, rustix::process::Signal::KILL);
+    world.settle_past_backoff("the shared process died");
+    assert_eq!(world.shows("B"), Some(first.project.as_path()));
+    assert_eq!(world.shows("A"), None);
+    let failure = world.server().state.outputs["A"].last_failure.clone();
+    let message = failure.and_then(|failure| failure.message).unwrap();
+    assert!(message.contains("launches stopped"), "{message}");
+}
+
 /// A scene that cannot be loaded or a deleted file ends the root before it
 /// opens any output: with an old process on the outputs or with none, the
 /// user reads what its receipt said.

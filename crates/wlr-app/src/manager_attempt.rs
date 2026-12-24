@@ -21,7 +21,7 @@ use super::controller_audio::group_id;
 use super::group_runtime::output_owners::Owner;
 use super::rejection::Subject;
 use super::topology::RefusalKey;
-use super::topology_refusals::refusal_key;
+use super::topology_refusals::{FilesVersion, refusal_key};
 use super::{Server, Stage};
 use crate::config::Assignment;
 use crate::restart_policy::{
@@ -399,7 +399,8 @@ impl Attempts {
         if self.wanted.state != State::Ready {
             return false;
         }
-        let admitted = self.wanted.launches.admit(now, shows);
+        let showed = shows || self.has_shown();
+        let admitted = self.wanted.launches.admit(now, showed);
         if !admitted && !shows {
             self.stop_launching(limit);
         }
@@ -559,6 +560,11 @@ impl Attempts {
         self.wanted.failures.running_since
     }
 
+    /// The wanted wallpaper, with the version of its files at the choice.
+    pub(super) fn wanted_key(&self) -> &RefusalKey {
+        &self.wanted.of
+    }
+
     /// The try that a new process would get, or the running one has.
     pub(super) fn number(&self) -> AttemptNumber {
         self.wanted.number
@@ -588,8 +594,9 @@ impl Attempts {
 /// What an accepted command asks of the outputs it is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asked {
-    /// These wallpapers, the same ones or others, or `recover`.
+    /// These wallpapers, the same ones or others.
     Choice,
+    Recover,
     /// A document or a setting: a try only where the wallpaper became another.
     Edit,
     Start,
@@ -611,6 +618,9 @@ impl Server {
         let now = Instant::now();
         for name in named {
             self.restore_sound(name);
+            if asked == Asked::Choice {
+                self.reread_files(name);
+            }
         }
         for name in touched {
             let Some(wanted) = self.desired.get(name) else {
@@ -625,7 +635,7 @@ impl Server {
             };
             match asked {
                 _ if !named.contains(name) => attempts.resume_with_neighbour(),
-                Asked::Choice => attempts.choose(refusal_key(wanted)),
+                Asked::Choice | Asked::Recover => attempts.choose(refusal_key(wanted)),
                 Asked::Start => {
                     // One that waits for `recover` was refused before.
                     let _ = attempts.start();
@@ -1054,6 +1064,15 @@ impl Server {
         ready && !self.ending(name)
     }
 
+    /// The launches of `name` are stopped, and not for `recover`: a change that
+    /// is no new try waits for nothing and has to be told why.
+    pub(super) fn stopped_without_recover(&self, name: &str) -> Option<Problem> {
+        match self.attempts.get(name)?.state() {
+            State::Stopped(stop) if !stop.kind.needs_recover() => Some(stop.problem.clone()),
+            State::Ready | State::Paused { .. } | State::Stopped(_) => None,
+        }
+    }
+
     /// A launch for `name` is due: it may start, or an accepted change waits for
     /// a launch that only `recover` allows, and has to be told.
     pub(super) fn launch_due(&self, name: &str) -> bool {
@@ -1068,6 +1087,33 @@ impl Server {
                 .attempts
                 .get(name)
                 .is_some_and(|attempts| matches!(attempts.state(), State::Stopped(_)))
+    }
+
+    /// The user chose the wallpaper of `name` again. A process that read other
+    /// files of it than there are now is replaced.
+    fn reread_files(&mut self, name: &str) {
+        let Some(wanted) = self.desired.get(name) else {
+            return;
+        };
+        let now = FilesVersion::of(wanted);
+        let groups = self
+            .groups
+            .values_mut()
+            .chain(self.group_candidates.values_mut())
+            .filter(|group| group.has_output(name))
+            .map(|group| &mut group.worker);
+        let workers = self
+            .active
+            .get_mut(name)
+            .into_iter()
+            .chain(self.candidates.get_mut(name));
+        for worker in workers.chain(groups) {
+            worker.files_changed |= worker
+                .launched
+                .files
+                .as_ref()
+                .is_some_and(|read| read.is_outdated(&now));
+        }
     }
 
     /// The sound of what shows on `name` failed and was taken off. A command

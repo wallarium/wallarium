@@ -1428,7 +1428,7 @@ impl Server {
         if wanted.is_empty() {
             return Ok(GroupPlan::Retire);
         }
-        if group_retiring(group) || group.error.is_some() || group.worker.sound_rebuild {
+        if group_retiring(group) || group.error.is_some() || group.worker.to_rebuild() {
             return Ok(GroupPlan::Relaunch);
         }
         // Every wanted member must run in this generation already; the
@@ -1657,7 +1657,7 @@ impl Server {
             // A generation that runs without sound is restarted for it; the
             // running one is silent, and a candidate equal to it would
             // count as already running once the sound is requested below.
-            let muted = group.worker.sound_rebuild;
+            let muted = group.worker.to_rebuild();
             let plan = match self.plan_group(group, &next, &self.enabled) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -1932,6 +1932,7 @@ impl Server {
         if around != self.planned_around {
             self.replan();
         }
+        self.tell_stopped_changes();
         for launch in self.launches() {
             let launched = match &launch {
                 Launch::Group(id) => self.launch_group(id),
@@ -2136,8 +2137,9 @@ impl Server {
     /// line of defence against a rule that keeps owing the same launch
     /// (decision `shared/no-candidate-without-output`). Such a start follows no
     /// failure, so the restart limits never see it.
-    pub(crate) fn admit_launch(&mut self, outputs: &[String]) -> Result<()> {
+    pub(crate) fn admit_launch(&mut self, outputs: &[String]) -> Result<bool> {
         let now = Instant::now();
+        let mut admitted = true;
         for name in outputs {
             let shows = self.owners(name).showing.is_some();
             let reason = format!(
@@ -2145,20 +2147,41 @@ impl Server {
                 crate::restart_policy::MAX_OWED_LAUNCHES
             );
             let limit = crate::manager::problem(ProblemCode::LaunchFailed, &reason);
-            let admitted = self.attempts_of(name).is_none_or(|attempts| {
+            let within = self.attempts_of(name).is_none_or(|attempts| {
                 attempts.resume_with_neighbour();
                 attempts.launch(now, shows, limit)
             });
-            if !admitted {
-                self.state.failed(
-                    name,
-                    wlr_control::protocol::ProblemCode::LaunchFailed,
-                    &reason,
-                )?;
-                bail!(reason);
+            if !within {
+                // Its neighbours have counts of their own: the plan goes around
+                // the output that is stopped.
+                eprintln!("manager: {reason}");
+                self.launch_failed(name, &reason)?;
+                let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
+                self.fail_outputs(std::slice::from_ref(name), failed, &reason);
+                admitted = false;
             }
         }
-        Ok(())
+        Ok(admitted)
+    }
+
+    /// An accepted change of a stopped wallpaper that is no new try of it, such as
+    /// another frame rate, starts nothing. It ends with the reason of the stop.
+    fn tell_stopped_changes(&mut self) {
+        let stopped: Vec<(String, wlr_control::protocol::Problem)> = self
+            .enabled
+            .iter()
+            .filter(|name| self.rejections.owes(name))
+            .filter(|name| !self.owners(name).has_process())
+            .filter_map(|name| Some((name.clone(), self.stopped_without_recover(name)?)))
+            .collect();
+        for (name, problem) in stopped {
+            let reason = problem
+                .message
+                .as_deref()
+                .unwrap_or("its launches are stopped");
+            let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
+            self.fail_outputs(&[name], failed, reason);
+        }
     }
 
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.
@@ -2355,7 +2378,9 @@ impl Server {
         if !self.group_launch_ready(id, &specification.members) {
             return Ok(false);
         }
-        self.admit_launch(&names)?;
+        if !self.admit_launch(&names)? {
+            return Ok(false);
+        }
         for member in &specification.members {
             self.state.recovered(&member.output)?;
         }
@@ -2535,7 +2560,9 @@ impl Server {
             !self.output_requires_recovery(name),
             crate::manager::OutputRecoveryRequired
         );
-        self.admit_launch(&[name.to_owned()])?;
+        if !self.admit_launch(&[name.to_owned()])? {
+            return Ok(());
+        }
         self.ensure_launch_marker()?;
         let ticket = self.state.begin(assignment.clone(), Instant::now())?;
         if let Err(error) = self.spawn_output_candidate(assignment, ticket) {
@@ -2565,6 +2592,9 @@ impl Server {
                 worker.ticket = ticket;
                 worker.transaction_revision = self.rejections.owed(name);
                 worker.launched.sound = self.wallpaper_audio_for(assignment);
+                worker.launched.files = Some(
+                    crate::manager_runtime::topology_refusals::FilesVersion::of(assignment),
+                );
                 worker.sequence = 0;
                 worker.stage = Stage::Launched;
                 worker.launched.takes_pointer = self.assignment_pointer_use(assignment).takes();
@@ -2744,7 +2774,9 @@ impl Server {
             !self.output_requires_recovery(name),
             crate::manager::OutputRecoveryRequired
         );
-        self.admit_launch(&[name.to_owned()])?;
+        if !self.admit_launch(&[name.to_owned()])? {
+            return Ok(false);
+        }
         self.ensure_launch_marker()?;
         let ticket = self
             .state
@@ -3227,7 +3259,7 @@ impl Server {
             start: true,
             asked: match activation {
                 Some(Activation::Start) => Asked::Start,
-                Some(Activation::Recover) => Asked::Choice,
+                Some(Activation::Recover) => Asked::Recover,
                 _ if command.chooses() => Asked::Choice,
                 _ => Asked::Edit,
             },

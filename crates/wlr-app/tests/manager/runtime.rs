@@ -471,6 +471,7 @@ pub(super) fn child_worker(
         script_restarting: false,
         launched: Launched::default(),
         sound_rebuild: false,
+        files_changed: false,
         audio_hosted: false,
         audio_audible: false,
         audio_detached: None,
@@ -4706,6 +4707,7 @@ fn a_saved_stop_holds_only_in_its_session_and_engine() {
 
     let mut fixture = Fixture::new();
     let assignment = fixture.scene_assignment("A");
+    let project = assignment.project.clone();
     fixture.install(vec![assignment]);
     let server = &mut fixture.server;
     server.enabled.insert("A".into());
@@ -4735,7 +4737,14 @@ fn a_saved_stop_holds_only_in_its_session_and_engine() {
     assert!(!holds(&engine, same.clone()), "another engine");
     let mut unknown = saved.clone();
     unknown.as_object_mut().unwrap().remove("stopped_in");
-    assert!(!holds(&unknown, same), "nobody can tell");
+    assert!(!holds(&unknown, same.clone()), "nobody can tell");
+    assert!(holds(&saved, same.clone()));
+    fs::write(
+        project.join("project.json"),
+        br#"{"type":"scene","file":"scene.json" }"#,
+    )
+    .unwrap();
+    assert!(!holds(&saved, same), "its files are others");
 }
 
 /// The census of the service does not answer for a Store that its last
@@ -5056,6 +5065,45 @@ fn a_wallpaper_kept_after_a_change_restarts_after_its_crash() {
             "{kept:?}"
         );
     }
+}
+
+/// The same wallpaper is chosen again. Its process shows it already, unless the
+/// files changed since it read them: then a new one prepares beside it. Neither
+/// `recover` nor an edit of something else reads the files again.
+#[cfg(target_os = "linux")]
+#[test]
+fn choosing_the_shown_wallpaper_again_reads_changed_files_only() {
+    use group_runtime::transitions::seam;
+
+    let mut fixture = Fixture::new();
+    let shown = fixture.scene_assignment("A");
+    fixture.install(vec![shown.clone()]);
+    fixture.server.enabled.insert("A".into());
+    fixture.server.state.outputs.get_mut("A").unwrap().running = true;
+    let running = showing_scene(&mut fixture, &shown);
+    let worker = fixture.server.active.get_mut("A").unwrap();
+    worker.launched.files = Some(topology_refusals::FilesVersion::of(&shown));
+    let (candidate, _peer) = fixture.cpu_worker("A");
+    seam::hand_in_output_candidate(candidate);
+    let ask = |server: &mut Server, asked| {
+        let names = BTreeSet::from(["A".to_owned()]);
+        let before = server.desired.clone();
+        server.follow_command(&names, &names, &before, asked);
+        server.launch_owed(true).unwrap();
+        server.candidates.contains_key("A")
+    };
+    let server = &mut fixture.server;
+    assert!(!ask(server, attempt::Asked::Choice), "nothing changed");
+    fs::write(
+        shown.project.join("project.json"),
+        br#"{"type":"scene","file":"scene.json","title":"another"}"#,
+    )
+    .unwrap();
+    for asked in [attempt::Asked::Recover, attempt::Asked::Edit] {
+        assert!(!ask(server, asked), "{asked:?}");
+    }
+    assert!(ask(server, attempt::Asked::Choice), "its files changed");
+    assert_eq!(server.active["A"].ticket, running, "the picture stays");
 }
 
 /// While another wallpaper prepares, the output's intent is the new one's:

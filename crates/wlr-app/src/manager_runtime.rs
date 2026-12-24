@@ -1756,6 +1756,8 @@ struct Launched {
     takes_pointer: bool,
     /// Pointer input was enabled for it at launch.
     pointer_enabled: bool,
+    /// The files of the wallpaper that it read.
+    files: Option<topology_refusals::FilesVersion>,
 }
 
 impl Launched {
@@ -1778,12 +1780,15 @@ impl Launched {
 }
 
 /// Where the stops of wallpapers were made. They say nothing about another
-/// session, nor about another engine.
+/// session, another engine or other files.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoppedIn {
     desktop: DesktopId,
     engine: String,
+    /// What stopped, by output: the wallpaper with the version of its files.
+    #[serde(default)]
+    wallpapers: BTreeMap<String, String>,
 }
 
 impl StoppedIn {
@@ -1857,6 +1862,8 @@ struct Worker {
     /// A live volume or mute change could not reach this generation: its
     /// sound is rebuilt, and it never counts as playing the wallpaper sound.
     sound_rebuild: bool,
+    /// The user chose this wallpaper again after its files had changed.
+    files_changed: bool,
     audio_hosted: bool,
     /// In-process Video or Web playback opened at launch (volume above 0,
     /// muted or not) and still possible.
@@ -3771,18 +3778,19 @@ impl Server {
         let stopped_in = StoppedIn {
             desktop: desktop_id,
             engine: refusals.engine().to_owned(),
+            wallpapers: BTreeMap::new(),
         };
         // Another session or another engine can show what failed here: the
         // wallpaper gets one new try.
-        let kept = saved
+        let before = saved
             .get(crate::config::STOPPED_IN_FIELD)
-            .is_some_and(|saved| {
-                <StoppedIn as serde::Deserialize>::deserialize(saved)
-                    .is_ok_and(|saved| saved.holds_in(&stopped_in))
-            });
-        if !kept {
-            stops.clear();
-        }
+            .and_then(|saved| <StoppedIn as serde::Deserialize>::deserialize(saved).ok())
+            .filter(|saved| saved.holds_in(&stopped_in));
+        stops.retain(|(name, _)| {
+            let stopped = before.as_ref().and_then(|saved| saved.wallpapers.get(name));
+            let now = desired.get(name).map(topology_refusals::refusal_key);
+            stopped.is_some() && stopped == now.as_ref().map(|key| &key.0)
+        });
         let attempts = attempt::Attempts::restored(&desired, stops);
         Ok(Self {
             state,
@@ -4000,15 +4008,23 @@ impl Server {
 
     /// The saved stops of `document` hold in this session with this engine.
     fn save_stopped_in(&mut self, document: &mut Value) -> Result<()> {
-        let stops = document["failures"].as_object().is_some_and(|failures| {
-            failures
-                .values()
-                .any(|failure| failure.get("recovery_required").is_some())
-        });
+        let stopped: BTreeMap<String, String> = document["failures"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, failure)| failure.get("recovery_required").is_some())
+            .filter_map(|(name, _)| {
+                Some((
+                    name.clone(),
+                    self.attempts.get(name)?.wanted_key().0.clone(),
+                ))
+            })
+            .collect();
         let fields = document
             .as_object_mut()
             .context("saved state is not an object")?;
-        if stops {
+        if !stopped.is_empty() {
+            self.stopped_in.wallpapers = stopped;
             if self.stopped_in.desktop.is_partial() {
                 self.stopped_in.desktop = DesktopId::current();
             }
@@ -4630,7 +4646,9 @@ impl Server {
                 &previous_desired,
                 if activation == Some(Activation::Start) {
                     attempt::Asked::Start
-                } else if activation == Some(Activation::Recover) || chosen_by_user {
+                } else if activation == Some(Activation::Recover) {
+                    attempt::Asked::Recover
+                } else if chosen_by_user {
                     attempt::Asked::Choice
                 } else {
                     attempt::Asked::Edit
@@ -5395,6 +5413,7 @@ impl Server {
             owned_scope::LaunchSource::Spare(spare) => spare.token.clone(),
             owned_scope::LaunchSource::Parked(parked) => parked.token.clone(),
         };
+        let files = topology_refusals::FilesVersion::of(assignment);
         let saved_sound = self.wallpaper_audio_for(assignment);
         let silent = self.silent_for([assignment.output.as_str()]);
         let sound = if silent {
@@ -5428,6 +5447,7 @@ impl Server {
         }
         worker.launched.sound = saved_sound;
         worker.launched.silent = silent;
+        worker.launched.files = Some(files);
         worker.transaction_revision = self.rejections.owed(&assignment.output);
         Ok(worker)
     }
@@ -5526,7 +5546,8 @@ impl Server {
     /// wallpaper's sound route and the pointer policy (decision
     /// `shared/web-groups`).
     fn generation_serves(&self, worker: &Worker, assignment: &Assignment) -> bool {
-        self.worker_sound_matches(worker, assignment)
+        !worker.files_changed
+            && self.worker_sound_matches(worker, assignment)
             && self.worker_pointer_matches(worker, assignment)
     }
 
@@ -5681,8 +5702,10 @@ impl Server {
                 silent: false,
                 takes_pointer,
                 pointer_enabled,
+                files: None,
             },
             sound_rebuild: false,
+            files_changed: false,
             audio_hosted,
             audio_audible,
             audio_detached: None,

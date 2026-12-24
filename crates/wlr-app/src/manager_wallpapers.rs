@@ -40,6 +40,12 @@ impl Worker {
     pub(super) fn wallpaper_sound_disabled(&self) -> bool {
         self.launched.silent || self.audio_detached.is_some()
     }
+
+    /// A command asked for what this process cannot give: its sound back, or the
+    /// files as they are now.
+    pub(super) fn to_rebuild(&self) -> bool {
+        self.sound_rebuild || self.files_changed
+    }
 }
 
 /// What a wallpaper key is resolved from.

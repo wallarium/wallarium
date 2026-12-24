@@ -829,16 +829,21 @@ fn stop_and_quiesce_evict_before_extinction() {
 fn a_key_serves_what_the_process_fixed_at_launch() {
     let fixture = fixture();
     let first = scene(&fixture, "A", "first");
+    let wants = fixture.server.launch_wants(&first);
+    let files = wants.files.clone();
     let key = ParkKey {
         assignment: first.clone(),
-        launched: Launched::default(),
+        launched: Launched {
+            files: Some(files.clone()),
+            ..Launched::default()
+        },
     };
-    let wants = fixture.server.launch_wants(&first);
     assert!(key.serves(&first, &wants));
     let mut other_output = first.clone();
     other_output.output = "B".into();
     assert!(!key.serves(&other_output, &wants));
     let louder = Wants {
+        files: files.clone(),
         sound: crate::config::WallpaperAudio {
             volume: 0,
             mute: true,
@@ -848,6 +853,7 @@ fn a_key_serves_what_the_process_fixed_at_launch() {
     };
     assert!(key.serves(&first, &louder), "mute changes live");
     let rerouted = Wants {
+        files: files.clone(),
         sound: crate::config::WallpaperAudio {
             sink: Some("other".into()),
             ..crate::config::WallpaperAudio::default()
@@ -867,10 +873,18 @@ fn a_key_serves_what_the_process_fixed_at_launch() {
         },
     };
     let off = Wants {
+        files: files.clone(),
         sound: Default::default(),
         pointer: false,
     };
     assert!(!taking.serves(&first, &off), "pointer policy changed");
+    fs::write(
+        first.project.join("project.json"),
+        br#"{"type":"scene","file":"scene.json","title":"another"}"#,
+    )
+    .unwrap();
+    let reread = fixture.server.launch_wants(&first);
+    assert!(!key.serves(&first, &reread), "it read other files");
 }
 
 /// Changed settings keep the parked processes that still fit: a smaller

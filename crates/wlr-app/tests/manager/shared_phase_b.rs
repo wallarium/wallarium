@@ -1923,6 +1923,40 @@ fn an_unchanged_assignment_of_the_members_still_requires_recover() {
     assert_eq!(server.revision, revision, "nothing was saved");
 }
 
+/// A shared process that read other files than there are now is replaced for all
+/// its outputs when the user picks the wallpaper again for one of them.
+#[test]
+fn choosing_the_same_wallpaper_with_changed_files_replaces_the_shared_process() {
+    use crate::manager_runtime::topology_refusals::FilesVersion;
+
+    let mut fixture = running();
+    let server = &mut fixture.base.server;
+    let chosen = server.desired["A"].clone();
+    let read = FilesVersion::of(&chosen);
+    server.groups.get_mut("desk").unwrap().worker.launched.files = Some(read);
+    let choose = |server: &mut Server| {
+        let assignments = wlr_control::protocol::OutputAssignments::new(vec![chosen.to_wire()]);
+        run_accepted(
+            server,
+            Request::SetAssignment {
+                assignments: assignments.unwrap(),
+                wallpapers: Default::default(),
+                expected_assignment: None,
+            },
+        )
+        .expect("the user's choice is accepted");
+    };
+    choose(server);
+    assert!(!server.groups["desk"].worker.files_changed);
+    let project = chosen.project.join("project.json");
+    let mut document: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    document["title"] = json!("another");
+    std::fs::write(&project, serde_json::to_vec(&document).unwrap()).unwrap();
+    choose(server);
+    assert!(server.groups["desk"].worker.files_changed);
+    assert!(server.launch_owed_for("A") && server.launch_owed_for("B"));
+}
+
 /// The user picks the same wallpaper again for one member of a process that
 /// failed: the process starts once more for every output it shows, as after
 /// `recover`.
