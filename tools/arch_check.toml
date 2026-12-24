@@ -17,7 +17,7 @@ wlr-app = [
     "wlr-video", "wlr-web",
 ]
 wlr-audio = []
-wlr-config = ["wlr-control"]
+wlr-config = ["wlr-control", "wlr-host-env"]
 wlr-content = ["wlr-cpu", "wlr-script-protocol"]
 wlr-control = ["wlr-process"]
 wlr-cpu = []

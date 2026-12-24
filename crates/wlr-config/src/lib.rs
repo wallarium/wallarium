@@ -1,9 +1,9 @@
 //! A person's settings (`config.toml`): reading, problems with their place,
 //! edits, the file they are in, and what they ask for on each monitor.
 //!
-//! The crate looks for no wallpapers, does not decide when something is shown
-//! and builds no sentences: a [`Problem`] carries a code and parameters, and the
-//! program that shows it chooses the words (decision `architecture/one-settings-file`).
+//! The crate looks for no wallpapers and does not decide when something is shown.
+//! A [`Problem`] carries a code and parameters; the sentences for a person are
+//! in [`words`] alone.
 //!
 //! - [`read`] returns the valid settings and every problem of the text.
 //! - [`edit`] changes single keys and leaves every other byte as it was.
@@ -36,6 +36,7 @@ mod resolve;
 mod settings;
 mod syntax;
 mod value;
+pub mod words;
 
 pub use choice::{Choice, Chosen};
 pub use edit::{Change, edit};

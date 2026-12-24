@@ -33,6 +33,7 @@ use wlr_gui::{
     },
     change::{self, Edit},
     errors::{self, ErrorKey},
+    file_trouble::FileTrouble,
     i18n::{self, LanguageChoice},
     inflight::{Gate, Start},
     instance::{Launch, Page},
@@ -89,6 +90,8 @@ const TOAST_VERDICTS_NOT_SAVED: i32 = 41;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(70);
 /// Maximum wait for a status that includes an accepted machine-wide edit.
 const MANAGER_EDIT_PENDING_LIMIT: Duration = Duration::from_secs(150);
+/// How long the settings file is wrong before the window says so.
+const FILE_TROUBLE_DELAY: Duration = Duration::from_secs(1);
 const FORGET_STATUS_RETRY: Duration = Duration::from_secs(5);
 /// Largest preview size decoded for cards and the details panel (physical px).
 pub const CARD_THUMB_PX: u32 = 420;
@@ -705,6 +708,8 @@ pub struct App {
     ledger: Ledger,
     settings_path: Option<PathBuf>,
     settings_trouble: Option<Trouble>,
+    /// Runs while a new trouble of the settings file is not said yet.
+    file_trouble_timer: Timer,
     /// Writes and watches the settings file.
     keeper: Option<Keeper>,
     /// The latest [`Keeper::change`]: older news of the file are out of date.
@@ -898,6 +903,7 @@ impl App {
             thumbs: None,
             hover_player: None,
             selected_player: None,
+            file_trouble_timer: Timer::default(),
             hover_timer: Timer::default(),
             query_timer: Timer::default(),
             toast_timers: Vec::new(),
@@ -2419,6 +2425,7 @@ impl App {
                 self.sound_offline();
                 self.typing = None;
                 self.status = None;
+                self.show_settings_trouble();
                 #[cfg(target_os = "linux")]
                 crate::plasma_ui::status(None);
                 self.inspecting = None;
@@ -2821,6 +2828,7 @@ impl App {
             self.update_picks();
         }
         self.sound_status();
+        self.show_settings_trouble();
         #[cfg(target_os = "linux")]
         crate::plasma_ui::status(self.status.as_ref());
         if hotplug && let Some(link) = &self.link {
@@ -3712,20 +3720,49 @@ impl App {
         }
     }
 
-    fn show_settings_trouble(&self) {
-        let (code, line, reason) = match &self.settings_trouble {
-            None => (0, 0, ""),
-            Some(Trouble::ReadOnly) => (1, 0, ""),
-            Some(Trouble::Mistake(line)) => (2, i32::try_from(*line).unwrap_or(i32::MAX), ""),
-            Some(Trouble::Unreadable(reason)) => (3, 0, reason.as_str()),
-        };
-        let path = self.settings_path.as_deref();
-        let path = path.map(|path| wlr_gui::paths::shown(path, self.home.as_deref()));
+    /// Says what is wrong with the settings file, or takes it back. A file that does
+    /// not act is spoken of only after [`FILE_TROUBLE_DELAY`]: an editor may leave it
+    /// empty or absent for a moment while it saves.
+    fn show_settings_trouble(&mut self) {
+        let locked = self.settings_trouble.is_some();
+        self.backend(|b| b.set_settings_locked(locked));
+        let trouble = self.file_trouble();
+        let new = trouble.as_ref().is_some_and(FileTrouble::file_does_not_act)
+            && self.backend(|b| b.get_file_does_not_act()) == Some(false);
+        if !new {
+            self.file_trouble_timer.stop();
+            self.say_file_trouble(trouble.as_ref());
+        } else if !self.file_trouble_timer.running() {
+            self.file_trouble_timer
+                .start(TimerMode::SingleShot, FILE_TROUBLE_DELAY, || {
+                    with_app(|app| app.say_file_trouble(app.file_trouble().as_ref()));
+                });
+        }
+    }
+
+    fn file_trouble(&self) -> Option<FileTrouble> {
+        FileTrouble::of(
+            self.status
+                .as_ref()
+                .and_then(|status| status.config.as_ref()),
+            self.settings_trouble.as_ref(),
+            self.settings_path.as_deref().unwrap_or(Path::new("")),
+        )
+    }
+
+    fn say_file_trouble(&self, trouble: Option<&FileTrouble>) {
+        let home = self.home.as_deref();
+        let title = trouble.map(FileTrouble::title).unwrap_or_default();
+        let text = trouble
+            .map(|trouble| trouble.text(home))
+            .unwrap_or_default();
+        let folder = trouble.and_then(|trouble| trouble.path().parent());
+        let folder = folder.map(|folder| folder.to_string_lossy().into_owned());
         self.backend(|b| {
-            b.set_settings_file(path.unwrap_or_default().into());
-            b.set_settings_trouble(code);
-            b.set_settings_mistake_line(line);
-            b.set_settings_unreadable(reason.into());
+            b.set_file_does_not_act(trouble.is_some_and(FileTrouble::file_does_not_act));
+            b.set_file_trouble_title(title.into());
+            b.set_file_trouble_text(text.into());
+            b.set_file_trouble_folder(folder.unwrap_or_default().into());
         });
     }
 
@@ -3798,6 +3835,7 @@ impl App {
         self.backend(|b| b.set_tags(view::strings(tag_labels)));
         self.refilter();
         self.refresh_details();
+        self.show_settings_trouble();
         self.load_monitor_settings(false);
     }
 

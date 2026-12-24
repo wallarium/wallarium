@@ -118,7 +118,7 @@ export component SettingsPage inherits Rectangle {
     property <bool> automatic-rules-editable: root.power-editable && Backend.desktop-policy == 1;
     property <bool> show-caps: false;
     // What the application itself keeps in the settings file.
-    property <bool> file-editable: Backend.settings-trouble == 0;
+    property <bool> file-editable: !Backend.settings-locked;
     ScrollView {
         HorizontalLayout {
             alignment: center;
@@ -143,7 +143,7 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
 
-                if !root.file-editable: SettingsFileTrouble { }
+                if Backend.file-trouble-title != "" && !Backend.file-does-not-act: SettingsFileTrouble { }
 
                 Card {
                     // Both names, so the switch is found in a language one cannot read.

@@ -11,6 +11,7 @@ import { FocusTarget } from "focus.slint";
 import { CatalogPage } from "catalog.slint";
 import { MonitorsPage } from "monitors.slint";
 import { SettingsPage } from "settings.slint";
+import { SettingsFileTrouble } from "settings_file.slint";
 import { ServiceBackend, ServiceStartButton } from "service.slint";
 import { RateBackend } from "playback.slint";
 import { Onboarding, PickData, SetupWizard, WizardButton, WizardFocusGuard } from "onboarding.slint";
@@ -562,34 +563,42 @@ export component AppWindow inherits Window {
             }
 
             // Content.
-            Rectangle {
+            VerticalLayout {
                 horizontal-stretch: 1;
-                PageEnter {
-                    active: Backend.page == 0;
-                    duration: 150ms;
-                    veil-color: Theme.bg;
-                    catalog := CatalogPage { compact: root.compact-pages; }
+                if Backend.file-does-not-act: VerticalLayout {
+                    padding: 16px;
+                    padding-bottom: 0px;
+                    SettingsFileTrouble { }
                 }
-                if root.monitors-visited: PageEnter {
-                    active: root.monitors-active;
-                    warm: root.monitors-warm;
-                    duration: 150ms;
-                    veil-color: Theme.bg;
-                    MonitorsPage { compact: root.compact-pages; }
-                    // Prime fontconfig fallback before a catalog title needs these scripts.
-                    if root.monitors-warm: Text {
-                        x: 0px;
-                        y: 0px;
-                        text: "▸ 漢字 かな 한글 ✓";
-                        color: Theme.text;
+                Rectangle {
+                    vertical-stretch: 1;
+                    PageEnter {
+                        active: Backend.page == 0;
+                        duration: 150ms;
+                        veil-color: Theme.bg;
+                        catalog := CatalogPage { compact: root.compact-pages; }
                     }
-                }
-                if Backend.page == 2 || root.settings-warm: PageEnter {
-                    active: Backend.page == 2;
-                    warm: root.settings-warm;
-                    duration: 150ms;
-                    veil-color: Theme.bg;
-                    SettingsPage { }
+                    if root.monitors-visited: PageEnter {
+                        active: root.monitors-active;
+                        warm: root.monitors-warm;
+                        duration: 150ms;
+                        veil-color: Theme.bg;
+                        MonitorsPage { compact: root.compact-pages; }
+                        // Prime fontconfig fallback before a catalog title needs these scripts.
+                        if root.monitors-warm: Text {
+                            x: 0px;
+                            y: 0px;
+                            text: "▸ 漢字 かな 한글 ✓";
+                            color: Theme.text;
+                        }
+                    }
+                    if Backend.page == 2 || root.settings-warm: PageEnter {
+                        active: Backend.page == 2;
+                        warm: root.settings-warm;
+                        duration: 150ms;
+                        veil-color: Theme.bg;
+                        SettingsPage { }
+                    }
                 }
             }
         }
