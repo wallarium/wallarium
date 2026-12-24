@@ -6,7 +6,7 @@ import { Theme, Labels } from "theme.slint";
 import { Backend, MonitorData } from "backend.slint";
 import { ErrorText } from "errors.slint";
 import { RejectedCallout } from "rejected.slint";
-import { Button, Callout, DetailsLink, Divider, Dot, EmptyState, Icon, Notice, PolicyRow, ReservedWrapText, Row, Section, Segmented, Spinner, StatusNote, Toggle } from "widgets.slint";
+import { Button, Callout, DetailsLink, Divider, Dot, EmptyState, Icon, Note, Notice, PolicyRow, ReservedWrapText, Row, Section, Segmented, Spinner, StatusNote, Toggle } from "widgets.slint";
 import { MonitorMap } from "details.slint";
 import { FadingDesktopMapBadge, DesktopNotices, DesktopText } from "desktop_warning.slint";
 import { PageNote } from "page_note.slint";
@@ -751,6 +751,14 @@ export component MonitorsPage inherits Rectangle {
                                                 overflow: elide;
                                             }
                                         }
+                                    }
+                                }
+                                if m.absent != "": VerticalLayout {
+                                    padding-top: 8px;
+                                    Note {
+                                        icon: @image-url("icons/alert.svg");
+                                        tint: Theme.warning;
+                                        text: m.absent;
                                     }
                                 }
                                 PageNote {

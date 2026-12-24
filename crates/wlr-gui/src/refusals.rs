@@ -6,6 +6,31 @@ use wlr_control::protocol::RefusedKey;
 
 use crate::tr;
 
+/// The settings that have a control with a note beside it (`RefusedNote` of
+/// `ui/*.slint`), besides the options of a wallpaper (`property.…`).
+const PLACES: [&str; 20] = [
+    "input.mouse",
+    "monitor.fit",
+    "monitor.fps",
+    "monitor.position",
+    "monitor.when_covered",
+    "monitor.when_fullscreen",
+    "performance.keep_recent",
+    "performance.share_identical",
+    "power.automatic",
+    "power.idle_after",
+    "power.on_battery",
+    "power.when_idle",
+    "power.when_locked",
+    "wallpaper.frame_pacing",
+    "wallpaper.mouse",
+    "wallpaper.muted",
+    "wallpaper.react_to_sound",
+    "wallpaper.speed",
+    "wallpaper.video_color",
+    "wallpaper.volume",
+];
+
 /// The last refusal, by the place of the control.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Refusals(BTreeMap<String, String>);
@@ -34,7 +59,7 @@ impl Refusals {
 
 /// The control of a full key of the settings file: `monitor.fps` for
 /// `monitor.DP-1.fps`, `wallpaper.volume` for `wallpaper."~/a.b".volume`,
-/// `property.rays` for a wallpaper's own option.
+/// `property.rays` for a wallpaper's own option. `None`: the window has none.
 fn place(key: &str) -> Option<String> {
     let parts = parts(key);
     let (last, rest) = parts.split_last()?;
@@ -42,7 +67,8 @@ fn place(key: &str) -> Option<String> {
     if rest.last().is_some_and(|part| part == "properties") {
         return Some(format!("property.{last}"));
     }
-    Some(format!("{section}.{last}"))
+    let place = format!("{section}.{last}");
+    PLACES.contains(&place.as_str()).then_some(place)
 }
 
 /// The names in a dotted key; a dot in quotes separates nothing.
@@ -63,16 +89,17 @@ fn parts(key: &str) -> Vec<String> {
     parts
 }
 
-/// `None`: the control itself goes, so there is no place to say it.
+/// What to do at the control about a refusal with this `code`. `None`: there is
+/// something else to correct, or the control itself goes; a notice says it.
 fn advice(code: &str) -> Option<String> {
     let text = match code {
-        "unknown-property" => return None,
         "wrong-value" | "wrong-property-value" => {
             tr!("The wallpaper service does not accept this value. Choose another one.")
         }
-        _ => tr!(
+        "unknown-key" | "unknown-wallpaper-key" => tr!(
             "The wallpaper service does not know this setting. Update the app and the engine to the same build."
         ),
+        _ => return None,
     };
     Some(text.to_owned())
 }
@@ -114,5 +141,42 @@ mod tests {
         // The row of a property that is gone goes too.
         let gone = [refused("wallpaper.12.properties.rays", "unknown-property")];
         assert!(!Refusals::of(&gone).covers(&gone));
+    }
+
+    /// Without a note beside a control the common notice has to speak.
+    #[test]
+    fn what_has_no_place_is_not_taken_for_said() {
+        for (key, code) in [
+            ("monitor.DP-9", "unknown-monitor"),
+            ("monitor.DP-1.fps", "twice"),
+            ("performance.keep_recent_for", "wrong-value"),
+            ("wallpaper.12", "wrong-name"),
+            ("sound.mute_when_other_apps_play", "wrong-value"),
+        ] {
+            let refused = [RefusedKey {
+                key: key.into(),
+                code: code.into(),
+                similar: None,
+            }];
+            assert!(!Refusals::of(&refused).covers(&refused), "{key} {code}");
+        }
+    }
+
+    #[test]
+    fn every_place_has_its_note_in_the_window() {
+        let ui = concat!(env!("CARGO_MANIFEST_DIR"), "/ui");
+        let files = std::fs::read_dir(ui).expect("the interface");
+        let text: String = files
+            .map(|file| file.expect("an entry").path())
+            .filter(|path| path.extension().is_some_and(|kind| kind == "slint"))
+            .map(|path| std::fs::read_to_string(path).expect("a file"))
+            .collect();
+        let mut noted: Vec<&str> = text
+            .split("RefusedNote { place: \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        noted.sort_unstable();
+        assert_eq!(noted, PLACES);
     }
 }

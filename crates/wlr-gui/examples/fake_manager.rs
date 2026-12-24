@@ -18,8 +18,7 @@
 //! `change` keeps a settings text in memory and reads, edits and applies it with
 //! `wlr-config`, as the service does with the file; the older commands work
 //! beside it. Names are looked up in the Steam libraries and in `--library DIR`.
-//! A name that leads nowhere leaves the monitor without a wallpaper (`wallpaper`
-//! without `desired`). `--refuse` refuses it too.
+//! A name that leads nowhere is `absent`, and the monitor keeps what it showed. `--refuse` refuses it too.
 //!
 //! Display processes (decision `shared/auto-topology`), as the status shows
 //! them: a command merges the outputs it touches whose assignments have the
@@ -112,15 +111,15 @@ use wlr_control::protocol::{
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
-        Assignment, ClientFrame, DesktopMode, DesktopPolicyStatus, DesktopStacking, ErrorBody,
-        ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
-        ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus, PageStatus, PauseState,
-        PhysicalSize, PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState,
-        Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, ProjectKind,
-        PropertyOutcome, PropertySchema, RejectedAssignment, RejectedCode, Reply, Request,
-        RestartState, SeparateReason, ServerFrame, ServerHello, SettingsChange, SharedSupport,
-        Stage, Status, Support, Target, TransactionPhase, Transform, Transition, Verdict,
-        WallpaperCapabilities,
+        AbsentCode, AbsentWallpaper, Assignment, ClientFrame, DesktopMode, DesktopPolicyStatus,
+        DesktopStacking, ErrorBody, ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect,
+        LiveOutcome, LogicalGeometry, ManagerPower, ManagerSettings, Offer, OutputInfo,
+        OutputStatus, PageStatus, PauseState, PhysicalSize, PlaybackRateSupport, PowerEffect,
+        PowerMode, PowerPolicy, PowerState, Problem, ProblemCode, ProcessId, ProcessKind,
+        ProcessRestart, ProcessStatus, ProjectKind, PropertyOutcome, PropertySchema,
+        RejectedAssignment, RejectedCode, Reply, Request, RestartState, SeparateReason,
+        ServerFrame, ServerHello, SettingsChange, SharedSupport, Stage, Status, Support, Target,
+        TransactionPhase, Transform, Transition, Verdict, WallpaperCapabilities,
     },
 };
 use wlr_gui::catalog::project::{ProjectType, read_project};
@@ -131,7 +130,7 @@ use wlr_host_env::steam;
 mod change;
 
 use change::{Folders, Held, Plan, Saved};
-use wlr_config::Planned;
+use wlr_config::{Absent, Planned};
 
 struct OutputState {
     desired: Assignment,
@@ -180,7 +179,7 @@ struct State {
     /// The settings `change` edits.
     saved: Saved,
     /// Wallpapers chosen for a monitor and not found, by output.
-    absent: BTreeMap<String, String>,
+    absent: BTreeMap<String, (String, AbsentWallpaper)>,
 }
 
 /// What `--sound` makes every playing wallpaper report.
@@ -978,11 +977,14 @@ fn bare_status(state: &State) -> Status {
                     stage: Stage::Stopped,
                     ..OutputStatus::default()
                 };
+                if let Some((wallpaper, why)) = state.absent.get(name).cloned() {
+                    (status.wallpaper, status.absent) = (Some(wallpaper), Some(why));
+                }
                 let Some(out) = state.assignments.get(name) else {
-                    status.wallpaper = state.absent.get(name).cloned();
                     return status;
                 };
-                status.wallpaper = state.folders.name_of(&out.desired);
+                let shown = || state.folders.name_of(&out.desired);
+                status.wallpaper = status.wallpaper.or_else(shown);
                 status.stage = out.stage;
                 status.transition = RECONFIGURING
                     .get()
@@ -1769,6 +1771,20 @@ fn held(state: &State) -> Held {
     }
 }
 
+fn absent(why: &Absent) -> AbsentWallpaper {
+    let of = |code, base: Option<String>, reason: Option<&String>| AbsentWallpaper {
+        code,
+        base,
+        reason: reason.cloned(),
+    };
+    match why {
+        Absent::NotFound => of(AbsentCode::NotFound, None, None),
+        Absent::BaseNotFound(base) => of(AbsentCode::BaseNotFound, Some(base.to_string()), None),
+        Absent::Unsupported(reason) => of(AbsentCode::Unsupported, None, Some(reason)),
+        Absent::Broken(reason) => of(AbsentCode::Broken, None, Some(reason)),
+    }
+}
+
 fn plan_change(state: &State, change: &SettingsChange) -> Result<Plan, ErrorBody> {
     change::plan(
         change,
@@ -1808,12 +1824,16 @@ fn accept_change(
         state.absent.remove(&name);
         let assignment = match planned {
             Planned::Show { assignment, .. } => *assignment,
-            Planned::Nothing | Planned::Absent { .. } => {
-                if let Planned::Absent { wallpaper, .. } = planned {
-                    state.absent.insert(name.clone(), wallpaper.to_string());
-                }
+            Planned::Nothing => {
                 state.assignments.remove(&name);
                 state.process.remove(&name);
+                continue;
+            }
+            // What was there stays.
+            Planned::Absent { wallpaper, why } => {
+                state
+                    .absent
+                    .insert(name, (wallpaper.to_string(), absent(&why)));
                 continue;
             }
         };
@@ -2939,8 +2959,11 @@ mod tests {
             unreachable!()
         };
         let first = status.outputs.iter().find(|o| o.name == "DP-1").unwrap();
-        assert_eq!(first.desired, None);
+        let kept = first.desired.as_ref().map(|desired| &desired.project);
+        assert_eq!(kept, Some(&key_of(&root.join("aurora"))));
         assert_eq!(first.wallpaper.as_deref(), Some("nowhere"));
+        let code = first.absent.as_ref().map(|absent| absent.code);
+        assert_eq!(code, Some(AbsentCode::NotFound));
         std::fs::remove_dir_all(root).unwrap();
     }
 

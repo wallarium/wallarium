@@ -21,8 +21,8 @@ use wlr_control::{
     discovery::{self, Endpoint, SOCKET_ENV, Source},
     framing::FrameError,
     protocol::{
-        DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet, RefusedKey, Reply, Request,
-        SettingsChange, parse_manager_settings,
+        AbsentCode, AbsentWallpaper, DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet,
+        RefusedKey, Reply, Request, SettingsChange, Status, WithoutEffect, parse_manager_settings,
     },
 };
 
@@ -61,7 +61,72 @@ pub(super) fn run(state_dir: Option<&Path>, cli: &Value) -> Result<()> {
             }
         }
     };
-    answer(client.request(request), &endpoint)
+    let chosen: Vec<String> = match &request {
+        Request::Change(change) => change.wallpaper_chosen_for().map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    let reply = client.request(request);
+    let told = match &reply {
+        Ok(Reply::Changed {
+            without_effect,
+            status,
+            ..
+        }) => told(&chosen, without_effect, status),
+        _ => Ok(()),
+    };
+    answer(reply, &endpoint)?;
+    told
+}
+
+/// What a person has to know of an accepted change besides the state after it:
+/// settings that do nothing, and as an error the `chosen` wallpapers that this
+/// machine cannot show.
+fn told(chosen: &[String], without_effect: &[WithoutEffect], status: &Status) -> Result<()> {
+    for line in without_effect {
+        // `Scene`, `Video`, `Web`.
+        eprintln!(
+            "note: {} does nothing for a wallpaper of the kind {:?}",
+            line.key, line.kind
+        );
+    }
+    let outputs = status.outputs.iter();
+    let absent: String = outputs
+        .filter(|output| chosen.contains(&output.name))
+        .filter_map(|output| {
+            let absent = output.absent.as_ref()?;
+            let name = output.wallpaper.as_deref().unwrap_or("?");
+            let stays = match output.desired {
+                Some(_) => "; the previous wallpaper stays",
+                None => "",
+            };
+            Some(format!(
+                "\n  {}: {}{stays}",
+                output.name,
+                missing(name, absent)
+            ))
+        })
+        .collect();
+    ensure!(
+        absent.is_empty(),
+        "the change is accepted, but a chosen wallpaper cannot be shown:{absent}"
+    );
+    Ok(())
+}
+
+/// Why the wallpaper called `name` cannot be shown and what to do.
+fn missing(name: &str, absent: &AbsentWallpaper) -> String {
+    let reason = absent.reason.as_deref().unwrap_or("no reason given");
+    match absent.code {
+        AbsentCode::NotFound => format!(
+            "there is no wallpaper {name} on this machine: check the name, or add its folder to the library"
+        ),
+        AbsentCode::BaseNotFound => format!(
+            "{name} is a preset, and the wallpaper {} it is made for is not on this machine",
+            absent.base.as_deref().unwrap_or("?")
+        ),
+        AbsentCode::Unsupported => format!("Wallarium does not run {name}: {reason}"),
+        AbsentCode::Broken => format!("{name} is damaged: {reason}"),
+    }
 }
 
 /// Writes the keys of `change` into `section`, section by section.
@@ -969,6 +1034,39 @@ mod tests {
             assert!(result.is_err(), "the fake manager refuses: {cli}");
             assert_eq!(requests, [expected], "{cli}");
         }
+    }
+
+    /// A mistyped name is accepted, as in the file, and must not look like success.
+    #[test]
+    fn a_chosen_wallpaper_that_is_not_here_is_an_error() {
+        let status = |absent: Value| -> Status {
+            let mut output = json!({"name":"DP-1","stage":"active","enabled":true,
+                "paused":{"manual":false,"automatic":false},"confirmed":null,"desired":null,
+                "last_failure":null,"recovery":null,"generation":null,"connected":true,
+                "wallpaper":"auorra"});
+            if !absent.is_null() {
+                output["absent"] = absent;
+            }
+            serde_json::from_value(json!({"revision":3,"durability_unknown":false,
+                "previous_owner_unconfirmed":false,"last_error":null,
+                "desktop_policy":{"mode":"auto"},"outputs":[output],"wallpapers":[],"settings":{},
+                "installation":wlr_control::protocol::InstallationStatus::default()}))
+            .unwrap()
+        };
+        let chosen = ["DP-1".to_owned()];
+        let lost = status(json!({"code":"not-found"}));
+        let error = super::told(&chosen, &[], &lost).unwrap_err().to_string();
+        assert!(
+            error.contains("DP-1: there is no wallpaper auorra"),
+            "{error}"
+        );
+        assert!(!error.contains("stays"), "nothing was there: {error}");
+        let base = status(json!({"code":"base-not-found","base":"12"}));
+        let error = super::told(&chosen, &[], &base).unwrap_err().to_string();
+        assert!(error.contains("the wallpaper 12"), "{error}");
+        // Another setting of the same monitor is no choice of a wallpaper.
+        assert!(super::told(&[], &[], &lost).is_ok());
+        assert!(super::told(&chosen, &[], &status(Value::Null)).is_ok());
     }
 
     /// A refused change names every key and what to do about it.

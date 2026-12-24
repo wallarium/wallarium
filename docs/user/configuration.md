@@ -211,7 +211,8 @@ EOF
 
 The change is accepted as a whole or not at all. If something in it does not fit, nothing changes, the
 command exits with 1 and names every such key with what to correct. An accepted change prints the
-state after it as JSON; new wallpapers appear a moment later.
+state after it as JSON; new wallpapers appear a moment later. If a wallpaper you named is not on this
+computer, the change is accepted, the previous wallpaper stays, and the command says so and exits with 1.
 
 ## Choosing the GPU and system tools
 

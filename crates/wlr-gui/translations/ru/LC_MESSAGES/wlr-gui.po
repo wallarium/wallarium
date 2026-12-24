@@ -2213,3 +2213,18 @@ msgstr "Служба обоев не принимает это значение.
 
 msgid "The wallpaper service does not know this setting. Update the app and the engine to the same build."
 msgstr "Служба обоев не знает эту настройку. Обновите приложение и движок до одной сборки."
+
+msgid "The settings file names the preset {}, and the wallpaper it is made for is not on this computer: {}"
+msgstr "В файле настроек указан пресет {}, а обоев, для которых он сделан, нет на диске: {}"
+
+msgid "The wallpaper from the settings file is not on this computer: {}"
+msgstr "Обоев из файла настроек нет на диске: {}"
+
+msgid "The settings file names a wallpaper of a kind that Wallarium does not run: {}"
+msgstr "В файле настроек указаны обои, которые Wallarium не запускает: {}"
+
+msgid "The wallpaper from the settings file is damaged: {}"
+msgstr "Обои из файла настроек повреждены: {}"
+
+msgid "The previous wallpaper stays."
+msgstr "Остаются прежние обои."
