@@ -108,7 +108,7 @@ struct World {
     /// The surfaces on each monitor, the topmost last: the process that
     /// presented there and its project.
     pictures: std::collections::BTreeMap<String, Vec<(u32, PathBuf)>>,
-    /// Every picture that came to a monitor, and its project.
+    /// Every picture that came to a monitor or was uncovered, and its project.
     presented: Vec<(String, PathBuf)>,
     /// Two processes do not fit into memory: the old one has to go first
     /// (decision `shared/group-candidate-fit`).
@@ -119,6 +119,8 @@ struct World {
     short_of: std::collections::BTreeSet<String>,
     /// Monitors whose wallpaper got another volume and no new picture since.
     resounded: std::collections::BTreeSet<String>,
+    /// The wallpaper the person chose last for each monitor, shown or not.
+    chosen: std::collections::BTreeMap<String, PathBuf>,
     /// Pictures of processes that ended since the manager last looked.
     just_gone: Vec<(String, PathBuf)>,
     /// Monitors the manager left dark in passing although they were to show.
@@ -227,6 +229,7 @@ impl World {
             scarce: false,
             short_of: Default::default(),
             resounded: Default::default(),
+            chosen: Default::default(),
             just_gone: Vec::new(),
             darkened: Vec::new(),
             passes: 0,
@@ -464,28 +467,31 @@ impl World {
         };
         let server = &self.fixture.server;
         let wanted = server.enabled.contains(output) && server.desired.contains_key(output);
-        // Only another wallpaper is worth a dark monitor, and only the old
-        // process gives way.
-        // An edited fit is another picture too.
-        let fit = |of: &Assignment| of.fit.clone();
-        let seen = server.state.outputs.get(output);
-        let seen = seen.and_then(|state| state.confirmed.as_ref()).map(fit);
-        let another = wanted && {
-            let desired = &server.desired[output];
-            desired.project != *project || seen.is_some_and(|seen| seen != desired.fit)
-        };
-        let old = !server
+        let mut next = server
             .candidates
             .values()
-            .any(|worker| worker.owned.id() == pid)
-            && !server
-                .group_candidates
-                .values()
-                .any(|group| group.worker.owned.id() == pid);
-        // Without memory for two, another sound takes the old one off as well.
-        let excused = old
-            && (another && self.short_of.contains(output)
-                || self.scarce && (another || self.resounded.contains(output)));
+            .chain(server.group_candidates.values().map(|group| &group.worker));
+        let old = !next.any(|worker| worker.owned.id() == pid);
+        let desired = &server.desired;
+        let seen = server.state.outputs.get(output);
+        let seen = seen.and_then(|state| state.confirmed.as_ref());
+        // The settings of a picture on its way are not known here.
+        let seen = seen.filter(|seen| old && seen.project == *project);
+        // What the manager goes back to by itself is no other choice; an edited
+        // fit is another picture too.
+        let another = wanted
+            && (desired[output].project != *project && self.chosen.get(output) != Some(project)
+                || seen.is_some_and(|seen| seen.fit != desired[output].fit));
+        // A shared process takes another frame rate as it runs, a separate one
+        // is replaced.
+        let mut separate = server.active.values().chain(server.candidates.values());
+        let paced = wanted
+            && separate.any(|worker| worker.owned.id() == pid)
+            && seen.is_some_and(|seen| seen.fps != desired[output].fps);
+        // Without memory for two the old one goes first, but only for what was
+        // asked of this very monitor: sharing a process is no reason.
+        let excused = self.scarce && (another || paced || self.resounded.contains(output))
+            || old && another && self.short_of.contains(output);
         let whole = !excused && !self.unplugged.contains(output) && !self.processes[&pid].hung_up;
         if *shown_by == pid && wanted && whole {
             let project = project.file_name().unwrap_or_default().to_string_lossy();
@@ -536,8 +542,20 @@ impl World {
 
     /// The surfaces of a process that ended or said goodbye are gone.
     fn close_surfaces(&mut self, pid: u32) {
-        for surfaces in self.pictures.values_mut() {
-            surfaces.retain(|(shown_by, _)| *shown_by != pid);
+        for output in OUTPUTS {
+            self.close_surface(output, pid);
+        }
+    }
+
+    /// The surface of `pid` on `output` is gone; one below it is seen again.
+    fn close_surface(&mut self, output: &str, pid: u32) {
+        let Some(surfaces) = self.pictures.get_mut(output) else {
+            return;
+        };
+        let top = surfaces.last().map(|(shown_by, _)| *shown_by);
+        surfaces.retain(|(shown_by, _)| *shown_by != pid);
+        if let Some((_, project)) = surfaces.last().filter(|_| top == Some(pid)) {
+            self.presented.push((output.into(), project.clone()));
         }
     }
 
@@ -824,9 +842,7 @@ impl World {
                 continue;
             }
             self.takes_away(&address.output, pid);
-            if let Some(surfaces) = self.pictures.get_mut(&address.output) {
-                surfaces.retain(|(shown_by, _)| *shown_by != pid);
-            }
+            self.close_surface(&address.output, pid);
             let ids = json!({"output":address.output,"member_request":address.ticket.request,
                 "member_connection":address.ticket.connection,"request":root});
             let with = |mut value: Value, event: &str| {
@@ -900,14 +916,24 @@ impl World {
 
     fn assign(&mut self, assignment: &Assignment, outputs: &[&str]) -> Result<()> {
         let assignments: Vec<_> = outputs.iter().map(|name| on(assignment, name)).collect();
-        self.command(Request::SetAssignment {
+        // The command itself already takes pictures off.
+        let before = self.chosen.clone();
+        for name in outputs {
+            let project = assignment.project.clone();
+            self.chosen.insert((*name).to_owned(), project);
+        }
+        let result = self.command(Request::SetAssignment {
             assignments: OutputAssignments::new(
                 assignments.iter().map(Assignment::to_wire).collect(),
             )
             .unwrap(),
             expected_assignment: None,
             wallpapers: Default::default(),
-        })
+        });
+        if result.is_err() {
+            self.chosen = before;
+        }
+        result
     }
 
     /// The document the manager has now with `change` made to `outputs`: an
