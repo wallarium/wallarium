@@ -997,6 +997,20 @@ enum PreparedPass {
     Authored(authored::PreparedPass),
 }
 
+impl PreparedPass {
+    /// See [`authored::PreparedPass::changes_with_time`].
+    fn changes_with_time(&self) -> bool {
+        match self {
+            // The previous frame feeds the next one.
+            Self::Copy { .. } => true,
+            Self::Native(pass) => {
+                matches!(pass.uploads.dependency, native_uniforms::Dependency::Time)
+            }
+            Self::Authored(pass) => pass.changes_with_time(),
+        }
+    }
+}
+
 const COLOR_BLEND_MULTIPLY: u32 = 2;
 const HARDWARE_MULTIPLY_PIPELINE: usize = 3;
 
@@ -1872,6 +1886,8 @@ pub struct SceneRenderer {
     images: Vec<ImageDraw>,
     original_image_count: usize,
     work: layer_work::LayerWork,
+    /// Whether a layer of `work.needed` reads the scene clock, or a video plays.
+    layers_change_with_time: bool,
     layer_outputs: BTreeMap<usize, usize>,
     effect_cache: effect_cache::Cache,
     effect_pipeline: BuiltPipeline,
@@ -3364,10 +3380,11 @@ impl SceneRenderer {
             })
             .transpose()?;
         let c = scene.clear_color;
-        Ok(Self {
+        let mut renderer = Self {
             layer_producer: shared_scene::producer_identity()?,
             layer_revision: 0,
             production: None,
+            layers_change_with_time: false,
             #[cfg(test)]
             draw_identity_composites: false,
             output_format,
@@ -3424,7 +3441,9 @@ impl SceneRenderer {
             placement_revision: 0,
             hit_revision: 0,
             timing: timing_sink.map(|sink| gpu_timing::Timing::new(gpu, sink)),
-        })
+        };
+        renderer.refresh_work();
+        Ok(renderer)
     }
 
     /// Original image indices omitted during scene admission. All
@@ -3479,6 +3498,59 @@ impl SceneRenderer {
             || self.images.iter().flat_map(|image| &image.passes).any(
                 |pass| matches!(pass, PreparedPass::Authored(pass) if pass.has_animated_images()),
             )
+    }
+
+    /// Whether a frame after the last production can differ from it by scene
+    /// time alone: a layer it drew, the particles or the camera read the clock,
+    /// or the scene has a video, shown or not.
+    /// Everything else that changes the picture reports it: setters, scripts and
+    /// the spectrum (decision `perf/frames-follow-the-picture`).
+    ///
+    /// What only processes the finished picture (bloom) or never reaches it
+    /// (sound) has no part in it.
+    pub fn changes_with_time(&self) -> bool {
+        self.parallax
+            || self.shake.is_some_and(camera_shake::Shake::active)
+            || self.particles.has_systems()
+            // A keyed layer can animate itself into view.
+            || !self.animated_layers.is_empty()
+            || self.layers_change_with_time
+    }
+
+    /// Recomputes which layers the next production draws after a change.
+    fn refresh_work(&mut self) {
+        if !self.work.refresh(
+            &self.images,
+            &self.draw_order,
+            #[cfg(test)]
+            self.draw_identity_composites,
+        ) {
+            return;
+        }
+        self.layers_change_with_time = self
+            .timed_sources()
+            // Its decoder follows the clock only while frames go on, also behind
+            // a hidden layer: without them it would run through what it missed
+            // when shown again.
+            .any(|source| source.video_id().is_some())
+            || (0..self.images.len())
+                .any(|index| self.work.needed[index] && self.layer_changes_with_time(index));
+    }
+
+    /// Whether layer `index`, when drawn, reads the scene clock.
+    fn layer_changes_with_time(&self, index: usize) -> bool {
+        let image = &self.images[index];
+        // A later layer's output is the one of the last frame.
+        self.work.reads_ahead(index)
+            || image.has_history
+            || image
+                .puppet
+                .as_ref()
+                .is_some_and(puppet::MeshDraw::is_animated)
+            || self.timed_images[image.timed_range.clone()]
+                .iter()
+                .any(|(_, source)| source.is_animated())
+            || image.passes.iter().any(PreparedPass::changes_with_time)
     }
 
     /// Every prepared timed source: native image sources and authored pass textures.
@@ -3563,15 +3635,6 @@ impl SceneRenderer {
             ))),
             None => Ok(()),
         }
-    }
-
-    /// Reports whether an image's prepared source and full pass chain are static.
-    ///
-    /// Includes earlier layers read through LayerOutput. Setters can still change
-    /// the pixels and invalidate cached passes. Callers check composition, camera
-    /// motion, puppet poses and particles separately. An unknown index returns false.
-    pub fn static_image_chain(&self, image: usize) -> bool {
-        self.effect_cache.image_static(image)
     }
 
     /// Replaces the held top-left logical surface sample, normalized to `[0, 1]`,

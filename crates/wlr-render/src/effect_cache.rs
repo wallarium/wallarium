@@ -68,10 +68,6 @@ pub(super) struct Layer {
     pass_count: usize,
     source_dynamic: bool,
     source_dirty: bool,
-    /// Covers this layer's source and passes before resolving LayerOutput reads.
-    chain_static: bool,
-    /// Includes the current classification of every LayerOutput producer.
-    image_static: bool,
     /// Largest safe prefix for any tentative hit length. Partial invalidation
     /// can expose a scratch slot overwritten by a later cached draw.
     cutoffs: Vec<usize>,
@@ -166,16 +162,11 @@ impl Layer {
             *blocked = safe;
         }
         blocked_until.truncate(safe + 1);
-        // A fully static chain needs every dependency for classification.
-        if !still_static {
-            layer_reads.retain(|&(pass, _)| pass < safe);
-        }
+        layer_reads.retain(|&(pass, _)| pass < safe);
         Self {
             pass_count,
             source_dynamic,
             source_dirty: false,
-            chain_static: still_static,
-            image_static: false,
             cutoffs: blocked_until,
             layer_reads,
             valid: 0,
@@ -216,31 +207,10 @@ impl Cache {
 
     pub fn push_image(&mut self, layer: Layer) {
         self.images.push(layer);
-        self.resolve_image_static(self.images.len() - 1);
     }
 
     pub fn replace_image(&mut self, image: usize, layer: Layer) {
         self.images[image] = layer;
-        // Later layers may depend on the replaced image, directly or transitively.
-        for index in image..self.images.len() {
-            self.resolve_image_static(index);
-        }
-    }
-
-    fn resolve_image_static(&mut self, image: usize) {
-        let layer = &self.images[image];
-        let image_static = layer.chain_static
-            && layer
-                .layer_reads
-                .iter()
-                .all(|&(_, producer)| self.image_static(producer));
-        self.images[image].image_static = image_static;
-    }
-
-    pub fn image_static(&self, image: usize) -> bool {
-        self.images
-            .get(image)
-            .is_some_and(|layer| layer.image_static)
     }
 
     /// Freeze every skip count and output revision before encoding. LayerOutput

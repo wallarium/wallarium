@@ -129,12 +129,7 @@ impl SceneRenderer {
         }
         self.check_video_frames()?;
         self.sample_layer_animations(gpu, time);
-        self.work.refresh(
-            &self.images,
-            &self.draw_order,
-            #[cfg(test)]
-            self.draw_identity_composites,
-        );
+        self.refresh_work();
         let shake_delta = self.shake.map_or([0.0; 2], |shake| shake.delta(time));
         let camera = self.camera.offset();
         let region = match self.crop_mode {

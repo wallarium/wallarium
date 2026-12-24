@@ -1357,6 +1357,7 @@ impl SourceCore {
             .get_mut(id)
             .expect("a participant's canvas is open (`Canvases::sync`)");
         canvas.current = None;
+        let moving = producer.continuous();
         self.signals.holding(Holding::Produce);
         #[cfg(feature = "bench")]
         let started = Instant::now();
@@ -1396,6 +1397,16 @@ impl SourceCore {
             ready_at: Instant::now(),
         });
         canvas.changed = false;
+        if moving && !self.continuous() {
+            // Outputs present a continuous source on their own schedule, without
+            // a demand. This frame stopped it, so each output now owes it once.
+            let mut stopped = CanvasSet::default();
+            stopped.insert(id)?;
+            for slot in self.canvases.slots_of(&stopped) {
+                self.slots[slot].progress.invalidate()?;
+            }
+            self.signals.notify(Some(index));
+        }
         self.poll_measurement();
         Ok(())
     }

@@ -20,17 +20,22 @@ use crate::scene_script_live::{
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-fn prepare(
+fn prepare(gpu: &wlr_render::Gpu, scene: wlr_content::Scene, live: LiveScripts) -> SceneProducer {
+    prepare_as(gpu, scene, live, FORMAT)
+}
+
+pub(crate) fn prepare_as(
     gpu: &wlr_render::Gpu,
     mut scene: wlr_content::Scene,
     live: LiveScripts,
+    format: wgpu::TextureFormat,
 ) -> SceneProducer {
     let mut scripts = Factory::new(None, 60, None).unwrap();
     scripts.set_live(live);
     let stop = wlr_platform::StopToken::default();
     SceneProducer::prepare(
         gpu,
-        FORMAT,
+        format,
         Start {
             scene: &mut scene,
             scripts: &mut scripts,
@@ -664,7 +669,7 @@ fn live_text_under_a_static_authored_effect_is_not_continuous() {
     assert_eq!(update_tick(&mut producer, transition), [Content::Scene]);
     let changed = produce_pixels(&mut producer, &gpu, transition);
     assert!(producer.renderer.image_texture_extent(0).unwrap()[0] > initial_width);
-    assert!(producer.renderer.static_image_chain(0));
+    assert!(!producer.continuous());
     assert_ne!(
         changed, initial,
         "the published frame contains the new text"
@@ -707,9 +712,68 @@ fn active_camera_shake_keeps_static_text_continuous() {
         speed: 1.0,
     });
     let gpu = gpu();
-    let producer = prepare(&gpu, scene, live);
-    assert!(producer.renderer.static_image_chain(0));
-    assert!(producer.continuous());
+    assert!(prepare(&gpu, scene, live).continuous());
+}
+
+/// Neither changes the picture: sound never reaches it, and bloom only processes
+/// the finished frame.
+#[test]
+fn sound_and_bloom_do_not_make_a_still_picture_continuous() {
+    let project = Project::new(serde_json::json!([
+        effect_text("export function update(v){ return v; }"),
+        {"sound": ["tone.ogg"], "playbackmode": "loop", "volume": 1.0}
+    ]))
+    .with_green_effect();
+    project.write(
+        "tone.ogg",
+        include_bytes!("../../../../fixtures/web/audio-codecs/tone.ogg"),
+    );
+    let (mut scene, live) = load_live_with(&project, Some(&shader_worker()));
+    assert_eq!(scene.sounds.len(), 1);
+    scene.bloom = Some(wlr_content::BloomSettings {
+        strength: 2.0,
+        threshold: 0.65,
+    });
+    let gpu = gpu();
+    let mut producer = prepare(&gpu, scene, live);
+    assert!(!producer.continuous());
+    let first = produce_pixels(&mut producer, &gpu, Duration::ZERO);
+    assert!(!producer.continuous());
+    let later = produce_pixels(&mut producer, &gpu, Duration::from_secs(3));
+    assert_eq!(first, later, "the frames it no longer draws were the same");
+}
+
+/// The answer follows what is drawn: an animated layer costs frames only while
+/// it is shown.
+#[test]
+fn an_animated_layer_makes_frames_continuous_only_while_it_is_shown() {
+    let mut text = effect_text(
+        "export function update(v){ return engine.runtime < 1 || engine.runtime >= 2; }",
+    );
+    let script = text["text"]["script"].take();
+    text["text"] = serde_json::json!("I");
+    text["visible"] = serde_json::json!({"value": true, "script": script});
+    let project =
+        Project::new(serde_json::json!([{"image": "models/sq.json"}, text])).with_green_effect();
+    project.write(
+        "shaders/green.frag",
+        br#"uniform sampler2D g_Texture0;
+uniform float g_Time;
+varying vec2 uv;
+void main() {
+    vec4 c = texSample2D(g_Texture0, uv);
+    gl_FragColor = vec4(0.0, c.r * (0.5 + 0.5 * sin(g_Time)), 0.0, c.a);
+}"#,
+    );
+    let (scene, live) = load_live_with(&project, Some(&shader_worker()));
+    let gpu = gpu();
+    let mut producer = prepare(&gpu, scene, live);
+    for (time, shown) in [(0, true), (1, false), (2, true)] {
+        let time = Duration::from_secs(time);
+        update_tick(&mut producer, time);
+        produce_pixels(&mut producer, &gpu, time);
+        assert_eq!(producer.continuous(), shown, "at {time:?}");
+    }
 }
 
 #[test]
@@ -812,11 +876,6 @@ fn a_static_effect_can_reuse_still_raw_but_needs_frames_for_animated_raw() {
             0,
         )
         .unwrap();
-        assert_eq!(
-            producer.renderer.static_image_chain(0),
-            count == 1,
-            "{path}"
-        );
         assert_eq!(producer.continuous(), count > 1, "{path}");
     }
 }
