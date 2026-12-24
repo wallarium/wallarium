@@ -278,6 +278,12 @@ impl Server {
         due = earliest(due, self.recovery.spare_deadline());
         due = earliest(due, self.recovery.parked_deadline());
         due = earliest(due, self.picture_deadline());
+        if self.store_owed || self.launch_can_start_unasked() {
+            // What a launch waits for ends with an event that wakes the loop, as
+            // a rule. One without it, such as a Store that cannot be written, is
+            // asked about again.
+            due = earliest(due, Some(now + crate::restart_policy::RETRY_DELAY));
+        }
         for worker in self.active.values() {
             if !matches!(worker.stage, Stage::Active | Stage::Waiting) {
                 return tick;

@@ -18,10 +18,12 @@ use wlr_host_env::clock::BootInstant;
 
 #[cfg(test)]
 use super::controller_audio::group_id;
+use super::group_runtime::Launch;
 use super::group_runtime::output_owners::Owner;
 use super::rejection::Subject;
 use super::topology::RefusalKey;
-use super::topology_refusals::refusal_key;
+use super::topology_refusals::{FilesVersion, refusal_key};
+use super::wallpapers::Generation;
 use super::{Server, Stage};
 use crate::config::Assignment;
 use crate::restart_policy::{
@@ -399,7 +401,8 @@ impl Attempts {
         if self.wanted.state != State::Ready {
             return false;
         }
-        let admitted = self.wanted.launches.admit(now, shows);
+        let showed = shows || self.has_shown();
+        let admitted = self.wanted.launches.admit(now, showed);
         if !admitted && !shows {
             self.stop_launching(limit);
         }
@@ -559,6 +562,11 @@ impl Attempts {
         self.wanted.failures.running_since
     }
 
+    /// The wanted wallpaper, with the version of its files at the choice.
+    pub(super) fn wanted_key(&self) -> &RefusalKey {
+        &self.wanted.of
+    }
+
     /// The try that a new process would get, or the running one has.
     pub(super) fn number(&self) -> AttemptNumber {
         self.wanted.number
@@ -588,8 +596,9 @@ impl Attempts {
 /// What an accepted command asks of the outputs it is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asked {
-    /// These wallpapers, the same ones or others, or `recover`.
+    /// These wallpapers, the same ones or others.
     Choice,
+    Recover,
     /// A document or a setting: a try only where the wallpaper became another.
     Edit,
     Start,
@@ -612,6 +621,9 @@ impl Server {
         let now = Instant::now();
         for name in named {
             self.restore_sound(name);
+            if asked == Asked::Choice {
+                self.reread_files(name);
+            }
         }
         for name in touched {
             let Some(wanted) = self.desired.get(name) else {
@@ -631,7 +643,7 @@ impl Server {
             };
             match asked {
                 _ if !named.contains(name) => attempts.resume_with_neighbour(),
-                Asked::Choice => attempts.choose(refusal_key(wanted)),
+                Asked::Choice | Asked::Recover => attempts.choose(refusal_key(wanted)),
                 Asked::Start => {
                     // One that waits for `recover` was refused before.
                     let _ = attempts.start();
@@ -919,7 +931,11 @@ impl Server {
                 continue;
             };
             if let Some(request) = self.showing_request(&name) {
-                if self.recovery.adopt_try(request, &name, number) {
+                self.recovery.adopt_try(request, &name, number);
+                // The one place that learns of the first frame of a try, whether
+                // its process is separate or shared.
+                let shown = self.attempts.get(&name).is_some_and(Attempts::has_shown);
+                if !shown {
                     self.wallpaper_shown(&name);
                 }
             } else if let Some(request) = self.serving_request(&name) {
@@ -955,6 +971,48 @@ impl Server {
         {
             output.last_failure = Some(failure);
         }
+    }
+
+    /// The process that shows the wanted wallpaper of `name` and is to be replaced
+    /// for a command: to read changed files, or to bring the sound back.
+    fn outdated_process(&self, name: &str) -> Option<Generation> {
+        let wanted = self.desired.get(name)?;
+        let (generation, worker) = match self.owners(name).showing? {
+            Owner::Independent { ticket, .. } => {
+                let shown = self.state.outputs.get(name)?.confirmed.as_ref();
+                let worker = self.active.get(name)?;
+                (shown == Some(wanted) && worker.ticket == ticket)
+                    .then(|| (Generation::Active(name.to_owned()), worker))?
+            }
+            Owner::Member { id, .. } => {
+                let group = self.groups.get(id)?;
+                group
+                    .shown_members()
+                    .any(|(output, shown)| output == name && shown == wanted)
+                    .then(|| (Generation::Group(id.to_owned()), &group.worker))?
+            }
+        };
+        let asked =
+            worker.files_changed || (worker.sound_rebuild && worker.wallpaper_sound_disabled());
+        asked.then_some(generation)
+    }
+
+    pub(super) fn replaces_its_own_picture(&self, name: &str) -> bool {
+        self.outdated_process(name).is_some()
+    }
+
+    /// Another process of the wallpaper that `name` still shows came to nothing.
+    /// The picture stays, and nothing more is asked of its process. `false`: no
+    /// such process shows.
+    pub(super) fn keep_what_shows(&mut self, name: &str) -> bool {
+        let Some(generation) = self.outdated_process(name) else {
+            return false;
+        };
+        if let Some(worker) = self.live_sound_worker_mut(&generation) {
+            worker.files_changed = false;
+            worker.sound_rebuild = false;
+        }
+        true
     }
 
     /// The outputs that run separately until their next try.
@@ -1060,10 +1118,52 @@ impl Server {
         ready && !self.ending(name)
     }
 
-    /// A launch for `name` is due: it may start, or an accepted change waits for
-    /// a launch that only `recover` allows, and has to be told.
-    pub(super) fn launch_due(&self, name: &str) -> bool {
-        self.may_start(name) || (self.rejections.owes(name) && self.output_requires_recovery(name))
+    /// How an accepted change of `name` ends that starts nothing: the wallpaper is
+    /// stopped, and the change was no new try of it. It follows from the record,
+    /// whatever has happened or will.
+    pub(super) fn outcome_of_stop(&self, name: &str) -> Option<(RejectedCode, String)> {
+        let State::Stopped(stop) = self.attempts.get(name)?.state() else {
+            return None;
+        };
+        let code = if stop.kind.needs_recover() {
+            RejectedCode::RecoveryRequired
+        } else {
+            RejectedCode::ActivationFailed
+        };
+        let reason = stop.problem.message.clone();
+        Some((
+            code,
+            reason.unwrap_or_else(|| "its launches are stopped".into()),
+        ))
+    }
+
+    /// The output whose restart `name` waits for, to start one Shared process
+    /// with it. Nothing shows on `name`, and nothing else is the matter with it.
+    pub(super) fn waited_peer(&self, name: &str) -> Option<String> {
+        if !self.enabled.contains(name) || !self.may_start(name) {
+            return None;
+        }
+        let owners = self.owners(name);
+        if owners.has_process() {
+            return None;
+        }
+        let id = self.desired_group_of(name)?;
+        self.desired_outputs_of(&id)
+            .into_iter()
+            .find(|peer| peer != name && self.restart_pending(peer))
+    }
+
+    /// A launch is owed that no event has to come for first: its outputs are
+    /// connected and a display is there.
+    pub(super) fn launch_can_start_unasked(&self) -> bool {
+        !self.launches_wait_for_display()
+            && self.launches().iter().any(|launch| match launch {
+                Launch::Output(name) => !self.output_absent(name),
+                Launch::Group(id) => {
+                    let names = self.desired_outputs_of(id);
+                    names.iter().any(|name| !self.output_absent(name))
+                }
+            })
     }
 
     /// Nothing starts for `name` until a command: its launches are stopped, or
@@ -1074,6 +1174,33 @@ impl Server {
                 .attempts
                 .get(name)
                 .is_some_and(|attempts| matches!(attempts.state(), State::Stopped(_)))
+    }
+
+    /// The user chose the wallpaper of `name` again. A process that read other
+    /// files of it than there are now is replaced.
+    fn reread_files(&mut self, name: &str) {
+        let Some(wanted) = self.desired.get(name) else {
+            return;
+        };
+        let now = FilesVersion::of(wanted);
+        let groups = self
+            .groups
+            .values_mut()
+            .chain(self.group_candidates.values_mut())
+            .filter(|group| group.has_output(name))
+            .map(|group| &mut group.worker);
+        let workers = self
+            .active
+            .get_mut(name)
+            .into_iter()
+            .chain(self.candidates.get_mut(name));
+        for worker in workers.chain(groups) {
+            worker.files_changed |= worker
+                .launched
+                .files
+                .as_ref()
+                .is_some_and(|read| read.is_outdated(&now));
+        }
     }
 
     /// The sound of what shows on `name` failed and was taken off. A command
@@ -1116,6 +1243,10 @@ impl Server {
     /// nothing failed since the last stable run. The same for a separate process
     /// and a Shared one.
     pub(super) fn restart_status(&self, name: &str) -> Option<ProcessRestart> {
+        if let Some(peer) = self.waited_peer(name) {
+            // They start together: what holds the peer back holds this one.
+            return self.restart_status(&peer);
+        }
         let wanted = self.desired.get(name)?;
         let attempts = self.attempts.get(name);
         let (failures, window) = attempts.map_or((0, 0), Attempts::failures);
@@ -1155,6 +1286,24 @@ impl Server {
             retry_delay_ms: delay,
             reason,
         })
+    }
+}
+
+#[cfg(test)]
+impl Attempts {
+    /// Everything that happened so far happened `by` earlier.
+    pub(super) fn test_age(&mut self, by: Duration) {
+        let attempt = &mut self.wanted;
+        for at in &mut attempt.failures.recent {
+            *at -= by;
+        }
+        for at in [
+            &mut attempt.failures.running_since,
+            &mut attempt.launches.last,
+            &mut attempt.gpu_lost,
+        ] {
+            *at = at.map(|at| at - by);
+        }
     }
 }
 

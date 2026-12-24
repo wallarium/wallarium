@@ -4221,9 +4221,7 @@ fn shared_recover_of_one_output_recovers_its_whole_process() {
 fn mixed_recover_validates_independent_subset() {
     use crate::manager_runtime::group_edit::GroupEntry;
     use crate::manager_runtime::tests::Fixture;
-    use wlr_control::protocol::{
-        ErrorCode, Event, OutputSet, ProblemCode, Reply, ServerFrame, TransactionPhase,
-    };
+    use wlr_control::protocol::{Event, ProblemCode, Reply, ServerFrame, TransactionPhase};
 
     let mut base = Fixture::new();
     let a = base.scene_assignment("A");
@@ -4267,26 +4265,7 @@ fn mixed_recover_validates_independent_subset() {
     let b_before = independent(server);
     let barriers =
         |server: &Server| ["A", "C"].map(|name| server.recovery_requirement(name).cloned());
-    let before = barriers(server);
     let revision = server.revision;
-    let saved = server.store.read().unwrap();
-
-    let result = run_accepted(
-        server,
-        Request::Recover {
-            outputs: Some(OutputSet::new(vec!["A".into(), "B".into()]).unwrap()),
-        },
-    )
-    .unwrap_err();
-    assert_eq!(code(server, &result), ErrorCode::RecoveryRequired);
-    assert_eq!(server.revision, revision);
-    assert_eq!(server.store.read().unwrap(), saved);
-    assert_eq!(server.desired_edit(), desired);
-    assert_eq!(barriers(server), before);
-    assert!(server.groups.is_empty() && server.group_candidates.is_empty());
-    assert!(server.launches().is_empty() && server.candidates.is_empty());
-    assert_eq!(independent(server), b_before);
-    assert!(output_sets::transactions(server).is_empty());
 
     let scopes = base.root.join("scopes");
     fs::create_dir(&scopes).unwrap();

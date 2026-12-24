@@ -29,6 +29,7 @@
 //! moves a debt to the output's next process without an intermediate
 //! `failed`. A Shared process ([`Subject::Group`]) is only the
 //! internal key of the runtime: each member settles its own output's debt.
+use super::attempt::AttemptNumber;
 use super::doubt::Holder;
 use super::*;
 use crate::manager_runtime::group_edit::Desired;
@@ -134,6 +135,9 @@ pub(crate) struct Rejected {
     message: String,
     revision: u64,
     at: Instant,
+    /// The try that the output went back to. A frame of it, for a neighbour or
+    /// after a crash, is not the next successful assignment.
+    back_to: Option<AttemptNumber>,
 }
 
 /// Armed fallbacks, recorded rejections and owed terminal events, per output.
@@ -783,8 +787,14 @@ impl Server {
                 }
                 continue;
             }
-            if !self.launch_owed_for(&name) && !self.output_requires_recovery(&name) {
-                self.commit_shown_transaction(&name);
+            if self.launch_owed_for(&name) || self.owners(&name).preparing.is_some() {
+                continue;
+            }
+            if self.standing_doubt(&name).is_some() || self.commit_shown_transaction(&name) {
+                continue;
+            }
+            if let Some((code, reason)) = self.outcome_of_stop(&name) {
+                self.fail_outputs(std::slice::from_ref(&name), code, &reason);
             }
         }
     }
@@ -827,7 +837,10 @@ impl Server {
         };
         let fallback = self.rejections.fallbacks.remove(&name);
         if applied == protocol::Applied::FirstFrame {
-            self.rejections.rejected.remove(&name);
+            let number = self.attempts.get(&name).map(|attempts| attempts.number());
+            self.rejections
+                .rejected
+                .retain(|output, rejected| *output != name || rejected.back_to == number);
             if fallback.is_some() {
                 // Cleanup delayed settlement past the frame's Store write.
                 // The next write can prune sound kept only for this fallback.
@@ -1258,18 +1271,17 @@ impl Server {
             crate::manager::OutputRecoveryRequired
         );
         let config = self.state.next_config(name, ticket)?;
-        let fallback = if settles_change && self.rejections.owes(name) {
-            self.rejections.fallbacks.remove(name)
-        } else {
-            None
-        };
+        if settles_change && self.rejections.owes(name) {
+            self.rejections.fallbacks.remove(name);
+        }
         if let Err(error) = self.persist(Some(&config), true) {
-            if let Some(fallback) = fallback
-                && !self.uncertain
-            {
-                self.rejections.fallbacks.insert(name.to_owned(), fallback);
+            if self.uncertain {
+                return Err(error);
             }
-            return Err(error);
+            // The wallpaper shows, and a Store that cannot be written now is no
+            // fault of it: the write is owed.
+            eprintln!("manager output {name}: saving its first frame waits: {error:#}");
+            self.store_owed = true;
         }
         self.state.committed(name, ticket)
     }
@@ -1522,6 +1534,7 @@ impl Server {
             eprintln!("manager: topology of the rollback of {outputs:?}: {error:#}");
         }
         for (name, fallback) in restore {
+            let back_to = self.attempts.get(&name).map(|attempts| attempts.number());
             self.rejections.rejected.insert(
                 name,
                 Rejected {
@@ -1531,6 +1544,7 @@ impl Server {
                     message: message.clone(),
                     revision: self.revision,
                     at: Instant::now(),
+                    back_to,
                 },
             );
         }

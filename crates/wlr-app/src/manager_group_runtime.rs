@@ -1867,7 +1867,11 @@ impl Server {
                 return Ok(false);
             }
         }
-        self.admit_launch(&enabled.into_iter().collect::<Vec<_>>())?;
+        if !self.admit_launch(&enabled.into_iter().collect::<Vec<_>>())? {
+            // Nothing gives way for a process that does not start: the next plan
+            // goes around the output that is stopped.
+            return Ok(true);
+        }
         match self.launch_generation(specification, replaces, true) {
             Ok(candidate) => {
                 match replaces {
@@ -2392,6 +2396,9 @@ impl Server {
                 if refused {
                     let failure = crate::manager::problem(ProblemCode::ActivationFailed, reason);
                     for name in &outputs {
+                        if self.keep_what_shows(name) {
+                            continue;
+                        }
                         self.refuse_try(name, true, StopKind::of_refusal(code), failure.clone());
                     }
                     self.replan();
@@ -2706,6 +2713,14 @@ fn released_to_independent(
 ) -> bool {
     let name = member.expected.address.output.as_str();
     member_detached(member) && (active.contains_key(name) || candidates.contains_key(name))
+}
+
+impl GroupWorker {
+    pub(super) fn has_output(&self, name: &str) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.expected.address.output == name && !member.stop_requested)
+    }
 }
 
 fn member_detached(member: &GroupMember) -> bool {
@@ -3553,6 +3568,7 @@ impl Server {
             .iter()
             .map(|member| member.output.clone())
             .collect();
+        let files = super::topology_refusals::FilesVersion::of(&specification.members[0]);
         let muted = self.silent_for(member_names.iter().map(String::as_str));
         let mut owner = specification.members[0].clone();
         owner.output = format!("@shared:{}", specification.id);
@@ -3686,6 +3702,7 @@ impl Server {
             Ok((mut worker, clock, token, fit)) => {
                 worker.launched.sound = saved_sound;
                 worker.launched.silent = silent.is_some();
+                worker.launched.files = Some(files);
                 Ok(GroupWorker {
                     specification,
                     owner,

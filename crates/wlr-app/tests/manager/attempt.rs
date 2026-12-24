@@ -231,6 +231,29 @@ fn a_launch_nobody_asked_for_needs_ready_and_has_a_limit() {
     }
 }
 
+/// A process that dies now and then leaves its output empty each time. Its
+/// restarts are no storm of launches, however many there are.
+#[test]
+fn rare_failures_never_spend_the_launches() {
+    let mut now = Instant::now();
+    let mut attempts = Attempts::new(key("x"));
+    for failure in 0..3 * u32::from(MAX_OWED_LAUNCHES) {
+        assert!(
+            attempts.launch(now, false, problem("limit")),
+            "after {failure} failures: {:?}",
+            attempts.state()
+        );
+        let number = attempts.begin();
+        attempts.show(number);
+        attempts.observe(number, true, now);
+        now += Duration::from_secs(4 * 3600);
+        attempts.observe(number, true, now);
+        attempts.fail(number, now, problem("crash"), None);
+        now += retry_delay(1);
+        assert!(attempts.resume(now));
+    }
+}
+
 #[test]
 fn giving_up_stops_an_empty_output_and_counts_a_failure_beside_a_picture() {
     let now = Instant::now();

@@ -99,19 +99,16 @@ waiting for monitor, failed). Check one or more monitors and change their settin
 - **Frame rate:** a limit from 1 to 240 frames/s (default 30), or **In step with the monitor** for
   every n-th refresh with even frame spacing. The map shows the frame rate each monitor really gets.
 - **Speed of effects:** plays a scene's animation and sound, or a video, faster or slower (0.25×
-  to 4× for scenes, up to 2× for videos; not for web wallpapers). The speed belongs to the wallpaper: it
-  is the same on every monitor that shows it.
+  to 4× for scenes, up to 2× for videos; not for web wallpapers).
 - **Placement:** **Fill** (crop the edges, default), **Fit** (whole picture with bars) or
   **Stretch**.
-- **This wallpaper reacts to the mouse:** turn mouse input off for the wallpaper, on every monitor that shows it.
+- **This wallpaper reacts to the mouse:** turn mouse input off for this monitor.
 - **Power saving:** what to do when the monitor is **Covered by windows** (default: lower to
   15 frames/s) and under a **Fullscreen window** (default: pause). See
   [power rules](configuration.md#power-rules).
-- **Advanced** (videos only): **Video color conversion on the CPU (compatibility)**, for the wallpaper on
-  every monitor.
+- **Advanced** (videos only): **Video color conversion on the CPU (compatibility)**.
 - **Forget** removes a disconnected monitor and its settings.
-- **Recover** restarts a monitor that needs recovery after a failure. While there is no button and the
-  monitor says "Restarting…", the wallpaper starts again by itself.
+- **Recover** restarts a monitor that needs recovery after a failure.
 
 Settings on this page take effect with **Apply** (the frame-rate and speed sliders apply at once).
 
@@ -196,16 +193,16 @@ wallarium manager pause  --output eDP-1     # pause one monitor (repeat --output
 wallarium manager resume --output eDP-1
 wallarium manager stop                      # stop the wallpapers (assignments are kept)
 wallarium manager start                     # start the saved assignments again
-wallarium manager recover                   # restart monitors that failed
-wallarium manager change --config change.json    # change wallpapers and settings from a file
+wallarium manager recover                   # try again where the service has given up
+wallarium manager apply  --config desired.json   # apply assignments from a file
 ```
 
 The commands find the running service themselves. If it is not running, they say so and name the
 command that starts it. To address another service than the one of your session, name its state
 directory with `--state-dir`, or its socket in `WLR_CONTROL_SOCKET`.
 
-`wallarium manager --help` explains every command; for `change` see
-[Settings from the command line](configuration.md#settings-from-the-command-line). Service logs: `journalctl --user -u wallarium.service`.
+`wallarium manager --help` explains every command and the format of `desired.json`. Service
+logs: `journalctl --user -u wallarium.service`.
 
 `wallarium-picker` also takes `--page catalog|monitors|settings`, and
 `--select TEXT --apply [--all-monitors]` to find a wallpaper by title and apply it, which is handy

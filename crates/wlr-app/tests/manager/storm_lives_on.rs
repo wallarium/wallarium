@@ -1,0 +1,265 @@
+//! A good wallpaper lives on, in a process of its own or in a shared one: rare
+//! failures, a bad restart, changed files or a Store that cannot be written do
+//! not stop it, and what holds it back is told.
+use super::*;
+use wlr_control::protocol::{RestartState, Stage as WireStage, Transition};
+
+const SHARES: [&[&str]; 2] = [&["A"], &["A", "B"]];
+
+impl World {
+    /// The process that shows `name`, and one that prepares for it.
+    fn pids_of(&mut self, name: &str) -> (Option<u32>, Option<u32>) {
+        let server = self.server();
+        let has = |group: &GroupWorker| group.has_output(name);
+        let root = |group: &GroupWorker| group.worker.owned.id();
+        let shared = server.groups.values().find(|group| has(group)).map(root);
+        let next = server.group_candidates.values();
+        let next = next.filter(|group| has(group)).map(root).next();
+        let separate = server.active.get(name).map(|worker| worker.owned.id());
+        let candidate = server.candidates.get(name).map(|worker| worker.owned.id());
+        (separate.or(shared), candidate.or(next))
+    }
+
+    fn kill_shown(&mut self, name: &str) {
+        let pid = self.pids_of(name).0.expect("it shows");
+        self.end(pid, rustix::process::Signal::KILL);
+    }
+
+    fn all_show(&mut self, names: &[&str], wallpaper: &Assignment, what: &str) {
+        for name in names {
+            assert_eq!(
+                self.shows(name),
+                Some(wallpaper.project.as_path()),
+                "{what}: {name}: {:#}",
+                self.fixture.server.status().unwrap()
+            );
+            assert!(
+                !self.server().output_requires_recovery(name),
+                "{what}: {name}"
+            );
+        }
+    }
+}
+
+/// Twelve crashes, an hour or more between them, are no series: each time the
+/// wallpaper comes back by itself.
+#[test]
+fn a_crash_now_and_then_never_ends_the_restarts() {
+    for names in SHARES {
+        let mut world = World::new();
+        let [first, _] = world.good.clone();
+        world.assign(&first, names).unwrap();
+        world.settle("shown");
+        for crash in 1..=12 {
+            // It showed for more than an hour.
+            let server = world.server();
+            server.observe_running_outputs(Instant::now());
+            for name in names {
+                let attempts = server.attempts_of(name).unwrap();
+                attempts.test_age(Duration::from_secs(4000));
+            }
+            server.observe_running_outputs(Instant::now());
+            world.kill_shown("A");
+            let what = format!("{names:?}, crash {crash}");
+            world.settle_past_backoff(&what);
+            world.all_show(names, &first, &what);
+        }
+    }
+}
+
+/// The wallpaper has shown. Its process crashes, and the next one dies before
+/// its first frame: that is one more failure of it and no refusal.
+#[test]
+fn a_restart_that_dies_early_is_tried_again() {
+    for names in SHARES {
+        for passes in 1..8 {
+            let what = format!("{names:?}, {passes} passes");
+            let mut world = World::new();
+            let [first, _] = world.good.clone();
+            world.assign(&first, names).unwrap();
+            world.settle(&what);
+            let old = world.pids_of("A").0;
+            world.kill_shown("A");
+            for _ in 0..40 {
+                world.step();
+            }
+            let later = Instant::now() + Duration::from_secs(2);
+            let _ = world.server().poll_owned_recovery_at(later);
+            world.note_launches();
+            for _ in 0..passes {
+                world.step();
+            }
+            let (shown, next) = world.pids_of("A");
+            let new = next.or(shown).filter(|pid| Some(*pid) != old);
+            world.end(new.expect("a restart"), rustix::process::Signal::KILL);
+            world.settle_past_backoff(&what);
+            world.all_show(names, &first, &what);
+        }
+    }
+}
+
+/// The files of the shown wallpaper changed and it is chosen again. What reads
+/// them dies before its first frame: the old picture stays, for the neighbours
+/// too, nothing asks for `recover`, and another choice tries again.
+#[test]
+fn changed_files_that_do_not_show_leave_the_picture() {
+    for names in SHARES {
+        let what = format!("{names:?}");
+        let mut world = World::new();
+        let [first, _] = world.good.clone();
+        world.assign(&first, names).unwrap();
+        world.settle(&what);
+        let old = world.pids_of("A").0;
+        let project = first.project.join("project.json");
+        let mut document: Value =
+            serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+        document["title"] = json!("another");
+        std::fs::write(&project, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        world.assign(&first, &["A"]).unwrap();
+        for _ in 0..200 {
+            if world.pids_of("A").1.is_some() {
+                break;
+            }
+            world.step();
+        }
+        let next = world.pids_of("A").1.expect("the files are read again");
+        world.end(next, rustix::process::Signal::KILL);
+        world.settle_past_backoff(&what);
+        world.all_show(names, &first, &what);
+        assert_eq!(world.pids_of("A").0, old, "{what}: the same process");
+        assert_eq!(
+            world.ends("A").pop(),
+            Some(TransactionPhase::Failed),
+            "{what}"
+        );
+        world.recover().unwrap();
+
+        world.assign(&first, &["A"]).unwrap();
+        world.settle_past_backoff(&what);
+        world.all_show(names, &first, &what);
+        assert_ne!(world.pids_of("A").0, old, "{what}: the new files show");
+        assert_eq!(world.ends("A").pop(), Some(TransactionPhase::Committed));
+    }
+}
+
+/// The Store cannot be written when the restart is due. It waits and comes
+/// back, and asks for nothing.
+#[test]
+fn a_restart_waits_until_the_store_can_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for names in SHARES {
+        let what = format!("{names:?}");
+        let mut world = World::new();
+        let [first, _] = world.good.clone();
+        world.assign(&first, names).unwrap();
+        world.settle(&what);
+        world.kill_shown("A");
+        for _ in 0..40 {
+            world.step();
+        }
+        let store = world.server().directory.clone();
+        let mode = std::fs::metadata(&store).unwrap().permissions();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o500)).unwrap();
+        world.settle_past_backoff(&what);
+        std::fs::set_permissions(&store, mode).unwrap();
+        let server = world.server();
+        let wake = server.next_poll(Instant::now());
+        assert!(wake.is_some(), "{what}: the write is tried again");
+        for name in names {
+            assert!(!server.launch_blocked(name), "{what}: {name}");
+        }
+        world.settle_past_backoff(&what);
+        world.all_show(names, &first, &what);
+    }
+}
+
+/// B waits for the pause after its own failure, and A only for B, to start one
+/// process with it. A says so.
+#[test]
+fn an_output_that_waits_for_its_neighbour_says_what_for() {
+    let mut world = World::new();
+    let [first, _] = world.good.clone();
+    world.assign(&first, &["A", "B"]).unwrap();
+    world.settle("both show");
+    world.stop(&["A", "B"]).unwrap();
+    world.settle("both stopped");
+    let server = world.server();
+    server.enabled = ["A", "B"].map(String::from).into();
+    for name in ["A", "B"] {
+        server.state.shown_connection(name, true);
+    }
+    world.owe_merge(&first);
+    let server = world.server();
+    server.test_failed("B", Instant::now());
+    let status = server.wire_status(&mut Default::default());
+    for output in &status.outputs {
+        assert_eq!(output.stage, WireStage::Failed, "{}", output.name);
+        let restart = server.restart_status(&output.name).unwrap();
+        assert_eq!(restart.state, RestartState::Waiting, "{}", output.name);
+    }
+    let a = status.outputs.iter().find(|output| output.name == "A");
+    assert_eq!(a.unwrap().transition, Some(Transition::Reconfiguring));
+}
+
+/// A's new wallpaper was refused. Then C takes the wallpaper of A, and the two
+/// get one process: that is no new wallpaper of A, and the refusal stays told.
+#[test]
+fn a_refusal_stays_told_when_a_neighbour_joins() {
+    let mut world = World::new();
+    let [first, _] = world.good.clone();
+    let broken = world.broken.clone();
+    world.assign(&first, &["A"]).unwrap();
+    world.settle("A shows");
+    world.assign(&broken, &["A"]).unwrap();
+    world.settle("refused");
+    let told = |world: &mut World| {
+        let status = world.server().wire_status(&mut Default::default());
+        let mut outputs = status.outputs.into_iter();
+        let a = outputs.find(|output| output.name == "A").unwrap();
+        a.last_rejected.is_some()
+    };
+    assert!(told(&mut world));
+    world.assign(&first, &["C"]).unwrap();
+    world.settle("C joins");
+    world.all_show(&["A", "C"], &first, "joined");
+    assert!(told(&mut world), "A was not chosen anew");
+    world.assign(&first, &["A"]).unwrap();
+    world.settle("A is chosen again");
+    world.assign(&world.good[1].clone(), &["A"]).unwrap();
+    world.settle("another one");
+    assert!(!told(&mut world));
+}
+
+/// A and B share a process, B is unplugged, and shared processes are switched
+/// off. Each of the two gets a process of its own, one after the other's leave.
+#[test]
+fn sharing_ends_while_one_monitor_is_away() {
+    use wlr_control::protocol::ManagerSettings;
+
+    for returns in [false, true] {
+        let mut world = World::new();
+        let [first, _] = world.good.clone();
+        world.assign(&first, &["A", "B"]).unwrap();
+        world.settle("both show");
+        world.unplug("B");
+        for _ in 0..5 {
+            world.step();
+        }
+        let manager = ManagerSettings {
+            shared_processes: Some(false),
+            ..ManagerSettings::default()
+        };
+        world.command(Request::SetSettings { manager }).unwrap();
+        world.settle_past_backoff("sharing is off");
+        world.all_show(&["A"], &first, "A alone");
+        if returns {
+            world.plug("B");
+            world.server().state.shown_connection("B", true);
+            world.settle_past_backoff("B is back");
+            world.all_show(&["A", "B"], &first, "both alone");
+            assert_ne!(world.pids_of("A").0, world.pids_of("B").0);
+        }
+    }
+}

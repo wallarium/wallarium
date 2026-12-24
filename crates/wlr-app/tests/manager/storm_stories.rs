@@ -17,6 +17,17 @@ enum Wallpaper {
     Broken,
     /// No process ever gets it ready.
     Late,
+    /// Every process that shows it soon runs out of [`Story::shortage`].
+    Heavy,
+}
+
+/// What an edit of the document changes in a wallpaper that stays chosen.
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    /// Its frame rate: the wallpaper is the same.
+    FrameRate,
+    /// How it fills the monitor: that is another picture.
+    Fit,
 }
 
 /// The process that dies.
@@ -39,6 +50,8 @@ enum Death {
     /// It is killed, and a process it started lives on: until
     /// [`Act::LeftoversEnd`], or until the manager kills the whole scope.
     LeavesOne,
+    /// It runs out of something, says so and exits.
+    RunsOut(Shortage),
 }
 
 /// What happens to the desktop. The words of a story, see its `Display`.
@@ -54,6 +67,9 @@ enum Act {
     Dies(Victim, Death),
     Stop(Vec<&'static str>),
     Start(Vec<&'static str>),
+    /// The newest process is killed this many passes after the command.
+    StartAndDies(Vec<&'static str>, usize),
+    Edit(Edit, Vec<&'static str>),
     Recover(Vec<&'static str>),
     /// What dead processes left behind ends.
     LeftoversEnd,
@@ -102,6 +118,8 @@ struct Story {
     /// A Shared process refuses its wallpaper before it opens a monitor.
     early_refusals: bool,
     shared: SharedHealth,
+    /// What the heavy wallpaper runs out of.
+    shortage: Shortage,
     acts: Vec<(Act, Pause)>,
 }
 
@@ -110,9 +128,11 @@ impl fmt::Display for Story {
         let monitors = OUTPUTS[..self.monitors].join(", ");
         writeln!(
             f,
-            "monitors {monitors}; a process speaks after {} passes and exits {} passes after its goodbye{}{}",
+            "monitors {monitors}; a process speaks after {} passes and exits {} passes after its goodbye; \
+             the heavy wallpaper {}{}{}",
             self.start_up,
             self.lingers,
+            self.shortage,
             if self.early_refusals {
                 "; a shared one refuses before it opens a monitor"
             } else {
@@ -149,6 +169,7 @@ impl fmt::Display for Act {
                     Wallpaper::Second => "the second wallpaper",
                     Wallpaper::Broken => "a broken wallpaper",
                     Wallpaper::Late => "a wallpaper that never gets ready",
+                    Wallpaper::Heavy => "the heavy wallpaper",
                 };
                 write!(f, "choose {wallpaper} on {}", on.join(", "))?;
                 if let Some((victim, death, after)) = dies {
@@ -159,6 +180,15 @@ impl fmt::Display for Act {
             Self::Dies(victim, death) => write!(f, "{victim} {death}"),
             Self::Stop(on) => write!(f, "stop {}", on.join(", ")),
             Self::Start(on) => write!(f, "start {}", on.join(", ")),
+            Self::StartAndDies(on, after) => write!(
+                f,
+                "start {}; {after} passes later the newest process is killed",
+                on.join(", ")
+            ),
+            Self::Edit(Edit::FrameRate, on) => {
+                write!(f, "edit the frame rate of {}", on.join(", "))
+            }
+            Self::Edit(Edit::Fit, on) => write!(f, "edit the fit of {}", on.join(", ")),
             Self::Recover(on) => write!(f, "recover {}", on.join(", ")),
             Self::LeftoversEnd => f.write_str("what dead processes left behind ends"),
             Self::Remove(on) => write!(f, "remove the wallpaper of {}", on.join(", ")),
@@ -185,9 +215,20 @@ impl fmt::Display for Victim {
     }
 }
 
+impl fmt::Display for Shortage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Memory => "runs out of memory",
+            Self::VideoMemory => "runs out of video memory",
+            Self::Device => "loses the graphics device",
+        })
+    }
+}
+
 impl fmt::Display for Death {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::RunsOut(shortage) => return shortage.fmt(f),
             Self::Killed => "is killed",
             Self::Quits => "quits without a word",
             Self::HangsUp => "hangs up and is killed",
@@ -209,10 +250,11 @@ impl Dice {
 
     fn wallpaper(&mut self) -> Wallpaper {
         // Mostly the same one: monitors that show it share a process.
-        match self.roll(8) {
+        match self.roll(9) {
             0..=2 => Wallpaper::First,
             3 | 4 => Wallpaper::Second,
             5 | 6 => Wallpaper::Broken,
+            7 => Wallpaper::Heavy,
             _ => Wallpaper::Late,
         }
     }
@@ -240,7 +282,12 @@ impl Dice {
             Death::Quits,
             Death::HangsUp,
             Death::LeavesOne,
-        ][self.roll(4)]
+            Death::RunsOut(self.shortage()),
+        ][self.roll(5)]
+    }
+
+    fn shortage(&mut self) -> Shortage {
+        [Shortage::Memory, Shortage::VideoMemory, Shortage::Device][self.roll(3)]
     }
 }
 
@@ -261,6 +308,7 @@ impl Story {
                 1 => SharedHealth::Late,
                 _ => SharedHealth::Shows,
             },
+            shortage: dice.shortage(),
             acts: Vec::new(),
         };
         // Something is on every monitor first.
@@ -279,7 +327,7 @@ impl Story {
         let (mut unplugged, mut display_lost) = (false, false);
         for _ in 0..Self::ACTS {
             let on = dice.some(monitors);
-            let act = match dice.roll(20) {
+            let act = match dice.roll(24) {
                 0..=3 => Act::Choose {
                     wallpaper: dice.wallpaper(),
                     on,
@@ -299,6 +347,9 @@ impl Story {
                 12 | 18 => Act::Recover(on),
                 19 => Act::LeftoversEnd,
                 13 => Act::Remove(on),
+                20 | 21 => Act::StartAndDies(on, dice.roll(4)),
+                22 => Act::Edit(Edit::FrameRate, on),
+                23 => Act::Edit(Edit::Fit, on),
                 14 => Act::Volume(on[0], u8::try_from(dice.roll(100)).unwrap()),
                 15 | 16 if unplugged => {
                     unplugged = false;
@@ -357,6 +408,12 @@ struct Person {
     /// Accepted commands to show something, by monitor and revision.
     asked: Vec<(&'static str, u64)>,
     display_lost: bool,
+    /// A process ran out of something: the manager may give up a wallpaper
+    /// that shows well.
+    ran_out: bool,
+    /// Monitors where the manager had given up before the frame rate was
+    /// edited: the edit asks for no other try.
+    given_up: Vec<String>,
 }
 
 impl Person {
@@ -367,6 +424,7 @@ impl Person {
         world.early_refusals = story.early_refusals;
         world.sick_groups = story.shared == SharedHealth::Refuses;
         world.late_groups = story.shared == SharedHealth::Late;
+        world.shortage = story.shortage;
         let monitors = &OUTPUTS[..story.monitors];
         let wishes = monitors
             .iter()
@@ -378,6 +436,8 @@ impl Person {
             wishes,
             asked: Vec::new(),
             display_lost: false,
+            ran_out: false,
+            given_up: Vec::new(),
         };
         person.report_monitors();
         person
@@ -420,6 +480,7 @@ impl Person {
             Wallpaper::Second => &self.world.good[1],
             Wallpaper::Broken => &self.world.broken,
             Wallpaper::Late => &self.world.late,
+            Wallpaper::Heavy => &self.world.heavy,
         }
         .clone();
         let result = self.world.assign(&assignment, on);
@@ -453,6 +514,74 @@ impl Person {
                 self.asked.push((name, revision));
             }
         }
+    }
+
+    /// An edit keeps what the window shows as chosen, which after a refusal is
+    /// not what was chosen last.
+    fn edit(&mut self, edit: Edit, on: &[&'static str]) {
+        let mut on = on.to_vec();
+        on.retain(|name| self.world.server().desired.contains_key(*name));
+        if on.is_empty() {
+            return;
+        }
+        if matches!(edit, Edit::FrameRate) {
+            self.given_up = self.given_up_on(&on);
+        }
+        let chosen = |name: &str| self.world.fixture.server.desired[name].project.clone();
+        let projects: Vec<_> = on.iter().map(|name| chosen(name)).collect();
+        let result = self.world.edit(&on, |assignment| match edit {
+            Edit::FrameRate => assignment.fps = if assignment.fps == 24 { 30 } else { 24 },
+            Edit::Fit => {
+                use wlr_control::protocol::Fit;
+                assignment.fit = match assignment.fit {
+                    Fit::Contain => Fit::Stretch,
+                    _ => Fit::Contain,
+                };
+            }
+        });
+        let Some(revision) = self.accepted(result) else {
+            return;
+        };
+        for (name, project) in on.into_iter().zip(projects) {
+            let wish = self.wishes.get_mut(name).unwrap();
+            wish.choices.push(Choice {
+                project,
+                revision,
+                was_on: wish.on,
+            });
+            wish.on = true;
+            wish.recovered = false;
+            self.asked.push((name, revision));
+        }
+    }
+
+    /// The monitors among `on` where nothing starts until the person asks. One
+    /// that waits for the end of an old process starts by itself.
+    fn given_up_on(&mut self, on: &[&'static str]) -> Vec<String> {
+        let mut outputs = self.status();
+        outputs.retain(|output| {
+            let ending = output.recovery.as_ref();
+            on.contains(&output.name.as_str())
+                && output.enabled
+                && output.launches_stopped()
+                && ending.is_none_or(|problem| problem.code != ProblemCode::CleanupUnconfirmed)
+                && self.world.picture(&output.name).is_none()
+        });
+        outputs.into_iter().map(|output| output.name).collect()
+    }
+
+    /// Nothing but time passes any more: processes stop starting.
+    fn launches_end(&mut self, what: &str) {
+        // Ten failures within an hour are the most, and each pause takes one.
+        const MINUTES: usize = 15;
+        for _ in 0..MINUTES {
+            let before = self.world.launches;
+            self.pause(Pause::Minutes(1), what);
+            if self.world.launches == before {
+                return;
+            }
+        }
+        panic!("{what}at last processes still start after {MINUTES} minutes");
     }
 
     fn act(&mut self, act: &Act) {
@@ -496,6 +625,14 @@ impl Person {
                 }
             }
             Act::Start(on) => self.start(on),
+            Act::StartAndDies(on, after) => {
+                self.start(on);
+                for _ in 0..*after {
+                    self.world.step();
+                }
+                self.kill(self.newest(0), Death::Killed);
+            }
+            Act::Edit(edit, on) => self.edit(*edit, on),
             Act::Recover(on) => {
                 let outputs = some_outputs(on);
                 let result = self.world.command(Request::Recover { outputs });
@@ -568,6 +705,10 @@ impl Person {
         };
         match death {
             Death::Killed => self.world.end(pid, rustix::process::Signal::KILL),
+            Death::RunsOut(shortage) => {
+                self.ran_out = true;
+                self.world.run_out(pid, shortage);
+            }
             Death::Quits => self.world.end(pid, rustix::process::Signal::TERM),
             Death::LeavesOne => {
                 self.world.leave_one_behind(pid);
@@ -603,6 +744,15 @@ impl Person {
             );
             // One that was just starting finds no compositor either.
             self.world.lose_display(false);
+        }
+        for name in std::mem::take(&mut self.given_up) {
+            let mut outputs = self.status().into_iter();
+            let output = outputs.find(|output| output.name == name).unwrap();
+            assert!(
+                output.launches_stopped() && self.world.picture(&name).is_none(),
+                "{what}an edit of the frame rate starts {name} again: {}",
+                in_brief(&output, None)
+            );
         }
         self.see();
     }
@@ -645,6 +795,35 @@ impl Person {
         })
     }
 
+    /// Every end of a change of `output` a client read, in order.
+    fn told(&self, output: &str) -> String {
+        let events = self.world.fixture.server.events.iter();
+        let ends = events.filter_map(|event| match event {
+            Event::Transaction {
+                output: name,
+                phase,
+                revision,
+                code,
+                ..
+            } if name == output => Some(format!("{revision} {phase:?} {code:?}")),
+            _ => None,
+        });
+        ends.collect::<Vec<_>>().join(", ")
+    }
+
+    /// A client read that change `revision` of `output`, or a later one, was
+    /// refused.
+    fn refused_since(&self, output: &str, revision: u64) -> bool {
+        self.world.fixture.server.events.iter().any(|event| {
+            matches!(event, Event::Transaction {
+                output: name,
+                revision: ended,
+                code: Some(RejectedCode::ActivationFailed | RejectedCode::ActivationTimeout),
+                ..
+            } if name == output && *ended >= revision)
+        })
+    }
+
     fn status(&mut self) -> Vec<OutputStatus> {
         let status = self.world.server().wire_status(&mut Default::default());
         status.outputs
@@ -665,17 +844,13 @@ impl Person {
             let showable = shared
                 && wish.choices.last().is_none_or(|last| {
                     last.project != self.world.late.project
+                        && last.project != self.world.heavy.project
                         && last.project != self.world.broken.project
                 });
             let refused = wish.choices.last().is_some_and(|last| {
-                // The status forgets a refusal with the next success.
-                let told = matches!(
-                    self.end_of(&output.name, last.revision),
-                    Some((
-                        _,
-                        Some(RejectedCode::ActivationFailed | RejectedCode::ActivationTimeout)
-                    ))
-                );
+                // The status forgets a refusal with the next success. A
+                // `start` during the change takes its answer over.
+                let told = self.refused_since(&output.name, last.revision);
                 let status = output.last_rejected.as_ref();
                 told || status.is_some_and(|rejected| rejected.revision >= last.revision)
             });
@@ -684,13 +859,15 @@ impl Person {
                 at_last,
                 showable,
                 refused,
+                ran_out: self.ran_out,
             };
             if let Err(wrong) = judge(wish, &output, picture, scene) {
                 let when = if at_last { "at last" } else { "at rest" };
                 panic!(
-                    "{what}{when} {} {wrong}: {}",
+                    "{what}{when} {} {wrong}: {}; told {}",
                     output.name,
-                    in_brief(&output, picture)
+                    in_brief(&output, picture),
+                    self.told(&output.name)
                 );
             }
         }
@@ -750,7 +927,8 @@ impl Person {
             let answered = self.end_of(name, *revision).is_some();
             assert!(
                 answered,
-                "{what}at last nobody tells how change {revision} of {name} ended"
+                "{what}at last nobody tells how change {revision} of {name} ended; told {}",
+                self.told(name)
             );
         }
     }
@@ -797,6 +975,8 @@ struct Scene {
     showable: bool,
     /// The person was told that the last choice was refused.
     refused: bool,
+    /// A process ran out of something on the way.
+    ran_out: bool,
 }
 
 /// What is wrong with one monitor, in the eyes of a person who has `wish`.
@@ -812,6 +992,7 @@ fn judge(
         at_last,
         showable,
         refused,
+        ran_out,
     } = scene;
     let last = wish.choices.last().filter(|_| wish.on);
     if [&output.last_failure, &output.recovery]
@@ -861,6 +1042,8 @@ fn judge(
         || (!at_last && (away || promised))
         // It cannot be shown, and the failure says so.
         || (!showable && output.last_failure.is_some())
+        // The manager gave it up for what the process ran out of, and says so.
+        || (ran_out && output.launches_stopped() && output.last_failure.is_some())
     {
         Ok(())
     } else if promised {
@@ -884,6 +1067,7 @@ fn live_through(story: &Story) {
     person.act(&Act::PlugAll);
     person.act(&Act::DisplayBack);
     person.pause(Pause::Minutes(4), &what);
+    person.launches_end(&what);
     person.look(true, &what);
     person.answers(&what);
     person.set_right(&what);
@@ -936,6 +1120,7 @@ fn story(monitors: usize, acts: Vec<(Act, Pause)>) -> Story {
         lingers: 0,
         early_refusals: false,
         shared: SharedHealth::Shows,
+        shortage: Shortage::Memory,
         acts,
     }
 }
@@ -1144,6 +1329,89 @@ fn a_change_during_the_handoff_of_a_shared_process_is_shown_or_refused() {
                 (first(&["B"]), Pause::Rest),
             ],
         ));
+    }
+}
+
+/// Every process that shows the heavy wallpaper ends of `shortage`: the
+/// manager gives it up, and neither time nor an edit of the frame rate starts
+/// it again. The edit is answered, and a choice does start it.
+fn is_given_up_until_chosen_again(shortage: Shortage) {
+    for on in [&["A"][..], &["A", "B"]] {
+        let mut told = story(2, Vec::new());
+        told.shortage = shortage;
+        let what = format!("{told}on {on:?} ");
+        let mut person = Person::new(&told);
+        person.choose(Wallpaper::Heavy, on);
+        person.launches_end(&what);
+        person.look(true, &what);
+        assert_eq!(person.given_up_on(on), on, "{what}");
+        let tried = person.world.launches;
+        person.act(&Act::Edit(Edit::FrameRate, on.to_vec()));
+        person.pause(Pause::Minutes(2), &what);
+        assert_eq!(person.world.launches, tried, "{what}nobody asked for more");
+        person.answers(&what);
+        person.choose(Wallpaper::Heavy, on);
+        person.pause(Pause::Rest, &what);
+        assert!(person.world.launches > tried, "{what}it was chosen again");
+    }
+}
+
+/// An edit of its frame rate is no new try, and its end is told.
+#[test]
+fn a_wallpaper_that_runs_out_of_memory_is_given_up() {
+    is_given_up_until_chosen_again(Shortage::Memory);
+}
+
+#[test]
+fn a_wallpaper_that_runs_out_of_video_memory_is_given_up() {
+    is_given_up_until_chosen_again(Shortage::VideoMemory);
+}
+
+/// An edit of its frame rate is no new try, and its end is told.
+#[test]
+fn a_wallpaper_that_loses_the_graphics_device_is_given_up() {
+    is_given_up_until_chosen_again(Shortage::Device);
+}
+
+/// The frame rate is edited while a shared process takes over from
+/// one that just died: the new one takes the edit, and its end is told.
+#[test]
+fn an_edit_during_a_handoff_is_answered() {
+    let handoff = Act::Choose {
+        wallpaper: Wallpaper::First,
+        on: vec!["A", "C"],
+        dies: Some((Victim::Shown("A"), Death::Quits, 11)),
+    };
+    let edit = Act::Edit(Edit::FrameRate, vec!["A"]);
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::Second, &["A", "B"]), Pause::Rest),
+            (handoff, Pause::Passes(1)),
+            (edit, Pause::Passes(12)),
+        ],
+    );
+    told.start_up = 4;
+    live_through(&told);
+}
+
+/// `start` comes while the process of the change still prepares, and that
+/// process is killed at once.
+#[test]
+fn a_death_right_after_a_start_during_a_change_is_told() {
+    for on in [&["A"][..], &["A", "B"]] {
+        for shown in [false, true] {
+            for (before, after) in [(0, 0), (1, 0), (4, 0), (4, 2), (6, 1)] {
+                let mut acts = vec![
+                    (choose(Wallpaper::First, on), Pause::Passes(before)),
+                    (Act::StartAndDies(on.to_vec(), after), Pause::Rest),
+                ];
+                if shown {
+                    acts.insert(0, (choose(Wallpaper::Second, on), Pause::Rest));
+                }
+                live_through(&story(2, acts));
+            }
+        }
     }
 }
 

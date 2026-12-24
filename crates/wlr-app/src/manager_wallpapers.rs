@@ -29,7 +29,7 @@ use crate::config::{
 const LIVE_SOUND_SEND: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One running generation, by where the manager keeps it.
-enum Generation {
+pub(super) enum Generation {
     Active(String),
     Candidate(String),
     Group(String),
@@ -39,6 +39,12 @@ enum Generation {
 impl Worker {
     pub(super) fn wallpaper_sound_disabled(&self) -> bool {
         self.launched.silent || self.audio_detached.is_some()
+    }
+
+    /// A command asked for what this process cannot give: its sound back, or the
+    /// files as they are now.
+    pub(super) fn to_rebuild(&self) -> bool {
+        self.sound_rebuild || self.files_changed
     }
 }
 
@@ -774,7 +780,7 @@ impl Server {
         }
     }
 
-    fn live_sound_worker_mut(&mut self, generation: &Generation) -> Option<&mut Worker> {
+    pub(super) fn live_sound_worker_mut(&mut self, generation: &Generation) -> Option<&mut Worker> {
         match generation {
             Generation::Active(name) => self.active.get_mut(name),
             Generation::Candidate(name) => self.candidates.get_mut(name),

@@ -22,7 +22,12 @@
 //! of an assignment ([`refusal_key`]). The cache is read in
 //! `Server::restore`, before the start-up restore plans anything, so a
 //! restarted manager does not merge the refused content again.
-use std::{collections::BTreeSet, fs::File, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -118,6 +123,41 @@ pub(super) fn resolved_refusal_key(
             .chain(assignment.dependencies.values().map(|root| root.as_path())),
         Some(&source.base_root().join(source.project().file())),
     )
+}
+
+/// Which files a process showing an assignment read, and their version: the
+/// stamps that [`refusal_key`] has, without the recipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::manager_runtime) struct FilesVersion {
+    roots: Vec<PathBuf>,
+    stamps: RefusalKey,
+}
+
+impl FilesVersion {
+    pub(in crate::manager_runtime) fn of(assignment: &Assignment) -> Self {
+        let source = crate::project_selection::resolve_assignment(assignment).ok();
+        let base = source
+            .as_ref()
+            .map_or(assignment.project.as_path(), |source| source.base_root());
+        let roots: Vec<PathBuf> = std::iter::once(base)
+            .chain(assignment.dependencies.values().map(|root| root.as_path()))
+            .map(Path::to_owned)
+            .collect();
+        let main = source
+            .as_ref()
+            .map(|source| base.join(source.project().file()));
+        let stamps = stamp_recipe(
+            String::new(),
+            roots.iter().map(PathBuf::as_path),
+            main.as_deref(),
+        );
+        Self { roots, stamps }
+    }
+
+    /// The same files are there in another version `now`.
+    pub(in crate::manager_runtime) fn is_outdated(&self, now: &Self) -> bool {
+        self.roots == now.roots && self.stamps != now.stamps
+    }
 }
 
 /// `main`: the file the project shows (a video, a page), which can be replaced

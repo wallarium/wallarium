@@ -803,6 +803,51 @@ fn the_receipt_of_spent_video_memory_names_it_at_the_limit_too() {
     }
 }
 
+/// The wallpaper could not be started, for lack of memory or for another cause.
+/// Another frame rate is no new try of it, and the change is told so at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_edit_of_a_wallpaper_that_could_not_start_is_answered() {
+    use wlr_control::protocol::{Event, TransactionPhase};
+
+    let mut fixture = Fixture::new();
+    let assignment = fixture.scene_assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    let kind = crate::manager_runtime::attempt::StopKind::Launch;
+    server
+        .stop_launches("A", kind, ProblemCode::ResourceExhausted, "out of memory")
+        .unwrap();
+    let edited = Assignment {
+        fps: assignment.fps / 2,
+        ..assignment
+    };
+    server.events = Default::default();
+    run_accepted(
+        server,
+        apply_request(std::slice::from_ref(&edited), None, None),
+    )
+    .unwrap();
+    server.run_accepted_work();
+    server.poll().unwrap();
+    assert!(!server.rejections.owes("A"));
+    let ends: Vec<_> = server
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Transaction { phase, message, .. } => Some((*phase, message.clone().unwrap())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [(TransactionPhase::Failed, "out of memory".to_owned())]
+    );
+    assert_eq!(server.desired["A"], edited, "the edit is kept for `start`");
+    assert!(server.candidates.is_empty());
+}
+
 /// The picture of the previous wallpaper dies by itself while the next one still
 /// prepares. That stops the previous one, not the choice of the user.
 #[cfg(target_os = "linux")]
