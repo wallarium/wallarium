@@ -11,8 +11,8 @@
 //! between. Then that very file goes back at once, and the edit is made again
 //! on what is in it. So our text without the person's last save is in place for
 //! two system calls, not for a write to the disk: whoever read it there and
-//! saved would undo the save. Symbolic links stay, and so do mode, group and access list
-//! (decision `architecture/settings-edits-cut-into-text`).
+//! saved would undo the save. Symbolic links stay, and so do mode, group and access
+//! list (decision `architecture/settings-edits-cut-into-text`).
 
 use std::{
     ffi::{OsStr, OsString},
@@ -134,12 +134,21 @@ impl SettingsFile {
     ///
     /// See [`ReadError`].
     pub fn read(&self, waker: &Waker) -> Result<Vec<u8>, ReadError> {
-        let place = Place::find(&self.path)?;
-        // Not in the middle of an update: for two system calls our text can be
-        // in place without the person's last save.
-        place.lock(FlockOperation::LockShared);
-        let file = place.open()?.ok_or(ReadError::Missing)?;
-        finished_text(&file, waker)
+        let mut patience = Patience::default();
+        loop {
+            let place = Place::find(&self.path)?;
+            // Not in the middle of an update: for two system calls our text can
+            // be in place without the person's last save.
+            place.lock(FlockOperation::LockShared);
+            let file = place.open()?.ok_or(ReadError::Missing)?;
+            match finished_text(&file)? {
+                Finished::Text(text) => return Ok(text),
+                Finished::NotYet(busy) => {
+                    drop(place);
+                    patience.wait(&busy, waker)?;
+                }
+            }
+        }
     }
 
     /// Makes `changes` in the file, keeping whatever the person saves
@@ -171,15 +180,17 @@ impl SettingsFile {
         waker: &Waker,
         at: &mut dyn FnMut(Step),
     ) -> Result<String, UpdateError> {
+        let mut patience = Patience::default();
         loop {
             let place = Place::find_or_create(&self.path)?;
-            let done = place.update(last_good, changes, waker, at)?;
-            // Otherwise the person has saved, or a link was put elsewhere
-            // meanwhile: the edit belongs there.
-            if let Some(text) = done
-                && place.is_at(&self.path)
-            {
-                return Ok(text);
+            match place.update(last_good, changes, at)? {
+                Attempt::Done(text) if place.is_at(&self.path) => return Ok(text),
+                // A link was put elsewhere meanwhile: the edit belongs there.
+                Attempt::Done(_) | Attempt::Saved => {}
+                Attempt::NotYet(busy) => {
+                    drop(place);
+                    patience.wait(&busy, waker)?;
+                }
             }
         }
     }
@@ -193,6 +204,16 @@ fn changed(base: &[u8], changes: &[Change]) -> Result<String, Vec<Problem>> {
     }
 }
 
+/// How one attempt of an update ended.
+enum Attempt {
+    /// The text is in the file.
+    Done(String),
+    /// The person has saved meanwhile, and the file is as they left it.
+    Saved,
+    /// An editor is writing into the file. Nothing has been done.
+    NotYet(Busy),
+}
+
 /// The directory and the name the path leads to, links followed.
 struct Place {
     directory: OwnedFd,
@@ -200,15 +221,13 @@ struct Place {
 }
 
 impl Place {
-    /// One attempt of [`SettingsFile::update`] at this place. `None`: the file
-    /// changed meanwhile, and it is as the person left it.
+    /// One attempt of [`SettingsFile::update`] at this place.
     fn update(
         &self,
         last_good: &str,
         changes: &[Change],
-        waker: &Waker,
         at: &mut dyn FnMut(Step),
-    ) -> Result<Option<String>, UpdateError> {
+    ) -> Result<Attempt, UpdateError> {
         // The service and the window take turns. A file system without locks
         // leaves them to the swap below, which loses nothing either.
         self.lock(FlockOperation::LockExclusive);
@@ -216,10 +235,10 @@ impl Place {
 
         at(Step::Read);
         let current = match self.open()? {
-            Some(file) => {
-                let text = finished_text(&file, waker)?;
-                Some(Current { file, text })
-            }
+            Some(file) => match finished_text(&file)? {
+                Finished::Text(text) => Some(Current { file, text }),
+                Finished::NotYet(busy) => return Ok(Attempt::NotYet(busy)),
+            },
             None => None,
         };
         // An empty file is no text: a cut save, or a full disk.
@@ -229,7 +248,7 @@ impl Place {
         };
         let text = changed(base, changes).map_err(UpdateError::Invalid)?;
         if current.as_ref().map_or(&[][..], |current| &current.text) == text.as_bytes() {
-            return Ok(Some(text));
+            return Ok(Attempt::Done(text));
         }
 
         let fresh = self.prepare(text.as_bytes(), current.as_ref())?;
@@ -238,7 +257,7 @@ impl Place {
         // before anything has moved.
         if !self.holds(current.as_ref()) {
             self.discard(&fresh.name)?;
-            return Ok(None);
+            return Ok(Attempt::Saved);
         }
         at(Step::Swap);
         let swapped = match &current {
@@ -249,13 +268,13 @@ impl Place {
             Ok(Swapped::Created) => {}
             Ok(Swapped::Moved) => {
                 self.discard(&fresh.name)?;
-                return Ok(None);
+                return Ok(Attempt::Saved);
             }
             Ok(Swapped::Exchanged) => {
                 at(Step::Check);
                 if !self.is_unchanged(&fresh.name, current.as_ref()) {
-                    self.put_back(&fresh, waker, at)?;
-                    return Ok(None);
+                    self.put_back(&fresh, at)?;
+                    return Ok(Attempt::Saved);
                 }
                 self.discard(&fresh.name)?;
             }
@@ -265,7 +284,7 @@ impl Place {
             }
         }
         self.sync();
-        Ok(Some(text))
+        Ok(Attempt::Done(text))
     }
 
     fn find(path: &Path) -> Result<Self, ReadError> {
@@ -308,6 +327,9 @@ impl Place {
 
     /// Takes the turn of this program until `self` is dropped. The directory
     /// carries the lock, so that no file of ours stays beside the person's.
+    ///
+    /// Nobody waits for an editor with the turn taken: this wait has no
+    /// [`Waker`], and the other program could not even stop.
     fn lock(&self, kind: FlockOperation) {
         // Any other refusal: a file system without locks.
         while rustix::fs::flock(&self.directory, kind) == Err(Errno::INTR) {}
@@ -417,12 +439,7 @@ impl Place {
     /// file, a link, or one that is written right now. If what comes out this
     /// time is not our own text either, the person has saved once more, and that
     /// file is the one to put back.
-    fn put_back(
-        &self,
-        fresh: &Fresh,
-        waker: &Waker,
-        at: &mut dyn FnMut(Step),
-    ) -> Result<(), UpdateError> {
+    fn put_back(&self, fresh: &Fresh, at: &mut dyn FnMut(Step)) -> Result<(), UpdateError> {
         let name = &fresh.name;
         // What is in place now; it should come out.
         let mut placed = Placed::Ours;
@@ -441,15 +458,8 @@ impl Place {
             }
             let came_out = match placed {
                 Placed::Ours => self.is_unchanged(name, Some(&fresh.current)),
-                // An older save of the person, which the newer one replaces;
-                // but not while an editor still writes into it.
-                Placed::Theirs(older) if identity(&self.directory, name) == older => {
-                    if let Some(file) = open_regular(&self.directory, name).ok().flatten() {
-                        finished_text(&file, waker)?;
-                    }
-                    true
-                }
-                Placed::Theirs(_) => false,
+                // An older save of the person, which the newer one replaces.
+                Placed::Theirs(older) => identity(&self.directory, name) == older,
             };
             if came_out {
                 return self.discard(name);
@@ -602,36 +612,61 @@ fn open_regular(directory: &OwnedFd, name: &OsStr) -> Result<Option<File>, ReadE
     }
 }
 
-/// How soon to ask for the lease again without a report of a close: the report
-/// comes a moment before the file is free, so it can pass between two looks.
-/// Doubles up to [`LAST_PAUSE`]; only while an editor has the file open.
-const FIRST_PAUSE: Duration = Duration::from_millis(1);
-const LAST_PAUSE: Duration = Duration::from_secs(1);
+/// What [`finished_text`] found.
+enum Finished {
+    Text(Vec<u8>),
+    /// Somebody is writing into the file.
+    NotYet(Busy),
+}
 
-/// The whole text, once nobody writes into the file.
-fn finished_text(file: &File, waker: &Waker) -> Result<Vec<u8>, ReadError> {
-    let mut pause = FIRST_PAUSE;
-    loop {
-        // Before the lease is asked for: a close in between is not missed.
-        let closed = CloseWatch::new(file);
-        match (lease::take(file), closed) {
-            // Nobody writes, and nobody can begin to while the lease is held.
-            (Lease::Taken(_lease), _) => return text(file),
-            (Lease::Writing, Ok(closed)) => {
-                if closed.wait(pause, waker) == Waited::Woken {
-                    return Err(ReadError::Interrupted);
-                }
-                pause = (pause * 2).min(LAST_PAUSE);
-            }
-            // No leases here, or nothing to wait with: a text that did not
-            // change while it was read is the best to be had.
-            (Lease::Unsupported, _) | (Lease::Writing, Err(_)) => {
-                let before = stamp(file)?;
-                let text = text(file)?;
-                if stamp(file)? == before {
-                    return Ok(text);
-                }
-            }
+/// A file somebody writes into, with the report of its close, if there can be one.
+struct Busy(Option<CloseWatch>);
+
+/// The whole text, unless somebody writes into the file.
+fn finished_text(file: &File) -> Result<Finished, ReadError> {
+    // Before the lease is asked for: a close in between is not missed.
+    let closed = CloseWatch::new(file).ok();
+    match lease::take(file) {
+        // Nobody writes, and nobody can begin to while the lease is held.
+        Lease::Taken(_lease) => text(file).map(Finished::Text),
+        Lease::Writing => Ok(Finished::NotYet(Busy(closed))),
+        // A text that did not change while it was read is the best to be had.
+        Lease::Unsupported => {
+            let before = stamp(file)?;
+            let text = text(file)?;
+            Ok(if stamp(file)? == before {
+                Finished::Text(text)
+            } else {
+                Finished::NotYet(Busy(None))
+            })
+        }
+    }
+}
+
+/// How long to wait before the next look at a busy file. A report of its close
+/// ends the wait, but comes a moment before the file is free, so it can pass
+/// between two looks. Only while an editor has the file open.
+struct Patience(Duration);
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self(Duration::from_millis(1))
+    }
+}
+
+impl Patience {
+    const LONGEST: Duration = Duration::from_secs(1);
+
+    fn wait(&mut self, busy: &Busy, waker: &Waker) -> Result<(), ReadError> {
+        let woken = match &busy.0 {
+            Some(closed) => closed.wait(self.0, waker) == Waited::Woken,
+            None => waker.wait(self.0),
+        };
+        self.0 = (self.0 * 2).min(Self::LONGEST);
+        if woken {
+            Err(ReadError::Interrupted)
+        } else {
+            Ok(())
         }
     }
 }

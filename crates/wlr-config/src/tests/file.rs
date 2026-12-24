@@ -265,6 +265,40 @@ fn a_wait_for_an_editor_can_be_ended_and_loses_nothing() {
     assert_eq!(home.left_over(), [""; 0]);
 }
 
+/// The service has to stop even while the window waits for an editor.
+#[test]
+fn a_program_that_waits_for_an_editor_does_not_hold_the_other() {
+    let home = Home::with(TEXT);
+    let held = fs::OpenOptions::new()
+        .append(true)
+        .open(home.path())
+        .unwrap();
+    let interrupted = |result: Result<_, ReadError>| matches!(result, Err(ReadError::Interrupted));
+    thread::scope(|scope| {
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let window = scope.spawn(|| {
+            let begun = begun;
+            home.update_with(99, &mut |_| begun.send(()).unwrap())
+        });
+        has_begun.recv().unwrap();
+        for _ in 0..20 {
+            let service = SettingsFile::new(home.path());
+            let waker = Waker::new().unwrap();
+            waker.wake();
+            assert!(interrupted(service.read(&waker)));
+            waker.wake();
+            let ended = service.update("", &[fps(5)], &waker);
+            assert!(matches!(
+                ended,
+                Err(UpdateError::Read(ReadError::Interrupted))
+            ));
+        }
+        assert!(!window.is_finished());
+        drop(held);
+        assert!(window.join().unwrap().unwrap().contains("fps = 99"));
+    });
+}
+
 /// The program dies at each moment, also right after the person has saved.
 #[test]
 fn a_program_that_dies_leaves_the_persons_text() {
