@@ -2026,11 +2026,18 @@ fn renderer_terminated_status_recovers_with_its_reason() {
         peer.send(terminated(view));
         peer.health(0).unwrap();
         assert_eq!(peer.owner.recovery_reason(), None, "the helper still stops");
+        peer.owner
+            .instance
+            .diagnostics
+            .extend(format!("noise\n{}no picture view=0\nnoise\n", cef_ipc::GIVEN_UP).into_bytes());
         peer.send(peer.final_record(7, false, 0, [1; 3]));
         let health = peer.health(0);
         assert!(
             matches!(&health, Err(WebError::Browser(message))
-                if message.contains(&format!("renderer of view {} was killed", view.get()))),
+            if message.contains(&format!(
+                "renderer of view {} was killed; no picture view=0; ",
+                view.get()
+            ))),
             "{health:?}"
         );
         assert_eq!(

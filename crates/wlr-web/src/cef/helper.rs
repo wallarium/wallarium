@@ -3859,7 +3859,11 @@ fn give_up(
     reason: std::fmt::Arguments<'_>,
 ) {
     if view.renderer_terminated.set(Some(termination)).is_ok() {
-        diagnostic(format_args!("{reason} view={}", view.id.get()));
+        diagnostic(format_args!(
+            "{}{reason} view={}",
+            cef_ipc::GIVEN_UP,
+            view.id.get()
+        ));
     }
 }
 

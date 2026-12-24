@@ -1258,11 +1258,17 @@ impl GroupMember {
     }
 
     /// Why the presentation gate ran out.
-    fn stuck(&self, now: Instant) -> String {
-        self.activation.as_ref().map_or_else(
+    fn stuck(&self, now: Instant, page: &wlr_control::protocol::PageStatus) -> String {
+        let step = self.activation.as_ref().map_or_else(
             || "not activated".to_owned(),
             |activation| activation.stuck(now),
-        )
+        );
+        // Its picture went with the browser, whatever the member reached before.
+        if page.restarting {
+            format!("the browser of the page is being started again; {step}")
+        } else {
+            step
+        }
     }
 
     fn fits_assignment(&self, desired: &Assignment) -> bool {
@@ -2023,7 +2029,7 @@ impl Server {
                 bail!(
                     "candidate member {} presentation gate timed out: {}",
                     member.expected.address.output,
-                    member.stuck(now)
+                    member.stuck(now, &candidate.worker.page)
                 );
             }
             // Every activated member presented and confirmed its first
@@ -5307,7 +5313,7 @@ impl Server {
                     wlr_control::protocol::ProblemCode::ActivationTimeout,
                     &format!(
                         "member presentation gate timed out, retiring only this member: {}",
-                        member.stuck(Instant::now())
+                        member.stuck(Instant::now(), &group.worker.page)
                     ),
                 )?;
                 let nonce = self

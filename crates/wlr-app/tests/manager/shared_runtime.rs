@@ -875,10 +875,13 @@ fn shared_runtime_owned_member_gate_timeout_keeps_root_and_sibling_live() {
     let group = fixture.group.as_mut().unwrap();
     let root = group.worker.ticket;
     group.members[0].deadline = Some(Instant::now() - Duration::from_secs(1));
+    group.worker.page.restarting = true;
     fixture.advance().unwrap();
     let error = format!("{:?}", fixture.base.server.state.outputs["A"].last_failure);
     assert!(
-        error.contains("surface image after") && error.contains("no drawn frame for"),
+        error.contains("the browser of the page is being started again; picture after")
+            && error.contains("surface image after")
+            && error.contains("no drawn frame for"),
         "{error}"
     );
     let action = receive(&mut fixture.peer, 4096).unwrap();
