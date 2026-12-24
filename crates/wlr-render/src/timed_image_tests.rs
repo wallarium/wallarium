@@ -1,5 +1,6 @@
 use super::*;
-use wlr_content::{RawImage, TextureAddress, TextureFilter, TextureSampling};
+use crate::{SceneRenderer, readback};
+use wlr_content::DecodedImage;
 
 fn sampling(address: TextureAddress, filter: TextureFilter) -> TextureSampling {
     TextureSampling {
@@ -65,17 +66,15 @@ fn animated(infinite: bool) -> RawImageSource {
 fn gif_upload_selection_uses_active_time_exact_boundaries_pause_seek_repeat_and_per_output_state() {
     let source = animated(true);
     assert_eq!(source.frame_count(), 3);
-    assert_eq!(source.decoded_bytes(), 12);
     assert_eq!(
-        reservation(&source).unwrap(),
+        reservation(&source, true).unwrap(),
         4,
-        "one GPU canvas, all three CPU frames retained"
+        "one GPU canvas; the frames stay compressed on the CPU"
     );
     let mut first = RetainedFrames::new(&source);
     let mut second = RetainedFrames::new(&source);
-    let mut uploads = Vec::new();
     for (millis, changed, rgba) in [
-        (0, false, [255, 0, 0, 255]),
+        (0, true, [255, 0, 0, 255]),
         (99, false, [255, 0, 0, 255]),
         (100, true, [0, 255, 0, 255]),
         (200, false, [0, 255, 0, 255]),
@@ -86,80 +85,53 @@ fn gif_upload_selection_uses_active_time_exact_boundaries_pause_seek_repeat_and_
         (10, true, [255, 0, 0, 255]),
         (10, false, [255, 0, 0, 255]),
     ] {
-        let before = uploads.len();
-        assert_eq!(
-            first.upload_if_changed(Duration::from_millis(millis), |frame| {
-                uploads.push(<[u8; 4]>::try_from(frame.rgba.as_slice()).unwrap());
-            }),
-            changed,
-            "active ms={millis}"
-        );
-        assert_eq!(uploads.len(), before + usize::from(changed));
-        if changed {
-            assert_eq!(uploads.last(), Some(&rgba), "active ms={millis}");
-        }
+        let time = Duration::from_millis(millis);
+        assert_eq!(first.select(time).is_some(), changed, "active ms={millis}");
+        assert_eq!(shown(&first), rgba, "active ms={millis}");
     }
-    // Reconnect/new output starts upload0, then selects the requested nonzero
-    // timestamp before its first draw; it cannot inherit first's upload index.
-    assert!(
-        second.upload_if_changed(Duration::from_millis(300), |frame| {
-            assert_eq!(frame.rgba, [0, 0, 255, 255]);
-        })
-    );
-    assert_eq!(first.uploaded, 0);
-    assert_eq!(second.uploaded, 2);
+    // A new output selects the requested nonzero timestamp before its first
+    // draw; it cannot inherit the first one's frame.
+    assert_eq!(second.select(Duration::from_millis(300)), Some(2));
+    assert_eq!(first.shown, Some(0));
     assert!(first.is_animated());
+}
+
+/// Pixels of the 1x1 frame the canvas holds.
+fn shown(frames: &RetainedFrames) -> [u8; 4] {
+    let RawImage::Animated(store) = frames.source.image() else {
+        panic!("animated source");
+    };
+    store.rgba(frames.shown.unwrap()).rgba.try_into().unwrap()
 }
 
 #[test]
 fn script_clock_pins_the_frame_until_released_to_the_scene_clock() {
     // Decision `scene/get-texture-animation`: a detached ITextureAnimation position replaces the scene
     // time for frame selection; None follows the scene clock again.
-    fn retained(timed: &mut TimedSource) -> &mut RetainedFrames {
-        match timed {
-            TimedSource::Retained(frames) => frames,
-            TimedSource::Video(_) => unreachable!("built from retained frames"),
-        }
-    }
-    let mut timed = TimedSource::new(&animated(true));
-    timed.set_clock(Some(Duration::from_millis(150))).unwrap();
+    let mut frames = RetainedFrames::new(&animated(true));
+    frames.clock = Some(Duration::from_millis(150));
     for scene in [0, 320, 999] {
-        let source = retained(&mut timed);
-        source.upload_if_changed(Duration::from_millis(scene), |frame| {
-            assert_eq!(frame.rgba, [0, 255, 0, 255], "pinned at scene ms={scene}");
-        });
-        assert_eq!(source.uploaded, 1);
+        frames.select(Duration::from_millis(scene));
+        assert_eq!(frames.shown, Some(1), "pinned at scene ms={scene}");
     }
-    timed.set_clock(None).unwrap();
-    assert!(
-        retained(&mut timed).upload_if_changed(Duration::from_millis(320), |frame| {
-            assert_eq!(frame.rgba, [0, 0, 255, 255]);
-        })
-    );
+    frames.clock = None;
+    assert_eq!(frames.select(Duration::from_millis(320)), Some(2));
 }
 
 #[test]
 fn finite_gif_holds_final_canvas_and_static_sources_never_upload_again() {
     let mut source = RetainedFrames::new(&animated(false));
-    let mut writes = 0;
-    assert!(
-        source.upload_if_changed(Duration::from_millis(350), |frame| {
-            writes += 1;
-            assert_eq!(frame.rgba, [0, 0, 255, 255]);
-        })
-    );
-    assert!(!source.upload_if_changed(Duration::MAX, |_| {
-        writes += 1;
-    }));
-    assert_eq!(writes, 1);
-    assert!(source.upload_if_changed(Duration::ZERO, |frame| assert_eq!(
-        frame.rgba,
-        [255, 0, 0, 255]
-    )));
+    assert_eq!(source.select(Duration::from_millis(350)), Some(2));
+    assert_eq!(source.select(Duration::MAX), None);
+    assert_eq!(source.select(Duration::ZERO), Some(0));
     let mut source = RetainedFrames::new(&still(1, 1, vec![19, 37, 83, 255]));
     assert!(!source.is_animated());
     for time in [Duration::ZERO, Duration::MAX, Duration::from_secs(1)] {
-        assert!(!source.upload_if_changed(time, |_| panic!("static source reupload")));
+        assert_eq!(
+            source.select(time),
+            None,
+            "a still picture is uploaded once"
+        );
     }
 }
 
@@ -173,7 +145,7 @@ fn public_malformed_canvases_refuse_before_gpu_and_shared_pixels_keep_binding_po
         still(3, 2, vec![0; 23]),
         still(3, 2, vec![0; 25]),
     ] {
-        assert!(reservation(&source).is_err());
+        assert!(reservation(&source, true).is_err());
     }
     let repeat = still(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
     let clamp = repeat.with_sampling(sampling(
@@ -181,15 +153,12 @@ fn public_malformed_canvases_refuse_before_gpu_and_shared_pixels_keep_binding_po
         TextureFilter::Nearest,
     ));
     assert!(
-        std::ptr::eq(
-            repeat.frame_at(Duration::ZERO),
-            clamp.frame_at(Duration::ZERO)
-        ),
+        std::ptr::eq(repeat.image(), clamp.image()),
         "same immutable Arc pixels"
     );
-    assert_eq!(reservation(&repeat).unwrap(), 8);
+    assert_eq!(reservation(&repeat, true).unwrap(), 8);
     assert_eq!(
-        reservation(&clamp).unwrap(),
+        reservation(&clamp, true).unwrap(),
         8,
         "each GPU usage reserves its own canvas"
     );
@@ -236,20 +205,12 @@ fn sample_row(u: f64, repeat: bool, linear: bool) -> [u8; 4] {
 }
 
 #[test]
-fn source_upload_counter_is_checked_sticky_and_noop_selection_does_not_submit() {
+fn source_upload_counter_is_checked_and_sticky() {
     use std::sync::atomic::{AtomicBool, AtomicU64};
     let counter = crate::SourceUploadCounter::default();
     assert_eq!(counter.snapshot(), Some(0));
-    let mut source = RetainedFrames::new(&animated(true));
-    // Initial source upload is counted by ImageTarget::write_source; this
-    // callback is a driver-free injection at the changed-frame boundary.
     counter.record();
-    assert!(!source.upload_if_changed(Duration::ZERO, |_| counter.record()));
     assert_eq!(counter.snapshot(), Some(1));
-    assert!(source.upload_if_changed(Duration::from_millis(100), |_| counter.record()));
-    assert_eq!(counter.snapshot(), Some(2));
-    assert!(!source.upload_if_changed(Duration::from_millis(150), |_| counter.record()));
-    assert_eq!(counter.snapshot(), Some(2));
     let near_overflow = crate::SourceUploadCounter {
         value: AtomicU64::new(u64::MAX - 1),
         overflow: AtomicBool::new(false),
@@ -264,4 +225,119 @@ fn source_upload_counter_is_checked_sticky_and_noop_selection_does_not_submit() 
         None,
         "overflow cannot become a measurable zero"
     );
+}
+
+/// A BC sheet whose 6x5 frames start at every offset inside a block.
+fn sheet(format: u32, block: usize) -> Vec<u8> {
+    const SIDE: u32 = 32;
+    let words = |out: &mut Vec<u8>, values: &[u32]| {
+        out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    };
+    let page: Vec<u8> = (0..(SIDE / 4 * SIDE / 4) * block as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let mut out = b"TEXV0005\0TEXI0001\0".to_vec();
+    words(&mut out, &[format, 2 | 4, 6, 5, 6, 5, 0]);
+    out.extend_from_slice(b"TEXB0002\0");
+    words(&mut out, &[1, 1, SIDE, SIDE, 0, 0, page.len() as u32]);
+    out.extend(page);
+    out.extend_from_slice(b"TEXS0002\0");
+    words(&mut out, &[16]);
+    for index in 0..16u32 {
+        // The last frame touches the far corner of the page.
+        let origin = if index == 15 {
+            [26, 27]
+        } else {
+            [index % 4 * 5, index / 4 * 5]
+        };
+        words(&mut out, &[0]);
+        for value in [0.1, origin[0] as f32, origin[1] as f32, 6., 0., 0., 5.] {
+            out.extend(f32::to_le_bytes(value));
+        }
+    }
+    out
+}
+
+#[test]
+fn block_compressed_frames_reach_the_canvas_at_every_offset() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = root.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    write(
+        "shaders/genericimage2.vert",
+        include_bytes!("../../wlr-content/src/shader/reference/genericimage2.vert"),
+    );
+    write(
+        "shaders/genericimage2.frag",
+        include_bytes!("../../wlr-content/src/shader/reference/genericimage2.frag"),
+    );
+    write(
+        "project.json",
+        br#"{"type":"scene","title":"sheet","file":"scene.json"}"#,
+    );
+    write(
+        "models/sheet.json",
+        br#"{"material":"materials/sheet.json"}"#,
+    );
+    write(
+        "materials/sheet.json",
+        br#"{"passes":[{"shader":"genericimage2","blending":"translucent","textures":["sheet"]}]}"#,
+    );
+    write(
+        "scene.json",
+        br#"{"general":{"orthogonalprojection":{"width":6,"height":5}},"objects":[{"image":"models/sheet.json","origin":"3 2.5 0","size":"6 5"}]}"#,
+    );
+    let with_bc = Gpu::new(Gpu::instance(), None).unwrap();
+    let without_bc = authored::tests::gpu_without_bc();
+    for (format, block) in [(7, 8), (6, 16), (4, 16)] {
+        write("materials/sheet.tex", &sheet(format, block));
+        let scene = wlr_content::load_scene(root.path(), None).unwrap();
+        let wlr_content::ImageSource::Raw(source) = &scene.images[0].source else {
+            panic!("a sheet is an animated source");
+        };
+        assert_eq!(source.frame_count(), 16);
+        for gpu in [&with_bc, &without_bc] {
+            // Drivers may round interpolated block colours differently.
+            let allowed = if gpu.bc_textures() { 6 } else { 0 };
+            let mut renderer =
+                SceneRenderer::new(gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+            // Backwards as well: a clock may jump.
+            for index in (0..16).chain([3, 12, 0]) {
+                let time = Duration::from_millis(index * 100 + 50);
+                renderer.capture(gpu, [6, 5], time, 0).unwrap();
+                let target = renderer.timed_images[0].0;
+                let actual = readback(gpu, &renderer.targets[target], [6, 5]).unwrap();
+                let expected = source.frame_at(time);
+                let worst = actual
+                    .iter()
+                    .zip(&expected.rgba)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                assert!(
+                    worst <= Some(allowed),
+                    "format {format} frame {index}: {worst:?} > {allowed}"
+                );
+            }
+            // A production that fails before its submission loses the copy.
+            let time = Duration::from_millis(50);
+            let target = renderer.timed_images[0].0;
+            let shown = readback(gpu, &renderer.targets[target], [6, 5]).unwrap();
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            drop(crate::begin_pass(
+                &mut encoder,
+                &renderer.targets[target].view,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            ));
+            gpu.queue.submit([encoder.finish()]);
+            renderer.production_submitted = false;
+            renderer.capture(gpu, [6, 5], time, 0).unwrap();
+            assert_eq!(
+                readback(gpu, &renderer.targets[target], [6, 5]).unwrap(),
+                shown
+            );
+        }
+    }
 }

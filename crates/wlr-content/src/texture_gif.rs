@@ -2,19 +2,25 @@
 //!
 //! Upstream binds page `frameNumber` and moves `g_Texture0Translation/Rotation`
 //! over it (`CPass::resolveTextureAnimationState`). Here every frame is cropped
-//! once into its own canvas, so the existing raw animated source and its
-//! active-clock upload path present it; the shader then samples the identity
-//! transform. Only axis-aligned integral frames are admitted.
+//! once and kept compressed (`FrameStore`): BC1–3 as the blocks that cover it,
+//! anything else as RGBA8. The renderer shows each in its own canvas, so the
+//! shader samples the identity transform. Only axis-aligned integral frames are
+//! admitted.
 
 use std::time::Duration;
 
-use super::{Header, MipEntry, decode_level, decompress_mip, read_header, read_mip, rgba_len};
+use super::{
+    Header, MipEntry, bc, decode_level, decompress_mip, read_header, read_mip_with_layout, rgba_len,
+};
 use crate::assets::Reader;
-use crate::raw_image::DecodedAnimation;
-use crate::{ContentError, DecodedImage, Limits, RawImage, TextureSampling, invalid, unsupported};
+use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_FRAMES, crop_rows};
+use crate::{
+    AnimationRepeat, ContentError, Limits, RawImage, TexelLayout, TextureSampling, invalid,
+    unsupported,
+};
 
-/// Same retained-surface bound as imported GIF/WebP and the renderer profile.
-const MAX_FRAMES: usize = 512;
+/// Side of a BC block in pixels.
+const BLOCK: u32 = 4;
 /// One frame-table record: page index, time and six geometry fields.
 const FRAME_RECORD: usize = 32;
 
@@ -26,18 +32,78 @@ struct Frame {
     seconds: f32,
 }
 
-/// Decodes a spritesheet TEX into timed, full-canvas RGBA frames.
+/// Layout pages keep after decompression: BC1–3 blocks, or expanded RGBA8.
+fn page_texels(header: &Header) -> TexelLayout {
+    match bc::Format::from_tex_id(header.format) {
+        Some(format) if header.embedded == u32::MAX => format.layout(),
+        _ => TexelLayout::Rgba8,
+    }
+}
+
+/// Smallest layout that holds every frame: whole blocks around a BC frame, which
+/// may start inside a block.
+fn frame_layout(extent: [u32; 2], frames: &[Frame], texels: TexelLayout) -> FrameLayout {
+    if !texels.is_block_compressed() {
+        return FrameLayout::rgba(extent);
+    }
+    FrameLayout {
+        extent,
+        storage: std::array::from_fn(|axis| {
+            let inside = frames.iter().map(|frame| frame.origin[axis] % BLOCK).max();
+            (inside.unwrap_or(0) + extent[axis]).next_multiple_of(BLOCK)
+        }),
+        texels,
+    }
+}
+
+/// Copies the blocks around one BC frame. Blocks past the page edge, which only
+/// another frame's offset needs, stay zero and are never sampled.
+fn crop_blocks(
+    page: &[u8],
+    page_extent: [u32; 2],
+    origin: [u32; 2],
+    layout: FrameLayout,
+) -> Vec<u8> {
+    let block = layout.texels.level_bytes([BLOCK; 2]).unwrap_or(0) as usize;
+    let page = PageBlocks {
+        bytes: page,
+        size: page_extent.map(|side| side.div_ceil(BLOCK) as usize),
+    };
+    let start = origin.map(|side| (side / BLOCK) as usize);
+    let size = layout.storage.map(|side| (side / BLOCK) as usize);
+    let inside = [0, 1].map(|axis| size[axis].min(page.size[axis] - start[axis]));
+    let stride = page.size[0] * block;
+    if inside == size {
+        return crop_rows(page.bytes, stride, start, size, block);
+    }
+    let cropped = crop_rows(page.bytes, stride, start, inside, block);
+    let mut out = vec![0; size[0] * size[1] * block];
+    for (to, from) in out
+        .chunks_exact_mut(size[0] * block)
+        .zip(cropped.chunks_exact(inside[0] * block))
+    {
+        to[..from.len()].copy_from_slice(from);
+    }
+    out
+}
+
+struct PageBlocks<'a> {
+    bytes: &'a [u8],
+    size: [usize; 2],
+}
+
+/// Decodes a spritesheet TEX into timed compressed frames.
 ///
-/// Pages and the frame table are validated, and the retained frames plus the
-/// largest temporary page are admitted against `limits.decoded_bytes`, before
-/// any page is decompressed. Pages are decoded one at a time and dropped after
-/// their frames are cropped. Zero-duration frames are never shown by upstream's
+/// Pages and the frame table are validated before any page is decompressed.
+/// Pages are decoded one at a time and dropped after their frames are stored;
+/// the compressed frames, one expanded frame and the page in work stay within
+/// `limits.decoded_bytes`. Zero-duration frames are never shown by upstream's
 /// subtraction walk and are dropped; when every duration is zero upstream shows
 /// frame zero forever (`fmod(t, 0)` is NaN), so the result is static.
 ///
 /// # Errors
-/// Rejects malformed headers/tables, rotated or fractional frames, frames outside
-/// their page, budgets, and propagates every checkpoint error.
+/// Rejects malformed headers/tables/pages, rotated or fractional frames, frames
+/// outside their page, budgets, and propagates every checkpoint error.
 pub(crate) fn decode_animated_texture(
     data: &[u8],
     asset: &str,
@@ -57,78 +123,74 @@ pub(crate) fn decode_animated_texture(
     let pages = read_pages(&mut reader, &header, asset, limits)?;
     checkpoint()?;
     let extents: Vec<[u32; 2]> = pages.iter().map(|page| page.extent).collect();
-    let (extent, frames) = read_frames(&data[reader.pos..], &extents, asset, limits)?;
-    let canvas = rgba_len(extent[0], extent[1], asset, limits)?;
-    let shown: Vec<Frame> = frames.iter().copied().filter(|f| f.seconds > 0.).collect();
-    let shown = if shown.is_empty() {
-        vec![frames[0]]
+    let (extent, mut shown) = read_frames(&data[reader.pos..], &extents, asset, limits)?;
+    if shown.iter().all(|frame| frame.seconds == 0.) {
+        shown.truncate(1);
     } else {
-        shown
-    };
-    let retained = canvas
-        .checked_mul(shown.len())
-        .ok_or_else(|| invalid(asset, "spritesheet frame bytes overflow"))?;
-    let largest_page = extents
-        .iter()
-        .map(|page| rgba_len(page[0], page[1], asset, limits))
-        .try_fold(0usize, |max, len| len.map(|len| max.max(len)))?;
-    if retained
-        .checked_add(largest_page)
-        .is_none_or(|peak| peak > limits.decoded_bytes)
-    {
-        return Err(invalid(
-            asset,
-            format!(
-                "spritesheet frames exceed decoded byte limit (frames: {retained}, page: {largest_page}, cap: {})",
-                limits.decoded_bytes
-            ),
-        ));
+        shown.retain(|frame| frame.seconds > 0.);
     }
-    let mut cropped: Vec<Option<DecodedImage>> = Vec::new();
-    cropped
-        .try_reserve_exact(shown.len())
-        .map_err(|_| invalid(asset, "spritesheet frame table allocation"))?;
-    cropped.resize_with(shown.len(), || None);
+    let durations = shown
+        .iter()
+        .map(|frame| {
+            Duration::try_from_secs_f32(frame.seconds)
+                .map_err(|_| invalid(asset, "spritesheet frame time overflow"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let texels = page_texels(&header);
+    let layout = frame_layout(extent, &shown, texels);
+    let mut store = FrameStoreBuilder::new(layout, shown.len(), limits.decoded_bytes, asset)?;
     for (index, page) in pages.into_iter().enumerate() {
         if !shown.iter().any(|frame| frame.page == index) {
             continue;
         }
         checkpoint()?;
-        let pixels = decompress_mip(page.payload, page.compression, page.declared_len, asset)?;
-        let image = decode_level(
-            pixels,
-            page.extent[0],
-            page.extent[1],
-            header.format,
-            header.flags,
-            header.embedded,
-            asset,
-            limits,
-        )?;
-        checkpoint()?;
-        for (slot, frame) in cropped.iter_mut().zip(&shown) {
-            if frame.page == index {
-                *slot = Some(crop(&image, frame.origin, extent));
+        store.admit(page.decoded_len)?;
+        let mut pixels = decompress_mip(page.payload, page.compression, page.declared_len, asset)?;
+        if !texels.is_block_compressed() {
+            pixels = decode_level(
+                pixels,
+                page.extent[0],
+                page.extent[1],
+                header.format,
+                header.flags,
+                header.embedded,
+                asset,
+                limits,
+            )?
+            .rgba;
+        } else if pixels.len() != page.decoded_len {
+            return Err(invalid(
+                asset,
+                "spritesheet page length disagrees with its extent",
+            ));
+        }
+        for (slot, frame) in shown.iter().enumerate() {
+            if frame.page != index {
+                continue;
             }
+            checkpoint()?;
+            let (level, offset) = if texels.is_block_compressed() {
+                (
+                    crop_blocks(&pixels, page.extent, frame.origin, layout),
+                    frame.origin.map(|side| side % BLOCK),
+                )
+            } else {
+                (
+                    crop_rows(
+                        &pixels,
+                        page.extent[0] as usize * 4,
+                        frame.origin.map(|side| side as usize),
+                        extent.map(|side| side as usize),
+                        4,
+                    ),
+                    [0; 2],
+                )
+            };
+            store.set(slot, &level, offset, page.decoded_len)?;
         }
     }
     checkpoint()?;
-    let mut images = cropped
-        .into_iter()
-        .map(|image| image.ok_or_else(|| invalid(asset, "spritesheet frame page was not decoded")));
-    let image = if shown.len() == 1 {
-        RawImage::Static(images.next().expect("shown holds at least one frame")?)
-    } else {
-        let timed = images
-            .zip(&shown)
-            .map(|(image, frame)| {
-                let duration = Duration::try_from_secs_f32(frame.seconds)
-                    .map_err(|_| invalid(asset, "spritesheet frame time overflow"))?;
-                image.map(|image| (image, duration))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        RawImage::Animated(DecodedAnimation::repeating(timed, asset)?)
-    };
+    let image = store.finish(&durations, AnimationRepeat::Infinite)?;
     Ok((image, header.sampling()))
 }
 
@@ -170,15 +232,16 @@ fn read_pages<'source>(
     asset: &str,
     limits: Limits,
 ) -> Result<Vec<MipEntry<'source>>, ContentError> {
+    let texels = page_texels(header);
     let mut pages = Vec::new();
     for _ in 0..header.images {
         let count = reader.u32()?;
         if count == 0 || count > 16 {
             return Err(invalid(asset, "mip count outside 1..16"));
         }
-        let first = read_mip(reader, header.version, asset, limits)?;
+        let first = read_mip_with_layout(reader, header.version, asset, limits, texels)?;
         for _ in 1..count {
-            read_mip(reader, header.version, asset, limits)?;
+            read_mip_with_layout(reader, header.version, asset, limits, texels)?;
         }
         pages.push(first);
     }
@@ -279,22 +342,6 @@ fn read_frames(
     }
     let extent = extent.ok_or_else(|| invalid(asset, "empty spritesheet"))?;
     Ok((extent, frames))
-}
-
-/// Copies one in-bounds rectangle; bounds are validated by `read_frames`.
-fn crop(page: &DecodedImage, origin: [u32; 2], extent: [u32; 2]) -> DecodedImage {
-    let row = extent[0] as usize * 4;
-    let stride = page.width as usize * 4;
-    let mut rgba = Vec::with_capacity(row * extent[1] as usize);
-    for y in 0..extent[1] as usize {
-        let start = (origin[1] as usize + y) * stride + origin[0] as usize * 4;
-        rgba.extend_from_slice(&page.rgba[start..start + row]);
-    }
-    DecodedImage {
-        width: extent[0],
-        height: extent[1],
-        rgba,
-    }
 }
 
 #[cfg(test)]

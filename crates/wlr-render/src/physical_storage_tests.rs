@@ -661,16 +661,7 @@ fn authored_bc_layer(logical: [u32; 2], expanded: bool) -> SceneImage {
 #[test]
 fn authored_effects_read_native_blocks_like_the_expanded_picture() {
     let with_bc = Gpu::new(Gpu::instance(), None).unwrap();
-    let mut without_bc = Gpu::new(Gpu::instance(), None).unwrap();
-    let (device, queue) = pollster::block_on(
-        without_bc
-            .adapter
-            .request_device(&wgpu::DeviceDescriptor::default()),
-    )
-    .unwrap();
-    without_bc.device = device;
-    without_bc.queue = crate::GpuQueue::new(queue);
-    assert!(!without_bc.bc_textures());
+    let without_bc = super::tests::gpu_without_bc();
 
     let format = wgpu::TextureFormat::Rgba8Unorm;
     for logical in [[16, 16], [14, 13]] {

@@ -176,7 +176,7 @@ fn main() -> ExitCode {
                 extent[0],
                 extent[1],
                 source.frame_count(),
-                source.decoded_bytes(),
+                source.retained_bytes(),
                 image.effects.len()
             );
         } else if let Some(texture) = image.source.as_texture() {
@@ -230,7 +230,7 @@ fn main() -> ExitCode {
                     "raw-binding slot={} frames={} bytes={}",
                     slot,
                     source.frame_count(),
-                    source.decoded_bytes()
+                    source.retained_bytes()
                 );
             }
         }

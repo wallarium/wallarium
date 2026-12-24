@@ -927,9 +927,9 @@ void main() {
     let metadata_uploads = metadata.source_upload_count().unwrap();
     let sampled_uploads = sampled.source_upload_count().unwrap();
     for (millis, uploads, color) in [
-        (0, 0, [0, 0, 255, 255]),
-        (125, 1, [0, 255, 0, 255]),
-        (250, 2, [0, 0, 255, 255]),
+        (0, 1, [0, 0, 255, 255]),
+        (125, 2, [0, 255, 0, 255]),
+        (250, 3, [0, 0, 255, 255]),
     ] {
         let time = Duration::from_millis(millis);
         assert_eq!(

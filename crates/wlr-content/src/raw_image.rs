@@ -5,143 +5,17 @@
 //! transparent background disposal follows that decoder's web-compatible policy.
 //! Zero GIF delays use a local 10 ms floor; positive delays remain exact.
 
-use std::{io::Cursor, num::NonZeroU32, time::Duration};
+use std::{borrow::Cow, io::Cursor, num::NonZeroU32, time::Duration};
 
 use image::{AnimationDecoder, ImageDecoder, ImageFormat};
 
-use crate::{ContentError, DecodedImage, Limits, invalid, unsupported};
+use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_CYCLE, MAX_FRAMES};
+use crate::{
+    AnimationRepeat, ContentError, DecodedImage, FrameStore, Limits, invalid, unsupported,
+};
 
-// The observed imported GIF has 20 frames; bound metadata and retained surfaces.
-const MAX_FRAMES: usize = 512;
-const MAX_CYCLE: Duration = Duration::from_secs(86_400);
 const ZERO_DELAY: Duration = Duration::from_millis(10);
 const CHECKPOINT_BYTES: usize = 64 << 10;
-
-/// Number of complete animation playthroughs, followed by the final frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum AnimationRepeat {
-    /// Restart after every cycle.
-    Infinite,
-    /// Play this many complete cycles, then retain the final frame.
-    Finite(NonZeroU32),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct TimedFrame {
-    image: DecodedImage,
-    end: Duration,
-}
-
-/// Immutable full-canvas RGBA frames and strictly increasing cycle endpoints.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DecodedAnimation {
-    frames: Vec<TimedFrame>,
-    repeat: AnimationRepeat,
-    cycle: Duration,
-    decoded_bytes: usize,
-}
-
-impl DecodedAnimation {
-    /// Returns the logical canvas extent shared by every frame.
-    pub fn extent(&self) -> [u32; 2] {
-        [self.frames[0].image.width, self.frames[0].image.height]
-    }
-
-    /// Returns the number of retained full-canvas frames.
-    pub fn frame_count(&self) -> usize {
-        self.frames.len()
-    }
-
-    /// Returns retained RGBA bytes, excluding encoded data and decoder scratch.
-    pub fn decoded_bytes(&self) -> usize {
-        self.decoded_bytes
-    }
-
-    /// Returns the exact duration of one complete cycle.
-    pub fn cycle_duration(&self) -> Duration {
-        self.cycle
-    }
-
-    /// Returns the retained playthrough policy.
-    pub fn repeat(&self) -> AnimationRepeat {
-        self.repeat
-    }
-
-    /// Borrows the retained frames in authored order without copying pixels.
-    pub fn frames(&self) -> impl ExactSizeIterator<Item = &DecodedImage> {
-        self.frames.iter().map(|frame| &frame.image)
-    }
-
-    /// Selects a frame using the host's active, pause-aware clock.
-    ///
-    /// Exact endpoints select the following frame; an infinite cycle boundary
-    /// selects frame zero. Backward samples require no mutable playback state.
-    pub fn frame_index(&self, active_time: Duration) -> usize {
-        let cycle = self.cycle.as_nanos();
-        let time = active_time.as_nanos();
-        if let AnimationRepeat::Finite(count) = self.repeat {
-            // Both factors are bounded during construction (one day/u32 cycles).
-            if time / cycle >= u128::from(count.get()) {
-                return self.frames.len() - 1;
-            }
-        }
-        let position = time % cycle;
-        self.frames
-            .partition_point(|frame| frame.end.as_nanos() <= position)
-    }
-
-    /// Borrows the selected full-canvas surface without copying its pixels.
-    pub fn frame_at(&self, active_time: Duration) -> &DecodedImage {
-        &self.frames[self.frame_index(active_time)].image
-    }
-
-    /// Builds an endlessly repeating animation from already decoded canvases.
-    ///
-    /// Every duration must be positive and every canvas must share the first
-    /// frame's extent and exact RGBA length; the cycle is bounded by one day.
-    pub(crate) fn repeating(
-        frames: Vec<(DecodedImage, Duration)>,
-        asset: &str,
-    ) -> Result<Self, ContentError> {
-        if frames.is_empty() || frames.len() > MAX_FRAMES {
-            return Err(invalid(asset, "animation frame count outside 1..512"));
-        }
-        let extent = [frames[0].0.width, frames[0].0.height];
-        let canvas = (extent[0] as usize)
-            .checked_mul(extent[1] as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| invalid(asset, "animation canvas overflow"))?;
-        let mut end = Duration::ZERO;
-        let mut decoded_bytes = 0usize;
-        let mut timed = Vec::new();
-        timed
-            .try_reserve_exact(frames.len())
-            .map_err(|_| invalid(asset, "animation frame table allocation"))?;
-        for (image, duration) in frames {
-            if [image.width, image.height] != extent || image.rgba.len() != canvas {
-                return Err(invalid(asset, "animation frame disagrees with canvas"));
-            }
-            if duration.is_zero() {
-                return Err(invalid(asset, "animation frame duration must be positive"));
-            }
-            end = end
-                .checked_add(duration)
-                .filter(|end| *end <= MAX_CYCLE)
-                .ok_or_else(|| invalid(asset, "animation cycle exceeds one day"))?;
-            decoded_bytes = decoded_bytes
-                .checked_add(canvas)
-                .ok_or_else(|| invalid(asset, "animation byte sum overflow"))?;
-            timed.push(TimedFrame { image, end });
-        }
-        Ok(Self {
-            frames: timed,
-            repeat: AnimationRepeat::Infinite,
-            cycle: end,
-            decoded_bytes,
-        })
-    }
-}
 
 /// Imported pixels, retaining animation rather than silently flattening it.
 #[derive(Debug, PartialEq, Eq)]
@@ -149,8 +23,8 @@ impl DecodedAnimation {
 pub enum RawImage {
     /// A single decoded surface.
     Static(DecodedImage),
-    /// Full-canvas surfaces sampled against active time.
-    Animated(DecodedAnimation),
+    /// Compressed frames sampled against active time.
+    Animated(FrameStore),
 }
 
 impl RawImage {
@@ -162,11 +36,11 @@ impl RawImage {
         }
     }
 
-    /// Returns retained RGBA bytes, excluding encoded input and decoder scratch.
-    pub fn decoded_bytes(&self) -> usize {
+    /// Returns the bytes this image holds while shown, excluding decoder scratch.
+    pub fn retained_bytes(&self) -> usize {
         match self {
             Self::Static(image) => image.rgba.len(),
-            Self::Animated(animation) => animation.decoded_bytes(),
+            Self::Animated(animation) => animation.retained_bytes(),
         }
     }
 
@@ -186,11 +60,13 @@ impl RawImage {
         }
     }
 
-    /// Borrows selected pixels without cloning buffers or advancing a decoder.
-    pub fn frame_at(&self, active_time: Duration) -> &DecodedImage {
+    /// Returns the shown canvas as RGBA8, expanding it from an animation.
+    pub fn frame_at(&self, active_time: Duration) -> Cow<'_, DecodedImage> {
         match self {
-            Self::Static(image) => image,
-            Self::Animated(animation) => animation.frame_at(active_time),
+            Self::Static(image) => Cow::Borrowed(image),
+            Self::Animated(animation) => {
+                Cow::Owned(animation.rgba(animation.frame_index(active_time)))
+            }
         }
     }
 }
@@ -201,8 +77,9 @@ impl RawImage {
 /// graphics return capability errors. GIF repeat extensions count repetitions
 /// after the first playthrough; an absent extension means a single playthrough.
 ///
-/// Existing byte/dimension limits bound input and retained RGBA. GIF admission
-/// reserves three full canvases for its compositor; still-image admission reserves
+/// Existing byte/dimension limits bound input and retained pixels: the RGBA of a
+/// still image, the compressed frames and one expanded canvas of a GIF. GIF admission
+/// also reserves three full canvases for its compositor; still-image admission reserves
 /// the output plus three canvases for known pixel conversion buffers. This covers
 /// WebP's known VP8L/RGB/RGBA pixel buffers, not its entropy tables or all codec
 /// allocations. Decoder limits are advisory; callers retain outer isolation for
@@ -231,7 +108,7 @@ pub fn decode_raw_image(
     if format == ImageFormat::Gif {
         let metadata = gif_metadata(data, asset, limits, checkpoint)?;
         checkpoint()?;
-        return decode_gif(data, asset, limits, metadata, checkpoint).map(RawImage::Animated);
+        return decode_gif(data, asset, limits, metadata, checkpoint);
     }
     let extent = match format {
         ImageFormat::Png => png_extent(data, asset, checkpoint)?,
@@ -245,7 +122,7 @@ pub fn decode_raw_image(
         }
     };
     let canvas = canvas_bytes(extent, asset, limits)?;
-    admit_buffers(canvas, 1, asset, limits)?;
+    admit_canvas(canvas, asset, limits)?;
     checkpoint()?;
     let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
     // image0.25.10's PNG factory calls PngDecoder::with_limits at construction,
@@ -294,26 +171,22 @@ fn canvas_bytes(extent: [u32; 2], asset: &str, limits: Limits) -> Result<usize, 
         .ok_or_else(|| invalid(asset, "raw image RGBA byte count overflow"))
 }
 
-fn admit_buffers(
-    canvas: usize,
-    frames: usize,
-    asset: &str,
-    limits: Limits,
-) -> Result<usize, ContentError> {
-    let retained = canvas
-        .checked_mul(frames)
-        .ok_or_else(|| invalid(asset, "raw image retained byte count overflow"))?;
-    let working = canvas
+/// Decoder scratch of a still image or the GIF compositor.
+fn scratch_bytes(canvas: usize, asset: &str) -> Result<usize, ContentError> {
+    canvas
         .checked_mul(3)
-        .and_then(|scratch| retained.checked_add(scratch))
-        .ok_or_else(|| invalid(asset, "raw image working byte count overflow"))?;
-    if working > limits.decoded_bytes.min(limits.scene_decoded_bytes) {
+        .ok_or_else(|| invalid(asset, "raw image working byte count overflow"))
+}
+
+fn admit_canvas(canvas: usize, asset: &str, limits: Limits) -> Result<(), ContentError> {
+    let working = scratch_bytes(canvas, asset)?.checked_add(canvas);
+    if working.is_none_or(|bytes| bytes > limits.decoded_bytes.min(limits.scene_decoded_bytes)) {
         return Err(invalid(
             asset,
             "raw image retained and scratch buffers exceed decoded budget",
         ));
     }
-    Ok(retained)
+    Ok(())
 }
 
 struct Scan<'data, 'check, F> {
@@ -513,7 +386,6 @@ struct GifMetadata {
     extent: [u32; 2],
     delays: Vec<Duration>,
     repeat: AnimationRepeat,
-    retained: usize,
 }
 
 fn gif_metadata(
@@ -530,7 +402,7 @@ fn gif_metadata(
         u32::from(le16(&header[2..4])),
     ];
     let canvas = canvas_bytes(extent, asset, limits)?;
-    admit_buffers(canvas, 1, asset, limits)?;
+    admit_canvas(canvas, asset, limits)?;
     if header[4] & 0x80 != 0 {
         scan.take(3 << ((header[4] & 7) + 1))?;
     }
@@ -601,7 +473,6 @@ fn gif_metadata(
                 if width == 0 || height == 0 || x + width > extent[0] || y + height > extent[1] {
                     return Err(invalid(asset, "GIF frame rectangle outside canvas"));
                 }
-                admit_buffers(canvas, delays.len() + 1, asset, limits)?;
                 let delay = if pending_delay.is_zero() {
                     ZERO_DELAY
                 } else {
@@ -628,12 +499,10 @@ fn gif_metadata(
     if delays.is_empty() {
         return Err(invalid(asset, "GIF contains no image frames"));
     }
-    let retained = admit_buffers(canvas, delays.len(), asset, limits)?;
     Ok(GifMetadata {
         extent,
         delays,
         repeat: repeat.unwrap_or(AnimationRepeat::Finite(NonZeroU32::MIN)),
-        retained,
     })
 }
 
@@ -643,11 +512,15 @@ fn decode_gif(
     limits: Limits,
     metadata: GifMetadata,
     checkpoint: &mut impl FnMut() -> Result<(), ContentError>,
-) -> Result<DecodedAnimation, ContentError> {
+) -> Result<RawImage, ContentError> {
     let canvas = canvas_bytes(metadata.extent, asset, limits)?;
-    let scratch = canvas
-        .checked_mul(3)
-        .ok_or_else(|| invalid(asset, "GIF compositor scratch overflow"))?;
+    let scratch = scratch_bytes(canvas, asset)?;
+    let mut frames = FrameStoreBuilder::new(
+        FrameLayout::rgba(metadata.extent),
+        metadata.delays.len(),
+        limits.decoded_bytes.min(limits.scene_decoded_bytes),
+        asset,
+    )?;
     let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(data))
         .map_err(|error| invalid(asset, format!("GIF header decode: {error}")))?;
     let mut gif_limits = decoder_limits(limits);
@@ -662,11 +535,9 @@ fn decode_gif(
         ));
     }
     let mut iterator = decoder.into_frames();
-    let mut frames = Vec::with_capacity(metadata.delays.len());
-    let mut end = Duration::ZERO;
-    for delay in metadata.delays {
+    for (index, delay) in metadata.delays.iter().copied().enumerate() {
         checkpoint()?;
-        admit_buffers(canvas, frames.len(), asset, limits)?;
+        frames.admit(scratch)?;
         let frame = iterator
             .next()
             .ok_or_else(|| invalid(asset, "GIF frame count disagrees with preflight"))?
@@ -688,21 +559,11 @@ fn decode_gif(
                 "GIF decoder did not return the complete canvas",
             ));
         }
-        end = end
-            .checked_add(delay)
-            .ok_or_else(|| invalid(asset, "GIF cumulative delay overflow"))?;
-        frames.push(TimedFrame {
-            image: DecodedImage {
-                width: metadata.extent[0],
-                height: metadata.extent[1],
-                rgba: buffer.into_raw(),
-            },
-            end,
-        });
+        frames.set(index, buffer.as_raw(), [0; 2], scratch)?;
     }
     checkpoint()?;
     // Even an EOF/overcount probe can allocate a compositor canvas/frame.
-    admit_buffers(canvas, frames.len(), asset, limits)?;
+    frames.admit(scratch)?;
     if iterator
         .next()
         .transpose()
@@ -715,12 +576,7 @@ fn decode_gif(
         ));
     }
     checkpoint()?;
-    Ok(DecodedAnimation {
-        frames,
-        repeat: metadata.repeat,
-        cycle: end,
-        decoded_bytes: metadata.retained,
-    })
+    frames.finish(&metadata.delays, metadata.repeat)
 }
 
 fn be16(bytes: &[u8]) -> u16 {

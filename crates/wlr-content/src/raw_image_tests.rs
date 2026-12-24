@@ -144,10 +144,14 @@ fn gif_subrect_transparency_keep_background_and_previous_have_independent_pixel_
         [red, green, red, [0; 4], red, yellow],
         [red, green, white, [0; 4], red, red],
     ];
-    for (index, (image, expected)) in animation.frames().zip(expected).enumerate() {
-        assert_eq!(pixels(image), expected, "composited frame {index}");
+    assert_eq!(animation.frame_count(), expected.len());
+    for (index, expected) in expected.into_iter().enumerate() {
+        assert_eq!(
+            pixels(&animation.rgba(index)),
+            expected,
+            "composited frame {index}"
+        );
     }
-    assert_eq!(animation.decoded_bytes(), 5 * 3 * 2 * 4);
 }
 
 #[test]
@@ -181,15 +185,10 @@ fn gif_sampling_preserves_variable_delays_exact_boundaries_pause_backward_and_la
         );
         assert_eq!(decoded.frame_index(Duration::from_millis(millis)), index);
         assert_eq!(
-            pixels(decoded.frame_at(Duration::from_millis(millis))),
+            pixels(&decoded.frame_at(Duration::from_millis(millis))),
             [opaque(index + 1)]
         );
     }
-    let paused = Duration::from_millis(200);
-    assert!(
-        std::ptr::eq(animation.frame_at(paused), animation.frame_at(paused)),
-        "paused sample borrows the same retained surface"
-    );
     assert_eq!(
         animation.frame_index(Duration::MAX),
         ((Duration::MAX.as_nanos() % 350_000_000) >= 300_000_000) as usize
@@ -237,7 +236,7 @@ fn zero_delay_floor_is_ten_ms_and_single_frame_remains_nonempty() {
     assert_eq!(animation.frame_index(Duration::from_millis(20)), 0);
     let one = decode(&gif([1, 1], None, &[frame(&[3], 0)])).unwrap();
     assert_eq!(one.frame_count(), 1);
-    assert_eq!(pixels(one.frame_at(Duration::MAX)), [opaque(3)]);
+    assert_eq!(pixels(&one.frame_at(Duration::MAX)), [opaque(3)]);
 }
 
 fn png_bytes() -> Vec<u8> {
@@ -265,7 +264,7 @@ fn png_alpha_and_static_sampling_preserve_exact_rgba() {
     assert!(matches!(decoded, RawImage::Static(_)));
     assert_eq!(decoded.extent(), [2, 1]);
     assert_eq!(decoded.frame_count(), 1);
-    assert_eq!(decoded.decoded_bytes(), 8);
+    assert_eq!(decoded.retained_bytes(), 8);
     assert_eq!(decoded.frame_index(Duration::MAX), 0);
     assert_eq!(
         decoded.frame_at(Duration::MAX).rgba,
@@ -281,7 +280,7 @@ fn jpeg_dimensions_and_encoded_color_survive_decoder() {
         .unwrap();
     let decoded = decode(&source).unwrap();
     assert_eq!(decoded.extent(), [2, 1]);
-    for pixel in pixels(decoded.frame_at(Duration::ZERO)) {
+    for pixel in pixels(&decoded.frame_at(Duration::ZERO)) {
         for (actual, expected) in pixel[..3].iter().zip([81u8, 121, 161]) {
             assert!(
                 actual.abs_diff(expected) <= 3,
@@ -320,32 +319,24 @@ fn invalid_result(result: Result<RawImage, ContentError>, contains: &str) {
 #[test]
 fn retained_and_scratch_are_admitted_before_decode_and_scene_budget_also_applies() {
     let source = gif([1, 1], None, &[frame(&[1], 10), frame(&[2], 10)]);
-    // Two retained4B canvases plus three4B scratch canvases.
-    let tight = Limits {
-        decoded_bytes: 19,
-        ..Limits::default()
+    // The frames and one expanded canvas beside the compositor's three.
+    let limited = |decoded_bytes| {
+        let limits = Limits {
+            decoded_bytes,
+            ..Limits::default()
+        };
+        decode_raw_image(&source, "budget.gif", limits, &mut || Ok(()))
     };
-    invalid_result(
-        decode_raw_image(&source, "budget.gif", tight, &mut || Ok(())),
-        "scratch",
-    );
-    let exact = Limits {
-        decoded_bytes: 20,
-        ..tight
-    };
-    assert_eq!(
-        decode_raw_image(&source, "budget.gif", exact, &mut || Ok(()))
-            .unwrap()
-            .decoded_bytes(),
-        8
-    );
+    let exact = decode(&source).unwrap().retained_bytes() + 3 * 4;
+    assert!(limited(exact).is_ok());
+    invalid_result(limited(exact - 1), "decoded byte limit");
     let scene = Limits {
-        scene_decoded_bytes: 19,
+        scene_decoded_bytes: exact - 1,
         ..Limits::default()
     };
     invalid_result(
         decode_raw_image(&source, "scene.gif", scene, &mut || Ok(())),
-        "scratch",
+        "decoded byte limit",
     );
     let png = png_bytes();
     invalid_result(
@@ -538,7 +529,6 @@ fn observed_scale_metadata_fits_without_copying_any_private_asset() {
         &mut || Ok(()),
     )
     .unwrap();
-    assert_eq!(metadata.retained, 11_160_000);
     assert_eq!(
         metadata.delays.iter().copied().sum::<Duration>(),
         Duration::from_millis(2100)

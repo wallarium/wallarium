@@ -111,7 +111,6 @@ fn crops_each_frame_into_its_own_canvas_with_authored_nonuniform_timing() {
     assert_eq!(sampling.address, crate::TextureAddress::ClampToEdge);
     assert_eq!(image.extent(), [2, 2]);
     assert_eq!(image.frame_count(), 4);
-    assert_eq!(image.decoded_bytes(), 4 * 16);
     // Frame 1 is the top-right 2x2 cell of page zero.
     let first = image.frame_at(Duration::from_millis(41));
     assert_eq!(&first.rgba[..8], &[0, 2, 0, 255, 0, 3, 0, 255]);
@@ -189,21 +188,113 @@ fn rejects_rotated_fractional_outside_and_mismatched_frames() {
     assert!(decode(&sheet.bytes(), Limits::default()).is_err());
 }
 
+/// A one-page 32×32 sheet of any TEX format whose 6×5 frames start at every
+/// offset inside a BC block, both page corners included.
+fn sheet_of(
+    format: u32,
+    flags: u32,
+    page: &[u8],
+    embedded: Option<u32>,
+) -> (Vec<u8>, Vec<[u32; 2]>) {
+    let origins = vec![[0, 0], [9, 6], [18, 15], [3, 1], [26, 27], [7, 24]];
+    let mut out = b"TEXV0005\0TEXI0001\0".to_vec();
+    le(&mut out, &[format, flags | 4, 6, 5, 6, 5, 0]);
+    if let Some(embedded) = embedded {
+        out.extend_from_slice(b"TEXB0003\0");
+        le(&mut out, &[1, embedded]);
+    } else {
+        out.extend_from_slice(b"TEXB0002\0");
+        le(&mut out, &[1]);
+    }
+    le(&mut out, &[1, 32, 32, 0, 0, page.len() as u32]);
+    out.extend_from_slice(page);
+    out.extend_from_slice(b"TEXS0002\0");
+    le(&mut out, &[origins.len() as u32]);
+    for &[x, y] in &origins {
+        le(&mut out, &[0]);
+        for value in [0.1, x as f32, y as f32, 6., 0., 0., 5.] {
+            out.extend_from_slice(&f32::to_le_bytes(value));
+        }
+    }
+    (out, origins)
+}
+
 #[test]
-fn admits_frames_plus_largest_page_before_decoding() {
+fn every_format_shows_the_same_pixels_as_its_decoded_page() {
+    use image::ImageEncoder;
+    let noise: Vec<u8> = (0..32 * 32 * 4u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&noise, 32, 32, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    for (name, format, flags, page, embedded, texels) in [
+        ("BC1", 7, 2, &noise[..512], None, TexelLayout::Bc1),
+        ("BC2", 6, 2, &noise[..1024], None, TexelLayout::Bc2),
+        ("BC3", 4, 2, &noise[..1024], None, TexelLayout::Bc3),
+        ("RGBA", 0, 2, &noise[..], None, TexelLayout::Rgba8),
+        ("R8", 9, 2, &noise[..1024], None, TexelLayout::Rgba8),
+        ("RG88", 8, 2, &noise[..2048], None, TexelLayout::Rgba8),
+        ("PNG", 0, 2, &png[..], Some(13), TexelLayout::Rgba8),
+    ] {
+        let (data, origins) = sheet_of(format, flags, page, embedded);
+        let (image, _) = decode(&data, Limits::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let RawImage::Animated(frames) = &image else {
+            panic!("{name}: animated sheet");
+        };
+        assert_eq!(frames.texels(), texels, "{name}");
+        let decoded = decode_level(
+            page.to_vec(),
+            32,
+            32,
+            format,
+            flags | 4,
+            embedded.unwrap_or(u32::MAX),
+            name,
+            Limits::default(),
+        )
+        .unwrap();
+        for (index, origin) in origins.into_iter().enumerate() {
+            let expected: Vec<u8> = (origin[1]..origin[1] + 5)
+                .flat_map(|y| {
+                    let start = ((y * 32 + origin[0]) * 4) as usize;
+                    decoded.rgba[start..start + 24].iter().copied()
+                })
+                .collect();
+            let time = Duration::from_millis(index as u64 * 100 + 50);
+            assert_eq!(image.frame_at(time).rgba, expected, "{name} frame {index}");
+        }
+    }
+}
+
+#[test]
+fn a_broken_page_refuses_the_whole_texture() {
+    let (short, _) = sheet_of(4, 2, &[0; 1008], None);
+    assert!(decode(&short, Limits::default()).is_err());
+}
+
+#[test]
+fn budget_counts_compressed_frames_the_page_and_one_expanded_frame() {
     let data = Sheet::grid(&[0.1; 4]).bytes();
-    // Four 16-byte frames plus one 64-byte page.
-    let exact = Limits {
-        decoded_bytes: 128,
-        ..Limits::default()
+    let RawImage::Animated(frames) = decode(&data, Limits::default()).unwrap().0 else {
+        panic!("animated sheet");
     };
-    assert!(decode(&data, exact).is_ok());
-    let tight = Limits {
-        decoded_bytes: 127,
-        ..Limits::default()
-    };
-    let error = decode(&data, tight).unwrap_err().to_string();
-    assert!(error.contains("decoded byte limit"), "{error}");
+    // The last frame is stored while the 64-byte page is still held.
+    let exact = frames.retained_bytes() + 64;
+    for (decoded_bytes, admitted) in [(exact, true), (exact - 1, false)] {
+        let limits = Limits {
+            decoded_bytes,
+            ..Limits::default()
+        };
+        match decode(&data, limits) {
+            Ok(_) => assert!(admitted),
+            Err(error) => {
+                assert!(!admitted, "{error}");
+                assert!(error.to_string().contains("decoded byte limit"), "{error}");
+            }
+        }
+    }
 }
 
 #[test]

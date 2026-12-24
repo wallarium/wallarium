@@ -497,7 +497,8 @@ fn pass(
                 add(repeated_shared, bytes)?;
             }
         } else if let PassTexture::Raw(source) = resource {
-            add(&mut costs.uploads, authored::rgba_bytes(source.extent())?)?;
+            let bytes = super::timed_image::reservation(source, storage.bc_textures())?;
+            add(&mut costs.uploads, bytes)?;
         } else if let PassTexture::Video(binding) = resource {
             add(&mut costs.uploads, authored::rgba_bytes(binding.extent())?)?;
         }
@@ -559,7 +560,8 @@ pub(super) fn report_prepared<'a>(
                 }
             }
             ImageSource::Raw(source) => {
-                add(&mut costs.uploads, authored::rgba_bytes(source.extent())?)?;
+                let bytes = super::timed_image::reservation(source, bc)?;
+                add(&mut costs.uploads, bytes)?;
                 (source.extent(), false)
             }
             ImageSource::Video(binding) => {

@@ -256,8 +256,9 @@ fn image_static_follows_source_and_earlier_layer_outputs_after_replacement() {
 
 #[test]
 fn tint_and_static_raw_are_cacheable_until_an_animated_input_or_unknown_native_pass() {
+    let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     for animated in [false, true] {
-        let timed = timed_image::TimedSource::new(&raw(animated));
+        let timed = timed_image::prepare(&gpu, &raw(animated)).unwrap().1;
         let mut cache = Cache::new(1);
         cache.push_image(Layer::new(0, [draw(1, 0)], 1, timed.is_animated()));
         assert_eq!(cache.image_static(0), !animated);

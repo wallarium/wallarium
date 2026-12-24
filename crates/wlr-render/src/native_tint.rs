@@ -45,7 +45,7 @@ pub(super) fn reservation(tint: &Tint, bc: bool) -> Result<u64, RenderError> {
             }
             authored::material_bytes(texture, bc)
         }
-        Some(TintMaskSource::Raw(source)) => timed_image::reservation(source),
+        Some(TintMaskSource::Raw(source)) => timed_image::reservation(source, bc),
     }
 }
 
@@ -62,26 +62,26 @@ pub(super) fn prepare(
     let Some(mask) = tint.mask.as_ref().filter(|_| tint.enabled) else {
         return Ok((current, None, [1., 1., 0., 0.]));
     };
-    let (target, sampling, scale) = match &mask.source {
+    let (target, source, sampling, scale) = match &mask.source {
         TintMaskSource::Asset(texture) => (
             authored::upload_material(gpu, texture)?,
+            None,
             texture.info.sampling,
             [
                 texture.info.logical[0] as f32 / texture.info.storage[0] as f32,
                 texture.info.logical[1] as f32 / texture.info.storage[1] as f32,
             ],
         ),
-        TintMaskSource::Raw(source) => (
-            authored::upload_raw(gpu, source)?,
-            source.sampling(),
-            [1., 1.],
-        ),
+        TintMaskSource::Raw(source) => {
+            let (target, timed) = timed_image::prepare(gpu, source)?;
+            (target, Some(timed), source.sampling(), [1., 1.])
+        }
     };
     let sampler = authored::new_sampler(gpu, sampling)?;
     targets.push(target);
     let index = targets.len() - 1;
-    if let TintMaskSource::Raw(source) = &mask.source {
-        timed.push((index, timed_image::TimedSource::new(source)));
+    if let Some(source) = source {
+        timed.push((index, source));
     }
     let mode = match mask.amount {
         TintMaskAmount::ReplaceAlpha => 1.,

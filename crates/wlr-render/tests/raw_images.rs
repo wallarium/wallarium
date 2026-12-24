@@ -70,17 +70,17 @@ const FINITE: [Step; 3] = [
     Step {
         time: 350,
         rgba: BLUE,
-        uploads: 2,
+        uploads: 1,
     },
     Step {
         time: 1000,
         rgba: BLUE,
-        uploads: 2,
+        uploads: 1,
     },
     Step {
         time: 100,
         rgba: GREEN,
-        uploads: 3,
+        uploads: 2,
     },
 ];
 const NEGATIVES: [(&str, [u8; 4], [u8; 4]); 7] = [
@@ -370,10 +370,7 @@ fn prepare(root: &Path, worker: &WorkerPin, deadline: Instant) -> Result<Prepare
         return Err("Effect1 lacks Raw resource".into());
     };
     if !matches!(effect.textures.get(&0), Some(PassTexture::CurrentImage(_)))
-        || !std::ptr::eq(
-            base_raw.frame_at(Duration::ZERO),
-            effect_raw.frame_at(Duration::ZERO),
-        )
+        || !std::ptr::eq(base_raw.image(), effect_raw.image())
     {
         return Err("shared Arc/Current0 routing changed".into());
     }
@@ -424,7 +421,7 @@ fn envelope() -> Result<(PathBuf, WorkerPin, Instant, Instant), String> {
         )
         .as_bytes(),
     )?;
-    write(&root.join("literal-oracles.txt"),format!("infinite={INFINITE:?}\nfinite={FINITE:?}\nreconnect300=({BLUE:?},2)\nrevisit_first10=({RED:?},5)\nrowRepeat=({ROW_LINEAR:?},1)\nrowClamp=({GREEN:?},1)\nchain=({CHAIN:?},2)\nmax_lsb={MAX_LSB} exact_alpha=255 captures=14\n").as_bytes())?;
+    write(&root.join("literal-oracles.txt"),format!("infinite={INFINITE:?}\nfinite={FINITE:?}\nreconnect300=({BLUE:?},1)\nrevisit_first10=({RED:?},5)\nrowRepeat=({ROW_LINEAR:?},1)\nrowClamp=({GREEN:?},1)\nchain=({CHAIN:?},2)\nmax_lsb={MAX_LSB} exact_alpha=255 captures=14\n").as_bytes())?;
     for (name, color) in [
         ("red", RED),
         ("green", GREEN),
@@ -524,10 +521,7 @@ fn clamp_scene(row: &Scene) -> Result<Scene, String> {
         min: TextureFilter::Nearest,
         mip: TextureFilter::Nearest,
     });
-    if !std::ptr::eq(
-        raw(row)?.frame_at(Duration::ZERO),
-        source.frame_at(Duration::ZERO),
-    ) {
+    if !std::ptr::eq(raw(row)?.image(), source.image()) {
         return Err("sampler rebind copied pixels".into());
     }
     Ok(Scene {
@@ -577,7 +571,7 @@ fn raw_public_import_clock_replay_sampling_and_actual_upload_counts() -> Result<
         &root.join("adapter.txt"),
         format!("{:#?}\n", gpu.adapter.get_info()).as_bytes(),
     )?;
-    let mut first = renderer(&root, "first", &gpu, &prepared.infinite, true, 1)?;
+    let mut first = renderer(&root, "first", &gpu, &prepared.infinite, true, 0)?;
     let mut previous = None;
     for (i, step) in INFINITE.into_iter().enumerate() {
         let actual = capture(
@@ -600,7 +594,7 @@ fn raw_public_import_clock_replay_sampling_and_actual_upload_counts() -> Result<
         }
         previous = Some(actual);
     }
-    let mut finite = renderer(&root, "finite", &gpu, &prepared.finite, true, 1)?;
+    let mut finite = renderer(&root, "finite", &gpu, &prepared.finite, true, 0)?;
     for (i, step) in FINITE.into_iter().enumerate() {
         capture(
             &root,
@@ -611,7 +605,7 @@ fn raw_public_import_clock_replay_sampling_and_actual_upload_counts() -> Result<
             deadline,
         )?;
     }
-    let mut reconnect = renderer(&root, "reconnect", &gpu, &prepared.infinite, true, 1)?;
+    let mut reconnect = renderer(&root, "reconnect", &gpu, &prepared.infinite, true, 0)?;
     // Both output renderers must retain the immutable source after its Scene drops.
     drop(prepared.infinite);
     capture(
@@ -622,7 +616,7 @@ fn raw_public_import_clock_replay_sampling_and_actual_upload_counts() -> Result<
         Step {
             time: 300,
             rgba: BLUE,
-            uploads: 2,
+            uploads: 1,
         },
         deadline,
     )?;
