@@ -33,7 +33,7 @@ impl Fixture {
         let change = serde_json::from_value(change).unwrap();
         let prepared = self.desk.prepare(&change).ok().unwrap();
         let outputs = outputs.iter().map(|&output| output.to_owned());
-        self.desk.adopted(prepared, revision, outputs.collect());
+        self.desk.adopted(prepared, revision, &outputs.collect());
     }
 
     fn text(&self) -> String {
@@ -48,12 +48,12 @@ impl Fixture {
 
     fn shown(&self, output: &str, revision: u64) {
         let phase = TransactionPhase::Committed;
-        self.desk.ended(output, revision, phase, None);
+        self.desk.ended(output, revision, phase, None, None);
     }
 
     fn failed(&self, output: &str, revision: u64, code: RejectedCode) {
         let phase = TransactionPhase::Failed;
-        self.desk.ended(output, revision, phase, Some(code));
+        self.desk.ended(output, revision, phase, None, Some(code));
     }
 }
 
@@ -224,7 +224,8 @@ fn a_choice_that_cannot_be_shown_now_is_written() {
     let fixture = Fixture::new("stop");
     fixture.accept(25, &["DP-2"], 4);
     fixture.failed("DP-2", 4, RejectedCode::Superseded);
-    fixture.desk.let_superseded_go();
+    fixture.desk.state().stale = false;
+    fixture.desk.follow_taken_over(|_| None);
     assert!(fixture.settled().contains("fps = 25"));
 
     let fixture = Fixture::new("recover");

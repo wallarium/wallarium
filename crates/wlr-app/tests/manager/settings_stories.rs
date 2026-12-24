@@ -3,12 +3,18 @@
 
 use super::*;
 use crate::manager_runtime::{control::ControlConn, settings::Desk};
-use wlr_config::{Monitor, OneMonitor};
+use wlr_config::{
+    Change, Fps, Monitor, MonitorName, MonitorSetting, OneMonitor, Shown, WallpaperName,
+};
 use wlr_control::protocol::ConfigState;
+
+#[path = "settings_orders.rs"]
+mod orders;
 
 struct Story {
     world: World,
     path: PathBuf,
+    copy: PathBuf,
 }
 
 fn monitors(names: &[&str]) -> Vec<(Monitor, Option<bool>)> {
@@ -38,6 +44,33 @@ fn file(first: &str, second: &str) -> String {
     format!("[monitor.A]\nwallpaper = \"{first}\"\n[monitor.B]\nwallpaper = \"{second}\"\n")
 }
 
+fn setting(output: &str, setting: MonitorSetting) -> Change {
+    Change::Monitor(
+        MonitorName::Named(OneMonitor::parse(output).unwrap()),
+        setting,
+    )
+}
+
+fn wallpaper(output: &str, name: &str) -> Change {
+    let name = WallpaperName::parse(name).unwrap();
+    setting(
+        output,
+        MonitorSetting::Wallpaper(Some(Shown::Wallpaper(name))),
+    )
+}
+
+fn fps(output: &str, value: u32) -> Change {
+    setting(output, MonitorSetting::Fps(Fps::cap(value)))
+}
+
+fn choice(outputs: &[&str], wallpaper: &str) -> serde_json::Value {
+    json!({"monitors": [{"outputs": outputs, "set": {"wallpaper": wallpaper}}]})
+}
+
+fn rate(outputs: &[&str], fps: u32) -> serde_json::Value {
+    json!({"monitors": [{"outputs": outputs, "set": {"fps": fps}}]})
+}
+
 impl Story {
     /// The monitors A and B, and a file with the texts of two wallpapers.
     fn new(text: impl Fn(&World) -> String) -> Self {
@@ -49,14 +82,15 @@ impl Story {
         fs::create_dir(&directory).unwrap();
         let path = directory.join("config.toml");
         fs::write(&path, text(&world)).unwrap();
-        let mut story = Self { world, path };
+        let copy = path.with_file_name("last-good.toml");
+        let mut story = Self { world, path, copy };
         story.start();
         story
     }
 
     fn start(&mut self) {
+        let copy = self.copy.clone();
         let server = self.world.server();
-        let copy = self.path.with_file_name("last-good.toml");
         let desk = Desk::new(&self.path, Some(copy), None).unwrap();
         server.follow_settings(desk).unwrap();
         let desk = server.settings.as_ref().unwrap();
@@ -79,13 +113,55 @@ impl Story {
     }
 
     fn change(&mut self, change: serde_json::Value) {
+        self.try_change(change).unwrap();
+    }
+
+    /// As a client does it: the service goes on while the change is prepared.
+    fn try_change(&mut self, change: serde_json::Value) -> Result<()> {
         let change = serde_json::from_value(change).unwrap();
         let desk = self.world.server().settings.clone().unwrap();
-        let prepared = desk.prepare(&change).ok().unwrap();
+        let preparing = std::thread::spawn(move || desk.prepare(&change));
+        while !preparing.is_finished() {
+            self.run(1);
+        }
+        let prepared = preparing.join().unwrap();
+        let prepared = prepared.map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let conn = &mut ControlConn::internal();
         let stop = wlr_platform::StopToken::default();
-        self.world.server().adopt(conn, prepared, &stop).unwrap();
+        let result = self.world.server().adopt(conn, prepared, &stop);
         self.world.note_launches();
+        result
+    }
+
+    /// The person saves this over the file.
+    fn save(&self, changes: &[Change]) {
+        let text = wlr_config::edit(&self.text(), changes).unwrap();
+        let fresh = self.path.with_extension("fresh");
+        fs::write(&fresh, text).unwrap();
+        fs::rename(&fresh, &self.path).unwrap();
+    }
+
+    /// The wallpaper and the frame rate of `output` in the file.
+    fn in_file(&self, output: &str) -> (String, u32) {
+        let settings = wlr_config::read(self.text().as_bytes()).settings.unwrap();
+        let monitor = settings.monitor(&Monitor::new(OneMonitor::parse(output).unwrap(), None));
+        let Shown::Wallpaper(wallpaper) = monitor.wallpaper.value else {
+            return (String::new(), 30);
+        };
+        (
+            wallpaper.to_string(),
+            monitor.fps.value.as_cap().unwrap_or(30),
+        )
+    }
+
+    fn runs(&self, output: &str) -> bool {
+        self.world.fixture.server.enabled.contains(output)
+    }
+
+    fn directory_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = self.path.parent().unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
     }
 
     fn shows(&self, output: &str, wallpaper: &str) -> bool {
@@ -304,4 +380,239 @@ fn a_wallpaper_of_the_file_that_fails_with_nothing_before_it_stays_the_monitors(
     story.run(200);
     assert!(!story.world.fixture.server.desired.contains_key("A"));
     assert!(!story.text().contains(&broken), "{}", story.text());
+}
+
+/// The service writes a choice that it could not write before. That is not the hand
+/// of the person: the next choice, made meanwhile, stands.
+#[test]
+fn a_late_write_does_not_undo_the_next_choice() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
+    story.world.start_up.set(60);
+    story.change(choice(&["A"], &second));
+    story.directory_mode(0o500);
+    story.run(300);
+    assert!(story.shows("A", &second));
+    story.directory_mode(0o700);
+    story.change(choice(&["A"], &first));
+    story.run(600);
+    assert!(story.shows("A", &first));
+    assert_eq!(story.in_file("A").0, first);
+}
+
+/// A choice for two monitors and then a frame rate for one of them, before anything
+/// is shown: the wallpaper fails, so it is not in the file, and the rate is.
+#[test]
+fn another_setting_does_not_make_a_choice_shown() {
+    for shared in [true, false] {
+        let mut story = Story::new(|world| {
+            file(
+                &place(&world.good[0]),
+                &place(&world.good[usize::from(!shared)]),
+            )
+        });
+        let before = story.in_file("B").0;
+        story.world.start_up.set(60);
+        let broken = place(&story.world.broken);
+        story.change(choice(&["A", "B"], &broken));
+        story.run(10);
+        story.change(rate(&["B"], 44));
+        story.run(900);
+        assert!(!story.text().contains(&broken), "{}", story.text());
+        assert_eq!(story.in_file("B"), (before.clone(), 44));
+        assert_eq!(story.fps("B"), 44);
+        assert!(story.shows("B", &before));
+    }
+}
+
+/// The person wrote a wallpaper that does not come up. The file keeps it, the one of
+/// before stays, and every other setting of the monitor acts on that one.
+#[test]
+fn a_setting_beside_a_bad_wallpaper_of_the_file_acts_on_the_one_shown() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    let (good, broken) = (place(&story.world.good[0]), place(&story.world.broken));
+    story.save(&[wallpaper("A", &broken)]);
+    story.run(500);
+    story.change(rate(&["A"], 44));
+    story.run(500);
+    assert_eq!(story.in_file("A"), (broken.clone(), 44));
+    assert!(story.shows("A", &good));
+    assert_eq!(story.fps("A"), 44);
+    story.change(rate(&["A", "B"], 50));
+    story.run(500);
+    assert_eq!((story.fps("A"), story.fps("B")), (50, 50));
+    let bad = story.world.broken.project.clone();
+    let tried = |story: &Story| story.world.fixture.server.desired["A"].project == bad;
+    story.save(&[fps("A", 66)]);
+    story.run(500);
+    assert_eq!(story.in_file("A"), (broken, 66));
+    assert_eq!(story.fps("A"), 66);
+    assert!(!tried(&story) && story.shows("A", &good));
+}
+
+/// A choice that fails leaves what stood in before it.
+#[test]
+fn a_failed_choice_leaves_the_wallpaper_that_stands_in() {
+    let mut world = World::new();
+    let last = place(&world.good[0]);
+    let registry = &mut world.server().seen_outputs;
+    assert!(registry.set_last_shown("A", last.clone()));
+    let mut story = Story::in_world(world, |world| {
+        file(&place(&world.broken), &place(&world.good[1]))
+    });
+    story.run(400);
+    let broken = place(&story.world.broken);
+    story.change(choice(&["A"], &broken));
+    story.run(500);
+    assert!(story.shows("A", &last));
+    story.change(rate(&["A"], 44));
+    story.run(400);
+    assert!(story.shows("A", &last));
+    assert_eq!((story.fps("A"), story.in_file("A")), (44, (broken, 44)));
+    let good = place(&story.world.good[1]);
+    story.change(choice(&["A"], &good));
+    story.run(500);
+    assert!(story.shows("A", &good));
+    assert_eq!(story.in_file("A").0, good);
+}
+
+/// What a monitor is to show and whether it runs are two wishes: a stop keeps the
+/// choice, and the choice does not undo the stop.
+#[test]
+fn a_stop_before_the_picture_keeps_the_choice() {
+    for steps in [0, 3, 12, 30] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        story.world.start_up.set(60);
+        story.world.lingers = 12;
+        let chosen = place(&story.world.good[1]);
+        story.change(choice(&["A"], &chosen));
+        story.run(steps);
+        story.world.stop(&["A"]).unwrap();
+        story.run(500);
+        assert!(!story.runs("A"), "after {steps}");
+        assert_eq!(story.in_file("A").0, chosen, "after {steps}");
+        story.world.start().unwrap();
+        story.run(500);
+        assert!(story.shows("A", &chosen), "after {steps}");
+    }
+}
+
+/// The same with one that does not come up: nobody knows it before the start, which
+/// then leads back to what ran there last.
+#[test]
+fn a_bad_choice_stopped_before_its_picture_fails_at_the_start() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+    let (good, broken) = (place(&story.world.good[0]), place(&story.world.broken));
+    let registry = &mut story.world.server().seen_outputs;
+    registry.set_last_shown("A", good.clone());
+    story.world.start_up.set(60);
+    story.change(choice(&["A"], &broken));
+    story.run(10);
+    story.world.stop(&["A"]).unwrap();
+    story.run(500);
+    assert!(!story.runs("A"));
+    assert_eq!(story.in_file("A").0, broken);
+    story.world.start().unwrap();
+    story.run(900);
+    assert!(story.shows("A", &good), "{:?}", story.world.shows("A"));
+}
+
+/// One of the two monitors of a choice is stopped: the other shows it, and it is in
+/// the file as a whole.
+#[test]
+fn a_stop_of_one_monitor_leaves_the_choice_of_both() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[0])));
+    story.world.start_up.set(60);
+    let chosen = place(&story.world.good[1]);
+    story.change(choice(&["A", "B"], &chosen));
+    story.run(10);
+    story.world.stop(&["B"]).unwrap();
+    story.run(600);
+    assert!(story.shows("A", &chosen) && !story.runs("B"));
+    assert_eq!(story.in_file("A").0, chosen);
+    assert_eq!(story.in_file("B").0, chosen);
+}
+
+/// A choice that is undone gives no monitor back that the user has stopped since.
+#[test]
+fn an_undone_choice_leaves_a_stopped_monitor_stopped() {
+    for shared in [true, false] {
+        let mut story = Story::new(|world| {
+            file(
+                &place(&world.good[0]),
+                &place(&world.good[usize::from(!shared)]),
+            )
+        });
+        let text = story.text();
+        story.world.start_up.set(60);
+        let broken = place(&story.world.broken);
+        story.change(choice(&["A", "B"], &broken));
+        story.run(10);
+        story.world.stop(&["B"]).unwrap();
+        story.run(900);
+        assert!(!story.runs("B"), "shared {shared}");
+        assert_eq!(story.text(), text, "shared {shared}");
+        story.change(json!({"sound": {"mute_when_other_apps_play": false}}));
+        story.run(300);
+        assert!(!story.runs("B"), "shared {shared}");
+    }
+}
+
+/// A last attempt is made when the service ends; what cannot be written even then
+/// acts at the next start, but not against what the person has saved since.
+#[test]
+fn the_last_changes_survive_the_end_of_the_service() {
+    let begin = || {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        story.world.start_up.set(60);
+        story.change(rate(&["A"], 55));
+        story.directory_mode(0o500);
+        story.run(400);
+        story
+    };
+    let far = || Instant::now() + Duration::from_secs(30);
+
+    let mut story = begin();
+    story.directory_mode(0o700);
+    story.world.server().finish_settings(far());
+    assert_eq!(story.in_file("A").1, 55, "the last attempt");
+
+    for edited in [false, true] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        // The copy lies elsewhere, as it does for the user.
+        story.world.server().finish_settings(far());
+        let kept = story.world.fixture.root.join("kept");
+        fs::create_dir(&kept).unwrap();
+        story.copy = kept.join("last-good.toml");
+        story.start();
+        story.world.start_up.set(60);
+        story.change(rate(&["A"], 55));
+        story.directory_mode(0o500);
+        story.run(400);
+        let since = Instant::now();
+        story.world.server().finish_settings(far());
+        assert!(since.elapsed() < Duration::from_secs(4));
+        assert_eq!(story.in_file("A").1, 30);
+        story.directory_mode(0o700);
+        if edited {
+            story.save(&[fps("A", 66)]);
+        }
+        story.start();
+        let expected = if edited { 66 } else { 55 };
+        assert_eq!(story.in_file("A").1, expected);
+        assert_eq!(story.fps("A"), expected);
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 1, "only the copy");
+    }
+}
+
+/// Somebody has made the file before the first start, with nothing in it: there are
+/// no settings yet.
+#[test]
+fn an_empty_file_at_the_first_start_is_none() {
+    let mut story = Story::new(|_| String::new());
+    let good = place(&story.world.good[0]);
+    story.change(choice(&["A"], &good));
+    story.run(400);
+    assert!(story.shows("A", &good));
+    assert_eq!(story.in_file("A").0, good);
 }
