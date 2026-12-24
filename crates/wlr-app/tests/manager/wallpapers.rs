@@ -738,12 +738,14 @@ fn wallpaper_volume_change_during_independent_mbb_reaches_the_candidate() {
         "{superseded:?}"
     );
 
-    let error = set_audio(server, &key, 60, Some(wire_volume(60))).unwrap_err();
+    // The same again joins the process on its way.
+    set_audio(server, &key, 60, Some(wire_volume(60))).unwrap();
+    assert!(transactions(server, revision).len() == 1, "superseded");
+    let revision = server.revision;
     assert_eq!(
-        control::error_code(&error, false),
-        ErrorCode::PendingTransaction
+        server.candidates["A"].ticket.request, replacement_request,
+        "nothing starts anew"
     );
-    assert_eq!(server.revision, revision);
 
     finish_independent_wallpaper_replacement(
         server,

@@ -2447,7 +2447,7 @@ impl Server {
             return Ok(false);
         }
         for member in &specification.members {
-            self.state.recovered(&member.output)?;
+            self.state.recovered(&member.output);
         }
         self.spawn_group(specification)?;
         Ok(true)
@@ -3271,7 +3271,7 @@ impl Server {
         touched.extend(settings_outputs.iter().cloned());
         if activation == Some(Activation::Start) && selected.is_none() {
             // The others start; one that needs `recover` says so in the status.
-            let blocked = |name: &String| self.output_requires_recovery(name);
+            let blocked = |name: &String| self.launch_stop(name).is_some();
             if !touched.iter().all(blocked) {
                 touched.retain(|name| !blocked(name));
             }
@@ -3301,11 +3301,9 @@ impl Server {
         }
         if activation == Some(Activation::Recover) {
             // Recover clears the recovery requirement of the members that
-            // have one. A healthy member is left alone (decision `groups/recover-clears-only-affected-members`): one
-            // waiting for its absent output keeps its pending transaction,
-            // which `recovered` refuses, and an active one stays running.
+            // have one. A healthy member is left alone (decision `groups/recover-clears-only-affected-members`).
             for name in &touched {
-                self.recover_output(name)?;
+                self.recover_output(name);
             }
         }
         if startup_subset.is_some() {
@@ -3349,8 +3347,7 @@ impl Server {
     }
 
     /// Checks before the offer that the running state can be moved to `next`
-    /// for the `touched` outputs: content of every group to start, the group
-    /// capability, recovery and pending transactions.
+    /// for the `touched` outputs: their content and the group capability.
     pub(in crate::manager_runtime) fn check_transition(
         &self,
         activation: Activation,
@@ -3400,52 +3397,14 @@ impl Server {
             let applied = touched.iter().filter_map(|name| next.assignments.get(name));
             self.check_apply_starts_something(applied, again)?;
         }
-        for group in &groups {
-            // `recover` of a group that is still retiring after a failure is
-            // accepted: `reconcile` owes its launch (`Launch::Group`), which
-            // starts once the old generation's processes, scope and audio
-            // ended (decision `groups/recover-while-tearing-down-deferred`; it was a `recovery-required` refusal that
-            // left the desktop empty until `systemctl restart`).
-            // Recover is the explicit action that clears a member's
-            // recovery requirement, and so is a new intent for the member
-            // (`commit_desired`): another wallpaper is the way out of one
-            // that fails every launch without a rollback (a group with live
-            // SceneScript saved before it was refused; decision
-            // `groups/new-intent-clears-recovery`). The same intent again
-            // still needs `recover`. A settings change is accepted and
-            // reports a blocked launch at its own revision.
-            // One the command does not name does not refuse it: the plan goes
-            // around it (decision `shared/plan-around-blocked-outputs`).
-            for member in group.members.iter().filter(|name| touched.contains(*name)) {
-                ensure!(
-                    activation != Activation::Start || !self.output_requires_recovery(member),
-                    control::Refusal::new(
-                        ErrorCode::RecoveryRequired,
-                        format!("group member {member} requires recovery: run recover")
-                    )
-                );
-            }
-        }
+        // What runs or ends on an output now, or a requirement of `recover`, is
+        // no reason to refuse: the launch waits, and the change ends by the
+        // record of the output (decision `manager/launches-are-computed`).
         for name in touched {
-            if next.group_of(name).is_some() {
-                continue;
-            }
-            let Some(assignment) = next.assignments.get(name) else {
-                continue;
-            };
-            if self.output_held_by_group(name) {
-                // It starts once the member detached; nothing else holds it.
-                continue;
-            }
-            if activation == Activation::Recover && self.recovering_member_handoff(name) {
-                // The old ticket has acknowledged detach. The new revision
-                // can finish on the worker already confirming its display.
-                continue;
-            }
-            let renewed = current.renews(next, name) || again.contains(name);
-            self.check_assignment(activation, assignment, renewed)?;
-            if activation == Activation::Recover {
-                self.validate_recovery(std::slice::from_ref(assignment))?;
+            if next.group_of(name).is_none()
+                && let Some(assignment) = next.assignments.get(name)
+            {
+                self.check_content(assignment)?;
             }
         }
         Ok(())
@@ -3594,23 +3553,10 @@ impl Server {
             self.owe_transactions(&intent.touched);
             self.follow_command(named, &intent.touched, &before.1, intent.asked);
             // A new intent replaces the one whose failure required
-            // recovery, as `recover` does (`check_transition` let it in).
-            // A requirement next to a pending transaction (the cleanup that
-            // failed took it) is left to `recover`. `recovered` refuses only
-            // an unknown output or a pending one, both excluded here.
+            // recovery, as `recover` does.
             for name in &intent.touched {
-                if !previous.renews(next, name) && !intent.again.contains(name) {
-                    continue;
-                }
-                let pending = self.state.outputs.get(name);
-                if pending.is_none_or(|output| output.pending.is_some()) {
-                    self.answer_doubts(name);
-                } else if let Err(error) = self.answer_recovery(name) {
-                    self.fail_stranded(
-                        &[name.clone()].into(),
-                        "clearing the recovery requirement",
-                        &error,
-                    );
+                if previous.renews(next, name) || intent.again.contains(name) {
+                    self.answer_recovery(name);
                 }
             }
             // Accepted fresh intent; per-member extinction history remains durable.

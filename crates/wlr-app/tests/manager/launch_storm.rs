@@ -1194,8 +1194,10 @@ fn a_refused_merge_after_an_unfinished_start_starts_nothing_more() {
     world.start().unwrap();
     world.step();
     assert!(world.server().owners("A").preparing.is_some());
-    let again = world.assign(&first, &["A"]);
-    assert!(again.is_err(), "the start is still pending");
+    let started = world.launches;
+    world.assign(&first, &["A"]).unwrap();
+    world.note_launches();
+    assert_eq!(world.launches, started, "it joins the start on its way");
     world.stop(&["B"]).unwrap();
     world.settle("A shows");
     assert_eq!(world.shows("A"), Some(first.project.as_path()));
@@ -1413,7 +1415,16 @@ fn the_neighbours_of_a_blocked_output_share_a_process_without_it() {
     assert_eq!(world.shows("C"), Some(first.project.as_path()));
     assert_eq!(world.shows("B"), None);
     let outputs = Some(OutputSet::one("B").unwrap());
-    world.command(Request::Start { outputs }).unwrap_err();
+    let before = world.launches;
+    world.command(Request::Start { outputs }).unwrap();
+    let revision = world.server().revision;
+    world.settle("B still waits for recover");
+    assert_eq!(world.launches, before);
+    let ended = world.server().events.iter().any(|event| {
+        matches!(event, Event::Transaction { output, revision: of, code: Some(code), .. }
+            if output == "B" && *of == revision && *code == wlr_control::protocol::RejectedCode::RecoveryRequired)
+    });
+    assert!(ended, "the start of B is answered with its stop");
 
     world.recover().unwrap();
     world.settle("recovered");

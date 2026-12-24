@@ -620,6 +620,10 @@ impl Server {
         let now = Instant::now();
         for name in named {
             self.restore_sound(name);
+            if asked == Asked::Start {
+                // Whoever starts a wallpaper gives the process before it time.
+                self.answer_doubts(name);
+            }
             if asked == Asked::Choice {
                 self.reread_files(name);
             }
@@ -639,7 +643,8 @@ impl Server {
                 _ if !named.contains(name) => attempts.resume_with_neighbour(),
                 Asked::Choice | Asked::Recover => attempts.choose(refusal_key(wanted)),
                 Asked::Start => {
-                    // One that waits for `recover` was refused before.
+                    // One that waits for `recover` keeps its stop: the change
+                    // ends with that reason.
                     let _ = attempts.start();
                 }
                 Asked::Edit if changed => attempts.edit(refusal_key(wanted), now),

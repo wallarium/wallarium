@@ -1881,16 +1881,24 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     assert_eq!(server.rejections.owed("A"), None);
     assert!(!server.rejections.armed("A"));
 
-    for request in [
-        Request::Start { outputs: None },
-        apply_request(std::slice::from_ref(&saved_assignment), None, None),
-    ] {
-        let error = run_accepted(server, request).unwrap_err();
-        assert_eq!(
-            crate::manager_runtime::control::error_code(&error, server.uncertain),
-            wlr_control::protocol::ErrorCode::RecoveryRequired
-        );
-    }
+    let same = apply_request(std::slice::from_ref(&saved_assignment), None, None);
+    let error = run_accepted(server, same).unwrap_err();
+    assert_eq!(
+        crate::manager_runtime::control::error_code(&error, server.uncertain),
+        wlr_control::protocol::ErrorCode::RecoveryRequired
+    );
+    // A start is accepted, and its change ends with the stop that stands.
+    run_accepted(server, Request::Start { outputs: None }).unwrap();
+    let revision = server.revision;
+    assert!(
+        server.events.iter().any(|event| matches!(event,
+            Event::Transaction { revision: of, code: Some(RejectedCode::RecoveryRequired), .. }
+                if *of == revision)),
+        "{:?}",
+        server.events
+    );
+    assert!(server.output_requires_recovery("A"));
+    assert!(server.candidates.is_empty());
     let (worker, _peer) = fixture.cpu_worker("A");
     let server = &mut fixture.server;
     seam::hand_in_output_candidate(worker);
@@ -3629,7 +3637,7 @@ fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() 
     let server = fixture.server();
     // An accepted command answers for the member before reconciling: the
     // change waits for its receipt, which nothing else can stand in for.
-    server.recover_output("A").unwrap();
+    server.recover_output("A");
     let retry = set_assignment_a(server, replacement);
     let server = fixture.server();
     assert!(server.output_held_by_group("A"));
@@ -4726,7 +4734,7 @@ fn a_quarantined_candidate_fails_a_later_replacement_while_its_scope_is_held() {
 
     // A changed assignment answers for its predecessor upon acceptance. The
     // old scope remains under supervision, and the change waits for it anew.
-    server.recover_output("A").unwrap();
+    server.recover_output("A");
     let revision = set_assignment_a(server, wanted.clone());
     fixture.poll();
     let server = fixture.server();

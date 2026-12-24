@@ -2810,21 +2810,25 @@ fn assert_audio_actor_join_releases_recovery(
             assert_eq!(generation["audio"], audio);
         }
     };
-    let recover_a = || Request::Recover {
-        outputs: outputs(Some("A")),
-    };
-    let assert_recover_refused = |server: &mut Server| {
-        let revision = server.revision;
-        let error = run_accepted(server, recover_a()).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("registered generation still requires owned retirement")
-        );
+    let assert_waits = |server: &Server| {
         assert!(!server.active.contains_key("A"));
         assert!(!server.candidates.contains_key("A"));
-        assert_eq!(server.revision, revision);
+        assert!(server.launch_owed_for("A"), "it waits for the sound to end");
+        assert!(server.rejections.owes("A"));
+        assert!(server.recovery_requirement("A").is_none());
     };
     assert_a_audio(server, &format!("Submitted({})", old.request));
-    assert_recover_refused(server);
+    let recover = Request::Recover {
+        outputs: outputs(Some("A")),
+    };
+    assert!(matches!(
+        run_accepted(server, recover).unwrap(),
+        ServerFrame::Result {
+            reply: Reply::Accepted { .. },
+            ..
+        }
+    ));
+    assert_waits(server);
 
     fs::write(&scope, b"populated 1\n").unwrap();
     retire_actor(server.audio.get_mut("A").unwrap());
@@ -2841,24 +2845,18 @@ fn assert_audio_actor_join_releases_recovery(
     assert!(!server.audio.contains_key("A"));
     assert_eq!(server.recovery.status(), retired);
     assert_eq!(server.store_owed, store_owed);
-    assert_eq!(server.recovery_requirement("A"), Some(&failure));
     server.poll().unwrap();
-    assert_recover_refused(server);
+    assert_waits(server);
 
     fs::write(&scope, b"populated 0\n").unwrap();
     server.poll().unwrap();
-    assert!(!server.recovery.has_output("A"));
+    server.poll().unwrap();
+    for ended in [old, candidate] {
+        assert!(!server.recovery.has_generation(ended.request));
+    }
     assert!(server.quarantine.is_empty());
-    assert_eq!(server.recovery_requirement("A"), Some(&failure));
     assert!(server.recovery_requirement("B").is_none());
     assert!(server.last_error.is_none());
-    assert!(matches!(
-        run_accepted(server, recover_a()).unwrap(),
-        ServerFrame::Result {
-            reply: Reply::Accepted { .. },
-            ..
-        }
-    ));
     let launched = &server.candidates["A"];
     let pending = server.state.outputs["A"].pending.as_ref().unwrap();
     assert_eq!(pending.ticket, launched.ticket);
@@ -3570,7 +3568,7 @@ fn worker_exit_fault_immediate_exit_persists_kernel_evidence_and_recovery_barrie
         let status = fixture.server.status().unwrap();
         assert_eq!(status["quarantine"][0]["exit"], expected);
         assert_eq!(status["outputs"][0]["stage"], "recovery-required");
-        assert!(fixture.server.validate_recovery(&[assignment]).is_err());
+        assert!(fixture.server.output_requires_recovery("A"));
         let saved: Value =
             serde_json::from_slice(&fixture.server.store.read().unwrap().unwrap()).unwrap();
         assert_eq!(
@@ -3619,7 +3617,6 @@ fn worker_exit_fault_eof_then_exit_preserves_first_error_and_unconfirmed_owner()
         fixture.server.candidates.is_empty(),
         "enabled intent cannot bypass quarantine"
     );
-    assert!(fixture.server.validate_recovery(&[assignment]).is_err());
     let saved: Value =
         serde_json::from_slice(&fixture.server.store.read().unwrap().unwrap()).unwrap();
     let failure = saved["failures"]["A"]["message"].as_str().unwrap();
@@ -3658,7 +3655,7 @@ fn worker_exit_fault_cleanup_refusal_survives_durable_unexpected_exit() {
         fixture.server.quarantine[0].error.as_deref(),
         Some("CPU backend refused cleanup")
     );
-    assert!(fixture.server.validate_recovery(&[assignment]).is_err());
+    assert!(fixture.server.output_requires_recovery("A"));
     let saved: Value =
         serde_json::from_slice(&fixture.server.store.read().unwrap().unwrap()).unwrap();
     assert!(
@@ -9628,7 +9625,7 @@ fn destructive_candidate_failure_with_confirmed_cleanup_retries_once_and_becomes
 
     // The fixture cannot admit a real process into its stand-in scope.
     // Consume the retry and prepare a CPU worker for the same assignment.
-    server.state.recovered(OUTPUT).unwrap();
+    server.state.recovered(OUTPUT);
     let (mut retry, mut retry_peer) = fixture.cpu_worker(OUTPUT);
     let server = &mut fixture.server;
     retry.ticket = prepare_independent_ticket(server, next);
@@ -9879,7 +9876,7 @@ fn second_destructive_failure_after_automatic_retry_requires_recovery() {
                 server.launch_owed_for(OUTPUT),
                 "confirmed destructive failure should allow one automatic retry"
             );
-            server.state.recovered(OUTPUT).unwrap();
+            server.state.recovered(OUTPUT);
         }
     }
 }
