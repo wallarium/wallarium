@@ -141,6 +141,9 @@ mod power_supply;
 )]
 mod session_lock;
 
+#[path = "manager_previous.rs"]
+mod previous;
+
 #[path = "manager_service_recovery.rs"]
 mod service_recovery;
 
@@ -2714,7 +2717,9 @@ struct Server {
     test_counts: latency::TestCounts,
     #[cfg(test)]
     test_shared_planning: bool,
-    unclean_owner: bool,
+    /// Processes of an earlier manager may still run: nothing is launched
+    /// until they have ended.
+    previous: Option<previous::Previous>,
     /// Doubts about processes of the previous service, by output. They have no
     /// generation here: its census of processes or an accepted command answers
     /// them.
@@ -2971,8 +2976,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     }
     store.prepare_boot_store()?;
     // A new boot starts with an empty boot Store: seed it from the saved
-    // intent before the service epoch binds to it, so it is restored like a
-    // Store of this boot (decision `manager/intent-stored-outside-boot-store`).
+    // intent, so it is restored like a Store of this boot (decision `manager/intent-stored-outside-boot-store`).
     let intent = match intent {
         Some(intent_dir) => {
             let intent = intent::IntentStore::open(intent_dir)?;
@@ -2982,9 +2986,9 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         None => None,
     };
     let recovery = owned_scope::Recovery::probe_fence();
-    // Before listener, helper handshakes or any backend admission. The same
-    // writer lock remains held through recovery and the entire new manager.
-    let service_epoch = service_recovery::bootstrap(&store, directory)?;
+    let (service_epoch, scope) = service_recovery::bootstrap(&store, directory);
+    // The writer lock says that no other manager runs on this Store.
+    let previous = previous::Previous::new(directory, scope);
     let socket = listener(&path)?;
     let accept_wake = socket.try_clone()?;
     let mut stop = wlr_platform::StopToken::default();
@@ -3018,7 +3022,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         server.installation.shader_worker().map(Path::to_owned),
     );
     eprintln!("{}", server.installation.summary());
-    server.enter_service(service_epoch, recovery);
+    server.enter_service(service_epoch, recovery, previous);
     // Everything `status` reports is set before the Hub's first snapshot:
     // `status` is answered from it outside the queue, so state set later would
     // change the status without any request (decision `power/desktop-policy-before-first-snapshot`).
@@ -3037,14 +3041,9 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     // The manager starts what the user left enabled itself; no external
     // apply is needed (decision `manager/serve-starts-saved-intent`). A refusal stays visible in status and
     // does not stop the manager.
-    if let Err(error) = server.restore_intent(&stop) {
-        eprintln!("manager: start-up restore failed: {error:#}");
-        server.last_error = Some(crate::manager::problem(
-            wlr_control::protocol::ProblemCode::RestoreFailed,
-            &bounded(&error),
-        ));
+    if server.previous.is_none() {
+        server.start_saved(&stop);
     }
-    server.intent_restored = true;
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
     let front = std::sync::Arc::new(control::Front::new(
         std::sync::Arc::clone(&hub),
@@ -3622,7 +3621,7 @@ impl Server {
     }
 
     fn keep_unclean_store(&mut self, error: Result<()>) -> Result<()> {
-        if self.quiesce.is_some() || self.uncertain || self.unclean_owner {
+        if self.quiesce.is_some() || self.uncertain {
             return error;
         }
         // A failed generation without a scope may have gone away without an
@@ -3664,6 +3663,16 @@ impl Server {
             )
         {
             if worker.exit.is_none() {
+                // The only trace of why it did not stop in time.
+                journal(&format!(
+                    "manager output {}: killing process {} (request {}, stage {:?}, stop request: {:?}), which did: {}",
+                    worker.output,
+                    worker.owned.id(),
+                    worker.ticket.request,
+                    worker.stage,
+                    worker.stop_error,
+                    crate::service_supervisor::thread_activity(worker.owned.id()),
+                ));
                 result = crate::web::finish(result, worker.owned.force_kill());
             }
         }
@@ -3759,18 +3768,6 @@ impl Server {
                 stops.push((name, crate::config::saved_failure(required)?));
             }
         }
-        if unclean {
-            for name in state.outputs.keys() {
-                previous_doubts.insert(
-                    name.clone(),
-                    doubt::Doubt::new(
-                        ProblemCode::PreviousManagerUnconfirmed,
-                        "previous manager cleanup is unconfirmed; saved PIDs are not signalling authority",
-                    )
-                    .needed_by(name),
-                );
-            }
-        }
         let mut desktop = desktop_policy::Policy::default();
         desktop.set_manager(manager_power)?;
         let engine = crate::process_supervisor::open_own_executable()?;
@@ -3833,7 +3830,7 @@ impl Server {
             test_counts: latency::TestCounts::default(),
             #[cfg(test)]
             test_shared_planning: false,
-            unclean_owner: unclean,
+            previous: None,
             previous_doubts,
             uncertain: false,
             store_owed: false,
@@ -3876,39 +3873,70 @@ impl Server {
 
     /// Takes the service over: its epoch and generation fence, then the
     /// answer to what the previous manager left in doubt.
-    fn enter_service(&mut self, epoch: service_recovery::Epoch, recovery: owned_scope::Recovery) {
+    fn enter_service(
+        &mut self,
+        epoch: service_recovery::Epoch,
+        recovery: owned_scope::Recovery,
+        previous: previous::Previous,
+    ) {
         self.service_epoch = Some(epoch);
         self.recovery = recovery;
-        self.settle_previous_cleanup();
+        self.previous = Some(previous);
+        if self.previous_gone(Instant::now()) && self.saved_runtime_active {
+            eprintln!(
+                "manager: the previous manager did not stop cleanly; none of its processes is left, starting from the saved state"
+            );
+        }
     }
 
-    /// The previous manager marked its Store clean, and the start-up census
-    /// found nothing in the service older than this manager: only both
-    /// together say that no process of an earlier one is left, which answers
-    /// every doubt about their end. A stop that waits for the user (a restart
-    /// limit, a wallpaper that failed before its first frame) stays (decision
-    /// `manager/quiesce-refuses-by-fact`).
-    fn settle_previous_cleanup(&mut self) {
-        if self.unclean_owner
-            || !self
-                .service_epoch
-                .as_ref()
-                .is_some_and(service_recovery::Epoch::previous_processes_gone)
-        {
-            return;
+    /// The processes of the previous manager have ended while this one waited
+    /// for them: what the user left enabled starts now.
+    fn poll_previous(&mut self, stop: &wlr_platform::StopToken) {
+        if self.previous_gone(Instant::now()) {
+            eprintln!("manager: no process of the previous manager is left");
+            self.start_saved(stop);
         }
-        for name in std::mem::take(&mut self.previous_doubts).into_keys() {
-            eprintln!(
-                "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
-            );
-            self.store_owed = true;
+    }
+
+    /// The wait for the previous manager is over. If everything was looked
+    /// through, that answers every doubt about the end of its processes. A
+    /// stop that waits for the user (a restart limit, a wallpaper that failed
+    /// before its first frame) stays (decision `manager/quiesce-refuses-by-fact`).
+    fn previous_gone(&mut self, now: Instant) -> bool {
+        let Some(previous) = &mut self.previous else {
+            return false;
+        };
+        let previous::Known::Gone { proven } = previous.check(now) else {
+            return false;
+        };
+        self.previous = None;
+        if proven {
+            for name in std::mem::take(&mut self.previous_doubts).into_keys() {
+                eprintln!(
+                    "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
+                );
+                self.store_owed = true;
+            }
         }
+        true
+    }
+
+    /// The start-up restore. A refusal stays visible in the status and does
+    /// not stop the manager.
+    fn start_saved(&mut self, stop: &wlr_platform::StopToken) {
+        if let Err(error) = self.restore_intent(stop) {
+            eprintln!("manager: start-up restore failed: {error:#}");
+            self.last_error = Some(crate::manager::problem(
+                ProblemCode::RestoreFailed,
+                &bounded(&error),
+            ));
+        }
+        self.intent_restored = true;
     }
 
     /// Applies this boot's saved desired state through the ordinary command
     /// path on an internal connection: only the saved-enabled outputs start
-    /// (`saved_intent_decision`, or the recovered epoch's exactly-once
-    /// decision after a crash). Nothing saved, nothing to do.
+    /// (`saved_intent_decision`). Nothing saved, nothing to do.
     fn restore_intent(&mut self, stop: &wlr_platform::StopToken) -> Result<()> {
         let Some(bytes) = self.store.read()? else {
             return Ok(());
@@ -3967,7 +3995,7 @@ impl Server {
             "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
         wallpapers.save_into(&mut doc)?;
         self.save_stopped_in(&mut doc)?;
-        match self.write_store(&mut doc, true)? {
+        match self.write_store(&mut doc)? {
             Durability::Durable => {
                 self.wallpaper_keys = wallpaper_keys;
                 self.pending_wallpapers = None;
@@ -3985,11 +4013,12 @@ impl Server {
                 if runtime_active == self.runtime_active() {
                     self.store_owed = false;
                 }
-                // Once startup has restored the enabled set, a committed
+                // Once startup has restored the enabled set (or before it began,
+                // while it waits for the previous manager), a committed
                 // Store update can also update the disk-backed intent. Shared
                 // retirement can save failure facts during an accepted quiesce;
                 // keep those saves in the runtime Store before the reply.
-                if self.intent_restored
+                if (self.intent_restored || self.previous.is_some())
                     && self.quiesce.is_none()
                     && let Some(intent) = &mut self.intent
                 {
@@ -4060,7 +4089,7 @@ impl Server {
     /// The doubt the next manager inherits about the last process of `name`.
     /// An unclean marker says the same about every output.
     fn persistable_doubt(&self, name: &str) -> Option<&wlr_control::protocol::Problem> {
-        if self.unclean_owner || self.restart_pending(name) {
+        if self.restart_pending(name) {
             return None;
         }
         self.previous_doubts
@@ -4175,7 +4204,6 @@ impl Server {
                 .enabled
                 .iter()
                 .any(|name| self.desired_group_of(name).is_none())
-            || self.unclean_owner
     }
 
     fn status(&self) -> Result<Value> {
@@ -4190,7 +4218,7 @@ impl Server {
         let outputs = names.into_iter().map(|name| -> Result<Value> {
             let state = self.state.outputs.get(&name);
             let worker = self.candidates.get(&name).or_else(|| self.active.get(&name));
-            let stage = if self.unclean_owner || self.output_requires_recovery(&name) { "recovery-required" }
+            let stage = if self.output_requires_recovery(&name) { "recovery-required" }
                 else if let Some(group_stage)=self.group_output_stage(&name) {group_stage}
                 else { match worker.map(|worker| worker.stage) {
                     None => "stopped", Some(Stage::Launched | Stage::Waiting) => "waiting-for-output", Some(Stage::Content) => "preparing-content", Some(Stage::Preparing) => "preparing",
@@ -4236,7 +4264,7 @@ impl Server {
         let mut desktop_policy = self.desktop.status();
         desktop_policy["other_audio"] = self.signals.other_audio_status();
         let mut status = json!({"ok":true,"revision":self.revision,"durability_unknown":self.uncertain,"last_error":self.last_error.as_ref().and_then(|problem| problem.message.as_deref()),
-            "unconfirmed_previous_owner":self.unclean_owner,"outputs":outputs,"groups":self.group_status(),"group_history":self.group_history(),"group_history_omitted":0,"quarantine":quarantine,"owned_recovery":self.recovery.status(),"desktop_policy":desktop_policy,"desktop_source":self.signals.layout_status(),"compositor":self.signals.compositor_status(),"power_supply":self.signals.power_supply_status(),"session_lock":self.signals.lock_status(),"idle":self.signals.idle_status(),"service_recovery":self.service_epoch.as_ref().map(service_recovery::Epoch::status),"installation":serde_json::to_value(self.installation.status())?});
+            "unconfirmed_previous_owner":self.previous.is_some(),"waiting_for":self.previous.as_ref().map(previous::Previous::message),"outputs":outputs,"groups":self.group_status(),"group_history":self.group_history(),"group_history_omitted":0,"quarantine":quarantine,"owned_recovery":self.recovery.status(),"desktop_policy":desktop_policy,"desktop_source":self.signals.layout_status(),"compositor":self.signals.compositor_status(),"power_supply":self.signals.power_supply_status(),"session_lock":self.signals.lock_status(),"idle":self.signals.idle_status(),"service_recovery":self.service_epoch.as_ref().map(service_recovery::Epoch::status),"installation":serde_json::to_value(self.installation.status())?});
         let mut omitted = 0;
         loop {
             // send requires JSON < MAX_BYTES, then appends one newline. Only
@@ -4295,19 +4323,12 @@ impl Server {
             ..
         } = &command
         {
-            let decision = match &mut self.service_epoch {
-                Some(epoch) if epoch.recovered_previous() => {
-                    epoch.recovered_restore(&self.store, config)?
-                }
-                _ => {
-                    let saved = self
-                        .store
-                        .read()?
-                        .map(|bytes| serde_json::from_slice::<Value>(&bytes))
-                        .transpose()?;
-                    service_recovery::saved_intent_decision(saved.as_ref(), config)
-                }
-            };
+            let saved = self
+                .store
+                .read()?
+                .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+                .transpose()?;
+            let decision = service_recovery::saved_intent_decision(saved.as_ref(), config);
             match decision {
                 service_recovery::StartupApply::Hold => return conn.finish(self),
                 service_recovery::StartupApply::Subset(enabled) => {
@@ -4325,13 +4346,24 @@ impl Server {
         if matches!(command, ManagerCommand::Quiesce) {
             return self.accept_quiesce(conn, stop);
         }
-        ensure!(
-            !self.unclean_owner,
-            control::Refusal::new(
-                ErrorCode::RecoveryRequired,
-                "previous manager cleanup is unconfirmed; recovery requires owned-scope verification, never PID adoption"
+        // What starts nothing is taken while the previous manager's processes
+        // still run; the start that follows them obeys it.
+        if let Some(previous) = &self.previous
+            && !restore
+            && !matches!(
+                command,
+                ManagerCommand::Stop { .. }
+                    | ManagerCommand::Pause { .. }
+                    | ManagerCommand::Resume { .. }
+                    | ManagerCommand::DesktopPolicy { .. }
             )
-        );
+        {
+            return Err(control::Refusal::new(
+                ErrorCode::RecoveryRequired,
+                previous.message().to_owned(),
+            )
+            .into());
+        }
         // An error of the manager is only shown: what holds a launch back is the
         // record of its output, or a named fault of the service itself.
         let owns_nothing = self.owns_nothing();
@@ -5038,7 +5070,7 @@ impl Server {
     fn quiesce_not_ready(&self, error: anyhow::Error) -> anyhow::Error {
         let code = if self.uncertain {
             ErrorCode::DurabilityUncertain
-        } else if self.unclean_owner || self.recovery.shutdown_unclean() {
+        } else if self.recovery.shutdown_unclean() {
             ErrorCode::RecoveryRequired
         } else {
             ErrorCode::PendingTransaction
@@ -5046,15 +5078,16 @@ impl Server {
         control::refuse_as(code, error)
     }
     /// What the shutdown behind a quiesce cannot make good: the outcome of an
-    /// earlier write, the processes of an earlier manager and a generation
-    /// released without proof of its end. Everything this
+    /// earlier write and a generation released without proof of its end.
+    /// Processes of an earlier manager are not its matter: the next start
+    /// looks for them itself. Everything this
     /// manager owns is stopped by that shutdown, which certifies only proven
     /// cleanup (decision `manager/quiesce-refuses-by-fact`). So neither
     /// `recovery-required`, a restart backoff, an owed launch or `last_error`
     /// refuses a quiesce, nor does an independent process at any stage.
     fn quiesce_can_certify(&self) -> Result<()> {
         ensure!(
-            !self.unclean_owner && !self.uncertain && !self.recovery.shutdown_unclean(),
+            !self.uncertain && !self.recovery.shutdown_unclean(),
             "manager requires recovery before quiesce"
         );
         Ok(())
@@ -5252,7 +5285,7 @@ impl Server {
             self.validate_shared_quiescent_terminal()?;
             ensure!(self.service_epoch.is_some(), "Shared service epoch missing");
         }
-        match self.write_store(&mut saved, shared)? {
+        match self.write_store(&mut saved)? {
             Durability::Durable => {
                 self.revision = revision;
                 self.saved_runtime_active = false;
@@ -5382,7 +5415,7 @@ impl Server {
 
     /// The service epoch's admission of one worker launch (decision `shared/epoch-covers-video`);
     /// `None` without an epoch. An admission outside the service scope ends
-    /// the epoch's coverage before the launch.
+    /// the epoch's coverage.
     fn admit_service_launch(
         &mut self,
         assignment: &Assignment,
@@ -5391,7 +5424,7 @@ impl Server {
     ) -> Result<Option<service_recovery::Admission>> {
         self.service_epoch
             .as_mut()
-            .map(|epoch| epoch.admit(&self.store, assignment, message, generation_scoped))
+            .map(|epoch| epoch.admit(assignment, message, generation_scoped))
             .transpose()
     }
 
@@ -7353,12 +7386,6 @@ impl Server {
         if let Err(error) = group_stop {
             errors.push(bounded(&error));
         }
-        if self.unclean_owner {
-            errors.push(
-                "previous owner cleanup remains unconfirmed; refusing to clear its runtime marker"
-                    .into(),
-            );
-        }
         for name in self.candidates.keys() {
             self.state.cancel(name);
         }
@@ -7443,7 +7470,6 @@ impl Server {
         }
         let mut cleanup_complete = self.groups.is_empty()
             && self.group_candidates.is_empty()
-            && !self.unclean_owner
             && self.audio.is_empty()
             && !self.recovery.has_owners();
         for worker in self

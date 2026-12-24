@@ -5,6 +5,7 @@
 //! * a worker or group-root process exits (its pidfd);
 //! * the spare display process connects or exits (its handshake socket, its
 //!   pidfd), a parked display process exits (its pidfd);
+//! * a process of an earlier manager ends (its pidfd);
 //! * the shared [`Waker`]: a pushed control request, the accept thread's end,
 //!   a changed desktop signal (layout, idle, lock, power supply), a
 //!   managed-audio event or actor end, a change of the desktop outputs;
@@ -91,6 +92,7 @@ pub(super) fn run(
             publisher.publish(server);
             break;
         }
+        server.poll_previous(stop);
         let consumed = match inputs.receiver.try_next_control() {
             Ok(Some(dispatch)) => {
                 if let Some(dispatch) = dispatch {
@@ -210,6 +212,7 @@ fn wait(server: &Server, inputs: &LoopInputs<'_>, due: Option<Instant>) -> Resul
             .recovery
             .spare_fds()
             .chain(server.recovery.parked_fds())
+            .chain(server.previous.iter().flat_map(previous::Previous::fds))
             .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)),
     );
     let timeout = due.map(|due| {
@@ -276,6 +279,12 @@ impl Server {
             // asked about again.
             due = earliest(due, Some(now + crate::restart_policy::RETRY_DELAY));
         }
+        due = earliest(
+            due,
+            self.previous
+                .as_ref()
+                .and_then(previous::Previous::deadline),
+        );
         for worker in self.active.values() {
             if !matches!(worker.stage, Stage::Active | Stage::Waiting) {
                 return tick;

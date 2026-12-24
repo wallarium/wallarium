@@ -1,7 +1,7 @@
-//! Automatic startup recovery for supported service-contained workers.
-//! The durable epoch binds recovery to verified service ownership.
+//! The service manager's side of the manager: which unit it runs as and what
+//! that proves about its processes.
 use super::*;
-use crate::service_supervisor::{Lifetime, process_start};
+use crate::service_supervisor::Lifetime;
 use rustix::fs::{Mode, OFlags};
 use std::os::unix::fs::MetadataExt;
 use wlr_host_env::TrustedExecutable;

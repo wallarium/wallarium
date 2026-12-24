@@ -1433,7 +1433,7 @@ impl Server {
         // changes only on a request or an observed transition.
         self.recovery.observed_at = Some(now);
         if self.uncertain
-            || self.unclean_owner
+            || self.previous.is_some()
             || self.quiesce.is_some()
             || self.recovery.shutdown_started()
         {

@@ -1867,8 +1867,8 @@ msgstr "Служба обоев потеряла связь с процессо�
 msgid "Press “Recover”. If it repeats, restart the wallpaper service."
 msgstr "Нажмите «Восстановить». Если ошибка повторится, перезапустите службу обоев."
 
-msgid "The wallpaper service could not confirm that wallpapers from its previous run had stopped."
-msgstr "Служба обоев не смогла подтвердить, что обои, запущенные ею в прошлый раз, остановились."
+msgid "Wallpapers from the previous run of the wallpaper service are still closing. Yours will start by themselves once they are gone."
+msgstr "Обои прошлого запуска службы ещё закрываются. Ваши включатся сами, как только те закроются."
 
 msgid "Sound kept failing, so the wallpaper plays without sound."
 msgstr "Звук несколько раз прерывался из-за ошибок, поэтому обои работают без звука."

@@ -105,8 +105,7 @@ def main():
             unit.record("scenarios", {
                 "scenario": name, "killed_pid": pid, "new_pid": int(after["MainPID"]),
                 "seconds": round(time.monotonic() - killed, 2), "unit": after,
-                "automatic_supported": recovery.get("automatic_supported"),
-                "previous_scope_extinct": recovery.get("previous_scope_extinct")})
+                "automatic_supported": recovery.get("automatic_supported")})
             require(int(after["NRestarts"]) == restarts, f"{name}: NRestarts {after['NRestarts']}")
             require(recovery.get("automatic_supported") is True,
                     f"{name}: service recovery unsupported: {recovery.get('unsupported_reason')}")

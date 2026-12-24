@@ -262,14 +262,12 @@ pub(super) struct BootStoreWrite {
 /// the serialization that is written. Records of a wallpaper the document
 /// assigns or can roll back to (`desired`, `confirmed`,
 /// `previous_confirmed`; `keys` caches their resolution) and the `edits` of
-/// the current command are never evicted. `before` sees the document exactly
-/// as it is written (a Shared service epoch reserves it).
+/// the current command are never evicted.
 pub(super) fn write_boot_store(
     store: &Store,
     document: &mut Value,
     keys: &WallpaperKeys,
     edits: Option<&BTreeMap<PathBuf, WallpaperAudio>>,
-    before: impl FnOnce(&Store, &Value) -> Result<()>,
 ) -> Result<BootStoreWrite> {
     let mut wallpapers = Wallpapers::from_saved(document)?;
     let mut bytes = serde_json::to_vec_pretty(document)?;
@@ -311,7 +309,7 @@ pub(super) fn write_boot_store(
         (wallpapers, bytes) = without(fits)?;
         evicted.extend(candidates.into_iter().take(fits));
     }
-    before(store, document)?;
+
     let durability = store.replace(&bytes)?;
     for key in &evicted {
         eprintln!(
@@ -395,22 +393,13 @@ impl Server {
 
     /// Writes the boot Store document through [`write_boot_store`], the
     /// command's pending edits protected from eviction; memory then holds the
-    /// records the written document holds. With `reserve_epoch` a held
-    /// service epoch covers the document before it is written.
-    pub(super) fn write_store(
-        &mut self,
-        document: &mut Value,
-        reserve_epoch: bool,
-    ) -> Result<Durability> {
+    /// records the written document holds.
+    pub(super) fn write_store(&mut self, document: &mut Value) -> Result<Durability> {
         let written = write_boot_store(
             &self.store,
             document,
             &self.wallpaper_keys,
             self.pending_wallpapers.as_ref(),
-            |store, document| match &mut self.service_epoch {
-                Some(epoch) if reserve_epoch => epoch.prepare_store(store, document),
-                _ => Ok(()),
-            },
         )?;
         self.wallpapers = written.wallpapers;
         Ok(written.durability)

@@ -2133,6 +2133,10 @@ impl Server {
         if self.quiesce.is_some() || self.recovery.shutdown_started() {
             return Ok(());
         }
+        // Processes of the service before this one may still show.
+        if self.previous.is_some() {
+            return Ok(());
+        }
         if self.launches_wait_for_display() {
             return Ok(());
         }
@@ -3070,7 +3074,7 @@ impl Server {
             .context("accepted intent missing from Store")?;
         let mut document: Value = serde_json::from_slice(&bytes)?;
         document["confirmed"] = serde_json::from_slice(&self.state.confirmed().encode()?)?;
-        match self.write_store(&mut document, true)? {
+        match self.write_store(&mut document)? {
             Durability::Durable => Ok(()),
             Durability::VisibleNotSynced(reason) => {
                 self.uncertain = true;

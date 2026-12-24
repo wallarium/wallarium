@@ -323,7 +323,7 @@ pub(crate) struct IntentStore {
     recorded: Intent,
     /// The saved registry of seen monitors, read at open, until the
     /// manager loads it.
-    saved_outputs: Option<VersionedState>,
+    saved_outputs: Option<VersionedState<super::output_registry::OutputRegistry>>,
     shared: Arc<Shared>,
     /// Taken when the directory closes.
     writer: Option<JoinHandle<()>>,
@@ -344,15 +344,14 @@ impl IntentStore {
     ) -> Result<Self> {
         let store = Store::open(directory).context("opening the intent directory")?;
         let recorded = store
-            .read_current_state(INTENT_FILE, MAX_BYTES, "schema", SCHEMA)?
-            .map(Intent::decode)
-            .transpose()?
+            .read_current_state(INTENT_FILE, MAX_BYTES, "schema", SCHEMA, Intent::decode)?
             .unwrap_or_else(Intent::empty);
         let saved_outputs = store.read_versioned_state(
             OUTPUTS_FILE,
             super::output_registry::MAX_FILE_BYTES,
             "version",
             super::output_registry::SCHEMA,
+            super::output_registry::OutputRegistry::decode,
         )?;
         let shared = Arc::new(Shared::default());
         let mut sink = sink(store);
@@ -375,7 +374,9 @@ impl IntentStore {
 
     /// The registry of seen monitors as the directory held it at open;
     /// `None` once taken.
-    pub(crate) fn take_saved_outputs(&mut self) -> Option<VersionedState> {
+    pub(crate) fn take_saved_outputs(
+        &mut self,
+    ) -> Option<VersionedState<super::output_registry::OutputRegistry>> {
         self.saved_outputs.take()
     }
 
@@ -471,7 +472,6 @@ pub(crate) fn seed_boot_store(boot: &Store, intent: &Intent) -> Result<bool> {
         &mut doc,
         &super::wallpapers::WallpaperKeys::default(),
         None,
-        |_, _| Ok(()),
     )?;
     match written.durability {
         Durability::Durable => Ok(true),

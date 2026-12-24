@@ -243,11 +243,13 @@ impl Policy {
     }
     /// Loads the saved policy. Missing or set-aside policies use the service default.
     pub(crate) fn load_saved(store: &crate::config::Store) -> Result<Option<Mode>> {
-        store
-            .read_current_state(DESKTOP_POLICY_FILE, DESKTOP_POLICY_MAX_BYTES, "version", 2)?
-            .as_ref()
-            .map(Self::parse_mode)
-            .transpose()
+        store.read_current_state(
+            DESKTOP_POLICY_FILE,
+            DESKTOP_POLICY_MAX_BYTES,
+            "version",
+            2,
+            |document| Self::parse_mode(&document),
+        )
     }
     /// The saved document of a mode (schema version 2).
     pub(crate) fn saved_value(mode: Mode) -> Value {

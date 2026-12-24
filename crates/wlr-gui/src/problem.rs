@@ -71,7 +71,7 @@ pub fn what(key: ErrorKey) -> &'static str {
         }
         ErrorKey::PreviousManagerUnconfirmed => {
             tr!(
-                "The wallpaper service could not confirm that wallpapers from its previous run had stopped."
+                "Wallpapers from the previous run of the wallpaper service are still closing. Yours will start by themselves once they are gone."
             )
         }
         ErrorKey::AudioDisabled => tr!("Sound kept failing, so the wallpaper plays without sound."),

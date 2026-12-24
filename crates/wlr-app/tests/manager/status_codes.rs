@@ -762,7 +762,7 @@ fn status_code_unconfirmed_previous_manager_is_named_on_each_output() {
     let assignment = fixture.assignment("A");
     fixture.install(vec![assignment]);
     fixture.server.enabled.insert("A".into());
-    // The previous manager owned processes and never released them.
+    // A process of the previous manager still runs.
     fixture.server.persist(None, true).unwrap();
     let state = fixture.root.join("state");
     let spare = fixture.root.join("spare");
@@ -779,6 +779,11 @@ fn status_code_unconfirmed_previous_manager_is_named_on_each_output() {
         crate::desktop_id::DesktopId::for_test(1),
     )
     .unwrap();
+    restarted.enter_service(
+        service_recovery::synthetic_bootstrap(&restarted.store, &state, 100),
+        owned_scope::Recovery::default(),
+        previous::Previous::for_test(&state, std::process::id()),
+    );
     restarted.memory_roots = memory_roots(&fixture.root);
     let status = wire_status(&restarted);
     assert!(status.previous_owner_unconfirmed);

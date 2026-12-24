@@ -142,7 +142,7 @@ fn with_sound() -> Value {
 }
 
 #[test]
-fn intent_refuses_invalid_content_of_the_current_schema() {
+fn invalid_content_of_the_current_schema_is_set_aside() {
     for (case, document) in [
         ("missing", json!({"schema":SCHEMA,"desired":desired()})),
         (
@@ -183,13 +183,13 @@ fn intent_refuses_invalid_content_of_the_current_schema() {
             .replace_intent(&serde_json::to_vec(&document).unwrap())
             .unwrap();
         drop(store);
-        assert!(IntentStore::open(&dirs.intent()).is_err(), "{case}");
+        assert_set_aside(&dirs, &document, case);
     }
 }
 
-/// Current saved intent rejects explicit groups.
+/// Current saved intent has no explicit groups.
 #[test]
-fn current_intent_with_groups_is_refused() {
+fn current_intent_with_groups_is_set_aside() {
     let dirs = Dirs::new();
     let document = json!({"schema":SCHEMA,"enabled":["A","B"],"desired":{"version":11,"assignments":[
         {"output":"A","project":"/fixture/scene"},{"output":"B","project":"/fixture/scene"}],
@@ -199,7 +199,17 @@ fn current_intent_with_groups_is_refused() {
         .replace_intent(&serde_json::to_vec(&document).unwrap())
         .unwrap();
     drop(store);
-    assert!(IntentStore::open(&dirs.intent()).is_err());
+    assert_set_aside(&dirs, &document, "groups");
+}
+
+/// Damaged content does not keep the service from starting: nothing of it is
+/// taken, and the file stays beside for the user.
+fn assert_set_aside(dirs: &Dirs, document: &Value, case: &str) {
+    let opened = IntentStore::open(&dirs.intent()).unwrap();
+    assert!(opened.intent().enabled.is_empty(), "{case}");
+    assert_eq!(opened.intent().desired, Intent::empty().desired, "{case}");
+    let kept = std::fs::read(dirs.intent().join(format!("{INTENT_FILE}.old-v{SCHEMA}"))).unwrap();
+    assert_eq!(kept, serde_json::to_vec(document).unwrap(), "{case}");
 }
 
 /// The old outer schema is enough to set the file aside before decoding its payload.

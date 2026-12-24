@@ -162,11 +162,14 @@ impl Server {
             .last()
     }
 
-    /// Why `name` needs `recover`: a process that holds it may not have ended,
+    /// Why `name` needs `recover`, or cannot start yet: processes of the
+    /// previous manager may run, a process that holds it may not have ended,
     /// or its launches are stopped.
     pub(super) fn recovery_requirement(&self, name: &str) -> Option<&Problem> {
-        self.standing_doubt(name)
-            .map(|doubt| &doubt.problem)
+        self.previous
+            .as_ref()
+            .map(previous::Previous::problem)
+            .or_else(|| self.standing_doubt(name).map(|doubt| &doubt.problem))
             .or_else(|| self.launch_stop(name))
     }
 
