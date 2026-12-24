@@ -31,7 +31,7 @@ it updates Wallarium and keeps your choices.
 | other distributions with glibc 2.39 or newer; a read-only `/usr`, as on Fedora Silverblue and SteamOS; no root | installs an archive into your home directory | run the same command again |
 
 - **On Arch** it runs `pacman -Syu`, so the rest of the system is updated too: Arch does not support partial updates.
-- **Without `curl`:** `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`
+- **Without `curl`,** as on a fresh Ubuntu or Debian: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`
 - **To read the script first,** download it, look at it and run `sh install.sh`.
 - **If you installed the archive before,** the command replaces it with the packages and keeps your settings. With `--home` it updates the
   archive instead.
@@ -51,7 +51,7 @@ In a script without a terminal it asks nothing and takes the defaults: with web 
 ## Before you start
 
 1. **Install Wallpaper Engine in Steam.** You never run it, Wallarium only needs its files. If Steam does not offer to install it, open Steam's
-   settings, **Compatibility**, and enable Steam Play for all other titles.
+   settings, **Compatibility**, and enable Steam Play for all other titles. It is installed when your Steam library has the folder `steamapps/common/wallpaper_engine`.
 2. **Subscribe to some wallpapers** in the [Workshop](https://steamcommunity.com/app/431960/workshop/) and wait until Steam has downloaded them.
 
 Wallarium finds Steam by itself, also from Flatpak and Snap, and all its library folders.
@@ -77,6 +77,8 @@ root; copies in your home directory are not used.
 
 If the wizard has nothing to suggest, finish it and choose in the library.
 
+On KDE Plasma the wallpaper covers the desktop icons. [One button brings them back](#kde-plasma).
+
 ## Start with your session
 
 Wallarium ends when you log out. To have your wallpapers back at the next login, let your desktop run one command:
@@ -88,8 +90,8 @@ wallarium-session start
 It is the same on every desktop. The tray icon is a second command, `wallarium-tray --wait-for-host 30`: it waits up to 30 seconds for your panel.
 Leave it out if you do not want the icon.
 
-After an installation into the home directory the commands are in `~/.local/bin`. If your system does not find them, write that folder before the
-name, or run `PATH=~/.local/bin:$PATH` in the terminal first.
+After an installation into the home directory the commands are in `~/.local/bin`. If your system does not find them, write the full
+path in the examples below, such as `/home/you/.local/bin/wallarium-session`, and run `PATH=~/.local/bin:$PATH` in the terminal first.
 
 ### niri
 
@@ -289,7 +291,8 @@ the update.
 1. Run [the command](#one-command) once, whatever way you installed 0.1.0. From then on your system knows about new versions.
 2. Log out and in. On GNOME this also loads the new extension.
 3. Choose your wallpapers and settings again, this one time. They now live in [one file](configuration.md#the-settings-file) that updates keep.
-4. Look at your autostart. The command is `wallarium-session start` on every desktop; the old `wallarium-session session` still works.
+4. If you already start Wallarium at login, change nothing: the old path and the old `wallarium-session session` still work. If you do not,
+   [add it now](#start-with-your-session): Wallarium ends when you log out.
 
 The same wallpaper on two monitors now has one speed and one mouse setting. Its own properties, such as colours, can still differ.
 
@@ -302,7 +305,7 @@ The same wallpaper on two monitors now has one speed and one mouse setting. Its 
    curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --remove
    ```
 
-3. Remove the autostart lines you added; on Plasma and GNOME, `rm ~/.config/autostart/wallarium-login*.desktop`.
+3. Remove the autostart lines you added; on Plasma and GNOME, `rm ~/.config/autostart/wallarium-*.desktop`.
 
 Your settings and the list of chosen wallpapers stay. To remove them too, delete `~/.config/wallarium`, `~/.cache/wallarium`,
 `~/.local/share/wallarium` and `~/.local/state/wallarium`.

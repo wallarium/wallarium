@@ -94,7 +94,7 @@ A click opens the window. The menu:
 |---|---|
 | **Choose wallpaper** | opens the window |
 | **Settings** | opens it on the settings |
-| **Pause wallpapers**, **Resume wallpapers** | the picture stands still and goes on |
+| **Pause wallpapers**, **Resume wallpapers** | the picture freezes, then moves again |
 | **Turn wallpapers off**, **Turn wallpapers on** | the picture disappears and comes back |
 | **Quit** | closes all of Wallarium: the wallpapers, the window and the icon. Your choice is kept. Open Wallarium from the application menu to bring everything back |
 

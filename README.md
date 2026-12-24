@@ -17,13 +17,16 @@ each monitor if you like. Wallpaper Engine itself never has to run. Wallarium is
 
 **Is it for you?**
 
-- **Desktop:** niri, GNOME 49–51, KDE Plasma 6, Hyprland or Sway. [The whole list](#requirements)
+- **Desktop:** niri, GNOME 49–51, KDE Plasma 6, Hyprland or Sway. GNOME in Ubuntu 24.04 and Debian 13 is too old. [The whole list](#requirements)
 - **System:** Ubuntu 24.04, Debian 13, Fedora 44, Arch, anything newer or based on them, on an ordinary PC (x86-64).
 - **Steam:** Wallpaper Engine in your library and a few wallpapers from its Workshop. Steam downloads both on Linux too.
 - **Your wallpapers:** scenes, videos and web pages. Most scenes and videos play; web wallpapers run without access to the internet.
   Windows programs do not run.
 
 ## Quick start
+
+**Before you start,** install Wallpaper Engine in Steam on this computer and subscribe to a few wallpapers in its Workshop.
+[If Steam does not offer to install it](docs/user/install.md#before-you-start)
 
 **1. Install.** Open a terminal on your desktop and run this, without `sudo`:
 
@@ -33,6 +36,7 @@ curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
 
 It shows its plan and asks before it changes anything. From then on Wallarium updates together with your system.
 On Arch, the installation also updates the rest of the system.
+No `curl`, as on a fresh Ubuntu or Debian? `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`
 
 **Only on GNOME:** log out and in, then run `gnome-extensions enable wallarium@wallarium.github.io`.
 
@@ -51,7 +55,6 @@ wallpapers and press **Set on …**. Everything else is in the library: click a 
 - **Ubuntu, Debian, Fedora, Arch and systems based on them** get packages from the signed Wallarium repository.
 - **Other distributions, or no root:** Wallarium goes into your home directory. To update, run the command again.
 - **Web wallpapers** need a browser: 120 MB more to download, or 340 MB in the home directory. The script asks whether you want it.
-- **No `curl`,** as on a fresh Debian: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`
 
 The repository is signed with the key `not created yet`<!-- key fingerprint -->; the script shows the same
 fingerprint before it adds the key.
@@ -66,12 +69,11 @@ To read the script first, or to do without it, see the [installation guide](docs
 
 - **Your whole library in one window,** with search, filters and previews. Close it, and the wallpapers keep playing.
 - **Each monitor its own wallpaper,** or one for all of them.
-- **Wallpapers the way you like them:** colours, speed, sound and whatever else their author lets you change.
-- **Full power for games.** A fullscreen window pauses the wallpaper on its monitor. It also pauses while you are away, and on battery if
+- **You can adjust each wallpaper:** colours, speed, sound and whatever else their author lets you change.
+- **Wallpapers pause while you play.** A fullscreen window pauses the wallpaper on its monitor. It also pauses while you are away, and on battery if
   you say so. [Change the rules](docs/user/configuration.md#power-rules)
 - **A tray icon** to pause the wallpapers or turn them off. **Quit** closes all of Wallarium, and opening it brings everything back.
 - **All settings in one file** that you can read, edit and [take to another computer](docs/user/configuration.md#the-settings-file).
-- **New versions with your system updates.** There is nothing to download by hand.
 
 | | |
 |---|---|
@@ -82,53 +84,86 @@ To read the script first, or to do without it, see the [installation guide](docs
 
 ## Why Wallarium
 
-**The fire follows your music.** In [DOOM Visualizer](https://steamcommunity.com/sharedfiles/filedetails/?id=1427088854) the fire around the
-letters goes out in silence and flares up with the music, as in Wallpaper Engine 2.7.3, which we recorded to compare. In Waywallen it burns in
-silence too. linux-wallpaperengine draws no fire with the current Wallpaper Engine files; with the earlier ones its fire ignores the
-music. We are not all the way there either: under Rip & Tear our fire is thinner than the original.
+Wallarium is for people who simply want live wallpapers on Linux. One command installs it, a click sets a wallpaper, and from then on it works by itself. It starts
+fast, takes little from your computer, and a wallpaper that fails does not cost you the old one.
 
-![DOOM Visualizer in silence and under two songs. The four rows are those of the table below](docs/images/doom.jpg)
+- **It is quick and light.** An ordinary scene is on your screen in a third of a second and takes 3–4 % of one processor core.
+- **Everything is in one place.** Scenes, videos and web pages share one window and one tray icon. One line in the autostart, and your wallpapers are back at
+  every login.
+- **If a wallpaper fails, the previous one stays,** and the window says why. Wallpapers cannot lock you out either: if the desktop crashes twice within a
+  minute of wallpapers starting (up to four times on Linux older than 6.15), they stay off at the next login.
+- **Web wallpapers cannot reach your files.** They run in an isolated browser, without your files and without the internet. Programs that come inside
+  wallpapers never run.
+- **It updates with your system,** like everything else you have installed.
 
-**A heavy scene moves smoothly.** Frames a second in the same scene, average and, in brackets, the worst second:
+### Five ordinary wallpapers in three players
 
-| Limit: 60 frames a second | Silence | Bfg Division | Rip & Tear |
-|---|---:|---:|---:|
-| **Wallarium NEXT_VERSION** | **60** (60) | **56–57** (49) | **55** (52) |
-| Waywallen 0.7.2 | 17 (17) | 16 (16) | 16 (16) |
-| linux-wallpaperengine a0ddce5, current files: no fire or sparks | 59 (60) | 59 (60) | 59 (59) |
-| linux-wallpaperengine a0ddce5, earlier particle shader | 5 (5) | 5 (5) | 5 (5) |
+We took five everyday wallpapers of every kind that Wallarium plays: two scenes, a 4K video and two web pages. We played each of them in Wallarium and in two other
+Linux players for Wallpaper Engine wallpapers, [Waywallen](https://github.com/waywallen/waywallen) and
+[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine).
 
-This has its price. Under Bfg Division, Wallarium showed 3.5 times the frames of Waywallen, took 2.3 times the CPU and 1.8 times the memory, and
-the graphics card drew 71–74 W instead of 23 W.
+![The same five wallpapers in Wallarium, Waywallen and linux-wallpaperengine](docs/images/comparison.jpg)
 
-**Everyday scenes appear at once and cost little.** Two ordinary scenes, opened for the second time or later:
+Less is better in every row.
 
 | | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
-| On screen after | **0.3 s** | 2.7 s | 0.5 s |
-| CPU, share of one core | **3–4 %** | 17–18 % | 24–29 % |
-| Memory, MiB | **142–146** | 274–294 | 227–233 |
+| **On screen after, seconds** | | | |
+| Abstract Landscape, scene | **0.3** | 2.7 | 0.5 ¹ |
+| Knight, scene | **0.3** | 2.7 | 0.5 ¹ |
+| Animated Forest Snow, 4K video | **0.7** | 2.6 | 0.8 |
+| black_clock, web page | 0.8 | 3.1 | **0.7** |
+| Hexagon New, web page | **2.1** | 4.6 | black screen |
+| **Processor, % of one core** | | | |
+| Abstract Landscape | **4** | 17 | 29 ¹ |
+| Knight | **3** | 18 | 24 ¹ |
+| Animated Forest Snow | **2** | 3 | 23 |
+| black_clock | **19** | 22 | 50 |
+| Hexagon New | 123 | 124 | black screen |
+| **Memory, MiB** | | | |
+| Abstract Landscape | **142** | 275 | 233 ¹ |
+| Knight | **146** | 294 | 228 ¹ |
+| Animated Forest Snow | **235** | 309 | 431 |
+| black_clock | **594** | 703 | 736 |
+| Hexagon New | **593** | 691 | black screen |
 
-linux-wallpaperengine draws both scenes incorrectly, so its numbers are for less work.
+¹ Drawn incorrectly: Abstract Landscape does not change its colours, and Knight has no readable clock. The numbers are for less work.
 
-**A wallpaper that fails does not take the old one away.** If a new one does not start, the previous one stays, and the window says why.
+### Endurance test: DOOM Visualizer
 
-**A wallpaper cannot lock you out of your desktop.** If the desktop crashes twice within a minute of wallpapers starting (up to four times on Linux
-older than 6.15), they stay off at the next login until you turn them on.
+[DOOM Visualizer](https://steamcommunity.com/sharedfiles/filedetails/?id=1427088854) is a scene from the Workshop made after the game DOOM. Its letters and the fire around them answer
+to the music you play, and under loud music the fire is thousands of sparks that move one by one. Only one other scene in our library comes close, so here you see where each player
+reaches its limit.
 
-**Other people's code stays in a box.** Web wallpapers run in an isolated browser without access to the internet or your files. Programs that
-come inside wallpapers never run.
+We played it in silence and under two songs of the game, Bfg Division and Rip & Tear, because the music decides how much there is to draw. Those are the three columns.
 
-**Where the others are better**
+![DOOM Visualizer in silence and under two songs. The four rows are those of the table below](docs/images/doom.jpg)
 
-- **[Waywallen](https://github.com/waywallen/waywallen)** also takes wallpapers from sources other than Steam. The graphics card drew less with it on our
-  test video (+2 W over idle against +5 W) and on the web clock black_clock (+10 W against +13 W). Without a frame limit it sends more frames of that
-  clock: 162 a second against 112–113.
-- **[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine)** is a single program without a background service, and it opens the same clock
-  a little sooner: in 0.70–0.75 s against 0.80 s.
+Frames a second: the average and, in brackets, the worst second. More is smoother; the limit was set to 60.
 
-<sub>One 2560×1440 monitor, niri, RTX 4070 SUPER. DOOM: everything on 24 December 2026. The rest: Wallarium on 24 December, the others on the 23rd; the card drew about
-2.4 W less at idle on the second day, so compare those watts with care. [All results and the method](docs/user/benchmarks.md)</sub>
+| | Silence | Bfg Division | Rip & Tear |
+|---|---:|---:|---:|
+| **Wallarium NEXT_VERSION** | **60** (60) | **56–57** (49) | **55** (52) |
+| Waywallen 0.7.2 | 17 (17) | 16 (16) | 16 (16) |
+| linux-wallpaperengine a0ddce5: no fire or sparks ² | 59 (60) | 59 (60) | 59 (59) |
+| linux-wallpaperengine a0ddce5, earlier particle shader ² | 5 (5) | 5 (5) | 5 (5) |
+
+- **What it costs.** Under Bfg Division, Wallarium showed 3.5 times the frames of Waywallen, took 2.3 times the processor and 1.8 times the memory, and the graphics
+  card drew 71–74 W instead of 23 W.
+- **What it should look like.** In Wallpaper Engine 2.7.3, which we recorded to compare, the fire goes out in silence and flares up with the music. So it does in Wallarium, but under
+  Rip & Tear there is less of it than in the original. In Waywallen it burns in silence too.
+
+² The Wallpaper Engine update of 24 December 2026 brought a new particle shader, which this version cannot use. With the earlier one it draws the fire, but the fire ignores the music.
+
+### Where the others are better
+
+- **Waywallen** also takes wallpapers from sources other than Steam. The graphics card drew less with it on the video (+2 W over idle against +5 W) and on black_clock
+  (+10 W against +13 W). Without a frame limit it sends more frames of black_clock: 162 a second against 112–113.
+- **linux-wallpaperengine** is a single program without a background service, and it opens black_clock a little sooner.
+
+<sub>One 2560×1440 monitor, niri, RTX 4070 SUPER, limit 60 frames a second, wallpapers opened before; the versions are those of the DOOM table. DOOM: everything on 24 December 2026. The five wallpapers: Wallarium on 24 December,
+the others on the 23rd. The card drew about 2.4 W less at idle on the second day, so compare those watts with care.
+[All results and the method](docs/user/benchmarks.md)</sub>
 
 ## The colours of your wallpaper, in DankMaterialShell
 
@@ -164,8 +199,8 @@ Tried it on something else? [Tell us how it went](https://github.com/wallarium/w
 
 - **Some scenes do not play.** 3D models, layers tilted in 3D and some particle effects are missing. The window marks such scenes and says why.
   [What is supported](docs/user/features.md)
-- **Web wallpapers have no internet,** so weather and news stay empty. They play WebM, MP3 and some MP4 files; most MP4 files need H.264 or AAC, which the
-  browser does not have. Video wallpapers are not affected. Pages with heavy 3D graphics run below 60 frames a second, and a page forgets
+- **Web wallpapers have no internet,** so weather and news stay empty. They play WebM, MP3, and MP4 with VP9 or AV1; most MP4 files use H.264 or AAC, which
+  the browser does not have. Video wallpapers are not affected. Pages with heavy 3D graphics run below 60 frames a second, and a page forgets
   what it saved when you change the wallpaper or log out. [All limits](docs/user/features.md#web-wallpapers)
 - **The mouse does not reach the wallpaper** on GNOME with desktop icons shown, and on Plasma with icons above the wallpaper.
 - **The service rarely crashes on shutdown or resume.** We are still looking for the cause. It starts again by itself.

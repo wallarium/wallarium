@@ -220,7 +220,7 @@ Your panel has to show tray icons:
 - **GNOME:** switch on the extension “AppIndicator and KStatusNotifierItem Support”.
 - **The panel starts later than the tray icon:** start it with `wallarium-tray --wait-for-host 30`.
 
-You can do without it: the Wallarium window is in the application menu.
+Without such a panel `wallarium-tray` exits with code 3; that is not a crash. You can do without the icon: the Wallarium window is in the application menu.
 
 ### The old background flashes on Hyprland
 
