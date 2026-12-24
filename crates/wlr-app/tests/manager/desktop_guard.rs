@@ -236,8 +236,33 @@ mod in_the_service {
             .take_desktop()
     }
 
+    /// The first buffer can be the one that brings the display server down:
+    /// nobody confirms a picture then.
     #[test]
-    fn a_desktop_without_a_picture_is_not_judged() {
+    fn a_crash_before_the_first_picture_counts() {
+        let started = || {
+            let mut fixture = service(DesktopGuard::default());
+            fixture.server.desktop_is_tried();
+            assert!(matches!(keeper(&mut fixture).trial, Trial::Launched(_)));
+            fixture
+        };
+        let mut fixture = started();
+        assert!(keeper(&mut fixture).judge(|| DesktopEnd::Crashed));
+        assert_eq!(keeper(&mut fixture).guard.score, CRASHED);
+
+        // The display server is there again before the loop has seen a picture.
+        let mut fixture = started();
+        keeper(&mut fixture).lost = true;
+        fixture.server.observe_the_desktop(Instant::now());
+        assert_eq!(saved(&mut fixture).score, CRASHED);
+
+        let mut fixture = started();
+        assert!(keeper(&mut fixture).judge(|| DesktopEnd::Whole));
+        assert_eq!(saved(&mut fixture).score, 0);
+    }
+
+    #[test]
+    fn an_unexplained_end_without_a_picture_says_nothing() {
         let mut fixture = service(DesktopGuard::default());
         fixture.server.desktop_is_tried();
         fixture.server.judge_the_desktop(None, Instant::now());

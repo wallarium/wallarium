@@ -5,7 +5,7 @@
 //! cause may as well be a video driver. So the desktop has one trial. A launch
 //! opens it, and a minute from the first picture on any monitor closes it. A
 //! desktop that ends during the trial adds to the score by how sure its crash
-//! is; one that showed no wallpaper says nothing. From
+//! is. From
 //! [`LIMIT`] on the wallpapers are held: none starts without a command of a
 //! person, and a monitor is let go by the minute its wallpaper then lasts, not
 //! by the command.
@@ -115,7 +115,7 @@ impl DesktopGuard {
         true
     }
 
-    /// Nothing was shown on the desktop: its end says nothing about wallpapers.
+    /// Nothing was shown and nothing is known of a crash.
     pub(crate) fn drop_trial(&mut self) -> bool {
         self.trial.take().is_some()
     }
@@ -231,19 +231,23 @@ impl DesktopKeeper {
         }
     }
 
-    /// The trial is over by the end of the desktop. Without a wallpaper on it
-    /// there is nothing to judge.
+    /// The trial is over by the end of the desktop. A crash counts whether or
+    /// not a picture was confirmed: the first buffer may have caused it, and
+    /// then nobody confirms it. An end that nothing explains counts only after
+    /// a picture.
     fn judge(&mut self, end: impl FnOnce() -> DesktopEnd) -> bool {
         let shown = matches!(self.trial, Trial::Shows(_)) || self.inherited;
         self.inherited = false;
-        match std::mem::replace(&mut self.trial, Trial::Over) {
-            Trial::Over => false,
-            _ if shown => {
-                let end = end();
-                eprintln!("manager: the desktop ended within a minute of wallpapers: {end:?}");
-                self.guard.ended(end)
-            }
-            _ => self.guard.drop_trial(),
+        if std::mem::replace(&mut self.trial, Trial::Over) == Trial::Over {
+            return false;
+        }
+        let end = end();
+        eprintln!(
+            "manager: the desktop ended within a minute of the start of wallpapers: {end:?}, shown: {shown}"
+        );
+        match end {
+            DesktopEnd::Unknown if !shown => self.guard.drop_trial(),
+            end => self.guard.ended(end),
         }
     }
 }
