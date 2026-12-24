@@ -685,9 +685,14 @@ fn a_rollback_restores_the_intent_when_the_previous_process_died() {
         .clone()
         .expect("the previous assignment was shown");
     let server = &mut fixture.server;
-    // The previous process died: its restart is due after the backoff.
+    // The previous process died before the change: its restart is due after
+    // the backoff.
+    server.desired.insert("CPU-1".into(), previous.clone());
     server.test_failed("CPU-1", Instant::now());
     assert!(server.test_restarts("CPU-1"));
+    server.desired.insert("CPU-1".into(), next.clone());
+    let chosen = crate::manager_runtime::topology_refusals::refusal_key(&next);
+    server.attempts_of("CPU-1").unwrap().choose(chosen);
     let _ = server.poll();
     if let Some(candidate) = server.candidates.get_mut("CPU-1") {
         candidate.clean = Some(true);
@@ -1145,7 +1150,7 @@ fn a_waiting_launch_without_the_capability_ends_failed() {
     let accepted = server.revision;
     server.events = Default::default();
     server
-        .poll_owned_recovery()
+        .poll_owned_recovery_at(Instant::now() + 2 * crate::restart_policy::RETRY_DELAY)
         .expect("no capability is no manager error");
     assert_eq!(
         terminals(server),

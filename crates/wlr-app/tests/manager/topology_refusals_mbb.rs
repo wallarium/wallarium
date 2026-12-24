@@ -737,6 +737,7 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         .base
         .cpu_worker(&format!("@shared:{next_id}"));
     seam::hand_in_group_root(root, scopes);
+    seam::record_separate_starts();
     fs::write(&scope_events, b"populated 0\n").unwrap();
     fixture.poll_until("the old scope was released", |server| {
         !server.recovery.has_generation(running)
@@ -754,6 +755,13 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         assert_eq!(group.specification.members.len(), names.len());
         return;
     }
+    // The plan goes around the blocked B: A gets a process of its own.
+    assert_eq!(server.desired_group_of("A"), None);
+    let starts = seam::separate_starts();
+    assert_eq!(
+        starts.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        ["A"]
+    );
     let root = server.directory.clone();
     server.recovery.test_capability(&root);
     let reply = run_accepted(server, Request::Recover { outputs: None }).unwrap();
@@ -767,12 +775,12 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         ),
         "{reply:?}"
     );
-    server.poll().unwrap();
-    let group = &server.groups[next_id];
-    assert_ne!(group.worker.ticket.request, running);
-    assert_eq!(group.specification.members.len(), names.len());
-    for member in &group.specification.members {
-        assert_eq!(member.project, project);
+    // `recover` brings B back into it.
+    let planned = server.desired_edit();
+    assert_eq!(planned.group_of("A").unwrap().members, names);
+    for name in names {
+        assert_eq!(server.desired[name].project, project);
+        assert!(server.launch_owed_for(name));
     }
     assert_eq!(transaction_outcomes(server, revision), expected);
 }

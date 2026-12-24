@@ -3263,6 +3263,10 @@ fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
             "five failures in a row; run recover",
         )
         .unwrap();
+    let d = fixture.base.scene_assignment("D");
+    let server = &mut fixture.base.server;
+    server.desired.insert("D".into(), d);
+    server.enabled.insert("D".into());
     server.test_failed("D", Instant::now());
     assert!(server.test_restarts("D"));
     server.last_error = Some(Problem::new(ProblemCode::RestoreFailed, "C did not start"));
@@ -3707,11 +3711,6 @@ fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
             .all(|member| member.stage == WireStage::Failed)
     );
     assert!(!server.test_restart_due(RESTART_KEY, proved + Duration::from_millis(999)));
-    assert!(server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(1)));
-    // An unqualified manager never launches a group.
-    server
-        .test_restart(proved + Duration::from_secs(1))
-        .unwrap();
     assert!(server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(1)));
 
     // The restart (consume + a fresh generation) runs, then crashes again.
@@ -4579,11 +4578,14 @@ fn shared_restart_blocked_after_its_deadline_does_not_spin() {
     assert!(idle <= 1, "blocked retry woke the loop {idle} times");
     running.finish(&mut fixture.base);
     let server = &fixture.base.server;
-    assert!(
-        server.test_restart_due(RESTART_KEY, Instant::now()),
-        "still due, only blocked"
-    );
     assert!(server.groups.is_empty(), "no restart without capability");
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
+    assert_eq!(
+        process_restart(&status, "A").unwrap().state,
+        wlr_control::protocol::RestartState::Blocked,
+        "it says so instead of promising a restart"
+    );
+    assert!(!server.test_restart_due(RESTART_KEY, Instant::now()));
 }
 
 /// (b) A restarted group that runs `STABLE_RUN` resets its failures in a

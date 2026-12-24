@@ -4320,7 +4320,7 @@ fn scope_history_keeps_quarantine_observation_after_clean_exit() {
     server.poll_workers().unwrap();
     assert!(server.quarantine.is_empty());
     assert!(!server.runtime_active());
-    assert_saved_retirement_observation(server, "owned worker failed during retirement");
+    assert_saved_retirement_observation(server, "quarantined worker failed during retirement");
     let receipt = retirement_receipt(server, "A");
     assert_eq!(receipt["kind"], "scope-extinct");
     assert_eq!(receipt["clean_receipt"], true);
@@ -9490,7 +9490,7 @@ fn destructive_candidate_failure_with_confirmed_cleanup_retries_once_and_becomes
     assert!(!server.test_restart_due(OUTPUT, due));
     server.test_extinguish(OUTPUT, request, now).unwrap();
     assert!(
-        server.test_restart_due(OUTPUT, due),
+        server.launch_owed_for(OUTPUT),
         "confirmed destructive failure should allow one automatic retry"
     );
     let status = server.wire_status(&mut Default::default());
@@ -9751,7 +9751,7 @@ fn second_destructive_failure_after_automatic_retry_requires_recovery() {
         } else {
             let due = now + Duration::from_secs(1);
             assert!(
-                server.test_restart_due(OUTPUT, due),
+                server.launch_owed_for(OUTPUT),
                 "confirmed destructive failure should allow one automatic retry"
             );
             assert!(server.test_take_restart(OUTPUT, due));

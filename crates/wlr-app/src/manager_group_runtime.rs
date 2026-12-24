@@ -1,5 +1,5 @@
 //! One Shared process's source owner and addressed native members.
-use super::attempt::StopKind;
+use super::attempt::{AttemptNumber, StopKind};
 use super::doubt::Doubt;
 use super::*;
 #[cfg(test)]
@@ -2726,15 +2726,6 @@ fn released_to_independent(
     member_detached(member) && (active.contains_key(name) || candidates.contains_key(name))
 }
 
-impl GroupWorker {
-    /// The member on `name` is off its output.
-    pub(super) fn gave_up(&self, name: &str) -> bool {
-        self.members
-            .iter()
-            .any(|member| member.expected.address.output == name && member_detached(member))
-    }
-}
-
 fn member_detached(member: &GroupMember) -> bool {
     matches!(
         member.stage,
@@ -3357,7 +3348,7 @@ impl Server {
                     .entry(group.specification.id.clone())
                     .or_default()
                     .other_failure = true;
-                self.recovery.failed_active(&group.worker);
+                self.group_failed(group);
             }
             let outputs = self.generation_outputs(group);
             if !crashed_now || self.recovery.shutdown_started() {
@@ -3389,14 +3380,14 @@ impl Server {
             if separated {
                 // Its outputs run separately (decision `shared/refusal-cache`).
                 // The failed Shared generation itself is never restarted.
-                self.recovery.failed_active(&group.worker);
+                self.group_failed(group);
             } else if was_active || (audio.is_some() && group.took_over()) {
-                self.recovery.failed_active(&group.worker);
+                self.group_failed(group);
             } else if outputs.is_empty() {
                 // Superseded before its first frame: it retires like a
                 // crashed one and the owed launch starts what is saved.
                 rolled_back = true;
-                self.recovery.failed_active(&group.worker);
+                self.group_failed(group);
             } else if let Some(refusal) = group.terminal.refused.clone() {
                 // Content unfit for a Shared process: not a failure of the
                 // assignment. The generation retires like a crashed one, the
@@ -3430,7 +3421,7 @@ impl Server {
                         // a crashed one, then the owed launch starts the previous
                         // assignment. Nothing needs `recover`.
                         rolled_back = true;
-                        self.recovery.failed_active(&group.worker);
+                        self.group_failed(group);
                     }
                     Ok(false) => {
                         // Failed before its first frame (as an independent
@@ -4173,6 +4164,20 @@ impl Server {
                 attempts.try_silent(now);
             }
         }
+    }
+    /// The process of `group` ended by itself. That is a failure of what it
+    /// showed, not of the outputs it was taken off before.
+    fn group_failed(&mut self, group: &GroupWorker) {
+        #[cfg(test)]
+        self.test_bind_tries();
+        let request = group.worker.ticket.request;
+        for member in &group.members {
+            if member.stop_requested || member_detached(member) {
+                let name = &member.expected.address.output;
+                self.recovery.adopt_try(request, name, AttemptNumber::NONE);
+            }
+        }
+        self.recovery.failed_active(&group.worker);
     }
     /// The outputs planned into group `id`.
     pub(super) fn desired_outputs_of(&self, id: &str) -> Vec<String> {

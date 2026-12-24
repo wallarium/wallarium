@@ -63,6 +63,11 @@ pub(super) struct Attempt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AttemptNumber(u64);
 
+impl AttemptNumber {
+    /// Of a process that was taken off the output: no try starts with it.
+    pub(super) const NONE: Self = Self(0);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Progress {
     /// No process was started for it.
@@ -822,7 +827,7 @@ impl Server {
                 "failed"
             };
             format!(
-                "automatic restart stopped: the wallpaper process {what} again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
+                "automatic restart stopped: the wallpaper process {what} {failures} times in a row ({window} within an hour); run `manager recover` to start it again"
             )
         };
         let (failures, window) = attempts.failures();
@@ -874,17 +879,8 @@ impl Server {
             .map_or(Some(AttemptNumber(1)), |attempts| Some(attempts.number()));
         self.recovery.failing().any(|request| {
             let number = self.try_of(request, name);
-            number.is_some() && number == wanted && !self.left_output(request, name)
+            number.is_some() && number == wanted
         })
-    }
-
-    /// The Shared process `request` gave `name` up before it ended.
-    fn left_output(&self, request: u64, name: &str) -> bool {
-        self.groups
-            .values()
-            .chain(self.group_candidates.values())
-            .filter(|group| group.worker.ticket.request == request)
-            .any(|group| group.gave_up(name))
     }
 
     /// The try of `name` that process `request` runs for.
@@ -984,10 +980,11 @@ impl Server {
     /// The wallpaper of `name` failed before its first frame and nothing is left
     /// to go back to: a restart would repeat it.
     pub(super) fn refuse_launches(&mut self, name: &str, kind: StopKind, failure: Problem) {
-        let stop = Problem {
-            code: ProblemCode::RestartBlocked,
-            ..failure.clone()
-        };
+        let reason = failure.message.as_deref().unwrap_or("no reason given");
+        let stop = crate::manager::problem(
+            ProblemCode::RestartBlocked,
+            &format!("not started again: {reason}; run `manager recover` to try once more"),
+        );
         if let Some(attempts) = self.attempts_of(name) {
             attempts.halt(kind, stop);
         }
@@ -1122,7 +1119,11 @@ impl Server {
             State::Stopped(stop) if stop.problem.code == ProblemCode::RestartExhausted => {
                 (RestartState::Exhausted, None, last_failure())
             }
-            State::Stopped(stop) => (RestartState::Blocked, None, Some(stop.problem.clone())),
+            State::Stopped(stop) => (
+                RestartState::Blocked,
+                None,
+                last_failure().or_else(|| Some(stop.problem.clone())),
+            ),
             State::Ready | State::Paused { .. } if doubt.is_some() => {
                 (RestartState::Blocked, None, doubt)
             }

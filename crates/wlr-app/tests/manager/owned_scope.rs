@@ -495,7 +495,9 @@ fn a_restart_is_owed_once_at_the_end_of_its_pause_and_waits_for_the_output() {
     let confirmed = fixture.assignment("A");
     fixture.install(vec![confirmed]);
     let (worker, _peer) = fixture.cpu_worker("A");
+    let root = fixture.root.clone();
     let server = &mut fixture.server;
+    server.recovery.test_capability(&root);
     server.enabled.insert("A".into());
     let launch = Launch::Output("A".into());
     let now = Instant::now();
@@ -517,8 +519,12 @@ fn a_restart_is_owed_once_at_the_end_of_its_pause_and_waits_for_the_output() {
     );
     server.test_restart(now + Duration::from_secs(60)).unwrap();
     assert!(
-        !server.launches().contains(&launch),
-        "one failure, one restart"
+        server.launches().contains(&launch),
+        "it is owed as long as nothing shows"
+    );
+    assert!(
+        !server.candidates.contains_key("A"),
+        "one failure, no process yet"
     );
 
     server.quarantine[0].owned.force_stop_for_test();
@@ -2412,7 +2418,7 @@ fn the_proven_end_of_an_answered_process_does_not_stop_the_next_wallpaper() {
         server.poll_owned_recovery().unwrap();
         server.poll_owned_recovery().unwrap();
         assert!(!server.recovery.has_generation(ticket.request));
-        assert_eq!(server.output_requires_recovery("A"), !answered);
+        assert!(!server.output_requires_recovery("A"), "its end is proven");
         if answered {
             assert_eq!(server.launch_stop("A").cloned(), None);
         }

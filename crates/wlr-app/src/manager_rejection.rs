@@ -1335,8 +1335,6 @@ impl Server {
         code: protocol::RejectedCode,
         reason: &str,
     ) -> Result<bool> {
-        #[cfg(test)]
-        self.test_bind_tries();
         let outputs = self.subject_outputs(subject);
         self.reject_outputs(&outputs, code, reason)
     }
@@ -1358,6 +1356,8 @@ impl Server {
         code: protocol::RejectedCode,
         reason: &str,
     ) -> Result<bool> {
+        #[cfg(test)]
+        self.test_bind_tries();
         let current = self.desired_edit();
         let mut restore: Vec<(String, Fallback)> = Vec::new();
         for name in outputs {
