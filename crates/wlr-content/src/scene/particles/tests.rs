@@ -595,7 +595,7 @@ fn eventdeath_fireworks_own_properties_finite_bursts_graph_bounds_and_refusals()
         assert_eq!(child.emission_burst, Some(count));
         assert_eq!(child.max_count, count.max(4));
         assert_eq!(child.lifetime, [0.5; 2]);
-        assert_eq!(child.speed, 1.);
+        assert_eq!(child.speed, 2.);
         assert_eq!(child.alpha_multiplier, 1.);
         assert_eq!(child.color_multiplier, [1.; 3]);
         assert_eq!(child.rate, 0.);
@@ -674,6 +674,55 @@ fn eventdeath_fireworks_own_properties_finite_bursts_graph_bounds_and_refusals()
         ),
         "weighted runtime graph budget is checked, no silent slot truncation"
     );
+}
+
+/// Sparks of sparks: the speed of the layer is one factor at every depth, and the
+/// other layer settings stay with the layer's own particles.
+#[test]
+fn the_layer_speed_reaches_event_children_of_every_depth_once() {
+    let fixture = fixture::Fixture::new();
+    let mut root = fixture::node();
+    root["children"] = json!([{"name":"particles/hit.json","type":"eventdeath"}]);
+    fixture.node("root", &root);
+    for (name, children) in [
+        (
+            "hit",
+            json!([{"name":"particles/spark.json","type":"eventdeath"}]),
+        ),
+        ("spark", json!([])),
+    ] {
+        let mut child = fixture::node();
+        child["starttime"] = json!(0);
+        child["emitter"] = json!([{"name":"sphererandom","rate":0,"instantaneous":1}]);
+        child["children"] = children;
+        fixture.node(name, &child);
+    }
+    let load = |modifiers| {
+        fixture.scene(json!([{"particle":"particles/root.json","instanceoverride":modifiers}]));
+        crate::load_scene(&fixture.0, None)
+            .unwrap()
+            .particles
+            .remove(0)
+    };
+    let plain = load(json!({}));
+    let slow = load(json!({"speed":0.3,"rate":0.5,"count":2,"lifetime":2,"size":3,"alpha":0.5}));
+    assert_eq!((plain.speed, slow.speed), (1., 0.3));
+    let (mut plain, mut slow) = (&plain, &slow);
+    for depth in 1..=2 {
+        plain = &plain.event_children[0].systems[0];
+        slow = &slow.event_children[0].systems[0];
+        assert_eq!((plain.speed, slow.speed), (1., 0.3), "depth {depth}");
+        let rest = |child: &ParticleSystem| {
+            (
+                child.lifetime,
+                (child.playback_rate, child.emission_burst),
+                (child.size, child.size_multiplier),
+                (child.alpha_multiplier, child.color_multiplier),
+                (child.velocity_min, child.velocity_max, child.gravity),
+            )
+        };
+        assert_eq!(rest(slow), rest(plain), "depth {depth}");
+    }
 }
 
 #[test]

@@ -5299,9 +5299,11 @@ mod tests {
         );
         let done = LinkEvent::Done {
             ticket: remove,
-            kind: "remove-assignment",
-            result: Ok(Reply::Accepted {
+            kind: "change",
+            result: Ok(Reply::Changed {
                 revision: 2,
+                outputs: Vec::new(),
+                without_effect: Vec::new(),
                 status: status(2),
             }),
         };

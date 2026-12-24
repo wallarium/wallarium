@@ -12,8 +12,11 @@ empty value is not the same as unset for libwayland and D-Bus): no other composi
 no desktop identity (XDG_CURRENT_DESKTOP, KDE_SESSION_VERSION) and no session bus address, so
 the probe's manager picks no layout source of the live desktop. Its
 `install.json` names this unit, the launcher, the engine and the workers. The
-installed service, its Store, its intent and the user's compositor are never
+installed service, its Store, its settings and the user's compositor are never
 touched; the probe stops only its own unit and its own KWin.
+
+The settings file of the unit is `config.toml` in its private XDG_CONFIG_HOME
+(`Unit.settings`). A probe asks for wallpapers with `manager change`.
 
 The status readers take the control protocol v1 wire status: stages by
 output, the display process of an output, its recovery fault and, from the
@@ -84,11 +87,9 @@ def render_launcher(engine, unit):
     return package_engine.render_launcher(LAUNCHER_TEMPLATE.read_bytes(), str(engine), unit).decode()
 
 
-def desired(project, outputs, fps=30):
-    """A desired-state document of the current version: `project` on every output."""
-    return {"version": package_engine.wlr_control_desired(),
-            "assignments": [{"output": output, "project": str(project), "fps": fps}
-                            for output in outputs]}
+def showing(project, outputs, fps=30):
+    """The change that shows `project` on every one of `outputs`."""
+    return {"monitors": [{"outputs": list(outputs), "set": {"wallpaper": str(project), "fps": fps}}]}
 
 
 def systemd_run_args(unit, launcher, environment, properties):
@@ -131,6 +132,12 @@ def process(status, name):
     """The display process of output `name` (`kind`, `id`, `peers`, `restart`), or None."""
     row = output(status, name)
     return row.get("process") if row else None
+
+
+def knows(status, change):
+    """Whether the manager has seen every monitor `change` names: it refuses the others."""
+    named = {name for entry in change.get("monitors", []) for name in entry["outputs"]}
+    return named <= stages(status).keys()
 
 
 def recovery_message(status, name):
@@ -209,6 +216,7 @@ class Unit:
             install.write_bytes(package.install_record(
                 self.name, self.launcher, self.engine, self.workers, self.cef_runtime))
             self.state = Path(self.xdg["XDG_RUNTIME_DIR"]) / "wallarium/store"
+            self.settings = Path(self.xdg["XDG_CONFIG_HOME"]) / "wallarium/config.toml"
             self.environment = unit_environment(self.home, self.xdg, self.socket)
             self.client_env = {key: value for key, value in os.environ.items()
                                if key not in headless_kwin.LIVE_ENDPOINTS
@@ -262,8 +270,10 @@ class Unit:
         result = self.cli("status")
         return json.loads(result.stdout) if result.returncode == 0 else None
 
-    def apply(self, document):
-        config = self.temp / "desired.json"
-        config.write_text(json.dumps(document))
-        result = self.cli("apply", "--config", config)
-        require(result.returncode == 0, f"apply failed: {result.stderr.strip()}")
+    def change(self, change):
+        """Ask for `change` once the manager has seen its monitors."""
+        wait(lambda: knows(self.status(), change), 30, "the monitors of the change")
+        config = self.temp / "change.json"
+        config.write_text(json.dumps(change))
+        result = self.cli("change", "--config", config)
+        require(result.returncode == 0, f"change failed: {result.stderr.strip()}")

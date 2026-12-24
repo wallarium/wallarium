@@ -1450,7 +1450,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn queued_assignment_is_refused_after_the_subscription_generation_changes() {
+    fn queued_change_is_refused_after_the_subscription_generation_changes() {
         let dir = TempDir::new();
         let socket = dir.path().join("manager.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -1483,11 +1483,7 @@ mod tests {
         let generation = next_subscription(&events);
         let pause = link.send(Request::Pause { outputs: None });
         blocked.recv_timeout(WAIT).unwrap();
-        let apply = link.send_in_generation(
-            Request::set_assignment(wlr_control::protocol::Assignment::new("DP-1", "/w/new"))
-                .unwrap(),
-            generation,
-        );
+        let apply = link.send_in_generation(Request::Change(Default::default()), generation);
 
         std::fs::remove_file(&socket).unwrap();
         let replacement = UnixListener::bind(&socket).unwrap();
@@ -1503,7 +1499,7 @@ mod tests {
             command_result(&events, pause, "pause"),
             Ok(Reply::Status(_))
         ));
-        let failure = command_result(&events, apply, "set-assignment").unwrap_err();
+        let failure = command_result(&events, apply, "change").unwrap_err();
         assert_eq!(failure.kind, FailureKind::Unavailable);
         assert_eq!(failure.message, connection_closed().message);
         let (replacement, subscriber) = second_manager.join().unwrap();

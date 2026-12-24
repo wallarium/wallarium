@@ -210,7 +210,6 @@ struct Stimulus {
     frames: u64,
     total: u64,
     phases: Vec<[bool; 2]>,
-    scene_legacy_grid: bool,
 }
 impl Stimulus {
     fn new(sink: &str, phases: Vec<[bool; 2]>) -> Result<Self> {
@@ -224,13 +223,7 @@ impl Stimulus {
             frames: 0,
             total,
             phases,
-            scene_legacy_grid: false,
         })
-    }
-    fn scene_legacy(sink: &str, phases: Vec<[bool; 2]>) -> Result<Self> {
-        let mut producer = Self::new(sink, phases)?;
-        producer.scene_legacy_grid = true;
-        Ok(producer)
     }
     fn feed(&mut self) -> Result<()> {
         for _ in 0..32 {
@@ -241,16 +234,7 @@ impl Stimulus {
             for (frame, channels) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let n = self.frames + frame as u64;
                 let phase = self.phases[(n / 72_000) as usize];
-                // Only Scene spectrum consumers use ordinary dual tones on its legacy-selected bins.
-                // Playback remains48k; the server converts this Scene stream to44.1k.
-                let tone = if self.scene_legacy_grid {
-                    let time = n as f64 / 48000.;
-                    (0.1 * (std::f64::consts::TAU * (44100. * 6. / 1024.) * time).sin()
-                        + 0.1 * (std::f64::consts::TAU * (44100. * 14. / 1024.) * time).sin())
-                        as f32
-                } else {
-                    (std::f64::consts::TAU * 35.15625 * n as f64 / 48000.).sin() as f32
-                };
+                let tone = (std::f64::consts::TAU * 35.15625 * n as f64 / 48000.).sin() as f32;
                 channels[0] = if phase[0] { tone } else { 0. };
                 channels[1] = if phase[1] { tone } else { 0. };
             }
@@ -525,7 +509,7 @@ fn actual_rick_authored_pulse_responds_to_real_monitor_stereo_and_returns_to_sil
             [true, false],
             [false, false],
         ];
-        let mut producer = Stimulus::scene_legacy(&sink, phases.clone())?;
+        let mut producer = Stimulus::new(&sink, phases.clone())?;
         let proof = (|| -> Result<()> {
             let start = Instant::now();
             let mut checked = 0;
@@ -873,7 +857,7 @@ fn muted_scene_retains_external_monitor_reactivity(
         );
         renderer.set_audio_spectrum(&wlr_content::AudioSpectrum::SILENT)?;
         let baseline = renderer.capture(&gpu, [64, 32], Duration::ZERO, 0)?;
-        let mut producer = Stimulus::scene_legacy(sink, vec![[true, false], [false, false]])?;
+        let mut producer = Stimulus::new(sink, vec![[true, false], [false, false]])?;
         let proof = (|| -> Result<()> {
             let started = Instant::now();
             let mut reacted = false;

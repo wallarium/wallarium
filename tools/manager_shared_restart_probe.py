@@ -4,7 +4,7 @@
 Runs this build's manager as the probe unit of `manager_unit` (release launcher
 grammar, Delegate=yes/DelegateSubgroup=manager, private HOME, XDG and runtime
 directory, a headless KWin with two outputs). The installed service, its Store,
-its intent and the user's compositor are never touched.
+its settings and the user's compositor are never touched.
 
 The group root is crashed with SIGKILL by its exact PID, read from this probe's
 own manager and checked to sit in this probe's unit cgroup. Checks:
@@ -25,9 +25,9 @@ not its root); after the final stop no helper and no `web-*` scope is left
 (decision `shared/web-groups`). The roots of Web processes are not in a
 scope of their own, so two roots may share one cgroup (the manager's).
 
-With --independent (`manager.shared_processes` off) the two outputs show in
-separate processes and the wallpaper is also assigned to a monitor that is not
-there. One process is crashed: it comes back by itself after its backoff, the
+With --independent (`share_identical` off) the two outputs show in separate
+processes and the wallpaper is also chosen for a third monitor, which was
+unplugged before. One process is crashed: it comes back by itself after its backoff, the
 process of the other output and the waiting assignment stay as they were, and
 stop leaves no process. With --web each output has its own browser in its own
 `web-*` scope, before and after the crash, and the waiting one has none.
@@ -41,6 +41,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import headless_kwin  # noqa: E402
 import manager_unit  # noqa: E402
 from manager_unit import (process, recovery_message, require, root_pid, stages, wait,  # noqa: E402
                           worker_pid)
@@ -48,7 +49,7 @@ from cef_ab import argv_of  # noqa: E402
 from cef_roles import role  # noqa: E402
 
 OUTPUTS = ["Virtual-0", "Virtual-1"]
-ABSENT = "Unplugged-0"
+ABSENT = "Virtual-2"
 WEB_PROJECT = manager_unit.ROOT / "fixtures/web/cadence/static"
 CEF_HELPER = "wlr-cef-helper"
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -78,12 +79,12 @@ def separate_active(status):
             and None not in [worker_pid(status, name) for name in OUTPUTS])
 
 
-def document(project, *, web=False, independent=False):
-    """The desired state of a run."""
-    result = manager_unit.desired(project, [*OUTPUTS, ABSENT] if independent else OUTPUTS)
-    if web or independent:
-        result["manager"] = {"shared_processes": not independent}
-    return result
+def wanted(project, *, independent=False):
+    """The change a run begins with."""
+    if not independent:
+        return manager_unit.showing(project, OUTPUTS)
+    return (manager_unit.showing(project, [*OUTPUTS, ABSENT])
+            | {"performance": {"share_identical": False}})
 
 
 def unit_cgroups(unit):
@@ -230,7 +231,8 @@ def main():
     else:
         extra = {}
 
-    with manager_unit.Unit(options, f"wlr-shared-restart-probe-{os.getpid()}", **extra) as unit:
+    with manager_unit.Unit(options, f"wlr-shared-restart-probe-{os.getpid()}",
+                           outputs=3 if options.independent else 2, **extra) as unit:
         def step(name, **facts):
             unit.record("steps", {"step": name} | facts)
 
@@ -251,8 +253,13 @@ def main():
 
         try:
             unit.start()
-            wait(unit.status, 30, "manager status")
-            unit.apply(document(options.project, web=options.web, independent=options.independent))
+            if options.independent:
+                # The manager takes a change only for a monitor it has seen.
+                wait(lambda: ABSENT in stages(unit.status()), 30, f"{ABSENT} seen")
+                headless_kwin.kscreen(unit.socket, unit.xdg, f"output.{ABSENT}.disable")
+                wait(lambda: not manager_unit.output(unit.status(), ABSENT)["connected"], 30,
+                     f"{ABSENT} unplugged")
+            unit.change(wanted(options.project, independent=options.independent))
             if options.independent:
                 probe_separate(unit, options, step)
                 print(json.dumps({"ok": True, "unit": unit.name}))

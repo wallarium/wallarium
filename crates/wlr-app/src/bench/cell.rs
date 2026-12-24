@@ -311,7 +311,7 @@ struct Hotplug {
 /// Refuses a source that gives no sound: the wallpaper would run on with a zero
 /// spectrum, and the cell would measure silence under the source's name.
 fn ensure_captured(source: &str) -> Result<()> {
-    let mut capture = wlr_audio::SceneMonitorCapture::new(crate::audio::monitor_target(source))?;
+    let mut capture = wlr_audio::MonitorCapture::new(crate::audio::monitor_target(source))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let captured = loop {
         if capture.snapshot(Instant::now()).state == wlr_audio::SpectrumState::Fresh {

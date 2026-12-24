@@ -7,20 +7,20 @@ use std::collections::BTreeMap;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use wlr_control::protocol::{
-    AnalysisState, AnalysisUnavailableCode, Applied, AppliedNote, ApplyMode, Assignment,
-    AudioMuteReason, AudioState, AudioStatus, Capability, ClientFrame, ClientHello, ComboOption,
-    ComboValue, DESIRED_VERSION, Dependency, DesiredConfig, DesktopMode, ErrorBody, ErrorCode,
-    Event, Execution, Fit, FitSupport, FpsMode, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
-    MAX_OUTPUTS, ManagerAudio, ManagerPower, ManagerSettings, Offer, OutputAssignments, OutputInfo,
-    OutputPower, OutputSet, OutputStatus, PROTOCOL_VERSION, PageProblem, PageProblemCode,
-    PageStatus, PauseState, PhysicalSize, PlaybackRate, PlaybackRateSupport, PowerEffect,
-    PowerMode, PowerPolicy, PowerState, PresentationMode, Problem, ProblemCode, ProcessId,
-    ProcessKind, ProcessRestart, ProcessStatus, ProjectKind, PropertyKind, PropertyOutcome,
-    PropertySchema, PropertyValue, ProtocolRange, RecentWallpapers, RejectedCode, RejectionCode,
-    Reply, Request, RestartState, SeparateReason, ServerFrame, ServerHello, SharedSupport,
-    SoundStatus, Stage, Support, Target, TransactionPhase, Transform, ValueSource, Verdict,
-    VideoColor, WallpaperAudio, WallpaperAudioApplied, WallpaperCapabilities, WallpaperSettings,
-    WallpaperStatus, WebRendererPolicy, WebSettings, parse_assignment,
+    AnalysisState, AnalysisUnavailableCode, Applied, AppliedNote, Assignment, AudioMuteReason,
+    AudioState, AudioStatus, Capability, ClientFrame, ClientHello, ComboOption, ComboValue,
+    Dependency, DesktopMode, ErrorBody, ErrorCode, Event, Execution, Fit, FitSupport, FpsMode,
+    IdlePolicy, Inspect, LiveOutcome, LogicalGeometry, ManagerAudio, ManagerPower, ManagerSettings,
+    MonitorsChange, Offer, OutputInfo, OutputPower, OutputSet, OutputStatus, PROTOCOL_VERSION,
+    PageProblem, PageProblemCode, PageStatus, PauseState, PhysicalSize, PlaybackRate,
+    PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState, PresentationMode,
+    Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, ProjectKind,
+    PropertyKind, PropertyOutcome, PropertySchema, PropertyValue, ProtocolRange, RecentWallpapers,
+    RejectedCode, RejectionCode, Reply, Request, RestartState, SeparateReason, ServerFrame,
+    ServerHello, SettingsChange, SharedSupport, SoundStatus, Stage, Support, Target,
+    TransactionPhase, Transform, ValueSource, Verdict, VideoColor, WallpaperAudio,
+    WallpaperCapabilities, WallpaperChange, WallpaperStatus, WebRendererPolicy, WebSettings,
+    WithoutEffect, parse_assignment,
 };
 
 /// Serializes, checks the exact JSON, and decodes back to an equal value.
@@ -319,13 +319,12 @@ fn video_color_defaults_to_gpu_and_only_cpu_is_written() {
 }
 
 #[test]
-fn version_3_carries_preset_and_typed_properties() {
-    let v3 = json!({"version":DESIRED_VERSION,"assignments":[{"output":"A","project":"/p","preset":"/presets/night",
+fn an_assignment_carries_its_preset_and_typed_properties() {
+    let wire = json!({"output":"A","project":"/p","preset":"/presets/night",
         "properties":{"clock":{"type":"bool","value":true},"speed":{"type":"number","value":2.5},
             "tint":{"type":"color","value":[1.0,0.5,0.0]},"mode":{"type":"combo","value":"fast"},
-            "level":{"type":"combo","value":2.0},"bg":{"type":"scenetexture","value":"t.png"}}}]});
-    let config: DesiredConfig = serde_json::from_value(v3.clone()).unwrap();
-    let assignment = &config.assignments()[0];
+            "level":{"type":"combo","value":2.0},"bg":{"type":"scenetexture","value":"t.png"}}});
+    let assignment: Assignment = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(
         assignment.preset.as_deref(),
         Some(std::path::Path::new("/presets/night"))
@@ -337,70 +336,40 @@ fn version_3_carries_preset_and_typed_properties() {
     assert_ne!(
         assignment.properties["level"],
         PropertyValue::Combo(ComboValue::Text("2".into())),
-        "1 and \"1\" are distinct options"
+        "2 and \"2\" are distinct options"
     );
-    let mut current = v3.clone();
-    current["version"] = json!(DESIRED_VERSION);
     assert_eq!(
-        serde_json::to_value(&config).unwrap(),
-        current,
+        serde_json::to_value(&assignment).unwrap(),
+        wire,
         "written as read"
     );
-    // Another version is refused.
-    refused::<DesiredConfig>(
-        json!({"version":1,"assignments":[{"output":"A","project":"/p","preset":"/x"}]}),
-    );
-    // Groups are not part of the current desired format (decision `shared/auto-topology`).
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,
-        "assignments":[{"output":"A","project":"/p","properties":{"c":{"type":"bool","value":false}}},
-            {"output":"B","project":"/p","properties":{"c":{"type":"bool","value":false}}}],
-        "groups":[{"id":"desk","members":["A","B"]}]}));
     refused::<Assignment>(
         json!({"output":"A","project":"/p","properties":{"c":{"type":"rgb","value":1}}}),
     );
 }
 
 #[test]
-fn version_8_carries_the_playback_rate_and_normal_speed_is_not_written() {
-    let wire = json!({"version":DESIRED_VERSION,"assignments":[
-        {"output":"A","project":"/p","playback_rate":1.5}]});
-    let config: DesiredConfig = serde_json::from_value(wire.clone()).unwrap();
-    let assignment = &config.assignments()[0];
+fn an_assignment_carries_the_playback_rate_and_normal_speed_is_not_written() {
+    let wire = json!({"output":"A","project":"/p","playback_rate":1.5});
+    let assignment: Assignment = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(assignment.playback_rate, PlaybackRate::from_hundredths(150));
     assert_eq!(
         assignment.playback_rate.map(PlaybackRate::hundredths),
         Some(150)
     );
-    assert_eq!(serde_json::to_value(&config).unwrap(), wire);
-    // The key, with any value, is a shape error in every older version.
-    for old in 0..8 {
-        for rate in [json!(1.5), json!(1), json!(1.0)] {
-            refused::<DesiredConfig>(json!({"version":old,"assignments":[
-                {"output":"A","project":"/p","playback_rate":rate}]}));
-        }
-    }
-    // Normal speed decodes to an absent field and is not written.
-    let normal: DesiredConfig =
-        serde_json::from_value(json!({"version":DESIRED_VERSION,"assignments":[
-        {"output":"A","project":"/p","playback_rate":1}]}))
-        .unwrap();
-    assert_eq!(normal.assignments()[0].playback_rate, None);
-    assert_eq!(
-        serde_json::to_value(&normal).unwrap(),
-        json!({"version":DESIRED_VERSION,"assignments":[{"output":"A","project":"/p"}]})
-    );
-    // Groups are not part of the current desired format (decision `shared/auto-topology`).
-    refused::<DesiredConfig>(json!({"version":8,"assignments":[
-        {"output":"A","project":"/p","playback_rate":0.25},
-        {"output":"B","project":"/p","playback_rate":0.25}],
-        "groups":[{"id":"desk","members":["A","B"]}]}));
-    // A wire assignment at normal speed writes no key.
+    assert_eq!(serde_json::to_value(&assignment).unwrap(), wire);
+    // Normal speed is the absent field in the canonical form and is not written.
+    let normal: Assignment =
+        serde_json::from_value(json!({"output":"A","project":"/p","playback_rate":1})).unwrap();
+    assert_eq!(normal.clone().canonical().playback_rate, None);
     let mut assignment = Assignment::new("A", "/p");
     assignment.playback_rate = Some(PlaybackRate::NORMAL);
-    assert_eq!(
-        serde_json::to_value(&assignment).unwrap(),
-        json!({"output":"A","project":"/p"})
-    );
+    for normal in [normal, assignment] {
+        assert_eq!(
+            serde_json::to_value(&normal).unwrap(),
+            json!({"output":"A","project":"/p"})
+        );
+    }
     // Off the grid, out of range or not a number: refused, never rounded.
     for bad in [
         json!(0.24),
@@ -415,11 +384,9 @@ fn version_8_carries_the_playback_rate_and_normal_speed_is_not_written() {
 }
 
 #[test]
-fn version_4_carries_the_refresh_divisor() {
-    let v4 = json!({"version":DESIRED_VERSION,"assignments":[
-        {"output":"A","project":"/p","fps_mode":"refresh-divisor","divisor":3}]});
-    let config: DesiredConfig = serde_json::from_value(v4.clone()).unwrap();
-    let assignment = &config.assignments()[0];
+fn an_assignment_carries_the_refresh_divisor() {
+    let wire = json!({"output":"A","project":"/p","fps_mode":"refresh-divisor","divisor":3});
+    let assignment: Assignment = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(
         (
             assignment.fps_mode.clone(),
@@ -428,132 +395,55 @@ fn version_4_carries_the_refresh_divisor() {
         ),
         (FpsMode::RefreshDivisor, Some(3), None)
     );
-    let mut current = v4.clone();
-    current["version"] = json!(DESIRED_VERSION);
-    assert_eq!(
-        serde_json::to_value(&config).unwrap(),
-        current,
-        "written as the current version"
-    );
-    // A divisor needs version 4, in either variant.
-    for version in [0, 1, 2, 3] {
-        refused::<DesiredConfig>(json!({"version":version,"assignments":[
-            {"output":"A","project":"/p","fps_mode":"refresh-divisor","divisor":3},
-            {"output":"B","project":"/p"}],
-            "groups":[{"id":"desk","members":["A","B"]}]}));
-        refused::<DesiredConfig>(json!({"version":version,"assignments":[
-            {"output":"A","project":"/p","fps_mode":"refresh-divisor","divisor":3}]}));
-    }
-    // Groups are not part of the current desired format (decision `shared/auto-topology`).
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,"assignments":[
-        {"output":"A","project":"/p","fps_mode":"refresh-divisor","divisor":1},
-        {"output":"B","project":"/p"}],"groups":[{"id":"desk","members":["A","B"]}]}));
-    // The legacy refresh-divisor with fps of versions 0..3 is a file format:
-    // the wire refuses it (its divisor would depend on the live monitor).
-    refused::<DesiredConfig>(json!({"version":1,"assignments":[
-        {"output":"A","project":"/p","fps":60,"fps_mode":"refresh-divisor"}]}));
+    assert_eq!(serde_json::to_value(&assignment).unwrap(), wire);
     // Range and combinations are the manager validator's job; the shape is a u8.
     refused::<Assignment>(json!({"output":"A","project":"/p","divisor":-1}));
     refused::<Assignment>(json!({"output":"A","project":"/p","divisor":256}));
 }
 
-/// Decision `audio/sound-belongs-to-wallpaper`: sound settings live in
-/// `wallpapers`, keyed by the base project directory, not in assignments.
+/// Decision `audio/sound-belongs-to-wallpaper`: sound settings are told per
+/// wallpaper, not per assignment.
 #[test]
-fn desired_carries_wallpaper_audio() {
-    let wire = json!({"version":DESIRED_VERSION,"assignments":[
-        {"output":"A","project":"/p"},{"output":"B","project":"/p"}],
-        "wallpapers":{"/p":{"audio":{"volume":26,"mute":true,"sink":"hdmi",
-            "analysis":false,"source":"alsa_output.monitor"}}}});
-    let config: DesiredConfig = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(
-        config.wallpapers()[std::path::Path::new("/p")].audio,
-        WallpaperAudio {
+fn wallpaper_audio_wire_shape() {
+    exact(
+        &WallpaperAudio {
             volume: Some(26),
             mute: Some(true),
             sink: Some("hdmi".into()),
             analysis: Some(false),
             source: Some("alsa_output.monitor".into()),
-        }
+        },
+        json!({"volume":26,"mute":true,"sink":"hdmi","analysis":false,
+            "source":"alsa_output.monitor"}),
     );
-    assert_eq!(serde_json::to_value(&config).unwrap(), wire);
-    round_trip(&config);
-    assert_eq!(DESIRED_VERSION, 11);
-
-    // An explicit default record keeps its key and serializes as an empty object.
-    let defaults: DesiredConfig = serde_json::from_value(json!({"version":DESIRED_VERSION,
-        "assignments":[{"output":"A","project":"/p"}],
-        "wallpapers":{"/p":{"audio":{"volume":0,"mute":false,"analysis":true}},"/q":{}}}))
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(&defaults).unwrap()["wallpapers"],
-        json!({"/p":{}, "/q":{}})
-    );
-    // Default fields inside a kept record are left out.
-    let partial: DesiredConfig = serde_json::from_value(json!({"version":DESIRED_VERSION,
-        "assignments":[{"output":"A","project":"/p"}],
-        "wallpapers":{"/p":{"audio":{"volume":30,"mute":false,"analysis":true}}}}))
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(&partial).unwrap()["wallpapers"],
-        json!({"/p":{"audio":{"volume":30}}})
-    );
-
-    // Keys are absolute paths; at most one record per possible assignment.
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,"assignments":[],
-        "wallpapers":{"relative/p":{"audio":{"volume":1}}}}));
-    let too_many: serde_json::Map<String, Value> = (0..=MAX_OUTPUTS)
-        .map(|index| (format!("/p{index}"), json!({"audio":{"volume":1}})))
-        .collect();
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,"assignments":[],
-        "wallpapers":too_many}));
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,"assignments":[],
-        "wallpapers":{"/p":{"audio":{"volume":"loud"}}}}));
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,"assignments":[],
-        "wallpapers":[]}));
-
-    // Version 10 (audio in assignments) is refused; groups stay gone.
-    refused::<DesiredConfig>(json!({"version":10,"assignments":[
-        {"output":"A","project":"/p","audio":{"volume":30}}]}));
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,"assignments":[
-        {"output":"A","project":"/p"},{"output":"B","project":"/p"}],
-        "groups":[{"id":"g","members":["A","B"]}]}));
+    exact(&WallpaperAudio::default(), json!({}));
+    // Defaults spelled out are left out of the canonical form.
+    for (wire, canonical) in [
+        (json!({"volume":0,"mute":false,"analysis":true}), json!({})),
+        (
+            json!({"volume":30,"mute":false,"analysis":true}),
+            json!({"volume":30}),
+        ),
+    ] {
+        let audio: WallpaperAudio = serde_json::from_value(wire).unwrap();
+        exact(&audio.canonical(), canonical);
+    }
+    refused::<WallpaperAudio>(json!({"volume":"loud"}));
 }
 
-#[test]
-fn desired_keeps_an_explicit_default_wallpaper_record() {
-    let config: DesiredConfig = serde_json::from_value(json!({
-        "version": DESIRED_VERSION,
-        "assignments": [{"output":"A","project":"/p"}],
-        "wallpapers": {"/p":{"audio":{"volume":0}}}
-    }))
-    .unwrap();
-
-    assert_eq!(
-        config
-            .wallpapers()
-            .get(std::path::Path::new("/p"))
-            .map(|record| &record.audio),
-        Some(&WallpaperAudio::default()),
-        "the default record still identifies the wallpaper to reset"
-    );
-    let wire = serde_json::to_value(&config).unwrap();
-    assert_eq!(wire["wallpapers"].get("/p"), Some(&json!({})), "{wire}");
-    round_trip(&config);
-}
-
-/// `tools/tests/test_manager_unit.py` checks that the probes send these documents and read this
-/// status (`fixtures/manager/README.md`).
+/// `tools/tests/test_manager_unit.py` checks that the probes send these changes and read this
+/// status (`fixtures/manager/README.md`). `the_probes_ask_for_what_the_file_takes` of `wlr-config`
+/// reads their keys.
 #[test]
 fn the_probes_and_the_protocol_agree() {
-    let documents: Vec<Value> =
-        serde_json::from_str(include_str!("../../../fixtures/manager/probe-desired.json")).unwrap();
-    assert!(!documents.is_empty());
-    for document in documents {
-        assert_eq!(document["version"], DESIRED_VERSION);
-        let frame = json!({"id":1,"request":{"type":"apply","config":document}});
+    let changes: Vec<Value> =
+        serde_json::from_str(include_str!("../../../fixtures/manager/probe-changes.json")).unwrap();
+    assert!(!changes.is_empty());
+    for mut change in changes {
+        change["type"] = json!("change");
+        let frame = json!({"id":1,"request":change});
         if let Err(error) = serde_json::from_value::<ClientFrame>(frame) {
-            panic!("the manager refuses {document}: {error}");
+            panic!("the manager refuses {change}: {error}");
         }
     }
     let wire: Value =
@@ -562,178 +452,42 @@ fn the_probes_and_the_protocol_agree() {
     assert_eq!(serde_json::to_value(&status).unwrap(), wire);
 }
 
-/// The former per-output `audio` (with `group`) is an unknown field in every
-/// request that carries assignments.
 #[test]
-fn assignment_audio_is_refused_in_requests() {
-    let audio = json!({"output":"A","project":"/p","audio":{"volume":30}});
-    refused::<ClientFrame>(json!({"id":1,"request":{"type":"set-assignment",
-        "assignments":{"A":audio.clone()}}}));
-    refused::<ClientFrame>(json!({"id":1,"request":{"type":"set-assignment",
-        "assignments":{"A":{"output":"A","project":"/q"}},"expected_assignment":{"A":audio.clone()}}}));
-    refused::<ClientFrame>(json!({"id":1,"request":{"type":"apply",
-        "config":{"version":DESIRED_VERSION,"assignments":[audio]}}}));
-    // A wallpaper record has no `group`.
-    refused::<ClientFrame>(json!({"id":1,"request":{"type":"apply",
-        "config":{"version":DESIRED_VERSION,"assignments":[{"output":"A","project":"/p"}],
-            "wallpapers":{"/p":{"audio":{"volume":30,"group":"g"}}}}}}));
-    // Without the audio key the same frames decode.
-    let ok: ClientFrame = serde_json::from_value(json!({"id":1,"request":{"type":"apply",
-        "config":{"version":DESIRED_VERSION,"assignments":[{"output":"A","project":"/p"}],
-            "wallpapers":{"/p":{"audio":{"volume":30}}}}}}))
-    .unwrap();
-    round_trip(&ok);
-}
-
-#[test]
-fn set_wallpaper_audio_shapes() {
-    let request = Request::SetWallpaperAudio {
-        wallpaper: "/p".into(),
-        audio: WallpaperAudio {
-            volume: Some(40),
-            mute: Some(true),
-            ..WallpaperAudio::default()
-        },
-        expected_audio: Some(WallpaperAudio {
-            volume: Some(26),
-            ..WallpaperAudio::default()
-        }),
-    };
-    exact(
-        &request,
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p",
-            "audio":{"volume":40,"mute":true},"expected_audio":{"volume":26}}),
-    );
-    assert_eq!(request.kind(), "set-wallpaper-audio");
-    assert_eq!(request.execution(), Execution::Offer);
-    assert_eq!(
-        request.required_capability(),
-        Some(Capability::WallpaperAudio)
-    );
-    assert!(request.replayable_before_reply());
-    exact(&Capability::WallpaperAudio, json!("wallpaper-audio"));
-
-    // Without a precondition; `{}` restores the defaults.
-    let defaults = Request::SetWallpaperAudio {
-        wallpaper: "/p".into(),
-        audio: WallpaperAudio::default(),
-        expected_audio: None,
-    };
-    exact(
-        &defaults,
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p","audio":{}}),
-    );
-
-    // Through the frame parser: strict keys, absolute key, object shapes.
-    let frame = |request: Value| json!({"id":1,"request":request});
-    let decoded: ClientFrame = serde_json::from_value(frame(
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p","audio":{"volume":40}}),
-    ))
-    .unwrap();
-    round_trip(&decoded);
-    for bad in [
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p","audio":{"volume":40,"bass":1}}),
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p","audio":{"group":"g"}}),
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p","audio":{},
-            "expected_audio":{"group":"g"}}),
-        json!({"type":"set-wallpaper-audio","wallpaper":"p","audio":{}}),
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p","audio":[]}),
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p"}),
-        json!({"type":"set-wallpaper-audio","audio":{}}),
-        json!({"type":"set-wallpaper-audio","project":"/p","audio":{}}),
-        json!({"type":"set-wallpaper-audio","wallpaper":"/p","audio":{},"outputs":["A"]}),
-    ] {
-        refused::<ClientFrame>(frame(bad));
-    }
-}
-
-#[test]
-fn set_assignment_carries_wallpaper_records() {
-    let request = Request::SetAssignment {
-        assignments: assignments(vec![Assignment::new("DP-1", "/p")]),
-        expected_assignment: Some(BTreeMap::from([("DP-1".to_owned(), None)])),
-        wallpapers: BTreeMap::from([(
-            "/p".into(),
-            WallpaperSettings {
-                audio: WallpaperAudio {
-                    volume: Some(30),
-                    ..WallpaperAudio::default()
-                },
-            },
-        )]),
-    };
-    exact(
-        &request,
-        json!({"type":"set-assignment","assignments":{"DP-1":{"output":"DP-1","project":"/p"}},
-            "expected_assignment":{"DP-1":null},"wallpapers":{"/p":{"audio":{"volume":30}}}}),
-    );
-    let frame = |wallpapers: Value| {
-        json!({"id":1,"request":{"type":"set-assignment",
-            "assignments":{"DP-1":{"output":"DP-1","project":"/p"}},"wallpapers":wallpapers}})
-    };
-    let decoded: ClientFrame =
-        serde_json::from_value(frame(json!({"/p":{"audio":{"volume":30}}}))).unwrap();
-    round_trip(&decoded);
-    for bad in [
-        json!({"/p":{"audio":{"volume":30},"label":"x"}}),
-        json!({"/p":{"audio":{"volume":30,"bass":1}}}),
-        json!({"/p":{"audio":{"group":"g"}}}),
-        json!({"/p":[]}),
-        json!({"relative":{"audio":{}}}),
-        json!([]),
-    ] {
-        refused::<ClientFrame>(frame(bad));
-    }
-}
-
-#[test]
-fn wallpaper_audio_reply_shapes() {
-    let mut status = common::status(8);
-    status.wallpapers = vec![WallpaperStatus {
-        name: None,
-        key: "/p".into(),
-        audio: WallpaperAudio {
-            volume: Some(40),
-            ..WallpaperAudio::default()
-        },
-        sound: None,
-    }];
-    let stored = Reply::WallpaperAudio {
+fn changed_reply_shapes() {
+    let quiet = Reply::Changed {
         revision: 8,
-        applied: WallpaperAudioApplied::Stored,
         outputs: Vec::new(),
-        status: status.clone(),
+        without_effect: Vec::new(),
+        status: common::status(8),
     };
-    let wire = serde_json::to_value(&stored).unwrap();
-    assert_eq!(wire["type"], "wallpaper-audio");
-    assert_eq!(wire["applied"], "stored");
+    let wire = serde_json::to_value(&quiet).unwrap();
+    assert_eq!(wire["type"], "changed");
     assert!(wire.get("outputs").is_none(), "{wire}");
-    round_trip(&stored);
-    let applying = Reply::WallpaperAudio {
+    assert!(wire.get("without_effect").is_none(), "{wire}");
+    round_trip(&quiet);
+    let shown = Reply::Changed {
         revision: 9,
-        applied: WallpaperAudioApplied::Transaction,
         outputs: vec!["HDMI-A-1".into(), "eDP-1".into()],
-        status,
+        without_effect: vec![WithoutEffect {
+            key: "wallpaper.aurora.speed".into(),
+            kind: ProjectKind::Web,
+        }],
+        status: common::status(9),
     };
-    let wire = serde_json::to_value(&applying).unwrap();
-    assert_eq!(wire["applied"], "transaction");
+    let wire = serde_json::to_value(&shown).unwrap();
     assert_eq!(wire["outputs"], json!(["HDMI-A-1", "eDP-1"]));
-    round_trip(&applying);
+    assert_eq!(
+        wire["without_effect"],
+        json!([{"key":"wallpaper.aurora.speed","kind":"web"}])
+    );
+    round_trip(&shown);
 
-    let request = Request::SetWallpaperAudio {
-        wallpaper: "/p".into(),
-        audio: WallpaperAudio::default(),
-        expected_audio: None,
-    };
-    assert!(request.expects(&applying));
+    let request = Request::Change(SettingsChange::default());
+    assert!(request.expects(&shown));
     assert!(!request.expects(&Reply::Accepted {
         revision: 9,
         status: common::status(9),
     }));
-    refused::<Reply>(
-        json!({"type":"wallpaper-audio","revision":1,"applied":"live",
-        "status":serde_json::to_value(common::status(1)).unwrap()}),
-    );
 }
 
 #[test]
@@ -772,7 +526,7 @@ fn status_lists_wallpapers_with_their_sound() {
 }
 
 #[test]
-fn protocol_version_is_3() {
+fn protocol_version_is_4() {
     assert_eq!(PROTOCOL_VERSION, 4);
     exact(
         &ClientHello::new("gui/1"),
@@ -925,36 +679,6 @@ fn output_status_frame_stats_shape() {
     }
 }
 
-#[test]
-fn desired_config_versions() {
-    let one = DesiredConfig {
-        assignments: vec![Assignment::new("A", "/p")],
-        wallpapers: BTreeMap::new(),
-        manager: None,
-    };
-    exact(
-        &one,
-        json!({"version":DESIRED_VERSION,"assignments":[{"output":"A","project":"/p"}]}),
-    );
-    // Only the current version is read and written.
-    for version in 0..DESIRED_VERSION {
-        refused::<DesiredConfig>(
-            json!({"version":version,"assignments":[{"output":"A","project":"/p"}]}),
-        );
-    }
-    // The current version has no groups (decision `shared/auto-topology`).
-    refused::<DesiredConfig>(
-        json!({"version":DESIRED_VERSION,"assignments":[{"output":"A","project":"/p"},{"output":"B","project":"/p"}],
-            "groups":[{"id":"desk","members":["A","B"]}]}),
-    );
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION + 1,"assignments":[]}));
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,"assignments":[],"extra":1}));
-}
-
-fn assignments(list: Vec<Assignment>) -> OutputAssignments {
-    OutputAssignments::new(list).unwrap()
-}
-
 fn set(outputs: &[&str]) -> OutputSet {
     OutputSet::new(outputs.iter().map(|name| (*name).to_owned()).collect()).unwrap()
 }
@@ -982,48 +706,24 @@ fn every_request_round_trips() {
             assets: Some("/a".into()),
         },
         Request::Subscribe { pictures: false },
-        Request::Apply {
-            config: DesiredConfig {
-                assignments: vec![full_assignment()],
-                wallpapers: BTreeMap::new(),
-                manager: Some(ManagerSettings::default()),
-            },
-            outputs: Some(set(&["eDP-1"])),
-        },
-        Request::SetAssignment {
-            assignments: assignments(vec![full_assignment(), Assignment::new("DP-2", "/p")]),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        },
-        Request::SetAssignment {
-            assignments: assignments(vec![full_assignment()]),
-            expected_assignment: Some(BTreeMap::from([("eDP-1".to_owned(), None)])),
-            wallpapers: BTreeMap::new(),
-        },
-        Request::SetAssignment {
-            assignments: assignments(vec![Assignment::new("DP-2", "/p")]),
-            expected_assignment: None,
-            wallpapers: BTreeMap::from([(
-                "/p".into(),
-                WallpaperSettings {
-                    audio: WallpaperAudio {
-                        volume: Some(30),
-                        ..WallpaperAudio::default()
-                    },
-                },
-            )]),
-        },
-        Request::SetWallpaperAudio {
-            wallpaper: "/p".into(),
-            audio: WallpaperAudio {
-                volume: Some(30),
-                ..WallpaperAudio::default()
-            },
-            expected_audio: Some(WallpaperAudio::default()),
-        },
-        Request::RemoveAssignment {
-            outputs: set(&["DP-1"]),
-        },
+        Request::Change(SettingsChange {
+            monitors: vec![MonitorsChange {
+                outputs: vec!["eDP-1".into(), "DP-2".into()],
+                set: BTreeMap::from([
+                    ("wallpaper".to_owned(), json!("aurora")),
+                    ("fps".to_owned(), json!("refresh/2")),
+                    ("when_covered".to_owned(), Value::Null),
+                ]),
+            }],
+            wallpapers: vec![WallpaperChange {
+                wallpaper: json!(3412342109_u64),
+                set: BTreeMap::new(),
+                properties: BTreeMap::from([("speed".to_owned(), json!(2.5))]),
+                outputs: Some(vec!["DP-2".into()]),
+            }],
+            sound: BTreeMap::from([("mute_when_other_apps_play".to_owned(), json!(false))]),
+            ..SettingsChange::default()
+        }),
         Request::Start { outputs: None },
         Request::Stop {
             outputs: Some(set(&["DP-1", "DP-2"])),
@@ -1031,28 +731,12 @@ fn every_request_round_trips() {
         Request::Recover { outputs: None },
         Request::Pause { outputs: None },
         Request::Resume { outputs: None },
-        Request::DesktopPolicy {
-            mode: DesktopMode::Auto,
-        },
-        Request::SetProperty {
+        Request::PreviewProperties {
             outputs: set(&["DP-1"]),
             values,
-            mode: ApplyMode::Preview,
-        },
-        Request::SelectPreset {
-            outputs: set(&["DP-1", "DP-2"]),
-            preset: None,
-            mode: ApplyMode::Commit,
-        },
-        Request::ResetProperties {
-            outputs: set(&["DP-1"]),
-            names: Some(vec!["speed".into()]),
         },
         Request::RevertPreview {
             outputs: set(&["DP-1"]),
-        },
-        Request::SetSettings {
-            manager: ManagerSettings::default(),
         },
         Request::ForgetOutput {
             outputs: set(&["HDMI-A-3"]),
@@ -1073,46 +757,26 @@ fn every_request_round_trips() {
 #[test]
 fn output_sets_and_no_group_commands() {
     exact(
-        &Request::SetAssignment {
-            assignments: assignments(vec![
-                Assignment::new("DP-1", "/p"),
-                Assignment::new("DP-2", "/q"),
-            ]),
-            expected_assignment: Some(BTreeMap::from([
-                ("DP-1".to_owned(), Some(Assignment::new("DP-1", "/old"))),
-                ("DP-2".to_owned(), None),
-            ])),
-            wallpapers: BTreeMap::new(),
+        &Request::Stop {
+            outputs: Some(set(&["DP-1", "DP-2"])),
         },
-        json!({"type":"set-assignment",
-            "assignments":{"DP-1":{"output":"DP-1","project":"/p"},"DP-2":{"output":"DP-2","project":"/q"}},
-            "expected_assignment":{"DP-1":{"output":"DP-1","project":"/old"},"DP-2":null}}),
+        json!({"type":"stop","outputs":["DP-1","DP-2"]}),
     );
-    // At least one, keyed by its own valid output.
-    refused::<Request>(json!({"type":"set-assignment","assignments":{}}));
-    refused::<Request>(json!({"type":"set-assignment",
-        "assignments":{"DP-2":{"output":"DP-1","project":"/p"}}}));
-    refused::<Request>(json!({"type":"set-assignment",
-        "assignments":{"DP 1":{"output":"DP 1","project":"/p"}}}));
-    // The former shape (one assignment for a set of outputs) is gone.
-    refused::<Request>(json!({"type":"set-assignment","outputs":["DP-1"],
-        "assignment":{"output":"DP-1","project":"/p"}}));
     refused::<Request>(json!({"type":"stop","outputs":[]}));
     refused::<Request>(json!({"type":"stop","outputs":["DP-1","DP-1"]}));
     refused::<Request>(json!({"type":"stop","outputs":["DP 1"]}));
     refused::<Request>(json!({"type":"stop","output":"DP-1"}));
     refused::<Request>(
-        json!({"type":"set-assignment","assignment":{"output":"DP-1","project":"/p"}}),
+        json!({"type":"preview-properties","target":{"output":"DP-1"},
+        "values":{"speed":{"type":"number","value":2.5}}}),
     );
-    refused::<Request>(json!({"type":"set-property","target":{"output":"DP-1"},
-        "values":{"speed":{"type":"number","value":2.5}},"mode":"commit"}));
     for request in [
         json!({"type":"create-group","members":["A","B"],"assignment":{"output":"A","project":"/p"}}),
         json!({"type":"set-group-members","group":"desk","members":["A","B"]}),
         json!({"type":"set-group-assignment","group":"desk","assignment":{"output":"A","project":"/p"}}),
         json!({"type":"dissolve-group","group":"desk","keep":true}),
         json!({"type":"inspect","group":"desk"}),
-        json!({"type":"reset-properties","outputs":["A"],"target":{"group":"desk"}}),
+        json!({"type":"revert-preview","outputs":["A"],"target":{"group":"desk"}}),
     ] {
         refused::<Request>(request);
     }
@@ -1135,13 +799,12 @@ fn output_sets_and_no_group_commands() {
 #[test]
 fn property_shapes() {
     exact(
-        &Request::SetProperty {
+        &Request::PreviewProperties {
             outputs: set(&["DP-1"]),
             values: BTreeMap::from([("speed".to_owned(), PropertyValue::Number(2.5))]),
-            mode: ApplyMode::Commit,
         },
-        json!({"type":"set-property","outputs":["DP-1"],
-            "values":{"speed":{"type":"number","value":2.5}},"mode":"commit"}),
+        json!({"type":"preview-properties","outputs":["DP-1"],
+            "values":{"speed":{"type":"number","value":2.5}}}),
     );
     exact(
         &Event::PropertyApplied {
@@ -1184,93 +847,8 @@ fn property_shapes() {
 }
 
 #[test]
-fn reset_properties_shapes() {
-    use wlr_control::protocol::Execution;
-    let named = Request::ResetProperties {
-        outputs: set(&["DP-1"]),
-        names: Some(vec!["speed".into(), "tint".into()]),
-    };
-    exact(
-        &named,
-        json!({"type":"reset-properties","outputs":["DP-1"],"names":["speed","tint"]}),
-    );
-    // Without `names` every user value is reset; the member stays off the wire.
-    let all = Request::ResetProperties {
-        outputs: set(&["DP-1", "DP-2"]),
-        names: None,
-    };
-    exact(
-        &all,
-        json!({"type":"reset-properties","outputs":["DP-1","DP-2"]}),
-    );
-    exact(
-        &Request::ResetProperties {
-            outputs: set(&["DP-1"]),
-            names: Some(Vec::new()),
-        },
-        json!({"type":"reset-properties","outputs":["DP-1"],"names":[]}),
-    );
-    refused::<Request>(json!({"type":"reset-properties","names":["speed"]}));
-    refused::<Request>(json!({"type":"reset-properties","outputs":["DP-1"],"names":"speed"}));
-    refused::<Request>(json!({"type":"reset-properties","outputs":["DP-1"],"mode":"commit"}));
-    assert_eq!(all.kind(), "reset-properties");
-    assert_eq!(all.execution(), Execution::Offer);
-    assert!(all.replayable_before_reply());
-    assert_eq!(all.required_capability(), Some(Capability::ResetProperties));
-    assert!(all.expects(&Reply::Property {
-        outcome: PropertyOutcome::Applied,
-        revisions: BTreeMap::new(),
-    }));
-    exact(&Capability::ResetProperties, json!("reset-properties"));
-    let hello: ServerHello = serde_json::from_value(
-        json!({"protocol":4,"server":"m","capabilities":["reset-properties"]}),
-    )
-    .unwrap();
-    assert!(hello.supports(&Capability::ResetProperties));
-}
-
-#[test]
 fn request_shapes_and_execution() {
     exact(&Request::Status {}, json!({"type":"status"}));
-    exact(
-        &Request::DesktopPolicy {
-            mode: DesktopMode::Off,
-        },
-        json!({"type":"desktop-policy","mode":"off"}),
-    );
-    exact(
-        &Request::DesktopPolicy {
-            mode: DesktopMode::Auto,
-        },
-        json!({"type":"desktop-policy","mode":"auto"}),
-    );
-    // The former name is refused with a message that names the new one.
-    let error = serde_json::from_value::<Request>(json!({"type":"desktop-policy","mode":"niri"}))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("renamed to \"auto\""), "{error}");
-    exact(
-        &Request::SelectPreset {
-            outputs: set(&["DP-1", "DP-2"]),
-            preset: None,
-            mode: ApplyMode::Commit,
-        },
-        json!({"type":"select-preset","outputs":["DP-1","DP-2"],"preset":null,"mode":"commit"}),
-    );
-    exact(
-        &Request::SetSettings {
-            manager: ManagerSettings::default(),
-        },
-        json!({"type":"set-settings","manager":{}}),
-    );
-    assert_eq!(
-        Request::SetSettings {
-            manager: ManagerSettings::default()
-        }
-        .required_capability(),
-        Some(Capability::Settings)
-    );
-    use wlr_control::protocol::Execution;
     assert_eq!(Request::Status {}.execution(), Execution::ReadOnly);
     assert_eq!(
         Request::Pause { outputs: None }.execution(),
@@ -1280,25 +858,12 @@ fn request_shapes_and_execution() {
         Request::Stop { outputs: None }.execution(),
         Execution::Offer
     );
-    let preview = Request::SetProperty {
+    let preview = Request::PreviewProperties {
         outputs: set(&["A"]),
         values: BTreeMap::new(),
-        mode: ApplyMode::Preview,
     };
     assert_eq!(preview.execution(), Execution::Immediate);
-    assert_eq!(preview.required_capability(), Some(Capability::SetProperty));
-    assert_eq!(
-        Request::Apply {
-            config: DesiredConfig {
-                assignments: vec![],
-                wallpapers: BTreeMap::new(),
-                manager: None
-            },
-            outputs: None
-        }
-        .required_capability(),
-        None
-    );
+    assert_eq!(Request::Stop { outputs: None }.required_capability(), None);
 }
 
 #[test]
@@ -1308,37 +873,11 @@ fn unknown_fields_and_types_are_refused() {
     refused::<Request>(json!({"type":"reboot"}));
     refused::<Request>(json!({"output":"A"}));
     refused::<Request>(
-        json!({"type":"set-property","outputs":["A"],"target":{"output":"A"},
-        "values":{},"mode":"preview"}),
+        json!({"type":"preview-properties","outputs":["A"],"target":{"output":"A"},"values":{}}),
     );
-    // Assignments also appear in status, so the manager-side frame parser
-    // checks their keys (any depth); a bad value is refused by the type.
-    let set = |assignment: Value| json!({"id":1,"request":{"type":"set-assignment","assignments":{"A":assignment}}});
-    refused::<ClientFrame>(set(json!({"output":"A","project":"/p","colour":"red"})));
-    refused::<ClientFrame>(set(
-        json!({"output":"A","project":"/p","audio":{"volume":1}}),
-    ));
-    refused::<ClientFrame>(set(
-        json!({"output":"A","project":"/p","power":{"hidden":{"mode":"off"}}}),
-    ));
-    refused::<ClientFrame>(
-        json!({"id":1,"request":{"type":"apply","config":{"version":DESIRED_VERSION,
-        "assignments":[{"output":"A","project":"/p","web":{"gpu":1}}]}}}),
-    );
-    // Trusted helper paths belong to the installation (decision `packaging/schema-migration-without-alias`): the
-    // former assignment keys are unknown fields, in any version.
-    for old in [
-        json!({"output":"A","project":"/p","shader_worker":"/w"}),
-        json!({"output":"A","project":"/p","script_worker":"/w"}),
-        json!({"output":"A","project":"/p","web":{"helper":"/h"}}),
-        json!({"output":"A","project":"/p","web":{"runtime":"/r"}}),
-    ] {
-        refused::<ClientFrame>(set(old.clone()));
-        refused::<ClientFrame>(json!({"id":1,"request":{"type":"apply",
-            "config":{"version":DESIRED_VERSION,"assignments":[old]}}}));
-    }
-    refused::<ClientFrame>(json!({"id":1,"request":{"type":"set-settings",
-        "manager":{"power":{"battery":{"mode":"off","when":"low"}}}}}));
+    refused::<ClientFrame>(json!({"id":1,"request":{"type":"change","colour":"red"}}));
+    refused::<ClientFrame>(json!({"id":1,"request":{"type":"change",
+        "wallpapers":[{"wallpaper":"aurora","audio":{"volume":1}}]}}));
     refused::<ClientFrame>(json!({"id":1,"request":{"type":"status"},"trace":true}));
     refused::<ClientFrame>(json!({"request":{"type":"status"}}));
     refused::<ClientFrame>(json!({"id":1,"hello":{"protocol":4,"client":"c"}}));
@@ -1386,6 +925,38 @@ fn parse_assignment_refuses_unknown_nested_key() {
             "web: unknown field \"helper\"",
         ),
         ("/power", "idle", json!({}), "power: unknown field \"idle\""),
+        // Sound belongs to the wallpaper (decision `audio/sound-belongs-to-wallpaper`).
+        (
+            "",
+            "audio",
+            json!({"volume":30}),
+            "unknown config field \"audio\"",
+        ),
+        // Trusted helper paths belong to the installation (decision `packaging/schema-migration-without-alias`).
+        (
+            "",
+            "shader_worker",
+            json!("/w"),
+            "unknown config field \"shader_worker\"",
+        ),
+        (
+            "",
+            "script_worker",
+            json!("/w"),
+            "unknown config field \"script_worker\"",
+        ),
+        (
+            "/web",
+            "runtime",
+            json!("/r"),
+            "web: unknown field \"runtime\"",
+        ),
+        (
+            "",
+            "pointer_policy",
+            json!("passthrough"),
+            "unknown config field \"pointer_policy\"",
+        ),
         (
             "/power/occluded",
             "bogus",
@@ -1530,42 +1101,14 @@ fn frames_round_trip_with_exact_envelopes() {
         },
         json!({"id":7,"offer":{"token":42,"meaning":"m"}}),
     );
+    let mut unsupported = ErrorBody::new(ErrorCode::UnsupportedProtocol, "no");
+    unsupported.supported = Some(ProtocolRange { min: 4, max: 4 });
     exact(
         &ServerFrame::Error {
             id: None,
-            error: ErrorBody {
-                code: ErrorCode::UnsupportedProtocol,
-                message: "no".into(),
-                retry: None,
-                supported: Some(ProtocolRange { min: 4, max: 4 }),
-                rejection: None,
-                refused: Box::default(),
-                assignment: None,
-                audio: None,
-            },
+            error: unsupported,
         },
         json!({"error":{"code":"unsupported-protocol","message":"no","supported":{"min":4,"max":4}}}),
-    );
-    // A stale `expected_audio` answers with the wallpaper's current sound.
-    let mut conflict = ErrorBody::new(ErrorCode::Conflict, "changed");
-    conflict.audio = Some(Box::default());
-    exact(
-        &ServerFrame::Error {
-            id: Some(4),
-            error: conflict.clone(),
-        },
-        json!({"id":4,"error":{"code":"conflict","message":"changed","audio":{}}}),
-    );
-    conflict.audio = Some(Box::new(WallpaperAudio {
-        volume: Some(26),
-        ..WallpaperAudio::default()
-    }));
-    exact(
-        &ServerFrame::Error {
-            id: Some(4),
-            error: conflict,
-        },
-        json!({"id":4,"error":{"code":"conflict","message":"changed","audio":{"volume":26}}}),
     );
     exact(
         &ServerFrame::Error {
@@ -1655,7 +1198,7 @@ fn every_reply_and_event_round_trips() {
             status: sample_status(),
         },
         Reply::Property {
-            outcome: PropertyOutcome::Reprepared,
+            outcome: PropertyOutcome::Applied,
             revisions: BTreeMap::new(),
         },
         Reply::Property {
@@ -1799,46 +1342,14 @@ fn power_policies_in_assignments_and_the_manager_section() {
             for_s: None,
         }),
     };
-    let config = DesiredConfig {
-        assignments: vec![assignment],
-        wallpapers: BTreeMap::new(),
-        manager: Some(manager),
-    };
-    let encoded = serde_json::to_value(&config).unwrap();
-    assert_eq!(
-        encoded["version"], DESIRED_VERSION,
-        "the manager section is written with the current version"
-    );
-    assert_eq!(
-        encoded["manager"],
+    exact(
+        &manager,
         json!({"power":{"idle":{"mode":"pause","after_s":900},"battery":{"mode":"reduce","fps":20}},
-            "shared_processes":false,"recent":{"keep":12}})
+            "shared_processes":false,"recent":{"keep":12}}),
     );
-    exact(&config, encoded);
-    // `{}` is a reset (present, complete); absent leaves settings unchanged.
-    let reset: DesiredConfig =
-        serde_json::from_value(json!({"version":DESIRED_VERSION,"assignments":[],"manager":{}}))
-            .unwrap();
-    assert_eq!(reset.manager(), Some(&ManagerSettings::default()));
-    let unchanged: DesiredConfig =
-        serde_json::from_value(json!({"version":DESIRED_VERSION,"assignments":[]})).unwrap();
-    assert_eq!(unchanged.manager(), None);
     // `shared_processes` absent: on (decision `shared/auto-topology`).
     assert!(ManagerSettings::default().shared_processes_or_default());
-    refused::<DesiredConfig>(json!({"version":DESIRED_VERSION,
-        "assignments":[{"output":"A","project":"/p"},{"output":"B","project":"/p"}],
-        "groups":[{"id":"desk","members":["A","B"]}],"manager":{"power":{}}}));
     refused::<ManagerSettings>(json!({"shared_processes":"yes"}));
-    refused::<DesiredConfig>(json!({"version":0,"assignments":[],"manager":{}}));
-    // The manager section also appears in status: unknown keys are refused
-    // by the manager's frame parser, at any depth.
-    let apply = |config: Value| json!({"id":1,"request":{"type":"apply","config":config}});
-    refused::<ClientFrame>(apply(
-        json!({"version":DESIRED_VERSION,"assignments":[],"manager":{"gpu":{}}}),
-    ));
-    refused::<ClientFrame>(apply(
-        json!({"version":DESIRED_VERSION,"assignments":[],"manager":{"power":{"idle":{"mode":"pause","after":5}}}}),
-    ));
 }
 
 #[test]
@@ -1861,86 +1372,6 @@ fn manager_audio_wire_shape_and_defaults() {
         };
         assert_eq!(manager.automute_or_default(), automute);
         exact(&manager, json!({"audio":{"automute":automute}}));
-        exact(
-            &ClientFrame::Request {
-                id: 1,
-                request: Request::SetSettings { manager },
-            },
-            json!({"id":1,"request":{"type":"set-settings","manager":{"audio":{"automute":automute}}}}),
-        );
-    }
-}
-
-#[test]
-fn manager_audio_wire_requests_reject_invalid_shapes() {
-    for audio in [
-        json!({"foo":true}),
-        json!({"automute":"false"}),
-        json!({"automute":null}),
-        json!([false]),
-        Value::Null,
-    ] {
-        refused::<ClientFrame>(json!({"id":1,"request":{"type":"set-settings",
-            "manager":{"audio":audio}}}));
-        refused::<ClientFrame>(json!({"id":1,"request":{"type":"apply","config":{
-            "version":DESIRED_VERSION,"assignments":[],"manager":{"audio":audio}}}}));
-    }
-}
-
-#[test]
-fn manager_wire_requests_reject_null_at_every_field() {
-    for (manager, path) in [
-        (Value::Null, "manager"),
-        (json!({"shared_processes":null}), "manager.shared_processes"),
-        (json!({"pointer":null}), "manager.pointer"),
-        (json!({"audio":null}), "manager.audio"),
-        (json!({"audio":{"automute":null}}), "manager.audio.automute"),
-        (json!({"power":null}), "manager.power"),
-        (json!({"power":{"idle":null}}), "manager.power.idle"),
-        (
-            json!({"power":{"idle":{"mode":null}}}),
-            "manager.power.idle.mode",
-        ),
-        (
-            json!({"power":{"idle":{"mode":"reduce","fps":null}}}),
-            "manager.power.idle.fps",
-        ),
-        (
-            json!({"power":{"idle":{"mode":"pause","after_s":null}}}),
-            "manager.power.idle.after_s",
-        ),
-        (json!({"power":{"locked":null}}), "manager.power.locked"),
-        (
-            json!({"power":{"locked":{"mode":null}}}),
-            "manager.power.locked.mode",
-        ),
-        (
-            json!({"power":{"locked":{"mode":"reduce","fps":null}}}),
-            "manager.power.locked.fps",
-        ),
-        (json!({"power":{"battery":null}}), "manager.power.battery"),
-        (
-            json!({"power":{"battery":{"mode":null}}}),
-            "manager.power.battery.mode",
-        ),
-        (
-            json!({"power":{"battery":{"mode":"reduce","fps":null}}}),
-            "manager.power.battery.fps",
-        ),
-    ] {
-        for request in [
-            json!({"type":"set-settings","manager":manager}),
-            json!({"type":"apply","config":{
-                "version":DESIRED_VERSION,"assignments":[],"manager":manager}}),
-        ] {
-            let raw = json!({"id":1,"request":request}).to_string();
-            let error = serde_json::from_str::<ClientFrame>(&raw)
-                .expect_err("explicit null must fail before the request is dispatched");
-            assert!(
-                error.to_string().starts_with(&format!("{path} must be ")),
-                "{raw}: {error}"
-            );
-        }
     }
 }
 
@@ -2129,81 +1560,8 @@ fn playback_rate_support_and_applied_rate() {
     );
 }
 
-/// `expected_assignment` (capability `assignment-precondition`, decision
-/// `protocol/assignment-precondition`): per output, `null` (no assignment
-/// expected) or an assignment; absent is no check. The `conflict` refusal
-/// carries the current assignment.
 #[test]
-fn expected_assignment_and_conflict_round_trip() {
-    let base = Assignment::new("DP-1", "/p");
-    let one = || assignments(vec![Assignment::new("DP-1", "/q")]);
-    exact(
-        &Request::SetAssignment {
-            assignments: one(),
-            expected_assignment: Some(BTreeMap::from([("DP-1".to_owned(), Some(base.clone()))])),
-            wallpapers: BTreeMap::new(),
-        },
-        json!({"type":"set-assignment","assignments":{"DP-1":{"output":"DP-1","project":"/q"}},
-            "expected_assignment":{"DP-1":{"output":"DP-1","project":"/p"}}}),
-    );
-    exact(
-        &Request::SetAssignment {
-            assignments: one(),
-            expected_assignment: Some(BTreeMap::from([("DP-1".to_owned(), None)])),
-            wallpapers: BTreeMap::new(),
-        },
-        json!({"type":"set-assignment","assignments":{"DP-1":{"output":"DP-1","project":"/q"}},
-            "expected_assignment":{"DP-1":null}}),
-    );
-    exact(
-        &Request::SetAssignment {
-            assignments: one(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        },
-        json!({"type":"set-assignment","assignments":{"DP-1":{"output":"DP-1","project":"/q"}}}),
-    );
-    // The precondition is an assignment, strictly parsed like one.
-    refused::<Request>(json!({"type":"set-assignment",
-        "assignments":{"DP-1":{"output":"DP-1","project":"/p"}},"expected_assignment":{"DP-1":12}}));
-    // Unknown keys inside it are refused by the manager's frame parser, as
-    // inside `assignment`.
-    refused::<ClientFrame>(json!({"id":1,"request":{"type":"set-assignment",
-        "assignments":{"DP-1":{"output":"DP-1","project":"/p"}},
-        "expected_assignment":{"DP-1":{"output":"DP-1","project":"/p","extra":1}}}}));
-    // Only the two whole-assignment replacements take it.
-    refused::<Request>(json!({"type":"set-property","outputs":["DP-1"],
-        "values":{"speed":{"type":"number","value":1.0}},"mode":"commit",
-        "expected_assignment":{"DP-1":null}}));
-    refused::<Request>(json!({"type":"reset-properties","outputs":["DP-1"],
-        "expected_assignment":{"DP-1":null}}));
-
-    exact(
-        &Capability::AssignmentPrecondition,
-        json!("assignment-precondition"),
-    );
-    let mut conflict = ErrorBody::new(ErrorCode::Conflict, "changed");
-    conflict.assignment = Some(Box::new(base));
-    assert_eq!(conflict.retry, None, "a conflict is not resent unchanged");
-    exact(
-        &ServerFrame::Error {
-            id: Some(5),
-            error: conflict,
-        },
-        json!({"id":5,"error":{"code":"conflict","message":"changed",
-            "assignment":{"output":"DP-1","project":"/p"}}}),
-    );
-}
-
-#[test]
-fn pointer_toggle_replaces_policy_and_requires_a_boolean() {
-    let old = json!({"id":1,"request":{"type":"set-assignment","assignments":{
-        "desk":{"output":"desk","project":"/fixture/scene","pointer_policy":"passthrough"}}}});
-    let error = serde_json::from_value::<ClientFrame>(old).unwrap_err();
-    assert!(
-        error.to_string().contains("unknown field in request"),
-        "{error}"
-    );
+fn pointer_toggle_requires_a_boolean() {
     for invalid in [json!("false"), json!(0), Value::Null] {
         refused::<Assignment>(
             json!({"output":"desk","project":"/fixture/scene","pointer":invalid}),
@@ -2235,20 +1593,13 @@ fn pointer_toggle_round_trips_false_and_canonicalizes_assignment_true() {
     let settings: ManagerSettings = serde_json::from_value(wire.clone()).unwrap();
     assert!(!settings.pointer_or_default());
     exact(&settings, wire);
-    for pointer in [true, false] {
-        exact(
-            &ClientFrame::Request {
-                id: 1,
-                request: Request::SetSettings {
-                    manager: ManagerSettings {
-                        pointer: Some(pointer),
-                        ..ManagerSettings::default()
-                    },
-                },
-            },
-            json!({"id":1,"request":{"type":"set-settings","manager":{"pointer":pointer}}}),
-        );
-    }
+    exact(
+        &ManagerSettings {
+            pointer: Some(true),
+            ..ManagerSettings::default()
+        },
+        json!({"pointer":true}),
+    );
 }
 
 /// A newer manager announces more and sends more: this release keeps working
