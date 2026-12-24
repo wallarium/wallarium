@@ -257,3 +257,18 @@ fn the_person_saves_while_a_change_waits() {
     assert!(fixture.text().contains("fps = 25"));
     assert_eq!(fixture.settled(), saved);
 }
+
+/// A wallpaper the person writes while a change of another monitor is on its way stays
+/// their choice.
+#[test]
+fn a_wallpaper_written_during_a_change_is_still_chosen() {
+    let fixture = Fixture::new("hand");
+    let change = json!({"monitors": [{"outputs": ["DP-2"], "set": {"fps": 50}}]});
+    let change = serde_json::from_value(change).unwrap();
+    let prepared = fixture.desk.prepare(&change).ok().unwrap();
+    let text = "[monitor.DP-1]\nwallpaper = \"/w/other\"\n";
+    fixture.desk.take_text(Ok(text.into()));
+    let outputs = BTreeSet::from(["DP-2".to_owned()]);
+    fixture.desk.adopted(prepared, 7, &outputs);
+    assert!(fixture.desk.state().by_hand.contains("DP-1"));
+}
