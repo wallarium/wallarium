@@ -28,7 +28,6 @@ PROTOCOL = "crates/wlr-control/src/protocol/envelope.rs"
 RUNTIME = "crates/wlr-app/src/manager_runtime.rs"
 ARCHITECTURE = "docs/architecture.md"
 CONTROL = "docs/behavior/control.md"
-CONFIGURATION = "docs/behavior/configuration.md"
 HELP = 'const HELP: &str = "The CLI speaks control protocol 3.";'
 
 
