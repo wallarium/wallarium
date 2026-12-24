@@ -970,7 +970,6 @@ impl Server {
         {
             return Ok(());
         }
-        self.recovery.change_intent(name)?;
         self.state.cancel(name);
         self.hand_over_or_stop_output_sound(name);
         if let Some(worker) = self.candidates.get(name) {
@@ -2012,18 +2011,22 @@ impl Server {
 
     /// Counts one owed process start for `outputs`, or refuses it: the last
     /// line of defence against a rule that keeps owing the same launch
-    /// (decision `shared/no-candidate-without-output`). Every such start is a
-    /// new restart episode, so the restart limits never see it.
+    /// (decision `shared/no-candidate-without-output`). Such a start follows no
+    /// failure, so the restart limits never see it.
     pub(crate) fn admit_launch(&mut self, outputs: &[String]) -> Result<()> {
         let now = Instant::now();
         for name in outputs {
             let shows = self.owners(name).showing.is_some();
-            let budget = self.launch_budgets.entry(name.clone()).or_default();
-            if !budget.admit(now, shows) {
-                let reason = format!(
-                    "launches stopped: output {name} was given {} processes in a row and none settled; apply a wallpaper or run `manager start` to try again",
-                    crate::restart_policy::MAX_OWED_LAUNCHES
-                );
+            let reason = format!(
+                "launches stopped: output {name} was given {} processes in a row and none settled; apply a wallpaper or run `manager start` to try again",
+                crate::restart_policy::MAX_OWED_LAUNCHES
+            );
+            let limit = crate::manager::problem(ProblemCode::LaunchFailed, &reason);
+            let admitted = self.attempts_of(name).is_none_or(|attempts| {
+                attempts.resume_with_neighbour();
+                attempts.launch(now, shows, limit)
+            });
+            if !admitted {
                 self.state.failed(
                     name,
                     wlr_control::protocol::ProblemCode::LaunchFailed,
@@ -2230,8 +2233,6 @@ impl Server {
             return Ok(false);
         }
         self.admit_launch(&names)?;
-        let key = format!("@shared:{id}");
-        self.recovery.change_intent(&key)?;
         if !names.iter().any(|name| self.fails_in_a_row(name)) {
             // Not a restart: the sound gets another chance.
             self.group_audio.remove(id);
@@ -2414,7 +2415,6 @@ impl Server {
             crate::manager::OutputRecoveryRequired
         );
         self.admit_launch(&[name.to_owned()])?;
-        self.recovery.change_intent(name)?;
         self.ensure_launch_marker()?;
         let ticket = self.state.begin(assignment.clone(), Instant::now())?;
         if let Err(error) = self.spawn_output_candidate(assignment, ticket) {
@@ -2602,9 +2602,8 @@ impl Server {
     fn retire_superseded_worker(&mut self, name: &str, worker: &mut Worker) {
         eprintln!("manager output {name}: a superseded candidate retires");
         worker.mark_superseded();
-        let intent = self.recovery.change_intent(name);
         self.cancel_controller_candidate(name);
-        if let Err(error) = crate::web::finish(intent, stop_worker(worker)) {
+        if let Err(error) = stop_worker(worker) {
             eprintln!("manager output {name}: retiring superseded candidate: {error:#}");
         }
     }
@@ -2625,7 +2624,6 @@ impl Server {
             crate::manager::OutputRecoveryRequired
         );
         self.admit_launch(&[name.to_owned()])?;
-        self.recovery.change_intent(name)?;
         self.ensure_launch_marker()?;
         let ticket = self
             .state
@@ -3057,6 +3055,13 @@ impl Server {
             BTreeSet::new()
         };
         touched.extend(settings_outputs.iter().cloned());
+        if activation == Some(Activation::Start) && selected.is_none() {
+            // The others start; one that needs `recover` says so in the status.
+            let blocked = |name: &String| self.output_requires_recovery(name);
+            if !touched.iter().all(blocked) {
+                touched.retain(|name| !blocked(name));
+            }
+        }
         if let Some(activation) = activation {
             self.check_transition(activation, &planned, &touched, &again, &settings_outputs)?;
         }

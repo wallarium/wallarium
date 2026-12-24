@@ -3382,7 +3382,6 @@ fn restart_fixture_with(mut fixture: RuntimeFixture) -> RuntimeFixture {
     });
     server.set_desired(&desired).unwrap();
     server.enabled = ["A", "B"].map(String::from).into();
-    server.recovery.change_intent(RESTART_KEY).unwrap();
     server.persist(None, true).unwrap();
     let group = fixture.group.as_mut().unwrap();
     group.worker.stage = Stage::Active;
@@ -4349,7 +4348,7 @@ fn mixed_recover_validates_independent_subset() {
 }
 
 #[test]
-fn apply_under_manager_error_is_allowed_only_when_nothing_is_owned() {
+fn an_error_of_the_manager_refuses_no_apply() {
     let mut fixture = super::super::tests::Fixture::new();
     let assignment = fixture.assignment("CPU-1");
     fixture.install(vec![assignment.clone()]);
@@ -4368,12 +4367,11 @@ fn apply_under_manager_error_is_allowed_only_when_nothing_is_owned() {
     let error = run_accepted(&mut fixture.server, apply.clone()).unwrap_err();
     assert_eq!(
         code(&fixture.server, &error),
-        wlr_control::protocol::ErrorCode::RecoveryRequired
+        wlr_control::protocol::ErrorCode::PreflightFailed,
+        "the request meets its own check: {error:#}"
     );
-    assert!(error.to_string().contains("earlier failure"), "{error:#}");
     let mut worker = fixture.server.quarantine.pop().unwrap();
     worker.owned.force_stop_for_test();
-    // Nothing owned: the guard passes and the request meets its own preflight.
     let error = run_accepted(&mut fixture.server, apply).unwrap_err();
     assert_eq!(
         code(&fixture.server, &error),
@@ -5861,7 +5859,6 @@ fn shared_failure_before_the_first_frame_without_an_episode_is_visible() {
     group.worker.stage = Stage::Preparing;
     let server = &mut fixture.base.server;
     // A launch starts a fresh episode: there is none to block.
-    server.recovery.change_intent(RESTART_KEY).unwrap();
     let reason = "assignment 0 (output \"A\"): unknown config field \"properties\"";
     server.fail_group(&mut group, reason.into(), None).unwrap();
     let status = server.wire_status(&mut super::super::control::WireCache::default());
@@ -6580,7 +6577,6 @@ fn running_web_desk() -> (RuntimeFixture, std::path::PathBuf) {
     });
     server.set_desired(&desired).unwrap();
     server.enabled = ["A", "B"].map(String::from).into();
-    server.recovery.change_intent(RESTART_KEY).unwrap();
     server.persist(None, true).unwrap();
     server.recovery.test_capability(&scopes);
     server

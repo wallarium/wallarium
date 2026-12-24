@@ -18,7 +18,7 @@ fn generation(output: &str, request: u64) -> Generation {
             request,
             connection: 0,
         },
-        intent: 1,
+        tries: BTreeMap::new(),
         role: Role::Ordinary,
         web: false,
         scope: None,
@@ -73,7 +73,6 @@ fn recovery_contract_every_extinction_barrier_is_required() {
 #[test]
 fn recovery_contract_a_healthy_process_is_not_closed_for_a_successor() {
     let mut owner = Recovery::default();
-    owner.intents.insert("A".into(), 1);
     let mut active = generation("A", 10);
     active.launch_pending = false;
     active.authorized = true;
@@ -1315,12 +1314,9 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
         let assignment = fixture.assignment("A");
         fixture.install(vec![assignment.clone()]);
         fixture.server.enabled.insert("A".into());
-        fixture.server.recovery.change_intent("A").unwrap();
-        let intent = fixture.server.recovery.intents["A"];
         let (worker, _peer) = fixture.cpu_worker("A");
         let mut owner = generation("A", worker.ticket.request);
         owner.ticket = worker.ticket;
-        owner.intent = intent;
         owner.root_created = true;
         owner.authorized = true;
         owner.launch_pending = false;
@@ -1367,7 +1363,6 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
             )
             .unwrap();
         }
-        assert_eq!(fixture.server.recovery.intents["A"], intent);
         assert!(fixture.server.enabled.contains("A"));
         assert!(
             fixture
@@ -1392,7 +1387,6 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
         // synthetic scope interface refuses any positive retirement proof.
         assert!(fixture.server.poll().is_err());
         assert!(fixture.server.test_restarts("A"));
-        assert_eq!(fixture.server.recovery.intents["A"], intent);
         assert!(fixture.server.recovery.has_output("A"));
     }
 }
@@ -1478,10 +1472,7 @@ impl GroupPair {
         let mut owner = fixture.assignment("A");
         owner.output = GROUP_KEY.into();
         let recovery = &mut fixture.server.recovery;
-        recovery.change_intent(GROUP_KEY).unwrap();
-        let intent = recovery.intents[GROUP_KEY];
         let mut running = generation(GROUP_KEY, RUNNING.request);
-        running.intent = intent;
         running.scope = Some(stand_in_child_scope(&scopes, "worker-900", true));
         running.launch_pending = false;
         running.authorized = true;
@@ -1554,7 +1545,6 @@ fn running_web_group() -> GroupPair {
     owner.output = GROUP_KEY.into();
     let recovery = &mut fixture.server.recovery;
     recovery.test_capability(&scopes);
-    recovery.change_intent(GROUP_KEY).unwrap();
     recovery
         .register_group_with(&owner, RUNNING, stand_in_create(&scopes))
         .unwrap();
@@ -1651,10 +1641,6 @@ fn group_candidate_is_a_second_held_generation_in_the_group_scope() {
     let candidate = &recovery.generations[&CANDIDATE.request];
     assert_eq!(candidate.role, Role::Candidate);
     assert!(candidate.launch_pending && !candidate.closed);
-    assert_eq!(
-        candidate.intent,
-        recovery.generations[&RUNNING.request].intent
-    );
     let status = recovery.status();
     let roles: Vec<_> = status["generations"]
         .as_array()
@@ -1783,13 +1769,10 @@ fn group_candidate_failure_stays_out_of_the_group_restart_episode() {
 #[test]
 fn group_takeover_makes_the_candidate_answer_for_the_group_and_retires_the_old_as_history() {
     let mut pair = GroupPair::with_candidate();
-    let before = pair.recovery().intents[GROUP_KEY];
     pair.recovery().take_over_group(CANDIDATE.request).unwrap();
     let recovery = pair.recovery();
-    let intent = recovery.intents[GROUP_KEY];
-    assert!(intent > before, "the switch is a fresh user intent");
     let candidate = &recovery.generations[&CANDIDATE.request];
-    assert_eq!((candidate.role, candidate.intent), (Role::Ordinary, intent));
+    assert_eq!(candidate.role, Role::Ordinary);
     assert_eq!(
         recovery.generations[&RUNNING.request].role,
         Role::Superseded
@@ -1816,11 +1799,7 @@ fn group_takeover_makes_the_candidate_answer_for_the_group_and_retires_the_old_a
     worker.ticket = CANDIDATE;
     worker.error = Some("new generation crashed".into());
     pair.recovery().failed_active(&worker);
-    let failing: Vec<_> = pair
-        .recovery()
-        .failing()
-        .map(|(_, request)| request)
-        .collect();
+    let failing: Vec<_> = pair.recovery().failing().collect();
     assert_eq!(failing, [CANDIDATE.request]);
     pair.reaped(CANDIDATE.request, None, killed());
     pair.fixture.server.poll_owned_recovery().unwrap();

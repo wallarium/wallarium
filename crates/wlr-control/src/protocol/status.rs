@@ -598,6 +598,9 @@ pub enum SeparateReason {
     /// the content (decision `shared/post-prepare-refusals-not-static`); it
     /// stays separate until the content or the engine changes.
     RefusedAfterPrepare,
+    /// A Shared process did not show the wallpaper here; it stays separate
+    /// until a wallpaper is chosen again for this output.
+    SharedProcessFailed,
     /// This installation cannot run Shared processes (no delegated scope).
     NoDelegation,
 }
@@ -609,6 +612,7 @@ closed_code_enum!(SeparateReason {
     Pointer => "pointer",
     UnsupportedKind => "unsupported-kind",
     RefusedAfterPrepare => "refused-after-prepare",
+    SharedProcessFailed => "shared-process-failed",
     NoDelegation => "no-delegation",
 });
 

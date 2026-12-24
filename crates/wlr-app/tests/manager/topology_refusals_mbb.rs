@@ -1270,7 +1270,7 @@ fn detached_scope_proof_keeps_a_late_stop_observation_failure() {
     server
         .recovery
         .test_hold_removable_generation("A", ticket, &scopes);
-    server.recovery.supersede_current("A");
+    server.test_supersede("A");
     let scope_events = scopes.join(format!("worker-{}/cgroup.events", ticket.request));
     fs::write(&scope_events, b"populated 1\n").unwrap();
     let earlier = server.rejections.owed("A").unwrap();
@@ -1372,7 +1372,7 @@ fn assert_unclean_stale_cleanup_outcome(observation: StaleScopeObservation) {
     let scope_first = matches!(observation, StaleScopeObservation::BeforeWorkerPoll);
     if scope_first {
         // Model a generation superseded by a rollback.
-        fixture.server().recovery.supersede_current("A");
+        fixture.server().test_supersede("A");
     }
     let reaped_during_stop = matches!(observation, StaleScopeObservation::ReapedDuringStop);
     if reaped_during_stop {
@@ -1828,6 +1828,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     server
         .recovery
         .test_hold_removable_generation("A", ticket, &scopes);
+    server.begin_tries(ticket.request, &["A".to_owned()]);
     send(
         &mut peer,
         &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,

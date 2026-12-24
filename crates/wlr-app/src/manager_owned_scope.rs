@@ -1,4 +1,5 @@
 //! Current-manager generation domains. A saved name is never scope authority.
+use super::attempt::AttemptNumber;
 use super::controller_audio::group_id;
 use super::doubt::Doubt;
 use super::*;
@@ -263,7 +264,8 @@ enum Role {
 struct Generation {
     output: String,
     ticket: Ticket,
-    intent: u64,
+    /// For which try of which output it was started, or taken over since.
+    tries: BTreeMap<String, AttemptNumber>,
     role: Role,
     web: bool,
     scope: Option<Scope>,
@@ -358,13 +360,6 @@ impl Generation {
     }
 }
 
-// A bounded metadata snapshot for unpublished user-intent transactions. Kernel
-// authority/Child/audio owners are never cloned or rolled back by this snapshot.
-pub(super) struct IntentSnapshot {
-    intents: BTreeMap<String, u64>,
-    next_intent: u64,
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Shutdown {
     Signal,
@@ -390,8 +385,6 @@ pub(super) struct Recovery {
     /// A generation of this manager epoch was released without proof that all
     /// its processes ended: no later shutdown can certify clean cleanup.
     unconfirmed_release: bool,
-    intents: BTreeMap<String, u64>,
-    next_intent: u64,
     generations: BTreeMap<u64, Generation>,
     /// The `now` of the last pass that observed restarted owners and took due
     /// retries: a backoff or stable run ending after it still needs a pass.
@@ -426,16 +419,6 @@ impl Recovery {
         );
         Ok(())
     }
-    pub(super) fn snapshot_intent(&self) -> IntentSnapshot {
-        IntentSnapshot {
-            intents: self.intents.clone(),
-            next_intent: self.next_intent,
-        }
-    }
-    pub(super) fn restore_intent(&mut self, previous: IntentSnapshot) {
-        self.intents = previous.intents;
-        self.next_intent = previous.next_intent;
-    }
     pub(super) fn probe_fence() -> Self {
         let mut recovery = Self::default();
         recovery.set_capability(Capability::probe());
@@ -455,16 +438,8 @@ impl Recovery {
     }
     pub(super) fn status(&self) -> Value {
         let receipts: Vec<&Value> = self.receipts.iter().map(|(_, receipt)| receipt).collect();
-        let generations:Vec<_>=self.generations.values().map(|generation|json!({"output":generation.output,"request":generation.ticket.request,"intent":generation.intent,"role":match generation.role {Role::Ordinary=>"ordinary",Role::Candidate=>"candidate",Role::Superseded=>"superseded"},"scope":generation.scope.as_ref().map(Scope::identity),"closed":generation.closed,"launch_pending":generation.launch_pending,"root_created":generation.root_created,"root_reaped":generation.root_reaped,"clean_receipt":generation.clean,"audio":format!("{:?}",generation.audio),"failure":generation.failure})).collect();
+        let generations:Vec<_>=self.generations.values().map(|generation|json!({"output":generation.output,"request":generation.ticket.request,"role":match generation.role {Role::Ordinary=>"ordinary",Role::Candidate=>"candidate",Role::Superseded=>"superseded"},"scope":generation.scope.as_ref().map(Scope::identity),"closed":generation.closed,"launch_pending":generation.launch_pending,"root_created":generation.root_created,"root_reaped":generation.root_reaped,"clean_receipt":generation.clean,"audio":format!("{:?}",generation.audio),"failure":generation.failure})).collect();
         json!({"generations":generations,"policy":if self.capability.is_some(){"delegated-v1"}else{"unsupported"},"unsupported_reason":self.unsupported_reason(),"held_generations":self.generations.len(),"receipts":receipts})
-    }
-    pub(super) fn change_intent(&mut self, name: &str) -> Result<()> {
-        self.next_intent = self
-            .next_intent
-            .checked_add(1)
-            .context("recovery intent exhausted")?;
-        self.intents.insert(name.to_owned(), self.next_intent);
-        Ok(())
     }
     /// The generation of `ticket` no longer decides about its output.
     pub(super) fn superseded(&self, ticket: Ticket) -> bool {
@@ -539,13 +514,12 @@ impl Recovery {
         web: bool,
         scope: Option<Scope>,
     ) {
-        let intent = self.intents.get(&assignment.output).copied().unwrap_or(0);
         self.generations.insert(
             ticket.request,
             Generation {
                 output: assignment.output.clone(),
                 ticket,
-                intent,
+                tries: BTreeMap::new(),
                 role,
                 web,
                 scope,
@@ -646,20 +620,52 @@ impl Recovery {
         generation.launch_pending = false;
         generation.authorized = true;
     }
-    /// The generations that failed by themselves and are not proven gone, with
-    /// their owners.
-    pub(super) fn failing(&self) -> impl Iterator<Item = (&str, u64)> {
+    /// The generations that failed by themselves and are not proven gone.
+    pub(super) fn failing(&self) -> impl Iterator<Item = u64> {
         self.generations
             .iter()
             .filter(|(_, generation)| generation.failed && !generation.counted)
-            .map(|(request, generation)| (generation.output.as_str(), *request))
+            .map(|(request, _)| *request)
     }
-    /// The generation of the current intent of `name` was refused. It still owns
-    /// its cleanup; its receipt belongs to that generation alone.
-    pub(super) fn supersede_current(&mut self, name: &str) {
-        let intent = self.intents.get(name).copied().unwrap_or(0);
+    /// The try of `name` that generation `request` runs for.
+    pub(super) fn try_of(&self, request: u64, name: &str) -> Option<AttemptNumber> {
+        self.generations.get(&request)?.tries.get(name).copied()
+    }
+    /// The owner of generation `request`, which a test put there without tries.
+    #[cfg(test)]
+    pub(super) fn test_owner_without_tries(&self, request: u64) -> Option<&str> {
+        let generation = self.generations.get(&request)?;
+        generation
+            .tries
+            .is_empty()
+            .then_some(generation.output.as_str())
+    }
+    /// Generation `request` runs for these tries of its outputs.
+    pub(super) fn begin_tries(&mut self, request: u64, tries: BTreeMap<String, AttemptNumber>) {
+        if let Some(generation) = self.generations.get_mut(&request) {
+            generation.tries = tries;
+        }
+    }
+    /// Generation `request` runs on for another try of `name`. `false`: it did
+    /// already.
+    pub(super) fn adopt_try(&mut self, request: u64, name: &str, number: AttemptNumber) -> bool {
+        self.generations
+            .get_mut(&request)
+            .is_some_and(|generation| {
+                generation.tries.insert(name.to_owned(), number) != Some(number)
+            })
+    }
+    /// The wallpaper of `name` is gone: no process answers for it any more.
+    pub(super) fn forget_tries(&mut self, name: &str) {
         for generation in self.generations.values_mut() {
-            if generation.output == name && generation.intent == intent {
+            generation.tries.remove(name);
+        }
+    }
+    /// The generations started for try `number` of `name`, which was refused.
+    /// They still own their cleanup; their receipts belong to them alone.
+    pub(super) fn supersede_try(&mut self, name: &str, number: AttemptNumber) {
+        for generation in self.generations.values_mut() {
+            if generation.output == name && generation.tries.get(name) == Some(&number) {
                 generation.role = Role::Superseded;
             }
         }
@@ -719,8 +725,7 @@ impl Recovery {
             generation.close(worker.error.as_deref(), Instant::now());
             return;
         }
-        let current = self.intents.get(&generation.output).copied().unwrap_or(0);
-        if generation.intent != current || generation.scope.is_none() {
+        if generation.scope.is_none() {
             return;
         }
         generation.close(worker.error.as_deref(), Instant::now());
@@ -876,8 +881,7 @@ impl Recovery {
     }
     /// The candidate generation `request` takes its group over when the
     /// old generation starts retiring (`RetiringOld`): the candidate becomes
-    /// the ordinary generation under a fresh intent of the key (a new restart
-    /// count), every other generation of the key is superseded.
+    /// the ordinary generation, every other one of the key is superseded.
     pub(super) fn take_over_group(&mut self, request: u64) -> Result<()> {
         let generation = self
             .generations
@@ -892,45 +896,18 @@ impl Recovery {
             "a retiring candidate cannot take its group over"
         );
         let key = generation.output.clone();
-        self.change_intent(&key)?;
-        self.give_intent(&key, request);
-        Ok(())
-    }
-    /// The generation `request` alone decides about `key` from now on.
-    fn give_intent(&mut self, key: &str, request: u64) {
-        let intent = self.intents.get(key).copied().unwrap_or(0);
         for generation in self
             .generations
             .values_mut()
             .filter(|generation| generation.output == key)
         {
-            if generation.ticket.request == request {
-                generation.role = Role::Ordinary;
-                generation.intent = intent;
+            generation.role = if generation.ticket.request == request {
+                Role::Ordinary
             } else {
-                generation.role = Role::Superseded;
-            }
+                Role::Superseded
+            };
         }
-    }
-    /// The generation of `ticket` was launched under an earlier intent of its
-    /// output than the current one.
-    pub(super) fn holds_earlier_intent(&self, ticket: Ticket) -> bool {
-        self.generations
-            .get(&ticket.request)
-            .is_some_and(|generation| {
-                let current = self.intents.get(&generation.output).copied().unwrap_or(0);
-                !generation.closed && generation.intent != current
-            })
-    }
-    /// The running generation of `ticket` serves the current intent of its
-    /// output although it was launched under an earlier one. What a process
-    /// launched for that intent left behind is not its history.
-    pub(super) fn keep_for_current_intent(&mut self, ticket: Ticket) {
-        let Some(generation) = self.generations.get(&ticket.request) else {
-            return;
-        };
-        let key = generation.output.clone();
-        self.give_intent(&key, ticket.request);
+        Ok(())
     }
     pub(super) fn doubt(&self, request: u64) -> Option<&Doubt> {
         self.generations.get(&request)?.doubt.as_ref()
@@ -1259,12 +1236,15 @@ impl Server {
             None => vec![proof.output.clone()],
         };
         for name in &names {
+            let Some(number) = self.try_of(proof.request, name) else {
+                continue;
+            };
             // The one retry after the previous wallpaper went needs the clean
             // receipt of every process before it, not only its extinct scope.
             if proof.clean != Some(true) && self.retry_armed(name) {
                 self.stop_armed_retry(name);
             } else if failed {
-                self.process_failed(name, compositor_lost, now);
+                self.process_failed(name, number, compositor_lost, now);
             }
         }
         if failed && let Some(id) = group_id(&proof.output) {
@@ -1399,6 +1379,7 @@ impl Server {
             settled = crate::web::finish(settled, self.expire_group_successor_waits(now));
         }
         settled?;
+        self.adopt_showing_processes();
         self.observe_running_outputs(now);
         // Every retry due at `now` is taken below or blocked by a state that
         // changes only on a request or an observed transition.
@@ -2013,13 +1994,12 @@ impl Recovery {
     }
     #[cfg(test)]
     fn test_hold_worker(&mut self, output: &str, ticket: Ticket, scope: Option<Scope>, web: bool) {
-        let intent = self.intents.get(output).copied().unwrap_or(0);
         self.generations.insert(
             ticket.request,
             Generation {
                 output: output.to_owned(),
                 ticket,
-                intent,
+                tries: BTreeMap::new(),
                 role: Role::Ordinary,
                 web,
                 scope,

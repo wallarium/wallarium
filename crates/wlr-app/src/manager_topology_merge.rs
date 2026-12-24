@@ -42,6 +42,7 @@ pub(crate) struct TopologyInputs {
     running_recipes: BTreeMap<String, Assignment>,
     refusal_cache: RefusalCache,
     blocked: BTreeMap<String, Option<Home>>,
+    alone: BTreeSet<String>,
 }
 
 /// The process an output shows or prepares its wallpaper in.
@@ -207,6 +208,7 @@ impl Server {
                 .filter(|name| self.output_absent(name))
                 .cloned()
                 .collect(),
+            alone: self.alone().cloned().collect(),
             shared_processes: self.desktop.manager().shared_processes,
             pointer: self.desktop.manager().pointer,
             shared_capability: self.can_plan_shared(),
@@ -271,12 +273,17 @@ impl Server {
             .filter(|name| !answered.contains(*name) && self.output_requires_recovery(name))
             .map(|name| (name, self.home_as_planned(name, assignments)))
             .collect();
+        let alone: BTreeSet<String> = self
+            .alone()
+            .filter(|name| !answered.contains(*name))
+            .cloned()
+            .collect();
         if blocked.is_empty() {
-            return self.plan_outputs(assignments, enabled, settings);
+            return self.plan_outputs(assignments, enabled, settings, &alone);
         }
         let mut launchable = enabled.clone();
         loop {
-            let mut plan = self.plan_outputs(assignments, &launchable, settings);
+            let mut plan = self.plan_outputs(assignments, &launchable, settings, &alone);
             let left_out: Vec<String> = plan
                 .shared()
                 .values()
@@ -393,6 +400,7 @@ impl Server {
         assignments: &BTreeMap<String, Assignment>,
         enabled: &BTreeSet<String>,
         settings: ManagerPower,
+        alone: &BTreeSet<String>,
     ) -> TopologyPlan {
         let environment = Environment {
             shared_processes: settings.shared_processes,
@@ -400,7 +408,9 @@ impl Server {
             shared_capability: self.can_plan_shared(),
         };
         let mut previous = self.desired_topology().shared().clone();
-        let facts = ProjectFacts::with_running(&self.groups).with_pointer_memo(self);
+        let facts = ProjectFacts::with_running(&self.groups)
+            .with_pointer_memo(self)
+            .with_alone(alone);
         let mut switching_absent: BTreeSet<&str> = BTreeSet::new();
         if environment.shared_processes && environment.shared_capability {
             // A whole group's new recipe is planned with its waiting members

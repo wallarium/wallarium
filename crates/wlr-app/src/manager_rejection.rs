@@ -590,7 +590,6 @@ impl Server {
     /// debt before recording the new one.
     pub(super) fn owe_transactions(&mut self, touched: &BTreeSet<String>) {
         for name in touched {
-            self.launch_budgets.remove(name);
             self.supersede_transaction(name);
             self.rejections.owed.insert(
                 name.clone(),
@@ -715,7 +714,7 @@ impl Server {
     }
 
     /// Moves the outputs to the processes the plan gives them now.
-    fn replan(&mut self) {
+    pub(super) fn replan(&mut self) {
         let before = self.desired_topology();
         let next = self.planned(&self.desired, &self.enabled);
         let moved = self.set_desired(&next).and_then(|()| {
@@ -975,6 +974,15 @@ impl Server {
             self.showing_transaction_process(name),
             Some(PresentationProcess::Independent(request)) if request == ticket.request
         )
+    }
+
+    /// The process that shows the accepted assignment of `name`.
+    pub(super) fn showing_request(&self, name: &str) -> Option<u64> {
+        Some(match self.showing_transaction_process(name)? {
+            PresentationProcess::Shared(request) | PresentationProcess::Independent(request) => {
+                request
+            }
+        })
     }
 
     fn showing_transaction_process(&self, name: &str) -> Option<PresentationProcess> {
@@ -1436,7 +1444,7 @@ impl Server {
         }
         for (name, fallback) in &restore {
             let Some(previous) = &fallback.previous else {
-                self.attempts.remove(name);
+                self.forget_attempts(name);
                 continue;
             };
             let of = super::topology_refusals::refusal_key(previous);
@@ -1445,11 +1453,15 @@ impl Server {
             };
             let kind = StopKind::of_refusal(code);
             let problem = crate::manager::problem(protocol::ProblemCode::ActivationFailed, reason);
+            let refused = attempts.number();
             attempts.go_back(of, kind, problem);
             if let Some(required) = fallback.recovery.as_ref().and_then(|r| r.required.clone())
                 && attempts.waits_for_recover().is_none()
             {
                 attempts.halt(StopKind::Repeats, required);
+            }
+            if fallback.recovery.is_some() {
+                self.recovery.supersede_try(name, refused);
             }
         }
         // Restore the settings before planning the fallback topology.
@@ -1544,11 +1556,6 @@ impl Server {
             .collect();
         self.fail_outputs(&others, code, reason);
         // Apply the plan after saving the restored setting and assignments.
-        for (name, fallback) in &restore {
-            if fallback.recovery.is_some() {
-                self.recovery.supersede_current(name);
-            }
-        }
         let target = self.desired_topology();
         if let Err(error) =
             self.apply_topology(super::topology::diff_topology(&topology_before, &target))

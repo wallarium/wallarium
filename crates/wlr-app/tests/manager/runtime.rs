@@ -2666,33 +2666,6 @@ fn owed_launch_does_not_start_during_terminate() {
     );
 }
 
-// не запускался
-#[test]
-fn failed_second_recovery_target_preserves_first_guard() {
-    let (mut fixture, _confirmed, _b_peer) = recovery_with_running_neighbor();
-    fixture
-        .server
-        .test_stop(
-            "A",
-            wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
-            "previous A cleanup refusal",
-        )
-        .unwrap();
-    let before = fixture.server.recovery_requirement("A").cloned();
-    let selected = OutputSet::new(vec!["A".into(), "B".into()]).unwrap();
-    assert!(
-        run_accepted(
-            &mut fixture.server,
-            Request::Recover {
-                outputs: Some(selected)
-            }
-        )
-        .is_err()
-    );
-    assert_eq!(fixture.server.launch_stop("A").cloned(), before);
-    assert!(fixture.server.candidates.is_empty());
-}
-
 fn recovery_with_running_neighbor() -> (Fixture, Assignment, UnixStream) {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
@@ -2878,7 +2851,10 @@ fn assert_audio_actor_join_releases_recovery(
     let launched = &server.candidates["A"];
     let pending = server.state.outputs["A"].pending.as_ref().unwrap();
     assert_eq!(pending.ticket, launched.ticket);
-    assert_eq!(pending.assignment, confirmed);
+    assert_eq!(
+        pending.assignment, server.desired["A"],
+        "what is wanted, not what was confirmed"
+    );
     assert!(launched.ticket.request > candidate.request);
     assert_eq!(server.active["B"].stage, Stage::Active);
     assert_eq!(
@@ -2944,17 +2920,16 @@ fn recover_all_skips_healthy_output() {
     assert_eq!(pending.assignment, confirmed);
     assert!(server.rejections.owed("B").is_none());
 
-    let error = run_accepted(
+    // Named, a healthy output is left alone as well.
+    let before = server.revision;
+    run_accepted(
         server,
         Request::Recover {
             outputs: outputs(Some("B")),
         },
     )
-    .unwrap_err();
-    assert_eq!(
-        control::error_code(&error, server.uncertain),
-        ErrorCode::RecoveryRequired
-    );
+    .unwrap();
+    assert_eq!(server.revision, before);
     assert!(server.state.outputs["B"].running);
     assert_eq!(server.active["B"].stage, Stage::Active);
     assert_eq!(
@@ -4883,7 +4858,7 @@ fn a_rejected_crash_keeps_the_requirement_of_the_previous_assignment() {
         server
             .test_stop("A", ProblemCode::RestartExhausted, "gave up")
             .unwrap();
-        server.recovery.supersede_current("A");
+        server.test_supersede("A");
         if scope_first {
             server.recovery.close(ticket, "crashed", Instant::now());
         }
@@ -4969,7 +4944,6 @@ fn a_wallpaper_kept_after_a_change_restarts_after_its_crash() {
         fixture.server.enabled.insert("A".into());
         let running = showing_scene(&mut fixture, &shown);
 
-        fixture.server.recovery.change_intent("A").unwrap();
         if kept != KeptBy::LiveChange {
             let server = &mut fixture.server;
             let (previous, enabled) = (server.desired_edit(), server.enabled.clone());
@@ -5028,8 +5002,12 @@ fn a_wallpaper_being_replaced_is_not_restarted() {
     let running = showing_scene(&mut fixture, &shown);
     let (mut candidate, _peer) = fixture.cpu_worker("A");
     let server = &mut fixture.server;
-    server.recovery.change_intent("A").unwrap();
+    let names = BTreeSet::from(["A".to_owned()]);
+    let before = server.desired.clone();
+    server.begin_tries(running.request, &["A".to_owned()]);
+    server.wallpaper_shown("A");
     server.desired.insert("A".into(), next.clone());
+    server.follow_command(&names, &names, &before, attempt::Asked::Choice);
     server.persist(None, true).unwrap();
     candidate.ticket = server.state.begin(next, Instant::now()).unwrap();
     candidate.stage = Stage::Preparing;
@@ -5040,7 +5018,6 @@ fn a_wallpaper_being_replaced_is_not_restarted() {
     server.candidates.insert("A".into(), candidate);
     server.poll().unwrap();
     assert!(!server.recovery.superseded(preparing));
-    assert!(server.recovery.holds_earlier_intent(running));
 
     let worker = server.active.get_mut("A").unwrap();
     worker.owned.request_stop().unwrap();

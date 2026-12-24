@@ -527,6 +527,8 @@ pub(crate) struct ProjectFacts<'runtime> {
     >,
     running: Option<&'runtime BTreeMap<String, GroupWorker>>,
     pointer_memo: Option<&'runtime Server>,
+    /// Outputs a Shared process failed for: alone until their next try.
+    alone: BTreeSet<String>,
 }
 
 impl<'runtime> ProjectFacts<'runtime> {
@@ -541,6 +543,11 @@ impl<'runtime> ProjectFacts<'runtime> {
     /// Reuses pointer analysis between planning and independent worker launches.
     pub(super) fn with_pointer_memo(mut self, server: &'runtime Server) -> Self {
         self.pointer_memo = Some(server);
+        self
+    }
+
+    pub(super) fn with_alone(mut self, alone: &BTreeSet<String>) -> Self {
+        self.alone.clone_from(alone);
         self
     }
 
@@ -570,6 +577,9 @@ impl TopologyFacts for ProjectFacts<'_> {
         assignment: &Assignment,
         global_pointer: bool,
     ) -> Result<(), SeparateReason> {
+        if self.alone.contains(&assignment.output) {
+            return Err(SeparateReason::SharedProcessFailed);
+        }
         // A project that does not resolve does not run at all; it is not
         // shared either.
         let source = self

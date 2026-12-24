@@ -1630,6 +1630,10 @@ fn process_restart_is_optional_and_exact() {
         json!("refused-after-prepare"),
     );
     exact(&SeparateReason::NoDelegation, json!("no-delegation"));
+    exact(
+        &SeparateReason::SharedProcessFailed,
+        json!("shared-process-failed"),
+    );
     exact(&SeparateReason::RecipeDiffers, json!("recipe-differs"));
 }
 

@@ -1064,14 +1064,6 @@ impl Server {
         }
         self.offer_next_revision(conn, stop)?;
         let names: BTreeSet<String> = outputs.as_slice().iter().cloned().collect();
-        // Intent invalidation can still refuse the whole request before saving.
-        let previous_recovery = self.recovery.snapshot_intent();
-        for name in &names {
-            if let Err(error) = self.recovery.change_intent(name) {
-                self.recovery.restore_intent(previous_recovery);
-                return Err(error);
-            }
-        }
         let current = self.desired_edit();
         let before = (self.shared_desired.clone(), self.enabled.clone());
         self.enabled.retain(|name| !names.contains(name));
@@ -1084,7 +1076,6 @@ impl Server {
             if !self.uncertain {
                 self.desired.extend(removed);
                 (self.shared_desired, self.enabled) = before;
-                self.recovery.restore_intent(previous_recovery);
             }
             return Err(error);
         }
@@ -1095,7 +1086,7 @@ impl Server {
         for name in &names {
             registry_changed |= self.seen_outputs.forget(name);
             self.supersede_transaction(name);
-            self.attempts.remove(name);
+            self.forget_attempts(name);
             self.launches
                 .remove(&super::group_runtime::Launch::Output(name.clone()));
             self.rejections.forget(name);
@@ -1242,13 +1233,6 @@ impl Server {
         let previous_edit = self.desired_edit();
         let previous_shared = self.shared_desired.clone();
         let previous_enabled = self.enabled.clone();
-        let previous_recovery = self.recovery.snapshot_intent();
-        for name in names {
-            if let Err(error) = self.recovery.change_intent(name) {
-                self.recovery.restore_intent(previous_recovery);
-                return Err(error);
-            }
-        }
         let mut previous = BTreeMap::new();
         for name in names {
             self.enabled.remove(name);
@@ -1269,7 +1253,6 @@ impl Server {
             if !self.uncertain {
                 self.shared_desired = previous_shared;
                 self.enabled = previous_enabled;
-                self.recovery.restore_intent(previous_recovery);
                 for (name, (desired, confirmed)) in previous {
                     if let Some(desired) = desired {
                         self.desired.insert(name.clone(), desired);
@@ -1287,7 +1270,7 @@ impl Server {
         let mut failures = OutputFailures::default();
         for name in names {
             self.supersede_transaction(name);
-            self.attempts.remove(name);
+            self.forget_attempts(name);
             self.launches
                 .remove(&super::group_runtime::Launch::Output(name.clone()));
             self.state.cancel(name);

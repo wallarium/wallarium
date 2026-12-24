@@ -2347,6 +2347,7 @@ impl Server {
             .context("no candidate to abort")?;
         let aborted = self.abort_candidate(
             &mut candidate,
+            false,
             wlr_control::protocol::RejectedCode::ActivationFailed,
             reason,
         );
@@ -2356,10 +2357,12 @@ impl Server {
 
     /// The candidate retires before `RetiringOld`: its root is stopped, its
     /// member tickets are dropped and the assignment is rejected with
-    /// `code`. Nothing of the running generation is touched.
+    /// `code`. Nothing of the running generation is touched. `refused`: it
+    /// failed by itself and does not merely give way.
     fn abort_candidate(
         &mut self,
         candidate: &mut GroupWorker,
+        refused: bool,
         code: wlr_control::protocol::RejectedCode,
         reason: &str,
     ) -> Result<()> {
@@ -2412,8 +2415,16 @@ impl Server {
             if !outputs.is_empty() {
                 // The owed launch ran and failed on its own: the same launch
                 // would fail again (decision
-                // `shared/no-candidate-without-output`).
+                // `shared/no-candidate-without-output`). What shows stays; until
+                // the next choice these outputs run separately.
                 self.launches.remove(&Launch::Group(id.clone()));
+                if refused {
+                    let failure = crate::manager::problem(ProblemCode::ActivationFailed, reason);
+                    for name in &outputs {
+                        self.refuse_try(name, true, StopKind::of_refusal(code), failure.clone());
+                    }
+                    self.replan();
+                }
             }
         }
         if let Err(error) = stopped
@@ -2537,7 +2548,7 @@ impl Server {
                     };
                     result = crate::web::finish(
                         result,
-                        self.abort_candidate(&mut candidate, code, &reason),
+                        self.abort_candidate(&mut candidate, true, code, &reason),
                     );
                 }
             }
@@ -3432,7 +3443,8 @@ impl Server {
                 // transition 7): no rollback, no `recovery_required`.
                 separated = true;
                 group.terminal.separated_after_refusal = true;
-                self.recovery.failed_active(&group.worker);
+                self.recovery
+                    .close(group.worker.ticket, &reason, Instant::now());
                 let members: Vec<String> = group
                     .members
                     .iter()
@@ -3535,7 +3547,7 @@ impl Server {
                 self.state
                     .cancel_ticket(name, member.expected.address.ticket);
                 let failure = crate::manager::problem(code.clone(), &reason);
-                self.refuse_launches(name, StopKind::Repeats, failure);
+                self.refuse_try(name, true, StopKind::Repeats, failure);
                 Ok(())
             } else {
                 // The scope of the root proves its end, or raises the doubt at
@@ -3690,6 +3702,7 @@ impl Server {
             self.persist(None, self.runtime_active())?;
             return Err(error);
         }
+        self.begin_tries(ticket.request, &member_names);
         let members_addresses: Vec<MemberAddress> = members
             .iter()
             .map(|member| member.expected.address.clone())
@@ -5161,6 +5174,12 @@ impl Server {
                 continue;
             }
             let member = &mut group.members[index];
+            if member.first_frame_confirmed() {
+                // The gate asked for this frame. The sound of the process, which
+                // the member still waits for, has a judge of its own.
+                member.deadline = None;
+                continue;
+            }
             let name = member.expected.address.output.clone();
             if member.stage == MemberStage::Detaching {
                 group.dirty = true;

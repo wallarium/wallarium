@@ -15,8 +15,10 @@ use std::time::Instant;
 use anyhow::Result;
 use wlr_control::protocol::{Problem, ProblemCode, ProcessRestart, RejectedCode, RestartState};
 
+#[cfg(test)]
 use super::controller_audio::group_id;
 use super::group_runtime::Launch;
+use super::group_runtime::output_owners::Owner;
 use super::rejection::Subject;
 use super::topology::RefusalKey;
 use super::topology_refusals::refusal_key;
@@ -571,6 +573,11 @@ impl Attempts {
         self.wanted.number
     }
 
+    /// Some process showed it.
+    pub(super) fn has_shown(&self) -> bool {
+        self.wanted.progress == Progress::Shown
+    }
+
     /// The one retry after the previous wallpaper went is under way.
     pub(super) fn retry_armed(&self) -> bool {
         self.wanted.retry_used
@@ -619,7 +626,7 @@ impl Server {
         let now = Instant::now();
         for name in touched {
             let Some(wanted) = self.desired.get(name) else {
-                self.attempts.remove(name);
+                self.forget_attempts(name);
                 continue;
             };
             let changed = previous.get(name) != Some(wanted);
@@ -731,10 +738,25 @@ impl Server {
     }
 
     /// The process of `name` ended by itself, and its end is proven.
-    pub(super) fn process_failed(&mut self, name: &str, compositor_lost: bool, now: Instant) {
+    pub(super) fn process_failed(
+        &mut self,
+        name: &str,
+        number: AttemptNumber,
+        compositor_lost: bool,
+        now: Instant,
+    ) {
+        let replaced = matches!(
+            self.owners(name).preparing,
+            Some(Owner::Independent { .. } | Owner::Member { .. })
+        );
         let Some(attempts) = self.attempts_of(name) else {
             return;
         };
+        if replaced && attempts.number() == number {
+            // Another process of the same try prepares already.
+            attempts.fail_beside_successor(number, now);
+            return;
+        }
         let stopped = attempts.waits_for_recover().is_some();
         let limit = |failures: u8, window: usize| {
             let what = if compositor_lost {
@@ -749,7 +771,7 @@ impl Server {
         let (failures, window) = attempts.failures();
         let reason = limit(failures.saturating_add(1), window + 1);
         let problem = crate::manager::problem(ProblemCode::RestartExhausted, &reason);
-        attempts.fail(attempts.number(), now, problem, None);
+        attempts.fail(number, now, problem, None);
         if !stopped && attempts.waits_for_recover().is_some() {
             eprintln!("manager output {name}: {reason}");
             self.end_owed_change(name, &reason);
@@ -789,12 +811,96 @@ impl Server {
     /// The process of the wanted wallpaper of `name` failed by itself and is not
     /// proven gone yet.
     fn ending(&self, name: &str) -> bool {
-        self.recovery
-            .failing()
-            .any(|(owner, request)| match group_id(owner) {
-                None => owner == name,
-                Some(_) => self.root_holds(request, name),
-            })
+        let wanted = self
+            .attempts
+            .get(name)
+            .map_or(Some(AttemptNumber(1)), |attempts| Some(attempts.number()));
+        self.recovery.failing().any(|request| {
+            let number = self.try_of(request, name);
+            number.is_some() && number == wanted
+        })
+    }
+
+    /// The try of `name` that process `request` runs for.
+    pub(super) fn try_of(&self, request: u64, name: &str) -> Option<AttemptNumber> {
+        #[cfg(test)]
+        if let Some(owner) = self.recovery.test_owner_without_tries(request) {
+            let holds = owner == name || self.root_holds(request, name);
+            let wanted = self.attempts.get(name).map(Attempts::number);
+            return holds.then(|| wanted.unwrap_or(AttemptNumber(1)));
+        }
+        self.recovery.try_of(request, name)
+    }
+
+    /// Process `request` starts for the wallpapers `names` want now.
+    pub(super) fn begin_tries(&mut self, request: u64, names: &[String]) {
+        let tries = names
+            .iter()
+            .filter_map(|name| Some((name.clone(), self.attempts_of(name)?.begin())))
+            .collect();
+        self.recovery.begin_tries(request, tries);
+    }
+
+    /// A command can leave the process of an output running: nothing changed for
+    /// it, the change was applied live, or it was rejected. The process answers
+    /// for the try of that command from then on (decision
+    /// `manager/kept-process-holds-the-intent`).
+    pub(super) fn adopt_showing_processes(&mut self) {
+        let names: Vec<String> = self.enabled.iter().cloned().collect();
+        for name in names {
+            let Some(request) = self.showing_request(&name) else {
+                continue;
+            };
+            let Some(number) = self.attempts_of(&name).map(|attempts| attempts.number()) else {
+                continue;
+            };
+            if self.recovery.adopt_try(request, &name, number) {
+                self.wallpaper_shown(&name);
+            }
+        }
+    }
+
+    /// The process of try `number` failed before its first frame and there is
+    /// nothing to go back to. A wallpaper that has shown only fails once more,
+    /// and `shared`: runs separately until its next try.
+    pub(super) fn refuse_try(
+        &mut self,
+        name: &str,
+        shared: bool,
+        kind: StopKind,
+        failure: Problem,
+    ) {
+        let Some(attempts) = self.attempts_of(name) else {
+            return;
+        };
+        if !attempts.has_shown() {
+            self.refuse_launches(name, kind, failure);
+            return;
+        }
+        let number = attempts.number();
+        if shared {
+            attempts.part(number);
+        }
+        self.process_failed(name, number, false, Instant::now());
+        if self.owners(name).showing.is_none()
+            && let Some(output) = self.state.outputs.get_mut(name)
+        {
+            output.last_failure = Some(failure);
+        }
+    }
+
+    /// The outputs that run separately until their next try.
+    pub(super) fn alone(&self) -> impl Iterator<Item = &String> {
+        self.attempts
+            .iter()
+            .filter(|(_, attempts)| attempts.runs_alone())
+            .map(|(name, _)| name)
+    }
+
+    /// The wallpaper of `name` is not wanted any more.
+    pub(super) fn forget_attempts(&mut self, name: &str) {
+        self.attempts.remove(name);
+        self.recovery.forget_tries(name);
     }
 
     /// The manager starts the wallpaper of `name` again by itself: its failed
@@ -855,7 +961,9 @@ impl Server {
             if let Some(attempts) = self.attempts.get_mut(&name) {
                 attempts.resume(now);
             }
-            if let Err(error) = self.recovery.require_restart_capability() {
+            if let Err(error) = self.recovery.require_restart_capability()
+                && !self.owners(&name).has_process()
+            {
                 let reason = format!("{error:#}");
                 if let Err(error) = self.launch_failed(&name, &reason) {
                     eprintln!("manager output {name}: recording the failed restart: {error:#}");
@@ -970,7 +1078,9 @@ impl Server {
     pub(super) fn test_failed(&mut self, key: &str, now: Instant) {
         let names = self.test_outputs(key);
         for name in &names {
-            self.process_failed(name, false, now);
+            if let Some(number) = self.attempts_of(name).map(|attempts| attempts.number()) {
+                self.process_failed(name, number, false, now);
+            }
         }
         if let Some(id) = group_id(key) {
             self.silence_after_failures(id, &names, now);
@@ -1000,6 +1110,18 @@ impl Server {
             }
         }
         taken
+    }
+
+    /// The process for the wanted wallpaper of `name` was refused.
+    pub(super) fn test_supersede(&mut self, name: &str) {
+        if let Some(number) = self.attempts_of(name).map(|attempts| attempts.number()) {
+            let names = [name.to_owned()];
+            let requests: Vec<u64> = self.recovery.group_generations(name).collect();
+            for request in requests {
+                self.begin_tries(request, &names);
+            }
+            self.recovery.supersede_try(name, number);
+        }
     }
 
     /// The restarts due at `now` start.

@@ -1277,7 +1277,6 @@ fn capability_loss_keeps_a_started_shared_generation_owed() {
         member.actual_confirmed = false;
     }
     server.test_failed("A", Instant::now());
-    assert!(server.test_restarts("A"));
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let accepted = server.revision;
     lose_group_capability(&mut fixture);

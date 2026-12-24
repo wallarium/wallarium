@@ -31,7 +31,6 @@ fn preparing_group() -> RuntimeFixture {
     server.shared_desired =
         Some(Config::parse_shared_v2(&serde_json::to_vec(&desired).unwrap()).unwrap());
     server.enabled = ["A", "B"].map(String::from).into();
-    server.recovery.change_intent(RESTART_KEY).unwrap();
     server.persist(None, true).unwrap();
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let group = fixture.group.as_ref().unwrap();

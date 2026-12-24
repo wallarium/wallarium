@@ -497,7 +497,6 @@ fn an_accepted_show_that_fails_rolls_the_change_back() {
     }
     let output = &server.state.outputs["A"];
     assert!(output.pending.is_none(), "the change rolled back");
-    assert!(output.last_failure.is_none(), "nobody wanted it any more");
     assert_eq!(server.active["A"].ticket, shown, "the picture stays");
     assert!(server.recovery.parked.parked.is_empty());
 }

@@ -441,14 +441,6 @@ const _: () = assert!(
     "the ExecStop budget must leave at least one second for the durable save"
 );
 
-/// Refusal text while `last_error` blocks a mutation: the error itself and
-/// the way out, never a durability claim (decision `groups/last-error-refusal-recovery-required`).
-fn unrecovered_error(error: &str) -> String {
-    format!(
-        "manager has an unrecovered error ({error}); run recover, or stop until its processes have ended"
-    )
-}
-
 /// A command shared by the control dispatcher and the manager's internal callers.
 #[derive(Debug)]
 enum ManagerCommand {
@@ -2735,8 +2727,6 @@ struct Server {
     pictures: pictures::Pictures,
     /// Fallbacks of accepted assignments and their rejections (decision `manager/rollback-before-first-frame`).
     rejections: rejection::Rejections,
-    /// Owed process starts per output since the user last changed it.
-    launch_budgets: BTreeMap<String, crate::restart_policy::LaunchBudget>,
     /// Whether each desired output may be given a process, and why not.
     attempts: BTreeMap<String, attempt::Attempts>,
     /// Outputs `forget-output` forgot whose worker is still retiring: their
@@ -3816,7 +3806,6 @@ impl Server {
             events: control::Outbox::default(),
             hub: None,
             rejections: rejection::Rejections::default(),
-            launch_budgets: BTreeMap::new(),
             attempts,
             forgetting: BTreeSet::new(),
             // Keep start-up observations here until `serve` selects the registry store.
@@ -4240,9 +4229,8 @@ impl Server {
                 "previous manager cleanup is unconfirmed; recovery requires owned-scope verification, never PID adoption"
             )
         );
-        // A manager-wide error blocks mutations until `recover`, except a
-        // fresh Start or Apply when nothing is owned any more: no process,
-        // scope or audio can conflict with it (decision `groups/start-apply-allowed-on-last-error`).
+        // An error of the manager is only shown: what holds a launch back is the
+        // record of its output, or a named fault of the service itself.
         let owns_nothing = self.owns_nothing();
         if !matches!(command, ManagerCommand::Stop { .. }) && self.uncertain {
             return Err(control::Refusal::new(
@@ -4251,30 +4239,6 @@ impl Server {
             )
             .into());
         }
-        ensure!(
-            matches!(command, ManagerCommand::Stop { .. })
-                || self.last_error.is_none()
-                || matches!(
-                    command,
-                    ManagerCommand::Recover { .. }
-                        | ManagerCommand::Pause { .. }
-                        | ManagerCommand::Resume { .. }
-                        | ManagerCommand::DesktopPolicy { .. }
-                )
-                || (matches!(
-                    command,
-                    ManagerCommand::Start { .. } | ManagerCommand::Apply { .. }
-                ) && owns_nothing),
-            control::Refusal::new(
-                ErrorCode::RecoveryRequired,
-                unrecovered_error(
-                    self.last_error
-                        .as_ref()
-                        .and_then(|problem| problem.message.as_deref())
-                        .unwrap_or("unknown")
-                )
-            )
-        );
         let selected = command.outputs();
         let selects = |name: &str| selected.is_none_or(|set| set.contains(name));
         if let ManagerCommand::DesktopPolicy { mode } = command {
@@ -4375,43 +4339,34 @@ impl Server {
                 .assignments;
                 (assignments, Some(Activation::Apply))
             }
-            ManagerCommand::Start { .. } => (
-                self.desired.values().cloned().collect(),
-                Some(Activation::Start),
-            ),
-            ManagerCommand::Recover { outputs } => {
-                let mut assignments = self.state.confirmed().assignments;
-                // A blocked assignment can be settled before ever showing a
-                // frame (decision `manager/rollback-before-first-frame`).
-                assignments.extend(
-                    self.desired
-                        .values()
-                        .filter(|assignment| {
-                            self.state
-                                .outputs
-                                .get(&assignment.output)
-                                .is_some_and(|output| {
-                                    output.confirmed.is_none()
-                                        && self.output_requires_recovery(&assignment.output)
-                                })
-                        })
-                        .cloned(),
-                );
-                // The implicit independent selection skips steady owners
-                // (decision `manager/recover-all-skips-healthy-outputs`).
-                if outputs.is_none() {
-                    assignments
-                        .retain(|assignment| !self.healthy_running_output(&assignment.output));
-                    if assignments.is_empty()
-                        && !self.desired.is_empty()
-                        && self
-                            .desired
-                            .keys()
-                            .all(|name| self.healthy_running_output(name))
-                    {
-                        return conn.finish(self);
-                    }
+            ManagerCommand::Start { outputs } => {
+                let mut assignments: Vec<_> = self.desired.values().cloned().collect();
+                // The others start; one that needs `recover` says so in the
+                // status. Named, or alone, it is refused.
+                let blocked =
+                    |assignment: &Assignment| self.output_requires_recovery(&assignment.output);
+                if outputs.is_none() && !assignments.iter().all(blocked) {
+                    assignments.retain(|assignment| !blocked(assignment));
                 }
+                (assignments, Some(Activation::Start))
+            }
+            ManagerCommand::Recover { outputs } => {
+                // What the user wants, shown before or not. A healthy output is left
+                // alone, named or not (decision
+                // `manager/recover-all-skips-healthy-outputs`).
+                let named = |name: &String| outputs.as_ref().is_none_or(|set| set.contains(name));
+                let wanted = || self.desired.keys().filter(|name| named(name));
+                if wanted().next().is_some()
+                    && wanted().all(|name| self.healthy_running_output(name))
+                {
+                    return conn.finish(self);
+                }
+                let assignments = self
+                    .desired
+                    .values()
+                    .filter(|assignment| !self.healthy_running_output(&assignment.output))
+                    .cloned()
+                    .collect();
                 (assignments, Some(Activation::Recover))
             }
             ManagerCommand::Stop { .. } => (Vec::new(), None),
@@ -4488,6 +4443,7 @@ impl Server {
                     !assignments
                         .iter()
                         .any(|assignment| &assignment.output == *name)
+                        && !self.healthy_running_output(name)
                 })
             {
                 return Err(control::Refusal::new(
@@ -4543,7 +4499,6 @@ impl Server {
                 .transpose()?
                 .flatten();
             let manager = manager.unwrap_or_else(|| self.desktop.manager());
-            let recovery_before = self.recovery.snapshot_intent();
             let mut deferred = Vec::new();
             for assignment in &assignments {
                 // A live owner keeps its recovery intent on start.
@@ -4559,10 +4514,6 @@ impl Server {
                     && self.recovery.can_defer(&assignment.output)
                 {
                     deferred.push(assignment.output.clone());
-                }
-                if let Err(error) = self.recovery.change_intent(&assignment.output) {
-                    self.recovery.restore_intent(recovery_before);
-                    return Err(error);
                 }
             }
             let previous_shared = self.shared_desired.clone();
@@ -4602,7 +4553,6 @@ impl Server {
                     self.shared_desired = previous_shared;
                     self.desired = previous_desired;
                     self.enabled = previous_enabled;
-                    self.recovery.restore_intent(recovery_before);
                 }
                 return Err(error);
             }
@@ -4988,7 +4938,6 @@ impl Server {
     fn stop_outputs(&mut self, names: &BTreeSet<String>) -> Result<OutputFailures> {
         // Invalidate the entire selection before requesting any retirement.
         for name in names {
-            self.recovery.change_intent(name)?;
             self.enabled.remove(name);
             self.end_pause(name);
             for worker in self
@@ -5389,6 +5338,7 @@ impl Server {
         let source = self
             .recovery
             .register_launch(assignment, ticket, unshown.as_ref())?;
+        self.begin_tries(ticket.request, std::slice::from_ref(&assignment.output));
         let result = self.spawn_registered(assignment, ticket, source);
         if let Err(error) = &result {
             self.recovery.close(ticket, &bounded(error), Instant::now());
@@ -6130,7 +6080,6 @@ impl Server {
         let mut deferred: Result<()> = Ok(());
         let names: Vec<_> = self.active.keys().cloned().collect();
         for name in names {
-            self.keep_showing_worker(&name);
             let Some(mut worker) = self.active.remove(&name) else {
                 continue;
             };
@@ -6626,22 +6575,6 @@ impl Server {
         crate::web::finish(deferred, self.poll_owned_recovery_saved())
     }
 
-    /// A command gives its output a new intent before it is known whether
-    /// that needs another process. When the running worker alone shows what
-    /// the output wants (the change was rejected or taken back, or was
-    /// applied live), the intent is that worker's: its crash is restarted
-    /// (decision `manager/kept-process-holds-the-intent`).
-    fn keep_showing_worker(&mut self, name: &str) {
-        let Some(ticket) = self.active.get(name).map(|worker| worker.ticket) else {
-            return;
-        };
-        if self.recovery.holds_earlier_intent(ticket)
-            && self.independent_shows_wanted_assignment(name, ticket)
-        {
-            self.recovery.keep_for_current_intent(ticket);
-        }
-    }
-
     /// The active worker on `name` left `active` for good after its exit,
     /// seen either by the active poll or by `poll_owned_recovery` retiring
     /// its generation, whichever observes the exit first. The state records
@@ -6727,7 +6660,7 @@ impl Server {
         let subject = rejection::Subject::Output(name.to_owned());
         let rejected = self.reject_assignment(&subject, code, reason);
         if !matches!(rejected, Ok(true)) {
-            self.refuse_launches(name, attempt::StopKind::of_refusal(code), problem);
+            self.refuse_try(name, false, attempt::StopKind::of_refusal(code), problem);
         }
         // reject_assignment settles the owed events on error.
         if matches!(rejected, Ok(false)) {

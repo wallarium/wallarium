@@ -908,7 +908,6 @@ fn a_shared_failure_before_the_first_frame_names_the_action_on_each_output() {
     let mut group = fixture.group.take().unwrap();
     group.worker.stage = Stage::Preparing;
     let server = &mut fixture.base.server;
-    server.recovery.change_intent(RESTART_KEY).unwrap();
     let reason = "assignment 0 (output \"A\"): unknown config field \"properties\"";
     server.fail_group(&mut group, reason.into(), None).unwrap();
     let status = server.wire_status(&mut super::super::control::WireCache::default());

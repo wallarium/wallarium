@@ -1176,10 +1176,16 @@ fn a_merge_that_fails_on_its_own_is_not_launched_again() {
     world.sick_groups = true;
     let before = world.launches;
     world.settle("the failed merge");
-    assert_eq!(world.launches - before, 1);
+    assert_eq!(
+        world.launches - before,
+        2,
+        "the merge once, then B alone with the wallpaper it wants"
+    );
     assert!(world.server().launches.is_empty());
-    assert_eq!(world.shows("A"), Some(first.project.as_path()));
-    assert_eq!(world.shows("B"), Some(second.project.as_path()));
+    for name in ["A", "B"] {
+        assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
+        assert!(!world.server().output_requires_recovery(name), "{name}");
+    }
 }
 
 /// One member of a planned group waits for `recover` by right: its healthy
