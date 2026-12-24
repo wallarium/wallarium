@@ -4651,11 +4651,12 @@ fn shared_restart_stable_run_end_is_a_loop_deadline() {
     // The run counts from the observation: once it is old enough, the next
     // pass resets the failures and the deadline disappears.
     server.test_running_since(RESTART_KEY, before - Duration::from_secs(61));
-    server.poll_owned_recovery().unwrap();
+    server.poll_owned_recovery_saved().unwrap();
     assert!(
         desk_restart(server).is_none(),
         "a stable run clears the restart state"
     );
+    assert!(!server.store_owed, "the same pass saves that");
     assert_eq!(
         server.next_poll(Instant::now()),
         None,
