@@ -60,7 +60,7 @@ fn coalesced_counter_loss_preserves_an_intermediate_period_change() {
         (true, 0, false), // Unknown refresh falls back to the same mode period.
         (true, refresh_ns * 2, true),
     ] {
-        let mut schedule = Schedule::new(base, scenario.cap);
+        let mut schedule = Schedule::new(base, scenario.cap, Backend::Feedback);
         set_simulated_rate(&mut schedule, &scenario, scenario.mode_mhz, scenario.cap);
         let mut feedback = PresentationFeedback::default();
         feedback.committed(0, true);
@@ -110,7 +110,7 @@ fn coalesced_counter_loss_preserves_an_intermediate_period_change() {
 fn delayed_feedback_cannot_compress_held_commits_on_a_nearby_clock() {
     let scenario = Scenario::cap_30();
     let base = Instant::now();
-    let mut schedule = Schedule::new(base, scenario.cap);
+    let mut schedule = Schedule::new(base, scenario.cap, Backend::Feedback);
     set_simulated_rate(&mut schedule, &scenario, scenario.mode_mhz, scenario.cap);
     schedule.held_commit = true;
     let mut feedback = PresentationFeedback::default();

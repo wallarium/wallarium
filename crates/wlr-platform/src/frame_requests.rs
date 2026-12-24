@@ -83,7 +83,7 @@ impl RequestedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schedule::pacing;
+    use crate::schedule::{Backend, pacing};
     use crate::{FpsMode, PresentOutcome, RefreshDivisor};
     use std::time::{Duration, Instant};
 
@@ -134,9 +134,9 @@ mod tests {
     ) -> Counter {
         let base = Instant::now();
         let period = Duration::from_secs_f64(1000.0 / f64::from(refresh_mhz));
-        let mut schedule = Schedule::new(base, max_fps);
+        let mut schedule = Schedule::new(base, max_fps, Backend::Feedback);
         schedule.set_period(Some(period));
-        schedule.set_pacing(pacing(max_fps, mode, Some(refresh_mhz), None), true);
+        schedule.set_pacing(pacing(max_fps, mode, Some(refresh_mhz), None));
         let mut counter = Counter::default();
         let mut callback_at: Option<Instant> = None;
         let mut requested = RequestedFrame::default();
@@ -178,9 +178,9 @@ mod tests {
     fn resize_consuming_skipped_frame_requests_leaves_the_retry_its_own_callback() {
         for callback_before_retry in [true, false] {
             let start = Instant::now();
-            let mut schedule = Schedule::new(start, 30);
+            let mut schedule = Schedule::new(start, 30, Backend::Feedback);
             schedule.set_period(crate::schedule::refresh_period(Some(120_000)));
-            schedule.set_pacing(pacing(30, FpsMode::Cap, Some(120_000), None), true);
+            schedule.set_pacing(pacing(30, FpsMode::Cap, Some(120_000), None));
             schedule.held_commit = true;
             assert!(schedule.holds_commit());
             assert!(schedule.ready(start));

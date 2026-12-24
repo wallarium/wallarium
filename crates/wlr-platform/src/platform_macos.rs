@@ -25,6 +25,7 @@ use super::*;
 use crate::{
     appkit::{self, Activation, DisplayLink, Events, Role},
     appkit_screen::{self, CALLBACK_STALL, ScreenInfo, ScreenRect, callback_stalled},
+    schedule::Backend,
     visual::VisualLifecycle,
 };
 
@@ -327,7 +328,7 @@ where
     let mut renderer: Option<R> = None;
     let result = (|| {
         let mut frames = 0_u64;
-        let mut schedule = Schedule::new(started, options.max_fps).without_presentation_feedback();
+        let mut schedule = Schedule::new(started, options.max_fps, Backend::Callbacks);
         let mut notified_interval = None;
         // No presentation feedback here: the committed frames are counted.
         let mut meter = crate::frame_stats::FrameMeter::new(crate::FrameSource::Commit);
@@ -460,7 +461,7 @@ where
                     state.dirty = true;
                     state.refresh_input_geometry();
                     state.callback_requested = None;
-                    schedule = Schedule::new(now, options.max_fps).without_presentation_feedback();
+                    schedule = Schedule::new(now, options.max_fps, Backend::Callbacks);
                     apply_rate(&mut schedule, &options, state.refresh_mhz, applied_cap);
                     waiting_logged = false;
                 }

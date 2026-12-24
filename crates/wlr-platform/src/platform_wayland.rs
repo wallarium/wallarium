@@ -4,7 +4,7 @@
 use super::*;
 use crate::frame_requests::{FeedbackUse, FrameRequests, RequestedFrame};
 use crate::frame_stats::{FrameMeter, FrameSource};
-use crate::schedule::FeedbackPeriodChange;
+use crate::schedule::{Backend, FeedbackPeriodChange};
 use crate::vblank::VblankClock;
 use crate::visual::VisualLifecycle;
 use crate::{
@@ -523,12 +523,12 @@ where
     // Optional: without it the divisor uses a timer grid at the output mode period.
     let presentation = globals.bind::<WpPresentation, _, _>(&qh, 1..=1, ()).ok();
     let new_schedule = |now| {
-        let schedule = Schedule::new(now, options.max_fps);
-        if presentation.is_some() {
-            schedule
+        let backend = if presentation.is_some() {
+            Backend::Feedback
         } else {
-            schedule.without_presentation_feedback()
-        }
+            Backend::Callbacks
+        };
+        Schedule::new(now, options.max_fps, backend)
     };
     let continuous = options.duration.is_none();
     let recover_layer_close = continuous && matches!(options.mode, OutputMode::Background { .. });
@@ -2667,7 +2667,7 @@ mod presentation_feedback_tests {
         let refresh_mhz = Some(refresh_mhz);
         let pacing = pacing(scenario.cap, scenario.fps_mode, refresh_mhz, Some(host_cap));
         schedule.set_period(refresh_period(refresh_mhz));
-        schedule.set_pacing(pacing, true);
+        schedule.set_pacing(pacing);
         match pacing {
             Pacing::Divisor { n, .. } => Some(n),
             _ => None,
@@ -2696,7 +2696,7 @@ mod presentation_feedback_tests {
         let mut real_period = reported_period(reported_refresh_ns, mode_mhz);
         let mut vblank_epoch = base;
         let mut epoch_seq = 0;
-        let mut schedule = Schedule::new(base, scenario.cap);
+        let mut schedule = Schedule::new(base, scenario.cap, Backend::Feedback);
         let mut divisor = set_simulated_rate(&mut schedule, &scenario, mode_mhz, host_cap);
         let mut feedback = PresentationFeedback::default();
         feedback.new_target();
@@ -3663,9 +3663,9 @@ mod presentation_feedback_tests {
         let Pacing::Divisor { n: 4, period, .. } = cap_pacing else {
             panic!("cap 30 on a 120 Hz output must select divisor 4, got {cap_pacing:?}");
         };
-        let mut schedule = Schedule::new(base, 30);
+        let mut schedule = Schedule::new(base, 30, Backend::Feedback);
         schedule.set_period(Some(period));
-        schedule.set_pacing(cap_pacing, true);
+        schedule.set_pacing(cap_pacing);
         let mut feedback = PresentationFeedback::default();
         feedback.new_target();
 
@@ -3801,9 +3801,9 @@ mod presentation_feedback_tests {
         let refresh_ns = 8_333_333;
         let period = Duration::from_nanos(u64::from(refresh_ns));
         let work = Duration::from_millis(1);
-        let mut schedule = Schedule::new(base, 30);
+        let mut schedule = Schedule::new(base, 30, Backend::Feedback);
         schedule.set_period(Some(period));
-        schedule.set_pacing(pacing(30, FpsMode::Cap, Some(120_000), None), true);
+        schedule.set_pacing(pacing(30, FpsMode::Cap, Some(120_000), None));
         schedule.held_commit = true;
         let mut feedback = PresentationFeedback::default();
         // Start the render history before measuring the work for the locked frames.
@@ -3844,9 +3844,9 @@ mod presentation_feedback_tests {
         let refresh_ns = 8_333_333;
         let period = Duration::from_nanos(u64::from(refresh_ns));
         let work = Duration::from_millis(2);
-        let mut schedule = Schedule::new(base, 30);
+        let mut schedule = Schedule::new(base, 30, Backend::Feedback);
         schedule.set_period(Some(period));
-        schedule.set_pacing(pacing(30, FpsMode::Cap, Some(120_000), None), true);
+        schedule.set_pacing(pacing(30, FpsMode::Cap, Some(120_000), None));
         let mut feedback = PresentationFeedback::default();
         feedback.new_target();
 

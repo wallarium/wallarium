@@ -282,9 +282,9 @@ fn stamps_that_follow_the_commits_keep_the_cap() {
     let period = Duration::from_nanos(u64::from(refresh_ns));
     for block in [Duration::from_micros(200), Duration::from_millis(5)] {
         let base = Instant::now();
-        let mut schedule = Schedule::new(base, 60);
+        let mut schedule = Schedule::new(base, 60, Backend::Feedback);
         schedule.set_period(Some(period));
-        schedule.set_pacing(pacing(60, FpsMode::Cap, Some(180_000), None), true);
+        schedule.set_pacing(pacing(60, FpsMode::Cap, Some(180_000), None));
         schedule.held_commit = true;
         let mut feedback = PresentationFeedback::default();
         feedback.new_target();
@@ -363,9 +363,9 @@ fn a_gpu_of_changing_speed_does_not_move_the_commits() {
 fn a_hitch_of_the_compositor_does_not_move_the_next_frames() {
     let period = refresh_period(Some(180_000)).unwrap();
     let base = Instant::now();
-    let mut schedule = Schedule::new(base, 60);
+    let mut schedule = Schedule::new(base, 60, Backend::Feedback);
     schedule.set_period(Some(period));
-    schedule.set_pacing(pacing(60, FpsMode::Cap, Some(180_000), None), true);
+    schedule.set_pacing(pacing(60, FpsMode::Cap, Some(180_000), None));
     schedule.held_commit = true;
     let mut now = base;
     let mut shown = Vec::new();

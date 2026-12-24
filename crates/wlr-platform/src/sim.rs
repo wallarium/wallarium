@@ -30,7 +30,7 @@ use crate::{
         physical_size, prepare_attempt, presenter, validate_options, wake_loop_on_control,
     },
     retire_presenter,
-    schedule::Schedule,
+    schedule::{Backend, Schedule},
 };
 
 /// Swapchain-like images per output: one scanned out, at most two in flight
@@ -504,7 +504,7 @@ where
     let mut wake_registration = None;
     let result = (|| {
         let mut frames = 0_u64;
-        let mut schedule = Schedule::new(started, options.max_fps).without_presentation_feedback();
+        let mut schedule = Schedule::new(started, options.max_fps, Backend::Callbacks);
         // The display's refresh stands in for the selected output's mode.
         let refresh_mhz = Some((display.config.refresh_hz * 1000.0).round() as u32);
         apply_rate(&mut schedule, &options, refresh_mhz, None);
@@ -534,7 +534,7 @@ where
                         &mut state.presenter_wake,
                     );
                     // The next presenter starts on a fresh schedule, as a new surface does.
-                    schedule = Schedule::new(now, options.max_fps).without_presentation_feedback();
+                    schedule = Schedule::new(now, options.max_fps, Backend::Callbacks);
                     apply_rate(&mut schedule, &options, refresh_mhz, None);
                     callback_at = None;
                     latch = None;

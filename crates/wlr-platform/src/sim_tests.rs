@@ -335,7 +335,7 @@ fn cap60_at_120_hz_without_feedback_keeps_its_rate_and_phase() {
     let period = crate::schedule::refresh_period(Some(REFRESH_MHZ)).unwrap();
     let base = Instant::now();
     let first = base + Duration::from_millis(1);
-    let mut schedule = Schedule::new(first, CAP).without_presentation_feedback();
+    let mut schedule = Schedule::new(first, CAP, Backend::Callbacks);
     apply_rate(&mut schedule, &options(CAP, 1.0), Some(REFRESH_MHZ), None);
     let mut first_shown = None;
     let mut last_shown = 0;
