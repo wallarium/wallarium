@@ -946,9 +946,10 @@ impl Person {
 
     /// Whatever happened, a person can set it right: nothing is broken any
     /// more, one wallpaper goes to every monitor, and `recover` to those that
-    /// ask for it. All show it, from one process if it never refused.
+    /// ask for it. All show it, from one process if it never refused and there
+    /// is memory for it beside the pictures.
     fn set_right(&mut self, what: &str) {
-        let shares = !self.world.sick_groups && !self.world.late_groups;
+        let shares = !self.world.sick_groups && !self.world.late_groups && !self.world.scarce;
         self.world.sick_groups = false;
         self.world.late_groups = false;
         self.act(&Act::LeftoversEnd);

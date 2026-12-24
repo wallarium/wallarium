@@ -383,33 +383,3 @@ fn command_during_a_change(names: &[&str], dies: bool, command: Meanwhile, passe
         assert_eq!(world.launches - before, 1, "{what}: it joins the change");
     }
 }
-
-/// A process of the service before this one may still show. Whoever asks for the
-/// owed launches, none starts beside it; they start once it is gone.
-#[test]
-fn nothing_starts_beside_a_process_of_the_earlier_service() {
-    use crate::manager_runtime::previous::Previous;
-
-    for names in SHARES {
-        let mut world = World::new();
-        let [first, _] = world.good.clone();
-        world.assign(&first, names).unwrap();
-        world.settle("shown");
-        world.kill_shown("A");
-        let directory = world.fixture.root.clone();
-        let waits = Previous::for_test(&directory, "test: it still runs");
-        world.server().previous = Some(waits);
-        let before = world.launches;
-        world.settle_past_backoff("the earlier process runs");
-        for name in names {
-            assert!(world.server().launch_owed_for(name), "{names:?}: {name}");
-        }
-        world.server().launch_owed(false).unwrap();
-        world.note_launches();
-        assert_eq!(world.launches, before, "{names:?}");
-
-        world.server().previous = None;
-        world.settle_past_backoff("it is gone");
-        world.all_show(names, &first, "it is gone");
-    }
-}

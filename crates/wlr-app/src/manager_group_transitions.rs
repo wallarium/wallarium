@@ -2133,10 +2133,6 @@ impl Server {
         if self.quiesce.is_some() || self.recovery.shutdown_started() {
             return Ok(());
         }
-        // Processes of the service before this one may still show.
-        if self.previous.is_some() {
-            return Ok(());
-        }
         if self.launches_wait_for_display() {
             return Ok(());
         }
