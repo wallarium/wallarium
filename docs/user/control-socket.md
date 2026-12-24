@@ -146,7 +146,7 @@ no such monitor, the service does not run, or too many programs follow it alread
 Ending the command does not stop a change that has begun.
 
 `--list` exits with 0 when it printed the library. If the settings file does not say which folders it is in (the file
-cannot be read, or has a mistake that hides them), `--list` and `--put` print no JSON, exit with another code and name the
+cannot be read, is empty, or has a mistake that hides them), `--list` and `--put` print no JSON, exit with another code and name the
 mistake on the standard error.
 
 ## Example

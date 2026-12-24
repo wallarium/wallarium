@@ -49,6 +49,11 @@ mod settings {
         let config = dir.join("config/wallarium");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), text).unwrap();
+        picker(dir, args)
+    }
+
+    /// Runs the picker for the user with this home directory.
+    fn picker(dir: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium-picker"));
         command.env_clear().args(args).env("HOME", dir);
         for (name, place) in [
@@ -78,7 +83,7 @@ mod settings {
     }
 
     /// Files that do not say which folders the library is in, with the line to correct.
-    fn silent_about_folders(library: &str) -> [(String, &'static str); 4] {
+    fn silent_about_folders(library: &str) -> [(String, &'static str); 8] {
         [
             (
                 format!("{library}[monitor.any]\nwallpaper = = 5\n"),
@@ -86,6 +91,10 @@ mod settings {
             ),
             ("[library]\nfolders = 5\n".into(), "line 2"),
             (library.replace("[library]", "[libary]"), "line 1"),
+            (library.replace("[library]", "[biblioteka]"), "line 1"),
+            (library.replace("[library]\n", ""), "line 1"),
+            (library.replace("[library]", "[window]"), "line 2"),
+            (String::new(), "empty"),
             (
                 "[power]\nwhen_idle = \"abc\"\n[library]\nfolders = 5\n".into(),
                 "line 4",
@@ -108,9 +117,15 @@ mod settings {
             );
         }
 
+        // No file at all: the first start.
+        std::fs::remove_dir_all(dir.join("config")).unwrap();
+        let output = picker(&dir, &["--list"]);
+        assert!(output.status.success(), "{output:?}");
+
         // A mistake elsewhere hides no wallpaper.
         for text in [
             library.clone(),
+            format!("[powr]\nwhen_idle = \"pause\"\n{library}"),
             format!("{library}[power]\nwhen_idle = \"abc\"\n"),
         ] {
             let output = with_settings(&dir, &text, &["--list"]);

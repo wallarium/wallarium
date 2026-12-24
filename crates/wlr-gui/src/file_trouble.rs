@@ -83,6 +83,16 @@ impl FileTrouble {
         })
     }
 
+    /// An empty file, for a program that needs what was in it.
+    pub fn empty(path: &Path) -> Self {
+        Self {
+            fault: Fault::Empty,
+            acting: None,
+            window_waits: false,
+            path: path.to_owned(),
+        }
+    }
+
     /// What the service alone says: without the reason of a mistake.
     pub fn of_service(service: Option<&ConfigStatus>) -> Option<Self> {
         let config = service?;
