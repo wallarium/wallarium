@@ -1978,7 +1978,12 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
         .iter()
         .map(|assignment| (assignment.output.clone(), assignment.clone()))
         .collect();
-    let plan = server.planned(&planned_assignments, &both);
+    let plan = server.planned_with(
+        &planned_assignments,
+        &both,
+        server.desktop.manager(),
+        &BTreeSet::from(["A".into()]),
+    );
     let group = plan.group_of("A").expect("the two replacements are Shared");
     assert_eq!(group.members, ["A", "B"]);
     let id = group.id.clone();
@@ -2238,7 +2243,7 @@ fn assert_shared_root_hello_after_reply(timed_out: bool, settings_change: bool) 
     };
     let desired = [("A".into(), next.clone()), ("B".into(), b)].into();
     settings.shared_processes = true;
-    let plan = server.planned_with(&desired, &server.enabled, settings);
+    let plan = server.planned_with(&desired, &server.enabled, settings, &BTreeSet::new());
     let id = plan
         .group_of("A")
         .expect("the two outputs can merge")
@@ -5195,8 +5200,16 @@ fn regrouping_the_reselected_assignment_releases_its_old_member() {
     assert_regrouped_active(&mut fixture, id, root);
 }
 
+/// The next process of `name` is a separate one, owed or started already.
+fn starts_on_its_own(server: &Server, name: &str) -> bool {
+    server.launches.contains(&Launch::Output(name.into()))
+        || seam::separate_starts()
+            .last()
+            .is_some_and(|(started, _)| started == name)
+}
+
 #[test]
-fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
+fn regrouping_fails_only_the_change_whose_departing_member_times_out() {
     let mut fixture = MbbFixture::new();
     let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
     finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
@@ -5234,33 +5247,27 @@ fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
         assert!(!server.group_candidates.contains_key(id));
         assert!(seam::launches().iter().all(|launched| launched != id));
         assert_eq!(server.rejections.owed("A"), None);
-        assert_eq!(server.rejections.owed("C"), None);
+        // A's cleanup is no matter of C: it shows in a process of its own.
+        assert_eq!(server.rejections.owed("C"), Some(revision));
         assert!(server.rejections.armed("C"));
-        // A's cleanup blocks the shared launch, so C's change fails too.
         assert!(server.output_requires_recovery("A"));
         assert!(server.recovery_requirement("C").is_none());
+        assert!(server.desired_group_of("C").is_none());
+        assert!(starts_on_its_own(server, "C"));
         let status = server.wire_status(&mut WireCache::default());
         let c = status
             .outputs
             .iter()
             .find(|output| output.name == "C")
             .unwrap();
-        assert_eq!(c.stage, wlr_control::protocol::Stage::Stopped);
         assert!(c.recovery.is_none());
         assert_eq!(
             transaction_outcomes(server, revision),
-            [
-                (
-                    "A",
-                    TransactionPhase::Failed,
-                    Some(RejectedCode::RecoveryRequired)
-                ),
-                (
-                    "C",
-                    TransactionPhase::Failed,
-                    Some(RejectedCode::RecoveryRequired)
-                ),
-            ]
+            [(
+                "A",
+                TransactionPhase::Failed,
+                Some(RejectedCode::RecoveryRequired)
+            )]
         );
         assert_eq!(server.groups["desk"].worker.ticket, root);
         assert_eq!(server.groups["desk"].worker.owned.id(), pid);
@@ -5336,18 +5343,11 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
             continue;
         }
 
-        let expected = [
-            (
-                "A",
-                TransactionPhase::Failed,
-                Some(RejectedCode::RecoveryRequired),
-            ),
-            (
-                "C",
-                TransactionPhase::Failed,
-                Some(RejectedCode::RecoveryRequired),
-            ),
-        ];
+        let expected = [(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::RecoveryRequired),
+        )];
         // Scope supervision runs even when another poll path stops early.
         fixture.server().poll_owned_recovery_saved().unwrap();
         let server = fixture.server();
@@ -5386,7 +5386,10 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
         );
         assert!(!server.group_candidates.contains_key(id) && !server.groups.contains_key(id));
         assert!(seam::launches().iter().all(|launched| launched != id));
-        assert_eq!(seam::separate_starts().len(), 2);
+        // C waited for the process of A, not for A.
+        assert!(server.rejections.owes("C"));
+        assert!(starts_on_its_own(server, "C"));
+        assert!(!starts_on_its_own(server, "A"));
     }
 }
 

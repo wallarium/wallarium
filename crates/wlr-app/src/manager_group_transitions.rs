@@ -1126,7 +1126,10 @@ impl Server {
                 .collect()
         });
         for name in names {
-            if Self::planned_elsewhere(next, &self.enabled, id, &name) {
+            let stays = next
+                .group(id)
+                .is_some_and(|entry| entry.members.contains(&name) && self.enabled.contains(&name));
+            if stays || Self::planned_elsewhere(next, &self.enabled, id, &name) {
                 continue;
             }
             failures.record([&name], self.release_group_member(id, &name).map(drop));
@@ -1163,7 +1166,11 @@ impl Server {
     /// Retires the live candidate of group `id`, if any, without a
     /// rejection. Returns whether retirement started. The armed fallback
     /// is kept because it names what is shown.
-    fn retire_group_candidate(&mut self, id: &str, reason: &str) -> Result<bool> {
+    pub(in crate::manager_runtime) fn retire_group_candidate(
+        &mut self,
+        id: &str,
+        reason: &str,
+    ) -> Result<bool> {
         let Some(candidate) = self
             .group_candidates
             .get(id)
@@ -1458,6 +1465,18 @@ impl Server {
             .chain(next.group(id).into_iter().flat_map(|entry| &entry.members))
     }
 
+    /// The outputs that `assignments` gives another wallpaper.
+    pub(in crate::manager_runtime) fn renewed_outputs(
+        &self,
+        assignments: &BTreeMap<String, Assignment>,
+    ) -> BTreeSet<String> {
+        assignments
+            .iter()
+            .filter(|(name, assignment)| self.desired.get(*name) != Some(*assignment))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Enabled outputs of a non-retiring Shared generation that the command
     /// replaces under the same id. Reconcile reports any planning errors.
     pub(in crate::manager_runtime) fn relaunch_outputs(
@@ -1642,6 +1661,14 @@ impl Server {
                         }
                     }
                 }
+                // A removal starts nothing: who stays keeps the picture.
+                GroupPlan::Relaunch
+                    if !intent.start
+                        && next.group(&id).is_some()
+                        && !group_retiring(&self.groups[&id]) =>
+                {
+                    self.retire_unplanned_members(&id, &next, failures);
+                }
                 GroupPlan::Relaunch => {
                     // The new generation is owed either way; `launch_group`
                     // starts it as a candidate next to the running generation
@@ -1738,8 +1765,8 @@ impl Server {
         }
     }
 
-    /// Owes a Shared launch if all enabled members can start. A member
-    /// that needs recovery blocks the whole process.
+    /// Owes a Shared launch if all enabled members can start. Returns whether
+    /// it is owed: one that needs recovery takes the others to another plan.
     pub(in crate::manager_runtime) fn queue_group_launch(&mut self, id: &str) -> bool {
         let launch = Launch::Group(id.to_owned());
         let members = self.subject_outputs(&crate::manager_runtime::rejection::Subject::Group(
@@ -1751,7 +1778,7 @@ impl Server {
                 && !self.superseded_candidate_holds_output(name)
         }) {
             self.fail_recovery_blocked_launch(&launch);
-            return false;
+            return self.launches.contains(&launch);
         }
         self.launches.insert(launch);
         true
@@ -1941,8 +1968,12 @@ impl Server {
                 first_reason.get_or_insert(reason);
             }
             if let Some(reason) = first_reason {
-                self.recovery.block_group(&format!("@shared:{id}"), &reason);
-                self.fail_recovery_blocked_launch_with_reason(&Launch::Group(id), &reason);
+                let key = format!("@shared:{id}");
+                let launch = Launch::Group(id);
+                self.fail_recovery_blocked_launch_with_reason(&launch, &reason);
+                if !self.launches.contains(&launch) {
+                    self.recovery.block_group(&key, &reason);
+                }
                 self.store_owed = true;
             }
         }
@@ -2071,8 +2102,10 @@ impl Server {
                 // proof to deliver. Its cleanup will settle the queued launch.
                 return Ok(false);
             }
-            self.fail_recovery_blocked_launch(&Launch::Group(id.to_owned()));
-            return Ok(true);
+            let launch = Launch::Group(id.to_owned());
+            self.fail_recovery_blocked_launch(&launch);
+            // Without the blocked members it can be owed again.
+            return Ok(!self.launches.contains(&launch));
         }
         let running = self.groups.get(id);
         if let Some(group) = running
@@ -2769,10 +2802,53 @@ impl Server {
                         .filter_map(|name| current.group_of(name))
                         .flat_map(|group| &group.members)
                         .filter(|name| self.enabled.contains(*name))
+                        // `start` answers no requirement, least of all a peer's.
+                        .filter(|name| {
+                            matches!(command, ManagerCommand::Recover { .. })
+                                || !self.output_requires_recovery(name)
+                        })
                         .cloned(),
                 );
                 affected
             });
+        // A wallpaper chosen again restarts its process, as `recover` does: the
+        // peers it shows on come along.
+        let chosen = self.chosen_again(command)?;
+        let mut again = chosen.clone();
+        if let Some(RuntimeConfig::Independent(config)) = &incoming {
+            again.extend(
+                config
+                    .assignments
+                    .iter()
+                    .filter(|assignment| chosen.contains(&assignment.output))
+                    .filter(|assignment| {
+                        current.assignments.get(&assignment.output) == Some(*assignment)
+                    })
+                    .filter_map(|assignment| current.group_of(&assignment.output))
+                    .flat_map(|group| &group.members)
+                    .filter(|name| {
+                        self.enabled.contains(*name) && self.output_requires_recovery(name)
+                    })
+                    .cloned(),
+            );
+        }
+        // The outputs whose requirement this command answers.
+        let answered: BTreeSet<String> = match (&incoming, command) {
+            (Some(RuntimeConfig::Independent(config)), _) => config
+                .assignments
+                .iter()
+                .filter(|assignment| selects(&assignment.output))
+                .filter(|assignment| {
+                    current.assignments.get(&assignment.output) != Some(*assignment)
+                })
+                .map(|assignment| assignment.output.clone())
+                .chain(again.iter().cloned())
+                .collect(),
+            (_, ManagerCommand::Recover { .. }) => process_outputs
+                .clone()
+                .unwrap_or_else(|| current.assignments.keys().cloned().collect()),
+            _ => BTreeSet::new(),
+        };
         // An `apply` with a `manager` section plans with the setting it
         // brings (review K0-1 of decision `protocol/v2-without-groups`): a
         // change of `shared_processes` or `pointer` is part of the same
@@ -2826,7 +2902,7 @@ impl Server {
             if restore && plan_outputs.is_empty() {
                 return Ok(false);
             }
-            let planned = self.planned_with(&assignments, plan_outputs, next_settings);
+            let planned = self.planned_with(&assignments, plan_outputs, next_settings, &answered);
             (planned, enabled, launchable)
         };
         let recovers_handoff = |name: &str| {
@@ -2972,23 +3048,6 @@ impl Server {
                 return conn.finish(self).map(|()| true);
             }
         }
-        // A wallpaper chosen again restarts its process, as `recover` does: the
-        // peers it shows on come along.
-        let chosen = self.chosen_again(command)?;
-        let mut again = chosen.clone();
-        for name in &chosen {
-            if let Some(group) = planned.group_of(name) {
-                again.extend(
-                    group
-                        .members
-                        .iter()
-                        .filter(|member| {
-                            enabled.contains(*member) && self.output_requires_recovery(member)
-                        })
-                        .cloned(),
-                );
-            }
-        }
         touched.extend(again.iter().cloned());
         // Changes to the desired topology brought by settings can pass the
         // recovery check (review K0-1). Same-id relaunches join the command
@@ -3128,7 +3187,9 @@ impl Server {
             // `groups/new-intent-clears-recovery`). The same intent again
             // still needs `recover`. A settings change is accepted and
             // reports a blocked launch at its own revision.
-            for member in &group.members {
+            // One the command does not name does not refuse it: the plan goes
+            // around it (decision `shared/plan-around-blocked-outputs`).
+            for member in group.members.iter().filter(|name| touched.contains(*name)) {
                 ensure!(
                     activation == Activation::Recover
                         || current.renews(next, member)
@@ -3213,7 +3274,9 @@ impl Server {
         let replanned;
         let next = match topology {
             CommitTopology::Assignments(assignments) => {
-                replanned = self.planned_with(assignments, plan_outputs, settings);
+                let mut answered = intent.again.clone();
+                answered.extend(self.renewed_outputs(assignments));
+                replanned = self.planned_with(assignments, plan_outputs, settings, &answered);
                 &replanned
             }
             CommitTopology::Planned(planned) => planned,

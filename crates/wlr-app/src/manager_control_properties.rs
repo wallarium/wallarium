@@ -419,7 +419,12 @@ impl Server {
                 assignments.insert(assignment.output.clone(), (*assignment).clone());
                 enabled.insert(assignment.output.clone());
             }
-            let planned = self.planned(&assignments, &enabled);
+            let planned = self.planned_with(
+                &assignments,
+                &enabled,
+                self.desktop.manager(),
+                &self.renewed_outputs(&assignments),
+            );
             let current = self.desired_edit();
             let mut affected = process_changes(&current, &planned, &enabled);
             affected.extend(apply.iter().map(|assignment| assignment.output.clone()));

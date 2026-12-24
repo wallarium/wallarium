@@ -567,6 +567,56 @@ impl World {
         self.command(Request::Start { outputs: None })
     }
 
+    /// A change of the sound of what `output` shows: no new process.
+    fn volume(&mut self, output: &str, volume: u8) -> Result<()> {
+        let wallpaper = self.server().desired[output].project.clone();
+        self.command(Request::SetWallpaperAudio {
+            wallpaper,
+            audio: crate::config::WallpaperAudio {
+                volume,
+                ..Default::default()
+            }
+            .wire(),
+            expected_audio: None,
+        })
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        self.command(Request::Recover { outputs: None })
+    }
+
+    /// No command and no crash is left: every enabled output on a plugged
+    /// monitor shows a wallpaper, or its status says why not and what brings
+    /// it back (a restart that waits, or `recover`).
+    fn nothing_is_silently_empty(&mut self, what: &str) {
+        let status = self.server().wire_status(&mut Default::default());
+        for output in &status.outputs {
+            let name = output.name.as_str();
+            let server = &self.fixture.server;
+            if !server.enabled.contains(name) || self.unplugged.contains(name) {
+                continue;
+            }
+            assert!(
+                server.owners(name).showing.is_some()
+                    || output.recovery.is_some()
+                    || server.recovery.retry_pending(name)
+                    || server.group_restart_pending(name),
+                "{what}: {name} shows nothing and says nothing: {:#}",
+                server.status().unwrap()
+            );
+        }
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    /// `name` needs `recover`; what it shows stays.
+    fn block(&mut self, name: &str) {
+        self.server()
+            .state
+            .cleanup_refused(name, ProblemCode::CleanupUnconfirmed, "still running")
+            .unwrap();
+    }
+
     /// The process that shows or prepares on some output dies.
     fn crash(&mut self, pick: usize, killed: bool) {
         let server = &self.fixture.server;
@@ -875,6 +925,202 @@ fn a_merge_that_fails_on_its_own_is_not_launched_again() {
     assert!(world.server().launches.is_empty());
     assert_eq!(world.shows("A"), Some(first.project.as_path()));
     assert_eq!(world.shows("B"), Some(second.project.as_path()));
+}
+
+/// One member of a planned group waits for `recover` by right: its healthy
+/// neighbour shows its wallpaper on its own, the blocked one says why, and
+/// `recover` brings both back. Another wallpaper for the neighbour is no
+/// matter of the blocked one.
+#[test]
+fn a_blocked_member_does_not_leave_its_neighbour_empty() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A", "B"]).unwrap();
+    world.settle("both show");
+    world.stop(&["A", "B"]).unwrap();
+    world.settle("both stopped");
+    let server = world.server();
+    server.enabled = ["A", "B"].map(String::from).into();
+    for name in ["A", "B"] {
+        server.state.shown_connection(name, true);
+    }
+    server
+        .state
+        .cleanup_refused("B", ProblemCode::CleanupUnconfirmed, "still running")
+        .unwrap();
+    world.owe_merge(&first);
+    world.settle("the launch");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+    assert_eq!(world.shows("B"), None);
+    world.nothing_is_silently_empty("B is blocked");
+
+    world.assign(&second, &["A"]).unwrap();
+    world.settle("another wallpaper for A");
+    assert_eq!(world.shows("A"), Some(second.project.as_path()));
+    world.assign(&first, &["A"]).unwrap();
+    world.settle("the shared one for A again");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+
+    world.recover().unwrap();
+    world.settle("recovered");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+    assert_eq!(world.shows("B"), Some(first.project.as_path()));
+}
+
+/// A failed change leaves B showing its wallpaper and waiting for `recover`.
+/// A command about C is no matter of B: its picture stays.
+#[test]
+fn a_command_about_another_output_keeps_a_blocked_picture() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A", "B", "C"]).unwrap();
+    world.settle("all show");
+    world.block("B");
+    assert_eq!(world.shows("B"), Some(first.project.as_path()));
+    world.assign(&second, &["C"]).unwrap();
+    world.settle("another wallpaper for C");
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+    assert_eq!(world.shows("B"), Some(first.project.as_path()));
+    assert_eq!(world.shows("C"), Some(second.project.as_path()));
+}
+
+/// B shows its wallpaper, in a process of its own or in a group, and waits
+/// for `recover`. A gets the same wallpaper: it cannot join B's process, so
+/// it shows on its own, and B's picture stays.
+#[test]
+fn a_neighbour_of_a_blocked_picture_shows_on_its_own() {
+    for grouped in [false, true] {
+        let mut world = World::new();
+        let [first, second] = world.good.clone();
+        if grouped {
+            world.assign(&first, &["B", "C"]).unwrap();
+        } else {
+            world.assign(&first, &["B"]).unwrap();
+            world.assign(&second, &["C"]).unwrap();
+        }
+        world.assign(&second, &["A"]).unwrap();
+        world.settle("all show");
+        world.block("B");
+        world.assign(&first, &["A"]).unwrap();
+        world.settle("A gets the wallpaper of B");
+        let what = format!("grouped {grouped}");
+        assert_eq!(world.shows("A"), Some(first.project.as_path()), "{what}");
+        assert_eq!(world.shows("B"), Some(first.project.as_path()), "{what}");
+        assert!(world.shows("C").is_some(), "{what}");
+        world.nothing_is_silently_empty(&what);
+    }
+}
+
+/// A change of the shared process never came to show: its candidate is gone
+/// and nothing is owed. The removal of one output takes no picture from the
+/// others.
+#[test]
+fn a_removal_keeps_the_neighbours_of_a_change_that_never_showed() {
+    let mut world = World::new();
+    let [first, _] = world.good.clone();
+    world.assign(&first, &["A", "B", "C"]).unwrap();
+    world.settle("all show");
+    let id = world.server().desired_group_of("A").unwrap();
+    world.volume("B", 31).unwrap();
+    let deadline = Instant::now() + World::PATIENCE;
+    while world.server().group_candidates.is_empty() {
+        assert!(Instant::now() < deadline, "no candidate for the new volume");
+        world.step();
+    }
+    let server = world.server();
+    server.retire_group_candidate(&id, "test").unwrap();
+    server.launches.clear();
+    for name in ["A", "C"] {
+        assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
+    }
+    world.remove(&["B"]).unwrap();
+    // The new volume can bring another process, but no gap between the two.
+    for step in 0..200 {
+        world.step();
+        for name in ["A", "C"] {
+            let shows = world.shows(name);
+            assert_eq!(shows, Some(first.project.as_path()), "{name}, step {step}");
+        }
+    }
+    world.settle("B is gone");
+}
+
+/// Monitors that wait for `recover` with nothing shown.
+fn empty_and_blocked(world: &mut World, wallpaper: &Assignment, blocked: &[&str]) {
+    world.assign(wallpaper, &OUTPUTS).unwrap();
+    world.settle("all show");
+    world.stop(&OUTPUTS).unwrap();
+    world.settle("all stopped");
+    for name in OUTPUTS {
+        world.server().state.shown_connection(name, true);
+    }
+    for name in blocked {
+        world.block(name);
+    }
+}
+
+/// The monitor in the middle waits for `recover`. A `start` of the others
+/// gives them one process without it, and its own `recover` brings it back.
+#[test]
+fn the_neighbours_of_a_blocked_output_share_a_process_without_it() {
+    let mut world = World::new();
+    let [first, _] = world.good.clone();
+    empty_and_blocked(&mut world, &first, &["B"]);
+    let outputs = Some(OutputSet::new(["A", "C"].map(String::from).into()).unwrap());
+    world.command(Request::Start { outputs }).unwrap();
+    world.server().enabled.insert("B".into());
+    world.settle("A and C start");
+    let group = |world: &mut World, name: &str| world.server().desired_group_of(name);
+    assert!(group(&mut world, "A").is_some());
+    assert_eq!(group(&mut world, "A"), group(&mut world, "C"));
+    assert_eq!(group(&mut world, "B"), None);
+    assert_eq!(world.shows("A"), Some(first.project.as_path()));
+    assert_eq!(world.shows("C"), Some(first.project.as_path()));
+    assert_eq!(world.shows("B"), None);
+    let outputs = Some(OutputSet::one("B").unwrap());
+    world.command(Request::Start { outputs }).unwrap_err();
+
+    world.recover().unwrap();
+    world.settle("recovered");
+    for name in OUTPUTS {
+        assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
+        assert_eq!(group(&mut world, name), group(&mut world, "A"));
+    }
+}
+
+/// Every monitor of a process waits for `recover`: the process stays planned,
+/// and `recover` of one of them brings all back together.
+#[test]
+fn a_process_whose_every_output_is_blocked_stays_planned() {
+    let mut world = World::new();
+    let [first, _] = world.good.clone();
+    world.assign(&first, &["A", "B"]).unwrap();
+    world.settle("both show");
+    let id = world.server().desired_group_of("A").unwrap();
+    world.block("A");
+    world.block("B");
+    let server = world.server();
+    let plan = server.planned(&server.desired, &server.enabled);
+    assert_eq!(plan.group(&id).unwrap().members, ["A", "B"]);
+    world.stop(&["A", "B"]).unwrap();
+    world.settle("both stopped");
+    for name in ["A", "B"] {
+        world.server().state.shown_connection(name, true);
+    }
+    let outputs = Some(OutputSet::one("A").unwrap());
+    world.server().enabled = ["A", "B"].map(String::from).into();
+    let server = world.server();
+    let plan = server.planned(&server.desired, &server.enabled);
+    server.set_desired(&plan).unwrap();
+    assert!(server.desired_group_of("A").is_some());
+    world.command(Request::Recover { outputs }).unwrap();
+    world.settle("recovered");
+    for name in ["A", "B"] {
+        assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
+    }
+    let server = world.server();
+    assert!(server.desired_group_of("A").is_some());
+    assert_eq!(server.desired_group_of("A"), server.desired_group_of("B"));
 }
 
 /// Leafing through wallpapers faster than they settle is no fault: each
@@ -1204,10 +1450,15 @@ fn no_order_of_events_starts_processes_without_end() {
         .and_then(|text| text.parse().ok())
         .unwrap_or(0_u64);
     // An order that leaves an output empty if a replaced group forgets it.
-    let known = [750_u64];
-    for seed in known.into_iter().chain(first..first + seeds) {
-        run_order(seed);
-    }
+    // Then orders that leave one empty next to an output that needs `recover`.
+    let known = [750_u64, 602, 904];
+    // Every order runs: one that fails does not hide the next.
+    let failed: Vec<u64> = known
+        .into_iter()
+        .chain(first..first + seeds)
+        .filter(|seed| std::panic::catch_unwind(|| run_order(*seed)).is_err())
+        .collect();
+    assert!(failed.is_empty(), "failed seeds: {failed:?}");
 }
 
 fn run_order(seed: u64) {

@@ -700,7 +700,9 @@ impl Server {
     }
 
     /// Ends the debt of a launch that needs explicit recovery to start,
-    /// preserving the fallback of each affected output.
+    /// preserving the fallback of each affected output. Only the members that
+    /// need it wait for the user: the others get the process the plan gives
+    /// them without these (decision `shared/plan-around-blocked-outputs`).
     pub(super) fn fail_recovery_blocked_launch(&mut self, launch: &Launch) {
         self.fail_recovery_blocked_launch_with_reason(
             launch,
@@ -722,7 +724,43 @@ impl Server {
                 names
             }
         };
-        self.fail_outputs(&outputs, protocol::RejectedCode::RecoveryRequired, reason);
+        let (blocked, healthy): (Vec<_>, Vec<_>) = outputs
+            .into_iter()
+            .partition(|name| self.output_requires_recovery(name));
+        let mut failed = blocked;
+        if failed.is_empty() {
+            failed = healthy;
+        } else if !healthy.is_empty() {
+            self.replan();
+            for name in healthy {
+                match self.desired_group_of(&name) {
+                    // It shows next to one that needs `recover`.
+                    Some(id) if self.group_needs_recovery(&id) => failed.push(name),
+                    Some(id) => drop(self.launches.insert(Launch::Group(id))),
+                    None => self.queue_output_launch(&name),
+                }
+            }
+        }
+        self.fail_outputs(&failed, protocol::RejectedCode::RecoveryRequired, reason);
+    }
+
+    fn group_needs_recovery(&self, id: &str) -> bool {
+        self.subject_outputs(&Subject::Group(id.to_owned()))
+            .iter()
+            .any(|name| self.enabled.contains(name) && self.output_requires_recovery(name))
+    }
+
+    /// Moves the outputs to the processes the plan gives them now.
+    fn replan(&mut self) {
+        let before = self.desired_topology();
+        let next = self.planned(&self.desired, &self.enabled);
+        let moved = self.set_desired(&next).and_then(|()| {
+            let target = self.desired_topology();
+            self.apply_topology(super::topology::diff_topology(&before, &target))
+        });
+        if let Err(error) = moved {
+            eprintln!("manager: planning around the outputs that need recovery: {error:#}");
+        }
     }
 
     pub(super) fn fail_blocked_wallpaper_outputs(&mut self, blocked: &BTreeSet<String>) {
@@ -1444,19 +1482,15 @@ impl Server {
         // `shared/auto-topology`, transition 5): a failed merge leaves its
         // outputs separate again, each launched on its own; the processes
         // that keep their outputs follow the owed launches.
-        // A blocked output keeps its enabled intent but is left out of
-        // the rollback's launch plan until explicit recovery.
-        let mut launchable = enabled.clone();
         for (name, fallback) in &restore {
             if fallback.recovery.is_some() {
-                launchable.remove(name);
                 self.launches.remove(&Launch::Output(name.clone()));
             }
         }
         // The plan still sees the refused topology whole: its new process with
         // a stopped member would pass for an old process of one output, which
         // keeps its id (decision `shared/no-candidate-without-output`).
-        let next = self.planned(&next.assignments, &launchable);
+        let next = self.planned(&next.assignments, &enabled);
         self.enabled = enabled;
         let saved = saved.and_then(|()| self.set_desired(&next));
         let saved = saved.and_then(|()| self.persist(None, self.runtime_active()));
@@ -1530,7 +1564,7 @@ impl Server {
                     .restore_blocked_episode(name, recovery.episode.take());
             }
         }
-        let target = self.topology_of(&self.desired_edit(), &launchable);
+        let target = self.desired_topology();
         if let Err(error) =
             self.apply_topology(super::topology::diff_topology(&topology_before, &target))
         {
@@ -1539,7 +1573,8 @@ impl Server {
         // A topology Keep cannot tell whether an unchanged process actually
         // shows the restored assignment. In particular, a Shared member can
         // still show an output planned Separate while a candidate is pending.
-        let pointer_outputs = launchable
+        let pointer_outputs = self
+            .enabled
             .iter()
             .filter(|name| {
                 pointer.is_some()

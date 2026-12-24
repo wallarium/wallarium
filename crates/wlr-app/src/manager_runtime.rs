@@ -6919,10 +6919,12 @@ impl Server {
         }
         self.recovery.block_waiting_apply(name, reason);
         if self.launches.contains(&launch) {
-            if let group_runtime::Launch::Group(id) = &launch {
+            self.fail_recovery_blocked_launch(&launch);
+            if let group_runtime::Launch::Group(id) = &launch
+                && !self.launches.contains(&launch)
+            {
                 self.recovery.block(&format!("@shared:{id}"), reason);
             }
-            self.fail_recovery_blocked_launch(&launch);
         } else if self.rejections.owes(name) {
             self.fail_recovery_blocked_commit(name, reason);
         }
