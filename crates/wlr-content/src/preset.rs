@@ -137,6 +137,23 @@ impl ResolvedProject {
     }
 }
 
+/// The project a preset says it changes, by its dependency identifier; `None`
+/// for a project that is no preset. The identifier is as authored:
+/// [`resolve_project`] checks it.
+///
+/// # Errors
+/// The directory or its metadata cannot be read, or a preset names no project.
+pub fn preset_dependency(root: &Path) -> Result<Option<String>, ContentError> {
+    let data = project::read_project_data(&assets::open_root(root, "project directory")?)?;
+    if data.get("preset").is_none() {
+        return Ok(None);
+    }
+    data.get("dependency")
+        .and_then(serde_json::Value::as_str)
+        .map(|id| Some(id.to_owned()))
+        .ok_or_else(|| invalid("project.json", "preset requires a dependency identifier"))
+}
+
 /// Resolves an explicitly selected preset over an explicitly selected project.
 ///
 /// The preset's own dependency identifier is bound to `project_root` (the

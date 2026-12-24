@@ -87,7 +87,9 @@ pub use material::{
     ScriptOwner, ScriptedUniform, SourceCopy, TexelLayout, TextureAddress, TextureFilter,
     TextureInfo, TextureSampling,
 };
-pub use preset::{ImportOrigin, ResolvedProject, resolve_project, resolve_project_with_preset};
+pub use preset::{
+    ImportOrigin, ResolvedProject, preset_dependency, resolve_project, resolve_project_with_preset,
+};
 pub use project::{Project, ProjectKind, load_project, open_project_file};
 pub use properties::{PropertyDefinition, PropertySnapshot};
 pub use properties_schema::{

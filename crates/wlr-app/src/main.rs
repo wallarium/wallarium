@@ -49,6 +49,8 @@ mod outputs;
 mod pipeline_store;
 mod placement;
 mod playback_rate;
+#[expect(dead_code, reason = "the service reads the settings file next")]
+mod settings_library;
 #[cfg_attr(
     not(target_os = "linux"),
     allow(
