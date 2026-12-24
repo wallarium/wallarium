@@ -1255,9 +1255,7 @@ impl Server {
             let result = self
                 .retire_group_candidate(id, REPLACEMENT_FAILED)
                 .map(drop);
-            for name in &names {
-                self.keep_what_shows(name);
-            }
+            self.keep_what_shows(&names);
             let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
             self.fail_outputs(&names, failed, REPLACEMENT_FAILED);
             return result;

@@ -2395,10 +2395,7 @@ impl Server {
                 // the next choice these outputs run separately.
                 if refused {
                     let failure = crate::manager::problem(ProblemCode::ActivationFailed, reason);
-                    for name in &outputs {
-                        if self.keep_what_shows(name) {
-                            continue;
-                        }
+                    for name in self.keep_what_shows(&outputs) {
                         self.refuse_try(name, true, StopKind::of_refusal(code), failure.clone());
                     }
                     self.replan();
