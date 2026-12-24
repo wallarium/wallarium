@@ -917,6 +917,23 @@ fn a_change_that_replaces_one_process_takes_the_preview_back_on_another() {
     assert_eq!(transactions(server).len(), 1, "B keeps what it had saved");
 }
 
+/// The process dies while its property changes: the value is saved and comes with the
+/// next process, so the change is no refusal.
+#[test]
+fn a_property_of_a_dead_process_is_saved() {
+    let (mut fixture, [a, _b]) = two_separate();
+    let server = &mut fixture.server;
+    with_properties(&server.desired["A"].project);
+    drop(a);
+    let request = tint(server, &["A"]);
+    run_accepted(server, request).expect("saved");
+    assert_eq!(
+        server.desired["A"].properties["tint"],
+        wlr_content::PropertyValue::Color([1.0, 0.0, 0.0])
+    );
+    assert!(changes::text(server).contains("tint"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_reset_reaches_a_shared_process_and_a_previewed_separate_one() {
