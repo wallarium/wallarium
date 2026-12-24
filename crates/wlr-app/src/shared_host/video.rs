@@ -125,8 +125,11 @@ impl VideoProducer {
             return;
         }
         self.playback.set_desktop_paused(paused);
-        // The uploaded frame stays valid on the frozen media timeline.
-        self.staged = None;
+        // The uploaded frame stays valid on the frozen media timeline. Before the first
+        // upload the staged one is all there is to show.
+        if self.renderer.publication().is_some() {
+            self.staged = None;
+        }
         self.desktop_paused = paused;
     }
 

@@ -264,10 +264,6 @@ impl WebPlayback {
         let _ = paused;
         match self.0 {}
     }
-    pub(crate) fn desktop_presentation_allowed(&self, page: &WebPageId) -> Result<bool> {
-        let _ = page;
-        match self.0 {}
-    }
     pub(crate) fn upload_region(
         &mut self,
         page: &WebPageId,

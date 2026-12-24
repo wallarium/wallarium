@@ -1383,22 +1383,6 @@ impl WebPlayback {
     pub(crate) fn set_frame_interval(&mut self, interval: Duration) {
         self.paint_rate.wanted = Some(PaintRate::of(interval));
     }
-    /// Whether `page` may present: the browser confirmed its activity after a
-    /// resume.
-    pub(crate) fn desktop_presentation_allowed(&self, page: &WebPageId) -> Result<bool> {
-        let entry = self.pages.get(page.number())?;
-        Ok(!self.desktop.engaged
-            || entry.view.as_ref().is_some_and(|entry| {
-                self.session.as_ref().is_some_and(|session| {
-                    cef_view(session, entry.view).is_ok_and(|view| {
-                        view.browser_activity().is_ok_and(|status| {
-                            self.desktop
-                                .active(entry.activity, view.generation(), status)
-                        })
-                    })
-                })
-            }))
-    }
     /// [`Self::update`] that leaves the staged paint of a page alone while `keep` names the
     /// page. Otherwise a newer paint replaces it: the staged one goes back first, and the
     /// newer one may take several updates to arrive.
