@@ -35,9 +35,8 @@ SET_ASIDE_NAME = re.compile(r"^.+\.old-v(?:-?[0-9]+|unknown)$")
 MAX_TEXT = 64 << 10
 MAX_JSON_FILE = 1 << 20
 DEFAULT_WATCH = 45
-# The control protocol the binaries of this checkout speak: wlr-control's PROTOCOL_VERSION, and the
-# desired-state format they accept: its DESIRED_VERSION. Tools run from the checkout (tools/ next to
-# crates/), so both are read from the source instead of literals that drift with every change;
+# The control protocol the binaries of this checkout speak: wlr-control's PROTOCOL_VERSION. Tools
+# run from the checkout (tools/ next to crates/), so it is read from the source instead of a literal that drifts;
 # lazily, by the commands that talk to a manager, so --help and the GUI commands work without it.
 PROTOCOL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "crates/wlr-control/src/protocol")
@@ -81,16 +80,6 @@ def wlr_control_constant(name, sources):
 def wlr_control_protocol(source=PROTOCOL_SOURCE):
     """wlr-control's `PROTOCOL_VERSION`, the control protocol version, from its `envelope.rs`."""
     return wlr_control_constant("PROTOCOL_VERSION", [source])
-
-
-def wlr_control_desired(directory=PROTOCOL_DIR):
-    """wlr-control's `DESIRED_VERSION`, the desired-state format version `apply` accepts, from the
-    protocol module (it is a chain of feature versions across several of its files)."""
-    try:
-        names = sorted(name for name in os.listdir(directory) if name.endswith(".rs"))
-    except OSError as error:
-        raise PackageError(f"control protocol: cannot list {directory}: {error}") from error
-    return wlr_control_constant("DESIRED_VERSION", [os.path.join(directory, name) for name in names])
 
 
 def release_protocol(release):
