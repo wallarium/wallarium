@@ -692,7 +692,7 @@ impl Server {
     /// shown: it parks when it can ([`Self::park_key`]), otherwise it stops.
     /// Returns whether it was asked to park; its successor's wait for it
     /// grows by [`PARK_LIMIT`] then.
-    pub(in crate::manager_runtime) fn leave_output(&mut self, name: &str) -> bool {
+    pub(in crate::manager_runtime) fn leave_output(&mut self, name: &str, shown: Shown) -> bool {
         let Some(old) = self.active.get(name) else {
             return false;
         };
@@ -721,7 +721,7 @@ impl Server {
         }
         if let Some(old) = self.active.get_mut(name) {
             // Reconcile a request error with the actual terminal receipt.
-            let _ = stop_worker(old);
+            let _ = stop_worker(old, Leave::to_successor(shown));
         }
         false
     }

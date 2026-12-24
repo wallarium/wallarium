@@ -1570,7 +1570,9 @@ fn an_independent_owner_retired_for_a_shared_merge_hands_over_sound() {
     let (worker, _peer) = handover.fixture.cpu_worker("B");
     seam::hand_in_output_candidate(worker);
     let server = &mut handover.fixture.server;
-    server.retire_independent("A").unwrap();
+    server
+        .retire_independent("A", Some(crate::manager_runtime::leave::Claim::OutputHeld))
+        .unwrap();
 
     assert!(!server.audio.contains_key("A"));
     assert_eq!(server.audio["B"].actor_epoch, 100);

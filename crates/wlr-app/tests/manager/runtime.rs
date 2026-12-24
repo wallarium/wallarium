@@ -1086,7 +1086,7 @@ fn fenced_active_stop_rearms_the_grace_deadline() {
         .recovery
         .test_hold_removable_generation("A", worker.ticket, &fixture.root);
     assert!(server.recovery.fenced(worker.ticket));
-    stop_worker(&mut worker).unwrap();
+    stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     peer.set_nonblocking(true).unwrap();
     let read_stop_commands = |peer: &mut UnixStream| {
         let mut count = 0;
@@ -1143,7 +1143,11 @@ fn stopping_a_worker_that_hangs_up_after_the_signal_retires_it_without_failure()
     let (mut worker, peer) = fixture.hung_worker("A");
     peer.shutdown(std::net::Shutdown::Read).unwrap();
     let mut failures = OutputFailures::default();
-    stop_output_worker(&mut worker, &mut failures);
+    stop_output_worker(
+        &mut worker,
+        crate::manager_runtime::leave::Leave::test(),
+        &mut failures,
+    );
     assert_eq!(failures.failures, BTreeMap::new());
     assert_eq!(
         failures.workers.get("A"),
@@ -1176,7 +1180,7 @@ fn unscoped_active_stop_escalates_and_reports_failure_once() {
     let ticket = worker.ticket;
     let server = &mut fixture.server;
     server.recovery.test_hold_unfenced_generation("A", ticket);
-    stop_worker(&mut worker).unwrap();
+    stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     expire_kill_deadline(&mut worker);
     server.active.insert("A".into(), worker);
@@ -1202,7 +1206,7 @@ fn unscoped_active_stop_escalates_and_reports_failure_once() {
         "escalation consumed the deadline"
     );
     worker.stop_error = Some("original stop diagnostic".into());
-    stop_worker(worker).unwrap();
+    stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     assert!(worker.stop == WorkerStop::Escalated);
     assert!(worker.deadline.is_none(), "repeat stop must stay a no-op");
     assert_eq!(
@@ -1232,7 +1236,7 @@ fn stopping_unscoped_active_worker() -> (Fixture, UnixStream) {
     server
         .recovery
         .test_hold_unfenced_generation("A", worker.ticket);
-    stop_worker(&mut worker).unwrap();
+    stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     server.active.insert("A".into(), worker);
     server.persist(None, true).unwrap();
@@ -1301,7 +1305,7 @@ fn unscoped_repeated_stop_keeps_the_first_escalation_deadline() {
     let worker = server.active.get_mut("A").unwrap();
     let kill_at = kill_deadline(worker);
     worker.deadline = Some(Instant::now() - Duration::from_secs(1));
-    stop_worker(worker).unwrap();
+    stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     assert!(
         worker
@@ -1324,7 +1328,7 @@ fn unscoped_worker_exit_at_sigkill_is_a_normal_retirement() {
         .recovery
         .test_hold_unfenced_generation("A", worker.ticket);
     server.state.outputs.get_mut("A").unwrap().running = true;
-    stop_worker(&mut worker).unwrap();
+    stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     server.active.insert("A".into(), worker);
     server.persist(None, true).unwrap();
@@ -1536,7 +1540,7 @@ fn unscoped_closed_candidate_reports_refusal_after_sigkill_retry() {
     server.enabled.remove("A");
     let revision = server.revision;
     let worker = server.candidates.get_mut("A").unwrap();
-    stop_worker(worker).unwrap();
+    stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     server.recovery.note(worker);
     worker.owned.fail_force_kill_for_test(1);
@@ -1579,7 +1583,7 @@ fn unscoped_closed_candidate_reports_protocol_error_after_escalation() {
     let revision = server.revision;
     let worker = server.candidates.get_mut("A").unwrap();
     let request = worker.ticket.request;
-    stop_worker(worker).unwrap();
+    stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     server.recovery.note(worker);
     expire_kill_deadline(worker);
@@ -3128,7 +3132,9 @@ fn shutdown_reconciles_unpolled_clean_exit_and_stop_exit_race() {
         } else {
             // The stop write races a terminal peer, but a real clean ACK + exit
             // supersedes that transport error. No native resources exist here.
-            assert!(stop_worker(&mut worker).is_err());
+            assert!(
+                stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).is_err()
+            );
             assert!(worker.stop_error.is_some());
         }
         fixture.server.active.insert("A".into(), worker);
@@ -7585,7 +7591,11 @@ mod audio_withdrawal {
             ..handoff.withdrawal
         };
         let server = &mut handoff.fixture.server;
-        stop_worker(server.candidates.get_mut("A").unwrap()).unwrap();
+        stop_worker(
+            server.candidates.get_mut("A").unwrap(),
+            crate::manager_runtime::leave::Leave::test(),
+        )
+        .unwrap();
         let old = &server.active["A"];
         let old_ticket = old.ticket;
         let unsolicited = withdrawal_event(old, foreign);
@@ -7709,7 +7719,7 @@ mod audio_withdrawal {
             .unwrap();
 
         let old = handoff.fixture.server.active.get_mut("A").unwrap();
-        stop_worker(old).unwrap();
+        stop_worker(old, crate::manager_runtime::leave::Leave::test()).unwrap();
         assert_eq!(old.stage, Stage::Retiring);
         assert!(old.visual.withdrawal.is_none());
         assert!(old.visual.withdrawn);

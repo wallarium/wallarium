@@ -24,6 +24,7 @@
 //!
 //! Pending launches are visible in status as `transition: reconfiguring`.
 use super::super::attempt::ProcessEnd;
+use super::super::leave::{Claim, Leave};
 use super::output_owners::{GroupSlot, IndependentSlot, OutputOwners, Owner};
 use super::*;
 use crate::manager_runtime::attempt::Asked;
@@ -341,6 +342,8 @@ fn selected_candidate_outputs(candidate: &GroupWorker, touched: &BTreeSet<String
 const SUPERSEDED: &str = "superseded by a newer command";
 const REPLACEMENT_FAILED: &str = "the process with the changed files or the sound did not show";
 pub(super) const STOPPED: &str = "stopped";
+/// A candidate that ran out of something or cannot go on leaves whatever it shows.
+const FAILED: Option<Claim> = Some(Claim::RetryForResources);
 const KEPT_APART: &str = "its outputs stay apart";
 const RESOURCE_FALLBACK: &str = "retried break-before-make after a resource failure";
 
@@ -850,16 +853,28 @@ impl Server {
 
     /// Detaches member `index` of running group `id` with the ordinary member
     /// stop; the root retires itself once every member has detached.
+    /// `Ok(false)`: its picture may not go.
     pub(in crate::manager_runtime) fn detach_member(
         &mut self,
         id: &str,
         index: usize,
-    ) -> Result<()> {
-        let group = self.groups.get_mut(id).context("running group vanished")?;
-        Self::detach_group_member(group, index, self.revision)
+        claim: Option<Claim>,
+    ) -> Result<bool> {
+        let group = self.groups.get(id).context("running group vanished")?;
+        let address = &group.members[index].expected.address;
+        let Some(leave) = self.member_may_leave(address, claim) else {
+            return Ok(false);
+        };
+        let group = self.groups.get_mut(id).expect("just looked at");
+        Self::detach_group_member(group, index, self.revision, leave).map(|()| true)
     }
 
-    fn detach_group_member(group: &mut GroupWorker, index: usize, nonce: u64) -> Result<()> {
+    fn detach_group_member(
+        group: &mut GroupWorker,
+        index: usize,
+        nonce: u64,
+        leave: Leave,
+    ) -> Result<()> {
         let member = &mut group.members[index];
         member.stop_requested = true;
         if group.crashed || group.worker.closed || group.worker.exit.is_some() {
@@ -873,22 +888,42 @@ impl Server {
                 member.expected.address.output
             );
         }
-        group.stop_member(index, nonce)
+        group.stop_member(index, nonce, leave)
     }
 
+    /// Detaches the `selected` members of group `id` in `slot` whose pictures may
+    /// go.
     fn detach_members(
-        group: Option<&mut GroupWorker>,
+        &mut self,
+        (slot, id): (GroupSlot, &str),
         nonce: u64,
         selected: impl Fn(&GroupMember) -> bool,
+        claim: Option<Claim>,
         failures: &mut ExecutionFailures<'_>,
     ) {
-        if let Some(group) = group {
-            for index in 0..group.members.len() {
-                if selected(&group.members[index]) {
-                    let step = Self::detach_group_member(group, index, nonce);
-                    failures.record([&group.members[index].expected.address.output], step);
-                }
-            }
+        let group = match slot {
+            GroupSlot::Running => self.groups.get(id),
+            GroupSlot::Candidate => self.group_candidates.get(id),
+        };
+        let members = group.into_iter().flat_map(|group| &group.members);
+        let leaving: Vec<(usize, Leave)> = members
+            .enumerate()
+            .filter(|(_, member)| selected(member))
+            .filter_map(|(index, member)| {
+                let leave = self.member_may_leave(&member.expected.address, claim)?;
+                Some((index, leave))
+            })
+            .collect();
+        let group = match slot {
+            GroupSlot::Running => self.groups.get_mut(id),
+            GroupSlot::Candidate => self.group_candidates.get_mut(id),
+        };
+        let Some(group) = group else {
+            return;
+        };
+        for (index, leave) in leaving {
+            let step = Self::detach_group_member(group, index, nonce, leave);
+            failures.record([&group.members[index].expected.address.output], step);
         }
     }
 
@@ -903,13 +938,14 @@ impl Server {
         self.start_group_candidate(id)
     }
 
-    /// Retires every member of running group `id`.
-    fn retire_group(&mut self, id: &str) -> Result<()> {
+    /// Retires every member of running group `id` whose picture may go.
+    fn retire_group(&mut self, id: &str, claim: Option<Claim>) -> Result<()> {
         let mut result = Ok(());
-        Self::detach_members(
-            self.groups.get_mut(id),
+        self.detach_members(
+            (GroupSlot::Running, id),
             self.revision,
             |_| true,
+            claim,
             &mut ExecutionFailures::Command(&mut result),
         );
         result
@@ -939,7 +975,7 @@ impl Server {
             // Retirement can change the candidate's member state.
             let outputs = selected_candidate_outputs(candidate, touched);
             let stopped = self
-                .retire_group_candidate(id, STOPPED)
+                .retire_group_candidate(id, None, STOPPED)
                 .and_then(|retired| {
                     if retired {
                         self.candidate_stop_result(id)?;
@@ -993,7 +1029,7 @@ impl Server {
         nonce: u64,
         failures: &mut ExecutionFailures<'_>,
     ) {
-        let Some(candidate) = self.group_candidates.get_mut(id) else {
+        let Some(candidate) = self.group_candidates.get(id) else {
             return;
         };
         let selected = |member: &GroupMember| {
@@ -1003,18 +1039,26 @@ impl Server {
             let address = &member.expected.address;
             self.state.cancel_ticket(&address.output, address.ticket);
         }
-        Self::detach_members(Some(candidate), nonce, selected, failures);
+        let candidate = (GroupSlot::Candidate, id);
+        self.detach_members(candidate, nonce, selected, None, failures);
     }
 
     /// Retires the independent owners of `name` without changing whether it
     /// is enabled: a group takes the output over once they are gone.
-    pub(crate) fn retire_independent(&mut self, name: &str) -> Result<()> {
+    pub(in crate::manager_runtime) fn retire_independent(
+        &mut self,
+        name: &str,
+        claim: Option<Claim>,
+    ) -> Result<()> {
         if !self.active.contains_key(name)
             && !self.candidates.contains_key(name)
             && !self.audio.contains_key(name)
         {
             return Ok(());
         }
+        let Some(leave) = self.separate_may_leave(name, claim) else {
+            return Ok(());
+        };
         self.state.cancel(name);
         self.hand_over_or_stop_output_sound(name);
         if let Some(worker) = self.candidates.get(name) {
@@ -1027,7 +1071,7 @@ impl Server {
             .into_iter()
             .chain(self.active.get_mut(name))
         {
-            result = crate::web::finish(result, stop_worker(worker));
+            result = crate::web::finish(result, stop_worker(worker, leave));
         }
         result
     }
@@ -1084,13 +1128,18 @@ impl Server {
     /// (transition 1): an independent owner retires, a member of another
     /// running group detaches (that group shrinks; its root retires after
     /// its last member).
-    pub(crate) fn release_displaced(&mut self, id: &str, outputs: &[String]) -> Result<()> {
+    pub(in crate::manager_runtime) fn release_displaced(
+        &mut self,
+        id: &str,
+        outputs: &[String],
+        claim: Option<Claim>,
+    ) -> Result<()> {
         let mut result = Ok(());
         for name in outputs {
             if !self.held_outside(id, name) {
                 continue;
             }
-            result = crate::web::finish(result, self.retire_independent(name));
+            result = crate::web::finish(result, self.retire_independent(name, claim));
             // A candidate of another group preparing on the output gives way
             // when the plan no longer wants it there.
             let candidates: Vec<String> = self
@@ -1106,8 +1155,10 @@ impl Server {
             // The running member of another group detaches (K2b's member
             // release, `manager_topology_detach.rs`).
             if let Some((other, _)) = self.live_member(name).filter(|(other, _)| other != id) {
-                result =
-                    crate::web::finish(result, self.release_group_member(&other, name).map(drop));
+                result = crate::web::finish(
+                    result,
+                    self.release_group_member(&other, name, claim).map(drop),
+                );
             }
         }
         result
@@ -1116,20 +1167,25 @@ impl Server {
     /// How `outputs` join Shared process `id` (transition 1 of decision
     /// `shared/auto-topology`), a new one or a running one: make-before-break
     /// while something shows on one of them and two generations fit
-    /// (`shared/group-candidate-fit`), otherwise break-before-make.
+    /// (`shared/group-candidate-fit`). Without room, a process that is only to
+    /// share what shows already is not worth a dark output.
     pub(crate) fn merge_switch(&self, id: &str, outputs: &[String]) -> GroupSwitch {
         if !self.shows_inside(id) && !outputs.iter().any(|name| self.shown_outside(id, name)) {
             return GroupSwitch::BreakBeforeMake;
         }
-        match self.candidate_fits(id) {
-            CandidateFit::Fits => GroupSwitch::MakeBeforeBreak,
-            CandidateFit::Exceeds { reason } => {
-                eprintln!(
-                    "manager shared group {id}: the next generation does not fit next to what shows ({reason}); break-before-make"
-                );
-                GroupSwitch::BreakBeforeMake
-            }
-        }
+        let CandidateFit::Exceeds { reason } = self.candidate_fits(id) else {
+            return GroupSwitch::MakeBeforeBreak;
+        };
+        let shows = |name: &String| self.output_shows_its_wallpaper(name);
+        let (switch, what) = if outputs.iter().any(shows) {
+            (GroupSwitch::Apart, "its outputs stay apart")
+        } else {
+            (GroupSwitch::BreakBeforeMake, "break-before-make")
+        };
+        eprintln!(
+            "manager shared group {id}: the next generation does not fit next to what shows ({reason}); {what}"
+        );
+        switch
     }
 
     /// Running group `id` has the picture of one of its outputs.
@@ -1196,7 +1252,10 @@ impl Server {
             if stays || Self::planned_elsewhere(next, &self.enabled, id, &name) {
                 continue;
             }
-            failures.record([&name], self.release_group_member(id, &name).map(drop));
+            failures.record(
+                [&name],
+                self.release_group_member(id, &name, None).map(drop),
+            );
         }
     }
 
@@ -1212,6 +1271,7 @@ impl Server {
     pub(in crate::manager_runtime) fn retire_group_candidate(
         &mut self,
         id: &str,
+        claim: Option<Claim>,
         reason: &str,
     ) -> Result<bool> {
         let Some(candidate) = self
@@ -1222,10 +1282,15 @@ impl Server {
             return Ok(false);
         };
         candidate.ensure_candidate_abortable(reason)?;
+        let Some(leave) = self.group_candidate_may_leave(candidate, claim) else {
+            return Ok(false);
+        };
         #[cfg(test)]
         seam::retired(id, reason);
         let subject = crate::manager_runtime::rejection::Subject::Group(id.to_owned());
-        self.holding_fallback(&subject, |server| server.abort_group_candidate(id, reason))?;
+        self.holding_fallback(&subject, |server| {
+            server.abort_group_candidate(id, leave, reason)
+        })?;
         Ok(true)
     }
 
@@ -1255,7 +1320,7 @@ impl Server {
             // The new process was only to read changed files or to bring the
             // sound back: the picture is not taken off for that.
             let result = self
-                .retire_group_candidate(id, REPLACEMENT_FAILED)
+                .retire_group_candidate(id, FAILED, REPLACEMENT_FAILED)
                 .map(drop);
             self.keep_what_shows(&names);
             let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
@@ -1268,7 +1333,9 @@ impl Server {
         {
             // Only the processes would change there: what shows is not taken off
             // for that.
-            let result = self.retire_group_candidate(id, KEPT_APART).map(drop);
+            let result = self
+                .retire_group_candidate(id, FAILED, KEPT_APART)
+                .map(drop);
             self.keep_apart(id, &names);
             return result;
         }
@@ -1279,7 +1346,7 @@ impl Server {
             // The wallpaper is the same, with another sound: one more failure
             // of its process, and the picture stays.
             let result = self
-                .retire_group_candidate(id, REPLACEMENT_FAILED)
+                .retire_group_candidate(id, FAILED, REPLACEMENT_FAILED)
                 .map(drop);
             for name in &names {
                 if let Some(number) = self.attempts_of(name).map(|attempts| attempts.number()) {
@@ -1303,7 +1370,7 @@ impl Server {
         recipe: &Assignment,
         reason: &str,
     ) -> Result<()> {
-        let mut result = self.retire_group_candidate(id, reason).map(drop);
+        let mut result = self.retire_group_candidate(id, FAILED, reason).map(drop);
         if self
             .groups
             .get(id)
@@ -1313,8 +1380,9 @@ impl Server {
             // generations fit (rule 1): it keeps showing, each member
             // detaches at the first frame of its output's separate process
             // (`launch_output`). Otherwise it retires first.
-            if self.group_switch(id) != GroupSwitch::MakeBeforeBreak {
-                result = crate::web::finish(result, self.retire_group(id));
+            if self.group_switch(id) == GroupSwitch::BreakBeforeMake {
+                let retired = self.retire_group(id, Some(Claim::NoRoom));
+                result = crate::web::finish(result, retired);
             }
         }
         crate::web::finish(
@@ -1332,27 +1400,29 @@ impl Server {
     /// its output while others keep theirs only waits for it (decision
     /// `shared/group-candidate-absent-output`).
     pub(crate) fn group_candidate_waits(&mut self, id: &str, reason: &str) -> Result<()> {
-        self.retire_group_candidate(id, reason).map(drop)
+        self.retire_group_candidate(id, FAILED, reason).map(drop)
     }
 
     /// The candidate of group `id` retires without a rejection and the same
     /// assignment starts break-before-make: the running generation retires
     /// with the member stop, the owed launch starts it once it is gone.
     fn break_before_make_after_candidate(&mut self, id: &str, reason: &str) -> Result<()> {
-        let mut result = self.retire_group_candidate(id, reason).map(drop);
+        let mut result = self.retire_group_candidate(id, FAILED, reason).map(drop);
         if self
             .groups
             .get(id)
             .is_some_and(|group| !group_retiring(group))
         {
-            result = crate::web::finish(result, self.retire_group(id));
+            let retired = self.retire_group(id, Some(Claim::RetryForResources));
+            result = crate::web::finish(result, retired);
         }
         // A merge candidate's outputs leave the processes they joined from
         // too (transition 1 of decision `shared/auto-topology`).
         match self.enabled_specification(id) {
             Ok(Some(specification)) => {
                 let names = member_names(&specification);
-                result = crate::web::finish(result, self.release_displaced(id, &names));
+                let retry = Some(Claim::RetryForResources);
+                result = crate::web::finish(result, self.release_displaced(id, &names, retry));
             }
             Ok(None) => {}
             Err(error) => result = crate::web::finish(result, Err(error)),
@@ -1471,7 +1541,7 @@ impl Server {
             .map(|member| member.expected.address.output.clone())
             .collect();
         if stay.is_empty() {
-            return self.retire_group_candidate(id, SUPERSEDED);
+            return self.retire_group_candidate(id, None, SUPERSEDED);
         }
         let mut result = Ok(());
         let revision = self.revision;
@@ -1694,7 +1764,7 @@ impl Server {
         let mut confirmed_changed = false;
         let mut applied = true;
         for index in updates.detach {
-            let step = self.detach_member(id, index);
+            let step = self.detach_member(id, index, None).map(drop);
             applied &= step.is_ok();
             let output = &self.groups[id].members[index].expected.address.output;
             failures.record([output], step);
@@ -1853,12 +1923,13 @@ impl Server {
                     // (make-before-break) or once the running one is gone.
                     let wanted = next.group(&id).is_some() && intent.start;
                     if !(group_retiring(&self.groups[&id])
-                        || (wanted && self.group_switch(&id) == GroupSwitch::MakeBeforeBreak))
+                        || (wanted && self.group_switch(&id) != GroupSwitch::BreakBeforeMake))
                     {
-                        Self::detach_members(
-                            self.groups.get_mut(&id),
+                        self.detach_members(
+                            (GroupSlot::Running, &id),
                             self.revision,
                             |_| true,
+                            Some(Claim::NoRoom),
                             failures,
                         );
                     }
@@ -2418,7 +2489,7 @@ impl Server {
             // It is still on its way: what it shows stays until it is through,
             // and one that shows nothing makes room for the next.
             if !self.shows_inside(id) {
-                self.retire_group(id)?;
+                self.retire_group(id, None)?;
                 self.bound_group_successor_wait(id, &specification.members);
             }
             return Ok(false);
@@ -2433,17 +2504,16 @@ impl Server {
                 GroupSwitch::MakeBeforeBreak => {
                     #[cfg(test)]
                     seam::started(id);
-                    if !self.candidate_started(id)? {
-                        // No candidate (its launch was refused): the switch
-                        // falls back to break-before-make, or every poll
-                        // would ask for a candidate again.
-                        self.retire_group(id)?;
-                        self.release_displaced(id, &names)?;
-                    }
+                    // One that cannot start now is asked for again.
+                    self.candidate_started(id)?;
+                }
+                GroupSwitch::Apart => {
+                    self.keep_apart(id, &names);
+                    return Ok(false);
                 }
                 GroupSwitch::BreakBeforeMake => {
-                    self.retire_group(id)?;
-                    self.release_displaced(id, &names)?;
+                    self.retire_group(id, Some(Claim::NoRoom))?;
+                    self.release_displaced(id, &names, Some(Claim::NoRoom))?;
                 }
             }
             self.bound_group_successor_wait(id, &specification.members);
@@ -2463,11 +2533,15 @@ impl Server {
                 GroupSwitch::MakeBeforeBreak => {
                     #[cfg(test)]
                     seam::started(id);
-                    if !self.candidate_started(id)? {
-                        self.release_displaced(id, &names)?;
-                    }
+                    self.candidate_started(id)?;
                 }
-                GroupSwitch::BreakBeforeMake => self.release_displaced(id, &names)?,
+                GroupSwitch::Apart => {
+                    self.keep_apart(id, &names);
+                    return Ok(false);
+                }
+                GroupSwitch::BreakBeforeMake => {
+                    self.release_displaced(id, &names, Some(Claim::NoRoom))?;
+                }
             }
             self.bound_group_successor_wait(id, &specification.members);
             return Ok(false);
@@ -2764,7 +2838,7 @@ impl Server {
             })
             .collect();
         for index in detach {
-            let step = self.detach_member(id, index);
+            let step = self.detach_member(id, index, None).map(drop);
             let output = &self.groups[id].members[index].expected.address.output;
             failures.record([output], step);
         }
@@ -2872,10 +2946,13 @@ impl Server {
     }
 
     fn retire_superseded_worker(&mut self, name: &str, worker: &mut Worker) {
+        let Some(leave) = self.superseded_may_leave(name, worker) else {
+            return;
+        };
         eprintln!("manager output {name}: a superseded candidate retires");
         worker.mark_superseded();
         self.cancel_controller_candidate(name);
-        if let Err(error) = stop_worker(worker) {
+        if let Err(error) = stop_worker(worker, leave) {
             eprintln!("manager output {name}: retiring superseded candidate: {error:#}");
         }
     }
@@ -3448,7 +3525,6 @@ impl Server {
                 .require_group_capability()
                 .map_err(|error| refusal(ErrorCode::NotSupported, format!("{error:#}")))?;
         }
-        let current = self.desired_edit();
         if activation == Activation::Apply
             && settings_outputs.is_empty()
             && !self.changes_wallpaper_sound()
@@ -3756,10 +3832,11 @@ impl Server {
                     }
                 }
             }
-            Self::detach_members(
-                self.groups.get_mut(&id),
+            self.detach_members(
+                (GroupSlot::Running, &id),
                 nonce,
                 |member| touched.contains(&member.expected.address.output),
+                None,
                 &mut ExecutionFailures::Outputs(&mut failures),
             );
             for worker in self
@@ -3767,7 +3844,10 @@ impl Server {
                 .iter_mut()
                 .filter(|worker| worker.output == key)
             {
-                if let Err(error) = stop_worker(worker) {
+                let Some(leave) = Leave::already(worker) else {
+                    continue;
+                };
+                if let Err(error) = stop_worker(worker, leave) {
                     failures.record(stopped.iter().copied(), &error);
                 }
             }

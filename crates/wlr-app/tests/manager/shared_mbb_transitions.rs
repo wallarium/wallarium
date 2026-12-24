@@ -89,7 +89,8 @@ fn two_generations_that_do_not_fit_take_the_old_path() {
         matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("MemAvailable")),
         "unexpected group fit: {fit:?}"
     );
-    assert_eq!(server.group_switch("desk"), GroupSwitch::BreakBeforeMake);
+    // For the same wallpaper nothing goes.
+    assert_eq!(server.group_switch("desk"), GroupSwitch::Apart);
     apply_project(server, &other).expect("the new generation waits for the old one");
     let id = planned_group(server, &["A", "B"]);
     assert_ne!(id, "desk");
@@ -1192,7 +1193,7 @@ fn a_shared_process_planned_out_of_name_order_rolls_back() {
 /// refuse it) falls back to break-before-make once: the running generation
 /// retires and no further poll asks for a candidate again.
 #[test]
-fn a_candidate_that_does_not_start_falls_back_to_break_before_make_once() {
+fn a_candidate_that_does_not_start_leaves_the_picture() {
     let mut fixture = running();
     let other = fixture.base.scene_assignment("C").project;
     let server = &mut fixture.base.server;
@@ -1208,16 +1209,12 @@ fn a_candidate_that_does_not_start_falls_back_to_break_before_make_once() {
         !server.group_candidates.contains_key(&id),
         "the candidate did not start"
     );
-    assert!(
-        server.groups["desk"]
-            .members
-            .iter()
-            .all(|member| member.stop_requested),
-        "the running generation retires: break-before-make"
-    );
-    assert!(server.launches().contains(&Launch::Group(id.clone())));
+    assert!(running_untouched(server), "the picture stays");
     for _ in 0..3 {
         server.launch_owed(false).unwrap();
     }
-    assert_eq!(seam::starts(), [id], "no candidate is started again");
+    assert_eq!(seam::starts(), [id], "it is tried again after a pause only");
+    for name in ["A", "B"] {
+        assert!(server.state.outputs[name].last_failure.is_some(), "{name}");
+    }
 }

@@ -1101,6 +1101,9 @@ impl Server {
         // Independent sound can transfer to a monitor outside the forgotten set.
         let mut failures = OutputFailures::default();
         for name in &names {
+            let Some(leave) = self.output_may_go_dark(name, None) else {
+                continue;
+            };
             self.hand_over_or_stop_output_sound(name);
             for worker in self
                 .candidates
@@ -1108,7 +1111,7 @@ impl Server {
                 .into_iter()
                 .chain(self.active.get_mut(name))
             {
-                stop_output_worker(worker, &mut failures);
+                stop_output_worker(worker, leave, &mut failures);
             }
         }
         failures.merge(self.stop_group_selection(&current, &names, forget_revision));
@@ -1273,6 +1276,9 @@ impl Server {
             if let Some(worker) = self.candidates.get(name) {
                 self.state.cancel_candidate(name, worker.ticket);
             }
+            let Some(leave) = self.output_may_go_dark(name, None) else {
+                continue;
+            };
             self.hand_over_or_stop_output_sound(name);
             for worker in self
                 .candidates
@@ -1280,7 +1286,7 @@ impl Server {
                 .into_iter()
                 .chain(self.active.get_mut(name))
             {
-                stop_output_worker(worker, &mut failures);
+                stop_output_worker(worker, leave, &mut failures);
             }
         }
         // A candidate may already be showing while the topology still

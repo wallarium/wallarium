@@ -524,7 +524,9 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
         )
     });
 
-    group.stop_member(0, 1).unwrap();
+    group
+        .stop_member(0, 1, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     let status = group
         .send_command(&json!({"command":"status"}))
         .and_then(|()| receive(&mut group.worker.stream, WORKER_COMMAND_BYTES))
@@ -916,7 +918,9 @@ fn shared_runtime_owned_actual_member_detach_preserves_root_and_other_member_con
     let group = fixture.group.as_mut().unwrap();
     let root = group.worker.ticket;
     let sibling = group.members[1].expected.clone();
-    group.stop_member(0, 9).unwrap();
+    group
+        .stop_member(0, 9, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     let _ = receive(&mut fixture.peer, 4096).unwrap();
     let (server, group) = fixture.parts();
     let member = &mut group.members[0];
@@ -1106,8 +1110,12 @@ fn shared_signal_shutdown_observes_member_detach_after_a_bad_line() {
     let group = fixture.group.as_mut().unwrap();
     let root = group.worker.ticket.request;
     let nonce = 9;
-    group.stop_member(0, nonce).unwrap();
-    group.stop_member(1, nonce).unwrap();
+    group
+        .stop_member(0, nonce, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
+    group
+        .stop_member(1, nonce, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     let bound = &group.members[0].expected;
     let withdrawal = wlr_platform::VisualWithdrawalRequest {
         sequence: nonce,
@@ -1149,7 +1157,9 @@ fn shared_signal_shutdown_observes_member_detach_after_a_bad_line() {
     let (server, group) = fixture.parts();
     server.begin_shutdown();
     assert!(server.recovery.signal_shutdown());
-    group.request_stop().unwrap();
+    group
+        .request_stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     for member in &mut group.members {
         member.deadline = Some(Instant::now());
     }
@@ -1178,7 +1188,12 @@ fn shared_runtime_owned_group_stop_preserves_source_receipt_until_group_drains_s
         &json!({"event":"shared-source-retired","request":root.request,"clean":false}),
     )
     .unwrap();
-    fixture.group.as_mut().unwrap().stop().unwrap();
+    fixture
+        .group
+        .as_mut()
+        .unwrap()
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     // stop() never invokes generic retirement drain, which cannot classify this fact.
     assert_eq!(fixture.group.as_ref().unwrap().source_clean, None);
     let _ = fixture.advance();
@@ -1908,7 +1923,9 @@ fn shared_runtime_owned_group_sends_restore_nonblocking_after_success_and_broken
             .unwrap()
             .contains(rustix::fs::OFlags::NONBLOCK)
     );
-    group.stop_member(0, 11).unwrap();
+    group
+        .stop_member(0, 11, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     assert!(
         rustix::fs::fcntl_getfl(&group.worker.stream)
             .unwrap()
@@ -1925,7 +1942,9 @@ fn shared_runtime_owned_group_sends_restore_nonblocking_after_success_and_broken
             .unwrap()
             .contains(rustix::fs::OFlags::NONBLOCK)
     );
-    let second = group.stop_member(1, 12).unwrap_err();
+    let second = group
+        .stop_member(1, 12, crate::manager_runtime::leave::Leave::test())
+        .unwrap_err();
     assert_eq!(
         second.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::BrokenPipe
@@ -6486,7 +6505,9 @@ fn group_root_outside_its_scope_is_killed_at_its_stop_deadline() {
     fs::write(scope.join("cgroup.events"), b"populated 1\n").unwrap();
 
     let before = Instant::now();
-    group.stop().unwrap();
+    group
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     let kill_at = kill_deadline(&group.worker);
     assert!(kill_at >= before + WORKER_STOP_GRACE);
     assert!(kill_at <= Instant::now() + WORKER_STOP_GRACE);
@@ -6540,7 +6561,9 @@ fn overdue_group_root_kill_leaves_member_receipts_to_the_group() {
     let mut group = fixture.group.take().unwrap();
     let ticket = group.worker.ticket;
     let nonce = 9;
-    group.stop_member(0, nonce).unwrap();
+    group
+        .stop_member(0, nonce, crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     assert_eq!(group.members[0].stage, MemberStage::Detaching);
     let bound = &group.members[0].expected;
     let withdrawal = wlr_platform::VisualWithdrawalRequest {
@@ -6565,7 +6588,9 @@ fn overdue_group_root_kill_leaves_member_receipts_to_the_group() {
     server
         .recovery
         .test_hold_browser_generation(&group.owner.output, ticket, &parent);
-    group.stop().unwrap();
+    group
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     fixture
         .peer
         .write_all(format!("{stop_target}\n{detached}\n").as_bytes())
@@ -6599,7 +6624,9 @@ fn group_root_in_its_scope_stops_only_through_its_scope() {
         .test_hold_removable_generation(&group.owner.output, ticket, &parent);
     assert!(server.recovery.fenced(ticket));
     fs::write(scope.join("cgroup.events"), b"populated 1\n").unwrap();
-    group.stop().unwrap();
+    group
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     expire_kill_deadline(&mut group.worker);
     server.groups.insert("desk".into(), group);
 

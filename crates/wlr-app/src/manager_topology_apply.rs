@@ -58,7 +58,7 @@ impl Server {
                 TopologyAction::Release { process, output } => {
                     failures.record(
                         [&output],
-                        self.release_group_member(&process, &output).map(drop),
+                        self.release_group_member(&process, &output, None).map(drop),
                     );
                 }
                 TopologyAction::Retire(PlannedProcess::Shared { id, outputs }) => {
@@ -86,7 +86,10 @@ impl Server {
             if self.enabled.contains(output) && self.desired.contains_key(output) {
                 continue;
             }
-            failures.record([output], self.release_group_member(id, output).map(drop));
+            failures.record(
+                [output],
+                self.release_group_member(id, output, None).map(drop),
+            );
         }
     }
 }

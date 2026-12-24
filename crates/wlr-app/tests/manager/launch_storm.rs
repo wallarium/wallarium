@@ -1550,7 +1550,7 @@ fn a_removal_keeps_the_neighbours_of_a_change_that_never_showed() {
         world.step();
     }
     let server = world.server();
-    server.retire_group_candidate(&id, "test").unwrap();
+    server.retire_group_candidate(&id, None, "test").unwrap();
     for name in ["A", "C"] {
         assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
     }

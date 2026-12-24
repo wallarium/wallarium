@@ -530,8 +530,8 @@ fn contract_stubs_fit_and_switch_make_before_break() {
     assert!(!server.start_group_candidate("desk").unwrap());
 }
 
-/// The group's scope does not admit a second generation yet (chunk 1): the
-/// start falls back to break-before-make and leaves no candidate ticket.
+/// The group's scope does not admit a second generation: the start fails and
+/// leaves no candidate ticket.
 #[test]
 fn a_refused_candidate_launch_leaves_no_candidate_tickets() {
     let mut fixture = MbbFixture::new();
@@ -547,7 +547,7 @@ fn a_refused_candidate_launch_leaves_no_candidate_tickets() {
         );
     }
     server.quarantine.push(candidate.worker);
-    assert!(!server.start_group_candidate("desk").unwrap());
+    server.start_group_candidate("desk").unwrap_err();
     assert!(server.group_candidates.is_empty());
     assert!(
         server

@@ -118,6 +118,24 @@ impl Server {
             }
     }
 
+    /// The member at `address` is the one that shows its output.
+    pub(in crate::manager_runtime) fn member_has_the_picture(
+        &self,
+        address: &MemberAddress,
+    ) -> bool {
+        match self.owners(&address.output).showing {
+            Some(Owner::Member { address: shown, .. }) => shown == address,
+            Some(Owner::Independent { .. }) => false,
+            None => self
+                .group_candidates
+                .values()
+                .flat_map(|group| &group.members)
+                .any(|member| {
+                    member.expected.address == *address && self.holds_the_only_picture(member)
+                }),
+        }
+    }
+
     /// The same for a separate process that prepares on `name`.
     pub(in crate::manager_runtime) fn candidate_holds_the_only_picture(&self, name: &str) -> bool {
         self.candidates

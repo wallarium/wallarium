@@ -674,7 +674,12 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
     let server = fixture.server();
     let deadline = server.groups["desk"].successor_deadline.unwrap();
     // The real stop still cannot make this fixture's root exit.
-    server.groups.get_mut("desk").unwrap().stop().unwrap();
+    server
+        .groups
+        .get_mut("desk")
+        .unwrap()
+        .stop(crate::manager_runtime::leave::Leave::test())
+        .unwrap();
     server.poll().unwrap();
     assert_eq!(server.groups["desk"].successor_deadline, Some(deadline));
 
@@ -4618,7 +4623,7 @@ fn a_candidate_stopped_before_replacement_fails_the_successor_at_the_original_de
         server.recovery.test_hold_unfenced_generation("A", ticket);
         let previous = server.rejections.owed("A").unwrap();
         let worker = server.candidates.get_mut("A").unwrap();
-        stop_worker(worker).unwrap();
+        stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
         assert_eq!(worker.stage, Stage::Retiring);
         let pid = worker.owned.id();
         let past = Instant::now() - Duration::from_secs(1);
@@ -5063,7 +5068,11 @@ fn finish_enabling_shared(reject_group: bool) {
 
     if reject_group {
         server
-            .abort_group_candidate("desk", "candidate failed before its first frame")
+            .abort_group_candidate(
+                "desk",
+                crate::manager_runtime::leave::Leave::test(),
+                "candidate failed before its first frame",
+            )
             .unwrap();
         server.settle_transactions();
         let rolled_back = server.revision;
@@ -5263,7 +5272,15 @@ fn regrouping_fails_only_the_change_whose_departing_member_times_out() {
     let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
     finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
     let server = fixture.server();
-    assert!(server.release_group_member("desk", "A").unwrap());
+    assert!(
+        server
+            .release_group_member(
+                "desk",
+                "A",
+                Some(crate::manager_runtime::leave::Claim::OutputHeld)
+            )
+            .unwrap()
+    );
     let group = &server.groups["desk"];
     let (pid, root) = (group.worker.owned.id(), group.worker.ticket);
     let sibling = group.members[1].expected.address.clone();
@@ -5351,6 +5368,7 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
         let id = "new-desk";
         let launch = Launch::Group(id.into());
         seam::assume_group_launches(true);
+        seam::assume_candidate_starts(true);
         regroup_with_c(&mut fixture, id);
         let worker = fixture.server().candidates.get_mut("A").unwrap();
         wait_for_cpu_worker_exit(worker);
@@ -5490,7 +5508,11 @@ fn retirement_of_the_previous_group_preserves_the_committed_members_state() {
     let unused = fixture.candidate;
     fixture
         .server()
-        .abort_group_candidate("desk", "discard the fixture's unselected candidate")
+        .abort_group_candidate(
+            "desk",
+            crate::manager_runtime::leave::Leave::test(),
+            "discard the fixture's unselected candidate",
+        )
         .unwrap();
     send(
         &mut fixture.runtime.peer,
@@ -5589,7 +5611,15 @@ fn regrouping_with_a_reused_id_waits_for_the_retiring_root() {
     let old_root = fixture.running;
     for name in ["A", "B"] {
         let server = fixture.server();
-        assert!(server.release_group_member("desk", name).unwrap());
+        assert!(
+            server
+                .release_group_member(
+                    "desk",
+                    name,
+                    Some(crate::manager_runtime::leave::Claim::OutputHeld)
+                )
+                .unwrap()
+        );
         server.output_owners_invariant().unwrap();
     }
 
@@ -5634,40 +5664,22 @@ fn regrouping_with_a_reused_id_waits_for_the_retiring_root() {
     assert_regrouped_active(&mut fixture, "desk", root);
 }
 
+/// A new process is only to share what A shows: without room for it A keeps its
+/// picture, and C gets a process of its own.
 #[test]
-fn regrouping_when_generations_do_not_fit_detaches_before_preparation() {
+fn regrouping_when_generations_do_not_fit_keeps_the_picture() {
     let mut fixture = MbbFixture::new();
     let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
     fixture.runtime.base.low_memory();
-    let old_root = fixture.running;
-    let mut peer = supply_group_root(&mut fixture, "desk");
+    let pid = fixture.server().groups["desk"].worker.owned.id();
     regroup_with_c(&mut fixture, "desk");
+    assert_showing_old_a(&mut fixture, pid);
     let server = fixture.server();
-    assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
-    assert!(server.owners("A").showing.is_none());
     assert!(!server.group_candidates.contains_key("desk"));
-    assert!(server.launches().contains(&Launch::Group("desk".into())));
+    assert_eq!(server.alone().collect::<Vec<_>>(), ["C"]);
 
     finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
-    fixture.server().output_owners_invariant().unwrap();
-    assert_eq!(
-        fixture.server().groups["desk"].worker.ticket.request,
-        old_root
-    );
-    fixture.withdraw_running();
-    fixture.server().output_owners_invariant().unwrap();
-    fixture.poll_until("the regrouped root launched", |server| {
-        server.output_owners_invariant().unwrap();
-        server
-            .groups
-            .get("desk")
-            .is_some_and(|group| group.worker.ticket.request != old_root)
-    });
-    let root = fixture.server().groups["desk"].worker.ticket;
-    prepare_group_frames(&mut fixture, "desk", root, &mut peer);
-    present_group_frames(&mut fixture, "desk", root, 0, &mut peer);
-    present_group_frames(&mut fixture, "desk", root, 1, &mut peer);
-    assert_regrouped_active(&mut fixture, "desk", root);
+    assert_showing_old_a(&mut fixture, pid);
 }
 
 fn prepare_regrouping(fixture: &mut MbbFixture) -> (Ticket, UnixStream) {

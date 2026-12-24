@@ -25,6 +25,7 @@ use anyhow::{Result, ensure};
 
 use super::super::Server;
 use super::super::group_runtime::output_owners::Owner;
+use super::super::leave::{Claim, Shown};
 use super::super::rejection::{Subject, launch_failure_code};
 
 impl Server {
@@ -63,7 +64,7 @@ impl Server {
         let (Some(assignment), true, true) = (assignment, wanted, member) else {
             // Nothing to show, or no running member to replace: the member
             // (if any) leaves, an owed launch waits for the output.
-            self.release_group_member(process, output)?;
+            self.release_group_member(process, output, None)?;
             return Ok(());
         };
         if self.launches_wait_for_display() || !self.output_free_beside_member(output) {
@@ -71,7 +72,7 @@ impl Server {
             // display or for the output's other owner. It is owed first: the
             // Shared process may be gone with the display already, and then
             // its end frees the output instead of the detach.
-            self.release_group_member(process, output)?;
+            self.release_group_member(process, output, Some(Claim::OutputHeld))?;
             return Ok(());
         }
         if let Err(error) = self.start_output_candidate(&assignment) {
@@ -93,22 +94,30 @@ impl Server {
     /// the plan: the caller puts the output outside the group first, or the
     /// generation would count as incomplete and be rebuilt. Only the running
     /// generation, never a candidate. `Ok(false)`: `output` is no live
-    /// member of `process` (already detaching, or another process), nothing
-    /// is sent. The detach is over once
+    /// member of `process` (already detaching, or another process), or its
+    /// picture may not go; nothing is sent. The detach is over once
     /// [`Server::output_held_by_group`] is `false`.
-    pub(crate) fn release_group_member(&mut self, process: &str, output: &str) -> Result<bool> {
+    pub(in crate::manager_runtime) fn release_group_member(
+        &mut self,
+        process: &str,
+        output: &str,
+        claim: Option<Claim>,
+    ) -> Result<bool> {
         let Some((id, index)) = self.live_member(output).filter(|(id, _)| id == process) else {
             return Ok(false);
         };
-        self.detach_member(&id, index)?;
-        Ok(true)
+        self.detach_member(&id, index, claim)
     }
 
     /// The independent candidate on `output` showed its first frame next to
     /// a Shared member: that member detaches now.
-    pub(in crate::manager_runtime) fn release_output_member(&mut self, output: &str) -> Result<()> {
+    pub(in crate::manager_runtime) fn release_output_member(
+        &mut self,
+        output: &str,
+        shown: Shown,
+    ) -> Result<()> {
         if let Some((id, _)) = self.live_member(output) {
-            self.release_group_member(&id, output)?;
+            self.release_group_member(&id, output, Some(Claim::Successor(shown)))?;
         }
         Ok(())
     }
