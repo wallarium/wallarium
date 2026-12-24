@@ -24,7 +24,7 @@
 //!
 //! Pending launches are visible in status as `transition: reconfiguring`.
 use super::super::attempt::ProcessEnd;
-use super::super::leave::{Claim, Leave};
+use super::super::leave::{Claim, Leave, NoRoom};
 use super::output_owners::{GroupSlot, IndependentSlot, OutputOwners, Owner};
 use super::*;
 use crate::manager_runtime::attempt::Asked;
@@ -1262,6 +1262,12 @@ impl Server {
         }
     }
 
+    /// The claim of a process that has to go before the next generation of group
+    /// `id` starts; `None`: there is room, and what shows stays.
+    fn no_room(&self, id: &str) -> Option<Claim> {
+        NoRoom::by(&self.candidate_fits(id)).map(Claim::NoRoom)
+    }
+
     /// How group `id` takes its next generation (decision
     /// `shared/group-make-before-break`).
     pub(crate) fn group_switch(&self, id: &str) -> GroupSwitch {
@@ -1386,7 +1392,7 @@ impl Server {
             // detaches at the first frame of its output's separate process
             // (`launch_output`). Otherwise it retires first.
             if self.group_switch(id) == GroupSwitch::BreakBeforeMake {
-                let retired = self.retire_group(id, Some(Claim::NoRoom));
+                let retired = self.retire_group(id, self.no_room(id));
                 result = crate::web::finish(result, retired);
             }
         }
@@ -2400,6 +2406,26 @@ impl Server {
             // This generation is already preparing or taking over.
             return Ok(false);
         }
+        // One of another group that prepares on the same outputs goes first.
+        let preparing: Vec<String> = self
+            .group_candidates
+            .iter()
+            .filter(|(other, candidate)| {
+                let members = specification.members.iter();
+                other.as_str() != id
+                    && !group_retiring(candidate)
+                    && members
+                        .into_iter()
+                        .any(|member| candidate.has_output(&member.output))
+            })
+            .map(|(other, _)| other.clone())
+            .collect();
+        for other in &preparing {
+            self.supersede_group_candidate(other)?;
+        }
+        if !preparing.is_empty() {
+            return Ok(false);
+        }
         if (self.group_candidates.contains_key(id)
             || self.groups.get(id).is_none_or(group_retiring))
             && self.bound_group_successor_wait(id, &specification.members)
@@ -2508,8 +2534,8 @@ impl Server {
                     return Ok(false);
                 }
                 GroupSwitch::BreakBeforeMake => {
-                    self.retire_group(id, Some(Claim::NoRoom))?;
-                    self.release_displaced(id, &names, Some(Claim::NoRoom))?;
+                    self.retire_group(id, self.no_room(id))?;
+                    self.release_displaced(id, &names, self.no_room(id))?;
                 }
             }
             self.bound_group_successor_wait(id, &specification.members);
@@ -2536,7 +2562,7 @@ impl Server {
                     return Ok(false);
                 }
                 GroupSwitch::BreakBeforeMake => {
-                    self.release_displaced(id, &names, Some(Claim::NoRoom))?;
+                    self.release_displaced(id, &names, self.no_room(id))?;
                 }
             }
             self.bound_group_successor_wait(id, &specification.members);

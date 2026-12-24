@@ -831,7 +831,7 @@ fn running_three() -> RuntimeFixture {
 }
 
 #[test]
-fn a_removed_member_detaches_alone_and_an_added_one_runs_apart_without_room() {
+fn a_member_that_leaves_shows_until_its_process_does_and_an_added_one_runs_apart() {
     let mut fixture = running_three();
     fixture.base.low_memory();
     let other = fixture.base.scene_assignment("B").project;
@@ -844,17 +844,13 @@ fn a_removed_member_detaches_alone_and_an_added_one_runs_apart_without_room() {
     let group = &server.groups["desk"];
     assert_eq!(group.worker.ticket.request, before, "no new generation");
     for member in &group.members {
-        let removed = member.expected.address.output == "B";
-        assert_eq!(
-            member.stop_requested, removed,
-            "{}",
-            member.expected.address.output
-        );
+        // B too: it shows until its own process does.
+        assert!(!member.stop_requested, "{}", member.expected.address.output);
     }
     assert!(!server.launches().contains(&Launch::Group("desk".into())));
     assert!(
-        server.launches().contains(&Launch::Output("B".into())),
-        "B continues as an independent output once it detached"
+        server.launch_owed_for("B") || server.restart_pending("B"),
+        "B gets a process of its own"
     );
     // Adding a member cannot extend a running process, and there is no room for
     // another one of all three: A and B keep their picture.
@@ -1195,7 +1191,7 @@ fn a_retiring_root_gets_no_desktop_policy_and_the_next_generation_does() {
     // The break-before-make path (decision `shared/group-make-before-break`).
     let mut fixture = running();
     fixture.base.low_memory();
-    let other = fixture.base.assignment("C").project;
+    let other = fixture.base.scene_assignment("C").project;
     let specification = fixture.base.server.groups["desk"].specification.clone();
     let owner = fixture.base.server.groups["desk"].owner.clone();
     let server = &mut fixture.base.server;

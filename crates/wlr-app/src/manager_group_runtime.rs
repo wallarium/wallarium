@@ -2242,26 +2242,44 @@ impl Server {
     }
 
     /// Some output of the replaced process has no successor yet. One that is
-    /// planned for this very process, which cannot take it any more, gets its own
-    /// until its next try.
+    /// planned together with an output of this candidate would wait for it as
+    /// it waits for that one: it gets its own process until its next try.
     fn waits_for_left_behind(&mut self, candidate: &GroupWorker) -> bool {
         let left: Vec<String> = self.left_behind_by(candidate).map(str::to_owned).collect();
         for name in &left {
-            if self.desired_group_of(name).as_deref() == Some(candidate.process_id())
-                && let Some(attempts) = self.attempts_of(name)
-            {
+            let waits = self.desired_group_of(name).is_some_and(|id| {
+                let mates = self.desired_outputs_of(&id);
+                id == candidate.process_id() || mates.iter().any(|mate| candidate.has_output(mate))
+            });
+            if waits && let Some(attempts) = self.attempts_of(name) {
                 attempts.part(attempts.number());
             }
         }
         !left.is_empty()
     }
 
-    /// The process that shows `name` is being replaced by one without it.
+    /// The process that shows `name` is being replaced by one without it, or the
+    /// plan gives its place to others.
     pub(super) fn loses_its_process(&self, name: &str) -> bool {
-        self.group_candidates
-            .values()
-            .filter(|candidate| !candidate.stopping)
-            .any(|candidate| self.left_behind_by(candidate).any(|output| output == name))
+        use output_owners::{GroupSlot, Owner};
+        let Some(Owner::Member {
+            id,
+            slot: GroupSlot::Running,
+            ..
+        }) = self.owners(name).showing
+        else {
+            return false;
+        };
+        let given_away =
+            !self.group_gives_way(id) && self.desired_group_of(name).as_deref() != Some(id);
+        given_away
+            || self
+                .group_candidates
+                .get(id)
+                .filter(|candidate| !candidate.stopping)
+                .is_some_and(|candidate| {
+                    self.left_behind_by(candidate).any(|output| output == name)
+                })
     }
 
     /// The generation `candidate` replaces is still in `groups`, or a

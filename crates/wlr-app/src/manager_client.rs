@@ -430,7 +430,11 @@ fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
              Change it where it is made, or make it writable",
             error.code
         ),
-        _ => bail!("manager request refused ({})", error.code),
+        _ => bail!(
+            "manager request refused ({}): {}",
+            error.code,
+            error.message
+        ),
     }
 }
 

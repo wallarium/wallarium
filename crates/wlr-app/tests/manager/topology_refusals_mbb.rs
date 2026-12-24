@@ -4294,7 +4294,8 @@ fn a_detaching_member_failure_releases_only_its_own_ticket() {
     server.enabled = ["A", "B"].map(String::from).into();
     server.groups.insert("desk".into(), group);
     // A leaves Shared while its member still holds a preparing ticket.
-    server.apply_detach("desk", "A").unwrap();
+    let held = Some(crate::manager_runtime::leave::Claim::OutputHeld);
+    server.release_group_member("desk", "A", held).unwrap();
     assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
     assert_member_ticket(server, address.ticket);
 

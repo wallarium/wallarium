@@ -1808,3 +1808,100 @@ fn a_good_wallpaper_is_accepted_while_a_neighbour_is_unplugged() {
         }
     }
 }
+
+/// The shared process of A and B lost the graphics device and has just shown
+/// again, and what is left of the old one still goes, when B gets another fit.
+#[test]
+fn an_edit_right_after_a_restart_keeps_the_picture() {
+    let mut told = story(
+        2,
+        vec![
+            (choose(Wallpaper::First, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Rest),
+            (
+                Act::Dies(Victim::Newest, Death::RunsOut(Shortage::Device)),
+                Pause::Passes(6),
+            ),
+            (Act::Start(vec!["A", "B"]), Pause::Passes(3)),
+            (Act::Edit(Edit::Fit, vec!["B"]), Pause::Passes(12)),
+        ],
+    );
+    told.start_up = 1;
+    told.lingers = 5;
+    live_through(&told);
+}
+
+/// B and C are unplugged, A was refused another wallpaper, and the volume of
+/// all three is changed.
+#[test]
+fn a_volume_with_neighbours_away_keeps_the_picture() {
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::First, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["C"]), Pause::Rest),
+            (Act::Unplug(vec!["B", "C"]), Pause::Passes(7)),
+            (choose(Wallpaper::Late, &["A"]), Pause::Rest),
+            (Act::Volume("B", 13), Pause::Rest),
+        ],
+    );
+    told.early_refusals = true;
+    live_through(&told);
+}
+
+/// A shared process shows on A. A's own next one is killed and leaves a process
+/// behind, and the one after it runs out of video memory.
+#[test]
+fn two_failed_choices_keep_the_picture() {
+    let late = choose_and(
+        Wallpaper::Late,
+        &["A"],
+        Victim::Newest,
+        Death::LeavesOne,
+        13,
+    );
+    let broken = choose_and(
+        Wallpaper::Broken,
+        &["A"],
+        Victim::Newest,
+        Death::RunsOut(Shortage::VideoMemory),
+        8,
+    );
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::First, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(0)),
+            (choose(Wallpaper::Second, &["C"]), Pause::Rest),
+            (late, Pause::Passes(7)),
+            (broken, Pause::Passes(11)),
+        ],
+    );
+    told.start_up = 2;
+    told.lingers = 5;
+    live_through(&told);
+}
+
+/// B and C were refused a wallpaper while the volume of A was changed; then all
+/// three get the same one.
+#[test]
+fn a_volume_during_a_refusal_leaves_a_wallpaper_that_can_be_chosen() {
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::First, &["A"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(0)),
+            (choose(Wallpaper::First, &["C"]), Pause::Rest),
+            (choose(Wallpaper::Second, &OUTPUTS), Pause::Minutes(1)),
+            (Act::Edit(Edit::FrameRate, vec!["C"]), Pause::Rest),
+            (Act::Recover(vec!["A", "B"]), Pause::Rest),
+            (Act::Recover(vec!["B"]), Pause::Passes(10)),
+            (choose(Wallpaper::Broken, &["B", "C"]), Pause::Passes(2)),
+            (Act::Volume("A", 51), Pause::Passes(15)),
+        ],
+    );
+    told.start_up = 2;
+    told.early_refusals = true;
+    live_through(&told);
+}
