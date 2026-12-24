@@ -156,6 +156,17 @@ impl OutputRegistry {
         changed
     }
 
+    /// Every seen monitor as the settings name them, and whether it is
+    /// connected now, as far as a live source knows.
+    pub(crate) fn monitors(&self) -> Vec<(wlr_config::Monitor, bool)> {
+        let seen = self.seen.iter().filter_map(|(name, facts)| {
+            let connector = wlr_config::OneMonitor::parse(name)?;
+            let monitor = wlr_config::Monitor::new(connector, facts.model.as_deref());
+            Some((monitor, self.connected(name) == Some(true)))
+        });
+        seen.collect()
+    }
+
     /// The live source is gone: nothing is known about connections now.
     pub(crate) fn lost(&mut self) {
         self.connected = None;
@@ -474,6 +485,9 @@ impl super::Server {
         }
         if let Some(outputs) = self.output_source.offered.take() {
             changed |= self.seen_outputs.observe(&outputs, false);
+        }
+        if let Some(settings) = &self.settings {
+            settings.set_monitors(self.seen_outputs.monitors());
         }
         if changed && self.output_source.registry_loaded {
             self.save_output_registry()?;

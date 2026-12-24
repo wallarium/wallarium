@@ -53,9 +53,7 @@ fn separate(output: &str, reason: SeparateReason) -> PlannedProcess {
 
 /// What runs now: "desk" over A and B.
 fn current() -> TopologyPlan {
-    TopologyPlan {
-        processes: vec![shared("desk", &["A", "B"])],
-    }
+    TopologyPlan::from_iter(vec![shared("desk", &["A", "B"])])
 }
 
 /// The K2 caller's side: the next assignments and the target plan's groups
@@ -184,12 +182,10 @@ fn b_leaves(next: impl FnOnce(&RuntimeFixture) -> Assignment) -> RuntimeFixture 
     let next = next(&fixture);
     let mut peer = hand_in(&mut fixture, "B");
     let before = root(&fixture.base.server);
-    let target = TopologyPlan {
-        processes: vec![
-            shared("desk", &["A"]),
-            separate("B", SeparateReason::RecipeDiffers),
-        ],
-    };
+    let target = TopologyPlan::from_iter(vec![
+        shared("desk", &["A"]),
+        separate("B", SeparateReason::RecipeDiffers),
+    ]);
     let actions = apply(
         &mut fixture,
         std::slice::from_ref(&next),
@@ -275,12 +271,10 @@ fn leaves_without_a_display(gone: wlr_platform::WatchedOutputs, back: impl FnOnc
     next.fps = 24;
     let _peer = hand_in(&mut fixture, "B");
     report(&mut fixture.base.server, gone);
-    let target = TopologyPlan {
-        processes: vec![
-            shared("desk", &["A"]),
-            separate("B", SeparateReason::RecipeDiffers),
-        ],
-    };
+    let target = TopologyPlan::from_iter(vec![
+        shared("desk", &["A"]),
+        separate("B", SeparateReason::RecipeDiffers),
+    ]);
     let groups = vec![GroupEntry {
         id: "desk".into(),
         members: vec!["A".into()],
@@ -328,12 +322,10 @@ fn shared_processes_off_moves_every_output_to_its_own_process_with_an_event_each
     // before applying the topology, as commit_settings does.
     server.owe_transactions(&["A", "B"].map(String::from).into());
     server.events = Default::default();
-    let target = TopologyPlan {
-        processes: vec![
-            separate("A", SeparateReason::Disabled),
-            separate("B", SeparateReason::Disabled),
-        ],
-    };
+    let target = TopologyPlan::from_iter(vec![
+        separate("A", SeparateReason::Disabled),
+        separate("B", SeparateReason::Disabled),
+    ]);
     let actions = apply(&mut fixture, &[], Vec::new(), &target);
     assert!(
         !actions
@@ -451,12 +443,8 @@ fn a_switched_off_output_goes_dark_and_the_others_are_not_restarted() {
     let mut next = server.desired_edit();
     next.groups[0].members = vec!["A".into(), "B".into()];
     server.set_desired(&next).unwrap();
-    let current = TopologyPlan {
-        processes: vec![shared("desk", &["A", "B", "C"])],
-    };
-    let target = TopologyPlan {
-        processes: vec![shared("desk", &["A", "B"])],
-    };
+    let current = TopologyPlan::from_iter(vec![shared("desk", &["A", "B", "C"])]);
+    let target = TopologyPlan::from_iter(vec![shared("desk", &["A", "B"])]);
     let actions = diff_topology(&current, &target);
     assert!(
         actions.contains(&TopologyAction::Release {
@@ -476,7 +464,7 @@ fn a_switched_off_output_goes_dark_and_the_others_are_not_restarted() {
     assert_eq!(member(server, "C").stage, MemberStage::CancelledUnbound);
     assert!(!server.output_held_by_group("C"), "C is dark");
     assert!(!server.state.outputs["C"].running);
-    assert!(server.candidates.is_empty() && server.launches.is_empty());
+    assert!(server.candidates.is_empty() && server.launches().is_empty());
     assert_eq!(root(server), before, "A and B were restarted");
     assert!(!server.groups["desk"].stopping);
     for output in ["A", "B"] {

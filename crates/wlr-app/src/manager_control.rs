@@ -63,7 +63,8 @@ const SERVER_NAME: &str = concat!("wallarium/", env!("CARGO_PKG_VERSION"));
 /// (decision `protocol/handshake-capabilities`); output events are not.
 /// `fit`: Scene and Video render every mode; which kinds take it is per
 /// wallpaper, in inspect `capabilities.fit` (decision `protocol/fit-capability-announced`).
-const CAPABILITIES: [Capability; 15] = [
+const CAPABILITIES: [Capability; 16] = [
+    Capability::Change,
     Capability::Status,
     Capability::Subscribe,
     Capability::ListOutputs,
@@ -225,6 +226,8 @@ pub(super) enum ReplyKind {
     Property,
     /// `wallpaper-audio` result of `set-wallpaper-audio`.
     WallpaperAudio,
+    /// `changed` result of `change`.
+    Changed,
 }
 
 impl ReplyKind {
@@ -290,6 +293,8 @@ pub(super) struct ControlConn<'a> {
     accepted_offer: Option<u64>,
     /// Enabled outputs a `set-wallpaper-audio` change applies to.
     wallpaper_outputs: Vec<String>,
+    /// What a `changed` reply lists.
+    change: (Vec<String>, Vec<protocol::WithoutEffect>),
     deferred_property_revisions: Option<BTreeMap<String, u64>>,
     latency_marks: Option<&'a latency::ExchangeMarks>,
 }
@@ -300,6 +305,7 @@ impl<'a> ControlConn<'a> {
             exchange: Some((peer, Exchange { id, kind })),
             accepted_offer: None,
             wallpaper_outputs: Vec::new(),
+            change: Default::default(),
             deferred_property_revisions: None,
             latency_marks: None,
         }
@@ -317,6 +323,7 @@ impl<'a> ControlConn<'a> {
             exchange: None,
             accepted_offer: None,
             wallpaper_outputs: Vec::new(),
+            change: Default::default(),
             deferred_property_revisions: None,
             latency_marks: None,
         }
@@ -328,6 +335,7 @@ impl<'a> ControlConn<'a> {
             exchange: self.exchange,
             accepted_offer: None,
             wallpaper_outputs: Vec::new(),
+            change: Default::default(),
             deferred_property_revisions: Some(BTreeMap::new()),
             latency_marks: self.latency_marks,
         }
@@ -337,6 +345,15 @@ impl<'a> ControlConn<'a> {
     /// the change was only stored.
     pub(super) fn set_wallpaper_outputs(&mut self, outputs: Vec<String>) {
         self.wallpaper_outputs = outputs;
+    }
+
+    /// The outputs a `changed` reply lists, and the keys that do nothing.
+    pub(super) fn set_change(
+        &mut self,
+        outputs: BTreeSet<String>,
+        without_effect: Vec<protocol::WithoutEffect>,
+    ) {
+        self.change = (outputs.into_iter().collect(), without_effect);
     }
 
     /// The socket and request id, including for peer checks before quiesce.
@@ -492,6 +509,15 @@ impl<'a> ControlConn<'a> {
                 outcome: protocol::PropertyOutcome::Reprepared,
                 revisions,
             },
+            ReplyKind::Changed => {
+                let (outputs, without_effect) = self.change.clone();
+                Reply::Changed {
+                    revision: accepted_revision,
+                    outputs,
+                    without_effect,
+                    status,
+                }
+            }
             ReplyKind::WallpaperAudio => Reply::WallpaperAudio {
                 revision: accepted_revision,
                 applied: if self.wallpaper_outputs.is_empty() {
@@ -504,6 +530,18 @@ impl<'a> ControlConn<'a> {
             },
         };
         write_reply(peer, exchange.id, reply)
+    }
+
+    /// The result of a command that has replied. A client that is gone does not
+    /// make it fail.
+    fn delivered(&self, result: Result<()>) -> Result<()> {
+        let delivery = match result {
+            Err(error) if error.is::<ReplyWriteFailed>() => latency::ReplyDelivery::Lost,
+            Err(error) => return Err(error),
+            Ok(()) => latency::ReplyDelivery::Sent,
+        };
+        self.record_reply(delivery);
+        Ok(())
     }
 
     fn record_reply(&self, delivery: latency::ReplyDelivery) {
@@ -571,7 +609,7 @@ fn write_until(peer: Peer<'_>, frame: &ServerFrame, deadline: Instant) -> Result
 
 /// Marks the delivery failure of a result produced by an executed command.
 #[derive(Debug)]
-struct ReplyWriteFailed;
+pub(super) struct ReplyWriteFailed;
 
 impl fmt::Display for ReplyWriteFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -683,13 +721,20 @@ pub(super) enum Incoming {
         previews: Arc<property_control::Previews>,
         ticket: u64,
     },
+    /// A change of the settings, read and prepared by its connection.
+    Change {
+        id: u64,
+        prepared: Box<super::settings::Prepared>,
+        contract: Contract,
+        real_since: Instant,
+    },
 }
 
 impl Incoming {
     /// Refuses a request that waited too long in the queue.
     pub(super) fn refuse_busy(&self, stream: &UnixStream, reason: &str) {
         match self {
-            Self::Request { id, contract, .. } => {
+            Self::Request { id, contract, .. } | Self::Change { id, contract, .. } => {
                 refuse_busy(Peer::new(stream, *contract), *id, reason);
             }
             Self::Preview { previews, ticket } => {
@@ -730,48 +775,34 @@ impl Server {
                 contract,
                 ..
             } => {
-                let mut trace = latency::Trace::new(id, request.kind(), since, dequeued);
-                if !configured {
-                    trace.request_failed(ErrorCode::Internal);
-                    self.latency.finish(trace);
-                    return;
-                }
-                // A quiesce is traced up to its dispatch; its final reply
-                // after shutdown is not part of the request latency.
-                self.latency.executing = Some(trace);
-                let marks = latency::ExchangeMarks::new(self.latency.clock.clone());
-                let mut conn = ControlConn::with_kind(
-                    Peer::new(&stream, contract),
-                    id,
-                    ReplyKind::of(&request),
-                );
-                conn.latency_marks = Some(&marks);
                 let refusal_wait = if matches!(request, Request::Quiesce {}) {
                     QUIESCE_REPLY_WAIT
                 } else {
                     WRITE_WAIT
                 };
-                let code = self
-                    .handle_request(&mut conn, request, stop)
-                    .err()
-                    .map(|error| conn.fail_within(&error, self.uncertain, refusal_wait));
-                self.refresh_latency();
-                let mut trace = self
-                    .latency
-                    .executing
-                    .take()
-                    .expect("dispatch owns one mutation trace through execution");
-                trace.exchange(marks);
-                if let Some(code) = code {
-                    trace.request_failed(code);
-                }
-                if self.accepted_work.is_some() {
-                    // Spawn timing still belongs to the command that saved
-                    // the intent, even when its reply is already sent.
-                    self.latency.executing = Some(trace);
-                } else {
-                    self.latency.finish(trace);
-                }
+                let trace = latency::Trace::new(id, request.kind(), since, dequeued);
+                let conn = ControlConn::with_kind(
+                    Peer::new(&stream, contract),
+                    id,
+                    ReplyKind::of(&request),
+                );
+                self.answer(configured, trace, conn, refusal_wait, |server, conn| {
+                    server.handle_request(conn, request, stop)
+                });
+            }
+            Incoming::Change {
+                id,
+                prepared,
+                contract,
+                ..
+            } => {
+                let trace = latency::Trace::new(id, "change", since, dequeued);
+                let peer = Peer::new(&stream, contract);
+                let conn = ControlConn::with_kind(peer, id, ReplyKind::Changed);
+                self.answer(configured, trace, conn, WRITE_WAIT, |server, conn| {
+                    let result = server.adopt(conn, *prepared, stop);
+                    conn.delivered(result)
+                });
             }
             Incoming::Preview { previews, ticket } if configured => {
                 if let Some(pending) = previews.take(ticket) {
@@ -784,6 +815,50 @@ impl Server {
 
     /// Executes a mutating request. A failed result write leaves the
     /// command's outcome intact.
+    /// Runs one command of a client; its refusal is the reply.
+    fn answer(
+        &mut self,
+        configured: bool,
+        mut trace: latency::Trace,
+        conn: ControlConn<'_>,
+        refusal_wait: Duration,
+        run: impl FnOnce(&mut Self, &mut ControlConn<'_>) -> Result<()>,
+    ) {
+        if !configured {
+            trace.request_failed(ErrorCode::Internal);
+            self.latency.finish(trace);
+            return;
+        }
+        // A quiesce is traced up to its dispatch; its final reply after
+        // shutdown is not part of the request latency.
+        self.latency.executing = Some(trace);
+        let marks = latency::ExchangeMarks::new(self.latency.clock.clone());
+        let mut conn = ControlConn {
+            latency_marks: Some(&marks),
+            ..conn
+        };
+        let code = run(self, &mut conn)
+            .err()
+            .map(|error| conn.fail_within(&error, self.uncertain, refusal_wait));
+        self.refresh_latency();
+        let mut trace = self
+            .latency
+            .executing
+            .take()
+            .expect("dispatch owns one mutation trace through execution");
+        trace.exchange(marks);
+        if let Some(code) = code {
+            trace.request_failed(code);
+        }
+        if self.accepted_work.is_some() {
+            // Spawn timing still belongs to the command that saved the intent,
+            // even when its reply is already sent.
+            self.latency.executing = Some(trace);
+        } else {
+            self.latency.finish(trace);
+        }
+    }
+
     pub(super) fn handle_request(
         &mut self,
         conn: &mut ControlConn<'_>,
@@ -793,15 +868,8 @@ impl Server {
         // Quiesce retains the connection for its reply after shutdown.
         let replies_now = conn.exchange.is_some() && !matches!(request, Request::Quiesce {});
         match self.execute(conn, request, stop) {
-            Err(error) if error.is::<ReplyWriteFailed>() => {
-                conn.record_reply(latency::ReplyDelivery::Lost);
-                Ok(())
-            }
-            Ok(()) if replies_now => {
-                conn.record_reply(latency::ReplyDelivery::Sent);
-                Ok(())
-            }
-            result => result,
+            Ok(()) if !replies_now => Ok(()),
+            result => conn.delivered(result),
         }
     }
 
@@ -999,7 +1067,7 @@ impl Server {
     /// section of an accepted `apply` (durable write, global sources
     /// re-synced). Topology and pointer changes can replace affected workers. Works with an
     /// empty desired state and next to a pending activation.
-    fn set_settings(
+    pub(super) fn set_settings(
         &mut self,
         conn: &mut ControlConn<'_>,
         manager: protocol::ManagerSettings,
@@ -1064,14 +1132,6 @@ impl Server {
         }
         self.offer_next_revision(conn, stop)?;
         let names: BTreeSet<String> = outputs.as_slice().iter().cloned().collect();
-        // Intent invalidation can still refuse the whole request before saving.
-        let previous_recovery = self.recovery.snapshot_intent();
-        for name in &names {
-            if let Err(error) = self.recovery.change_intent(name) {
-                self.recovery.restore_intent(previous_recovery);
-                return Err(error);
-            }
-        }
         let current = self.desired_edit();
         let before = (self.shared_desired.clone(), self.enabled.clone());
         self.enabled.retain(|name| !names.contains(name));
@@ -1084,7 +1144,6 @@ impl Server {
             if !self.uncertain {
                 self.desired.extend(removed);
                 (self.shared_desired, self.enabled) = before;
-                self.recovery.restore_intent(previous_recovery);
             }
             return Err(error);
         }
@@ -1095,8 +1154,7 @@ impl Server {
         for name in &names {
             registry_changed |= self.seen_outputs.forget(name);
             self.supersede_transaction(name);
-            self.launches
-                .remove(&super::group_runtime::Launch::Output(name.clone()));
+            self.forget_attempts(name);
             self.rejections.forget(name);
             self.forgetting.insert(name.clone());
             for worker in self
@@ -1241,13 +1299,6 @@ impl Server {
         let previous_edit = self.desired_edit();
         let previous_shared = self.shared_desired.clone();
         let previous_enabled = self.enabled.clone();
-        let previous_recovery = self.recovery.snapshot_intent();
-        for name in names {
-            if let Err(error) = self.recovery.change_intent(name) {
-                self.recovery.restore_intent(previous_recovery);
-                return Err(error);
-            }
-        }
         let mut previous = BTreeMap::new();
         for name in names {
             self.enabled.remove(name);
@@ -1268,7 +1319,6 @@ impl Server {
             if !self.uncertain {
                 self.shared_desired = previous_shared;
                 self.enabled = previous_enabled;
-                self.recovery.restore_intent(previous_recovery);
                 for (name, (desired, confirmed)) in previous {
                     if let Some(desired) = desired {
                         self.desired.insert(name.clone(), desired);
@@ -1286,8 +1336,7 @@ impl Server {
         let mut failures = OutputFailures::default();
         for name in names {
             self.supersede_transaction(name);
-            self.launches
-                .remove(&super::group_runtime::Launch::Output(name.clone()));
+            self.forget_attempts(name);
             self.state.cancel(name);
             if let Some(worker) = self.candidates.get(name) {
                 self.state.cancel_candidate(name, worker.ticket);
@@ -1322,6 +1371,7 @@ impl Server {
                 touched: names.clone(),
                 again: BTreeSet::new(),
                 start: false,
+                asked: super::attempt::Asked::Edit,
             },
         ));
         failures.failures.retain(|name, _| names.contains(name));
@@ -1465,7 +1515,7 @@ impl Server {
                 id: protocol::ProcessId(format!("output:{name}")),
                 peers: Vec::new(),
                 reason: Some(separate_reason()),
-                restart: None,
+                restart: self.restart_status(name),
             };
         };
         let members: BTreeSet<String> = match self.status_group_outputs(id) {
@@ -1492,7 +1542,7 @@ impl Server {
             reason: (!shared).then(separate_reason),
             // A process running without sound reports its silenced
             // sound as a restart record, as before.
-            restart: self.group_restart(id).or_else(|| {
+            restart: self.restart_status(name).or_else(|| {
                 self.group_audio_warning(id)
                     .and_then(|(_, restart)| restart)
             }),
@@ -1593,16 +1643,13 @@ impl Server {
                 let worker = self.candidates.get(name).or_else(|| self.active.get(name));
                 let stage = if self.unclean_owner {
                     protocol::Stage::RecoveryRequired
+                } else if self.waits_for_restart(name) {
+                    // The manager starts it again by itself: the output has
+                    // failed and does not need `recover` (decision
+                    // `groups/auto-restart-outputs-failed`).
+                    protocol::Stage::Failed
                 } else if self.output_requires_recovery(name) {
-                    // While the group's own restart is under way the member
-                    // has failed, it does not need `recover` (decision `groups/auto-restart-outputs-failed`).
-                    // So does a separate output whose process the manager
-                    // starts again by itself.
-                    if self.group_restart_pending(name) || self.recovery.retry_pending(name) {
-                        protocol::Stage::Failed
-                    } else {
-                        protocol::Stage::RecoveryRequired
-                    }
+                    protocol::Stage::RecoveryRequired
                 } else if let Some(stage) = self.group_output_wire_stage(name) {
                     stage
                 } else {
@@ -1637,7 +1684,6 @@ impl Server {
                     .standing_doubt(name)
                     .map(|doubt| doubt.problem.clone())
                     .filter(|problem| problem.code == ProblemCode::CleanupUnconfirmed)
-                    .or_else(|| self.group_member_fault(name))
                     .or_else(|| self.recovery_requirement(name).cloned());
                 protocol::OutputStatus {
                     last_rejected: self.rejections.wire(name),
@@ -1737,7 +1783,7 @@ impl Server {
             outputs,
             wallpapers: self.wallpaper_statuses(),
             settings: serde_json::from_value(self.desktop.manager().value()).unwrap_or_default(),
-            config: None,
+            config: self.settings.as_ref().map(|desk| desk.status()),
             installation: self.installation.status(),
             diagnostics: None,
         }
@@ -2217,6 +2263,7 @@ pub(super) struct Front {
     stop: wlr_platform::StopToken,
     previews: Arc<property_control::Previews>,
     pub(super) clock: latency::Clock,
+    settings: Option<Arc<super::settings::Desk>>,
 }
 
 impl Front {
@@ -2226,8 +2273,10 @@ impl Front {
         admission: Launcher,
         stop: wlr_platform::StopToken,
         clock: latency::Clock,
+        settings: Option<Arc<super::settings::Desk>>,
     ) -> Self {
         Self {
+            settings,
             hub,
             lister,
             admission,
@@ -2417,6 +2466,7 @@ impl Front {
                 drop(permit);
                 self.subscribe(peer, id, pictures, queue);
             }
+            Request::Change(change) => self.change(stream, contract, id, &change, queue),
             request => {
                 if let Err(error) = validate(&request) {
                     write_error(peer, Some(id), error);
@@ -2463,6 +2513,51 @@ impl Front {
                     );
                 }
             }
+        }
+    }
+
+    /// Reads and prepares a change here, not in the queue: it may wait for a
+    /// disk.
+    fn change(
+        &self,
+        stream: UnixStream,
+        contract: Contract,
+        id: u64,
+        change: &protocol::SettingsChange,
+        queue: &ControlSender,
+    ) {
+        let peer = Peer::new(&stream, contract);
+        let prepared = if self.terminating.load(Ordering::Acquire) || self.stop.is_stopped() {
+            let message = "manager is terminating; mutations refused";
+            Err(ErrorBody::new(ErrorCode::Terminating, message))
+        } else if let Some(settings) = &self.settings {
+            settings.prepare(change)
+        } else {
+            let message = "this service runs without a settings file";
+            Err(ErrorBody::new(ErrorCode::NotSupported, message))
+        };
+        let prepared = match prepared {
+            Ok(prepared) => Box::new(prepared),
+            Err(error) => {
+                write_error(peer, Some(id), error);
+                return;
+            }
+        };
+        let (since, real_since) = self.clock.queue_stamps();
+        let incoming = Incoming::Change {
+            id,
+            prepared,
+            contract,
+            real_since,
+        };
+        let queued = Queued {
+            stream,
+            since,
+            incoming,
+        };
+        if let Some(queued) = self.previews.enqueue(queue, queued) {
+            let peer = Peer::new(&queued.stream, contract);
+            refuse_busy(peer, id, "manager busy: control queue is full");
         }
     }
 

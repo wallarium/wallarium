@@ -48,6 +48,7 @@ impl Harness {
             ),
             accept_stop.clone(),
             server.latency.clock.clone(),
+            None,
         ));
         let (accept, receiver) = queue
             .spawn(listener, accept_stop.clone(), front, server.waker.clone())
@@ -140,7 +141,12 @@ fn serve(fixture: &mut Fixture, queue: ControlQueue, lister: Lister) -> Harness 
         "spare-{}",
         NEXT_SPARE.fetch_add(1, Ordering::Relaxed)
     ));
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     let server = std::mem::replace(&mut fixture.server, placeholder);
     Harness::start(server, fixture.root.join("control.sock"), queue, lister)
 }
@@ -1389,9 +1395,18 @@ fn automute_survives_status_edits_and_store_reopen() {
 
     let directory = fixture.server.directory.clone();
     let spare = fixture.root.join("spare");
-    fixture.server = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
-    fixture.server =
-        Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    fixture.server = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
+    fixture.server = Server::restore(
+        Store::reopen(&directory).unwrap(),
+        &directory,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
     assert!(!fixture.server.desktop.manager().automute);
     assert_eq!(
@@ -1451,8 +1466,7 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
     fixture.install(vec![a]);
     fixture
         .server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
             "earlier output failure",

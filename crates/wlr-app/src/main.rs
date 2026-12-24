@@ -78,6 +78,7 @@ mod shader_host;
 mod shared_host;
 // The user service manager behind one API: systemd on Linux, Unsupported
 // elsewhere (decision `platform/service-supervisor-adapter`).
+mod desktop_id;
 #[cfg(target_os = "linux")]
 mod service_supervisor;
 #[cfg(not(target_os = "linux"))]
@@ -133,7 +134,7 @@ Usage:
   wallarium manager status|start|stop|apply|recover|pause|resume
       [--config FILE] [--output OUTPUT] [--state-dir ABSOLUTE_DIR]
       (finds the running service itself; manager --help lists every command)
-  wallarium manager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR]
+  wallarium manager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR] [--settings ABSOLUTE_FILE]
   wallarium manager watch [--pictures] [--state-dir ABSOLUTE_DIR]
   wallarium config check [FILE]
 

@@ -292,51 +292,24 @@ fn set_assignment_next_to_a_shared_process_keeps_it() {
     }
 }
 
-/// An apply for a Shared member is refused while the manager has a
-/// `last_error` and still owns a process. Each refusal names its own cause.
+/// An error of the manager is only shown: it refuses no command about a member
+/// of a Shared process.
 #[test]
-fn a_member_command_refused_for_last_error_names_the_error_not_durability() {
+fn a_member_command_is_accepted_beside_an_error_of_the_manager() {
     let mut fixture = Fixture::new();
     let (a, _) = install_group(&mut fixture);
-    // Keep a retiring Shared root owned. With no owners, apply may clear last_error.
     let (root, _peer) = fixture.cpu_worker("@shared:desk");
     fixture.server.quarantine.push(root);
     fixture.server.persist(None, true).unwrap();
-    let before = fixture.server.store.read().unwrap();
     fixture.server.last_error = Some(wlr_control::protocol::Problem::new(
         wlr_control::protocol::ProblemCode::InternalError,
         "desktop policy group @shared:desk request 1: Broken pipe",
     ));
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let ClientError::Refused(error) = harness
+    harness
         .client()
         .begin(Request::set_assignment(wire(&a)).unwrap())
-        .unwrap_err()
-    else {
-        panic!("expected a recovery refusal before the offer");
-    };
-    assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error:?}");
-    assert!(error.message.contains("unrecovered error"), "{error:?}");
-    assert!(error.message.contains("Broken pipe"), "{error:?}");
-    assert!(error.message.contains("run recover"), "{error:?}");
-    assert!(!error.message.contains("durability"), "{error:?}");
-    restore(&mut fixture, harness);
-    assert!(!fixture.server.uncertain);
-    assert_eq!(fixture.server.store.read().unwrap(), before);
-    let mut fixture = Fixture::new();
-    let (a, _) = install_group(&mut fixture);
-    fixture.server.uncertain = true;
-    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let ClientError::Refused(error) = harness
-        .client()
-        .begin(Request::set_assignment(wire(&a)).unwrap())
-        .unwrap_err()
-    else {
-        panic!("expected a durability refusal before the offer");
-    };
-    assert_eq!(error.code, ErrorCode::DurabilityUncertain, "{error:?}");
-    assert!(error.message.contains("durability"), "{error:?}");
-    fixture.server = harness.finish();
+        .expect("an offer");
 }
 
 /// `expected_assignment` of an output in a Shared process compares that

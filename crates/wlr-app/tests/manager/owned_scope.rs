@@ -11,9 +11,6 @@ use crate::manager_runtime::tests::{
 #[cfg(target_os = "linux")]
 use wlr_control::protocol::Request;
 
-fn episode(intent: u64) -> Episode {
-    Episode::new(intent, true)
-}
 fn generation(output: &str, request: u64) -> Generation {
     Generation {
         output: output.into(),
@@ -21,7 +18,8 @@ fn generation(output: &str, request: u64) -> Generation {
             request,
             connection: 0,
         },
-        intent: 1,
+        started: Started::now(),
+        tries: BTreeMap::new(),
         role: Role::Ordinary,
         web: false,
         scope: None,
@@ -38,7 +36,12 @@ fn generation(output: &str, request: u64) -> Generation {
         failure: None,
         retirement_observation: None,
         force_at: None,
+        proof_due: None,
+        failed: false,
+        counted: false,
         compositor_lost: false,
+        gpu_end: None,
+        sound_fault: None,
         doubt: None,
     }
 }
@@ -71,56 +74,8 @@ fn recovery_contract_every_extinction_barrier_is_required() {
 }
 
 #[test]
-fn recovery_contract_durable_current_intent_and_minimum_retirement_backoff() {
-    let now = Instant::now();
-    let mut retry = episode(4);
-    retry.retired(now);
-    assert!(
-        !retry.ready(now + Duration::from_secs(5), 4, true),
-        "visible/unsynced is not durable"
-    );
-    retry.durable = true;
-    assert!(!retry.ready(now + Duration::from_millis(999), 4, true));
-    assert!(retry.ready(now + Duration::from_secs(1), 4, true));
-    assert!(
-        !retry.ready(now + Duration::from_secs(2), 5, true),
-        "new Apply invalidates old intent"
-    );
-    assert!(
-        !retry.ready(now + Duration::from_secs(2), 4, false),
-        "Stop invalidates enabled intent"
-    );
-    retry.retired(now + Duration::from_secs(2));
-    retry.durable = true;
-    assert_eq!(retry.budget.failures, 2);
-    for failure in 3..=MAX_FAILURES {
-        retry.retired(now + Duration::from_secs(u64::from(failure) * 2));
-        retry.durable = true;
-    }
-    assert!(matches!(retry.phase, RetryPhase::Exhausted));
-    assert!(!retry.ready(now + Duration::from_secs(60), 4, true));
+fn recovery_contract_a_healthy_process_is_not_closed_for_a_successor() {
     let mut owner = Recovery::default();
-    owner.intents.insert("A".into(), 4);
-    owner.next_intent = 4;
-    owner.episodes.insert("A".into(), retry);
-    owner.change_intent("A").unwrap();
-    assert!(
-        !owner.episodes.contains_key("A"),
-        "new user generation gets a fresh bounded episode"
-    );
-}
-
-#[test]
-fn recovery_contract_stop_apply_cancel_retry_without_neighbor_damage() {
-    let mut owner = Recovery::default();
-    owner.intents.extend([("A".into(), 1), ("B".into(), 2)]);
-    owner.next_intent = 2;
-    owner.episodes.insert("A".into(), episode(1));
-    owner.episodes.insert("B".into(), episode(2));
-    owner.queued_apply.insert("A".into());
-    owner.change_intent("A").unwrap();
-    assert!(!owner.queued_apply.contains("A") && !owner.episodes.contains_key("A"));
-    assert_eq!(owner.episodes["B"].intent, 2);
     let mut active = generation("A", 10);
     active.launch_pending = false;
     active.authorized = true;
@@ -129,7 +84,6 @@ fn recovery_contract_stop_apply_cancel_retry_without_neighbor_damage() {
         !owner.can_defer("A"),
         "a healthy old owner cannot be killed to manufacture proof"
     );
-    assert!(!owner.restart_ready("A"));
 }
 
 #[test]
@@ -205,38 +159,6 @@ fn recovery_contract_actual_dispatch_guard_rejects_changed_web_kind() {
     );
     drop(peer);
     let _ = wire.join().unwrap();
-}
-
-#[test]
-fn recovery_contract_visible_unsynced_history_cannot_authorize_retry() {
-    let mut fixture = Fixture::new();
-    let assignment = fixture.assignment("A");
-    fixture.install(vec![assignment]);
-    fixture.server.enabled.insert("A".into());
-    let mut retry = episode(1);
-    retry
-        .history
-        .push(json!({"CPU":"synthetic history, not a kernel capability"}));
-    retry.retired(Instant::now() - Duration::from_secs(2));
-    fixture.server.recovery.episodes.insert("A".into(), retry);
-    fixture
-        .server
-        .state
-        .failed(
-            "A",
-            wlr_control::protocol::ProblemCode::ProcessExited,
-            "original unclean episode",
-        )
-        .unwrap();
-    fixture.server.store.fail_next_directory_sync();
-    assert!(fixture.server.persist(None, true).is_err());
-    assert!(fixture.server.uncertain);
-    assert!(!fixture.server.recovery.episodes["A"].ready(Instant::now(), 1, true));
-    let restored = Recovery::default();
-    assert!(
-        !restored.restart_ready("A"),
-        "saved history is not held kernel authority in a new manager"
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -564,114 +486,50 @@ fn linux_scope_root_exit_nested_descendant_and_independent_candidate() {
     fixture.finish().unwrap();
 }
 
+/// The restart is owed when its pause ends, once, for what the output wants
+/// then; it waits for whatever still holds the output.
 #[cfg(target_os = "linux")]
 #[test]
-fn recovery_contract_one_plan_uses_current_desired_preserves_history_and_barriers() {
+fn a_restart_is_owed_once_at_the_end_of_its_pause_and_waits_for_the_output() {
+    use crate::manager_runtime::group_runtime::Launch;
+
     let mut fixture = Fixture::new();
     let confirmed = fixture.assignment("A");
-    fixture.install(vec![confirmed.clone()]);
-    let mut desired = confirmed;
-    desired.fps = 15;
-    fixture.server.desired.insert("A".into(), desired.clone());
-    fixture.server.enabled.insert("A".into());
-    // CPU transition input only. Kernel qualification is exercised exclusively
-    // by the appointed ignored fixture; no positive cgroup claim is made here.
-    fixture.server.recovery.capability = Some(Capability {
-        delegation: cgroup::ServiceDelegation::fixture(
-            File::open(&fixture.root).unwrap(),
-            File::open(&fixture.root).unwrap(),
-        ),
-        epoch: "CPU planning input".into(),
-    });
-    fixture.server.recovery.intents.insert("A".into(), 7);
-    let now = Instant::now();
-    let mut retry = episode(7);
-    retry
-        .history
-        .push(json!({"clean_receipt":null,"CPU":"typed proof transition input"}));
-    retry.retired(now);
-    retry.durable = true;
-    fixture.server.recovery.episodes.insert("A".into(), retry);
-    assert!(
-        fixture
-            .server
-            .recovery_assignments(now + Duration::from_millis(999))
-            .is_empty()
-    );
-    let planned = fixture
-        .server
-        .recovery_assignments(now + Duration::from_secs(1));
-    assert_eq!(planned, vec![desired]);
-    fixture.server.uncertain = true;
-    assert!(
-        fixture
-            .server
-            .recovery_assignments(now + Duration::from_secs(1))
-            .is_empty()
-    );
-    fixture.server.uncertain = false;
+    fixture.install(vec![confirmed]);
     let (worker, _peer) = fixture.cpu_worker("A");
-    fixture.server.quarantine.push(worker);
+    let root = fixture.root.clone();
+    let server = &mut fixture.server;
+    server.recovery.test_capability(&root);
+    server.enabled.insert("A".into());
+    let launch = Launch::Output("A".into());
+    let now = Instant::now();
+    server.test_failed("A", now);
+    server.quarantine.push(worker);
+
+    server
+        .test_restart(now + Duration::from_millis(999))
+        .unwrap();
+    assert!(!server.launches().contains(&launch), "the pause runs");
+    server.enabled.remove("A");
+    server.test_restart(now + Duration::from_secs(1)).unwrap();
+    assert!(!server.launches().contains(&launch), "nobody wants it");
+    server.enabled.insert("A".into());
+    server.test_restart(now + Duration::from_secs(1)).unwrap();
     assert!(
-        fixture
-            .server
-            .recovery_assignments(now + Duration::from_secs(1))
-            .is_empty(),
-        "unverified old owner including Web blocks plan"
+        server.launches().contains(&launch),
+        "the previous process still holds the output"
     );
-    assert!(!fixture.server.recovery.episodes["A"].history[0]["clean_receipt"].is_boolean());
-    fixture.server.quarantine[0].owned.request_stop().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while fixture.server.quarantine[0]
-        .owned
-        .try_wait()
-        .unwrap()
-        .is_none()
-    {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-    fixture.server.quarantine.clear();
-    let mut old_web = generation("A", 99);
-    old_web.web = true;
-    old_web.root_created = true;
-    old_web.root_reaped = true;
-    old_web.authorized = true;
-    old_web.close(Some("old unfenced Web has no external-scope proof"), now);
-    fixture.server.recovery.generations.insert(99, old_web);
+    server.test_restart(now + Duration::from_secs(60)).unwrap();
     assert!(
-        fixture.server.validate_recovery(&planned).is_ok(),
-        "only an explicit recover releases an end nothing can prove"
+        server.launches().contains(&launch),
+        "it is owed as long as nothing shows"
     );
     assert!(
-        fixture
-            .server
-            .recovery_assignments(now + Duration::from_secs(1))
-            .is_empty()
+        !server.candidates.contains_key("A"),
+        "one failure, no process yet"
     );
-    // CPU-only planning fixture teardown, not a production scope-extinction path.
-    fixture.server.recovery.generations.remove(&99);
-    assert!(
-        fixture
-            .server
-            .recovery
-            .consume_retry("A", now + Duration::from_secs(1), true)
-    );
-    assert!(
-        !fixture
-            .server
-            .recovery
-            .consume_retry("A", now + Duration::from_secs(2), true)
-    );
-    assert!(
-        fixture
-            .server
-            .recovery_assignments(now + Duration::from_secs(2))
-            .is_empty()
-    );
-    assert_eq!(fixture.server.recovery.episodes["A"].history.len(), 1);
-    assert!(fixture.server.enabled.contains("A"));
-    assert_eq!(fixture.server.desired["A"].fps, 15);
+
+    server.quarantine[0].owned.force_stop_for_test();
 }
 
 #[test]
@@ -792,28 +650,20 @@ fn showing_web(fixture: &mut Fixture, scoped: bool) -> (Assignment, Ticket, Unix
     (assignment, ticket, peer)
 }
 
+/// The process of `ticket` is gone and its failure counted: the restart is due
+/// after the first pause.
 #[cfg(target_os = "linux")]
-fn web_retry_due(server: &Server, assignment: &Assignment, ticket: Ticket) -> Instant {
+fn web_retry_due(server: &Server, ticket: Ticket) -> Instant {
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(!server.recovery.fenced(ticket));
     assert!(server.quarantine.is_empty());
-    let episode = &server.recovery.episodes["A"];
-    assert!(episode.durable && episode.auto_retry);
-    assert_eq!(episode.history[0]["clean_receipt"], Value::Null);
-    assert_eq!(episode.history[0]["scope"]["holds_root"], false);
-    let RetryPhase::Backoff(due) = &episode.phase else {
-        panic!("extinction should start the restart backoff");
-    };
-    assert!(
-        server
-            .recovery_assignments(*due - Duration::from_millis(1))
-            .is_empty()
-    );
-    assert_eq!(
-        server.recovery_assignments(*due),
-        std::slice::from_ref(assignment)
-    );
-    *due
+    let receipt = server.recovery.generation_history(ticket.request).unwrap();
+    assert_eq!(receipt["clean_receipt"], Value::Null);
+    assert_eq!(receipt["scope"]["holds_root"], false);
+    let due = server.attempts["A"].resumes_at().expect("a pause");
+    assert!(!server.test_restart_due("A", due - Duration::from_millis(1)));
+    assert!(server.test_restart_due("A", due));
+    due
 }
 
 /// A showing Web worker crashes after its browser is gone, releasing its
@@ -830,11 +680,11 @@ fn web_crash_with_empty_browser_scope_enters_restart_backoff() {
     worker.owned.request_stop().unwrap();
     revision_wait_unobserved(worker);
     server.poll().unwrap();
-    let due = web_retry_due(server, &assignment, ticket);
+    let due = web_retry_due(server, ticket);
     assert!(!scope.exists());
 
     // Take the planned retry and stand in for its successful presentation.
-    assert!(server.recovery.consume_retry("A", due, true));
+    server.attempts.get_mut("A").unwrap().resume(due);
     server.state.recovered("A").unwrap();
     server.state.outputs.get_mut("A").unwrap().running = true;
     let (mut fresh, _fresh_peer) = fixture.cpu_worker("A");
@@ -850,6 +700,149 @@ fn web_crash_with_empty_browser_scope_enters_restart_backoff() {
     assert!(server.quiesce_state().is_ok());
 }
 
+/// The restarted wallpaper of `A` runs, and the next failure is one too many.
+#[cfg(target_os = "linux")]
+fn one_crash_from_the_limit(server: &mut Server) {
+    let now = Instant::now();
+    for _ in 1..crate::restart_policy::MAX_FAILURES {
+        server.test_failed("A", now);
+    }
+    server.test_running_since("A", now);
+}
+
+/// The showing process of `A` ends as its receipt says: the graphics device
+/// failed it with `cause`.
+#[cfg(target_os = "linux")]
+fn device_ends_the_process(fixture: &mut Fixture, cause: &str, slept: bool) {
+    // The same wallpaper again.
+    let _ = fs::remove_dir_all(fixture.root.join("project-A"));
+    let (_, ticket, mut peer) = showing_web(fixture, true);
+    let server = &mut fixture.server;
+    if slept {
+        let generation = server
+            .recovery
+            .generations
+            .get_mut(&ticket.request)
+            .unwrap();
+        generation.started = generation.started.test_before_a_sleep();
+    }
+    crate::manager_runtime::send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+            "error":"the device failed","cause":cause}),
+    )
+    .unwrap();
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    worker.exit = None;
+    for _ in 0..3 {
+        server.poll().unwrap();
+    }
+    assert!(!server.recovery.has_generation(ticket.request));
+}
+
+/// The receipt of the process is what tells of a lost device. A driver that
+/// loses it at each wake-up does not stop a good wallpaper.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_receipt_of_a_lost_device_stops_the_wallpaper_at_the_second_loss() {
+    use wlr_control::protocol::{ProblemCode, RestartState, Stage as WireStage};
+
+    let mut fixture = Fixture::new();
+    for (loss, slept) in [(1, true), (2, true), (3, false), (4, true), (5, false)] {
+        device_ends_the_process(&mut fixture, "gpu-lost", slept);
+        let server = &mut fixture.server;
+        let failure = server.state.outputs["A"].last_failure.clone().unwrap();
+        let status = server.wire_status(&mut Default::default());
+        let restart = server.restart_status("A").unwrap();
+        if loss < 5 {
+            assert_eq!(failure.code, ProblemCode::ProcessExited, "loss {loss}");
+            assert_eq!(restart.state, RestartState::Waiting, "loss {loss}");
+            // A minute of picture: the losses in a row are forgiven.
+            let later = Instant::now() + Duration::from_secs(60);
+            assert!(server.test_take_restart("A", later));
+            let attempts = server.attempts_of("A").unwrap();
+            let number = attempts.number();
+            attempts.observe(number, true, later);
+            attempts.observe(number, true, later + crate::restart_policy::STABLE_RUN);
+        } else {
+            assert_eq!(failure.code, ProblemCode::GpuLost);
+            assert_eq!(restart.state, RestartState::Blocked);
+            assert_eq!(status.outputs[0].stage, WireStage::Stopped);
+            assert!(server.launch_stop("A").is_none(), "`start` is enough");
+        }
+    }
+}
+
+/// Out of video memory is an ordinary failure with the ordinary limit, and the
+/// cause is still named when the limit stops it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_receipt_of_spent_video_memory_names_it_at_the_limit_too() {
+    use wlr_control::protocol::{ProblemCode, RestartState};
+
+    let mut fixture = Fixture::new();
+    for failure in 1..=crate::restart_policy::MAX_FAILURES {
+        device_ends_the_process(&mut fixture, "gpu-out-of-memory", false);
+        let server = &mut fixture.server;
+        let status = server.wire_status(&mut Default::default());
+        let output = &status.outputs[0];
+        let restart = server.restart_status("A").unwrap();
+        for named in [&output.last_failure, &restart.reason] {
+            assert_eq!(named.as_ref().unwrap().code, ProblemCode::GpuOutOfMemory);
+        }
+        if failure < crate::restart_policy::MAX_FAILURES {
+            assert_eq!(restart.state, RestartState::Waiting, "failure {failure}");
+            assert!(server.test_take_restart("A", Instant::now() + Duration::from_secs(60)));
+        } else {
+            assert_eq!(restart.state, RestartState::Exhausted);
+            let recovery = output.recovery.as_ref().unwrap();
+            assert_eq!(recovery.code, ProblemCode::GpuOutOfMemory);
+        }
+    }
+}
+
+/// The picture of the previous wallpaper dies by itself while the next one still
+/// prepares. That stops the previous one, not the choice of the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_death_of_the_previous_process_does_not_stop_the_chosen_wallpaper() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    for unanswered in [false, true] {
+        let mut fixture = Fixture::new();
+        let (_, _, _peer) = showing_web(&mut fixture, true);
+        let next = Assignment {
+            output: "A".into(),
+            ..fixture.assignment("next")
+        };
+        let (candidate, _next_peer) = fixture.cpu_worker("A");
+        seam::hand_in_output_candidate(candidate);
+        let server = &mut fixture.server;
+        // The number of the showing process is taken.
+        server.state.reserve_group_root().unwrap();
+        server.poll().unwrap();
+        choose(server, &next);
+        let ticket = server.candidates["A"].ticket;
+        let old = server.active.get_mut("A").unwrap();
+        if unanswered {
+            old.owned.force_stop_for_test();
+        } else {
+            old.owned.request_stop().unwrap();
+        }
+        revision_wait_unobserved(old);
+        for _ in 0..3 {
+            server.poll().unwrap();
+        }
+        assert!(!server.active.contains_key("A"));
+        assert!(server.launch_stop("A").is_none(), "unanswered={unanswered}");
+        assert_eq!(server.desired["A"], next);
+        assert_eq!(server.candidates["A"].ticket, ticket);
+        assert!(server.rejections.owes("A"), "the change goes on");
+    }
+}
+
 /// The last allowed crash: the output now waits for the user, and the saved
 /// requirement says so. It named the end of the last process before, which a
 /// new service settles by itself, so the limit was lost with a restart.
@@ -861,60 +854,29 @@ fn a_crash_at_the_restart_limit_requires_recovery_for_the_limit() {
     let mut fixture = Fixture::new();
     let (_, _, _peer) = showing_web(&mut fixture, true);
     let server = &mut fixture.server;
-    let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
-    let mut running = episode(intent);
-    running.phase = RetryPhase::Monitoring;
-    running.budget.failures = MAX_FAILURES - 1;
-    server.recovery.episodes.insert("A".into(), running);
+    one_crash_from_the_limit(server);
     let worker = server.active.get_mut("A").unwrap();
     worker.owned.request_stop().unwrap();
     revision_wait_unobserved(worker);
     server.poll().unwrap();
 
-    assert!(server.recovery.exhausted("A"));
+    assert!(server.test_exhausted("A"));
     let output = &server.state.outputs["A"];
-    let required = output.recovery_required.as_ref().unwrap();
+    let required = server.launch_stop("A").unwrap();
     assert_eq!(required.code, ProblemCode::RestartExhausted);
     assert!(
         required
             .message
             .as_deref()
             .unwrap()
-            .contains("failed again")
+            .contains("times in a row")
     );
     let failure = output.last_failure.as_ref().unwrap();
     assert_ne!(failure.code, ProblemCode::RestartExhausted);
     server.persist(None, false).unwrap();
-    server.snapshot_stop_output_recovery();
+    server.keep_leaving_stops();
     let saved = server.saved_output_failures(false);
     assert_eq!(saved["A"]["recovery_required"]["code"], "restart-exhausted");
-}
-
-/// The process whose end was in doubt is gone and its restart is blocked: the
-/// output waits for the user. An earlier stop of its launches names the reason.
-#[test]
-fn a_blocked_restart_leaves_an_earlier_stop_as_it_is() {
-    use wlr_control::protocol::ProblemCode;
-
-    for (earlier, expected) in [
-        (None, ProblemCode::RestartBlocked),
-        (Some(ProblemCode::AudioFailed), ProblemCode::AudioFailed),
-    ] {
-        let mut fixture = Fixture::new();
-        let assignment = fixture.assignment("A");
-        fixture.install(vec![assignment]);
-        let server = &mut fixture.server;
-        server.enabled.insert("A".into());
-        let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
-        let mut blocked = episode(intent);
-        blocked.phase = RetryPhase::Blocked("test".into());
-        server.recovery.episodes.insert("A".into(), blocked);
-        if let Some(code) = earlier {
-            server.state.cleanup_refused("A", code, "stopped").unwrap();
-        }
-        server.refuse_blocked_restart("A").unwrap();
-        assert_eq!(server.recovery_requirement("A").unwrap().code, expected);
-    }
 }
 
 /// A surviving browser is killed only after root reap and the force deadline.
@@ -923,7 +885,7 @@ fn a_blocked_restart_leaves_an_earlier_stop_as_it_is() {
 #[test]
 fn web_browser_force_kill_waits_for_reap_and_release_waits_for_empty_scope() {
     let mut fixture = Fixture::new();
-    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let (_, ticket, _peer) = showing_web(&mut fixture, true);
     let scope = fixture.root.join(format!("web-{}", ticket.request));
     let events = scope.join("cgroup.events");
     let kill = scope.join("cgroup.kill");
@@ -955,10 +917,7 @@ fn web_browser_force_kill_waits_for_reap_and_release_waits_for_empty_scope() {
     revision_wait_unobserved(worker);
     server.poll().unwrap();
     assert!(server.recovery.generations[&request].root_reaped);
-    assert!(matches!(
-        server.recovery.episodes["A"].phase,
-        RetryPhase::Retiring
-    ));
+    assert!(server.test_restarts("A"));
     assert_eq!(fs::read_to_string(&kill).unwrap(), "");
 
     let now = Instant::now();
@@ -971,12 +930,12 @@ fn web_browser_force_kill_waits_for_reap_and_release_waits_for_empty_scope() {
     server.poll_owned_recovery().unwrap();
     assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
     assert!(server.recovery.generations[&request].force_at.unwrap() >= now + RETRY_DELAY);
-    assert!(server.recovery_assignments(Instant::now()).is_empty());
+    assert!(!server.test_restart_due("A", Instant::now()));
     assert!(!server.recovery.fenced(ticket));
 
     fs::write(&events, "populated 0\n").unwrap();
     server.poll_owned_recovery().unwrap();
-    web_retry_due(server, &assignment, ticket);
+    web_retry_due(server, ticket);
     assert!(!scope.exists());
 }
 
@@ -1007,15 +966,16 @@ fn unscoped_web_crash_is_held_until_a_command_answers_it() {
     server.poll_owned_recovery_at(later).unwrap();
     assert!(server.recovery.has_generation(ticket.request));
     assert!(server.output_requires_recovery("A"));
-    assert!(server.recovery.episodes.is_empty());
-    assert!(server.recovery_assignments(later).is_empty());
+    assert!(!server.test_restarts("A"));
     // A later quiesce cannot certify clean cleanup: the browser was never
     // proven gone.
     assert!(!server.recovery.shutdown_started());
     assert!(server.recovery.shutdown_unclean());
 
     assert!(server.validate_recovery(&[assignment]).is_ok());
-    server.answer_recovery("A").unwrap();
+    server.recover_output("A").unwrap();
+    // This test has no process to start next.
+    server.enabled.remove("A");
     server.poll_owned_recovery_at(later).unwrap();
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(server.quarantine.is_empty());
@@ -1144,7 +1104,7 @@ fn web_browser_scope_create_error_withdraws_capability() {
 #[test]
 fn web_browser_scope_is_proven_only_by_its_removal() {
     let mut fixture = Fixture::new();
-    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let (_, ticket, _peer) = showing_web(&mut fixture, true);
     let scope = fixture.root.join(format!("web-{}", ticket.request));
     let late = scope.join("wlr-web-0123456789abcdef0123456789abcdef.scope");
     fs::create_dir(&late).unwrap();
@@ -1157,16 +1117,13 @@ fn web_browser_scope_is_proven_only_by_its_removal() {
     let generation = &server.recovery.generations[&ticket.request];
     assert!(generation.root_reaped && generation.closed);
     assert!(!generation.scope.as_ref().unwrap().group.removed());
-    assert!(matches!(
-        server.recovery.episodes["A"].phase,
-        RetryPhase::Retiring
-    ));
+    assert!(server.test_restarts("A"));
     assert!(server.last_error.is_none());
     assert!(scope.exists());
 
     fs::remove_dir_all(&late).unwrap();
     server.poll_owned_recovery().unwrap();
-    web_retry_due(server, &assignment, ticket);
+    web_retry_due(server, ticket);
     assert!(!scope.exists());
     assert!(server.last_error.is_none());
 }
@@ -1215,6 +1172,8 @@ fn dispatch_kind_marks_web_generations() {
 #[cfg(target_os = "linux")]
 #[test]
 fn deferred_apply_after_compositor_loss_is_launched() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
     let mut fixture = Fixture::new();
     let assignment = fixture.scene_assignment("A");
     fixture.install(vec![assignment]);
@@ -1223,6 +1182,8 @@ fn deferred_apply_after_compositor_loss_is_launched() {
         request: 31,
         connection: 0,
     };
+    let (next, _peer) = fixture.cpu_worker("A");
+    seam::hand_in_output_candidate(next);
     let server = &mut fixture.server;
     server
         .recovery
@@ -1234,20 +1195,14 @@ fn deferred_apply_after_compositor_loss_is_launched() {
         .unwrap();
     generation.compositor_lost = true;
     generation.root_reaped = true;
-    server.recovery.defer_apply("A");
-    assert!(server.recovery.apply_queued("A"));
-    // "A" is not enabled here, so the pass does not spawn the launch itself.
+    server.enabled.insert("A".into());
+    server.recovery.close_all("A");
+    server.launch_owed(true).unwrap();
+    assert!(server.candidates.is_empty(), "it waits for the proof");
     server.poll_owned_recovery().unwrap();
     assert!(!server.recovery.has_generation(ticket.request));
-    assert!(!server.recovery.apply_queued("A"));
-    assert_eq!(server.recovery.episodes["A"].budget.failures, 0);
-    assert!(server.recovery.retry_due("A", Instant::now(), true));
-    // The launch did not run in this pass; a Start or Apply that comes first
-    // retargets the episode instead of failing on a missing retirement time.
-    assert!(server.recovery.episodes["A"].retired_at.is_some());
-    assert!(server.recovery.restart_ready("A"));
-    server.recovery.retarget_closed("A").unwrap();
-    assert!(server.recovery.episodes["A"].auto_retry);
+    assert!(server.candidates.contains_key("A"));
+    assert!(server.attempts["A"].failures().0 == 0);
 }
 
 /// During quiesce an orphaned browser of a reaped worker root is killed at
@@ -1383,10 +1338,12 @@ fn failed_fence_probe_allows_independent_workers_but_no_sharing_or_retry() {
 
     // An otherwise due retry on B cannot launch, even without another owner.
     let now = Instant::now();
-    fixture.server.recovery.test_retired("B", now);
+    fixture.server.test_failed("B", now);
     let due = now + Duration::from_secs(1);
-    assert!(fixture.server.recovery.retry_due("B", due, true));
-    assert!(fixture.server.recovery_assignments(due).is_empty());
+    assert!(fixture.server.test_restart_due("B", due));
+    fixture.server.test_restart(due).unwrap();
+    assert!(!fixture.server.candidates.contains_key("B"));
+    assert!(!fixture.server.launch_owed_for("B"));
 }
 
 // A scope create error used to make the service refuse every subsequent
@@ -1499,12 +1456,9 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
         let assignment = fixture.assignment("A");
         fixture.install(vec![assignment.clone()]);
         fixture.server.enabled.insert("A".into());
-        fixture.server.recovery.change_intent("A").unwrap();
-        let intent = fixture.server.recovery.intents["A"];
         let (worker, _peer) = fixture.cpu_worker("A");
         let mut owner = generation("A", worker.ticket.request);
         owner.ticket = worker.ticket;
-        owner.intent = intent;
         owner.root_created = true;
         owner.authorized = true;
         owner.launch_pending = false;
@@ -1516,17 +1470,7 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
             .generations
             .insert(worker.ticket.request, owner);
         fixture.server.active.insert("A".into(), worker);
-        let mut previous = episode(intent);
-        previous.phase = RetryPhase::Monitoring;
-        previous
-            .history
-            .push(json!({"previous":"retained bounded history"}));
-        previous.durable = true;
-        fixture
-            .server
-            .recovery
-            .episodes
-            .insert("A".into(), previous);
+        fixture.server.state.outputs.get_mut("A").unwrap().running = true;
         let before_revision = fixture.server.revision;
         let before_desired = fixture.server.desired.clone();
         let state_path = fixture.root.join("state/manager.json");
@@ -1562,8 +1506,6 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
             )
             .unwrap();
         }
-        assert_eq!(fixture.server.recovery.intents["A"], intent);
-        assert_eq!(fixture.server.recovery.episodes["A"].history.len(), 1);
         assert!(fixture.server.enabled.contains("A"));
         assert!(
             fixture
@@ -1587,9 +1529,7 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
         // Actual poll drives failed_active before the deliberately unsupported
         // synthetic scope interface refuses any positive retirement proof.
         assert!(fixture.server.poll().is_err());
-        let episode = &fixture.server.recovery.episodes["A"];
-        assert!(episode.auto_retry && matches!(episode.phase, RetryPhase::Retiring));
-        assert_eq!(episode.intent, intent);
+        assert!(fixture.server.test_restarts("A"));
         assert!(fixture.server.recovery.has_output("A"));
     }
 }
@@ -1630,99 +1570,13 @@ fn recovery_revision_r4_quiesce_commits_both_scope_receipts_in_one_revision() {
     let durable = fixture.server.store.read().unwrap().unwrap();
     let document: Value = serde_json::from_slice(&durable).unwrap();
     assert_eq!(document["runtime_active"], false);
-    for name in ["A", "B"] {
+    for (name, request) in [("A", 101), ("B", 102)] {
         assert!(document["failures"][name]["message"].is_string());
-        let receipt = &fixture.server.recovery.episodes[name].history[0];
+        let receipt = fixture.server.recovery.generation_history(request).unwrap();
         assert!(receipt["clean_receipt"].is_null());
         assert_eq!(receipt["root_exit"]["kind"], "signal");
     }
     drop(peers);
-}
-
-#[test]
-fn restart_backoff_doubles_from_one_to_eight_seconds_and_ends_at_the_limit() {
-    let now = Instant::now();
-    let mut retry = episode(1);
-    let mut at = now;
-    for (failure, delay) in [(1, 1), (2, 2), (3, 4), (4, 8)] {
-        retry.retired(at);
-        retry.durable = true;
-        assert_eq!(retry.budget.failures, failure);
-        let due = at + Duration::from_secs(delay);
-        assert!(
-            !retry.ready(due - Duration::from_millis(1), 1, true),
-            "failure {failure}: retry before {delay} s"
-        );
-        assert!(retry.ready(due, 1, true), "failure {failure}");
-        retry.phase = RetryPhase::Monitoring;
-        at = due + Duration::from_secs(1);
-    }
-    retry.retired(at);
-    retry.durable = true;
-    assert_eq!(retry.budget.failures, MAX_FAILURES);
-    assert!(matches!(retry.phase, RetryPhase::Exhausted));
-    assert!(!retry.ready(at + Duration::from_secs(3600), 1, true));
-    assert_eq!(retry_delay(9), MAX_RETRY_DELAY, "the delay stays capped");
-}
-
-#[test]
-fn restart_stable_run_resets_failures_in_a_row_but_not_the_window() {
-    let now = Instant::now();
-    let mut retry = episode(1);
-    retry.retired(now);
-    retry.retired(now + Duration::from_secs(2));
-    retry.phase = RetryPhase::Monitoring;
-    let start = now + Duration::from_secs(10);
-    retry.observe_running(true, start);
-    retry.observe_running(true, start + STABLE_RUN - Duration::from_millis(1));
-    assert_eq!(retry.budget.failures, 2, "not yet stable");
-    retry.observe_running(false, start + STABLE_RUN - Duration::from_millis(1));
-    retry.observe_running(true, start + STABLE_RUN);
-    assert_eq!(retry.budget.failures, 2, "an interrupted run starts over");
-    retry.observe_running(true, start + STABLE_RUN * 2);
-    assert_eq!(retry.budget.failures, 0, "a stable run resets the ladder");
-    assert_eq!(
-        retry.budget.recent.len(),
-        2,
-        "the window keeps both failures"
-    );
-    retry.retired(start + STABLE_RUN * 2 + Duration::from_secs(1));
-    assert_eq!(retry.budget.failures, 1);
-    assert!(
-        matches!(retry.phase, RetryPhase::Backoff(at) if at == start + STABLE_RUN * 2 + Duration::from_secs(2)),
-        "backoff starts again at one second"
-    );
-}
-
-#[test]
-fn restart_window_ends_a_periodic_crash_even_after_stable_runs() {
-    let now = Instant::now();
-    let mut retry = episode(1);
-    let mut at = now;
-    for _ in 0..MAX_WINDOW_FAILURES - 1 {
-        retry.retired(at);
-        assert!(matches!(retry.phase, RetryPhase::Backoff(_)));
-        retry.phase = RetryPhase::Monitoring;
-        retry.observe_running(true, at + Duration::from_secs(1));
-        retry.observe_running(true, at + Duration::from_secs(1) + STABLE_RUN);
-        assert_eq!(retry.budget.failures, 0);
-        at += Duration::from_secs(5 * 60);
-    }
-    retry.retired(at);
-    assert!(
-        matches!(retry.phase, RetryPhase::Exhausted),
-        "{MAX_WINDOW_FAILURES} failures within an hour"
-    );
-    // Failures older than the window no longer count.
-    let mut spaced = episode(1);
-    for hour in 0..(MAX_WINDOW_FAILURES as u64 + 2) {
-        spaced.retired(now + Duration::from_secs(hour * 3601));
-        spaced.budget.failures = 0;
-        assert!(
-            matches!(spaced.phase, RetryPhase::Backoff(_)),
-            "hour {hour}"
-        );
-    }
 }
 
 // Two live generations of one Shared group (decision
@@ -1761,10 +1615,7 @@ impl GroupPair {
         let mut owner = fixture.assignment("A");
         owner.output = GROUP_KEY.into();
         let recovery = &mut fixture.server.recovery;
-        recovery.change_intent(GROUP_KEY).unwrap();
-        let intent = recovery.intents[GROUP_KEY];
         let mut running = generation(GROUP_KEY, RUNNING.request);
-        running.intent = intent;
         running.scope = Some(stand_in_child_scope(&scopes, "worker-900", true));
         running.launch_pending = false;
         running.authorized = true;
@@ -1837,7 +1688,6 @@ fn running_web_group() -> GroupPair {
     owner.output = GROUP_KEY.into();
     let recovery = &mut fixture.server.recovery;
     recovery.test_capability(&scopes);
-    recovery.change_intent(GROUP_KEY).unwrap();
     recovery
         .register_group_with(&owner, RUNNING, stand_in_create(&scopes))
         .unwrap();
@@ -1934,10 +1784,6 @@ fn group_candidate_is_a_second_held_generation_in_the_group_scope() {
     let candidate = &recovery.generations[&CANDIDATE.request];
     assert_eq!(candidate.role, Role::Candidate);
     assert!(candidate.launch_pending && !candidate.closed);
-    assert_eq!(
-        candidate.intent,
-        recovery.generations[&RUNNING.request].intent
-    );
     let status = recovery.status();
     let roles: Vec<_> = status["generations"]
         .as_array()
@@ -2024,7 +1870,7 @@ fn group_candidate_failure_stays_out_of_the_group_restart_episode() {
     assert!(recovery.generations[&CANDIDATE.request].closed);
     assert!(!recovery.generations[&RUNNING.request].closed);
     assert!(
-        !recovery.episodes.contains_key(GROUP_KEY),
+        recovery.failing().next().is_none(),
         "a candidate failure is not the group's failure"
     );
     // Extinction still needs every barrier of the candidate's own scope.
@@ -2047,9 +1893,6 @@ fn group_candidate_failure_stays_out_of_the_group_restart_episode() {
     assert!(recovery.has_generation(RUNNING.request));
     assert!(!pair.scopes.join("worker-901").exists());
     let recovery = pair.recovery();
-    assert!(!recovery.episodes.contains_key(GROUP_KEY));
-    assert!(recovery.last_failure(GROUP_KEY).is_none());
-    assert!(recovery.restart_status(GROUP_KEY, "p".into()).is_none());
     // Its receipt is history of that generation.
     let receipt = recovery
         .generation_history(CANDIDATE.request)
@@ -2067,41 +1910,12 @@ fn group_candidate_failure_stays_out_of_the_group_restart_episode() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn group_candidate_clean_retirement_does_not_wait_for_the_group_episode() {
+fn group_takeover_makes_the_candidate_answer_for_the_group_and_retires_the_old_as_history() {
     let mut pair = GroupPair::with_candidate();
-    // The running generation's restart episode is still retiring; that is
-    // its own business and does not hold the aborted candidate's scope.
-    let intent = pair.recovery().intents[GROUP_KEY];
-    pair.recovery()
-        .episodes
-        .insert(GROUP_KEY.into(), Episode::new(intent, true));
-    pair.recovery()
-        .close(CANDIDATE, "candidate aborted", Instant::now());
-    pair.reaped(CANDIDATE.request, Some(true), exited_zero());
-    pair.fixture.server.poll_owned_recovery().unwrap();
-    let recovery = pair.recovery();
-    assert!(!recovery.has_generation(CANDIDATE.request));
-    assert_eq!(
-        recovery.generation_history(CANDIDATE.request).unwrap()["kind"],
-        "clean-scope-retired"
-    );
-    assert!(matches!(
-        recovery.episodes[GROUP_KEY].phase,
-        RetryPhase::Retiring
-    ));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn group_takeover_hands_the_episode_to_the_candidate_and_retires_the_old_as_history() {
-    let mut pair = GroupPair::with_candidate();
-    let before = pair.recovery().intents[GROUP_KEY];
     pair.recovery().take_over_group(CANDIDATE.request).unwrap();
     let recovery = pair.recovery();
-    let intent = recovery.intents[GROUP_KEY];
-    assert!(intent > before, "the switch is a fresh user intent");
     let candidate = &recovery.generations[&CANDIDATE.request];
-    assert_eq!((candidate.role, candidate.intent), (Role::Ordinary, intent));
+    assert_eq!(candidate.role, Role::Ordinary);
     assert_eq!(
         recovery.generations[&RUNNING.request].role,
         Role::Superseded
@@ -2118,34 +1932,24 @@ fn group_takeover_hands_the_episode_to_the_candidate_and_retires_the_old_as_hist
     pair.fixture.server.poll_owned_recovery().unwrap();
     let recovery = pair.recovery();
     assert!(!recovery.has_generation(RUNNING.request));
-    assert!(!recovery.episodes.contains_key(GROUP_KEY));
     assert_eq!(
         recovery.generation_history(RUNNING.request).unwrap()["kind"],
         "scope-extinct"
     );
-    // The new generation owns the group's restart episode now.
-    assert!(!recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
+    // The failures of the group are the new generation's now.
+    assert!(recovery.failing().next().is_none());
     let (mut worker, peer) = pair.fixture.cpu_worker(GROUP_KEY);
     worker.ticket = CANDIDATE;
     worker.error = Some("new generation crashed".into());
     pair.recovery().failed_active(&worker);
-    assert!(matches!(
-        pair.recovery().episodes[GROUP_KEY].phase,
-        RetryPhase::Retiring
-    ));
+    let failing: Vec<_> = pair.recovery().failing().collect();
+    assert_eq!(failing, [CANDIDATE.request]);
     pair.reaped(CANDIDATE.request, None, killed());
     pair.fixture.server.poll_owned_recovery().unwrap();
     let recovery = pair.recovery();
     assert!(!recovery.has_generation(CANDIDATE.request));
-    assert!(recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
-    assert_eq!(
-        recovery.last_failure(GROUP_KEY).as_deref(),
-        Some("new generation crashed")
-    );
-    assert_eq!(
-        recovery.episodes[GROUP_KEY].history[0]["request"],
-        CANDIDATE.request
-    );
+    let receipt = recovery.generation_history(CANDIDATE.request).unwrap();
+    assert_eq!(receipt["failure"], "new generation crashed");
     drop(peer);
 }
 
@@ -2153,8 +1957,7 @@ fn group_takeover_hands_the_episode_to_the_candidate_and_retires_the_old_as_hist
 #[test]
 fn group_generation_restart_readiness_is_per_generation() {
     // The running generation crashed while its candidate prepares: its own
-    // retirement is durable and complete although the group still holds a
-    // generation, so `restart_ready` of the key stays false.
+    // retirement is complete although the group still holds a generation.
     let mut pair = GroupPair::with_candidate();
     let (mut worker, peer) = pair.fixture.cpu_worker(GROUP_KEY);
     worker.ticket = RUNNING;
@@ -2165,13 +1968,9 @@ fn group_generation_restart_readiness_is_per_generation() {
     let recovery = pair.recovery();
     assert!(!recovery.has_generation(RUNNING.request));
     assert!(recovery.has_generation(CANDIDATE.request));
-    assert!(!recovery.restart_ready(GROUP_KEY), "a generation is held");
-    assert!(recovery.restart_ready_generation(GROUP_KEY, RUNNING.request));
-    assert!(!recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
-    assert_eq!(
-        recovery.episodes[GROUP_KEY].history[0]["request"],
-        RUNNING.request
-    );
+    assert!(recovery.has_output(GROUP_KEY), "a generation is held");
+    assert!(recovery.generation_history(RUNNING.request).is_some());
+    assert!(recovery.generation_history(CANDIDATE.request).is_none());
     drop(peer);
 }
 
@@ -2336,21 +2135,13 @@ fn choosing_the_same_wallpaper_after_its_crashes_starts_it_again() {
     let (assignment, _, _peer) = showing_web(&mut fixture, true);
     let (again, _again_peer) = fixture.cpu_worker("A");
     let server = &mut fixture.server;
-    let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
-    let mut running = episode(intent);
-    running.phase = RetryPhase::Monitoring;
-    running.budget.failures = MAX_FAILURES - 1;
-    server.recovery.episodes.insert("A".into(), running);
+    one_crash_from_the_limit(server);
     let worker = server.active.get_mut("A").unwrap();
     worker.owned.request_stop().unwrap();
     revision_wait_unobserved(worker);
     server.poll().unwrap();
     assert_eq!(
-        server.state.outputs["A"]
-            .recovery_required
-            .as_ref()
-            .unwrap()
-            .code,
+        server.launch_stop("A").as_ref().unwrap().code,
         ProblemCode::RestartExhausted
     );
     run_accepted(
@@ -2364,7 +2155,7 @@ fn choosing_the_same_wallpaper_after_its_crashes_starts_it_again() {
     server
         .poll_owned_recovery_at(Instant::now() + 2 * RETRY_DELAY)
         .unwrap();
-    assert_eq!(server.state.outputs["A"].recovery_required, None);
+    assert_eq!(server.launch_stop("A").cloned(), None);
     assert!(server.candidates.contains_key("A"), "it starts once more");
     assert_eq!(server.desired["A"], assignment);
 }
@@ -2513,7 +2304,7 @@ fn a_command_waits_for_the_live_root_of_a_process_without_a_scope() {
     server
         .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
         .unwrap();
-    assert!(!server.launch_owed_for("A"));
+    assert!(server.launch_owed_for("A"));
     assert!(!server.rejections.owes("A"));
     assert!(server.output_requires_recovery("A"));
 }
@@ -2527,7 +2318,7 @@ fn a_saved_doubt_needs_an_answer_in_the_next_service() {
     unproven_end(&mut fixture, UnprovenEnd::Silent);
     let server = &mut fixture.server;
     // The crash itself is a stop with its own key; only the doubt is left.
-    server.state.outputs.get_mut("A").unwrap().recovery_required = None;
+    server.attempts.remove("A");
     server.persist(None, false).unwrap();
     let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(
@@ -2536,19 +2327,13 @@ fn a_saved_doubt_needs_an_answer_in_the_next_service() {
     );
     let mut next = crate::manager_runtime::tests::next_service(&mut fixture, false);
     assert!(next.output_requires_recovery("A"));
-    next.answer_recovery("A").unwrap();
+    next.recover_output("A").unwrap();
     assert!(!next.output_requires_recovery("A"));
     assert!(next.previous_doubts.is_empty());
 
     let mut fixture = Fixture::new();
     unproven_end(&mut fixture, UnprovenEnd::Silent);
-    fixture
-        .server
-        .state
-        .outputs
-        .get_mut("A")
-        .unwrap()
-        .recovery_required = None;
+    fixture.server.attempts.remove("A");
     fixture.server.persist(None, false).unwrap();
     let next = crate::manager_runtime::tests::next_service(&mut fixture, true);
     assert!(!next.output_requires_recovery("A"));
@@ -2629,7 +2414,6 @@ fn the_answer_to_a_doubt_outlives_the_change_that_gave_it() {
             }
             WaitEnd::NoDisplay => server.fail_waiting_transactions("no display answers"),
             WaitEnd::LaunchFailed => {
-                server.launches.clear();
                 let failed = RejectedCode::ActivationFailed;
                 server.fail_outputs(&["A".to_owned()], failed, "test: launch failed");
             }
@@ -2645,7 +2429,7 @@ fn the_answer_to_a_doubt_outlives_the_change_that_gave_it() {
             WaitEnd::RanOut => {
                 let later = Instant::now() + Duration::from_secs(60);
                 server.poll_owned_recovery_at(later).unwrap();
-                assert!(!server.launch_owed_for("A"));
+                assert!(server.launch_owed_for("A"));
             }
         }
         server.poll().unwrap();
@@ -2762,10 +2546,6 @@ fn the_proven_end_of_an_answered_process_does_not_stop_the_next_wallpaper() {
         revision_wait_unobserved(&mut held);
         server.recovery.close(ticket, "test", Instant::now());
         server.quarantine.push(held);
-        let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
-        let mut blocked = episode(intent);
-        blocked.auto_retry = false;
-        server.recovery.episodes.insert("A".into(), blocked);
         server.doubt_end(ticket.request, ProblemCode::CleanupUnconfirmed, "doubt");
         if answered {
             choose(server, &next);
@@ -2773,9 +2553,9 @@ fn the_proven_end_of_an_answered_process_does_not_stop_the_next_wallpaper() {
         server.poll_owned_recovery().unwrap();
         server.poll_owned_recovery().unwrap();
         assert!(!server.recovery.has_generation(ticket.request));
-        assert_eq!(server.output_requires_recovery("A"), !answered);
+        assert!(!server.output_requires_recovery("A"), "its end is proven");
         if answered {
-            assert_eq!(server.state.outputs["A"].recovery_required, None);
+            assert_eq!(server.launch_stop("A").cloned(), None);
         }
     }
 }

@@ -259,7 +259,11 @@ fn a_change_parks_the_previous_process() {
     );
     assert!(recovery.parked_deadline().is_some(), "the window is open");
     assert!(
-        fixture.server.recovery.episode("A").is_none(),
+        fixture
+            .server
+            .attempts
+            .get("A")
+            .is_none_or(|attempts| attempts.failures().0 == 0),
         "parking is no failure"
     );
     assert!(!exited(&recovery.parked.parked[0].root), "still alive");
@@ -500,7 +504,6 @@ fn an_accepted_show_that_fails_rolls_the_change_back() {
     }
     let output = &server.state.outputs["A"];
     assert!(output.pending.is_none(), "the change rolled back");
-    assert!(output.last_failure.is_some());
     assert_eq!(server.active["A"].ticket, shown, "the picture stays");
     assert!(server.recovery.parked.parked.is_empty());
 }
@@ -739,7 +742,13 @@ fn a_parked_process_that_dies_leaves_without_an_episode() {
         recovery.parked.parked.is_empty() && settled(recovery)
     });
     let recovery = &fixture.server.recovery;
-    assert!(recovery.episode("A").is_none());
+    assert!(
+        fixture
+            .server
+            .attempts
+            .get("A")
+            .is_none_or(|attempts| attempts.failures().0 == 0)
+    );
     assert!(!recovery.shutdown_unclean());
     assert!(recovery.generations.is_empty());
 }
@@ -902,6 +911,9 @@ fn settings_keep_the_parked_processes_that_fit() {
         Some(switched + Duration::from_secs(3600))
     );
     drop(take_journal());
+    // The failed launches of this fixture took the capability.
+    let scopes = fixture.root.clone();
+    fixture.server.recovery.test_capability(&scopes);
     let mut set = |keep| {
         fixture.server.recovery.keep_recent(Recent {
             keep,

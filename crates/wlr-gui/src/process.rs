@@ -21,7 +21,7 @@ pub fn reason_text(reason: &SeparateReason) -> String {
         SeparateReason::UnsupportedKind => {
             tr!("wallpapers of this type are always drawn separately")
         }
-        SeparateReason::RefusedAfterPrepare => {
+        SeparateReason::RefusedAfterPrepare | SeparateReason::SharedProcessFailed => {
             tr!("these wallpapers did not start when drawn together")
         }
         SeparateReason::NoDelegation => tr!("this installation cannot draw wallpapers together"),
@@ -205,6 +205,10 @@ mod tests {
             ),
             (
                 SeparateReason::RefusedAfterPrepare,
+                "these wallpapers did not start when drawn together",
+            ),
+            (
+                SeparateReason::SharedProcessFailed,
                 "these wallpapers did not start when drawn together",
             ),
             (

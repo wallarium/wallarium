@@ -63,10 +63,12 @@ export global ErrorText {
         if key == 56 { return @tr("The wallpaper was stopped because its browser reached its memory limit."); }
         if key == 57 { return @tr("This desktop cannot show wallpapers yet."); }
         if key == 58 { return @tr("Web wallpapers need the browser package. It is not installed or is from another version of Wallarium."); }
-        if key == 59 { return @tr("The wallpaper service did not accept the change: a setting does not fit."); }
-        if key == 60 { return @tr("There is a mistake in the settings file, so the service changes nothing in it."); }
-        if key == 61 { return @tr("The settings file is read-only."); }
-        if key == 62 { return @tr("The wallpaper service did not find this wallpaper."); }
+        if key == 59 { return @tr("The graphics card was reset twice while this wallpaper was running. It is stopped so that it does not disturb the desktop. The cause may be another wallpaper, a game or the driver."); }
+        if key == 60 { return @tr("There was not enough video memory."); }
+        if key == 61 { return @tr("The wallpaper service did not accept the change: a setting does not fit."); }
+        if key == 62 { return @tr("There is a mistake in the settings file, so the service changes nothing in it."); }
+        if key == 63 { return @tr("The settings file is read-only."); }
+        if key == 64 { return @tr("The wallpaper service did not find this wallpaper."); }
         return "";
     }
     public pure function forget-what(key: int) -> string {
@@ -133,10 +135,12 @@ export global ErrorText {
         if key == 56 { return @tr("Press “{}” to start it again; if it keeps happening, choose another wallpaper.", button); }
         if key == 57 { return @tr("On GNOME 49 or newer, switch on the Wallarium extension: run “gnome-extensions enable wallarium@wallarium.github.io” in a terminal or use the Extensions app. If GNOME does not find it, log out and in first. Older versions of GNOME are not supported."); }
         if key == 58 { return @tr("Run the installation command from github.com/wallarium/wallarium again with the option --web. If you unpacked the release archive yourself, run its install.sh again without options. Then restart the wallpaper service."); }
-        if key == 59 { return @tr("Open the details; if the error repeats, update the app and the engine to the same build."); }
-        if key == 60 { return @tr("“wallarium config check” explains every mistake. Correct the file and try again."); }
-        if key == 61 { return @tr("Change the settings in the file itself."); }
-        if key == 62 { return @tr("Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."); }
+        if key == 59 { return @tr("Press “Start” to try again, or choose another wallpaper."); }
+        if key == 60 { return @tr("Close a game or another heavy program, or choose a lighter wallpaper."); }
+        if key == 61 { return @tr("Open the details; if the error repeats, update the app and the engine to the same build."); }
+        if key == 62 { return @tr("“wallarium config check” explains every mistake. Correct the file and try again."); }
+        if key == 63 { return @tr("Change the settings in the file itself."); }
+        if key == 64 { return @tr("Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."); }
         return "";
     }
 }

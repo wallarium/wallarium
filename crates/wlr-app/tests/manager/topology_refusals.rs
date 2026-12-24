@@ -31,7 +31,6 @@ fn preparing_group() -> RuntimeFixture {
     server.shared_desired =
         Some(Config::parse_shared_v2(&serde_json::to_vec(&desired).unwrap()).unwrap());
     server.enabled = ["A", "B"].map(String::from).into();
-    server.recovery.change_intent(RESTART_KEY).unwrap();
     server.persist(None, true).unwrap();
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let group = fixture.group.as_ref().unwrap();
@@ -112,16 +111,16 @@ fn shared_refusal_after_prepare_is_cached_and_separates_the_outputs_without_fail
     );
     server.settle_transactions();
     for name in ["A", "B"] {
-        assert!(server.launches.contains(&Launch::Output(name.into())));
+        assert!(server.launches().contains(&Launch::Output(name.into())));
         let output = &server.state.outputs[name];
         assert!(
-            output.recovery_required.is_none() && output.last_failure.is_none(),
+            server.launch_stop(name).is_none() && output.last_failure.is_none(),
             "{name}: {output:?}"
         );
         // The change still owes its one terminal event, now per output.
         assert_eq!(server.rejections.owed(name), Some(revision));
     }
-    assert!(!server.launches.contains(&Launch::Group("desk".into())));
+    assert!(!server.launches().contains(&Launch::Group("desk".into())));
     assert!(failed_events(server).is_empty(), "no intermediate failed");
     assert!(server.last_error.is_none());
     server.launch_owed(false).unwrap();
@@ -139,7 +138,7 @@ fn shared_refusal_after_prepare_is_cached_and_separates_the_outputs_without_fail
         assert!(!server.output_held_by_group(name));
         let output = &server.state.outputs[name];
         assert!(
-            output.recovery_required.is_none() && output.last_failure.is_none(),
+            server.launch_stop(name).is_none() && output.last_failure.is_none(),
             "{name}: {output:?}"
         );
     }
@@ -150,7 +149,7 @@ fn shared_refusal_after_prepare_is_cached_and_separates_the_outputs_without_fail
         .map(|(name, _)| name)
         .collect();
     assert_eq!(starts, ["A", "B"]);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     for name in ["A", "B"] {
         assert_eq!(server.rejections.owed(name), Some(revision));
     }
@@ -205,14 +204,24 @@ fn a_restarted_manager_reads_the_refusal_cache_before_planning() {
     let key = refusal_key(&assignment);
     let state = fixture.root.join("refusal-state");
     {
-        let mut server = Server::restore(Store::open(&state).unwrap(), &state, false).unwrap();
+        let mut server = Server::restore(
+            Store::open(&state).unwrap(),
+            &state,
+            crate::desktop_id::DesktopId::for_test(1),
+        )
+        .unwrap();
         server.memory_roots = memory_roots(&fixture.root);
         server
             .refusals
             .record(&server.store, key.clone())
             .expect("the cache is written");
     }
-    let mut server = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut server = Server::restore(
+        Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     server.memory_roots = memory_roots(&fixture.root);
     assert_eq!(
         server.refusals.cache().refused(&key),
@@ -253,6 +262,27 @@ fn a_content_or_engine_update_resets_the_refusal() {
     other.output = "B".into();
     other.fps = 24;
     assert_eq!(refusal_key(&other), changed);
+}
+
+/// A video or a page can be replaced under the same name, in place: its
+/// `project.json` and directory stay as they were.
+#[test]
+fn a_replaced_main_file_is_another_content() {
+    let fixture = super::super::tests::Fixture::new();
+    for (kind, file) in [("video", "clip.mp4"), ("web", "index.html")] {
+        let assignment = fixture.assignment(kind);
+        let root = &assignment.project;
+        fs::write(
+            root.join("project.json"),
+            format!(r#"{{"type":"{kind}","file":"{file}"}}"#),
+        )
+        .unwrap();
+        fs::write(root.join(file), b"first").unwrap();
+        let key = refusal_key(&assignment);
+        assert_eq!(refusal_key(&assignment), key, "{kind}");
+        fs::write(root.join(file), b"another").unwrap();
+        assert_ne!(refusal_key(&assignment), key, "{kind}");
+    }
 }
 
 /// A long raw recipe is recordable even when it exceeds the resolver's

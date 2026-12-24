@@ -43,7 +43,7 @@ fn same_wallpaper_planner() {
                 }
             }
             let together = environment.shared_processes && environment.shared_capability;
-            let processes = parts
+            let processes: Vec<_> = parts
                 .into_iter()
                 .flat_map(|(_, outputs)| {
                     if together && outputs.len() > 1 {
@@ -62,7 +62,7 @@ fn same_wallpaper_planner() {
                     }
                 })
                 .collect();
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -171,8 +171,8 @@ fn b_on_the_wallpaper_of_running_a_merges_make_before_break() {
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert_eq!(server.candidate_fits("a"), CandidateFit::Fits);
     assert_eq!(runtime::starts(), ["a"], "a candidate next to A and B");
-    assert!(server.launches.contains(&Launch::Group("a".into())));
-    assert!(!server.launches.contains(&Launch::Output("B".into())));
+    assert!(server.launches().contains(&Launch::Group("a".into())));
+    assert!(!server.launches().contains(&Launch::Output("B".into())));
     assert!(shows(server, "A"), "A keeps showing until the first frames");
     assert!(shows(server, "B"), "B's old wallpaper too");
     for name in ["A", "B"] {
@@ -207,7 +207,7 @@ fn a_merge_that_does_not_fit_is_break_before_make() {
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert!(runtime::starts().is_empty(), "no candidate");
     assert_eq!(server.active["A"].stage, Stage::Retiring, "A goes first");
-    assert!(server.launches.contains(&Launch::Group("a".into())));
+    assert!(server.launches().contains(&Launch::Group("a".into())));
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn one_apply_on_two_outputs_launches_one_process() {
     apply(server, None, &[a.clone(), on(&a, "B")]).expect("accepted");
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert_eq!(runtime::launches(), ["a"]);
-    assert!(server.launches.is_empty(), "nothing else owed");
+    assert!(server.launches().is_empty(), "nothing else owed");
     assert!(server.active.is_empty() && server.candidates.is_empty());
 }
 
@@ -276,7 +276,7 @@ fn the_start_runs_two_equal_outputs_in_one_process() {
         .expect("restored");
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert_eq!(runtime::launches(), ["a"]);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
 }
 
 /// Review K0-1: `shared_processes` false -> true is a transition by
@@ -412,9 +412,7 @@ fn a_merge_failing_before_its_first_frame_leaves_a_showing() {
             ),
         ]
     );
-    // Whatever stopped meanwhile (break-before-make) starts again on its own.
-    assert!(server.launches.contains(&Launch::Output("A".into())));
-    assert!(server.launches.contains(&Launch::Output("B".into())));
+    assert!(server.launches().is_empty(), "both kept their processes");
 }
 
 /// A plain apply assigns A's wallpaper to the absent B (review F5b).
@@ -437,7 +435,7 @@ fn an_absent_output_is_not_merged() {
         .connection = Connection::Absent;
     apply(server, Some("B"), &[on(&a, "B")]).expect("accepted");
     assert!(groups(server).is_empty(), "B is not merged");
-    assert!(!server.launches.contains(&Launch::Group("a".into())));
+    assert!(!server.launches().contains(&Launch::Group("a".into())));
     assert!(runtime::starts().is_empty(), "no candidate next to A");
     let candidate = &server.candidates["B"];
     let pending = server.state.outputs["B"].pending.as_ref().unwrap();
@@ -564,7 +562,7 @@ fn restore_starts_the_outputs_next_to_a_missing_wallpaper() {
             assert_eq!(groups(server), [group("a", &["A", "B"])]);
             assert!(
                 runtime::launches().contains(&"a".to_owned())
-                    || server.launches.contains(&Launch::Group("a".into()))
+                    || server.launches().contains(&Launch::Group("a".into()))
             );
         } else {
             assert!(server.candidates.contains_key("A"));
@@ -600,10 +598,10 @@ fn restore_starts_the_group_next_to_a_group_without_its_wallpaper() {
 
     assert!(
         runtime::launches().contains(&"a".to_owned())
-            || server.launches.contains(&Launch::Group("a".into()))
+            || server.launches().contains(&Launch::Group("a".into()))
     );
     assert!(!runtime::launches().contains(&"c".to_owned()));
-    assert!(!server.launches.contains(&Launch::Group("c".into())));
+    assert!(!server.launches().contains(&Launch::Group("c".into())));
     for name in ["C", "D"] {
         let failure = server.state.outputs[name].last_failure.as_ref().unwrap();
         assert_eq!(failure.code, ProblemCode::RestoreFailed, "{name}");
@@ -652,7 +650,7 @@ fn a_merge_leaves_other_outputs_alone() {
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert!(shows(server, "C"));
     assert_eq!(server.active["C"].ticket, before);
-    assert!(!server.launches.contains(&Launch::Output("C".into())));
+    assert!(!server.launches().contains(&Launch::Output("C".into())));
 }
 
 /// A Shared process refused its content after preparing it (the
@@ -682,7 +680,7 @@ fn no_second_merge_after_a_restart() {
                 outputs: together,
             });
         }
-        TopologyPlan { processes }
+        TopologyPlan::from_iter(processes)
     });
     let mut fixture = Fixture::new();
     let root = fixture.root.clone();
@@ -691,7 +689,8 @@ fn no_second_merge_after_a_restart() {
     let assignments = [a.clone(), on(&a, "B")];
     {
         let store = crate::config::Store::open(&state).unwrap();
-        let mut server = Server::restore(store, &state, false).unwrap();
+        let mut server =
+            Server::restore(store, &state, crate::desktop_id::DesktopId::for_test(1)).unwrap();
         server.memory_roots = memory_roots(&root);
         server.recovery.test_capability(&root);
         server.desired = assignments
@@ -713,7 +712,8 @@ fn no_second_merge_after_a_restart() {
     }
     // The manager restarts: the cache is read before anything is planned.
     let store = crate::config::Store::reopen(&state).unwrap();
-    fixture.server = Server::restore(store, &state, false).unwrap();
+    fixture.server =
+        Server::restore(store, &state, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     fixture.server.memory_roots = memory_roots(&root);
     fixture.server.installation = crate::manager_runtime::install::Installation::fixture(&root);
     fixture.server.recovery.test_capability(&root);
@@ -730,7 +730,7 @@ fn no_second_merge_after_a_restart() {
     assert!(groups(server).is_empty(), "no second merge");
     assert!(runtime::launches().is_empty());
     assert_eq!(
-        server.launches,
+        server.launches(),
         ["A", "B"]
             .map(|name| Launch::Output(name.to_owned()))
             .into()
@@ -956,10 +956,8 @@ fn a_merge_rollback_returns_the_output_to_its_previous_group() {
     apply(server, None, &[a.clone(), on(&a, "C")]).expect("A and C merge");
     assert_eq!(groups(server), [group("a", &["A", "C"])]);
     // "a" runs (its launch is no longer owed).
-    server.launches.clear();
     apply(server, Some("C"), &[on(&d, "C")]).expect("C joins D");
     assert_eq!(groups(server), [group("c", &["C", "D"])]);
-    server.launches.clear();
     let rolled = server
         .reject_assignment(
             &Subject::Group("c".into()),
@@ -970,11 +968,14 @@ fn a_merge_rollback_returns_the_output_to_its_previous_group() {
     assert!(rolled);
     assert_eq!(groups(server), [group("a", &["A", "C"])]);
     assert!(
-        server.launches.contains(&Launch::Group("a".into())),
+        server.launches().contains(&Launch::Group("a".into())),
         "the process of C is owed: {:?}",
-        server.launches
+        server.launches()
     );
-    assert!(server.launches.contains(&Launch::Output("D".into())));
+    assert!(
+        !server.launches().contains(&Launch::Output("D".into())),
+        "D kept its process"
+    );
 }
 
 /// Review F4: `set-settings` that fails after its Store write (here the
@@ -1223,6 +1224,8 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
     server.assignment_committed("A", &shown);
     assert_eq!(server.rejections.owed("A"), None);
     assert!(server.rejections.owed("B").is_some());
+    // Both recorded starts are over.
+    runtime::record_separate_starts();
     assert!(
         server
             .reject_assignment(
@@ -1233,5 +1236,5 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
             .unwrap()
     );
     assert!(server.desktop.manager().pointer);
-    assert!(server.launches.contains(&Launch::Output("A".into())));
+    assert!(server.launches().contains(&Launch::Output("A".into())));
 }

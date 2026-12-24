@@ -49,6 +49,8 @@ fn problem_codes_are_kebab_case_and_distinct() {
     let expected = [
         "process-exited",
         "resource-exhausted",
+        "gpu-lost",
+        "gpu-out-of-memory",
         "launch-failed",
         "activation-failed",
         "activation-timeout",

@@ -53,11 +53,6 @@ impl LaunchBudget {
         self.last = Some(now);
         true
     }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn exhausted(&self) -> bool {
-        self.starts >= MAX_OWED_LAUNCHES
-    }
 }
 
 /// Failure accounting of one restarted owner.
@@ -87,6 +82,15 @@ impl RestartBudget {
         }
         (self.failures < MAX_FAILURES && self.recent.len() < MAX_WINDOW_FAILURES)
             .then(|| retry_delay(self.failures))
+    }
+
+    /// The failures of the last hour alone allow another try at `now`.
+    pub(crate) fn window_allows(&self, now: Instant) -> bool {
+        let recent = self
+            .recent
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) <= FAILURE_WINDOW);
+        recent.count() < MAX_WINDOW_FAILURES
     }
 
     /// Observation of the restarted owner: a run of [`STABLE_RUN`] resets

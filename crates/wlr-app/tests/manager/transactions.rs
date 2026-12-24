@@ -237,7 +237,7 @@ fn cancelled_or_superseded_request_cannot_activate_late() {
 }
 
 #[test]
-fn cleanup_refusal_blocks_commit_and_preserves_recovery_parameters() {
+fn a_cancelled_candidate_never_commits_and_keeps_the_confirmed_wallpaper() {
     let now = Instant::now();
     let old = assignment("eDP-1", "old");
     let mut manager = Manager::restore(Config {
@@ -246,18 +246,10 @@ fn cleanup_refusal_blocks_commit_and_preserves_recovery_parameters() {
     let ticket = begin_connected(&mut manager, assignment("eDP-1", "new"), now);
     assert!(manager.ready("eDP-1", receipt(ticket), now).unwrap());
     manager.activated("eDP-1", ticket, now).unwrap();
-    let rejected = manager
-        .cleanup_refused(
-            "eDP-1",
-            wlr_control::protocol::ProblemCode::AudioFailed,
-            "audio cleanup refused",
-        )
-        .unwrap()
-        .unwrap();
+    let rejected = manager.cancel("eDP-1").unwrap();
     assert_eq!(rejected.ticket, ticket);
     assert!(manager.next_config("eDP-1", ticket).is_err());
     assert_eq!(manager.outputs["eDP-1"].confirmed.as_ref(), Some(&old));
-    assert!(manager.begin(assignment("eDP-1", "third"), now).is_err());
     assert!(!manager.ready("eDP-1", receipt(ticket), now).unwrap());
 }
 

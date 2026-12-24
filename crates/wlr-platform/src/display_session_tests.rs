@@ -56,3 +56,18 @@ fn an_x_server_is_told_apart_by_its_process() {
         assert!(!x11(pid, Some(6)).is(x11(pid, Some(5))));
     }
 }
+
+#[test]
+fn the_server_of_a_display_is_the_process_that_listens() {
+    let dir = std::env::temp_dir().join(format!("wlr-ds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s");
+    let server = |path: &Path| {
+        DisplaySession::connect(path.to_owned(), Protocol::Wayland).map(|session| session.server())
+    };
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    assert_eq!(server(&path).unwrap(), Some(rustix::process::getpid()));
+    drop(listener);
+    assert!(matches!(server(&path), Err(DisplayError::Gone(_))));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

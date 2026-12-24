@@ -292,6 +292,21 @@ pub struct OutputStatus {
     pub parked: Vec<ParkedWallpaper>,
 }
 
+impl OutputStatus {
+    /// The manager starts nothing on this output any more until the user asks.
+    pub fn launches_stopped(&self) -> bool {
+        self.process
+            .as_ref()
+            .and_then(|process| process.restart.as_ref())
+            .is_some_and(|restart| {
+                matches!(
+                    restart.state,
+                    RestartState::Blocked | RestartState::Exhausted
+                )
+            })
+    }
+}
+
 /// A wallpaper whose display process is kept after a change of its output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParkedWallpaper {
@@ -636,6 +651,9 @@ pub enum SeparateReason {
     /// the content (decision `shared/post-prepare-refusals-not-static`); it
     /// stays separate until the content or the engine changes.
     RefusedAfterPrepare,
+    /// A Shared process did not show the wallpaper here; it stays separate
+    /// until a wallpaper is chosen again for this output.
+    SharedProcessFailed,
     /// This installation cannot run Shared processes (no delegated scope).
     NoDelegation,
 }
@@ -647,6 +665,7 @@ closed_code_enum!(SeparateReason {
     Pointer => "pointer",
     UnsupportedKind => "unsupported-kind",
     RefusedAfterPrepare => "refused-after-prepare",
+    SharedProcessFailed => "shared-process-failed",
     NoDelegation => "no-delegation",
 });
 
@@ -731,8 +750,10 @@ pub enum RestartState {
     Restarted,
     /// The limit is reached; automatic restart stopped until `recover`.
     Exhausted,
-    /// The failure cannot be fixed by a restart (the new process failed
-    /// before its first frame); `recover` or a new `apply` is needed.
+    /// The manager starts nothing more by itself: the new process failed
+    /// before its first frame, could not be started, or did not prove its end.
+    /// The stage tells which command helps: `recover` or a new `apply` for
+    /// `recovery-required`, also `start` for `stopped`.
     Blocked,
 }
 

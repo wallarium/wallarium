@@ -54,7 +54,7 @@ pub(super) fn desk_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -157,7 +157,7 @@ fn running_recipe_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -275,7 +275,7 @@ fn desk_for_all_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -330,7 +330,7 @@ fn a_monitor_gone_and_back_changes_nothing() {
     );
     running_shows(server, &["A", "B"]);
     assert_eq!(root(server), before, "the same root process");
-    assert!(server.launches.is_empty(), "nothing launched");
+    assert!(server.launches().is_empty(), "nothing launched");
     assert!(runtime::starts().is_empty(), "no candidate");
     assert!(
         !transactions(server).iter().any(|(output, _)| output == "B"),
@@ -469,7 +469,6 @@ fn merging(b: crate::manager::Connection, b_shows: bool) -> crate::manager_runti
         fit: None,
     };
     base.server.group_candidates.insert("a".into(), candidate);
-    base.server.launches.insert(Launch::Group("a".into()));
     base.server.events = Default::default();
     base
 }

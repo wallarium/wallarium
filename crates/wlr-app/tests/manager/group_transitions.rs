@@ -146,9 +146,6 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
     );
     let owed_output = Launch::Output("B".into());
     let owed_group = Launch::Group(id.into());
-    server
-        .launches
-        .extend([owed_output.clone(), owed_group.clone()]);
     let previous = server.revision;
     server.owe_transactions(&[String::from("B")].into());
 
@@ -168,10 +165,10 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
     );
     assert_eq!(server.groups[id].members[1].stage, MemberStage::Detaching);
     assert!(!server.desired.contains_key("B") && !server.enabled.contains("B"));
-    assert!(!server.launches.contains(&owed_output));
+    assert!(!server.launches().contains(&owed_output));
     assert!(
-        server.launches.contains(&owed_group),
-        "A still wants its process"
+        !server.launches().contains(&owed_group),
+        "A keeps its process"
     );
     let status = server.wire_status(&mut control::WireCache::default());
     assert_eq!(status.outputs.len(), 1);

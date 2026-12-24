@@ -94,19 +94,84 @@ pub(crate) enum PlannedProcess {
 }
 
 /// The manager's topology: every enabled output with an assignment in
-/// exactly one planned process.
+/// exactly one planned process. An internal id names one process and an output
+/// has one place: neither can be written twice.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TopologyPlan {
-    pub(crate) processes: Vec<PlannedProcess>,
+    shared: SharedProcesses,
+    separate: BTreeMap<String, SeparateReason>,
 }
 
+/// The outputs of each Shared process by its internal group id.
+pub(crate) type SharedProcesses = BTreeMap<String, BTreeSet<String>>;
+
 impl TopologyPlan {
+    /// Moves the outputs of `process` into it from wherever the plan had them.
+    /// A Shared process whose id the plan has already takes them in.
+    pub(crate) fn put(&mut self, process: PlannedProcess) {
+        match process {
+            PlannedProcess::Shared { id, outputs } => {
+                for output in outputs {
+                    self.take(&output);
+                    self.shared.entry(id.clone()).or_default().insert(output);
+                }
+            }
+            PlannedProcess::Separate { output, reason } => {
+                self.take(&output);
+                self.separate.insert(output, reason);
+            }
+        }
+    }
+
+    fn take(&mut self, output: &str) {
+        self.separate.remove(output);
+        self.shared.retain(|_, outputs| {
+            outputs.remove(output);
+            !outputs.is_empty()
+        });
+    }
+
+    pub(crate) fn shared(&self) -> &SharedProcesses {
+        &self.shared
+    }
+
+    /// The processes in the order of their first outputs.
+    pub(crate) fn processes(&self) -> Vec<PlannedProcess> {
+        let shared = self
+            .shared
+            .iter()
+            .map(|(id, outputs)| PlannedProcess::Shared {
+                id: id.clone(),
+                outputs: outputs.iter().cloned().collect(),
+            });
+        let separate = self
+            .separate
+            .iter()
+            .map(|(output, reason)| PlannedProcess::Separate {
+                output: output.clone(),
+                reason: reason.clone(),
+            });
+        let mut processes: Vec<_> = shared.chain(separate).collect();
+        processes.sort_by(|a, b| a.first_output().cmp(b.first_output()));
+        processes
+    }
+
     /// The planned process of `output`.
-    pub(crate) fn process_of(&self, output: &str) -> Option<&PlannedProcess> {
-        self.processes.iter().find(|process| match process {
+    pub(crate) fn process_of(&self, output: &str) -> Option<PlannedProcess> {
+        self.processes().into_iter().find(|process| match process {
             PlannedProcess::Shared { outputs, .. } => outputs.iter().any(|name| name == output),
             PlannedProcess::Separate { output: name, .. } => name == output,
         })
+    }
+}
+
+impl FromIterator<PlannedProcess> for TopologyPlan {
+    fn from_iter<I: IntoIterator<Item = PlannedProcess>>(processes: I) -> Self {
+        let mut plan = Self::default();
+        for process in processes {
+            plan.put(process);
+        }
+        plan
     }
 }
 
@@ -132,7 +197,7 @@ pub(crate) fn plan_topology(
     facts: &dyn TopologyFacts,
     environment: Environment,
     refused: &dyn Fn(&Assignment) -> bool,
-    previous: Option<&TopologyPlan>,
+    previous: &SharedProcesses,
 ) -> TopologyPlan {
     let mut processes = Vec::new();
     // Recipe classes of the shareable outputs, each in name order.
@@ -164,20 +229,9 @@ pub(crate) fn plan_topology(
             None => classes.push(vec![assignment]),
         }
     }
-    let previous_shared: Vec<(&String, &Vec<String>)> = previous
-        .map(|plan| {
-            plan.processes
-                .iter()
-                .filter_map(|process| match process {
-                    PlannedProcess::Shared { id, outputs } => Some((id, outputs)),
-                    PlannedProcess::Separate { .. } => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     // A member can stay with the running recipe. Changing that recipe live
     // requires every member to want the same new one.
-    let stays = |id: &str, outputs: &[String], class: &[&Assignment]| {
+    let stays = |id: &str, outputs: &BTreeSet<String>, class: &[&Assignment]| {
         facts.running_recipe(id).is_none_or(|running| {
             facts.same_recipe(&running, class[0])
                 || (outputs
@@ -235,7 +289,7 @@ pub(crate) fn plan_topology(
         if class.len() < 2 {
             continue;
         }
-        for (id, outputs) in &previous_shared {
+        for (id, outputs) in previous {
             let kept: Vec<String> = class
                 .iter()
                 .filter(|assignment| outputs.contains(&assignment.output))
@@ -305,14 +359,13 @@ pub(crate) fn plan_topology(
             slot.outputs.push(assignment.output.clone());
         }
     }
-    let reserved: BTreeSet<&str> = previous_shared.iter().map(|(id, _)| id.as_str()).collect();
     let mut next = 1_usize;
     for slot in slots {
         let id = slot.id.unwrap_or_else(|| {
             loop {
                 let candidate = format!("auto-{next}");
                 next += 1;
-                if !reserved.contains(candidate.as_str()) && !taken.contains(&candidate) {
+                if !previous.contains_key(&candidate) && !taken.contains(&candidate) {
                     taken.insert(candidate.clone());
                     break candidate;
                 }
@@ -327,7 +380,7 @@ pub(crate) fn plan_topology(
     // shrink into a singleton, though an existing singleton keeps its id.
     for (assignment, reason) in lone {
         let output = assignment.output.clone();
-        let kept = previous_shared
+        let kept = previous
             .iter()
             .filter(|(id, outputs)| {
                 outputs.contains(&output)
@@ -338,17 +391,16 @@ pub(crate) fn plan_topology(
             .min_by_key(|(id, _)| facts.running_recipe(id).is_none());
         match kept {
             Some((id, _)) => {
-                taken.insert((*id).clone());
+                taken.insert(id.clone());
                 processes.push(PlannedProcess::Shared {
-                    id: (*id).clone(),
+                    id: id.clone(),
                     outputs: vec![output],
                 });
             }
             None => processes.push(PlannedProcess::Separate { output, reason }),
         }
     }
-    processes.sort_by(|a, b| a.first_output().cmp(b.first_output()));
-    TopologyPlan { processes }
+    processes.into_iter().collect()
 }
 
 impl PlannedProcess {
@@ -396,7 +448,9 @@ pub(crate) enum TopologyAction {
 pub(crate) fn diff_topology(current: &TopologyPlan, target: &TopologyPlan) -> Vec<TopologyAction> {
     let mut actions = Vec::new();
     let mut retires = Vec::new();
-    for process in &current.processes {
+    let targets = target.processes();
+    let now = current.processes();
+    for process in &now {
         let outputs: Vec<&String> = match process {
             PlannedProcess::Shared { outputs, .. } => outputs.iter().collect(),
             PlannedProcess::Separate { output, .. } => vec![output],
@@ -427,7 +481,7 @@ pub(crate) fn diff_topology(current: &TopologyPlan, target: &TopologyPlan) -> Ve
             }
         }
     }
-    for process in &target.processes {
+    for process in &targets {
         match process {
             PlannedProcess::Separate { output, .. } => match current.process_of(output) {
                 Some(PlannedProcess::Separate { .. }) => {
@@ -438,13 +492,10 @@ pub(crate) fn diff_topology(current: &TopologyPlan, target: &TopologyPlan) -> Ve
                 None => actions.push(TopologyAction::Launch(process.clone())),
             },
             PlannedProcess::Shared { id, outputs } => {
-                let running = current.processes.iter().find_map(|planned| match planned {
-                    PlannedProcess::Shared { id: other, outputs } if other == id => Some(outputs),
-                    _ => None,
-                });
+                let running = current.shared().get(id);
                 let joining: Vec<String> = outputs
                     .iter()
-                    .filter(|output| running.is_none_or(|now| !now.contains(output)))
+                    .filter(|output| running.is_none_or(|now| !now.contains(*output)))
                     .cloned()
                     .collect();
                 if joining.is_empty() {
@@ -476,6 +527,8 @@ pub(crate) struct ProjectFacts<'runtime> {
     >,
     running: Option<&'runtime BTreeMap<String, GroupWorker>>,
     pointer_memo: Option<&'runtime Server>,
+    /// Outputs a Shared process failed for: alone until their next try.
+    alone: BTreeSet<String>,
 }
 
 impl<'runtime> ProjectFacts<'runtime> {
@@ -490,6 +543,11 @@ impl<'runtime> ProjectFacts<'runtime> {
     /// Reuses pointer analysis between planning and independent worker launches.
     pub(super) fn with_pointer_memo(mut self, server: &'runtime Server) -> Self {
         self.pointer_memo = Some(server);
+        self
+    }
+
+    pub(super) fn with_alone(mut self, alone: &BTreeSet<String>) -> Self {
+        self.alone.clone_from(alone);
         self
     }
 
@@ -519,6 +577,9 @@ impl TopologyFacts for ProjectFacts<'_> {
         assignment: &Assignment,
         global_pointer: bool,
     ) -> Result<(), SeparateReason> {
+        if self.alone.contains(&assignment.output) {
+            return Err(SeparateReason::SharedProcessFailed);
+        }
         // A project that does not resolve does not run at all; it is not
         // shared either.
         let source = self

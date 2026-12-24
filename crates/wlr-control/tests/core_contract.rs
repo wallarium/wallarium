@@ -314,3 +314,23 @@ fn stages_are_told_by_what_they_mean() {
         }
     }
 }
+
+/// `pending` promises a picture. Without a process it is true between two
+/// wallpapers and false once the service has given up.
+#[test]
+fn a_stopped_output_is_pending_only_while_the_service_still_starts_it() {
+    let stage = |restart: Value| {
+        let mut status = common::status(12);
+        status.outputs = vec![output(json!({
+            "stage":"stopped","desired":{"output":"DP-1","project":"/w/a"},
+            "process":{"kind":"separate","id":"output:DP-1","peers":[],"restart":restart}
+        }))];
+        let core = wlr_control::protocol::core::CoreState::from(&status);
+        serde_json::to_value(core).unwrap()["outputs"][0]["stage"].clone()
+    };
+    let restart = |state: &str| json!({"state":state,"project":"/w/a","failures":1,"limit":5,"window_failures":1,"window_limit":10});
+    assert_eq!(stage(Value::Null), "pending");
+    assert_eq!(stage(restart("restarted")), "pending");
+    assert_eq!(stage(restart("blocked")), "failed");
+    assert_eq!(stage(restart("exhausted")), "failed");
+}

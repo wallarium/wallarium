@@ -155,6 +155,10 @@ pub enum ErrorKey {
     /// A Web wallpaper without the browser package: the manager says only that the
     /// wallpaper failed, its `installation` status says why.
     BrowserPackageMissing,
+    /// `gpu-lost`.
+    GpuLost,
+    /// `gpu-out-of-memory`.
+    GpuOutOfMemory,
     /// [`ErrorCode::ChangeRefused`].
     ChangeRefused,
     /// [`ErrorCode::ConfigInvalid`].
@@ -168,7 +172,7 @@ pub enum ErrorKey {
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 65] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -228,6 +232,8 @@ impl ErrorKey {
         Self::ResourceExhausted,
         Self::DesktopUnsupported,
         Self::BrowserPackageMissing,
+        Self::GpuLost,
+        Self::GpuOutOfMemory,
         Self::ChangeRefused,
         Self::ConfigInvalid,
         Self::ConfigReadOnly,
