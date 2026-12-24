@@ -130,6 +130,20 @@ impl FrameUploads {
         self.next.as_ref().map(|(index, _)| *index)
     }
 
+    /// Waits until every buffer is free or holds its frame.
+    #[cfg(test)]
+    pub(super) fn settle(&self, gpu: &Gpu) {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let next = self.next.iter().map(|(_, upload)| upload);
+        for upload in self.spare.iter().chain(next) {
+            while matches!(*upload.phase(), Phase::Queued | Phase::Filling) {
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// Records the copy of frame `index` into `texture` if it was prepared.
     pub(super) fn copy(
         &mut self,

@@ -398,6 +398,8 @@ fn the_next_frame_is_prepared_and_every_clock_shows_the_right_one() {
     let mut renderer = SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let produce = |renderer: &mut SceneRenderer, millis: u64| {
         let time = Duration::from_millis(millis);
+        // A busy machine may still use both buffers; then nothing is prepared.
+        retained(renderer).uploads.settle(&gpu);
         renderer.capture(&gpu, extent, time, 0).unwrap();
         let target = renderer.timed_images[0].0;
         let shown = readback(&gpu, &renderer.targets[target], extent).unwrap();
