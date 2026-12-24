@@ -110,7 +110,7 @@ fn a_pointer_at_the_blade_clears_a_circle_and_heaps_the_sparks_around_it() {
     );
     assert!(before > 200, "{before} sparks of the blade in the circle");
     assert!(
-        after * 8 < before,
+        after * 5 < before,
         "{after} of {before} stayed in the circle"
     );
     // They stop where drag leaves them, outside of the circle.

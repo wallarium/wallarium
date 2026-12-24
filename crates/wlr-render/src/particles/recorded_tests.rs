@@ -285,7 +285,7 @@ fn particles_go_where_the_former_solver_took_them() {
             // that of the moment. Nothing but the length of a trail shows it.
             let allowed: f32 = match at {
                 11.. => 0.5,
-                _ if name.contains("pulled") => EVEN_PULL,
+                ..3 if name.contains("pulled") => EVEN_PULL,
                 _ => 1e-3,
             };
             let allowed = allowed.max(before.abs() * 2e-5);
