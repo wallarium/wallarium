@@ -1259,6 +1259,11 @@ impl GroupMember {
     }
 
     /// Past the presentation gate, waiting to be committed.
+    /// It was told to show: its frame can be up before the word of it comes.
+    pub(super) fn may_have_a_frame(&self) -> bool {
+        matches!(self.stage, MemberStage::Submitted | MemberStage::Confirming)
+    }
+
     fn first_frame_confirmed(&self) -> bool {
         self.stage == MemberStage::Confirming && self.actual_confirmed
     }
@@ -1650,6 +1655,9 @@ pub(crate) enum GroupSwitch {
     /// a failure before the first frame relaunches the previous assignment
     /// (decision `manager/rollback-before-first-frame`).
     BreakBeforeMake,
+    /// Two generations do not fit, and the new one is only to share what some
+    /// outputs show already: those go on, the others get their own processes.
+    Apart,
 }
 
 /// Whether a candidate generation fits next to the running one (decision `shared/group-make-before-break`).

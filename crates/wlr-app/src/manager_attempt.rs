@@ -975,25 +975,34 @@ impl Server {
     /// The process that shows the wanted wallpaper of `name` and is to be replaced
     /// for a command: to read changed files, or to bring the sound back.
     fn outdated_process(&self, name: &str) -> Option<Generation> {
+        let (generation, worker) = self.process_of_the_wanted_picture(name)?;
+        let asked =
+            worker.files_changed || (worker.sound_rebuild && worker.wallpaper_sound_disabled());
+        asked.then_some(generation)
+    }
+
+    /// `name` shows the wanted assignment, whatever its sound is.
+    pub(super) fn shows_the_wanted_assignment(&self, name: &str) -> bool {
+        self.process_of_the_wanted_picture(name).is_some()
+    }
+
+    fn process_of_the_wanted_picture(&self, name: &str) -> Option<(Generation, &super::Worker)> {
         let wanted = self.desired.get(name)?;
-        let (generation, worker) = match self.owners(name).showing? {
+        match self.owners(name).showing? {
             Owner::Independent { ticket, .. } => {
                 let shown = self.state.outputs.get(name)?.confirmed.as_ref();
                 let worker = self.active.get(name)?;
                 (shown == Some(wanted) && worker.ticket == ticket)
-                    .then(|| (Generation::Active(name.to_owned()), worker))?
+                    .then(|| (Generation::Active(name.to_owned()), worker))
             }
             Owner::Member { id, .. } => {
                 let group = self.groups.get(id)?;
                 group
                     .shown_members()
                     .any(|(output, shown)| output == name && shown == wanted)
-                    .then(|| (Generation::Group(id.to_owned()), &group.worker))?
+                    .then(|| (Generation::Group(id.to_owned()), &group.worker))
             }
-        };
-        let asked =
-            worker.files_changed || (worker.sound_rebuild && worker.wallpaper_sound_disabled());
-        asked.then_some(generation)
+        }
     }
 
     pub(super) fn replaces_its_own_picture(&self, name: &str) -> bool {

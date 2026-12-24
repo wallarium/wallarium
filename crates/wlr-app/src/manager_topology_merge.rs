@@ -678,7 +678,8 @@ impl Server {
             return Ok(());
         }
         match self.merge_switch(into, outputs) {
-            GroupSwitch::MakeBeforeBreak => Ok(()),
+            // The owed launch does the rest (`launch_group`).
+            GroupSwitch::MakeBeforeBreak | GroupSwitch::Apart => Ok(()),
             GroupSwitch::BreakBeforeMake => self.release_displaced(into, outputs),
         }
     }

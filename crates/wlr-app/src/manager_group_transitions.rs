@@ -23,6 +23,7 @@
 //!   that still holds their output.
 //!
 //! Pending launches are visible in status as `transition: reconfiguring`.
+use super::super::attempt::ProcessEnd;
 use super::output_owners::{GroupSlot, IndependentSlot, OutputOwners, Owner};
 use super::*;
 use crate::manager_runtime::attempt::Asked;
@@ -340,6 +341,7 @@ fn selected_candidate_outputs(candidate: &GroupWorker, touched: &BTreeSet<String
 const SUPERSEDED: &str = "superseded by a newer command";
 const REPLACEMENT_FAILED: &str = "the process with the changed files or the sound did not show";
 pub(super) const STOPPED: &str = "stopped";
+const KEPT_APART: &str = "its outputs stay apart";
 const RESOURCE_FALLBACK: &str = "retried break-before-make after a resource failure";
 
 /// Test seams for supplying CPU workers and observing candidate starts and retirements.
@@ -1112,31 +1114,57 @@ impl Server {
     }
 
     /// How `outputs` join Shared process `id` (transition 1 of decision
-    /// `shared/auto-topology`): into a running generation of `id` as its
-    /// ordinary switch ([`Self::group_switch`]); into a new process
-    /// make-before-break while another process shows one of them and two
-    /// generations fit (`shared/group-candidate-fit`), otherwise
-    /// break-before-make: nothing shown to keep, or not enough memory.
+    /// `shared/auto-topology`), a new one or a running one: make-before-break
+    /// while something shows on one of them and two generations fit
+    /// (`shared/group-candidate-fit`). Without room, a process that is only to
+    /// share what shows already is not worth a dark output.
     pub(crate) fn merge_switch(&self, id: &str, outputs: &[String]) -> GroupSwitch {
-        if self
-            .groups
-            .get(id)
-            .is_some_and(|group| !group_retiring(group))
-        {
-            return self.group_switch(id);
-        }
-        if !outputs.iter().any(|name| self.shown_outside(id, name)) {
+        if !self.shows_inside(id) && !outputs.iter().any(|name| self.shown_outside(id, name)) {
             return GroupSwitch::BreakBeforeMake;
         }
-        match self.candidate_fits(id) {
-            CandidateFit::Fits => GroupSwitch::MakeBeforeBreak,
-            CandidateFit::Exceeds { reason } => {
-                eprintln!(
-                    "manager shared group {id}: the merge does not fit next to what shows ({reason}); break-before-make"
-                );
-                GroupSwitch::BreakBeforeMake
+        let CandidateFit::Exceeds { reason } = self.candidate_fits(id) else {
+            return GroupSwitch::MakeBeforeBreak;
+        };
+        let shows = |name: &String| self.output_shows_its_wallpaper(name);
+        let (switch, what) = if outputs.iter().any(shows) {
+            (GroupSwitch::Apart, "its outputs stay apart")
+        } else {
+            (GroupSwitch::BreakBeforeMake, "break-before-make")
+        };
+        eprintln!(
+            "manager shared group {id}: the next generation does not fit next to what shows ({reason}); {what}"
+        );
+        switch
+    }
+
+    /// Running group `id` has the picture of one of its outputs.
+    fn shows_inside(&self, id: &str) -> bool {
+        self.groups.get(id).is_some_and(|group| {
+            !group_retiring(group)
+                && group.error.is_none()
+                && group.shown_members().any(|(name, _)| {
+                    matches!(self.owners(name).showing,
+                        Some(Owner::Member { id: owner, slot: GroupSlot::Running, .. })
+                            if owner == id)
+                })
+        })
+    }
+
+    /// No process is shared by `names` until their next try: those that show
+    /// their wallpaper go on with it, the others start separately.
+    fn keep_apart(&mut self, id: &str, names: &[String]) {
+        let shows = |name: &&String| self.output_shows_its_wallpaper(name);
+        let mut apart: Vec<String> = names.iter().filter(|name| !shows(name)).cloned().collect();
+        if apart.is_empty() {
+            let outside = |name: &&String| self.shown_outside(id, name);
+            apart = names.iter().filter(outside).cloned().collect();
+        }
+        for name in &apart {
+            if let Some(attempts) = self.attempts_of(name) {
+                attempts.part(attempts.number());
             }
         }
+        self.replan();
     }
 
     /// Output `name` of running group `id` has a planned process outside
@@ -1178,30 +1206,9 @@ impl Server {
     }
 
     /// How group `id` takes its next generation (decision
-    /// `shared/group-make-before-break`): make-before-break while a healthy
-    /// generation shows and two generations fit; break-before-make when they
-    /// do not ([`CandidateFit::Exceeds`]) or nothing is shown to keep. After a
-    /// resource failure of a candidate ([`Self::group_candidate_resource_failure`])
-    /// the running generation is already retiring, so the one retry is
-    /// break-before-make by construction.
+    /// `shared/group-make-before-break`).
     pub(crate) fn group_switch(&self, id: &str) -> GroupSwitch {
-        let shown = self
-            .groups
-            .get(id)
-            .is_some_and(|group| !group_retiring(group))
-            && self.group_running(&format!("@shared:{id}"));
-        if !shown {
-            return GroupSwitch::BreakBeforeMake;
-        }
-        match self.candidate_fits(id) {
-            CandidateFit::Fits => GroupSwitch::MakeBeforeBreak,
-            CandidateFit::Exceeds { reason } => {
-                eprintln!(
-                    "manager shared group {id}: two generations do not fit ({reason}); break-before-make"
-                );
-                GroupSwitch::BreakBeforeMake
-            }
-        }
+        self.merge_switch(id, &self.desired_outputs_of(id))
     }
 
     /// Retires the live candidate of group `id`, if any, without a
@@ -1262,17 +1269,28 @@ impl Server {
         }
         if names
             .iter()
-            .all(|name| self.output_shows_its_wallpaper(name))
+            .any(|name| self.output_shows_its_wallpaper(name))
         {
-            // Only the processes would change: what shows is not taken off for
-            // that, and the outputs stay apart until their next try.
+            // Only the processes would change there: what shows is not taken off
+            // for that.
+            let result = self.retire_group_candidate(id, KEPT_APART).map(drop);
+            self.keep_apart(id, &names);
+            return result;
+        }
+        if names
+            .iter()
+            .any(|name| self.shows_the_wanted_assignment(name))
+        {
+            // The wallpaper is the same, with another sound: one more failure
+            // of its process, and the picture stays.
+            let result = self
+                .retire_group_candidate(id, REPLACEMENT_FAILED)
+                .map(drop);
             for name in &names {
-                if let Some(attempts) = self.attempts_of(name) {
-                    attempts.part(attempts.number());
+                if let Some(number) = self.attempts_of(name).map(|attempts| attempts.number()) {
+                    self.process_failed(name, number, ProcessEnd::Failed, Instant::now());
                 }
             }
-            let result = self.retire_group_candidate(id, RESOURCE_FALLBACK).map(drop);
-            self.replan();
             return result;
         }
         self.break_before_make_after_candidate(id, RESOURCE_FALLBACK)
@@ -1300,7 +1318,7 @@ impl Server {
             // generations fit (rule 1): it keeps showing, each member
             // detaches at the first frame of its output's separate process
             // (`launch_output`). Otherwise it retires first.
-            if self.group_switch(id) != GroupSwitch::MakeBeforeBreak {
+            if self.group_switch(id) == GroupSwitch::BreakBeforeMake {
                 result = crate::web::finish(result, self.retire_group(id));
             }
         }
@@ -1407,8 +1425,32 @@ impl Server {
             })
     }
 
+    /// `candidate` runs the enabled members of the desired group, and what differs
+    /// it takes live once it shows ([`Self::follow_live_edits`]).
+    fn candidate_serves(&self, candidate: &GroupWorker, wanted: &[Assignment]) -> bool {
+        let members = || {
+            candidate
+                .members
+                .iter()
+                .filter(|member| !member.stop_requested)
+        };
+        members().count() == wanted.len()
+            && members().zip(wanted).all(|(member, target)| {
+                let launched = &member.expected.assignment;
+                let current = candidate.effective_assignment(member);
+                target.output == launched.output
+                    && self.generation_serves(&candidate.worker, target)
+                    && match fit(launched, current, target) {
+                        Fit::Same => true,
+                        Fit::Live => matches!(live_property_changes(current, target), Ok(Some(_))),
+                        Fit::Relaunch => false,
+                    }
+            })
+    }
+
     /// Retires the live candidate of group `id` if the desired state no
-    /// longer wants what it prepares. Returns whether it did.
+    /// longer wants what it prepares. Returns whether it did. Where its frame is
+    /// the only picture of an output, that member goes on without the others.
     pub(crate) fn supersede_group_candidate(&mut self, id: &str) -> Result<bool> {
         let Some(candidate) = self.live_group_candidate(id) else {
             return Ok(false);
@@ -1418,13 +1460,29 @@ impl Server {
         }
         let wanted = self
             .enabled_specification(id)?
-            .is_some_and(|specification| {
-                generation_matches(self, candidate, specification.members.iter())
-            });
+            .is_some_and(|specification| self.candidate_serves(candidate, &specification.members));
         if wanted {
             return Ok(false);
         }
-        self.retire_group_candidate(id, SUPERSEDED)
+        let wanted = |name: &String| self.enabled.contains(name) && self.desired.contains_key(name);
+        let members = candidate.members.iter();
+        let (stay, leave): (Vec<_>, Vec<_>) = members
+            .filter(|member| !member.stop_requested)
+            .partition(|member| {
+                self.holds_the_only_picture(member) && wanted(&member.expected.address.output)
+            });
+        let leave: BTreeSet<String> = leave
+            .into_iter()
+            .map(|member| member.expected.address.output.clone())
+            .collect();
+        if stay.is_empty() {
+            return self.retire_group_candidate(id, SUPERSEDED);
+        }
+        let mut result = Ok(());
+        let revision = self.revision;
+        let failures = &mut ExecutionFailures::Command(&mut result);
+        self.detach_candidate_members(id, &leave, revision, failures);
+        result.map(|()| false)
     }
 
     /// Decides what happens to running group `id` for the next desired state.
@@ -1800,7 +1858,7 @@ impl Server {
                     // (make-before-break) or once the running one is gone.
                     let wanted = next.group(&id).is_some() && intent.start;
                     if !(group_retiring(&self.groups[&id])
-                        || (wanted && self.group_switch(&id) == GroupSwitch::MakeBeforeBreak))
+                        || (wanted && self.group_switch(&id) != GroupSwitch::BreakBeforeMake))
                     {
                         Self::detach_members(
                             self.groups.get_mut(&id),
@@ -2205,11 +2263,7 @@ impl Server {
             .iter()
             .any(|member| self.group_output_present(id, &member.output));
         if connected {
-            Some(if self.groups.contains_key(id) {
-                self.group_switch(id)
-            } else {
-                self.merge_switch(id, &member_names(specification))
-            })
+            Some(self.merge_switch(id, &member_names(specification)))
         } else if self.outputs_went_away(specification) {
             None
         } else {
@@ -2365,6 +2419,15 @@ impl Server {
                 self.output_held_independently(name)
                     && matches!(self.owners(name).showing, Some(Owner::Member { .. }))
             });
+        if running.is_some() && !self.group_running(&format!("@shared:{id}")) {
+            // It is still on its way: what it shows stays until it is through,
+            // and one that shows nothing makes room for the next.
+            if !self.shows_inside(id) {
+                self.retire_group(id)?;
+                self.bound_group_successor_wait(id, &specification.members);
+            }
+            return Ok(false);
+        }
         if running.is_some() {
             let switch = match self.switch_beside(id, &specification) {
                 Some(switch) => switch,
@@ -2382,6 +2445,10 @@ impl Server {
                         self.retire_group(id)?;
                         self.release_displaced(id, &names)?;
                     }
+                }
+                GroupSwitch::Apart => {
+                    self.keep_apart(id, &names);
+                    return Ok(false);
                 }
                 GroupSwitch::BreakBeforeMake => {
                     self.retire_group(id)?;
@@ -2408,6 +2475,10 @@ impl Server {
                     if !self.candidate_started(id)? {
                         self.release_displaced(id, &names)?;
                     }
+                }
+                GroupSwitch::Apart => {
+                    self.keep_apart(id, &names);
+                    return Ok(false);
                 }
                 GroupSwitch::BreakBeforeMake => self.release_displaced(id, &names)?,
             }
@@ -2733,6 +2804,8 @@ impl Server {
                     || (worker.stage == Stage::AudioHandoff
                         && self.controller_withdrawal_pending(name)))
                 && !self.independent_candidate_wanted(name, worker)
+                && !matches!(self.owners(name).showing,
+                    Some(Owner::Independent { ticket, .. }) if ticket == worker.ticket)
         })?;
         let ticket = worker.ticket;
         self.state.cancel_ticket(name, ticket);

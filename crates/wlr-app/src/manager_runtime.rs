@@ -1836,7 +1836,6 @@ struct Worker {
     /// The candidate's exhaustion is already in the output failure record.
     exhaustion_recorded: std::cell::Cell<bool>,
     // Failure of the previous worker that this handoff was waiting on.
-    handoff_exhaustion: Option<String>,
     compositor_lost: bool,
     /// What ended the process was the graphics device.
     gpu_end: Option<GpuEnd>,
@@ -2198,16 +2197,15 @@ impl Worker {
     }
 
     fn failure<'a>(&'a self, code: ProblemCode, reason: &'a str) -> (ProblemCode, Cow<'a, str>) {
-        match (self.exhausted, self.handoff_exhaustion.as_deref()) {
-            (Some(limit), _) => (
+        match self.exhausted {
+            Some(limit) => (
                 ProblemCode::ResourceExhausted,
                 Cow::Owned(format!("{} limit reached; {reason}", limit.name())),
             ),
-            (None, Some(diagnostic)) => (ProblemCode::ResourceExhausted, Cow::Borrowed(diagnostic)),
-            (None, None) if self.gpu_end == Some(GpuEnd::OutOfMemory) => {
+            None if self.gpu_end == Some(GpuEnd::OutOfMemory) => {
                 (ProblemCode::GpuOutOfMemory, Cow::Borrowed(reason))
             }
-            (None, None) => (code, Cow::Borrowed(reason)),
+            None => (code, Cow::Borrowed(reason)),
         }
     }
 
@@ -5586,7 +5584,6 @@ impl Server {
             error: None,
             exhausted: None,
             exhaustion_recorded: std::cell::Cell::new(false),
-            handoff_exhaustion: None,
             compositor_lost: false,
             gpu_end: None,
             closed: false,
@@ -6316,15 +6313,21 @@ impl Server {
                 // the journal entry for this candidate.
                 let report_refusal =
                     worker.stop != WorkerStop::Escalated || worker.failure_reported.get().is_none();
-                let outcome = if current {
+                // A superseded one that was only told to show is no try of the
+                // wanted wallpaper.
+                let judged = current
+                    && (audio_handoff
+                        || worker.stage.irreversible_handoff()
+                        || worker.stage == Stage::CleanupUnconfirmed
+                        || self.independent_candidate_wanted(&name, &worker));
+                let outcome = if judged {
                     worker.refused = true;
                     let withdrawal_started =
                         audio_handoff || self.controller_withdrawal_requested(&name);
                     self.cancel_controller_candidate(&name);
                     let diagnostic = bounded(&error);
                     let reason = worker.error.as_deref().unwrap_or(&diagnostic);
-                    let irreversible =
-                        withdrawal_started || showing || worker.stage.irreversible_handoff();
+                    let irreversible = withdrawal_started || worker.stage.irreversible_handoff();
                     let destructive = irreversible
                         || worker.stage == Stage::CleanupUnconfirmed
                         || worker.clean == Some(false);
@@ -7025,6 +7028,7 @@ impl Server {
             });
             bail!("owned worker {stage:?} deadline elapsed");
         }
+        let mut presented = false;
         apply_worker_events(worker, |worker, event| {
             if event["event"] == "visual-withdrawn" {
                 return record_retirement(worker, event);
@@ -7144,37 +7148,9 @@ impl Server {
                     } else if worker.stage == Stage::Prepared {
                         self.state.activated(name, worker.ticket, now)?;
                         worker.stage = Stage::Submitted;
-                        if self.active.contains_key(name) {
-                            // Same-layer submission is not a compositor takeover proof.
-                            // This marks the explicit irreversible retirement boundary.
-                            worker.stage = Stage::RetiringOld;
-                            // The old process parks or stops; a park that
-                            // does not complete stops it after `PARK_LIMIT`.
-                            let parking = self.leave_output(name);
-                            let limit = Duration::from_secs(10)
-                                + if parking {
-                                    owned_scope::PARK_LIMIT
-                                } else {
-                                    Duration::ZERO
-                                };
-                            worker.deadline = Some(now + limit);
-                        } else if replaces_member {
-                            // Both Shared handoffs detach the member after this
-                            // frame. Its siblings keep showing in the same root.
-                            worker.replaces_member = true;
-                            worker.stage = Stage::RetiringOld;
-                            // The member owns the detach deadline. A missed receipt
-                            // cannot interrupt the replacement's display.
-                            worker.deadline = None;
-                            if let Err(error) = self.release_output_member(name) {
-                                if !staged {
-                                    return Err(error);
-                                }
-                                // The K6 handoff still waits for withdrawal or scope extinction.
-                                eprintln!(
-                                    "manager output {name}: detaching the Shared member: {error:#}"
-                                );
-                            }
+                        if self.active.contains_key(name) || replaces_member {
+                            // It takes over below, unless it left meanwhile.
+                            presented = true;
                         } else {
                             self.state.retired_old(name, worker.ticket)?;
                             worker.stage = Stage::Confirming;
@@ -7203,6 +7179,37 @@ impl Server {
         })?;
         if worker.compositor_lost {
             return Ok(()); // The caller records the compositor loss as the candidate failure.
+        }
+        if presented && !worker.closed && worker.exit.is_none() {
+            // Same-layer submission is not a compositor takeover proof.
+            // This marks the explicit irreversible retirement boundary.
+            worker.stage = Stage::RetiringOld;
+            if self.active.contains_key(name) {
+                // The old process parks or stops; a park that
+                // does not complete stops it after `PARK_LIMIT`.
+                let parking = self.leave_output(name);
+                let limit = Duration::from_secs(10)
+                    + if parking {
+                        owned_scope::PARK_LIMIT
+                    } else {
+                        Duration::ZERO
+                    };
+                worker.deadline = Some(now + limit);
+            } else {
+                // Both Shared handoffs detach the member after this
+                // frame. Its siblings keep showing in the same root.
+                worker.replaces_member = true;
+                // The member owns the detach deadline. A missed receipt
+                // cannot interrupt the replacement's display.
+                worker.deadline = None;
+                if let Err(error) = self.release_output_member(name) {
+                    if !staged {
+                        return Err(error);
+                    }
+                    // The K6 handoff still waits for withdrawal or scope extinction.
+                    eprintln!("manager output {name}: detaching the Shared member: {error:#}");
+                }
+            }
         }
         ensure!(
             worker.stage != Stage::CleanupUnconfirmed,
@@ -7235,36 +7242,30 @@ impl Server {
                 worker.stage = Stage::Confirming;
                 worker.deadline = Some(now + Duration::from_secs(10));
             } else if released == Some(Released::Exited) {
-                let old = self
-                    .active
-                    .get(name)
-                    .context("retiring old session identity missing")?;
+                let old = self.active.remove(name).expect("just looked at");
+                self.recovery.note(&old);
                 let cleanup_confirmed = old.retirement_confirmed();
-                if old.exhausted.is_some() || (cleanup_confirmed && old.stop_failures.unrecorded())
-                {
-                    let reason = if cleanup_confirmed {
-                        "old session failed during retirement"
+                // The next wallpaper shows already: how the previous one ended is
+                // told, and takes no picture off.
+                if old.exhausted.is_some() || old.stop_failures.unrecorded() || !cleanup_confirmed {
+                    let (code, reason) = if cleanup_confirmed {
+                        let reason = "old session failed during retirement";
+                        (ProblemCode::ProcessExited, reason)
                     } else {
-                        "old session cleanup was not acknowledged"
+                        let reason = "old session cleanup was not acknowledged";
+                        (ProblemCode::CleanupUnconfirmed, reason)
                     };
                     let diagnostic = old.retirement_diagnostic(reason);
-                    let (code, diagnostic) = old.failure(ProblemCode::ProcessExited, &diagnostic);
-                    if !cleanup_confirmed {
-                        let diagnostic = worker.handoff_exhaustion.insert(diagnostic.into_owned());
-                        bail!("{diagnostic}");
+                    let (code, diagnostic) = old.failure(code, &diagnostic);
+                    if !cleanup_confirmed && self.leaves_doubt(&old) {
+                        self.doubt_end(old.ticket.request, code.clone(), &diagnostic);
                     }
                     self.state.failed(name, code, &diagnostic)?;
-                    self.store_owed |= old.stop_failures.any();
+                    self.store_owed = true;
                 }
-                ensure!(
-                    cleanup_confirmed,
-                    "old session cleanup refused: {}",
-                    old.error
-                        .as_deref()
-                        .unwrap_or("missing clean retirement acknowledgement")
-                );
-                self.recovery.note(old);
-                self.active.remove(name);
+                if !cleanup_confirmed {
+                    self.quarantine.push(old);
+                }
                 self.state.retired_old(name, worker.ticket)?;
                 // A change replaced the wallpaper of this output.
                 self.recovery.output_switched(now);

@@ -455,7 +455,6 @@ pub(super) fn child_worker(
         error: None,
         exhausted: None,
         exhaustion_recorded: std::cell::Cell::new(false),
-        handoff_exhaustion: None,
         compositor_lost: false,
         gpu_end: None,
         closed: false,

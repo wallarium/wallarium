@@ -106,6 +106,18 @@ impl Server {
         }
     }
 
+    /// The member of a candidate on an output where nothing else shows: its
+    /// frame may be the only picture there.
+    pub(super) fn holds_the_only_picture(&self, member: &GroupMember) -> bool {
+        let address = &member.expected.address;
+        member.may_have_a_frame()
+            && match self.owners(&address.output).showing {
+                None => true,
+                Some(Owner::Member { address: shown, .. }) => shown == address,
+                Some(Owner::Independent { .. }) => false,
+            }
+    }
+
     fn output_owners<'a>(
         &'a self,
         output: &str,
@@ -192,10 +204,10 @@ impl Server {
         desired: &Assignment,
     ) -> bool {
         // Live edits reach the running generation for members the plan keeps
-        // in it. A divergent property can instead put the output in a new process.
+        // in it, and a candidate once it has taken over. A divergent property
+        // can instead put the output in a new process.
         (group.effective_assignment(member) == desired
-            || (group.candidate_phase.is_none()
-                && member.fits_assignment(desired)
+            || (member.fits_assignment(desired)
                 && self.desired_group_of(&desired.output).as_deref() == Some(group.process_id())))
             && self.generation_serves(&group.worker, desired)
     }
@@ -206,6 +218,14 @@ impl Server {
         polled: Option<&'a GroupWorker>,
         mut visit: impl FnMut(Role, Owner<'a>),
     ) {
+        let shown = std::cell::Cell::new(false);
+        let mut visit = |role, owner| {
+            shown.set(shown.get() || matches!(role, Role::Showing));
+            visit(role, owner);
+        };
+        // What was told to show and has not taken over yet, and whether its
+        // wallpaper is wanted.
+        let mut presented = Vec::new();
         let assignment = self.desired.get(output);
         let desired = assignment.filter(|_| self.enabled.contains(output));
         let mut taking_over = false;
@@ -240,6 +260,8 @@ impl Server {
             } else if wanted && (worker.stage == Stage::AudioHandoff || sound_matches()) {
                 candidate_prepares = true;
                 visit(Role::Preparing, owner);
+            } else if worker.activated.is_some() && worker.stage == Stage::Prepared {
+                presented.push((owner, false));
             }
         }
         for (slot, groups) in [
@@ -282,6 +304,19 @@ impl Server {
                     };
                     let has_frame =
                         matches!(member.stage, MemberStage::Confirming | MemberStage::Active);
+                    if !can_show && member.may_have_a_frame() {
+                        presented.push((
+                            Owner::Member {
+                                id,
+                                slot,
+                                index,
+                                address,
+                            },
+                            wanted(),
+                        ));
+                        candidate_prepares = true;
+                        continue;
+                    }
                     let role = if can_show && has_frame {
                         // A first frame transfers the showing role before
                         // Stop reaches the previous process (decision `shared/output-owners`).
@@ -335,6 +370,15 @@ impl Server {
                     ticket: worker.ticket,
                 },
             );
+        }
+        for (owner, wanted) in presented {
+            // Where nothing else shows, its frame is the picture of the output,
+            // whether the word of it has come or not.
+            if !shown.get() {
+                visit(Role::Showing, owner);
+            } else if wanted {
+                visit(Role::Preparing, owner);
+            }
         }
     }
 

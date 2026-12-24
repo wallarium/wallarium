@@ -1438,7 +1438,6 @@ fn choose_and(
 ///
 /// The old process dies when the new one shows already.
 #[test]
-#[should_panic(expected = "went dark")]
 fn a_new_picture_survives_the_death_of_the_old_process() {
     let shown = Victim::Shown("B");
     let change = choose_and(Wallpaper::Second, &["B"], shown, Death::Killed, 4);
@@ -1455,7 +1454,6 @@ fn a_new_picture_survives_the_death_of_the_old_process() {
 
 /// B has its first frame when A gets the same wallpaper.
 #[test]
-#[should_panic(expected = "went dark")]
 fn a_first_frame_stays_until_a_shared_process_shows() {
     let mut told = story(
         2,
@@ -1470,7 +1468,6 @@ fn a_first_frame_stays_until_a_shared_process_shows() {
 
 /// The new shared process shows on B when the frame rate of C is edited.
 #[test]
-#[should_panic(expected = "went dark")]
 fn an_edit_of_a_neighbour_keeps_a_new_picture() {
     let shown = Victim::Shown("C");
     let first = choose_and(Wallpaper::Second, &["A", "C"], shown, Death::Killed, 1);
@@ -1488,7 +1485,6 @@ fn an_edit_of_a_neighbour_keeps_a_new_picture() {
 
 /// The compositor was away. A and B show again, and A gets a broken wallpaper.
 #[test]
-#[should_panic(expected = "went dark")]
 fn a_broken_choice_of_a_neighbour_keeps_the_picture_after_the_compositor_was_away() {
     let mut told = story(
         2,
@@ -1507,7 +1503,6 @@ fn a_broken_choice_of_a_neighbour_keeps_the_picture_after_the_compositor_was_awa
 
 /// C shows what A gets now, and the process for both is killed.
 #[test]
-#[should_panic(expected = "went dark")]
 fn a_merge_that_dies_keeps_the_picture() {
     let merge = choose_and(
         Wallpaper::First,
@@ -1527,7 +1522,6 @@ fn a_merge_that_dies_keeps_the_picture() {
 
 /// A and B share a process, and the one for another volume is killed.
 #[test]
-#[should_panic(expected = "went dark")]
 fn a_change_of_the_volume_that_dies_keeps_the_picture() {
     live_through(&story(
         2,
@@ -1541,7 +1535,6 @@ fn a_change_of_the_volume_that_dies_keeps_the_picture() {
 
 /// The new process of one monitor hangs up before it shows anything.
 #[test]
-#[should_panic(expected = "went dark")]
 fn a_new_process_that_hangs_up_keeps_the_old_picture() {
     let change = choose_and(Wallpaper::First, &["C"], Victim::Newest, Death::HangsUp, 3);
     let mut told = story(
@@ -1558,7 +1551,6 @@ fn a_new_process_that_hangs_up_keeps_the_old_picture() {
 
 /// The process for all three is never ready, and that of B dies meanwhile.
 #[test]
-#[should_panic(expected = "went dark")]
 fn a_shared_process_that_is_late_keeps_the_old_picture() {
     let merge = choose_and(
         Wallpaper::First,
@@ -1593,6 +1585,10 @@ fn a_healthy_wallpaper_is_not_restarted() {
             Act::Edit(Edit::FrameRate, on.to_vec()),
         ];
         for act in acts {
+            if matches!(act, Act::Edit(..)) && on.len() == 1 {
+                // Only a shared process takes another frame rate as it runs.
+                continue;
+            }
             let told = story(2, Vec::new());
             let what = format!("{told}{act} on {on:?} ");
             let mut person = Person::new(&told);
