@@ -338,6 +338,7 @@ fn selected_candidate_outputs(candidate: &GroupWorker, touched: &BTreeSet<String
 
 /// Why a live candidate retires without a rejection.
 const SUPERSEDED: &str = "superseded by a newer command";
+const REPLACEMENT_FAILED: &str = "the process with the changed files or the sound did not show";
 pub(super) const STOPPED: &str = "stopped";
 const RESOURCE_FALLBACK: &str = "retried break-before-make after a resource failure";
 
@@ -645,6 +646,13 @@ enum GroupPlan<'next> {
     Relaunch,
     /// The group is no longer wanted: every member detaches.
     Retire,
+}
+
+/// What a running group that goes on has to do.
+struct LiveUpdates<'next> {
+    detach: Vec<usize>,
+    live: Vec<(String, wlr_content::PropertyValue)>,
+    updates: Vec<(Ticket, &'next Assignment)>,
 }
 
 impl Server {
@@ -1241,6 +1249,19 @@ impl Server {
     /// the armed fallback rolls back.
     pub(crate) fn group_candidate_resource_failure(&mut self, id: &str) -> Result<()> {
         let names = self.desired_outputs_of(id);
+        if names.iter().all(|name| self.replaces_its_own_picture(name)) {
+            // The new process was only to read changed files or to bring the
+            // sound back: the picture is not taken off for that.
+            let result = self
+                .retire_group_candidate(id, REPLACEMENT_FAILED)
+                .map(drop);
+            for name in &names {
+                self.keep_what_shows(name);
+            }
+            let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
+            self.fail_outputs(&names, failed, REPLACEMENT_FAILED);
+            return result;
+        }
         if names
             .iter()
             .all(|name| self.output_shows_its_wallpaper(name))
@@ -1608,6 +1629,96 @@ impl Server {
         failures
     }
 
+    /// Running group `id` goes on: the members that `updates` name leave, the
+    /// others take the edits live. `true`: what the Store has as shown changed.
+    fn keep_group(
+        &mut self,
+        id: &str,
+        next: &Desired,
+        updates: LiveUpdates<'_>,
+        revisions: &mut BTreeMap<String, u64>,
+        affected: &BTreeSet<String>,
+        failures: &mut ExecutionFailures<'_>,
+    ) -> bool {
+        let mut confirmed_changed = false;
+        let mut applied = true;
+        for index in updates.detach {
+            let step = self.detach_member(id, index);
+            applied &= step.is_ok();
+            let output = &self.groups[id].members[index].expected.address.output;
+            failures.record([output], step);
+        }
+        for (name, value) in super::properties::in_revision_order(updates.live, revisions) {
+            let sent = self.send_group_property(id, &name, value, false, revisions);
+            if sent.is_ok() {
+                confirmed_changed |= self.record_group_property(id, next, &name);
+            }
+            applied &= sent.is_ok();
+            failures.record(affected, sent);
+        }
+        if applied {
+            let group = self
+                .groups
+                .get_mut(id)
+                .expect("a kept group only detaches members and takes commands");
+            for (ticket, target) in updates.updates {
+                // A member that has yet to show persists this ticket at its first frame.
+                self.state.update_pending_assignment(ticket, target);
+                group
+                    .terminal
+                    .effective_assignments
+                    .insert(target.output.clone(), target.clone());
+            }
+        }
+        confirmed_changed
+    }
+
+    /// The Shared processes that show take the edits that came while they were
+    /// taking over: a candidate has no commands, and the edit was accepted.
+    fn follow_live_edits(&mut self) {
+        let next = self.desired_edit();
+        let lagging: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(id, group)| {
+                next.group(id).is_some()
+                    && !group_retiring(group)
+                    && group.worker.stage == Stage::Active
+                    && group.shown_members().any(|(name, shown)| {
+                        next.assignments
+                            .get(name)
+                            .is_some_and(|wanted| wanted != shown)
+                    })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in lagging {
+            let plan = self.plan_group(&self.groups[&id], &next, &self.enabled);
+            let Ok(GroupPlan::Keep { live, updates, .. }) = plan else {
+                continue;
+            };
+            let updates = LiveUpdates {
+                detach: Vec::new(),
+                live,
+                updates,
+            };
+            let affected = updates.updates.iter();
+            let affected = affected.map(|(_, target)| target.output.clone()).collect();
+            let mut failures = OutputFailures::default();
+            self.store_owed |= self.keep_group(
+                &id,
+                &next,
+                updates,
+                &mut BTreeMap::new(),
+                &affected,
+                &mut ExecutionFailures::Outputs(&mut failures),
+            );
+            for (name, error) in failures.failures {
+                eprintln!("manager output {name}: taking an accepted edit: {error}");
+            }
+        }
+    }
+
     fn reconcile_steps(
         &mut self,
         previous: &Desired,
@@ -1668,34 +1779,14 @@ impl Server {
                     live,
                     updates,
                 } => {
-                    let mut applied = true;
-                    for index in detach {
-                        let step = self.detach_member(&id, index);
-                        applied &= step.is_ok();
-                        let output = &self.groups[&id].members[index].expected.address.output;
-                        failures.record([output], step);
-                    }
-                    for (name, value) in super::properties::in_revision_order(live, revisions) {
-                        let sent = self.send_group_property(&id, &name, value, false, revisions);
-                        if sent.is_ok() {
-                            confirmed_changed |= self.record_group_property(&id, &next, &name);
-                        }
-                        applied &= sent.is_ok();
-                        failures.record(affected(), sent);
-                    }
-                    if applied {
-                        let group = self.groups.get_mut(&id).expect(
-                            "Keep only detaches members and sends commands to the existing group",
-                        );
-                        for (ticket, target) in updates {
-                            // A member that has yet to show persists this ticket at its first frame.
-                            self.state.update_pending_assignment(ticket, target);
-                            group
-                                .terminal
-                                .effective_assignments
-                                .insert(target.output.clone(), target.clone());
-                        }
-                    }
+                    let affected = affected().cloned().collect();
+                    let updates = LiveUpdates {
+                        detach,
+                        live,
+                        updates,
+                    };
+                    confirmed_changed |=
+                        self.keep_group(&id, &next, updates, revisions, &affected, failures);
                 }
                 // A removal starts nothing: who stays keeps the picture.
                 GroupPlan::Relaunch
@@ -1927,6 +2018,7 @@ impl Server {
         if around != self.planned_around {
             self.replan();
         }
+        self.follow_live_edits();
         for launch in self.launches() {
             let launched = match &launch {
                 Launch::Group(id) => self.launch_group(id),

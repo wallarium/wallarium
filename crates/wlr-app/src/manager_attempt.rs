@@ -23,6 +23,7 @@ use super::group_runtime::output_owners::Owner;
 use super::rejection::Subject;
 use super::topology::RefusalKey;
 use super::topology_refusals::{FilesVersion, refusal_key};
+use super::wallpapers::Generation;
 use super::{Server, Stage};
 use crate::config::Assignment;
 use crate::restart_policy::{
@@ -966,43 +967,45 @@ impl Server {
         }
     }
 
-    /// Another process of the wallpaper that `name` still shows came to nothing:
-    /// it was started for a command, to read changed files or to bring the sound
-    /// back. The picture stays, and nothing more is asked of its process.
-    /// `false`: no such process shows.
+    /// The process that shows the wanted wallpaper of `name` and is to be replaced
+    /// for a command: to read changed files, or to bring the sound back.
+    fn outdated_process(&self, name: &str) -> Option<Generation> {
+        let wanted = self.desired.get(name)?;
+        let (generation, worker) = match self.owners(name).showing? {
+            Owner::Independent { ticket, .. } => {
+                let shown = self.state.outputs.get(name)?.confirmed.as_ref();
+                let worker = self.active.get(name)?;
+                (shown == Some(wanted) && worker.ticket == ticket)
+                    .then(|| (Generation::Active(name.to_owned()), worker))?
+            }
+            Owner::Member { id, .. } => {
+                let group = self.groups.get(id)?;
+                group
+                    .shown_members()
+                    .any(|(output, shown)| output == name && shown == wanted)
+                    .then(|| (Generation::Group(id.to_owned()), &group.worker))?
+            }
+        };
+        let asked =
+            worker.files_changed || (worker.sound_rebuild && worker.wallpaper_sound_disabled());
+        asked.then_some(generation)
+    }
+
+    pub(super) fn replaces_its_own_picture(&self, name: &str) -> bool {
+        self.outdated_process(name).is_some()
+    }
+
+    /// Another process of the wallpaper that `name` still shows came to nothing.
+    /// The picture stays, and nothing more is asked of its process. `false`: no
+    /// such process shows.
     pub(super) fn keep_what_shows(&mut self, name: &str) -> bool {
-        let Some(wanted) = self.desired.get(name) else {
+        let Some(generation) = self.outdated_process(name) else {
             return false;
         };
-        let worker = match self.owners(name).showing {
-            Some(Owner::Independent { ticket, .. }) => {
-                let confirmed = self.state.outputs.get(name);
-                let shows = confirmed.and_then(|output| output.confirmed.as_ref()) == Some(wanted);
-                self.active
-                    .get_mut(name)
-                    .filter(|worker| shows && worker.ticket == ticket)
-            }
-            Some(Owner::Member { id, .. }) => {
-                let id = id.to_owned();
-                let shows = self.groups.get(&id).is_some_and(|group| {
-                    group
-                        .shown_members()
-                        .any(|(output, shown)| output == name && shown == wanted)
-                });
-                self.groups
-                    .get_mut(&id)
-                    .filter(|_| shows)
-                    .map(|group| &mut group.worker)
-            }
-            None => None,
-        };
-        let Some(worker) = worker.filter(|worker| {
-            worker.files_changed || (worker.sound_rebuild && worker.wallpaper_sound_disabled())
-        }) else {
-            return false;
-        };
-        worker.files_changed = false;
-        worker.sound_rebuild = false;
+        if let Some(worker) = self.live_sound_worker_mut(&generation) {
+            worker.files_changed = false;
+            worker.sound_rebuild = false;
+        }
         true
     }
 

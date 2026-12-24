@@ -29,7 +29,7 @@ use crate::config::{
 const LIVE_SOUND_SEND: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One running generation, by where the manager keeps it.
-enum Generation {
+pub(super) enum Generation {
     Active(String),
     Candidate(String),
     Group(String),
@@ -774,7 +774,7 @@ impl Server {
         }
     }
 
-    fn live_sound_worker_mut(&mut self, generation: &Generation) -> Option<&mut Worker> {
+    pub(super) fn live_sound_worker_mut(&mut self, generation: &Generation) -> Option<&mut Worker> {
         match generation {
             Generation::Active(name) => self.active.get_mut(name),
             Generation::Candidate(name) => self.candidates.get_mut(name),
