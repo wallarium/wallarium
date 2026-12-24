@@ -176,7 +176,7 @@ arm64 Mach-O → копия во временный каталог, `codesign --
 | Отчёты о падениях | `~/Library/Logs/DiagnosticReports/<процесс>-*.ips` |
 | install.json | `~/.local/share/wallarium/install.json` |
 | Сохранённые назначения (`--intent-dir`) | `~/Library/Application Support/wallarium/manager/` |
-| Настройки окна выбора | `~/Library/Application Support/wallarium/gui.json` |
+| Настройки человека | `~/Library/Application Support/wallarium/config.toml` |
 | Кэш окна выбора | `~/Library/Caches/wallarium/gui/` |
 
 Логи не ротируются, кроме сдвига в `.1` при каждой установке. `uninstall.sh` без `--purge`

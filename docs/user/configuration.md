@@ -215,9 +215,9 @@ changes, with a message naming the field. `wallarium manager --help` describes e
 
 | Path | Contents |
 |---|---|
-| `~/.config/wallarium/gui.json` | Picker settings: language, theme, library folders, assets folder |
+| `~/.config/wallarium/config.toml` | Your settings: a text file you can edit and copy to another computer |
 | `~/.cache/wallarium/` | Catalog index, thumbnails, compatibility results, and the scene cache (`scene-cache/`: compiled shaders, GPU pipelines and decoded images, at most 640 MiB, 512 MiB of it images). You can delete `scene-cache/` at any time: the next show of a wallpaper fills it again |
-| `~/.local/state/wallarium/` | Saved assignments, wallpaper and manager settings, enabled monitors, and the monitor registry (survive logout and reboot) |
+| `~/.local/state/wallarium/` | The picker's sorting and filters (`window.json`). Saved assignments, wallpaper and manager settings, enabled monitors, and the monitor registry (survive logout and reboot) |
 | `$XDG_RUNTIME_DIR/wallarium/store/` | Linux runtime state, cleared when the runtime directory is removed after the last logout or at reboot |
 | `~/.local/share/wallarium/install.json` | Where the engine, its helpers and the CEF runtime are installed (`/usr/share/wallarium/install.json` for packages) |
 

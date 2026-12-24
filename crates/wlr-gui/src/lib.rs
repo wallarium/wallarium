@@ -52,6 +52,7 @@ pub mod rejected;
 pub mod safety;
 pub mod save_errors;
 pub mod service;
+pub mod settings_keeper;
 pub mod sound;
 pub mod system_scheme;
 pub mod thumbs;
@@ -59,6 +60,7 @@ pub mod toasts;
 pub mod tray;
 pub mod tray_host;
 pub mod wallpaper_audio;
+pub mod window_state;
 
 #[cfg(test)]
 pub(crate) mod test_support;

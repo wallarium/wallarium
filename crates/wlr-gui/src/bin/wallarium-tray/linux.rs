@@ -16,7 +16,6 @@ use ksni::{
 use wlr_gui::{
     activation,
     link::{LinkEvent, ManagerLink, Offline},
-    prefs::Prefs,
     service::{self, Action, Outcome, Service, ServiceCapability, ServiceError, ServiceView},
     tray::{
         Action as TrayAction, Mood, Summary, Text,
@@ -304,9 +303,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
     }
 
     // The language the picker saved; the tray reads it once, at start.
-    let prefs = wlr_gui::prefs::file()
-        .map(|path| Prefs::load(&path))
-        .unwrap_or_default();
+    let prefs = wlr_gui::settings_keeper::read_prefs();
     wlr_gui::i18n::set_language(prefs.language.resolve());
 
     if let Some(limit) = wait {

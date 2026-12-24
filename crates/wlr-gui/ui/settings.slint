@@ -115,6 +115,8 @@ export component SettingsPage inherits Rectangle {
     property <bool> power-editable: root.online && Backend.global-power-known;
     property <bool> automatic-rules-editable: root.power-editable && Backend.desktop-policy == 1;
     property <bool> show-caps: false;
+    // What the application itself keeps in the settings file.
+    property <bool> file-editable: Backend.settings-trouble == 0;
     ScrollView {
         HorizontalLayout {
             alignment: center;
@@ -139,6 +141,16 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
 
+                if !root.file-editable: Callout {
+                    tone: Backend.settings-trouble == 1 ? 0 : 2;
+                    title: Backend.settings-trouble == 1 ? @tr("The settings file is read-only")
+                        : Backend.settings-trouble == 2 ? @tr("There is a mistake in the settings file")
+                        : @tr("The settings file cannot be read");
+                    text: Backend.settings-trouble == 1 ? @tr("Language, appearance and library are changed in the file itself: {}", Backend.settings-file)
+                        : Backend.settings-trouble == 2 ? @tr("Line {} of {}. Until it is corrected, language, appearance and library cannot be changed here. “wallarium config check” explains every mistake.", Backend.settings-mistake-line, Backend.settings-file)
+                        : Backend.settings-file + ": " + Backend.settings-unreadable;
+                }
+
                 Card {
                     // Both names, so the switch is found in a language one cannot read.
                     title: @tr("Language / Язык");
@@ -152,6 +164,7 @@ export component SettingsPage inherits Rectangle {
                             accessible-label: @tr("Interface language");
                             // Language names stay in their own language.
                             options: [@tr("System"), "English", "Русский"];
+                            enabled: root.file-editable;
                             current <=> Backend.language-choice;
                             changed(i) => { Backend.language-chosen(i); }
                         }
@@ -161,7 +174,7 @@ export component SettingsPage inherits Rectangle {
                 Card {
                     title: @tr("Appearance");
                     icon: @image-url("icons/sparkle.svg");
-                    AppearanceSection { }
+                    AppearanceSection { editable: root.file-editable; }
                 }
 
                 Card {
@@ -207,6 +220,7 @@ export component SettingsPage inherits Rectangle {
                             if source.kind != 2: Toggle {
                                 y: (parent.height - self.height) / 2;
                                 label: Labels.source(source.kind);
+                                enabled: root.file-editable;
                                 checked: source.enabled;
                                 toggled(v) => { Onboarding.toggle-source(source.path, v); }
                             }
@@ -214,6 +228,8 @@ export component SettingsPage inherits Rectangle {
                                 y: (parent.height - self.height) / 2;
                                 icon: @image-url("icons/trash.svg");
                                 label: @tr("Remove folder");
+                                enabled: root.file-editable;
+                                opacity: root.file-editable ? 1 : 0.5;
                                 clicked => { Backend.remove-folder(source.path); }
                             }
                         }
@@ -228,6 +244,7 @@ export component SettingsPage inherits Rectangle {
                         TextField {
                             horizontal-stretch: 1;
                             placeholder: @tr("/path/to/wallpaper folder or project");
+                            enabled: root.file-editable;
                             text <=> Backend.new-folder;
                             accepted => { Backend.add-folder(); }
                         }
@@ -235,7 +252,7 @@ export component SettingsPage inherits Rectangle {
                             text: @tr("Add");
                             has-icon: true;
                             icon: @image-url("icons/plus.svg");
-                            enabled: Backend.new-folder != "";
+                            enabled: root.file-editable && Backend.new-folder != "";
                             clicked => { Backend.add-folder(); }
                         }
                     }
@@ -284,6 +301,7 @@ export component SettingsPage inherits Rectangle {
                         Toggle {
                             y: (parent.height - self.height) / 2;
                             label: @tr("Check all wallpapers in advance");
+                            enabled: root.file-editable;
                             checked: Backend.prefetch-verdicts;
                             toggled(v) => {
                                 Backend.prefetch-verdicts = v;

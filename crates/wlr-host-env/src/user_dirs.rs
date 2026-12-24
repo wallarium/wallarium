@@ -8,6 +8,7 @@
 //! |--------|-----------------------------------------|----------------------------------|------------------|
 //! | cache  | `$XDG_CACHE_HOME`, else `~/.cache`      | `~/Library/Caches`               | `%LOCALAPPDATA%` |
 //! | config | `$XDG_CONFIG_HOME`, else `~/.config`    | `~/Library/Application Support`  | `%APPDATA%`      |
+//! | state  | `$XDG_STATE_HOME`, else `~/.local/state` | `~/Library/Application Support` | `%LOCALAPPDATA%` |
 //!
 //! The installation file `install.json` (under the data directory) is found by
 //! [`crate::InstallCandidates`], not here.
@@ -52,6 +53,8 @@ pub enum Kind {
     Cache,
     /// Settings the user may edit or back up.
     Config,
+    /// What a program remembers on this machine; not worth a backup.
+    State,
 }
 
 /// `<base>/wallarium` of `kind` on the running system, with environment
@@ -73,9 +76,12 @@ pub fn base_dir(os: Os, kind: Kind, var: &dyn Fn(&str) -> Option<OsString>) -> O
         (Os::Xdg, Kind::Config) => absolute("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| under_home(".config")),
+        (Os::Xdg, Kind::State) => absolute("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| under_home(".local/state")),
         (Os::MacOs, Kind::Cache) => under_home("Library/Caches"),
-        (Os::MacOs, Kind::Config) => under_home("Library/Application Support"),
-        (Os::Windows, Kind::Cache) => absolute("LOCALAPPDATA").map(PathBuf::from),
+        (Os::MacOs, Kind::Config | Kind::State) => under_home("Library/Application Support"),
+        (Os::Windows, Kind::Cache | Kind::State) => absolute("LOCALAPPDATA").map(PathBuf::from),
         (Os::Windows, Kind::Config) => absolute("APPDATA").map(PathBuf::from),
     }
 }

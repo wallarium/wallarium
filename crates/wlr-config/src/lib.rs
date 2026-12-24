@@ -19,6 +19,10 @@ mod choice;
 mod edit;
 #[cfg(unix)]
 mod file;
+#[cfg(not(unix))]
+#[path = "file_unsupported.rs"]
+mod file;
+mod file_error;
 mod machine;
 mod monitor;
 mod names;
@@ -32,8 +36,8 @@ mod value;
 
 pub use choice::{Choice, Chosen};
 pub use edit::{Change, edit};
-#[cfg(unix)]
-pub use file::{ReadError, SettingsFile, UpdateError};
+pub use file::SettingsFile;
+pub use file_error::{ReadError, UpdateError};
 pub use machine::{Absent, Base, Library, Machine, Project};
 pub use monitor::{Effective, EffectiveMonitor, Monitor, Source, unmatched_hint};
 pub use names::{FolderName, MonitorName, OneMonitor, Shown, UserPath, WallpaperName};

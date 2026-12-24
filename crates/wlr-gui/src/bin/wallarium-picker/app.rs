@@ -40,13 +40,15 @@ use wlr_gui::{
     model::{self, OutputView},
     multi_edit::{Action, ForgetConfirm},
     onboarding,
-    prefs::{self, Prefs},
+    prefs::Prefs,
     problem,
     prop_reset::{self, Reset},
     properties::{self, Property, PropertyKind},
     rejected,
     save_errors::{SaveErrors, UserFile},
-    toasts, tr,
+    settings_keeper::{self, Keeper, News, Seen, Trouble},
+    toasts,
+    window_state::{self, WindowState},
 };
 use wlr_host_env::steam::{Source, SourceKind, SteamLibraries};
 
@@ -875,12 +877,21 @@ pub struct App {
     query_timer: Timer,
     toast_timers: Vec<(i32, Timer)>,
     prefs: Prefs,
-    prefs_path: Option<PathBuf>,
+    /// What the file said last; `prefs` differ from it until they are written.
+    settings_seen: Prefs,
+    settings_path: Option<PathBuf>,
+    settings_trouble: Option<Trouble>,
+    /// Writes and watches the settings file.
+    keeper: Option<Keeper>,
+    /// The latest [`Keeper::change`]: older news of the file are out of date.
+    settings_calls: u64,
+    state: WindowState,
+    state_path: Option<PathBuf>,
     /// Home directory, shown as `~` in paths.
     home: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     verdicts_path: Option<PathBuf>,
-    /// Failed writes of `gui.json` and the verdicts (decision `gui/write-errors-reported`).
+    /// Failed writes of the settings and the verdicts (decision `gui/write-errors-reported`).
     save_errors: SaveErrors,
     pending_select: Option<String>,
     all_monitors: bool,
@@ -983,24 +994,21 @@ impl App {
     /// Creates the controller, wires callbacks and starts background work.
     pub fn install(window: &AppWindow, options: Options) -> anyhow::Result<()> {
         let cache_dir = wlr_gui::paths::cache_dir();
-        let mut prefs_path = prefs::file();
-        // An absent or archived file allows fresh preferences. If reading or
-        // archiving fails, use defaults and leave the file in place.
-        let (prefs, prefs_problem) = match prefs_path.as_deref().map(Prefs::read) {
-            Some(Ok(Some(prefs))) => (prefs, None),
-            None | Some(Ok(None)) => (Prefs::default(), None),
-            Some(Err(error)) => {
-                let shown = prefs_path.take().map(|p| p.display().to_string());
-                eprintln!(
-                    "wallarium-picker: {}: {error}; using defaults",
-                    shown.as_deref().unwrap_or("gui.json")
-                );
-                (
-                    Prefs::default(),
-                    Some(format!("{}: {error}", shown.unwrap_or_default())),
-                )
-            }
-        };
+        let settings_path = settings_keeper::file();
+        let seen = settings_path.as_deref().map(Seen::now);
+        let home = wlr_gui::paths::home();
+        let prefs = seen
+            .as_ref()
+            .and_then(|seen| seen.settings.as_ref())
+            .map(|settings| Prefs::of(settings, home.as_deref()))
+            .unwrap_or_default();
+        let state_path = window_state::file();
+        let mut state = state_path
+            .as_deref()
+            .map(WindowState::load)
+            .unwrap_or_default();
+        // Somebody has brought their settings along: there is nothing to set up.
+        state.setup_done |= seen.as_ref().is_some_and(|seen| seen.exists);
         let mut verdicts_path = cache_dir.as_ref().map(|dir| dir.join("verdicts-v1.json"));
         let verdicts = match verdicts_path.as_deref().map(VerdictCache::load).transpose() {
             Ok(cache) => cache.unwrap_or_default(),
@@ -1038,17 +1046,17 @@ impl App {
         } else {
             (launch.select, None)
         };
-        backend.set_sort(match Sort::from(prefs.sort) {
+        backend.set_sort(match Sort::from(state.sort) {
             Sort::Title => 0,
             Sort::Recent => 1,
             Sort::Kind => 2,
         });
-        backend.set_rating_filter(match RatingFilter::from(prefs.rating) {
+        backend.set_rating_filter(match RatingFilter::from(state.rating) {
             RatingFilter::All => 0,
             RatingFilter::HideMature => 1,
             RatingFilter::EveryoneOnly => 2,
         });
-        backend.set_hide_unsupported(prefs.hide_unsupported);
+        backend.set_hide_unsupported(state.hide_unsupported);
         backend.set_prefetch_verdicts(prefs.prefetch_verdicts);
         backend.set_map_aspect(MAP_HEIGHT / MAP_WIDTH);
         // Before the first label is read: the bundled translations exist once
@@ -1067,8 +1075,14 @@ impl App {
             hover_timer: Timer::default(),
             query_timer: Timer::default(),
             toast_timers: Vec::new(),
+            settings_seen: prefs.clone(),
             prefs,
-            prefs_path,
+            settings_path,
+            settings_trouble: seen.and_then(|seen| seen.trouble),
+            keeper: None,
+            settings_calls: 0,
+            state,
+            state_path,
             home: wlr_gui::paths::home(),
             cache_dir: cache_dir.clone(),
             verdicts_path,
@@ -1172,14 +1186,7 @@ impl App {
         onboarding_ui::wire(window);
         a11y_ui::wire(window);
         app.borrow().apply_appearance();
-        if let Some(problem) = prefs_problem {
-            app.borrow_mut().toast(
-                2,
-                0,
-                tr!("Settings file not read: the defaults are used and changes are not saved"),
-                &problem,
-            );
-        }
+        app.borrow_mut().keep_settings();
         knobs_ui::wire(window);
         App::start_scan(&app.borrow());
         Ok(())
@@ -3777,10 +3784,105 @@ impl App {
         }
     }
 
+    /// Starts to watch the settings file.
+    fn keep_settings(&mut self) {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        match Keeper::start(path, |news| post(move |app| app.on_settings(news))) {
+            Ok(keeper) => self.keeper = Some(keeper),
+            Err(error) => {
+                let reason = error.to_string();
+                eprintln!("wallarium-picker: {}: {reason}", path.display());
+                self.settings_trouble = Some(Trouble::Unreadable(reason));
+            }
+        }
+        self.show_settings_trouble();
+    }
+
+    /// The person saved the file, or our own change is in it.
+    fn on_settings(&mut self, news: News) {
+        match news {
+            News::Seen { seen, changes } if changes >= self.settings_calls => {
+                self.settings_trouble = seen.trouble;
+                self.show_settings_trouble();
+                if let Some(settings) = &seen.settings {
+                    let prefs = Prefs::of(settings, self.home.as_deref());
+                    self.settings_seen = prefs.clone();
+                    self.take_prefs(prefs);
+                }
+            }
+            News::Seen { .. } => {}
+            News::Saved(result) => {
+                let path = self.settings_path.clone().unwrap_or_default();
+                let result =
+                    result.map_err(|error| std::io::Error::other(settings_keeper::refusal(&error)));
+                self.report_save(UserFile::Settings, &path, result);
+            }
+        }
+    }
+
+    /// Makes the settings of the file act: only what differs is done anew.
+    fn take_prefs(&mut self, prefs: Prefs) {
+        let before = std::mem::replace(&mut self.prefs, prefs);
+        let now = self.prefs.clone();
+        if before == now {
+            return;
+        }
+        if before.theme != now.theme || before.font_scale != now.font_scale {
+            self.apply_appearance();
+        }
+        if before.language != now.language {
+            self.backend(|b| b.set_language_choice(now.language.index()));
+            apply_language(now.language.resolve());
+            self.relocalize();
+        }
+        if before.assets_dir != now.assets_dir {
+            self.assets_changed();
+        }
+        if before.library_folders != now.library_folders
+            || before.disabled_sources != now.disabled_sources
+        {
+            self.refresh_sources();
+            self.start_scan();
+        }
+        if before.prefetch_verdicts != now.prefetch_verdicts {
+            self.backend(|b| b.set_prefetch_verdicts(now.prefetch_verdicts));
+            self.prefetch_switched();
+        }
+    }
+
+    fn show_settings_trouble(&self) {
+        let (code, line, reason) = match &self.settings_trouble {
+            None => (0, 0, ""),
+            Some(Trouble::ReadOnly) => (1, 0, ""),
+            Some(Trouble::Mistake(line)) => (2, i32::try_from(*line).unwrap_or(i32::MAX), ""),
+            Some(Trouble::Unreadable(reason)) => (3, 0, reason.as_str()),
+        };
+        let path = self.settings_path.as_deref();
+        let path = path.map(|path| wlr_gui::paths::shown(path, self.home.as_deref()));
+        self.backend(|b| {
+            b.set_settings_file(path.unwrap_or_default().into());
+            b.set_settings_trouble(code);
+            b.set_settings_mistake_line(line);
+            b.set_settings_unreadable(reason.into());
+        });
+    }
+
+    /// Writes what was changed here into the settings file.
     fn save_prefs(&mut self) {
-        if let Some(path) = self.prefs_path.clone() {
-            let result = self.prefs.save(&path);
-            self.report_save(UserFile::Prefs, &path, result);
+        let home = self.home.as_deref();
+        let changes = self.prefs.changes_since(&self.settings_seen, home);
+        if let Some(keeper) = &self.keeper {
+            self.settings_calls = keeper.change(changes);
+        }
+    }
+
+    fn save_state(&self) {
+        if let Some(path) = &self.state_path
+            && let Err(error) = self.state.save(path)
+        {
+            eprintln!("wallarium-picker: {}: {error}", path.display());
         }
     }
 
@@ -3793,7 +3895,7 @@ impl App {
         eprintln!("wallarium-picker: {failure}");
         if failure.notify {
             let code = match file {
-                UserFile::Prefs => TOAST_PREFS_NOT_SAVED,
+                UserFile::Settings => TOAST_PREFS_NOT_SAVED,
                 UserFile::Verdicts => TOAST_VERDICTS_NOT_SAVED,
             };
             self.toast(2, code, "", &failure.reason);
@@ -3802,10 +3904,10 @@ impl App {
 
     pub fn filters_changed(&mut self) {
         let query = self.query();
-        self.prefs.sort = query.sort.into();
-        self.prefs.rating = query.rating.into();
-        self.prefs.hide_unsupported = query.support == SupportFilter::HideUnsupported;
-        self.save_prefs();
+        self.state.sort = query.sort.into();
+        self.state.rating = query.rating.into();
+        self.state.hide_unsupported = query.support == SupportFilter::HideUnsupported;
+        self.save_state();
         self.refilter();
         self.queue_thumbnails();
     }
@@ -3843,6 +3945,10 @@ impl App {
     pub fn prefetch_changed(&mut self) {
         self.prefs.prefetch_verdicts = self.backend(|b| b.get_prefetch_verdicts()).unwrap_or(true);
         self.save_prefs();
+        self.prefetch_switched();
+    }
+
+    fn prefetch_switched(&mut self) {
         if self.prefs.prefetch_verdicts {
             self.start_prefetch();
         } else {
@@ -4261,6 +4367,8 @@ impl App {
     /// Saves caches before the window closes.
     pub fn shutdown(&mut self) {
         drop(self.frame_stats.take());
+        // Writes the last change.
+        self.keeper = None;
         if self.verdicts_dirty > 0 {
             self.save_verdicts();
         }

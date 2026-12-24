@@ -138,7 +138,7 @@ impl App {
             .iter()
             .filter(|s| s.path.exists())
             .count();
-        if onboarding::should_open(self.prefs.setup_done, sources) {
+        if onboarding::should_open(self.state.setup_done, sources) {
             self.open_wizard(Step::Library);
         }
     }
@@ -190,7 +190,7 @@ impl App {
         }
     }
 
-    /// Finished or skipped: the mark goes to `gui.json`, the wizard closes.
+    /// Finished or skipped: the mark goes to `window.json`, the wizard closes.
     pub(super) fn wizard_close(&mut self, _how: Transition) {
         self.wizard = None;
         if let Some(batch) = self.wizard_apply.take() {
@@ -198,9 +198,9 @@ impl App {
         }
         self.wizard_picks.clear();
         self.wizard_demo_pick = false;
-        if !self.prefs.setup_done {
-            self.prefs.setup_done = true;
-            self.save_prefs();
+        if !self.state.setup_done {
+            self.state.setup_done = true;
+            self.save_state();
         }
         self.onboarding(|o| {
             o.set_open(false);
@@ -381,7 +381,7 @@ impl App {
             .onboarding(|o| o.get_assets_input().to_string())
             .unwrap_or_default();
         let typed = PathBuf::from(expand_home(text.trim()));
-        match steam::assets_from_input(&typed).filter(|dir| dir.is_absolute()) {
+        match steam::assets_from_input(&typed).filter(|dir| wlr_gui::prefs::fits_file(dir)) {
             Some(dir) => {
                 self.prefs.assets_dir = Some(dir);
                 self.save_prefs();
@@ -408,7 +408,7 @@ impl App {
 
     /// The assets folder changed: shown everywhere; `inspect` verdicts were
     /// made with the old one, so the selected wallpaper is asked again.
-    fn assets_changed(&mut self) {
+    pub(super) fn assets_changed(&mut self) {
         self.refresh_library_state();
         self.inspected.clear();
         self.inspect_selected();

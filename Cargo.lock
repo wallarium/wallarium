@@ -5958,6 +5958,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "windows-sys 0.61.2",
+ "wlr-config",
  "wlr-control",
  "wlr-host-env",
  "wlr-platform",

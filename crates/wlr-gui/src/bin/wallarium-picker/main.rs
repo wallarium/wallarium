@@ -30,8 +30,7 @@ use wlr_gui::{
     catalog::library,
     headless::{self, Monitors},
     instance::{self, AcquireError, Instance, Launch},
-    paths,
-    prefs::{self, Prefs},
+    paths, settings_keeper,
 };
 
 slint::include_modules!();
@@ -73,7 +72,7 @@ fn run_command(
     socket: Option<PathBuf>,
     monitors: &Monitors,
 ) -> anyhow::Result<()> {
-    let prefs = prefs::file().map_or_else(Prefs::default, |path| Prefs::load(&path));
+    let prefs = settings_keeper::read_prefs();
     let library = library::read(
         &prefs,
         paths::home().as_deref(),

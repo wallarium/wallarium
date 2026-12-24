@@ -6,8 +6,6 @@
 //! contrast of every pair the interface draws, so a token change that makes
 //! text unreadable fails the build's tests, not a user's eyes.
 
-use serde::{Deserialize, Serialize};
-
 /// Light or dark: what the window is drawn in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
@@ -24,9 +22,8 @@ impl Scheme {
     }
 }
 
-/// The theme the user chose in the settings (`gui.json` key `theme`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// The theme the user chose in the settings (`config.toml` key `theme`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ThemeChoice {
     /// Always light.
     Light,
@@ -69,10 +66,9 @@ impl ThemeChoice {
     }
 }
 
-/// Font scale of the picker in percent (`gui.json` key `font_scale`): every
+/// Font scale of the picker in percent (`config.toml` key `text_size`): every
 /// font-size token of `ui/theme.slint` is multiplied by it (decision `gui/font-scale-steps`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FontScale(u16);
 
 impl FontScale {
@@ -128,23 +124,6 @@ impl FontScale {
 impl Default for FontScale {
     fn default() -> Self {
         Self::NORMAL
-    }
-}
-
-impl<'de> Deserialize<'de> for FontScale {
-    /// Any number snaps to the nearest step; anything else is 100 %, so a bad
-    /// value never rejects the rest of `gui.json`.
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Number(f64),
-            Other(serde::de::IgnoredAny),
-        }
-        Ok(match Raw::deserialize(deserializer)? {
-            Raw::Number(percent) => Self::nearest(percent),
-            Raw::Other(_) => Self::NORMAL,
-        })
     }
 }
 
@@ -428,20 +407,6 @@ mod tests {
         }
         assert_eq!(FontScale::from_index(5), None);
         assert_eq!(FontScale::from_index(-1), None);
-        for (json, percent) in [
-            ("120", 120),
-            ("126.0", 130),
-            ("\"big\"", 100),
-            ("null", 100),
-            ("[1]", 100),
-        ] {
-            let scale: FontScale = serde_json::from_str(json).expect(json);
-            assert_eq!(scale.percent(), percent, "{json}");
-        }
-        assert_eq!(
-            serde_json::to_string(&FontScale::nearest(110.0)).expect("json"),
-            "110"
-        );
     }
 
     #[test]
@@ -461,22 +426,11 @@ mod tests {
     }
 
     #[test]
-    fn theme_choice_round_trips_and_rejects_unknown_values() {
-        for (choice, text) in [
-            (ThemeChoice::System, "\"system\""),
-            (ThemeChoice::Light, "\"light\""),
-            (ThemeChoice::Dark, "\"dark\""),
-        ] {
-            assert_eq!(serde_json::to_string(&choice).expect("serialize"), text);
-            assert_eq!(
-                serde_json::from_str::<ThemeChoice>(text).expect("parse"),
-                choice
-            );
+    fn the_theme_switch_has_a_position_for_every_choice() {
+        for choice in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
+            assert_eq!(ThemeChoice::from_index(choice.index()), Some(choice));
         }
-        assert!(
-            serde_json::from_str::<ThemeChoice>("\"sepia\"").is_err(),
-            "an unknown theme must fail to deserialize"
-        );
+        assert_eq!(ThemeChoice::from_index(3), None);
     }
 
     // --- WCAG contrast of the theme tokens -------------------------------

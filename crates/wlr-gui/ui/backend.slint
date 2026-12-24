@@ -161,7 +161,7 @@ export struct SourceRow {
     label: string,
     count: int,
     missing: bool,
-    // A Steam source can be switched off (gui.json `disabled_sources`); own folders are removed instead.
+    // A Steam source can be switched off (`skip_folders` of the settings file); own folders are removed instead.
     enabled: bool,
 }
 
@@ -362,6 +362,12 @@ export global Backend {
     in property <string> assets-dir;
     in-out property <string> new-folder;
     in-out property <bool> prefetch-verdicts: true;
+    // The person's settings file (settings_keeper::Trouble): 0 it can be changed,
+    // 1 read-only, 2 a mistake in `settings-mistake-line`, 3 unreadable.
+    in property <string> settings-file;
+    in property <int> settings-trouble: 0;
+    in property <int> settings-mistake-line;
+    in property <string> settings-unreadable;
     // Interface language: 0 system, 1 English, 2 Russian (i18n::LanguageChoice).
     in-out property <int> language-choice: 0;
 

@@ -27,12 +27,16 @@ use std::{
 };
 
 use rustix::{
-    fs::{AtFlags, FlockOperation, Mode, OFlags, Stat},
+    fs::{Access, AtFlags, FlockOperation, Mode, OFlags, Stat},
     io::Errno,
 };
 use wlr_control::path_watch::{CloseWatch, Waited, Waker};
 
-use crate::{Change, Problem, edit, read};
+use crate::{
+    Change, Problem, edit,
+    file_error::{ReadError, UpdateError},
+    read,
+};
 
 #[cfg(target_os = "linux")]
 mod lease;
@@ -46,54 +50,6 @@ use swap::Swapped;
 
 /// Largest file that is read, in bytes.
 const MAX_BYTES: u64 = read::MAX_BYTES;
-
-/// Why the text of the file cannot be had.
-#[derive(Debug, thiserror::Error)]
-pub enum ReadError {
-    /// There is no file, and nothing says there should be one.
-    #[error("there is no such file")]
-    Missing,
-    /// A symbolic link on the way leads nowhere: a disk that is not mounted, or
-    /// dotfiles that are not there yet.
-    #[error("a link on the way leads nowhere")]
-    BrokenLink,
-    /// A directory, a FIFO, a device.
-    #[error("not a regular file")]
-    NotAFile,
-    /// More than [`MAX_BYTES`](crate::MAX_BYTES).
-    #[error("larger than {MAX_BYTES} bytes")]
-    TooLarge,
-    /// The file belongs to another user who is not root.
-    #[error("the file belongs to another user")]
-    ForeignOwner,
-    /// Every user of the machine may write into it.
-    #[error("every user may write into the file")]
-    WritableByAll,
-    /// The wait for an editor was ended by the [`Waker`].
-    #[error("interrupted while an editor writes the file")]
-    Interrupted,
-    /// Everything else.
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
-
-/// Why nothing was written, or not what was asked for.
-#[derive(Debug, thiserror::Error)]
-pub enum UpdateError {
-    /// The text in the file has errors; the program does not write into it.
-    #[error("the settings file has errors")]
-    Invalid(Vec<Problem>),
-    /// The file is not for this program to change: a read-only file or file
-    /// system, another owner, a file mounted by itself.
-    #[error("the settings file is read-only")]
-    ReadOnly,
-    /// It could not be read first.
-    #[error(transparent)]
-    Read(#[from] ReadError),
-    /// It could not be written, for example on a full disk.
-    #[error("the settings file cannot be written: {0}")]
-    Io(io::Error),
-}
 
 /// The settings file at a path.
 #[derive(Debug, Clone)]
@@ -149,6 +105,20 @@ impl SettingsFile {
                 }
             }
         }
+    }
+
+    /// Whether the file is there and [`Self::update`] would refuse to change
+    /// it. Known before anybody tries, so that a window can say so.
+    pub fn is_read_only(&self) -> bool {
+        let Ok(place) = Place::find(&self.path) else {
+            return false;
+        };
+        let Ok(Some(file)) = place.open() else {
+            return false;
+        };
+        let flags = AtFlags::EACCESS;
+        rustix::fs::accessat(&place.directory, ".", Access::WRITE_OK, flags).is_err()
+            || !is_ours(&file).unwrap_or(true)
     }
 
     /// Makes `changes` in the file, keeping whatever the person saves
@@ -381,16 +351,10 @@ impl Place {
     /// Writes `text` into a new file beside, with the mode, group and access
     /// list of the file it is to replace.
     fn prepare(&self, text: &[u8], replaced: Option<&Current>) -> Result<Fresh, UpdateError> {
-        if let Some(old) = replaced {
-            let info = rustix::fs::fstat(&old.file)
-                .map_err(io::Error::from)
-                .map_err(UpdateError::Io)?;
-            // The owner's own mark counts too: a swap would go around it.
-            if info.st_uid != rustix::process::geteuid().as_raw()
-                || !Mode::from_raw_mode(info.st_mode).contains(Mode::WUSR)
-            {
-                return Err(UpdateError::ReadOnly);
-            }
+        if let Some(old) = replaced
+            && !is_ours(&old.file).map_err(UpdateError::Io)?
+        {
+            return Err(UpdateError::ReadOnly);
         }
         let name = self.fresh_name(text, replaced.map_or(&[], |old| &old.text));
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
@@ -686,6 +650,14 @@ fn stamp(file: &File) -> io::Result<(i64, i64, i64)> {
     use std::os::unix::fs::MetadataExt;
     let info = file.metadata()?;
     Ok((info.size().cast_signed(), info.mtime(), info.mtime_nsec()))
+}
+
+/// Whether the file is this user's to change. The owner's own mark counts too:
+/// a swap would go around it.
+fn is_ours(file: &File) -> io::Result<bool> {
+    let info = rustix::fs::fstat(file)?;
+    Ok(info.st_uid == rustix::process::geteuid().as_raw()
+        && Mode::from_raw_mode(info.st_mode).contains(Mode::WUSR))
 }
 
 /// Gives `fresh` the mode, group and access list of `old`.
