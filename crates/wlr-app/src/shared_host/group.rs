@@ -250,9 +250,10 @@ impl<'start> Group<'start> {
                 error.get_or_insert(failure);
             }
             if let Some(error) = &error {
-                if WorkerFailureCause::from_error(error).is_some() {
-                    // A connection loss ends the group. Report it once, on the
-                    // root's receipt, after all participants and the source retire.
+                if WorkerFailureCause::from_error(error).is_some() || self.adapter.lost() {
+                    // The loss of the connection or of the one device ends the
+                    // group. Report it once, on the root's receipt, after all
+                    // participants and the source retire.
                     for stop in &self.stops {
                         stop.stop();
                     }
@@ -773,6 +774,13 @@ pub(super) fn run(
         }
         Err(outputs_error(failures, group.several))
     });
+    // Whatever error came first, a lost device is the cause.
+    if result.is_err()
+        && group.adapter.lost()
+        && let Some(control) = &group.source_control
+    {
+        control.gpu_lost();
+    }
     if let Some(summary) = summary.filter(|_| !independent) {
         summary.emit(result.is_err());
     }

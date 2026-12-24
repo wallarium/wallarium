@@ -56,6 +56,11 @@ pub enum ProblemCode {
     ProcessExited,
     /// The display process stopped because its browser scope reached its memory limit.
     ResourceExhausted,
+    /// The graphics device was lost twice while this wallpaper showed, so it is
+    /// stopped until the user starts it. The first loss is `process-exited`:
+    /// the wallpaper starts once more. Not a verdict on the wallpaper: a reset
+    /// takes the device from every process that uses it.
+    GpuLost,
     /// The display process could not be started (helper missing or refused,
     /// process scope not created, spawn failed).
     LaunchFailed,
@@ -105,6 +110,7 @@ pub enum ProblemCode {
 closed_code_enum!(ProblemCode {
     ProcessExited => "process-exited",
     ResourceExhausted => "resource-exhausted",
+    GpuLost => "gpu-lost",
     LaunchFailed => "launch-failed",
     ActivationFailed => "activation-failed",
     ActivationTimeout => "activation-timeout",
@@ -124,9 +130,10 @@ closed_code_enum!(ProblemCode {
 
 impl ProblemCode {
     /// Every known code, in declaration order.
-    pub const KNOWN: [Self; 17] = [
+    pub const KNOWN: [Self; 18] = [
         Self::ProcessExited,
         Self::ResourceExhausted,
+        Self::GpuLost,
         Self::LaunchFailed,
         Self::ActivationFailed,
         Self::ActivationTimeout,

@@ -155,12 +155,14 @@ pub enum ErrorKey {
     /// A Web wallpaper without the browser package: the manager says only that the
     /// wallpaper failed, its `installation` status says why.
     BrowserPackageMissing,
+    /// `gpu-lost`.
+    GpuLost,
 }
 
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -220,6 +222,7 @@ impl ErrorKey {
         Self::ResourceExhausted,
         Self::DesktopUnsupported,
         Self::BrowserPackageMissing,
+        Self::GpuLost,
     ];
 
     /// The index the UI table is keyed by.
@@ -454,7 +457,7 @@ mod tests {
         let what = ui_indices("what");
         let todo = ui_indices("todo");
         assert_eq!(
-            ErrorKey::BrowserPackageMissing.index() + 1,
+            ErrorKey::GpuLost.index() + 1,
             ErrorKey::ALL.len() as i32,
             "ALL ends with the last variant"
         );

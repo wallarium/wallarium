@@ -1031,6 +1031,9 @@ impl Drop for WakeOnWireExit<'_> {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum WorkerFailureCause {
     CompositorLost,
+    /// The graphics device was lost: usually the driver reset it. It wins over a
+    /// lost compositor, which such a reset often takes down as well.
+    GpuLost,
 }
 
 impl WorkerFailureCause {
@@ -1137,6 +1140,8 @@ struct WorkerState {
     /// Why the control thread takes no more commands: the first one refused.
     refused_command: std::sync::OnceLock<String>,
     exhausted: std::sync::OnceLock<ResourceLimit>,
+    /// The process's graphics device was lost before the run ended.
+    gpu_lost: AtomicBool,
     /// The source's preparation was cut short: its failure is no verdict
     /// about the wallpaper.
     preparation_interrupted: AtomicBool,
@@ -1803,6 +1808,7 @@ impl WorkerControl {
             finished: AtomicBool::new(false),
             refused_command: std::sync::OnceLock::new(),
             exhausted: std::sync::OnceLock::new(),
+            gpu_lost: AtomicBool::new(false),
             preparation_interrupted: AtomicBool::new(false),
             owned_work_started: AtomicBool::new(false),
             containment: std::sync::OnceLock::new(),
@@ -2405,6 +2411,12 @@ impl WorkerControl {
         let _ = self.0.exhausted.set(limit);
     }
 
+    /// Names the graphics device's loss as the cause of the run's failure,
+    /// whichever error came out of it first.
+    pub(crate) fn gpu_lost(&self) {
+        self.0.gpu_lost.store(true, Ordering::Release);
+    }
+
     pub(crate) fn preparation_interrupted(&self) {
         self.0
             .preparation_interrupted
@@ -2447,11 +2459,12 @@ impl WorkerControl {
             .or_else(|| self.0.refused_command.get().cloned());
         let mut receipt = json!({"event":"retired","clean":clean,"ok":error.is_none(),
             "error":error});
-        if let Some(cause) = result
-            .as_ref()
-            .err()
-            .and_then(WorkerFailureCause::from_error)
-        {
+        if let Some(cause) = result.as_ref().err().and_then(|error| {
+            if self.0.gpu_lost.load(Ordering::Acquire) {
+                return Some(WorkerFailureCause::GpuLost);
+            }
+            WorkerFailureCause::from_error(error)
+        }) {
             receipt["cause"] = json!(cause);
         }
         if result.is_err()
