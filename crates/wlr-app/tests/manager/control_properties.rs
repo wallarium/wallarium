@@ -418,7 +418,6 @@ fn a_value_that_needs_preparation_and_a_preset_are_transactions() {
     };
     let second = scene(&fixture, "CPU-2");
     fixture.install(vec![first.clone(), second]);
-    fixture.server.enabled = ["CPU-1", "CPU-2"].map(String::from).into();
     fixture.server.engine = fake_engine(&fixture.root);
     changes::follow_with(&mut fixture.server, &[], &head);
     let preset = over.preset.unwrap();
@@ -446,7 +445,10 @@ fn a_value_that_needs_preparation_and_a_preset_are_transactions() {
         revision
     };
     let select_preset = |output| changes::set(&[output], json!({"wallpaper": preset}));
-    let glow_revision = reprepare(save(&first, json!({"glow": 2})));
+    let mut glowing = first.clone();
+    let glow = wlr_content::PropertyValue::Number(2.0);
+    glowing.properties.insert("glow".into(), glow);
+    let glow_revision = reprepare(changes::choose([&glowing]));
     let cpu2_preset_revision = reprepare(select_preset("CPU-2"));
     let cpu1_preset_revision = reprepare(select_preset("CPU-1"));
     assert!(glow_revision < cpu2_preset_revision && cpu2_preset_revision < cpu1_preset_revision);

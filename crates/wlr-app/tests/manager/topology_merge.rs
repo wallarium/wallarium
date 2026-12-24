@@ -635,7 +635,9 @@ fn a_join_is_accepted_next_to_a_group_without_its_wallpaper() {
     apply(server, Some("E"), &[on(&a, "E")]).expect("E joins A and B without C's wallpaper");
     let three = [group("a", &["A", "B", "E"]), group("c", &["C", "D"])];
     assert_eq!(groups(server), three);
-    apply(server, Some("F"), &[on(&c, "F")]).expect_err("C's wallpaper is gone");
+    // C's wallpaper is gone: the file may name it, but F shows nothing.
+    apply(server, Some("F"), &[on(&c, "F")]).expect("accepted");
+    assert!(!server.desired.contains_key("F"));
     assert_eq!(groups(server), three);
 }
 
