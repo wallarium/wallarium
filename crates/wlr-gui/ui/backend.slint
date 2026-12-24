@@ -373,9 +373,8 @@ export global Backend {
     in property <string> assets-dir;
     in-out property <string> new-folder;
     in-out property <bool> prefetch-verdicts: true;
-    // The person's settings file (settings_keeper::Trouble): 0 it can be changed,
-    // 1 read-only, 2 a mistake in `settings-mistake-line`, 3 unreadable.
-    // The window cannot write its own settings into the file.
+    // The window cannot write its own settings into the person's file
+    // (settings_keeper::Trouble).
     in property <bool> settings-locked;
     // What is wrong with the settings file; an empty title: nothing.
     in property <string> file-trouble-title;

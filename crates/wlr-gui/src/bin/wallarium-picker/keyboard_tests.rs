@@ -4,7 +4,7 @@
 //! runs itself again as a child with directories of its own.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -219,10 +219,27 @@ impl EventLoopProxy for Tasks {
     }
 }
 
+/// The time of the window: real, until a test stops it.
+struct Clock {
+    start: Instant,
+    stopped: Cell<Option<Duration>>,
+}
+
+impl Clock {
+    fn now(&self) -> Duration {
+        self.stopped.get().unwrap_or_else(|| self.start.elapsed())
+    }
+
+    /// From now on time passes only by this call.
+    fn pass(&self, time: Duration) {
+        self.stopped.set(Some(self.now() + time));
+    }
+}
+
 struct Headless {
     window: Rc<MinimalSoftwareWindow>,
     tasks: Tasks,
-    start: Instant,
+    clock: Rc<Clock>,
 }
 
 impl Platform for Headless {
@@ -231,7 +248,7 @@ impl Platform for Headless {
     }
 
     fn duration_since_start(&self) -> Duration {
-        self.start.elapsed()
+        self.clock.now()
     }
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
@@ -244,6 +261,7 @@ struct Desk {
     adapter: Rc<MinimalSoftwareWindow>,
     tasks: Tasks,
     manager: Arc<Mutex<Manager>>,
+    clock: Rc<Clock>,
     pixels: RefCell<Vec<slint::Rgb8Pixel>>,
 }
 
@@ -314,10 +332,14 @@ impl Desk {
 
         let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
         let tasks = Tasks::default();
+        let clock = Rc::new(Clock {
+            start: Instant::now(),
+            stopped: Cell::new(None),
+        });
         platform::set_platform(Box::new(Headless {
             window: adapter.clone(),
             tasks: tasks.clone(),
-            start: Instant::now(),
+            clock: Rc::clone(&clock),
         }))
         .expect("the platform");
         let window = AppWindow::new().expect("the window");
@@ -345,6 +367,7 @@ impl Desk {
             adapter,
             tasks,
             manager,
+            clock,
             pixels: RefCell::new(vec![slint::Rgb8Pixel::default(); WIDTH * HEIGHT]),
         };
         desk.wait("the properties can be edited", |desk| {
@@ -666,10 +689,9 @@ fn a_settings_file_that_does_not_act_is_said_until_it_is_corrected() {
             let path = wlr_gui::paths::settings_file().expect("its path");
             let valid = std::fs::read_to_string(&path).expect("the settings");
             let say = |because: Option<EarlierTextCause>, problems: Vec<ConfigProblem>| {
-                desk.manager
-                    .lock()
-                    .expect("the manager")
-                    .config(ConfigStatus {
+                let revision = {
+                    let mut manager = desk.manager.lock().expect("the manager");
+                    manager.config(ConfigStatus {
                         path: path.clone(),
                         state: ConfigState::Saved {},
                         problems,
@@ -679,33 +701,43 @@ fn a_settings_file_that_does_not_act_is_said_until_it_is_corrected() {
                             reason: None,
                         }),
                     });
+                    manager.status().revision
+                };
+                desk.wait("the status has come", |_| {
+                    let seen = Rc::new(Cell::new(None));
+                    let out = Rc::clone(&seen);
+                    app::with_app(move |app| out.set(app.seen_revision()));
+                    seen.get() >= Some(revision)
+                });
+            };
+            let pass = |millis| {
+                desk.clock.pass(Duration::from_millis(millis));
+                desk.turn();
             };
             let backend = desk.backend();
+            pass(0);
 
             // An editor that empties the file for a moment is not worth a word.
             say(Some(EarlierTextCause::Empty), Vec::new());
-            desk.settle();
+            pass(900);
             assert!(!backend.get_file_does_not_act(), "too early");
             say(None, Vec::new());
-            desk.settle();
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(1500) {
-                desk.turn();
-                assert!(!backend.get_file_does_not_act(), "it is over");
-            }
+            pass(5000);
+            assert!(!backend.get_file_does_not_act(), "it is over");
 
             let line = valid.lines().count() + 2;
             std::fs::write(&path, format!("{valid}[monitor.any]\nfsp = 30\n")).expect("a mistake");
-            say(
-                Some(EarlierTextCause::Mistakes),
+            let mistake = || {
                 vec![ConfigProblem {
                     line,
                     column: 1,
                     key: Some("monitor.any.fsp".into()),
                     code: "unknown-key".into(),
-                }],
-            );
+                }]
+            };
+            say(Some(EarlierTextCause::Mistakes), mistake());
             desk.wait("the mistake is explained", |desk| {
+                desk.clock.pass(Duration::from_millis(50));
                 let backend = desk.backend();
                 backend.get_file_does_not_act() && backend.get_file_trouble_text().contains("fps")
             });
@@ -716,11 +748,33 @@ fn a_settings_file_that_does_not_act_is_said_until_it_is_corrected() {
             );
             assert!(backend.get_settings_locked());
 
-            // Another trouble takes its place at once.
+            // Another save goes through no file at all: the words do not flicker.
+            let title = backend.get_file_trouble_title();
+            let text = backend.get_file_trouble_text();
+            let unchanged = || {
+                assert_eq!(backend.get_file_trouble_title(), title);
+                assert_eq!(backend.get_file_trouble_text(), text);
+            };
             say(Some(EarlierTextCause::Missing), Vec::new());
-            desk.wait("the file is gone", |desk| {
-                desk.backend().get_file_trouble_title() == "The settings file is gone"
-            });
+            pass(900);
+            unchanged();
+            say(Some(EarlierTextCause::Mistakes), mistake());
+            pass(5000);
+            unchanged();
+            // The service has read the corrected file, the window has not yet.
+            say(None, Vec::new());
+            pass(900);
+            unchanged();
+
+            // Another trouble that lasts takes its place.
+            say(Some(EarlierTextCause::Missing), Vec::new());
+            pass(900);
+            unchanged();
+            pass(200);
+            assert_eq!(
+                backend.get_file_trouble_title(),
+                "The settings file is gone"
+            );
 
             std::fs::write(&path, &valid).expect("the settings");
             say(None, Vec::new());

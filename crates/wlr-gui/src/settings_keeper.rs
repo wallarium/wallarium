@@ -22,8 +22,13 @@ use crate::{prefs::Prefs, tr};
 pub enum Trouble {
     /// The person has closed the file for writing, or it is not theirs.
     ReadOnly,
-    /// The first mistake.
-    Mistake(Problem),
+    /// The text has mistakes.
+    Mistake {
+        /// The first one.
+        first: Problem,
+        /// How many follow it.
+        more: usize,
+    },
     /// It cannot be read, for this reason.
     Unreadable(String),
 }
@@ -72,13 +77,16 @@ impl Seen {
             };
         }
         let reading = wlr_config::read(&text);
-        let mistake = reading
+        let mut mistakes = reading
             .problems
             .iter()
-            .find(|problem| problem.severity() == wlr_config::Severity::Error);
-        match mistake {
+            .filter(|problem| problem.severity() == wlr_config::Severity::Error);
+        match mistakes.next() {
             Some(problem) => Self {
-                trouble: Some(Trouble::Mistake(problem.clone())),
+                trouble: Some(Trouble::Mistake {
+                    first: problem.clone(),
+                    more: mistakes.count(),
+                }),
                 ..nothing
             },
             None => Self {
@@ -439,7 +447,7 @@ mod tests {
         fs::write(&path, text).unwrap();
         let (keeper, news) = start(&path);
         seen(&news, |seen, _| {
-            matches!(&seen.trouble, Some(Trouble::Mistake(problem)) if problem.place.line == 3)
+            matches!(&seen.trouble, Some(Trouble::Mistake { first, .. }) if first.place.line == 3)
                 && seen.settings.is_none()
         });
         assert!(

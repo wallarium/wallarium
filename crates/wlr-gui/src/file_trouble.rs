@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use wlr_config::{Problem, words};
+use wlr_config::{Problem, ProblemKind, words};
 use wlr_control::protocol::{ConfigStatus, EarlierTextCause};
 
 use crate::{i18n::language, settings_keeper::Trouble, tr};
@@ -22,6 +22,8 @@ enum Fault {
         line: usize,
         /// What is wrong in the line and what to write.
         why: Option<String>,
+        /// Mistakes after it.
+        more: usize,
     },
     Empty,
     Missing,
@@ -35,16 +37,16 @@ enum Acting {
     Earlier,
     /// No earlier text was found; the wallpapers of before the restart stay.
     BeforeRestart,
-    /// The service has said nothing: only the settings of the window are known to
-    /// be as before.
-    Window,
 }
 
 /// The trouble to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTrouble {
     fault: Fault,
-    acting: Acting,
+    /// `None`: the service has said nothing.
+    acting: Option<Acting>,
+    /// The window cannot change its own settings until the file is corrected.
+    window_waits: bool,
     path: PathBuf,
 }
 
@@ -56,7 +58,9 @@ impl FileTrouble {
         own: Option<&Trouble>,
         own_path: &Path,
     ) -> Option<Self> {
+        let window_waits = matches!(own, Some(Trouble::Mistake { .. } | Trouble::Unreadable(_)));
         if let Some(mut trouble) = Self::of_service(service) {
+            trouble.window_waits = window_waits;
             if trouble.path == own_path {
                 trouble.explain(service, own);
             }
@@ -64,15 +68,17 @@ impl FileTrouble {
         }
         let fault = match own? {
             Trouble::ReadOnly => Fault::ReadOnly,
-            Trouble::Mistake(problem) => Fault::Mistake {
-                line: problem.place.line,
-                why: Some(sentence(problem)),
+            Trouble::Mistake { first, more } => Fault::Mistake {
+                line: first.place.line,
+                why: Some(sentence(first)),
+                more: *more,
             },
             Trouble::Unreadable(reason) => Fault::Unreadable(reason.clone()),
         };
         Some(Self {
             fault,
-            acting: Acting::Window,
+            acting: None,
+            window_waits,
             path: own_path.to_owned(),
         })
     }
@@ -86,6 +92,7 @@ impl FileTrouble {
                 EarlierTextCause::Mistakes => Fault::Mistake {
                     line: config.problems.first().map_or(1, |problem| problem.line),
                     why: None,
+                    more: config.problems.len().saturating_sub(1),
                 },
                 EarlierTextCause::Empty => Fault::Empty,
                 EarlierTextCause::Missing => Fault::Missing,
@@ -93,10 +100,11 @@ impl FileTrouble {
                     Fault::Unreadable(earlier.reason.clone().unwrap_or_default())
                 }
             },
-            acting: match earlier.saved_at {
+            acting: Some(match earlier.saved_at {
                 Some(_) => Acting::Earlier,
                 None => Acting::BeforeRestart,
-            },
+            }),
+            window_waits: false,
             path: config.path.clone(),
         })
     }
@@ -106,7 +114,7 @@ impl FileTrouble {
     fn explain(&mut self, service: Option<&ConfigStatus>, own: Option<&Trouble>) {
         let named = service.and_then(|config| config.problems.first());
         match (&mut self.fault, own) {
-            (Fault::Mistake { line, why }, Some(Trouble::Mistake(own)))
+            (Fault::Mistake { line, why, .. }, Some(Trouble::Mistake { first: own, .. }))
                 if *line == own.place.line
                     && named.is_some_and(|named| named.code == own.kind.code()) =>
             {
@@ -121,6 +129,11 @@ impl FileTrouble {
     /// read-only file acts, and matters only where the window would write it.
     pub fn file_does_not_act(&self) -> bool {
         self.fault != Fault::ReadOnly
+    }
+
+    /// Whether the settings of before are in force, and not only the wallpapers.
+    pub fn earlier_text_acts(&self) -> bool {
+        self.acting == Some(Acting::Earlier)
     }
 
     /// The file.
@@ -141,7 +154,7 @@ impl FileTrouble {
         }
     }
 
-    /// The reason if there is one, what acts now, and where the file is.
+    /// The reason if there is one, what acts now, what waits, and where the file is.
     pub fn text(&self, home: Option<&Path>) -> String {
         let path = crate::paths::shown(&self.path, home);
         let why = match &self.fault {
@@ -155,26 +168,61 @@ impl FileTrouble {
             Fault::Unreadable(reason) => Some(reason.as_str()).filter(|reason| !reason.is_empty()),
             Fault::Empty | Fault::Missing => None,
         };
-        let acting = match self.acting {
+        let more = match self.fault {
+            Fault::Mistake { more, .. } if more > 0 => Some(tr!(
+                "More mistakes: {}. “wallarium config check” shows them all.",
+                more
+            )),
+            _ => None,
+        };
+        let acting = self.acting.map(|acting| match acting {
             Acting::Earlier => tr!("The earlier settings stay in force."),
             Acting::BeforeRestart => {
                 tr!("The wallpapers from before the service restarted stay.")
             }
-            Acting::Window => {
-                tr!(
-                    "Until it is corrected, language, appearance and library cannot be changed here."
-                )
-            }
-        };
+        });
+        let waits = self.window_waits.then(|| {
+            tr!("Until it is corrected, language, appearance and library cannot be changed in the window.")
+        });
         let place = tr!("File: {}", path);
-        let lines = why.into_iter().chain([acting, place.as_str()]);
-        lines.collect::<Vec<_>>().join("\n")
+        [why, more.as_deref(), acting, waits, Some(&place)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
-/// The words of `wallarium config check` as a sentence of their own.
+/// The words of `wallarium config check`. Names come from the file and may be of
+/// any length, a pasted line for one; the strip stays above the page, so they are
+/// shortened.
 fn sentence(problem: &Problem) -> String {
-    words::sentence(problem, words::Say(language()))
+    let mut problem = problem.clone();
+    if let Some(key) = &mut problem.key {
+        *key = short(key);
+    }
+    match &mut problem.kind {
+        ProblemKind::DuplicateSection { section: name }
+        | ProblemKind::DoubleBrackets { section: name }
+        | ProblemKind::UnknownWallpaperKey {
+            properties: name, ..
+        } => *name = short(name),
+        _ => {}
+    }
+    words::sentence(&problem, words::Say(language()))
+}
+
+/// The beginning and the end of a long name.
+fn short(name: &str) -> String {
+    const LONGEST: usize = 80;
+    let count = name.chars().count();
+    if count <= LONGEST {
+        return name.to_owned();
+    }
+    let half = LONGEST / 2;
+    let start: String = name.chars().take(half).collect();
+    let end: String = name.chars().skip(count - half + 1).collect();
+    format!("{start}…{end}")
 }
 
 #[cfg(test)]
@@ -216,7 +264,10 @@ pub(crate) mod tests {
 
     fn own_mistake(text: &[u8]) -> Trouble {
         let problems = wlr_config::read(text).problems;
-        Trouble::Mistake(problems.into_iter().next().expect("a mistake"))
+        Trouble::Mistake {
+            more: problems.len() - 1,
+            first: problems.into_iter().next().expect("a mistake"),
+        }
     }
 
     fn said(service: Option<&ConfigStatus>, own: Option<&Trouble>) -> Option<(String, String)> {
@@ -230,6 +281,8 @@ pub(crate) mod tests {
     }
 
     const FILE: &str = "File: ~/.config/wallarium/config.toml";
+    const WAITS: &str =
+        "Until it is corrected, language, appearance and library cannot be changed in the window.";
     const STAYS: &str = "The earlier settings stay in force.";
 
     #[test]
@@ -237,21 +290,30 @@ pub(crate) mod tests {
         let service = config(earlier(EarlierTextCause::Mistakes));
         let title = "There is a mistake in the settings file: line 2";
         let own = own_mistake(TEXT);
-        let Trouble::Mistake(problem) = &own else {
+        let Trouble::Mistake { first: problem, .. } = &own else {
             unreachable!()
         };
         let why = words::sentence(problem, words::Say(language()));
         assert!(why.contains("fps"), "{why}");
         assert_eq!(
             said(Some(&service), Some(&own)),
-            lines(title, &[&why, STAYS, FILE])
+            lines(title, &[&why, STAYS, WAITS, FILE])
         );
         // The window has not read this text yet, or has read another one.
         assert_eq!(said(Some(&service), None), lines(title, &[STAYS, FILE]));
         let other = own_mistake(b"[monitor.any]\nfps = 0\n");
         assert_eq!(
             said(Some(&service), Some(&other)),
-            lines(title, &[STAYS, FILE])
+            lines(title, &[STAYS, WAITS, FILE])
+        );
+        // The others are counted.
+        let mut several = service.clone();
+        several.problems.extend(service.problems.clone());
+        several.problems.extend(service.problems.clone());
+        let more = "More mistakes: 2. “wallarium config check” shows them all.";
+        assert_eq!(
+            said(Some(&several), None),
+            lines(title, &[more, STAYS, FILE])
         );
     }
 
@@ -276,8 +338,29 @@ pub(crate) mod tests {
         let own = Trouble::Unreadable("in the language of the window".into());
         assert_eq!(
             said(Some(&closed), Some(&own)),
-            lines(title, &["in the language of the window", STAYS, FILE])
+            lines(
+                title,
+                &["in the language of the window", STAYS, WAITS, FILE]
+            )
         );
+    }
+
+    #[test]
+    fn a_name_of_any_length_leaves_room_for_the_page() {
+        let long = "я".repeat(1500);
+        for text in [
+            format!("[monitor.any]\n\"{long}\" = 1\n"),
+            format!("[wallpaper.\"{long}\"]\nzzzzzz = 1\n"),
+            format!("[wallpaper.\"{long}\"]\n[wallpaper.\"{long}\"]\n"),
+            format!("[[wallpaper.\"{long}\"]]\n"),
+        ] {
+            let (_, said) = said(None, Some(&own_mistake(text.as_bytes()))).expect("a trouble");
+            assert!(said.chars().count() < 900, "{said}");
+        }
+        assert_eq!(short("monitor.any.fsp"), "monitor.any.fsp");
+        let cut = short(&format!("start{long}end"));
+        assert_eq!(cut.chars().count(), 80);
+        assert!(cut.starts_with("start") && cut.ends_with("end"));
     }
 
     #[test]
@@ -298,9 +381,12 @@ pub(crate) mod tests {
 
     #[test]
     fn without_the_service_the_window_says_what_it_has_read() {
+        let two = own_mistake(b"[monitor.any]\nfsp = 30\nfsq = 30\n");
+        let (_, text) = said(None, Some(&two)).expect("a trouble");
+        assert!(text.contains("More mistakes: 1."), "{text}");
         let (title, text) = said(None, Some(&own_mistake(TEXT))).expect("a trouble");
         assert_eq!(title, "There is a mistake in the settings file: line 2");
-        assert!(text.contains("cannot be changed here"), "{text}");
+        assert!(text.contains(WAITS), "{text}");
         assert!(!text.contains(STAYS), "{text}");
     }
 
