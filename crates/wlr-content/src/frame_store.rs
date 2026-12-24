@@ -389,6 +389,11 @@ impl<'a> FrameStoreBuilder<'a> {
             .is_some_and(|bytes| bytes <= self.limit)
     }
 
+    #[cfg(test)]
+    pub(crate) fn stored_bytes(&self) -> usize {
+        self.stored_bytes.load(Ordering::Relaxed)
+    }
+
     /// Raw bytes of one frame, for a caller that counts what it holds.
     pub(crate) fn level_bytes(&self) -> Result<usize, ContentError> {
         self.layout.bytes(self.asset)

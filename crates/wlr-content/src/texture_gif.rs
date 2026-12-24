@@ -104,6 +104,11 @@ enum Part<'page, 'source> {
     Frame(usize, &'page Frame),
 }
 
+enum Begin {
+    Page,
+    Frame,
+}
+
 /// What the jobs of one page hold. A page and one of its frames are always
 /// needed. Anything else begins only if everything that must be stored while it
 /// takes memory fits beside it even if nothing compresses: for one more frame the
@@ -179,6 +184,27 @@ impl Round<'_, '_> {
         self.page_bytes + work.ahead + work.frames * self.level_bytes
     }
 
+    /// What may begin now, with `left` frames not begun and `page` bytes of the
+    /// next page if it is still to come.
+    fn begins(&self, work: &Work, left: usize, page: Option<usize>) -> Option<Begin> {
+        if let Some(page) = page {
+            let one = if work.frames == 0 {
+                self.level_bytes
+            } else {
+                0
+            };
+            let held = self.held(work) + one + page;
+            if self.store.fits(work.frames + left, held) {
+                return Some(Begin::Page);
+            }
+        }
+        let another = work.frames < self.workers
+            && self
+                .store
+                .fits(work.frames + 1, self.held(work) + self.level_bytes);
+        (left > 0 && (work.frames == 0 || another)).then_some(Begin::Frame)
+    }
+
     /// Takes the next job, waiting for a frame in work if nothing may begin yet.
     fn next<'page, 'source>(
         &self,
@@ -187,30 +213,23 @@ impl Round<'_, '_> {
     ) -> Option<Part<'page, 'source>> {
         let mut work = self.work();
         while work.refused.is_none() && !work.panicked {
-            if let Some(next) = *page {
-                let one = if work.frames == 0 {
-                    self.level_bytes
-                } else {
-                    0
-                };
-                let held = self.held(&work) + one + next.decoded_len;
-                if self.store.fits(work.frames + frames.len(), held) {
+            let page_bytes = page.map(|page| page.decoded_len);
+            match self.begins(&work, frames.len(), page_bytes) {
+                Some(Begin::Page) => {
+                    let next = page.take()?;
                     work.ahead = next.decoded_len;
-                    *page = None;
                     return Some(Part::Page(next));
                 }
+                Some(Begin::Frame) => {
+                    let (slot, frame) = frames.pop_front()?;
+                    work.frames += 1;
+                    return Some(Part::Frame(slot, frame));
+                }
+                None if frames.is_empty() => return None,
+                None => {
+                    work = self.stored.wait(work).expect("counting work cannot panic");
+                }
             }
-            let begins = work.frames == 0
-                || work.frames < self.workers
-                    && self
-                        .store
-                        .fits(work.frames + 1, self.held(&work) + self.level_bytes);
-            if begins || frames.is_empty() {
-                let (slot, frame) = frames.pop_front()?;
-                work.frames += 1;
-                return Some(Part::Frame(slot, frame));
-            }
-            work = self.stored.wait(work).expect("counting work cannot panic");
         }
         None
     }
