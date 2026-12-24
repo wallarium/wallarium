@@ -2452,6 +2452,14 @@ impl Server {
             }
             return self.start_separate(name, assignment);
         }
+        if !self.candidates.contains_key(name)
+            && let Some((process, _)) = self.live_member(name)
+        {
+            // A Shared process that the plan took the output out of still shows
+            // it: it could have committed after the change was accepted.
+            self.apply_detach(&process, name)?;
+            return Ok(false);
+        }
         if self.output_held_by_group(name) || self.candidates.contains_key(name) {
             return Ok(false);
         }

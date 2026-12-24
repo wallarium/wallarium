@@ -1159,6 +1159,24 @@ fn a_change_that_was_too_late_is_answered() {
     ));
 }
 
+/// A change comes while the shared process of the previous one takes over: the
+/// monitor leaves that process although the plan never knew it as running.
+#[test]
+fn a_change_during_the_handoff_of_a_shared_process_is_shown_or_refused() {
+    let first = |on| choose(Wallpaper::First, on);
+    let second = |on| choose(Wallpaper::Second, on);
+    for passes in 6..14 {
+        live_through(&story(
+            2,
+            vec![
+                (first(&["B"]), Pause::Rest),
+                (second(&["A", "B"]), Pause::Passes(passes)),
+                (first(&["B"]), Pause::Rest),
+            ],
+        ));
+    }
+}
+
 /// Commands of a person, deaths of processes at any step of a change,
 /// monitors and compositors that go and come, in an order fixed by the seed.
 /// Launches end, every monitor shows what was chosen last, or says why not.
