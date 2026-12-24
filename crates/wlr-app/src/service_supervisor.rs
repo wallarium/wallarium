@@ -248,6 +248,9 @@ impl Drop for Query {
 /// bounded in size and by the caller's deadline. systemctl omits some unset properties.
 pub(crate) fn unit_properties(unit: &str, deadline: Instant) -> Result<BTreeMap<String, String>> {
     let mut command = Command::new(systemctl()?);
+    // systemctl reports to the service manager of whoever runs it; that is not
+    // this service's word (`NotifyAccess=main` refuses it with a warning).
+    command.env_remove("NOTIFY_SOCKET");
     command.args([
         "--user",
         "show",
