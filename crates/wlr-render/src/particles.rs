@@ -2992,6 +2992,10 @@ impl ParticleRenderer {
         }
     }
 
+    pub(crate) fn has_systems(&self) -> bool {
+        !self.systems.is_empty()
+    }
+
     pub(crate) fn uses_pool(&self) -> bool {
         self.systems
             .iter()

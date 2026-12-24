@@ -149,7 +149,6 @@ fn copy_and_both_static_blurs_are_cacheable_with_shared_scratch() {
         y,
         false,
     ));
-    assert!(cache.image_static(0));
     assert_eq!(cache.images[0].cacheable_prefix(), 3);
     cache.prepare(1, &[true; 1]);
     assert_eq!(cache.planned_prefix(0), 0);
@@ -184,7 +183,6 @@ fn dynamic_authored_inputs_stop_the_prefix() {
             3,
             false,
         ));
-        assert!(!cache.image_static(0));
         assert_eq!(cache.images[0].cacheable_prefix(), 1);
     }
 
@@ -223,45 +221,12 @@ fn dynamic_authored_inputs_stop_the_prefix() {
 }
 
 #[test]
-fn image_static_follows_source_and_earlier_layer_outputs_after_replacement() {
-    let read = |output, image| {
-        let mut reads = Reads::default();
-        reads.authored_texture(
-            &PassTexture::LayerOutput(LayerOutputRead {
-                image,
-                extent: [1, 1],
-                sampling: sampling(),
-            }),
-            None,
-        );
-        (output, reads)
-    };
-    let mut cache = Cache::new(5);
-    cache.push_image(Layer::new(0, [], 0, false));
-    cache.push_image(Layer::new(1, [read(1, 0)], 1, false));
-    cache.push_image(Layer::new(2, [read(2, 1)], 2, false));
-    cache.push_image(Layer::new(3, [read(3, 4)], 3, false));
-    cache.push_image(Layer::new(4, [], 4, false));
-    assert!((0..3).all(|image| cache.image_static(image)));
-    assert!(!cache.image_static(3), "a forward LayerOutput is dynamic");
-    assert!(cache.image_static(4));
-
-    cache.replace_image(0, Layer::new(0, [], 0, true));
-    assert!((0..3).all(|image| !cache.image_static(image)));
-    assert!(cache.image_static(4));
-
-    cache.replace_image(0, Layer::new(0, [], 0, false));
-    assert!((0..3).all(|image| cache.image_static(image)));
-}
-
-#[test]
 fn tint_and_static_raw_are_cacheable_until_an_animated_input_or_unknown_native_pass() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     for animated in [false, true] {
         let timed = timed_image::prepare(&gpu, &raw(animated)).unwrap().1;
         let mut cache = Cache::new(1);
         cache.push_image(Layer::new(0, [draw(1, 0)], 1, timed.is_animated()));
-        assert_eq!(cache.image_static(0), !animated);
         assert_eq!(cache.images[0].cacheable_prefix(), usize::from(!animated));
 
         let tint = Reads::native(6., [1, 3, 1], &[(3, timed)]);
@@ -1585,7 +1550,7 @@ fn property_animation_authored_constant_renders_after_cached_prefix() {
     let output = ImageTarget::new(&gpu, extent[0], extent[1], format).unwrap();
     let mut renderer = SceneRenderer::new(&gpu, &scene, format).unwrap();
     assert!(renderer.has_animated_images());
-    assert!(!renderer.static_image_chain(0));
+    assert!(renderer.changes_with_time());
     let at_zero = capture_production(&mut renderer, &gpu, &output, Duration::ZERO, 2);
     assert_eq!(at_zero, [0, 0, 17, 255].repeat(8));
     let end = Duration::from_secs(1);

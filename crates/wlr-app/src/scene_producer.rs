@@ -88,7 +88,6 @@ impl SceneMediaThumbnails {
 
 pub(crate) struct SceneProducer {
     desktop_paused: bool,
-    continuous: bool,
     audio_reactive: bool,
     renderer: Box<SceneRenderer>,
     /// Authored camera parallax; the camera is advanced only when present.
@@ -166,7 +165,6 @@ impl SceneProducer {
         let media_control = management
             .filter(|_| script_reads_media || reads_thumbnails)
             .cloned();
-        let static_scene = proven_static_scene(scene, &renderer);
         let animated_images = renderer.has_animated_images();
         renderer.set_placement(placement);
         let clock = live_scene_clock(
@@ -235,7 +233,6 @@ impl SceneProducer {
         };
         Ok(Self {
             desktop_paused: false,
-            continuous: !static_scene || scripts.is_some() || animated_images,
             audio_reactive: scene.reads_audio_spectrum(),
             renderer: Box::new(renderer),
             parallax: scene.parallax.is_some(),
@@ -345,8 +342,11 @@ impl SceneProducer {
         self.renderer.prepared_frame_buffers()
     }
 
+    /// Whether frames follow the output's schedule: scene time changes the
+    /// picture, or property scripts write it on their own cadence. Otherwise a
+    /// frame follows a reported change.
     pub(crate) fn continuous(&self) -> bool {
-        self.continuous
+        self.renderer.changes_with_time() || self.scripts.is_some()
     }
     pub(crate) fn has_scripts(&self) -> bool {
         self.scripts.is_some()
@@ -409,7 +409,7 @@ impl SceneProducer {
         scene_service_interval(
             background,
             cap,
-            self.continuous || self.audio_reactive,
+            self.continuous() || self.audio_reactive,
             self.live.is_some(),
         )
     }
@@ -546,7 +546,7 @@ impl SceneProducer {
             .as_mut()
             .map_or(Ok(false), |thumbnails| thumbnails.apply(&mut self.renderer))?;
         Ok(
-            ((audio_changed || live_changed || media_changed) && !self.continuous)
+            ((audio_changed || live_changed || media_changed) && !self.continuous())
                 .then_some(crate::presentation::Content::Scene),
         )
     }
@@ -913,65 +913,6 @@ pub(crate) fn live_scene_clock(
     hosted_audio: bool,
 ) -> Option<ActiveSceneClock> {
     ((pooled || animated_images) && !hosted_audio).then(ActiveSceneClock::default)
-}
-
-// Prepared static chains and native AudioPulse can reuse the last frame until
-// their inputs change (decision `perf/static-authored-chains-not-continuous`).
-// Live scripts request a frame when they queue a visible change
-// (decision `perf/live-script-change-driven-frames`).
-fn proven_static_scene(scene: &wlr_content::Scene, renderer: &SceneRenderer) -> bool {
-    use wlr_content::{AuthoredPass, ImageEffect, ImageSource};
-
-    let images = &scene.images[..renderer.discarded_images().start];
-    // Elided composition groups can retain their image index without prepared passes.
-    let has_animated_uniforms = |pass: &AuthoredPass| {
-        pass.uniforms
-            .iter()
-            .any(|uniform| !uniform.animated.is_empty())
-    };
-
-    scene.particles.is_empty()
-        && scene
-            .property_animations
-            .iter()
-            .take_while(|binding| binding.image < images.len())
-            .all(|binding| binding.animations.properties.is_empty())
-        && scene.sounds.is_empty()
-        && scene.property_modules.is_empty()
-        && scene.parallax.is_none()
-        && scene.bloom.is_none()
-        && scene
-            .shake
-            .is_none_or(|shake| shake.amplitude == 0.0 || shake.speed == 0.0)
-        && images.iter().enumerate().all(|(index, image)| {
-            if image
-                .puppet
-                .as_ref()
-                .is_some_and(|puppet| puppet.is_animated())
-                || image.effects.iter().any(|effect| {
-                    matches!(effect, ImageEffect::AuthoredPass(pass) if has_animated_uniforms(pass))
-                })
-            {
-                return false;
-            }
-            match &image.source {
-                ImageSource::Texture(_) | ImageSource::TextureWithInfo { .. } => {
-                    image
-                        .effects
-                        .iter()
-                        .all(|effect| matches!(effect, ImageEffect::AudioPulse(_)))
-                        || renderer.static_image_chain(index)
-                }
-                ImageSource::AuthoredBase(pass) => {
-                    !has_animated_uniforms(pass) && renderer.static_image_chain(index)
-                }
-                ImageSource::Raw(source) => {
-                    source.frame_count() == 1 && renderer.static_image_chain(index)
-                }
-                // Host playback replaces the frames.
-                ImageSource::Video(_) => false,
-            }
-        })
 }
 
 fn scene_service_interval(

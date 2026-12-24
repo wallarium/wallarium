@@ -2134,6 +2134,24 @@ impl PreparedPass {
             .any(timed_image::TimedSource::is_animated)
     }
 
+    /// Whether the pass draws differently as scene time passes with no other
+    /// change. The pointer counts as time: its easing has no end signal. A
+    /// spectrum change is reported by its setter instead.
+    pub(super) fn changes_with_time(&self) -> bool {
+        self.has_animated_images()
+            || self.uniforms.values().any(|uniform| {
+                !uniform.time_offsets.is_empty()
+                    || !uniform.animated.is_empty()
+                    || uniform.host_values.iter().any(|value| {
+                        matches!(
+                            value.kind,
+                            wlr_content::HostUniformKind::ParallaxPosition
+                                | wlr_content::HostUniformKind::PointerPosition
+                        )
+                    })
+            })
+    }
+
     /// Pins the slot-zero (albedo) animation to a script-owned position;
     /// false when that slot holds no timed image.
     /// # Errors

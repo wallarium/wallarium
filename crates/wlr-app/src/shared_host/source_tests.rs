@@ -2338,6 +2338,83 @@ mod gpu {
         source.leave(0).expect("retire the source");
     }
 
+    /// A script hides the only moving layer: the frame that stops the scene is
+    /// drawn by one output, and every output ends on it.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn every_output_ends_on_the_picture_that_stopped_the_scene() {
+        for caps in [vec![60], vec![60, 60], vec![120, 30]] {
+            stops_on_one_picture(&caps);
+        }
+    }
+
+    fn stops_on_one_picture(caps: &[u32]) {
+        use crate::scene_script_live::tests::{
+            Project, effect_text, load_live_with, shader_worker,
+        };
+        use wlr_platform::Presenter;
+        let mut text = effect_text("export function update(v){ return engine.runtime < 1; }");
+        let script = text["text"]["script"].take();
+        text["text"] = serde_json::json!("I");
+        text["visible"] = serde_json::json!({"value": true, "script": script});
+        let project = Project::new(serde_json::json!([{"image": "models/sq.json"}, text]))
+            .with_green_effect();
+        project.write(
+            "shaders/green.frag",
+            br#"uniform sampler2D g_Texture0;
+uniform float g_Time;
+varying vec2 uv;
+void main() {
+    vec4 c = texSample2D(g_Texture0, uv);
+    gl_FragColor = vec4(0.0, c.r * (0.5 + 0.5 * sin(g_Time)), 0.0, c.a);
+}"#,
+        );
+        let (scene, live) = load_live_with(&project, Some(&shader_worker()));
+        let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required"));
+        let producer =
+            crate::scene_producer::live_static_tests::prepare_as(&gpu, scene, live, FORMAT);
+        assert!(producer.continuous(), "the shown layer moves");
+        let source = Arc::new(SharedSource::new(gpu_core(producer, caps.to_vec())));
+        let mut outputs: Vec<_> = (0..caps.len())
+            .map(|index| attach_static_output(&source, &gpu, index, None))
+            .collect();
+        let started = Instant::now();
+        let mut last = vec![started; caps.len()];
+        let mut stopped: Option<Instant> = None;
+        // Every output gets a second after the stop to present what it owes.
+        while stopped.is_none_or(|at| at.elapsed() < Duration::from_secs(1)) {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{caps:?}: the scene never stopped"
+            );
+            for (index, (output, _)) in outputs.iter_mut().enumerate() {
+                output.update(Duration::ZERO).unwrap();
+                output.take_submission_request();
+                let interval = Duration::from_secs(1) / caps[index];
+                if output.frame_pending() && last[index].elapsed() >= interval {
+                    last[index] = Instant::now();
+                    output.present(Duration::ZERO).unwrap();
+                }
+            }
+            if !source.lock().continuous() {
+                stopped.get_or_insert_with(Instant::now);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let still = source.lock().still(0, &gpu, SIZE).unwrap().unwrap();
+        let mut picture = still.readback.rgba(&gpu).unwrap();
+        for pixel in picture.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        for (index, (mut output, _)) in outputs.into_iter().enumerate() {
+            assert!(!output.frame_pending(), "{caps:?}: output {index} rests");
+            let shown = readback(&gpu, &output.presented_frame().unwrap());
+            assert!(shown == picture, "{caps:?}: output {index} kept a picture");
+            output.shutdown().unwrap();
+            source.leave(index).unwrap();
+        }
+    }
+
     fn output(gpu: &Gpu) -> wgpu::Texture {
         gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("variant-b-pixel-output"),

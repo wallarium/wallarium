@@ -77,6 +77,15 @@ impl LayerWork {
         producers
     }
 
+    /// Whether a layer reads the output of itself or a later one, which a frame
+    /// draws after it.
+    pub fn reads_ahead(&self, index: usize) -> bool {
+        self.reads[index]
+            .pixels
+            .last()
+            .is_some_and(|&producer| producer >= index)
+    }
+
     pub fn replace_image(&mut self, index: usize, image: &SceneImage) {
         self.reads[index] = reads(image);
         self.dirty = true;
@@ -85,14 +94,16 @@ impl LayerWork {
     /// History layers run continuously, even while hidden. This preserves
     /// feedback across visibility changes and keeps the same nondecreasing
     /// source-time contract as an always-visible history layer.
+    ///
+    /// Returns whether the set was recomputed.
     pub fn refresh(
         &mut self,
         images: &[ImageDraw],
         order: &[SceneDraw],
         #[cfg(test)] draw_identity_composites: bool,
-    ) {
+    ) -> bool {
         if !std::mem::take(&mut self.dirty) {
-            return;
+            return false;
         }
         self.needed.fill(false);
         let draws = |index: usize| {
@@ -129,5 +140,6 @@ impl LayerWork {
                     .filter(|&member| draws(member)),
             );
         }
+        true
     }
 }

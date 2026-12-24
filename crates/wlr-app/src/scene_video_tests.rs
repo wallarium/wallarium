@@ -325,3 +325,72 @@ fn scene_video_whose_stream_size_differs_from_its_tex_fails_preparation_by_name(
     let error = refusal.error;
     assert!(error.to_string().contains(fixture::TEX), "{error}");
 }
+
+/// The only moving layer is a video that is hidden for longer than its loop.
+/// Frames go on meanwhile, so its decoder keeps up and the first picture shown
+/// again is the one of that time, not a fast run through the missed frames.
+#[test]
+#[ignore = "requires FFmpeg with libx264 and Vulkan; live scene video texture"]
+fn a_hidden_scene_video_is_at_its_time_when_shown_again() {
+    let fixture = fixture::VideoScene::new();
+    let mut scene = load(&fixture);
+    let gpu = gpu();
+    let mut producer = prepare(&gpu, &mut scene).expect("video scene producer");
+    let ms = Duration::from_millis;
+    activate(&mut producer, Duration::ZERO);
+    shows(&mut producer, &gpu, ms(250), ms(250));
+    let show = |producer: &mut SceneProducer, visible| {
+        for (image, layer) in scene.images.iter().enumerate() {
+            let state = wlr_content::ImageLayerState {
+                origin: layer.origin,
+                pivot: layer.pivot,
+                size: layer.size,
+                scale: layer.scale,
+                angles: layer.angles,
+                color: layer.color,
+                visible: layer.initially_visible && visible,
+            };
+            producer
+                .renderer_mut()
+                .set_image_layer(&gpu, image, &state)
+                .expect("layer visibility");
+        }
+    };
+    let hidden = Instant::now();
+    let now = || ms(250) + hidden.elapsed();
+    show(&mut producer, false);
+    let blank = frame(&mut producer, &gpu, now(), now());
+    assert_eq!(
+        fixture::pixel(&blank, [8, 8]),
+        [0; 3],
+        "the video is hidden"
+    );
+    // As the host: frames only while the producer asks for them. It ends in the
+    // last colour of the third loop; the video was hidden in the first one.
+    while now() < ms(4200) {
+        let at = now();
+        producer.media_time(at);
+        if producer.continuous() {
+            producer.produce(&gpu, at, 0, None).expect("production");
+        }
+        std::thread::sleep(ms(16));
+    }
+    show(&mut producer, true);
+    let at = now();
+    let rgba = frame(&mut producer, &gpu, at, at);
+    let [red, green, blue] = fixture::COLORS;
+    assert_eq!(fixture::COLORS[fixture::segment_at(at)], blue, "{at:?}");
+    let shown = fixture::pixel(&rgba, [8, 8]);
+    let is = |colour: [u8; 3]| {
+        shown
+            .iter()
+            .zip(colour)
+            .all(|(shown, colour)| shown.abs_diff(colour) <= 12)
+    };
+    // A decoder on a busy machine may be a colour late, never loops behind.
+    assert!(
+        is(blue) || is(green),
+        "shown again at {at:?}: {shown:?}, hidden on {red:?}"
+    );
+    producer.shutdown().expect("clean producer stop");
+}
