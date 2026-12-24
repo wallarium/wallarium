@@ -840,13 +840,11 @@ impl Server {
         self.rejections
             .rejected
             .retain(|output, rejected| *output != name || !rejected.answered);
-        if applied == protocol::Applied::FirstFrame {
-            if fallback.is_some() {
-                // Cleanup delayed settlement past the frame's Store write.
-                // The next write can prune sound kept only for this fallback.
-                self.store_owed = true;
-                self.waker.wake();
-            }
+        if applied == protocol::Applied::FirstFrame && fallback.is_some() {
+            // Cleanup delayed settlement past the frame's Store write.
+            // The next write can prune sound kept only for this fallback.
+            self.store_owed = true;
+            self.waker.wake();
         }
         self.settle_settings_output(&name);
         self.emit_one(
