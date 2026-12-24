@@ -8,6 +8,7 @@
 //! given its state directory.
 
 use std::{
+    io::ErrorKind,
     path::Path,
     time::{Duration, Instant},
 };
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use wlr_control::{
     client::{Client, ClientError, ClientOptions},
     discovery::{self, Endpoint, SOCKET_ENV, Source},
+    framing::FrameError,
     protocol::{
         DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet, Reply, Request,
         parse_manager_settings,
@@ -248,18 +250,11 @@ pub(super) fn quiesce_with_deadline(
         }
         Err(error) => error,
     };
-    let left = match (&error, &mut service) {
-        // It goes on, or has said itself that it cannot prove its end.
-        (ClientError::Refused(refusal), _) if refusal.code != ErrorCode::Terminating => false,
-        (ClientError::FailedAfterAccept(_), _) => false,
-        // A service that leaves removes its socket last, one that starts has
-        // none yet and stays.
-        (ClientError::NotRunning { .. }, Some(service)) => {
-            exited(service, deadline.min(Instant::now() + CLIENT_RETRY_BUDGET))?
-        }
-        (ClientError::NotRunning { .. }, None) => true,
-        (_, Some(service)) => exited(service, deadline)?,
-        (_, None) => false,
+    let left = match (leaving(&error), &mut service) {
+        (None, _) => false,
+        (Some(wait), Some(service)) => exited(service, deadline.min(Instant::now() + wait))?,
+        // Not an ExecStop, or the service had ended before it.
+        (Some(_), None) => matches!(error, ClientError::NotRunning { .. }),
     };
     if left {
         return left_quiescent(directory);
@@ -271,6 +266,38 @@ pub(super) fn quiesce_with_deadline(
             let context = request_error_context(&error, "manager quiesce failed");
             Err(error).context(context)
         }
+    }
+}
+
+/// How long the service is worth waiting for after `error`; `None` when the
+/// error says that it lives and does not leave by itself: it refused for another
+/// reason, speaks another protocol (a release before an update) or is silent.
+fn leaving(error: &ClientError) -> Option<Duration> {
+    match error {
+        ClientError::Refused(refusal) if refusal.code == ErrorCode::Terminating => {
+            Some(QUIESCE_CLIENT_BUDGET)
+        }
+        // A service that leaves stops listening before its last save and removes
+        // the socket after it. Without a socket it is about to end, or it only
+        // starts and stays.
+        ClientError::NotRunning { source, .. } if source.kind() == ErrorKind::NotFound => {
+            Some(CLIENT_RETRY_BUDGET)
+        }
+        ClientError::NotRunning { .. } => Some(QUIESCE_CLIENT_BUDGET),
+        // It has ended between the connection and the answer.
+        ClientError::ClosedBeforeReply
+        | ClientError::NotQuiesced(_)
+        | ClientError::Frame(FrameError::Incomplete { .. }) => Some(QUIESCE_CLIENT_BUDGET),
+        ClientError::Frame(FrameError::Io(error)) => {
+            let closed = matches!(
+                error.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+            );
+            closed.then_some(QUIESCE_CLIENT_BUDGET)
+        }
+        ClientError::ResultLost { cause } => leaving(cause),
+        ClientError::Unavailable { last, .. } => leaving(last),
+        _ => None,
     }
 }
 
@@ -449,7 +476,7 @@ fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
 mod tests {
     use std::{
         fs::{self, DirBuilder},
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         os::unix::{
             fs::DirBuilderExt,
             net::{UnixListener, UnixStream},
@@ -690,27 +717,20 @@ mod tests {
         assert!(status.success(), "fake manager failed: {status}");
     }
 
-    /// The answer of a manager that has begun to leave, and `service` as
-    /// systemd names its process.
-    fn quiesce_while_terminating(name: &str, service: &str) -> Result<()> {
+    /// `answer` of a manager to `quiesce`, whose process as systemd names it
+    /// goes on for `service` seconds.
+    fn quiesce_answered(
+        name: &str,
+        service: &str,
+        answer: impl FnOnce(UnixListener) + Send + 'static,
+    ) -> Result<()> {
         let directory = directory(name);
         let listener = UnixListener::bind(directory.join("manager.sock")).unwrap();
-        let manager = thread::spawn(move || {
-            let (mut peer, id) = quiesce_request(&listener);
-            let error = ErrorBody::new(ErrorCode::Terminating, "manager is terminating");
-            write_frame(
-                peer.get_mut(),
-                &ServerFrame::Error {
-                    id: Some(id),
-                    error,
-                },
-            )
-            .unwrap();
-        });
+        let manager = thread::spawn(move || answer(listener));
         let mut service = Command::new("sleep").arg(service).spawn().unwrap();
         let pinned = ExitWatch::of_pid(Pid::from_child(&service)).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        let hello = Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let hello = Duration::from_millis(500);
         let result = quiesce_with_deadline(&directory, deadline, hello, Some(pinned));
         let _ = service.kill();
         service.wait().unwrap();
@@ -719,12 +739,49 @@ mod tests {
         result
     }
 
+    fn refuse(listener: &UnixListener, code: ErrorCode) {
+        let (mut peer, id) = quiesce_request(listener);
+        let error = ErrorBody::new(code, "refused");
+        let id = Some(id);
+        write_frame(peer.get_mut(), &ServerFrame::Error { id, error }).unwrap();
+    }
+
     /// The session ended while systemd stops the unit.
     #[test]
-    fn quiesce_of_a_leaving_manager_waits_for_its_end() {
-        quiesce_while_terminating("leaving", "0.3").expect("it left a clean Store");
-        let error = quiesce_while_terminating("staying", "60").expect_err("it is still there");
-        assert!(error.to_string().contains("terminating"), "{error:#}");
+    fn quiesce_waits_for_a_manager_that_leaves() {
+        quiesce_answered("terminating", "1", |listener| {
+            refuse(&listener, ErrorCode::Terminating);
+        })
+        .expect("it left a clean Store");
+        quiesce_answered("dropped", "1", |listener| {
+            drop(quiesce_request(&listener));
+        })
+        .expect("it left a clean Store");
+        quiesce_answered("deaf", "3", drop).expect("it left a clean Store");
+    }
+
+    /// Whatever else it answers, it stays: systemd has to end it, now.
+    #[test]
+    fn quiesce_does_not_wait_for_a_manager_that_stays() {
+        fn at_once(name: &str, answer: impl FnOnce(UnixListener) + Send + 'static) {
+            let started = Instant::now();
+            quiesce_answered(name, "60", answer).expect_err("it is still there");
+            assert!(started.elapsed() < Duration::from_secs(4), "{name}");
+        }
+        at_once("older-release", |listener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let refusal = json!({"error":{"code":"unsupported-protocol",
+                "message":"protocol 2 is supported","supported":{"min":2,"max":2}}});
+            writeln!(stream, "{refusal}").unwrap();
+            let _ = stream.read(&mut [0; 512]);
+        });
+        at_once("recovery", |listener| {
+            refuse(&listener, ErrorCode::RecoveryRequired);
+        });
+        at_once("silent", |listener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read_to_end(&mut Vec::new());
+        });
     }
 
     #[test]
