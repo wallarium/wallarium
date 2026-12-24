@@ -55,21 +55,6 @@ pub(in crate::manager_runtime) mod played {
         report_later(server, outputs);
         server.poll_outputs().unwrap();
     }
-
-    /// A display answers under the name in the environment from now on: a new
-    /// watch of it starts with `first`.
-    pub(in crate::manager_runtime) fn display_answers(server: &mut Server, first: OutputsSnapshot) {
-        server.output_source.connect = Box::new(move |_| Ok(Box::new(Played(first.clone()))));
-    }
-
-    /// Nobody listens under the display's name from now on.
-    pub(in crate::manager_runtime) fn no_display(server: &mut Server) {
-        let over = OutputsSnapshot {
-            revision: 1,
-            outputs: WatchedOutputs::SessionOver,
-        };
-        display_answers(server, over);
-    }
 }
 
 /// What the live watch reports, as `poll_outputs` takes it.

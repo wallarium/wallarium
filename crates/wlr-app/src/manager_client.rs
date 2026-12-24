@@ -1,6 +1,7 @@
 //! The manager CLI speaks the control protocol through `wlr_control::client`.
 //! A successful hello is required before any command. `quiesce` pins the
-//! manager before hello and succeeds only after that process exits.
+//! manager before hello and succeeds only after that process exits; for one that
+//! leaves by itself its Store answers.
 //!
 //! Commands find the manager through [`wlr_control::discovery`], like every
 //! other client; only `quiesce`, which the service calls on itself, is always
@@ -12,16 +13,19 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::process::Pid;
 use serde_json::{Value, json};
 use wlr_control::{
     client::{Client, ClientError, ClientOptions},
     discovery::{self, Endpoint, SOCKET_ENV, Source},
     protocol::{
-        DesiredConfig, DesktopMode, ErrorBody, OutputSet, Reply, Request, parse_manager_settings,
+        DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet, Reply, Request,
+        parse_manager_settings,
     },
 };
 
 use wlr_host_env::ServiceStart;
+use wlr_process::exit_watch::ExitWatch;
 
 use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET};
 
@@ -201,7 +205,20 @@ pub(super) fn quiesce(directory: &Path) -> Result<()> {
         directory,
         Instant::now() + QUIESCE_CLIENT_BUDGET,
         QUIESCE_HELLO_WAIT,
+        service_process()?,
     )
+}
+
+/// The service's process, which systemd names to ExecStop in `$MAINPID` while
+/// it lives, pinned before anything is asked of it.
+fn service_process() -> Result<Option<ExitWatch>> {
+    let Ok(pid) = std::env::var("MAINPID") else {
+        return Ok(None);
+    };
+    let pid = pid.parse().ok().and_then(Pid::from_raw);
+    let pid = pid.context("$MAINPID is not a process id")?;
+    let watch = ExitWatch::of_pid(pid).context("pinning the service's process")?;
+    Ok(Some(watch))
 }
 
 /// [`quiesce`] with an explicit deadline and hello wait. The offer, result
@@ -210,31 +227,88 @@ pub(super) fn quiesce(directory: &Path) -> Result<()> {
 /// "from_revision","revision"}` (the form installers read) only after the
 /// pinned manager exited. A refusal is printed as `{"ok":false,"code",
 /// "error","after_accept"}` and fails the command.
+///
+/// `service` may be leaving by itself: the session ended while systemd stops
+/// the unit. It then refuses, drops the connection or is gone already, and
+/// what it left in its Store is the answer ([`left_quiescent`]).
 pub(super) fn quiesce_with_deadline(
     directory: &Path,
     deadline: Instant,
     hello_wait: Duration,
+    mut service: Option<ExitWatch>,
 ) -> Result<()> {
     let mut options = ClientOptions::new(CLIENT_NAME);
     options.retry_budget = CLIENT_RETRY_BUDGET;
     options.reply_wait = hello_wait;
     let client = Client::discover(Some(directory), options)?;
-    match client.quiesce(deadline) {
+    let error = match client.quiesce(deadline) {
         Ok(done) => {
-            println!(
-                "{}",
-                json!({"ok":true,"quiescent":true,"state_present":done.state_present,
-                    "from_revision":done.from_revision,"revision":done.revision})
-            );
-            Ok(())
+            certify(done.state_present, done.from_revision, done.revision);
+            return Ok(());
         }
-        Err(ClientError::Refused(error)) => refused_quiesce(&error, false),
-        Err(ClientError::FailedAfterAccept(error)) => refused_quiesce(&error, true),
-        Err(error) => {
+        Err(error) => error,
+    };
+    let left = match (&error, &mut service) {
+        // It goes on, or has said itself that it cannot prove its end.
+        (ClientError::Refused(refusal), _) if refusal.code != ErrorCode::Terminating => false,
+        (ClientError::FailedAfterAccept(_), _) => false,
+        // A service that leaves removes its socket last, one that starts has
+        // none yet and stays.
+        (ClientError::NotRunning { .. }, Some(service)) => {
+            exited(service, deadline.min(Instant::now() + CLIENT_RETRY_BUDGET))?
+        }
+        (ClientError::NotRunning { .. }, None) => true,
+        (_, Some(service)) => exited(service, deadline)?,
+        (_, None) => false,
+    };
+    if left {
+        return left_quiescent(directory);
+    }
+    match error {
+        ClientError::Refused(error) => refused_quiesce(&error, false),
+        ClientError::FailedAfterAccept(error) => refused_quiesce(&error, true),
+        error => {
             let context = request_error_context(&error, "manager quiesce failed");
             Err(error).context(context)
         }
     }
+}
+
+fn exited(process: &mut ExitWatch, deadline: Instant) -> Result<bool> {
+    // `wait` reports EINTR as "not yet".
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if process
+            .wait(left)
+            .context("waiting for the service's process")?
+        {
+            return Ok(true);
+        }
+        if left.is_zero() {
+            return Ok(false);
+        }
+    }
+}
+
+/// The manager has ended without an answer. A clean end is the last thing it
+/// saves.
+fn left_quiescent(directory: &Path) -> Result<()> {
+    let state = crate::config::read_boot_state(directory)?;
+    ensure!(
+        !state.as_ref().is_some_and(|state| state.runtime_active),
+        "the manager ended without proving the end of its wallpapers"
+    );
+    let revision = state.as_ref().map_or(0, |state| state.revision);
+    certify(state.is_some(), revision, revision);
+    Ok(())
+}
+
+fn certify(state_present: bool, from_revision: u64, revision: u64) {
+    println!(
+        "{}",
+        json!({"ok":true,"quiescent":true,"state_present":state_present,
+            "from_revision":from_revision,"revision":revision})
+    );
 }
 
 fn request_error_context(error: &ClientError, otherwise: &'static str) -> &'static str {
@@ -602,6 +676,7 @@ mod tests {
             &directory,
             Instant::now() + Duration::from_secs(5),
             QUIESCE_HELLO_WAIT_TEST,
+            None,
         );
         if result.is_err() {
             let _ = child.kill();
@@ -613,6 +688,43 @@ mod tests {
             "the late offer should be accepted: {result:?}"
         );
         assert!(status.success(), "fake manager failed: {status}");
+    }
+
+    /// The answer of a manager that has begun to leave, and `service` as
+    /// systemd names its process.
+    fn quiesce_while_terminating(name: &str, service: &str) -> Result<()> {
+        let directory = directory(name);
+        let listener = UnixListener::bind(directory.join("manager.sock")).unwrap();
+        let manager = thread::spawn(move || {
+            let (mut peer, id) = quiesce_request(&listener);
+            let error = ErrorBody::new(ErrorCode::Terminating, "manager is terminating");
+            write_frame(
+                peer.get_mut(),
+                &ServerFrame::Error {
+                    id: Some(id),
+                    error,
+                },
+            )
+            .unwrap();
+        });
+        let mut service = Command::new("sleep").arg(service).spawn().unwrap();
+        let pinned = ExitWatch::of_pid(Pid::from_child(&service)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let hello = Duration::from_secs(1);
+        let result = quiesce_with_deadline(&directory, deadline, hello, Some(pinned));
+        let _ = service.kill();
+        service.wait().unwrap();
+        manager.join().unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        result
+    }
+
+    /// The session ended while systemd stops the unit.
+    #[test]
+    fn quiesce_of_a_leaving_manager_waits_for_its_end() {
+        quiesce_while_terminating("leaving", "0.3").expect("it left a clean Store");
+        let error = quiesce_while_terminating("staying", "60").expect_err("it is still there");
+        assert!(error.to_string().contains("terminating"), "{error:#}");
     }
 
     #[test]
@@ -637,7 +749,7 @@ mod tests {
             }
             peer.read::<ClientFrame>().unwrap()
         });
-        let result = quiesce_with_deadline(&directory, deadline, QUIESCE_HELLO_WAIT_TEST);
+        let result = quiesce_with_deadline(&directory, deadline, QUIESCE_HELLO_WAIT_TEST, None);
         let finished = Instant::now();
         let after_offer = manager.join().unwrap();
         fs::remove_dir_all(&directory).unwrap();

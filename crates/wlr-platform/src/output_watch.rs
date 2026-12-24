@@ -136,17 +136,24 @@ impl OutputWatch {
     /// Connects to the display of this session, Wayland or X11, and starts
     /// watching. `wake`, if any, is woken after every change of the snapshot.
     /// When nobody listens on the display the environment names, its session is
-    /// over, and that is all the watch says.
+    /// over, and that is all the watch says. `over` runs once, as soon as the
+    /// end of the session is known, whatever the woken owner is busy with.
     ///
     /// # Errors
     /// [`OutputsError::NoDisplay`] when the environment names no display of
     /// this machine or it cannot be tried, [`OutputsError::Io`] when the thread
     /// cannot be created. What happens to the connection later shows in the
     /// snapshot.
-    pub fn start(wake: Option<std::task::Waker>) -> Result<Self, OutputsError> {
+    pub fn start(
+        wake: Option<std::task::Waker>,
+        over: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, OutputsError> {
         match DisplaySession::from_env() {
-            Ok(session) => Self::watch(session, wake).map_err(OutputsError::Io),
-            Err(DisplayError::Gone(_)) => Ok(Self::over()),
+            Ok(session) => Self::watch(session, wake, over).map_err(OutputsError::Io),
+            Err(DisplayError::Gone(_)) => {
+                over();
+                Ok(Self::over())
+            }
             Err(error) => Err(OutputsError::NoDisplay {
                 backend: crate::backend::Backend::from_env().name(),
                 source: Box::new(error),
@@ -163,7 +170,11 @@ impl OutputWatch {
         }
     }
 
-    fn watch(session: DisplaySession, wake: Option<std::task::Waker>) -> io::Result<Self> {
+    fn watch(
+        session: DisplaySession,
+        wake: Option<std::task::Waker>,
+        over: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         let (stop, stopped) = UnixStream::pair()?;
         let latest = Arc::new(Mutex::new(Latest::default()));
         let published = Arc::clone(&latest);
@@ -216,6 +227,7 @@ impl OutputWatch {
                     Err(lost)
                 });
                 if ended == Ended::SessionOver {
+                    over();
                     publish(WatchedOutputs::SessionOver);
                 }
             })?;
@@ -238,7 +250,10 @@ impl OutputWatch {
     ///
     /// # Errors
     /// Always: the caller learns outputs from one-shot enumerations.
-    pub fn start(_wake: Option<std::task::Waker>) -> Result<Self, crate::OutputsError> {
+    pub fn start(
+        _wake: Option<std::task::Waker>,
+        _over: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, crate::OutputsError> {
         Err(unsupported())
     }
 

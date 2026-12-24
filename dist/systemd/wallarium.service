@@ -22,6 +22,9 @@ Delegate=yes
 DelegateSubgroup=manager
 TimeoutStartSec=45
 TimeoutStopSec=30
+# The service leaves by itself when its session ends, and says so at once: a start by the next session
+# then waits for it (decision `manager/service-leaves-with-the-session`).
+NotifyAccess=main
 UMask=0077
 # The manager exits 0 on every orderly path (quiesce, a stop from systemd) and
 # non-zero on a crash or a stop signal from a foreign process (decision `manager/sigterm-sender-check`).

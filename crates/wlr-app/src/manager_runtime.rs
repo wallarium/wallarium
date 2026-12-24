@@ -3034,7 +3034,11 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         )
     };
     server.stopping_since = Some(Instant::now());
-    let cause = stop_cause(server.quiesce.is_some(), stop.is_stopped(), result.is_ok());
+    let cause = if server.quiesce.is_none() && !stop.is_stopped() && server.session_over() {
+        "session-over"
+    } else {
+        stop_cause(server.quiesce.is_some(), stop.is_stopped(), result.is_ok())
+    };
     server.journal_stop_phase("loop-exit", format_args!(r#","cause":"{cause}""#));
     // Only a signal sets the stop flag inside the loop; quiesce breaks it with
     // `server.quiesce` and leaves the flag clear.
@@ -4625,7 +4629,6 @@ impl Server {
             // End any superseded change before owing the new revision for
             // each output (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&touched);
-            self.reach_display();
             let mut revoked = Vec::new();
             if activation == Some(Activation::Apply) {
                 for name in touched {

@@ -273,6 +273,7 @@ impl OutputSource {
         )
     }
 
+    /// Whether the session this service belongs to has ended.
     fn session_over(&self) -> bool {
         self.now() == Some(WatchedOutputs::SessionOver)
     }
@@ -283,10 +284,17 @@ impl OutputSource {
     }
 }
 
+/// Runs on the thread of the watch: the loop can be busy for seconds, with a
+/// slow disk say, while the next session already starts the service.
+fn session_over() {
+    #[cfg(target_os = "linux")]
+    crate::service_supervisor::notify_stopping();
+}
+
 impl Default for OutputSource {
     fn default() -> Self {
         Self::new(Box::new(|wake| {
-            let watch = wlr_platform::OutputWatch::start(Some(wake))?;
+            let watch = wlr_platform::OutputWatch::start(Some(wake), session_over)?;
             Ok(Box::new(watch))
         }))
     }
@@ -402,9 +410,8 @@ impl super::Server {
     /// `manager/compositor-loss-is-a-restart`). The one question about it:
     /// whoever starts a display process asks here and otherwise leaves the
     /// launch owed or the restart pending. The watch answers as of now, so it
-    /// does not matter what the loop has read before. The watch, or a command
-    /// after the session ended ([`Self::reach_display`]), wakes the loop that
-    /// takes the launches.
+    /// does not matter what the loop has read before. The watch wakes the loop
+    /// that takes the launches.
     pub(crate) fn launches_wait_for_display(&self) -> bool {
         !self.output_source.usable()
     }
@@ -420,35 +427,10 @@ impl super::Server {
         worker.compositor_lost || (worker.exhausted.is_none() && self.launches_wait_for_display())
     }
 
-    /// The command being accepted owes its changes. After the session ended
-    /// the next one often takes the same display name, so the command
-    /// connects again; the display is then as good as at the manager's start,
-    /// for these changes and for every launch that waited. If none answers,
-    /// the changes end `failed` at once: their assignments stay desired and
-    /// their launches wait.
-    pub(crate) fn reach_display(&mut self) {
-        if !self.output_source.session_over() || !self.rejections.waiting() {
-            return;
-        }
-        let gone = match self.output_source.connect(&self.waker) {
-            Err(error) => Some(error.to_string()),
-            Ok(()) if self.output_source.session_over() => Some("nobody listens on it".to_owned()),
-            Ok(()) => None,
-        };
-        if let Some(gone) = gone {
-            self.fail_waiting_transactions(&format!(
-                "the desktop session ended and no other display answers: {gone}"
-            ));
-            return;
-        }
-        eprintln!("manager: a display answers again after the session ended");
-        // Nothing is known about its monitors until the new watch reports.
-        self.seen_outputs.lost();
-        // It followed the ended session too; the other sources connect again
-        // by themselves.
-        if let Err(error) = self.signals.restart_idle(&self.waker) {
-            eprintln!("manager: restarting the idle source: {error:#}");
-        }
+    /// The display of this session is gone for good, and the service leaves
+    /// with it (decision `manager/service-leaves-with-the-session`).
+    pub(crate) fn session_over(&self) -> bool {
+        self.output_source.session_over()
     }
 
     /// The `list-outputs` lister of `serve`: every answer also reaches the

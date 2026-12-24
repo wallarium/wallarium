@@ -266,11 +266,6 @@ impl Rejections {
         self.owed.get(output).map(|debt| debt.revision)
     }
 
-    /// Some accepted change waits to be shown.
-    pub(super) fn waiting(&self) -> bool {
-        !self.owed.is_empty()
-    }
-
     pub(super) fn cleanup_deadline(&self) -> Option<Instant> {
         self.owed
             .values()
