@@ -30,9 +30,9 @@ previous wallpaper stays in place and the picker shows **Wallpaper “…” was
 The same reason appears in the service log (`journalctl --user -u wallarium.service -b`), and
 `wallarium preview` prints it in the terminal.
 
-In the latest check of the developer's library, 69 of its 70 scenes loaded and drew; the remaining
-one is refused because the pages of its animated textures are larger than the memory limit for one
-texture. Loading proves that nothing is refused, not that every frame
+In the latest check of the developer's library, 71 of its 73 scenes loaded and drew. Of the other two,
+one has more script code than the limit allows, and the script of the other calls a function Wallarium
+does not have. Loading proves that nothing is refused, not that every frame
 matches Wallpaper Engine.
 
 ## Scene
