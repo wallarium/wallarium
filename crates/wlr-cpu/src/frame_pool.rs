@@ -11,6 +11,8 @@ use std::{
 
 use crate::worker_set::{Affinity, WorkerSet};
 
+/// Workers the shared pool is created with.
+pub const THREADS: usize = 4;
 const CHUNKS_PER_THREAD: usize = 3;
 /// Keep adjacent workers from writing into the same cache line where possible.
 pub const CHUNK_ALIGNMENT: usize = 8;
@@ -23,6 +25,11 @@ impl FramePool {
     /// Returns the number of workers in the pool.
     pub fn current_num_threads(&self) -> usize {
         self.0.current_num_threads()
+    }
+
+    /// Runs `job` on a worker without waiting for it.
+    pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        self.0.spawn(job);
     }
 }
 

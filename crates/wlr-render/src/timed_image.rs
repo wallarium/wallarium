@@ -4,29 +4,30 @@
 use std::time::Duration;
 
 use wlr_content::{
-    CpuFrameView, FrameStore, RawImage, RawImageSource, TexelLayout, TextureAddress, TextureFilter,
+    CpuFrameView, FrameStore, RawImage, RawImageSource, TextureAddress, TextureFilter,
     TextureSampling, VideoTextureBinding, VideoTextureId,
 };
 
-use super::{Gpu, ImageTarget, RenderError, authored};
+use super::{
+    Gpu, ImageTarget, RenderError, authored,
+    frame_upload::{FrameUploads, UploadLayout},
+};
 
-/// The native level an animated frame is uploaded in before the GPU copies its
-/// canvas out of it, when the device samples the stored layout.
-fn native_level(source: &RawImageSource, bc: bool) -> Option<&FrameStore> {
-    match source.image() {
-        RawImage::Animated(frames)
-            if frames.texels().is_block_compressed()
-                && authored::upload_texels(frames.texels(), frames.storage(), false, bc)
-                    == frames.texels() =>
-        {
-            Some(frames)
-        }
-        _ => None,
-    }
+/// How frames are uploaded: in the stored layout, or as the canvas when the GPU
+/// cannot sample it.
+fn upload_layout(frames: &FrameStore, bc: bool) -> UploadLayout {
+    let texels = authored::upload_texels(frames.texels(), frames.storage(), false, bc);
+    let extent = if texels == frames.texels() {
+        frames.storage()
+    } else {
+        frames.extent()
+    };
+    UploadLayout { texels, extent }
 }
 
-/// Bytes one GPU usage of an imported picture or animation holds: its canvas
-/// and, for block-compressed frames, the level each shown frame is copied from.
+/// Bytes one GPU usage of an imported picture or animation holds: its canvas,
+/// the upload buffers of an animation and, for block-compressed frames, the
+/// level each shown frame is copied from.
 /// The pixels themselves are owned and accounted by Content.
 pub(super) fn reservation(source: &RawImageSource, bc: bool) -> Result<u64, RenderError> {
     let canvas = authored::rgba_bytes(source.extent())?;
@@ -37,15 +38,23 @@ pub(super) fn reservation(source: &RawImageSource, bc: bool) -> Result<u64, Rend
             "raw image bytes disagree with its canvas".into(),
         ));
     }
-    let Some(frames) = native_level(source, bc) else {
+    let RawImage::Animated(frames) = source.image() else {
         return Ok(canvas);
     };
+    let layout = upload_layout(frames, bc);
     // Also checks the level against the texture limits.
-    authored::rgba_bytes(frames.storage())?;
-    frames
-        .texels()
-        .level_bytes(frames.storage())
-        .and_then(|bytes| bytes.checked_add(canvas + authored::COPY_UNIFORM_BYTES))
+    authored::rgba_bytes(layout.extent)?;
+    let level = if layout.texels.is_block_compressed() {
+        layout
+            .texels
+            .level_bytes(layout.extent)
+            .and_then(|bytes| bytes.checked_add(authored::COPY_UNIFORM_BYTES))
+    } else {
+        Some(0)
+    };
+    level
+        .and_then(|bytes| bytes.checked_add(canvas))
+        .and_then(|bytes| bytes.checked_add(layout.reservation()))
         .ok_or_else(|| RenderError::Input("animated frame level bytes overflow".into()))
 }
 
@@ -61,9 +70,13 @@ pub(super) fn prepare(
         _ => authored::new_target(gpu, source.extent())?,
     };
     let mut frames = RetainedFrames::new(source);
-    frames.crop = native_level(source, gpu.bc_textures())
-        .map(|frames| FrameCrop::new(gpu, frames).map(Box::new))
-        .transpose()?;
+    if let RawImage::Animated(store) = source.image()
+        && upload_layout(store, gpu.bc_textures())
+            .texels
+            .is_block_compressed()
+    {
+        frames.crop = Some(Box::new(FrameCrop::new(gpu, store)?));
+    }
     Ok((target, TimedSource::Retained(frames)))
 }
 
@@ -87,8 +100,12 @@ pub(super) struct RetainedFrames {
     source: RawImageSource,
     /// Frame the canvas holds; `None` until an animation's first update.
     shown: Option<usize>,
-    /// The expanded frame, kept to reuse its memory.
-    level: Vec<u8>,
+    /// Position and frame of the production being recorded; the canvas holds the
+    /// frame once that production is submitted.
+    recorded: Option<(Duration, usize)>,
+    /// Position of the last submitted update.
+    position: Option<Duration>,
+    uploads: FrameUploads,
     crop: Option<Box<FrameCrop>>,
     /// Script-owned animation position (`ITextureAnimation` detached from
     /// the shared clock, decision `scene/get-texture-animation`); `None` follows the scene clock.
@@ -183,13 +200,31 @@ impl TimedSource {
         }
     }
 
-    /// Makes the next update write the canvas again: the frame it recorded last
-    /// may never have reached the queue.
-    pub(super) fn forget_frame(&mut self) {
-        if let Self::Retained(frames) = self
-            && matches!(frames.source.image(), RawImage::Animated(_))
-        {
-            frames.shown = None;
+    /// Forgets what a production that was never submitted recorded.
+    pub(super) fn begin_production(&mut self) {
+        if let Self::Retained(frames) = self {
+            frames.recorded = None;
+        }
+    }
+
+    /// Takes the recorded frame as shown and prepares the next one.
+    pub(super) fn production_submitted(&mut self, gpu: &Gpu) {
+        if let Self::Retained(frames) = self {
+            frames.submitted(gpu);
+        }
+    }
+
+    /// Frees the upload buffers of a display that stops for long.
+    pub(super) fn release_uploads(&mut self) {
+        if let Self::Retained(frames) = self {
+            frames.uploads = FrameUploads::default();
+        }
+    }
+
+    pub(super) fn upload_buffers(&self) -> usize {
+        match self {
+            Self::Retained(frames) => frames.uploads.buffers(),
+            Self::Video(_) => 0,
         }
     }
 
@@ -247,7 +282,9 @@ impl RetainedFrames {
             // immutable pixels are shared, never GPU upload state.
             source: source.clone(),
             shown: matches!(source.image(), RawImage::Static(_)).then_some(0),
-            level: Vec::new(),
+            recorded: None,
+            position: None,
+            uploads: FrameUploads::default(),
             crop: None,
             clock: None,
         }
@@ -259,8 +296,11 @@ impl RetainedFrames {
 
     /// The frame to put into the canvas for `time`, unless it already holds it.
     fn select(&mut self, time: Duration) -> Option<usize> {
-        let index = self.source.frame_index(self.clock.unwrap_or(time));
-        (self.shown.replace(index) != Some(index)).then_some(index)
+        let position = self.clock.unwrap_or(time);
+        let index = self.source.frame_index(position);
+        self.recorded = Some((position, index));
+        // The canvas counts as written only after the submission.
+        (self.shown.take() != Some(index)).then_some(index)
     }
 
     fn update(
@@ -277,19 +317,47 @@ impl RetainedFrames {
         let RawImage::Animated(frames) = self.source.image() else {
             return;
         };
+        let layout = upload_layout(frames, gpu.bc_textures());
+        let level = self.crop.as_ref().map_or(target, |crop| &crop.level);
+        if self.uploads.copy(encoder, index, layout, &level.texture) {
+            level.source_uploads.record();
+        } else if layout.texels == frames.texels() {
+            let mut pixels = Vec::new();
+            frames.expand(index, &mut pixels);
+            level.write_source_pixels(gpu, 0, layout.extent, &pixels, layout.texels);
+        } else {
+            level.write_source(gpu, 0, &frames.rgba(index));
+        }
         if let Some(crop) = &self.crop {
-            frames.expand(index, &mut self.level);
-            let storage = frames.storage();
-            crop.level
-                .write_source_pixels(gpu, 0, storage, &self.level, frames.texels());
             crop.copy
                 .draw_from(gpu, encoder, &target.view, frames.offset(index));
             target.source_uploads.record();
-        } else if frames.texels() == TexelLayout::Rgba8 {
-            frames.expand(index, &mut self.level);
-            target.write_source_pixels(gpu, 0, frames.extent(), &self.level, TexelLayout::Rgba8);
+        }
+    }
+
+    fn submitted(&mut self, gpu: &Gpu) {
+        let Some((position, index)) = self.recorded.take() else {
+            return;
+        };
+        self.shown = Some(index);
+        let step = self
+            .position
+            .replace(position)
+            .map_or(Duration::ZERO, |last| position.saturating_sub(last));
+        let RawImage::Animated(frames) = self.source.image() else {
+            return;
+        };
+        self.uploads.submitted(gpu);
+        // The next production comes a step later; a slower one skips frames.
+        let expected = frames.frame_index(position.saturating_add(step));
+        let next = if expected == index {
+            frames.following(position)
         } else {
-            target.write_source(gpu, 0, &frames.rgba(index));
+            Some(expected)
+        };
+        if let Some(next) = next {
+            let layout = upload_layout(frames, gpu.bc_textures());
+            self.uploads.prepare(gpu, &self.source, next, layout);
         }
     }
 }

@@ -808,7 +808,8 @@ impl SourceCore {
     /// Applies the group pause policy: the source pauses only when every
     /// member is paused and no member still bootstraps (as in the group loop).
     /// A source with no attached surface pauses too: nothing shows it, and it
-    /// resumes without a time jump when a surface comes back.
+    /// resumes without a time jump when a surface comes back. Until then it keeps
+    /// no frames prepared ahead.
     pub(super) fn sync_pause(&mut self, now: Instant) -> Result<(), RenderError> {
         let result = self.sync_pause_inner(now);
         result.map_err(|error| self.fail(error))
@@ -842,6 +843,9 @@ impl SourceCore {
             pause,
             now,
         )?;
+        if !self.slots.iter().any(|slot| slot.attached) {
+            producer.release_prepared_frames();
+        }
         let audio = Self::audio_clock(self.management.as_ref());
         let repaced = producer
             .frame_paced_service_interval(audio, frame_interval)

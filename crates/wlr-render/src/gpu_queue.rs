@@ -182,6 +182,16 @@ impl GpuQueue {
         self.shared(|_| slice.map_async(wgpu::MapMode::Read, callback));
     }
 
+    /// Maps `slice` for writing and runs `callback` once the GPU no longer uses
+    /// its buffer.
+    pub fn map_write(
+        &self,
+        slice: wgpu::BufferSlice<'_>,
+        callback: impl FnOnce(Result<(), wgpu::BufferAsyncError>) + Send + 'static,
+    ) {
+        self.shared(|_| slice.map_async(wgpu::MapMode::Write, callback));
+    }
+
     /// Stages a buffer write for the next submission.
     pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
         self.shared(|queue| queue.write_buffer(buffer, offset, data));

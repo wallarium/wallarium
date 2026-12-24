@@ -502,6 +502,14 @@ impl GroupProducer {
         }
     }
 
+    /// Frees what a source nobody shows prepared for its next frames.
+    pub(super) fn release_prepared_frames(&mut self) {
+        match self {
+            Self::Scene(producer) => producer.release_prepared_frames(),
+            Self::Video(_) | Self::Web(_) => {}
+        }
+    }
+
     pub(super) fn source_upload_count(&self) -> Option<u64> {
         match self {
             Self::Scene(producer) => producer.source_upload_count(),
