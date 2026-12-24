@@ -1781,11 +1781,7 @@ fn a_lost_display_never_refuses_the_change_of_a_separate_process() {
 /// A and B share a process, C joins them. While the process of all three
 /// prepares, A is removed and the shared one dies. The next `start` has
 /// nothing to show on A, so it owes A no change.
-///
-/// A known defect: it does, and that change never ends. Drop `should_panic`
-/// with its repair.
 #[test]
-#[should_panic(expected = "start owes the removed A a change")]
 fn a_start_owes_nothing_to_an_output_removed_while_its_change_prepared() {
     let mut world = World::new();
     let [first, _] = world.good.clone();

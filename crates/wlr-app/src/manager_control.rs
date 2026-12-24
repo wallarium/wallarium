@@ -1732,6 +1732,7 @@ impl Server {
                         automatic: self.desktop.automatic_paused(name, &power),
                     },
                     wallpaper: None,
+                    absent: None,
                     confirmed: state
                         .and_then(|state| state.confirmed.as_ref())
                         .map(|assignment| cache.wire(assignment)),
@@ -1798,7 +1799,7 @@ impl Server {
                 }
             })
             .collect();
-        Status {
+        let mut status = Status {
             revision: self.revision,
             durability_unknown: self.uncertain,
             previous_owner_unconfirmed: self.unclean_owner,
@@ -1815,7 +1816,11 @@ impl Server {
             config: self.settings.as_ref().map(|desk| desk.status()),
             installation: self.installation.status(),
             diagnostics: None,
+        };
+        if let Some(desk) = &self.settings {
+            desk.name_wallpapers(&mut status);
         }
+        status
     }
 
     /// Unstable internal diagnostic details.

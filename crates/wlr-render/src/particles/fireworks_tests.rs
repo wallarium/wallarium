@@ -1,8 +1,8 @@
-use super::wave2_bench_tests::{heavy_turbulence, snow_946001349};
+use super::wave2_bench_tests::snow_946001349;
 use super::*;
 use wlr_content::{
-    MaterialTexture, ParticleEventChild, ParticleRefraction, ParticleRope, ParticleTrail,
-    SceneDraw, TextureAddress, TextureFilter, TextureInfo, TextureSampling,
+    MaterialTexture, ParticleEventChild, ParticleRefraction, ParticleTrail, SceneDraw,
+    TextureAddress, TextureFilter, TextureInfo, TextureSampling,
 };
 
 fn sprite() -> ParticleSystem {
@@ -83,101 +83,14 @@ pub(super) fn scene(particles: Vec<ParticleSystem>, extent: [u32; 2]) -> Scene {
 }
 
 #[test]
-fn continuous_snapshot_reservation_scales_with_pool_capacity() {
-    let snapshot_bytes = |max_count| {
+fn a_scene_reserves_memory_for_every_particle_it_may_keep() {
+    let bytes = |max_count| {
         let mut system = snow_946001349();
         system.max_count = max_count;
-        let mut input = scene(vec![system], [4, 4]);
-        let with_field = reservation(&input).unwrap();
-        let tracks = continuous::reservation(&input.particles[0]).unwrap();
-        input.particles[0].turbulence = None;
-        with_field - reservation(&input).unwrap() - tracks
+        reservation(&scene(vec![system], [4, 4])).unwrap()
     };
-    let small = 1025;
-    let large = 2049;
-    let slot_bytes = Simulation::SNAPSHOT_SLOT_BYTES;
-    assert!(slot_bytes > 0);
-    let small_bytes = snapshot_bytes(small);
-    let large_bytes = snapshot_bytes(large);
-    assert!(small_bytes >= u64::from(small) * slot_bytes);
-    assert!(large_bytes >= u64::from(large) * slot_bytes);
-    let added_slots = u64::from(large - small);
-    let added_prefix = added_slots / frame_pool::CHUNK_ALIGNMENT as u64;
-    assert_eq!(
-        large_bytes - small_bytes,
-        added_slots * slot_bytes + added_prefix * std::mem::size_of::<usize>() as u64
-    );
-}
-
-#[test]
-fn continuous_scene_reserves_broadcast_chunks_once() {
-    let system = snow_946001349();
-    let simulation = Simulation::validated(&system, SEED).unwrap();
-    assert!(simulation.max_snapshot_batch(false) >= PARALLEL_MIN_PARTICLES);
-    let one = reservation(&scene(vec![system], [4, 4])).unwrap();
-    let two = reservation(&scene(vec![snow_946001349(), snow_946001349()], [4, 4])).unwrap();
-    assert_eq!(two - one, one - continuous::Batch::CHUNK_BYTES);
-}
-
-#[test]
-fn analytic_snapshot_reservation_includes_partial_prefix_block() {
-    let mut system = heavy_turbulence();
-    system.max_count = 32;
-    system.rate = 8.;
-    system.lifetime = [1.; 2];
-    let mut input = scene(vec![system], [4, 4]);
-    let eight_births = reservation(&input).unwrap();
-    input.particles[0].rate = 8.25;
-    let nine_births = reservation(&input).unwrap();
-    assert_eq!(
-        nine_births - eight_births,
-        Simulation::SNAPSHOT_SLOT_BYTES + std::mem::size_of::<usize>() as u64
-    );
-}
-
-#[test]
-fn continuous_snapshot_buffers_push_scene_over_profile_limit() {
-    const CHILD_SLOTS: u32 = 128;
-    let segments = ParticleRope::MAX_TRAIL_SEGMENTS;
-    let max_rope_particles = (ParticleRope::MAX_SEGMENTS / u64::from(segments)) as u32;
-    let mut child = sprite();
-    child.rate = 0.;
-    child.start_time = 0.;
-    child.emission_burst = Some(max_rope_particles);
-    child.turbulence = snow_946001349().turbulence;
-    child.rope = Some(ParticleRope::Trail {
-        length: 1.,
-        segments,
-    });
-    let mut root = sprite();
-    root.event_children.push(ParticleEventChild {
-        trigger: wlr_content::ParticleEventTrigger::Death,
-        probability: 1.,
-        max_count: CHILD_SLOTS,
-        systems: vec![child],
-    });
-    let mut input = scene(vec![root], [4, 4]);
-    let old_estimate = |input: &mut Scene, max_count| {
-        let child = &mut input.particles[0].event_children[0].systems[0];
-        child.max_count = max_count;
-        let tracks = continuous::reservation(child).unwrap();
-        let turbulence = child.turbulence.take();
-        let bytes = reservation(input).unwrap() + u64::from(CHILD_SLOTS) * tracks;
-        input.particles[0].event_children[0].systems[0].turbulence = turbulence;
-        bytes
-    };
-    let limit = crate::SCENE_GPU_PROFILE_BYTES;
-    let at_one = old_estimate(&mut input, 1);
-    let capacity_step = old_estimate(&mut input, 2) - at_one;
-    let max_count = 1 + (limit - at_one - 1) / capacity_step;
-    assert!(max_count <= u64::from(max_rope_particles));
-    let old = old_estimate(&mut input, u32::try_from(max_count).unwrap());
-
-    // This particle-only scene has no other retained charges or initialization
-    // extras. These are the bytes SceneRenderer::prepare compares to the limit.
-    assert!(old < limit, "old reservation {old}, limit {limit}");
-    let new = reservation(&input).unwrap();
-    assert!(new > limit, "new reservation {new}, limit {limit}");
+    let each = Simulation::BYTES_EACH + size_of::<Instance>() as u64;
+    assert_eq!(bytes(2049) - bytes(1025), 1024 * each);
 }
 
 #[test]
@@ -191,12 +104,11 @@ fn trail_velocity_basis_direct_profiles_and_snapshot_authority_are_bounded() {
     system.velocity_min = [100., 0., 0.];
     system.velocity_max = system.velocity_min;
     system.speed = 2.;
-    let mut simulation = Simulation::new(&system, SEED).unwrap();
+    let simulation = Simulation::new(&system, SEED).unwrap();
     let sample = simulation
-        .sample_state(1, Duration::from_secs(1), Duration::ZERO, true, &mut 0)
-        .unwrap()
+        .state_at(1, Duration::from_secs(1), Duration::ZERO)
         .unwrap();
-    assert_eq!(sample.velocity, [200., 0., 0., 0.]);
+    assert_eq!(sample.velocity, [200., 0., 0.]);
     assert_eq!(sample.position_size, [0., 0., 0., 1.]);
     let eye = local_eye([
         [2., 0., 0., 0.],
@@ -224,22 +136,16 @@ fn trail_velocity_basis_direct_profiles_and_snapshot_authority_are_bounded() {
     let age = Duration::from_millis(500);
     let reference = Simulation::new(&birth, SEED)
         .unwrap()
-        .particle_state(1, absolute, 0.5, true)
+        .particle_state(1, absolute, 0.5)
         .unwrap();
     let mut event = Simulation::new(&birth, SEED).unwrap();
-    event.source_origin = absolute;
-    assert_eq!(
-        event
-            .sample_state(1, Duration::ZERO, age, true, &mut 0)
-            .unwrap()
-            .unwrap(),
-        reference
-    );
+    event.start_run(SEED, absolute, None);
+    assert_eq!(event.state_at(1, Duration::ZERO, age).unwrap(), reference);
     assert_ne!(
         reference,
         Simulation::new(&birth, SEED)
             .unwrap()
-            .particle_state(1, Duration::ZERO, 0.5, true)
+            .particle_state(1, Duration::ZERO, 0.5)
             .unwrap()
     );
     let mut refract = scene(vec![refractive([128, 128, 0, 255])], [4, 1]);

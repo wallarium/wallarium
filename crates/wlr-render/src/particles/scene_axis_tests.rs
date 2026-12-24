@@ -222,8 +222,10 @@ fn assert_visible_pointer_attraction(gpu: &Gpu, system: ParticleSystem, emitter_
         camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     };
-    let mut renderer = crate::SceneRenderer::new(gpu, &scene, wgpu::TextureFormat::Rgba8Unorm)
-        .expect("pointer attraction scene");
+    let new = || {
+        crate::SceneRenderer::new(gpu, &scene, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("pointer attraction scene")
+    };
     let centroid = |renderer: &mut crate::SceneRenderer| {
         let pixels = renderer
             .capture(gpu, SIZE, TIME, 0)
@@ -231,8 +233,10 @@ fn assert_visible_pointer_attraction(gpu: &Gpu, system: ParticleSystem, emitter_
         red_centroid(&pixels, SIZE[0])
     };
     // Exactly one particle has spawned at t=1 s and stays at the emitter
-    // without a pointer. Capture that same source time with the pointer set.
-    let baseline = centroid(&mut renderer);
+    // without a pointer. A pointer moves only what comes after it, so the other
+    // capture is of a scene that had it from the start.
+    let baseline = centroid(&mut new());
+    let mut renderer = new();
     renderer
         .set_camera_sample(Some(POINTER), SIZE)
         .expect("pointer sample above the emitter");

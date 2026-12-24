@@ -91,7 +91,7 @@ impl Desk {
 
 fn shown<'a>(resolved: &'a Resolved, output: &str) -> &'a Assignment {
     match &resolved.monitors[output] {
-        Planned::Show(assignment) => assignment,
+        Planned::Show { assignment, .. } => assignment,
         other => panic!("{output}: {other:?}"),
     }
 }
@@ -157,7 +157,7 @@ fn the_long_example_gives_each_monitor_its_own() {
     assert_eq!(laptop.properties.len(), 1);
 
     // The preset sounds as its base.
-    let volume = |name: &str| resolved.sound[&Path::new("/shelf").join(name)].volume;
+    let volume = |name: &str| resolved.sound[&Path::new("/shelf").join(name)].audio.volume;
     assert_eq!((volume("2282120494"), volume("aurora")), (Some(30), None));
     assert_eq!(resolved.sound.len(), 2);
 
@@ -258,7 +258,10 @@ fn a_section_is_found_by_any_name_of_the_wallpaper() {
     let by_path =
         "[monitor.any]\nwallpaper = \"aurora\"\n[wallpaper.\"~/Wallpapers/aurora\"]\nvolume = 7\n";
     let resolved = desk.resolve(by_path);
-    assert_eq!(resolved.sound[Path::new("/shelf/aurora")].volume, Some(7));
+    assert_eq!(
+        resolved.sound[Path::new("/shelf/aurora")].audio.volume,
+        Some(7)
+    );
     // A change goes into the section that is there.
     let request = json!({"wallpapers": [{"wallpaper": "aurora", "set": {"volume": 9}}]});
     assert_eq!(desk.after(by_path, request), by_path.replace('7', "9"));
@@ -270,7 +273,10 @@ fn a_section_is_found_by_any_name_of_the_wallpaper() {
     assert_ne!(both, renamed);
     for text in [&both, &renamed] {
         let resolved = desk.resolve(text);
-        assert_eq!(resolved.sound[Path::new("/shelf/aurora")].volume, Some(8));
+        assert_eq!(
+            resolved.sound[Path::new("/shelf/aurora")].audio.volume,
+            Some(8)
+        );
         for name in ["aurora", "~/Wallpapers/aurora"] {
             let request = json!({"wallpapers": [
                 {"wallpaper": name, "outputs": ["DP-2"], "properties": {"city": "C"}},
@@ -609,7 +615,9 @@ fn a_choice_acts_on_its_monitors_only_in_any_file() {
                     Path::new("/shelf/3412342109"),
                     "{context}"
                 );
-            } else if let Planned::Show(new) = new
+            } else if let Planned::Show {
+                assignment: new, ..
+            } = new
                 && new.project == Path::new("/shelf/2282120494")
             {
                 let city = PropertyValue::Text("new".to_owned());
@@ -675,7 +683,7 @@ fn keys_of_an_assignment_ask_for_that_assignment() {
             outputs: None,
         });
     }
-    let sound = &before.sound[Path::new("/shelf/2282120494")];
+    let sound = &before.sound[Path::new("/shelf/2282120494")].audio;
     change.wallpapers.push(WallpaperChange {
         wallpaper: "2282120494".into(),
         set: sound_keys(sound),

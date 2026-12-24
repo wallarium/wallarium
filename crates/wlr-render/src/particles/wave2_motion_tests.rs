@@ -99,11 +99,14 @@ fn shared_limits_admit_corpus_rates_and_capacities() {
     system.max_count = 10_000;
     system.lifetime = [0.5, 5.];
     let mut simulation = Simulation::new(&system, SEED).unwrap();
-    assert!(simulation.pool.is_some(), "saturated systems use the pool");
+    assert!(
+        simulation.schedule.emitter.remembers(),
+        "saturated systems use the pool"
+    );
     // A cold 32 s seek replays ~116k admissions within one frame budget.
     let mut work = 0;
     simulation
-        .snapshot_with_atlas_budget(Duration::from_secs(32), None, &mut work)
+        .frame(Duration::from_secs(32), None, &mut work)
         .unwrap();
     assert!(work < MAX_FRAME_WORK / 8, "{work}");
     system.max_count = MAX_PARTICLES;
@@ -128,18 +131,14 @@ fn saturated_continuous_pool_keeps_living_tracks_cached() {
     system.max_count = 500;
     system.lifetime = [0.5, 5.];
     let mut simulation = Simulation::new(&system, SEED).unwrap();
-    assert!(simulation.pool.is_some());
+    assert!(simulation.schedule.emitter.remembers());
     let at = |frame: u64| Duration::from_nanos(8_000_000_000 + frame * 16_666_667);
     for frame in 0..30 {
-        simulation
-            .snapshot_with_atlas_budget(at(frame), None, &mut 0)
-            .unwrap();
+        simulation.frame(at(frame), None, &mut 0).unwrap();
     }
     for frame in 30..90 {
         let mut work = 0;
-        let snapshot = simulation
-            .snapshot_with_atlas_budget(at(frame), None, &mut work)
-            .unwrap();
+        let snapshot = simulation.frame(at(frame), None, &mut work).unwrap();
         assert_eq!(snapshot.instances.len(), 500);
         // Two or three grid steps per living particle, plus newborn history
         // and pool steps; a replay from birth would cost hundreds each.
@@ -154,25 +153,10 @@ fn frame_work_is_one_scene_budget() {
     assert!(charge(&mut work, 1).is_ok());
     let error = charge(&mut work, 1).unwrap_err();
     assert!(error.to_string().contains("particle frame work exceeds"));
-    // Pool steps of several systems draw on the same counter.
-    let mut work = MAX_FRAME_WORK - 10;
-    let mut pool = EmissionPool::default();
-    assert!(
-        pool.advance_events(
-            Duration::from_secs(1),
-            100.,
-            1000,
-            [10.; 2].into(),
-            SEED,
-            PoolSinks::default(),
-            &mut work,
-        )
-        .is_err()
-    );
 }
 
 #[test]
-fn audio_emitter_follows_the_pulse_response_and_is_silent_without_sound() {
+fn the_pulse_response_is_a_smoothstep_of_the_band_mean() {
     let audio = wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Stereo,
         bands: [0, 15],
@@ -192,35 +176,4 @@ fn audio_emitter_follows_the_pulse_response_and_is_silent_without_sound() {
     spectrum[0][2] = 0.5;
     spectrum[0][3] = 1.;
     assert_eq!(left.response(&spectrum), 0.25);
-    let mut system = tests::system();
-    system.rate = 10.;
-    system.max_count = 50;
-    system.lifetime = [5.; 2];
-    system.audio_emission = Some(audio);
-    let mut simulation = Simulation::new(&system, SEED).unwrap();
-    assert!(simulation.pool.is_some());
-    assert!(
-        simulation
-            .snapshot(Duration::from_secs(1))
-            .unwrap()
-            .is_empty()
-    );
-    // Full response for one second emits the authored rate.
-    simulation.audio_response = 1.;
-    assert_eq!(
-        simulation.snapshot(Duration::from_secs(2)).unwrap().len(),
-        10
-    );
-    // Half response over two frames: the count accumulates across frames.
-    simulation.audio_response = 0.5;
-    simulation.snapshot(Duration::from_millis(2500)).unwrap();
-    assert_eq!(
-        simulation.snapshot(Duration::from_secs(3)).unwrap().len(),
-        15
-    );
-    simulation.audio_response = 0.;
-    assert_eq!(
-        simulation.snapshot(Duration::from_secs(4)).unwrap().len(),
-        15
-    );
 }

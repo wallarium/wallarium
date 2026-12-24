@@ -2,7 +2,6 @@
 //! `cargo test --release -p wlr-render --lib wave2_bench -- --ignored --nocapture`.
 use super::*;
 use std::time::Instant;
-use wlr_cpu::frame_pool::test_pool;
 
 fn heavy_pool() -> ParticleSystem {
     // The bench scene's heavy system (decision `perf/snapshot-buffers-outlive-frame`): 4000 slots at 700/s.
@@ -72,36 +71,21 @@ fn wave2_bench_cpu_per_frame() {
         ("heavy_turbulence 1000@200", heavy_turbulence()),
         ("snow_946001349 10000@15000", snow_946001349()),
     ] {
-        bench_system(name, &system, 16_666_667, None);
-    }
-    let bench_threads = |name, system: &ParticleSystem| {
-        for threads in [1, 2, 4, 6] {
-            let pool = test_pool(threads);
-            bench_system(
-                &format!("{name}, {threads} threads at 120 Hz"),
-                system,
-                8_333_333,
-                Some(continuous::Parallelism::Pool(pool)),
-            );
+        let alone: simulation::PoolSource = || None;
+        for (kind, workers) in [("alone", alone), ("with workers", simulation::shared_pool)] {
+            for (rate, cadence) in [(60, 16_666_667), (120, 8_333_333)] {
+                let name = format!("{name}, {kind} at {rate} Hz");
+                bench_system(&name, &system, cadence, workers);
+            }
         }
-    };
-    bench_threads("heavy_turbulence 1000@200", &heavy_turbulence());
-    let snow = snow_946001349();
-    let name = "snow_946001349 10000@15000";
-    bench_system(
-        &format!("{name}, sequential at 120 Hz"),
-        &snow,
-        8_333_333,
-        Some(continuous::Parallelism::Sequential),
-    );
-    bench_threads(name, &snow);
+    }
 }
 
 fn bench_system(
     name: &str,
     system: &ParticleSystem,
     cadence_ns: u64,
-    parallelism: Option<continuous::Parallelism>,
+    workers: simulation::PoolSource,
 ) {
     let params = make_uniform(system, [1920, 1080]).unwrap();
     let mut simulation = match Simulation::new(system, SEED) {
@@ -111,19 +95,10 @@ fn bench_system(
             return;
         }
     };
-    if let Some(parallelism) = parallelism {
-        simulation.set_continuous_parallelism(parallelism);
-    }
-    let generic = simulation.turbulence.is_some()
-        || simulation.trail.is_some()
-        || simulation.worldspace.is_some();
+    simulation.plan_frame(workers, false);
     let mut frame = |at: Duration| -> usize {
-        if generic {
-            simulation.set_model(params.model).unwrap();
-        }
-        let snapshot = simulation
-            .snapshot_with_atlas_budget(at, None, &mut 0)
-            .unwrap();
+        simulation.set_model(params.model).unwrap();
+        let snapshot = simulation.frame(at, None, &mut 0).unwrap();
         let count = snapshot.instances.len();
         std::hint::black_box(&snapshot.instances);
         simulation.recycle(snapshot);

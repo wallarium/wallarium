@@ -1851,6 +1851,29 @@ fn the_service_follows_the_settings_file_and_undoes_a_change_that_fails() {
     fs::write(&path, text.replace("aurora", "canyon")).unwrap();
     wait_for_wallpaper(&fixture, "canyon");
 
+    // A wallpaper that is not here is named, and the status says so.
+    fs::write(&path, text.replace("\"aurora\"", "777")).unwrap();
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    loop {
+        let status = controller_state(&fixture);
+        let output = &status.outputs[0];
+        assert_eq!(output.name, "CPU-1");
+        if let Some(absent) = &output.absent {
+            let code = wlr_control::protocol::AbsentCode::NotFound;
+            assert_eq!(absent.code, code, "{output:?}");
+            assert_eq!(output.wallpaper.as_deref(), Some("777"), "{output:?}");
+            assert_eq!(status.outputs[1].wallpaper.as_deref(), Some("meadow"));
+            assert!(status.outputs[1].absent.is_none(), "{status:?}");
+            let named = |one: &wlr_control::protocol::WallpaperStatus| {
+                one.name.as_deref() == Some("meadow") && one.key.ends_with("meadow")
+            };
+            assert!(status.wallpapers.iter().any(named), "{status:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     // A refusal names the key and changes nothing.
     let before = fs::read_to_string(&path).unwrap();
     let request = serde_json::json!({"monitors":[

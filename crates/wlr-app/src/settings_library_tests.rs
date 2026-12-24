@@ -84,7 +84,10 @@ fn a_preset_is_shown_over_its_base_with_the_sound_of_the_base() {
         "[monitor.any]\nwallpaper = 11\n[wallpaper.10]\nvolume = 7\n\
          [wallpaper.11.properties]\ncity = \"Казань\"\nsize = 9\n",
     );
-    let Planned::Show(shown) = &resolved.monitors["DP-1"] else {
+    let Planned::Show {
+        assignment: shown, ..
+    } = &resolved.monitors["DP-1"]
+    else {
         panic!("{resolved:?}");
     };
     assert_eq!(shown.preset.as_ref(), Some(&preset));
@@ -96,7 +99,7 @@ fn a_preset_is_shown_over_its_base_with_the_sound_of_the_base() {
             .as_ref()
             .is_some_and(|assets| assets.ends_with("assets"))
     );
-    assert_eq!(resolved.sound[&base].volume, Some(7));
+    assert_eq!(resolved.sound[&base].audio.volume, Some(7));
     assert_eq!(shown.properties.len(), 1);
     let [remark] = &resolved.remarks[..] else {
         panic!("{:?}", resolved.remarks);

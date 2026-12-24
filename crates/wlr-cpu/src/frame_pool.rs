@@ -1,7 +1,6 @@
 //! Process-wide worker pool and chunking for per-frame CPU work.
 
 use std::{
-    ops::Range,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -13,9 +12,8 @@ use crate::worker_set::{Affinity, WorkerSet};
 
 /// Workers the shared pool is created with.
 pub const THREADS: usize = 4;
+/// A worker on a fast core takes the chunks a slow one has not got to.
 const CHUNKS_PER_THREAD: usize = 3;
-/// Keep adjacent workers from writing into the same cache line where possible.
-pub const CHUNK_ALIGNMENT: usize = 8;
 
 /// A pool for frame work. Use [`shared`] to obtain the process-wide instance.
 #[derive(Debug)]
@@ -25,6 +23,12 @@ impl FramePool {
     /// Returns the number of workers in the pool.
     pub fn current_num_threads(&self) -> usize {
         self.0.current_num_threads()
+    }
+
+    /// Items of equal work that make one chunk of `len` of them.
+    pub fn chunk_len(&self, len: usize) -> usize {
+        len.div_ceil(self.current_num_threads() * CHUNKS_PER_THREAD)
+            .max(1)
     }
 
     /// Processes all parts on the workers and waits for them. Every part is a job
@@ -157,53 +161,6 @@ fn create_pool(max_threads: usize) -> Option<FramePool> {
     Some(FramePool(pool))
 }
 
-/// Plan contiguous ranges at the aligned boundaries closest to equal cumulative work.
-pub fn chunk_ranges(
-    len: usize,
-    threads: usize,
-    prefix_cost: impl Fn(usize) -> usize,
-) -> impl Iterator<Item = Range<usize>> {
-    let blocks = len.div_ceil(CHUNK_ALIGNMENT);
-    let chunks = (threads * CHUNKS_PER_THREAD).min(blocks);
-    let total_cost = if chunks > 1 { prefix_cost(len) } else { 0 };
-    let mut start = 0;
-    (1..=chunks).map(move |chunk| {
-        let end = if chunk == chunks {
-            len
-        } else {
-            // Leave at least one block for each remaining chunk.
-            let first = start / CHUNK_ALIGNMENT + 1;
-            let last = blocks - (chunks - chunk);
-            let target = total_cost * chunk / chunks;
-            let cost = |block| prefix_cost(block * CHUNK_ALIGNMENT);
-            let mut low = first;
-            let mut high = last;
-            while low < high {
-                let middle = low + (high - low) / 2;
-                if cost(middle) < target {
-                    low = middle + 1;
-                } else {
-                    high = middle;
-                }
-            }
-            if low > first && cost(low - 1).abs_diff(target) < cost(low).abs_diff(target) {
-                low -= 1;
-            }
-            low * CHUNK_ALIGNMENT
-        };
-        let range = start..end;
-        start = end;
-        range
-    })
-}
-
-/// Take the next disjoint slice from the batch before handing it to a worker.
-pub fn take_chunk<'a, T>(remaining: &mut &'a mut [T], len: usize) -> &'a mut [T] {
-    let (chunk, rest) = std::mem::take(remaining).split_at_mut(len);
-    *remaining = rest;
-    chunk
-}
-
 /// Wait time and total worker processing time for one or more broadcasts.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PoolTiming {
@@ -284,57 +241,13 @@ mod pool_tests {
         });
     }
 
-    fn assert_partition(ranges: &[Range<usize>], len: usize) {
-        let mut end = 0;
-        for range in ranges {
-            assert_eq!(range.start, end);
-            assert_eq!(range.start % 8, 0);
-            assert!(!range.is_empty());
-            end = range.end;
-        }
-        assert_eq!(end, len);
-    }
-
     #[test]
-    fn count_balanced_chunks_cover_the_batch_in_order() {
-        let ranges: Vec<_> = chunk_ranges(515, 4, |end| end).collect();
-        assert_eq!(ranges.len(), 12);
-        assert_partition(&ranges, 515);
-        assert!(ranges.iter().all(|range| range.len().abs_diff(43) <= 8));
-
-        let short: Vec<_> = chunk_ranges(9, 4, |end| end).collect();
-        assert_eq!(short, [0..8, 8..9]);
-    }
-
-    #[test]
-    fn weighted_chunks_balance_a_skewed_step_vector() {
-        let mut steps = [1_usize; 160];
-        for step in steps[..64].iter_mut().step_by(8) {
-            *step = 64;
-        }
-        let mut prefix = vec![0];
-        for step in steps {
-            prefix.push(prefix.last().copied().unwrap() + step);
-        }
-        let ranges: Vec<_> = chunk_ranges(steps.len(), 2, |end| prefix[end]).collect();
-        assert_eq!(ranges.len(), 6);
-        assert_partition(&ranges, steps.len());
-        let ideal = prefix[steps.len()] as f64 / ranges.len() as f64;
-        let largest_item = steps.into_iter().max().unwrap() as f64;
-        let max_cost = |ranges: Vec<Range<usize>>| {
-            ranges
-                .into_iter()
-                .map(|range| prefix[range.end] - prefix[range.start])
-                .max()
-                .unwrap() as f64
-        };
-        assert!(max_cost(ranges) <= ideal + largest_item);
-        assert!(max_cost(chunk_ranges(steps.len(), 2, |end| end).collect()) > ideal + largest_item);
-    }
-
-    #[test]
-    fn empty_batches_have_no_chunks() {
-        assert_eq!(chunk_ranges(0, 4, |end| end).next(), None);
+    fn every_worker_gets_three_chunks_and_few_items_get_one_each() {
+        let pool = test_pool(4);
+        assert_eq!(pool.chunk_len(1200), 100);
+        assert_eq!(pool.chunk_len(1201), 101);
+        assert_eq!(pool.chunk_len(5), 1);
+        assert_eq!(pool.chunk_len(0), 1);
     }
 
     #[test]

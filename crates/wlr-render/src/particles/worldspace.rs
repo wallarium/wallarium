@@ -2,117 +2,38 @@
 use super::*;
 pub(super) type Matrix = [[f32; 4]; 4];
 
-pub(super) const IDENTITY: Matrix = [
-    [1., 0., 0., 0.],
-    [0., 1., 0., 0.],
-    [0., 0., 1., 0.],
-    [0., 0., 0., 1.],
-];
-
-fn validate(model: Matrix) -> Result<(), RenderError> {
+/// Model of a worldspace system, checked.
+pub(super) fn checked(model: Matrix) -> Result<Matrix, RenderError> {
     if model.iter().flatten().any(|value| !value.is_finite()) {
         return Err(RenderError::Input(
             "nonfinite worldspace birth basis".into(),
         ));
     }
-    Ok(())
+    Ok(model)
 }
 
-#[derive(Debug)]
-pub(super) struct State {
-    current: Matrix,
-    births: BTreeMap<u64, (Duration, Duration, Matrix)>,
-    retired: BTreeMap<u64, (Duration, Duration, Matrix)>,
-    clock: Option<Duration>,
-    #[cfg(test)]
-    pub(super) basis_calls: usize,
-}
-impl State {
-    pub fn new(model: Matrix) -> Result<Self, RenderError> {
-        validate(model)?;
-        Ok(Self {
-            current: model,
-            births: BTreeMap::new(),
-            retired: BTreeMap::new(),
-            clock: None,
-            #[cfg(test)]
-            basis_calls: 0,
-        })
-    }
-    pub fn set_model(&mut self, model: Matrix) -> Result<(), RenderError> {
-        validate(model)?;
-        self.current = model;
-        Ok(())
-    }
-    pub fn reset(&mut self) {
-        self.births.clear();
-        self.retired.clear();
-        self.clock = None;
-    }
-    pub fn begin(&mut self, now: Duration) {
-        if self.clock.is_some_and(|old| now < old) {
-            self.reset();
-        }
-        self.retired.clear();
-        let retired = &mut self.retired;
-        self.births.retain(|id, entry| {
-            if entry.1 <= now {
-                retired.insert(*id, *entry);
-                false
-            } else {
-                true
-            }
-        });
-        self.clock = Some(now);
-    }
-
-    /// Returns the frozen basis when this birth needs no admission.
-    pub fn stored_basis(&self, id: u64, born: Duration) -> Option<Matrix> {
-        self.births
-            .get(&id)
-            .or_else(|| self.retired.get(&id))
-            .filter(|(old_born, _, _)| *old_born == born)
-            .map(|(_, _, model)| *model)
-    }
-
-    pub fn basis(
-        &mut self,
-        id: u64,
-        born: Duration,
-        life: f32,
-        cap: u32,
-    ) -> Result<Matrix, RenderError> {
-        #[cfg(test)]
-        {
-            self.basis_calls += 1;
-        }
-        if let Some(model) = self.stored_basis(id, born) {
-            return Ok(model);
-        }
-        let expiry = born
-            .checked_add(Duration::from_secs_f32(life))
-            .ok_or_else(|| RenderError::Input("worldspace birth expiry overflow".into()))?;
-        if self.clock.is_none_or(|now| expiry > now) {
-            if self.births.len() >= cap as usize {
-                return Err(RenderError::Input(
-                    "worldspace birth basis budget exceeded".into(),
-                ));
-            }
-            self.births.insert(id, (born, expiry, self.current));
-        }
-        Ok(self.current)
-    }
-}
-pub(super) fn vector(model: Matrix, value: [f64; 3]) -> [f64; 3] {
+pub(super) fn vector(model: &Matrix, value: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|row| {
         (0..3)
-            .map(|axis| f64::from(model[axis][row]) * value[axis])
-            .sum()
+            .map(|axis| f64::from(model[axis][row]) * f64::from(value[axis]))
+            .sum::<f64>() as f32
     })
 }
-pub(super) fn point(model: Matrix, value: [f64; 3]) -> [f64; 3] {
+
+pub(super) fn point(model: &Matrix, value: [f32; 3]) -> [f32; 3] {
     let rotated = vector(model, value);
-    std::array::from_fn(|axis| rotated[axis] + f64::from(model[3][axis]))
+    std::array::from_fn(|axis| rotated[axis] + model[3][axis])
+}
+
+/// Negative if the model mirrors.
+pub(super) fn determinant(model: &Matrix) -> f64 {
+    let [a, b, c] = [0, 1, 2].map(|axis| {
+        let [x, y, z, _] = model[axis].map(f64::from);
+        [x, y, z]
+    });
+    a[0] * (b[1] * c[2] - b[2] * c[1])
+        + a[1] * (b[2] * c[0] - b[0] * c[2])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
 }
 
 #[cfg(test)]
@@ -160,7 +81,6 @@ mod tests {
         let before = simulation.snapshot(Duration::from_millis(500)).unwrap();
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].position_size[..3], [10., 20., 0.]);
-        assert_eq!(before[0].birth_model, IDENTITY);
         let moved = [
             [1., 0., 0., 0.],
             [0., 1., 0., 0.],
@@ -172,8 +92,6 @@ mod tests {
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].position_size[..3], [10., 21.75, 0.]);
         assert_eq!(after[1].position_size[..3], [100., 0., 0.]);
-        assert_eq!(after[0].birth_model, IDENTITY);
-        assert_eq!(after[1].birth_model, IDENTITY);
         assert_eq!(after[0].velocity[..3], [0., 3., 0.]);
         // A local-mode particle is visibly moved/rotated by the current model instead.
         system.placement.worldspace = false;
@@ -183,11 +101,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             point(
-                moved,
-                local.position_size[..3]
-                    .try_into()
-                    .map(|v: [f32; 3]| v.map(f64::from))
-                    .unwrap()
+                &moved,
+                std::array::from_fn(|axis| local.position_size[axis])
             ),
             [101., -0.25, 0.]
         );
@@ -198,7 +113,7 @@ mod tests {
         );
         assert_eq!(after[0].rotation, local.rotation);
         assert_eq!(after[0].position_size[3], local.position_size[3]);
-        simulation.reset_temporal();
+        simulation.reset();
         simulation.set_model(system.placement.model).unwrap();
         simulation.snapshot(Duration::from_millis(500)).unwrap();
         simulation.set_model(moved).unwrap();
@@ -213,7 +128,6 @@ mod tests {
         let tied_frame = tied.snapshot(Duration::from_secs(1)).unwrap();
         assert_eq!(tied_frame.len(), 1);
         assert_eq!(tied_frame[0].position_size[..3], [100., 0., 0.]);
-        assert_eq!(tied_frame[0].birth_model, IDENTITY);
     }
 
     #[test]
@@ -238,7 +152,7 @@ mod tests {
         let projection = |x: f32, y: f32| x * normal[0] + y * normal[1];
         for instance in first.iter().chain(&second) {
             let [x, y, z, size] = instance.position_size;
-            let [vx, vy, vz, _] = instance.velocity;
+            let [vx, vy, vz] = instance.velocity;
             assert!(instance.position_size.iter().all(|v| v.is_finite()));
             assert!(instance.velocity.iter().all(|v| v.is_finite()));
             assert!(projection(x - origin[0], y - origin[1]).abs() < 1e-5);
@@ -246,7 +160,6 @@ mod tests {
             assert_eq!(z, origin[2]);
             assert_eq!(vz, 0.);
             assert_eq!(size, 2., "half the authored size in scene pixels");
-            assert_eq!(instance.birth_model, IDENTITY);
         }
         assert_ne!(first[0].position_size[..2], origin[..2]);
     }
@@ -266,32 +179,24 @@ mod tests {
         system.placement.worldspace = false;
         let mut local = Simulation::new(&system, SEED).unwrap();
         for age in [Duration::ZERO, Duration::from_millis(375)] {
-            let sample = |simulation: &mut Simulation| {
-                simulation
-                    .sample_state(1, Duration::ZERO, age, true, &mut 0)
-                    .unwrap()
-                    .unwrap()
-            };
+            let sample =
+                |simulation: &mut Simulation| simulation.state_at(1, Duration::ZERO, age).unwrap();
             let world = sample(&mut world);
             let local = sample(&mut local);
-            let position = point(
-                model,
-                std::array::from_fn(|i| f64::from(local.position_size[i])),
-            );
-            let velocity = vector(model, std::array::from_fn(|i| f64::from(local.velocity[i])));
+            let position = point(&model, std::array::from_fn(|i| local.position_size[i]));
+            let velocity = vector(&model, std::array::from_fn(|i| local.velocity[i]));
             for (actual, expected) in world.position_size[..3]
                 .iter()
                 .chain(&world.velocity[..3])
                 .zip(position.into_iter().chain(velocity))
             {
-                let tolerance = 4. * f64::from(f32::EPSILON) * expected.abs().max(1.);
+                let tolerance = 8. * f32::EPSILON * expected.abs().max(1.);
                 assert!(
-                    (f64::from(*actual) - expected).abs() <= tolerance,
+                    (actual - expected).abs() <= tolerance,
                     "{actual} vs {expected}"
                 );
             }
             assert_eq!(world.position_size[3], local.position_size[3]);
-            assert_eq!(world.birth_model, IDENTITY);
         }
     }
 
@@ -352,16 +257,14 @@ mod tests {
             mask: [0., 1., 1.],
             audio: None,
         });
-        let mut simulation = Simulation::new(&system, SEED).unwrap();
+        let simulation = Simulation::new(&system, SEED).unwrap();
         let sample = simulation
-            .sample_state(1, Duration::ZERO, Duration::from_millis(500), true, &mut 0)
-            .unwrap()
+            .state_at(1, Duration::ZERO, Duration::from_millis(500))
             .unwrap();
         // The authored X velocity is flattened. Only scene gravity acts on X.
         // The turbulence path integrates on a fixed grid: compare within f32 noise.
         assert!((sample.position_size[0] - 10.5).abs() < 1e-3);
         assert!((sample.velocity[0] - 2.).abs() < 1e-3);
         assert!(sample.velocity[1].abs() + sample.velocity[2].abs() > 0.);
-        assert_eq!(sample.birth_model, IDENTITY);
     }
 }

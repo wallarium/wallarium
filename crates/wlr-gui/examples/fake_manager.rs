@@ -1823,7 +1823,7 @@ fn accept_change(
     for (name, planned) in plan.resolved.monitors {
         state.absent.remove(&name);
         let assignment = match planned {
-            Planned::Show(assignment) => *assignment,
+            Planned::Show { assignment, .. } => *assignment,
             Planned::Nothing => {
                 state.assignments.remove(&name);
                 state.process.remove(&name);
@@ -1849,8 +1849,9 @@ fn accept_change(
         }
     }
     let mut sound = Vec::new();
-    for (key, audio) in plan.resolved.sound {
-        let (before, audio) = (audio_of(state, &key).canonical(), audio.canonical());
+    for (key, sounds) in plan.resolved.sound {
+        let audio = sounds.audio.canonical();
+        let before = audio_of(state, &key).canonical();
         if before != audio {
             save_audio(state, key.clone(), audio.clone());
             let mut outputs = sounding(state, &key);
