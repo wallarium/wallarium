@@ -348,7 +348,7 @@ impl From<ClientError> for Failure {
                     rejection: body.rejection,
                     message: body.message.clone(),
                     current: body.assignment.clone(),
-                    audio: body.audio.clone(),
+                    audio: body.audio.as_deref().cloned(),
                 };
             }
             ClientError::FailedAfterAccept(body) => {
@@ -841,10 +841,16 @@ fn watcher(shared: &Shared) {
         shared.emit(LinkEvent::Offline(failure));
         match watch {
             // Only a new socket ends the absence.
-            Some(watch) if absent => watch.wait(None, &shared.waker),
-            Some(watch) => watch.wait(Some(pause), &shared.waker),
-            None => shared.waker.wait(pause),
-        };
+            Some(watch) if absent => {
+                watch.wait(None, &shared.waker);
+            }
+            Some(watch) => {
+                watch.wait(Some(pause), &shared.waker);
+            }
+            None => {
+                shared.waker.wait(pause);
+            }
+        }
         pause = if absent {
             FIRST_RECONNECT_PAUSE
         } else {

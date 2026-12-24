@@ -36,6 +36,12 @@ pub fn config_dir() -> Option<PathBuf> {
     app_dir(Kind::Config)
 }
 
+/// What the programs remember on this machine: `<state>/wallarium`. The service
+/// keeps its files there too.
+pub fn state_dir() -> Option<PathBuf> {
+    app_dir(Kind::State)
+}
+
 fn app_dir(kind: Kind) -> Option<PathBuf> {
     wlr_host_env::user_dirs::app_dir(kind, &env)
 }

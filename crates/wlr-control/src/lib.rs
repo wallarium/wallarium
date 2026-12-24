@@ -12,6 +12,7 @@
 //!   `$WLR_CONTROL_SOCKET`, then the runtime-directory link) and publishing that link.
 //! * [`client`] — a synchronous client that retries only before a command is
 //!   committed and sends `accept` at most once.
+//! * `path_watch` — waiting for a change at a path, through links and mounts.
 //! * `socket_watch` — waiting for a manager that is not running yet.
 //! * `follow` — a subscription that outlives the manager and waits for it.
 //!
@@ -40,6 +41,8 @@ pub mod discovery;
 pub mod follow;
 pub mod fps;
 pub mod framing;
+#[cfg(unix)]
+pub mod path_watch;
 pub mod protocol;
 #[cfg(unix)]
 pub mod socket_watch;

@@ -93,15 +93,11 @@ resumes exactly where it stopped.
   pause stays. `wallarium manager desktop-policy` does the same from the command line until the next
   reboot.
 
-The same rules from the command line, replacing all machine-wide settings at once (keys you leave
-out go back to their defaults):
+The same rules from the command line (see [Settings from the command line](#settings-from-the-command-line)):
 
 ```sh
-cat > settings.json <<'EOF'
-{"power": {"idle": {"mode": "pause", "after_s": 900},
-           "battery": {"mode": "reduce", "fps": 20}}}
-EOF
-wallarium manager set-settings --config settings.json
+echo '{"power": {"when_idle": "pause", "idle_after": "15 min", "on_battery": "20 fps"}}' |
+    wallarium manager change
 ```
 
 ## Recent wallpapers
@@ -109,16 +105,20 @@ wallarium manager set-settings --config settings.json
 After a change on a monitor the previous wallpaper stays loaded for a while without being shown, so
 switching back to it is almost instant. This helps most with a wallpaper per workspace.
 
+If a script changes the wallpaper on every workspace switch, each change is written to your settings
+file, `config.toml`: after a reboot you get the wallpaper of the last workspace, a file kept in git
+shows a change almost all the time, and a read-only file refuses the change. Only the `wallpaper`
+line changes; your comments and other settings stay.
+
 Wallarium keeps the 8 most recent wallpapers, on all monitors together, for 10 minutes after the
 last change. Change the number in Settings, Performance, **Recent wallpapers kept ready**, or from
 the command line, where you can also change the time:
 
 ```sh
-wallarium manager set-settings --keep-recent 16
-wallarium manager set-settings --keep-recent-for 7200
+echo '{"performance": {"keep_recent": 16, "keep_recent_for": "2 h"}}' | wallarium manager change
 ```
 
-The number goes from 0 (keep none) to 32 and the time from 60 to 86400 seconds. For one wallpaper
+The number goes from 0 (keep none) to 32 and the time from one minute to 24 hours. For one wallpaper
 per workspace you need one less than you have workspaces.
 
 Every kept wallpaper holds its memory and video memory. The setting does not switch the memory
@@ -132,8 +132,12 @@ videos that are decoded in hardware or play their own sound.
 When several monitors show the same wallpaper with the same settings, the service draws it once and
 shows it on all of them. This is lighter and keeps the monitors in sync; the trade-off is that a
 crash takes the wallpaper off all those monitors at once (it restarts automatically). Switch it off
-in Settings, Performance, **Draw identical wallpapers once for all monitors**, or with
-`wallarium manager set-settings --shared-processes false`.
+in Settings, Performance, **Draw identical wallpapers once for all monitors**, or from
+the command line:
+
+```sh
+echo '{"performance": {"share_identical": false}}' | wallarium manager change
+```
 
 Identical web wallpapers share one browser too. Monitors of the same size and scale show one page,
 so the cursor and hover effects over one of them also appear on the other. If that bothers you,
@@ -143,9 +147,12 @@ switch the setting off: each monitor then runs its own browser.
 
 Scenes with parallax or cursor effects and interactive web wallpapers react to the mouse while the
 pointer is over the visible part of the wallpaper. Windows always stay on top and get their clicks
-as usual; wallpapers never get keyboard focus or global input. Turn it off per monitor on the Monitors
-page, or for the whole machine in Settings (**Wallpapers react to the mouse**). Turning it off can
+as usual; wallpapers never get keyboard focus or global input. Turn it off for one wallpaper, or for the whole machine in Settings (**Wallpapers react to the mouse**). Turning it off can
 save resources: identical scenes can then share one process.
+
+**Mouse input and playback speed belong to the wallpaper,** like its sound: a wallpaper shown on two
+monitors has the same ones on both. In 0.1.0 they could differ between monitors; now they cannot.
+Properties of a wallpaper, such as its colour, can still differ.
 
 On KDE Plasma with the wallpaper type **Wallarium** the mouse belongs to Plasma's desktop, and
 wallpapers do not react to it.
@@ -157,8 +164,8 @@ the wallpaper and is the same on every monitor that shows it.
 
 - **Automatic mute:** while another application plays sound (for more than a second), wallpaper
   sound is muted; it returns 3 seconds after the other application stops. The picture and audio
-  reaction keep going. Turn it off with `{"audio": {"automute": false}}` in the
-  `set-settings` file.
+  reaction keep going. Turn it off in Settings or by passing
+  `{"sound": {"mute_when_other_apps_play": false}}` to `wallarium manager change`.
 - **Audio reaction** analyses the sound the computer plays through the default output's monitor
   source. The microphone is never used and nothing is stored.
 
@@ -174,31 +181,37 @@ the wallpaper and is the same on every monitor that shows it.
 - The frame rate limit works as for scenes and video, from 1 to 240. A page is not drawn more often
   than the monitor shows frames.
 
-## Assignments from a file
+## Settings from the command line
 
-The service saves your assignments itself; you do not have to write files. For scripting, a
-`desired.json` file can apply assignments in one step:
-
-```json
-{"version": 11,
- "assignments": [
-   {"output": "eDP-1",
-    "project": "/home/you/.local/share/Steam/steamapps/workshop/content/431960/2282120494",
-    "assets": "/home/you/.local/share/Steam/steamapps/common/wallpaper_engine/assets",
-    "fps": 30,
-    "power": {"occluded": {"mode": "off"}}}
- ],
- "wallpapers": {
-   "/home/you/.local/share/Steam/steamapps/workshop/content/431960/2282120494": {"audio": {"volume": 30}}
- }}
-```
+Everything the window sets for monitors and wallpapers can be set by a script too.
+`wallarium manager change` reads a JSON object from standard input, or from a file with
+`--config FILE`, and changes only what it names:
 
 ```sh
-wallarium manager apply --config desired.json
+wallarium manager change <<'EOF'
+{"monitors": [
+   {"outputs": ["DP-1", "DP-2"], "set": {"wallpaper": 2282120494, "fps": 60}},
+   {"outputs": ["eDP-1"], "set": {"wallpaper": "aurora", "when_covered": "pause"}}],
+ "wallpapers": [
+   {"wallpaper": 2282120494, "set": {"volume": 30, "speed": 1.25}},
+   {"wallpaper": "aurora", "outputs": ["eDP-1"], "properties": {"schemecolor": "#3366cc"}}],
+ "power": {"on_battery": "20 fps"}}
+EOF
 ```
 
-Paths are absolute. Unknown fields and out-of-range values reject the whole file before anything
-changes, with a message naming the field. `wallarium manager --help` describes every field.
+- Keys and values are those of `config.toml`. A key you leave out stays as it is, and `null` returns it
+  to its default.
+- `monitors` takes the connector names that `wallarium manager status` shows, and the keys `wallpaper`,
+  `fps`, `when_covered`, `when_fullscreen`, `fit` and `position`.
+- A wallpaper is named by its Workshop number, by the name of its folder in your library, or by a path from
+  `/` or `~/`. `"none"` takes the wallpaper off a monitor.
+- `wallpapers` changes a wallpaper on every monitor that shows it: `volume`, `muted`, `speed`, `mouse` and the
+  others in `set`, and its own options in `properties`. With `outputs`, the `properties` are only for those monitors.
+- `power`, `sound`, `input` and `performance` are for the whole machine.
+
+The change is accepted as a whole or not at all. If something in it does not fit, nothing changes, the
+command exits with 1 and names every such key with what to correct. An accepted change prints the
+state after it as JSON; new wallpapers appear a moment later.
 
 ## Choosing the GPU and system tools
 
@@ -215,9 +228,9 @@ changes, with a message naming the field. `wallarium manager --help` describes e
 
 | Path | Contents |
 |---|---|
-| `~/.config/wallarium/gui.json` | Picker settings: language, theme, library folders, assets folder |
+| `~/.config/wallarium/config.toml` | Your settings: a text file you can edit and copy to another computer |
 | `~/.cache/wallarium/` | Catalog index, thumbnails, compatibility results, and the scene cache (`scene-cache/`: compiled shaders, GPU pipelines and decoded images, at most 640 MiB, 512 MiB of it images). You can delete `scene-cache/` at any time: the next show of a wallpaper fills it again |
-| `~/.local/state/wallarium/` | Saved assignments, wallpaper and manager settings, enabled monitors, and the monitor registry (survive logout and reboot) |
+| `~/.local/state/wallarium/` | The picker's sorting and filters (`window.json`). Saved assignments, wallpaper and manager settings, enabled monitors, and the monitor registry (survive logout and reboot) |
 | `$XDG_RUNTIME_DIR/wallarium/store/` | Linux runtime state, cleared when the runtime directory is removed after the last logout or at reboot |
 | `~/.local/share/wallarium/install.json` | Where the engine, its helpers and the CEF runtime are installed (`/usr/share/wallarium/install.json` for packages) |
 

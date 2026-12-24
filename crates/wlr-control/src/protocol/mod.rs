@@ -52,6 +52,7 @@ macro_rules! closed_code_enum {
 
 mod assignment;
 mod capability;
+mod change;
 pub mod core;
 mod envelope;
 mod error_code;
@@ -76,6 +77,7 @@ pub use assignment::{
 };
 pub use assignment::{FPS_RANGE, MAX_FPS};
 pub use capability::{Capability, CapabilityParseError};
+pub use change::{Keys, MonitorsChange, RefusedKey, SettingsChange, WallpaperChange};
 pub use envelope::{
     CORE_VERSION, ClientFrame, ClientHello, Contract, Offer, PROTOCOL_VERSION, ProtocolRange,
     ServerFrame, ServerHello,
@@ -93,18 +95,19 @@ pub use problem::{MAX_PROBLEM_MESSAGE_BYTES, Problem, ProblemCode};
 pub use property::{
     AppliedNote, ComboOption, LiveOutcome, PropertyKind, PropertySchema, RejectionCode, ValueSource,
 };
-pub use reply::{PropertyOutcome, Reply, WallpaperAudioApplied};
+pub use reply::{PropertyOutcome, Reply, WallpaperAudioApplied, WithoutEffect};
 pub use request::{
     ApplyMode, DesktopMode, Execution, OutputAssignments, OutputSet, OutputSetError, Request,
     Target,
 };
 pub use status::{
     AnalysisState, AnalysisUnavailableCode, AudioMuteReason, AudioState, AudioStatus,
-    DesktopManager, DesktopPolicyStatus, DesktopStacking, FrameSource, FrameStats,
-    InstallationStatus, KindStatus, OutputStatus, PageProblem, PageProblemCode, PageStatus,
-    ParkedWallpaper, PauseState, PowerEffect, PowerState, ProcessId, ProcessKind, ProcessRestart,
-    ProcessStatus, RejectedAssignment, RejectedCode, RestartState, SeparateReason, SoundStatus,
-    StackingRule, StackingWarning, Stage, Status, Transition, UnavailableCode, WallpaperStatus,
+    ConfigProblem, ConfigState, ConfigStatus, DesktopManager, DesktopPolicyStatus, DesktopStacking,
+    FrameSource, FrameStats, InstallationStatus, KindStatus, OutputStatus, PageProblem,
+    PageProblemCode, PageStatus, ParkedWallpaper, PauseState, PowerEffect, PowerState, ProcessId,
+    ProcessKind, ProcessRestart, ProcessStatus, RejectedAssignment, RejectedCode, RestartState,
+    SeparateReason, SoundStatus, StackingRule, StackingWarning, Stage, Status, Transition,
+    UnavailableCode, WallpaperStatus,
 };
 pub use strict::{parse_assignment, parse_manager_settings};
 

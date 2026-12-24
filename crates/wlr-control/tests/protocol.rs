@@ -141,11 +141,13 @@ fn sample_status() -> wlr_control::protocol::Status {
     });
     status.wallpapers = vec![
         WallpaperStatus {
+            name: None,
             key: "/a".into(),
             audio: WallpaperAudio::default(),
             sound: None,
         },
         WallpaperStatus {
+            name: None,
             key: "/fixture/scene".into(),
             audio: WallpaperAudio {
                 volume: Some(30),
@@ -162,6 +164,7 @@ fn sample_status() -> wlr_control::protocol::Status {
             }),
         },
         WallpaperStatus {
+            name: None,
             key: "/p".into(),
             audio: WallpaperAudio {
                 volume: Some(26),
@@ -687,6 +690,7 @@ fn set_assignment_carries_wallpaper_records() {
 fn wallpaper_audio_reply_shapes() {
     let mut status = common::status(8);
     status.wallpapers = vec![WallpaperStatus {
+        name: None,
         key: "/p".into(),
         audio: WallpaperAudio {
             volume: Some(40),
@@ -769,10 +773,10 @@ fn status_lists_wallpapers_with_their_sound() {
 
 #[test]
 fn protocol_version_is_3() {
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
     exact(
         &ClientHello::new("gui/1"),
-        json!({"protocol":3,"client":"gui/1"}),
+        json!({"protocol":4,"client":"gui/1"}),
     );
 }
 
@@ -1219,7 +1223,7 @@ fn reset_properties_shapes() {
     }));
     exact(&Capability::ResetProperties, json!("reset-properties"));
     let hello: ServerHello = serde_json::from_value(
-        json!({"protocol":3,"server":"m","capabilities":["reset-properties"]}),
+        json!({"protocol":4,"server":"m","capabilities":["reset-properties"]}),
     )
     .unwrap();
     assert!(hello.supports(&Capability::ResetProperties));
@@ -1337,13 +1341,13 @@ fn unknown_fields_and_types_are_refused() {
         "manager":{"power":{"battery":{"mode":"off","when":"low"}}}}}));
     refused::<ClientFrame>(json!({"id":1,"request":{"type":"status"},"trace":true}));
     refused::<ClientFrame>(json!({"request":{"type":"status"}}));
-    refused::<ClientFrame>(json!({"id":1,"hello":{"protocol":3,"client":"c"}}));
+    refused::<ClientFrame>(json!({"id":1,"hello":{"protocol":4,"client":"c"}}));
     refused::<ClientFrame>(json!({"id":1,"request":{"type":"status"},"accept":3}));
-    refused::<ClientFrame>(json!({"hello":{"protocol":3,"client":""}}));
-    refused::<ClientFrame>(json!({"hello":{"protocol":3,"client":"c","os":"linux"}}));
+    refused::<ClientFrame>(json!({"hello":{"protocol":4,"client":""}}));
+    refused::<ClientFrame>(json!({"hello":{"protocol":4,"client":"c","os":"linux"}}));
     assert!(
         serde_json::from_str::<ClientFrame>(
-            r#"{"hello":{"protocol":3,"client":"first"},"hello":{"protocol":3,"client":"second"}}"#,
+            r#"{"hello":{"protocol":4,"client":"first"},"hello":{"protocol":4,"client":"second"}}"#,
         )
         .is_err(),
         "duplicate hello must be rejected before object normalization"
@@ -1495,7 +1499,7 @@ fn support_keeps_its_wire_form() {
 fn frames_round_trip_with_exact_envelopes() {
     exact(
         &ClientFrame::Hello(ClientHello::new("gui/1")),
-        json!({"hello":{"protocol":3,"client":"gui/1"}}),
+        json!({"hello":{"protocol":4,"client":"gui/1"}}),
     );
     exact(
         &ClientFrame::Request {
@@ -1514,7 +1518,7 @@ fn frames_round_trip_with_exact_envelopes() {
             server: "m/1".into(),
             capabilities: vec![Capability::Status, Capability::OutputEvents],
         }),
-        json!({"hello":{"protocol":3,"server":"m/1","capabilities":["status","output-events"]}}),
+        json!({"hello":{"protocol":4,"server":"m/1","capabilities":["status","output-events"]}}),
     );
     exact(
         &ServerFrame::Offer {
@@ -1533,17 +1537,18 @@ fn frames_round_trip_with_exact_envelopes() {
                 code: ErrorCode::UnsupportedProtocol,
                 message: "no".into(),
                 retry: None,
-                supported: Some(ProtocolRange { min: 3, max: 3 }),
+                supported: Some(ProtocolRange { min: 4, max: 4 }),
                 rejection: None,
+                refused: Box::default(),
                 assignment: None,
                 audio: None,
             },
         },
-        json!({"error":{"code":"unsupported-protocol","message":"no","supported":{"min":3,"max":3}}}),
+        json!({"error":{"code":"unsupported-protocol","message":"no","supported":{"min":4,"max":4}}}),
     );
     // A stale `expected_audio` answers with the wallpaper's current sound.
     let mut conflict = ErrorBody::new(ErrorCode::Conflict, "changed");
-    conflict.audio = Some(WallpaperAudio::default());
+    conflict.audio = Some(Box::default());
     exact(
         &ServerFrame::Error {
             id: Some(4),
@@ -1551,10 +1556,10 @@ fn frames_round_trip_with_exact_envelopes() {
         },
         json!({"id":4,"error":{"code":"conflict","message":"changed","audio":{}}}),
     );
-    conflict.audio = Some(WallpaperAudio {
+    conflict.audio = Some(Box::new(WallpaperAudio {
         volume: Some(26),
         ..WallpaperAudio::default()
-    });
+    }));
     exact(
         &ServerFrame::Error {
             id: Some(4),
@@ -2250,7 +2255,7 @@ fn pointer_toggle_round_trips_false_and_canonicalizes_assignment_true() {
 /// with what it knows.
 #[test]
 fn unknown_capabilities_and_events_are_skipped() {
-    let hello = json!({"hello":{"protocol":3,"server":"m/2","later":1,
+    let hello = json!({"hello":{"protocol":4,"server":"m/2","later":1,
         "capabilities":["status","mind-reading","subscribe"]}});
     let Ok(ServerFrame::Hello(hello)) = serde_json::from_value(hello) else {
         panic!("hello");
@@ -2273,8 +2278,64 @@ fn unknown_capabilities_and_events_are_skipped() {
     );
     for hello in [
         json!({"client":"x"}),
-        json!({"client":"x","core":1,"protocol":3}),
+        json!({"client":"x","core":1,"protocol":4}),
     ] {
         assert!(serde_json::from_value::<ClientFrame>(json!({"hello":hello})).is_err());
     }
+}
+
+/// `change` names keys as the settings file does; what the application writes
+/// itself is not asked of the service.
+#[test]
+fn a_change_goes_over_the_wire_as_the_file_spells_it() {
+    let wire = json!({
+        "type":"change",
+        "monitors":[{"outputs":["DP-1"],"set":{"wallpaper":3412342109_u64,"fps":null}}],
+        "wallpapers":[{"wallpaper":"aurora","set":{"volume":30},"properties":{"city":"Казань"}}],
+        "power":{"idle_after":"15 min"}
+    });
+    // As the service reads it: the whole frame.
+    let frame = json!({"id":7,"request":wire}).to_string();
+    let ClientFrame::Request { id: 7, request } = serde_json::from_str(&frame).unwrap() else {
+        panic!("{frame}");
+    };
+    assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+    let Request::Change(change) = &request else {
+        panic!("{request:?}");
+    };
+    assert_eq!(change.wallpaper_chosen_for().collect::<Vec<_>>(), ["DP-1"]);
+    assert!(!change.is_empty());
+    assert_eq!(request.kind(), "change");
+    assert_eq!(request.execution(), Execution::Offer);
+    assert_eq!(request.required_capability(), Some(Capability::Change));
+    for refused in [
+        json!({"type":"change","window":{"theme":"dark"}}),
+        json!({"type":"change","library":{}}),
+        json!({"type":"change","monitors":[{"output":"DP-1","set":{}}]}),
+    ] {
+        let frame = json!({"id":7,"request":refused}).to_string();
+        assert!(
+            serde_json::from_str::<ClientFrame>(&frame).is_err(),
+            "{frame}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_change_names_its_keys_and_the_status_the_file() {
+    let error = json!({
+        "code":"change-refused","message":"m",
+        "refused":[{"key":"monitor.DP-1.fsp","code":"unknown-key","similar":"fps"}]
+    });
+    let body: ErrorBody = serde_json::from_value(error.clone()).unwrap();
+    assert_eq!(body.refused[0].similar.as_deref(), Some("fps"));
+    assert_eq!(serde_json::to_value(&body).unwrap(), error);
+
+    let config = json!({
+        "path":"/home/u/.config/wallarium/config.toml","state":{"state":"waiting"},
+        "problems":[{"line":5,"column":9,"key":"window.theme","code":"wrong-value"}]
+    });
+    let status: wlr_control::protocol::ConfigStatus =
+        serde_json::from_value(config.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&status).unwrap(), config);
 }

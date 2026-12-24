@@ -108,7 +108,8 @@ waiting for monitor, failed). Check one or more monitors and change their settin
   [power rules](configuration.md#power-rules).
 - **Advanced** (videos only): **Video color conversion on the CPU (compatibility)**.
 - **Forget** removes a disconnected monitor and its settings.
-- **Recover** restarts a monitor that needs recovery after a failure.
+- **Recover** restarts a monitor that needs recovery after a failure. While there is no button and the
+  monitor says "Restarting…", the wallpaper starts again by itself.
 
 Settings on this page take effect with **Apply** (the frame-rate and speed sliders apply at once).
 
@@ -194,15 +195,15 @@ wallarium manager resume --output eDP-1
 wallarium manager stop                      # stop the wallpapers (assignments are kept)
 wallarium manager start                     # start the saved assignments again
 wallarium manager recover                   # restart monitors that failed
-wallarium manager apply  --config desired.json   # apply assignments from a file
+wallarium manager change --config change.json    # change wallpapers and settings from a file
 ```
 
 The commands find the running service themselves. If it is not running, they say so and name the
 command that starts it. To address another service than the one of your session, name its state
 directory with `--state-dir`, or its socket in `WLR_CONTROL_SOCKET`.
 
-`wallarium manager --help` explains every command and the format of `desired.json`. Service
-logs: `journalctl --user -u wallarium.service`.
+`wallarium manager --help` explains every command; for `change` see
+[Settings from the command line](configuration.md#settings-from-the-command-line). Service logs: `journalctl --user -u wallarium.service`.
 
 `wallarium-picker` also takes `--page catalog|monitors|settings`, and
 `--select TEXT --apply [--all-monitors]` to find a wallpaper by title and apply it, which is handy

@@ -1,7 +1,7 @@
-use super::{accepted, monitor, named, number, one, wallpaper};
+use super::{Shelf, accepted, monitor, named, number, one, wallpaper};
 use crate::{
-    Change, Fps, Monitor, MonitorName, MonitorSetting, Shown, Source, edit, place_choice, read,
-    unmatched_hint,
+    Change, Choice, Chosen, Fps, Machine, Monitor, MonitorName, MonitorSetting, Shown, Source,
+    edit, read, unmatched_hint,
 };
 
 const DELL: &str = "DELL U2720Q";
@@ -147,7 +147,14 @@ fn fps(value: u32) -> MonitorSetting {
 /// Sections written for a choice, after checking that the choice then acts.
 fn places(text: &str, chosen: &[Monitor], connected: &[Monitor], known: &[Monitor]) -> Vec<String> {
     let settings = read(text.as_bytes()).settings.expect("TOML");
-    let changes = place_choice(&settings, &fps(99), chosen, connected, known);
+    let machine = Machine {
+        connected,
+        known,
+        library: &Shelf::default(),
+    };
+    let outputs = chosen.iter().map(|monitor| one(monitor.connector()));
+    let choice = Choice::new(outputs.collect(), Chosen::Monitor(fps(99))).expect("monitors");
+    let changes = choice.placed(&settings, &machine);
     let after = edit(text, &changes).expect("a valid text");
     let after_settings = accepted(&after);
     for monitor in known {

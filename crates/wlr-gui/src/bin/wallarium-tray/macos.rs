@@ -69,7 +69,6 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSString, ns_string};
 use wlr_gui::{
     link::{LinkEvent, ManagerLink},
-    prefs::Prefs,
     service::{
         self, Action as ServiceAction, Outcome, Service, ServiceCapability, ServiceError,
         ServiceView,
@@ -129,9 +128,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
     let mtm = MainThreadMarker::new().context("wallarium-tray must run on the main thread")?;
 
     // The language the picker saved; the tray reads it once, at start.
-    let prefs = wlr_gui::prefs::file()
-        .map(|path| Prefs::load(&path))
-        .unwrap_or_default();
+    let prefs = wlr_gui::settings_keeper::read_prefs();
     wlr_gui::i18n::set_language(prefs.language.resolve());
 
     let app = NSApplication::sharedApplication(mtm);

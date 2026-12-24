@@ -194,7 +194,7 @@ component ToastCard inherits Rectangle {
                 min-width: 0px;
             }
             if root.explained: Text {
-                text: root.rejected ? RejectedText.todo(data.rejected.key) : ErrorText.todo(data.error);
+                text: root.rejected ? RejectedText.todo(data.rejected.key) : ErrorText.todo(data.error, @tr("Recover"));
                 color: Theme.muted;
                 font-size: Theme.font-s;
                 wrap: word-wrap;

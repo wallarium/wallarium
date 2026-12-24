@@ -205,7 +205,7 @@ pub(super) fn error_body(error: &anyhow::Error, uncertain: bool) -> ErrorBody {
     let mut body = ErrorBody::new(error_code(error, uncertain), bounded(error));
     body.rejection = refusal(error).and_then(|refusal| refusal.rejection);
     body.assignment = refusal(error).and_then(|refusal| refusal.assignment.clone());
-    body.audio = refusal(error).and_then(|refusal| refusal.audio.clone());
+    body.audio = refusal(error).and_then(|refusal| refusal.audio.clone().map(Box::new));
     body
 }
 
@@ -1634,6 +1634,7 @@ impl Server {
                         manual: self.desktop.manual_paused(name),
                         automatic: self.desktop.automatic_paused(name, &power),
                     },
+                    wallpaper: None,
                     confirmed: state
                         .and_then(|state| state.confirmed.as_ref())
                         .map(|assignment| cache.wire(assignment)),
@@ -1714,6 +1715,7 @@ impl Server {
             outputs,
             wallpapers: self.wallpaper_statuses(),
             settings: serde_json::from_value(self.desktop.manager().value()).unwrap_or_default(),
+            config: None,
             installation: self.installation.status(),
             diagnostics: None,
         }
@@ -2595,7 +2597,19 @@ fn release_request(bytes: &[u8]) -> Result<(u64, Request), ErrorBody> {
             ErrorCode::NotSupported,
             format!("this manager does not support {capability}"),
         )),
-        _ => Ok((id, request)),
+        _ => Ok((id, one_preview(request))),
+    }
+}
+
+/// A preview under either of its names, until `set-property` goes.
+fn one_preview(request: Request) -> Request {
+    match request {
+        Request::PreviewProperties { outputs, values } => Request::SetProperty {
+            outputs,
+            values,
+            mode: protocol::ApplyMode::Preview,
+        },
+        request => request,
     }
 }
 

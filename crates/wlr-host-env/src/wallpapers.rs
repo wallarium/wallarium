@@ -83,6 +83,62 @@ impl Places<'_> {
         }
     }
 
+    /// The directory of the wallpaper a preset changes, by the `dependency` of
+    /// its `project.json`: a Workshop number, spelled plainly. The one rule for
+    /// the application and the service; a folder name there would mean another
+    /// wallpaper on another machine.
+    pub fn base(&self, dependency: &str) -> Option<PathBuf> {
+        let number = dependency.parse::<u64>().ok()?;
+        if number.to_string() != dependency {
+            return None;
+        }
+        self.find(Name::Workshop(number)).ok()
+    }
+
+    /// What to call the wallpaper in `directory`, so that [`Self::find`] leads
+    /// back to it: its Workshop number, its folder name, or else its path, from
+    /// `~/` where that is possible. `None`: a settings file has no name for it
+    /// (a relative path, not Unicode, a control character).
+    ///
+    /// A copy of a Workshop item in a second library has the number too: it is
+    /// the same wallpaper.
+    pub fn name_of(&self, directory: &Path) -> Option<String> {
+        let written = |path: &Path| {
+            let text = path.to_str()?;
+            (!text.contains(char::is_control)).then(|| text.to_owned())
+        };
+        if let Some(name) = directory.file_name().map(Path::new).and_then(written) {
+            let number = name.parse().ok().filter(|id: &u64| id.to_string() == name);
+            let workshop = |id| {
+                let mut dirs = self.steam.dirs(SourceKind::Workshop);
+                id != 0 && dirs.any(|dir| same(&dir.join(&name), directory))
+            };
+            let leads_back = match number {
+                Some(id) if workshop(id) => true,
+                Some(0) => false,
+                Some(id) => self.leads_to(Name::Workshop(id), directory),
+                // The file means the absence of a wallpaper by the first and has
+                // no folders called by the others.
+                None if name == "none" || name == "~" || name.trim().is_empty() => false,
+                None => self.leads_to(Name::Folder(&name), directory),
+            };
+            if leads_back {
+                return Some(name);
+            }
+        }
+        if !directory.is_absolute() {
+            return None;
+        }
+        match self.home.and_then(|home| directory.strip_prefix(home).ok()) {
+            Some(rest) if rest != Path::new("") => Some(format!("~/{}", written(rest)?)),
+            _ => written(directory),
+        }
+    }
+
+    fn leads_to(&self, name: Name<'_>, directory: &Path) -> bool {
+        self.find(name).is_ok_and(|found| same(&found, directory))
+    }
+
     /// Where a project folder called `name` may be. An own folder can be one
     /// project rather than hold several.
     fn folders_called(&self, name: &str) -> impl Iterator<Item = PathBuf> {
@@ -102,6 +158,12 @@ impl Places<'_> {
         };
         path.is_absolute().then_some(path)
     }
+}
+
+/// Whether both paths lead to one directory that is there.
+fn same(a: &Path, b: &Path) -> bool {
+    a.canonicalize()
+        .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
 }
 
 /// Whether `name` stays directly inside the folder it is joined to. Both
@@ -280,6 +342,69 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wallpaper_is_called_so_that_its_name_leads_back() {
+        let machine = Machine::with(&[
+            &format!("{FIRST}/22"),
+            &format!("{SECOND}/22"),
+            &format!("{MY}/mine"),
+            &format!("{MY}/aurora"),
+            "own1/aurora",
+            "own1/none",
+            "own1/0",
+            "own1/~",
+            "own1/ ",
+            "own2/33",
+            "own2/22",
+            "own2/007",
+            "elsewhere/лес и река",
+        ]);
+        let outside = tempfile::tempdir().expect("temp dir");
+        fs::write(outside.path().join("project.json"), "{}").expect("write");
+        std::os::unix::fs::symlink(
+            machine.root.path().join("own1/aurora"),
+            machine.root.path().join("link"),
+        )
+        .expect("link");
+        let places = Places {
+            steam: &machine.steam,
+            folders: &machine.folders,
+            home: Some(machine.root.path()),
+        };
+        let my = format!("~/{MY}/aurora");
+        for (directory, name) in [
+            (&*format!("{FIRST}/22"), "22"),
+            (&*format!("{SECOND}/22"), "22"),
+            (&*format!("{MY}/mine"), "mine"),
+            // The own folder comes first under this name.
+            (&*format!("{MY}/aurora"), &*my),
+            ("own1/aurora", "aurora"),
+            ("own1/none", "~/own1/none"),
+            ("own1/0", "~/own1/0"),
+            ("own1/~", "~/own1/~"),
+            ("own1/ ", "~/own1/ "),
+            ("own2/33", "33"),
+            ("own2/22", "~/own2/22"),
+            ("own2/007", "007"),
+            ("elsewhere/лес и река", "~/elsewhere/лес и река"),
+            ("link", "~/link"),
+        ] {
+            let directory = machine.root.path().join(directory);
+            assert_eq!(places.name_of(&directory).as_deref(), Some(name));
+        }
+        assert_eq!(
+            places.name_of(outside.path()).as_deref(),
+            outside.path().to_str()
+        );
+        assert_eq!(places.name_of(Path::new("own1/aurora/..")), None);
+        assert_eq!(
+            places.name_of(&machine.root.path().join("a\nb")),
+            None,
+            "a line break has no place in a name"
+        );
     }
 
     #[test]

@@ -38,6 +38,9 @@ pub struct Status {
     /// `manager` section (only non-default keys): power policies,
     /// `shared_processes`, `pointer` and automute.
     pub settings: ManagerSettings,
+    /// The settings file. `None`: the service keeps no settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ConfigStatus>,
     /// Which wallpaper kinds this installation can run, from `install.json`
     /// (decision `packaging/untrusted-path-type-unavailable`).
     pub installation: InstallationStatus,
@@ -47,11 +50,56 @@ pub struct Status {
     pub diagnostics: Option<Value>,
 }
 
+/// The person's settings file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigStatus {
+    /// Where it is.
+    pub path: PathBuf,
+    /// Whether it says what the service holds.
+    pub state: ConfigState,
+    /// Its mistakes; then an earlier text acts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<ConfigProblem>,
+}
+
+/// How the settings file and the service agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum ConfigState {
+    /// Every accepted change is in the file.
+    Saved {},
+    /// A choice is written once it is on screen.
+    Waiting {},
+    /// A change could not be written and is lost at the end of the session.
+    Failed {
+        /// Why (English, free text).
+        reason: String,
+    },
+}
+
+/// A mistake in the settings file. The value is never a part of it: it may be
+/// private.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigProblem {
+    /// Line, from 1.
+    pub line: usize,
+    /// Character of the line, from 1.
+    pub column: usize,
+    /// Full name of the key, unless the line could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Stable name of the kind (`wrong-value`, `unknown-key`).
+    pub code: String,
+}
+
 /// Audio settings and playback state shared by all assignments of a wallpaper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperStatus {
     /// Absolute path to the canonical base project directory.
     pub key: PathBuf,
+    /// Its name in the settings file, for `change`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Saved audio in canonical form; `{}` represents the defaults.
     pub audio: WallpaperAudio,
     /// Hosted playback state. Absent while the manager hosts no sound for the wallpaper.
@@ -160,6 +208,11 @@ pub struct OutputStatus {
     pub paused: PauseState,
     /// Last confirmed (successfully activated) assignment.
     pub confirmed: Option<Assignment>,
+    /// The wallpaper as the settings file names it (a Workshop number, a
+    /// folder, a path), also when it is not on this machine and `desired` is
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper: Option<String>,
     /// Desired assignment.
     pub desired: Option<Assignment>,
     /// Last failure of the output or of the Shared process it runs in, or

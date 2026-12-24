@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Assignment, Capability, Dependency, DesiredConfig, ManagerSettings, PropertyValue, Reply,
-    WallpaperAudio, WallpaperSettings, valid_output_name,
+    SettingsChange, WallpaperAudio, WallpaperSettings, valid_output_name,
 };
 
 /// The `request` member of a client frame.
@@ -90,6 +90,20 @@ pub enum Request {
         /// without applying any change. Omit the field to skip the check.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_audio: Option<WallpaperAudio>,
+    },
+    /// Change settings, key by key (offer/accept): the one command for
+    /// everything the settings file holds. All of it is accepted as one
+    /// revision, or nothing: `change-refused` then names every key that does
+    /// not fit. A wallpaper named here is a choice even if the file already
+    /// says so: a new try, and the start of a stopped monitor.
+    Change(SettingsChange),
+    /// Show property values without saving them (last value wins);
+    /// `revert-preview` takes them back.
+    PreviewProperties {
+        /// Outputs.
+        outputs: OutputSet,
+        /// Property name to typed value.
+        values: BTreeMap<String, PropertyValue>,
     },
     /// Remove outputs from the desired state and stop their wallpapers.
     RemoveAssignment {
@@ -224,6 +238,8 @@ impl Request {
             Self::Apply { .. } => "apply",
             Self::SetAssignment { .. } => "set-assignment",
             Self::SetWallpaperAudio { .. } => "set-wallpaper-audio",
+            Self::Change(_) => "change",
+            Self::PreviewProperties { .. } => "preview-properties",
             Self::RemoveAssignment { .. } => "remove-assignment",
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
@@ -251,12 +267,14 @@ impl Request {
             Self::Pause { .. }
             | Self::Resume { .. }
             | Self::DesktopPolicy { .. }
+            | Self::PreviewProperties { .. }
             | Self::RevertPreview { .. } => Execution::Immediate,
             Self::SetProperty { mode, .. } | Self::SelectPreset { mode, .. } => match mode {
                 ApplyMode::Preview => Execution::Immediate,
                 ApplyMode::Commit => Execution::Offer,
             },
             Self::Apply { .. }
+            | Self::Change(_)
             | Self::SetAssignment { .. }
             | Self::SetWallpaperAudio { .. }
             | Self::RemoveAssignment { .. }
@@ -305,7 +323,10 @@ impl Request {
             Self::SetAssignment { .. } => Some(Capability::SetAssignment),
             Self::SetWallpaperAudio { .. } => Some(Capability::WallpaperAudio),
             Self::RemoveAssignment { .. } => Some(Capability::RemoveAssignment),
-            Self::SetProperty { .. } | Self::RevertPreview { .. } => Some(Capability::SetProperty),
+            Self::Change(_) => Some(Capability::Change),
+            Self::SetProperty { .. }
+            | Self::PreviewProperties { .. }
+            | Self::RevertPreview { .. } => Some(Capability::SetProperty),
             Self::SelectPreset { .. } => Some(Capability::SelectPreset),
             Self::ResetProperties { .. } => Some(Capability::ResetProperties),
             Self::SetSettings { .. } => Some(Capability::Settings),
@@ -338,6 +359,7 @@ impl Request {
             Self::Inspect { .. } => matches!(reply, Reply::Inspect(_)),
             Self::Subscribe { .. } => false,
             Self::SetWallpaperAudio { .. } => matches!(reply, Reply::WallpaperAudio { .. }),
+            Self::Change(_) => matches!(reply, Reply::Changed { .. }),
             Self::Apply { .. }
             | Self::SetAssignment { .. }
             | Self::RemoveAssignment { .. }
@@ -346,6 +368,7 @@ impl Request {
             | Self::Recover { .. }
             | Self::ForgetOutput { .. } => matches!(reply, Reply::Accepted { .. }),
             Self::SetProperty { .. }
+            | Self::PreviewProperties { .. }
             | Self::SelectPreset { .. }
             | Self::ResetProperties { .. }
             | Self::RevertPreview { .. } => matches!(reply, Reply::Property { .. }),

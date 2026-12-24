@@ -314,23 +314,7 @@ impl Reader<'_> {
 
     /// A key that `kind` does not take.
     fn unfit_key(&mut self, kind: SectionKind, key: &Key) {
-        let sections = owners(key.get());
-        let similar = similar(key.get(), kind.keys());
-        let problem = if !sections.is_empty() {
-            ProblemKind::BelongsTo { sections }
-        } else if matches!(kind, SectionKind::Wallpaper | SectionKind::WallpaperOn) {
-            let (_, section) = self.path.split_last().expect("the key is on the path");
-            ProblemKind::UnknownWallpaperKey {
-                properties: format!("{}.{PROPERTIES}", dotted(section)),
-                similar,
-            }
-        } else {
-            ProblemKind::UnknownKey {
-                section: Some(kind),
-                similar,
-            }
-        };
-        self.report(key.span(), problem);
+        self.report(key.span(), unfit_key(kind, &self.path));
     }
 
     fn wrong_name(&mut self, key: &Key, expected: Expected) {
@@ -338,11 +322,10 @@ impl Reader<'_> {
     }
 
     fn wrong_value(&mut self, key: &Key, item: &Item, expected: Expected) {
-        let kind = match (expected, item.as_str()) {
-            (Expected::Wallpaper, Some(text)) if is_address(text) => ProblemKind::WorkshopAddress,
-            _ => ProblemKind::WrongValue { expected },
-        };
-        self.report(item.span().or_else(|| key.span()), kind);
+        self.report(
+            item.span().or_else(|| key.span()),
+            unfit_value(expected, item),
+        );
     }
 
     fn report(&mut self, span: Option<std::ops::Range<usize>>, kind: ProblemKind) {
@@ -357,6 +340,53 @@ impl Reader<'_> {
 }
 
 type Take<'a> = dyn FnMut(&str, &Item) -> Result<(), Expected> + 'a;
+
+/// What is wrong with the key at the end of `path`, which `kind` does not take.
+pub(crate) fn unfit_key(kind: SectionKind, path: &[String]) -> ProblemKind {
+    let (key, section) = path.split_last().expect("a key has a path");
+    let sections = owners(key);
+    let similar = similar(key, kind.keys());
+    if !sections.is_empty() {
+        ProblemKind::BelongsTo { sections }
+    } else if matches!(kind, SectionKind::Wallpaper | SectionKind::WallpaperOn) {
+        ProblemKind::UnknownWallpaperKey {
+            properties: format!("{}.{PROPERTIES}", dotted(section)),
+            similar,
+        }
+    } else {
+        ProblemKind::UnknownKey {
+            section: Some(kind),
+            similar,
+        }
+    }
+}
+
+/// What is wrong with a value that is not the `expected` one.
+pub(crate) fn unfit_value(expected: Expected, item: &Item) -> ProblemKind {
+    match (expected, item.as_str()) {
+        (Expected::Wallpaper, Some(text)) if is_address(text) => ProblemKind::WorkshopAddress,
+        _ => ProblemKind::WrongValue { expected },
+    }
+}
+
+/// Where the key or section with this full name (as in a [`Problem`] or a
+/// `Remark`) stands in `text`.
+pub fn place_of(text: &str, full_name: &str) -> Option<Place> {
+    let path = Key::parse(full_name).ok()?;
+    let document = Document::parse(text).ok()?;
+    let (last, sections) = path.split_last()?;
+    let mut table: &dyn TableLike = document.as_table();
+    for section in sections {
+        table = table.get(section.get())?.as_table_like()?;
+    }
+    let header = table.get(last.get())?.as_table();
+    // Of a section the header; one known only from others below has none.
+    let span = header
+        .filter(|table| !table.is_dotted())
+        .and_then(toml_edit::Table::span)
+        .or_else(|| table.key(last.get())?.span())?;
+    Some(Place::of(text, span.start))
+}
 
 /// The sections that take `key`.
 fn owners(key: &str) -> Vec<SectionKind> {

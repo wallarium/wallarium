@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use wlr_control::protocol::{Assignment, Event, Request, Stage, Status};
+use wlr_control::protocol::{Assignment, Event, OutputStatus, Stage, Status};
 
 use crate::apply_truth::{Batch, Feedback, Kind, Notice, Sent, Transaction};
 
@@ -42,7 +42,8 @@ impl Outcome {
 /// The monitors of one accepted change, each until its outcome.
 pub struct Outcomes {
     feedback: Feedback,
-    sent: Sent,
+    /// What the change asked for, as the service holds it.
+    sent: Option<Sent>,
     revision: u64,
     status: Status,
     waiting: BTreeMap<String, Batch>,
@@ -50,42 +51,55 @@ pub struct Outcomes {
 }
 
 impl Outcomes {
-    /// Follows `request`, accepted at `revision`. `status` is the state the
-    /// subscription began with. `None`: the request assigns no wallpaper.
-    pub fn new(request: &Request, revision: u64, status: Status) -> Option<Self> {
-        let sent = Sent::of(request)?;
-        let mut feedback = Feedback::default();
-        let batches: Vec<(String, Batch)> = sent
-            .outputs()
-            .map(|name| {
-                let connected = status
-                    .outputs
-                    .iter()
-                    .any(|output| output.name == *name && output.connected);
-                let batch = feedback.begin(
-                    name.clone(),
-                    Kind::Wallpaper,
-                    connected.then(|| name.clone()),
-                );
-                (name.clone(), batch)
-            })
-            .collect();
+    /// Follows a choice of a wallpaper for `chosen`, accepted at `revision`.
+    /// `status` is the state right after it and `touched` the outputs that each
+    /// end in a `transaction`, both from the reply.
+    pub fn new(chosen: &[String], touched: &[String], revision: u64, status: Status) -> Self {
+        let sent = Sent::held(&status, chosen.iter().cloned());
         let mut outcomes = Self {
-            feedback,
+            feedback: Feedback::default(),
             sent,
             revision,
             status,
             waiting: BTreeMap::new(),
             ended: BTreeMap::new(),
         };
+        let mut batches = Vec::new();
+        for name in chosen {
+            let output = outcomes.output(name);
+            if output.is_none_or(|output| output.desired.is_none()) {
+                let outcome = not_held(output);
+                outcomes.ended.insert(name.clone(), outcome);
+                continue;
+            }
+            let connected = output.is_some_and(|output| output.connected);
+            if connected && !touched.contains(name) {
+                // Nothing will be said about a monitor that shows it already.
+                let outcome = outcomes.unsaid(name);
+                if outcome.is_done() {
+                    outcomes.ended.insert(name.clone(), outcome);
+                    continue;
+                }
+            }
+            let batch = outcomes.feedback.begin(
+                name.clone(),
+                Kind::Wallpaper,
+                connected.then(|| name.clone()),
+            );
+            batches.push((name.clone(), batch));
+        }
         for (name, batch) in batches {
             outcomes.waiting.insert(name, batch);
-            let notices = outcomes
-                .feedback
-                .accepted_in(batch, &outcomes.sent, revision);
+            let sent = outcomes.sent.as_ref().expect("a wallpaper is held");
+            let notices = outcomes.feedback.accepted_in(batch, sent, revision);
             outcomes.conclude(&notices);
         }
-        Some(outcomes)
+        outcomes
+    }
+
+    fn output(&self, name: &str) -> Option<&OutputStatus> {
+        let mut outputs = self.status.outputs.iter();
+        outputs.find(|output| output.name == name)
     }
 
     /// Takes the next event of the subscription.
@@ -141,12 +155,8 @@ impl Outcomes {
             return;
         }
         for (name, batch) in &self.waiting {
-            let connected = self
-                .status
-                .outputs
-                .iter()
-                .any(|output| output.name == *name && output.connected);
-            if !connected {
+            let output = self.status.outputs.iter().find(|o| o.name == *name);
+            if !output.is_some_and(|output| output.connected) {
                 self.feedback.refused(*batch);
             }
         }
@@ -174,12 +184,9 @@ impl Outcomes {
 
     /// The outcome on `name` where the window would stay silent.
     fn unsaid(&self, name: &str) -> Outcome {
-        let output = self
-            .status
-            .outputs
-            .iter()
-            .find(|output| output.name == name);
-        let ours = self.sent.assignments().find(|sent| sent.output == name);
+        let output = self.output(name);
+        let mut sent = self.sent.iter().flat_map(Sent::assignments);
+        let ours = sent.find(|sent| sent.output == name);
         let is_ours = |assignment: &Option<Assignment>| {
             assignment.as_ref().zip(ours).is_some_and(|(kept, sent)| {
                 kept.project == sent.project && kept.preset == sent.preset
@@ -198,6 +205,22 @@ impl Outcomes {
             }
             _ => Outcome::Replaced,
         }
+    }
+}
+
+/// Why the service wants nothing on `output` after the change: the settings
+/// name a wallpaper that it did not find. `last_failure` may be about the
+/// wallpaper before.
+fn not_held(output: Option<&OutputStatus>) -> Outcome {
+    let name = output.and_then(|output| output.wallpaper.as_deref());
+    Outcome::Failed {
+        message: match name {
+            Some(name) => format!(
+                "the service did not find wallpaper {name}: check that its folder is still there and \
+                 that the folder it lies in is one of the library folders in the settings"
+            ),
+            None => "the service has no wallpaper for this monitor; try again".into(),
+        },
     }
 }
 
@@ -225,8 +248,7 @@ fn told(notice: &Notice, monitor: &str) -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use wlr_control::protocol::{
-        Applied, OutputAssignments, OutputStatus, RejectedAssignment, RejectedCode, Target,
-        TransactionPhase,
+        Applied, Problem, ProblemCode, RejectedAssignment, RejectedCode, Target, TransactionPhase,
     };
 
     use super::*;
@@ -292,22 +314,18 @@ mod tests {
         }
     }
 
+    fn names(outputs: &[&str]) -> Vec<String> {
+        outputs.iter().map(|name| (*name).to_owned()).collect()
+    }
+
     /// `/w/new` accepted at [`REVISION`] for `outputs`, which showed `/w/old`.
     fn change(outputs: &[&str]) -> Outcomes {
-        let request = Request::SetAssignment {
-            assignments: OutputAssignments::new(
-                outputs
-                    .iter()
-                    .map(|o| Assignment::new(*o, "/w/new"))
-                    .collect(),
-            )
-            .unwrap(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
+        let chosen = |name: &&str| OutputStatus {
+            confirmed: Some(Assignment::new(*name, "/w/old")),
+            ..monitor(name, "/w/new", Stage::Preparing)
         };
-        let shown = |name: &&str| monitor(name, "/w/old", Stage::Active);
-        let before = state(REVISION - 1, outputs.iter().map(shown).collect());
-        Outcomes::new(&request, REVISION, before).unwrap()
+        let after = state(REVISION, outputs.iter().map(chosen).collect());
+        Outcomes::new(&names(outputs), &names(outputs), REVISION, after)
     }
 
     /// The outcomes after `events`, in the words of the output.
@@ -452,15 +470,42 @@ mod tests {
         let events = vec![preparing(), changed(REVISION, vec![away("A")])];
         assert_eq!(outcome(&["A"], events), ["A saved"]);
         // Unplugged from the start.
-        let request = Request::SetAssignment {
-            assignments: OutputAssignments::new(vec![Assignment::new("A", "/w/new")]).unwrap(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        };
-        let before = state(REVISION - 1, vec![away("A")]);
-        let outcomes = Outcomes::new(&request, REVISION, before).unwrap();
+        let after = state(REVISION, vec![away("A")]);
+        let outcomes = Outcomes::new(&names(&["A"]), &[], REVISION, after);
         assert!(outcomes.is_finished());
         assert_eq!(outcomes.finish()["A"], Outcome::Saved);
+    }
+
+    /// The reply names the monitors that will say how it ends; one that shows
+    /// the wallpaper already is not waited for.
+    #[test]
+    fn a_monitor_the_change_does_not_touch_is_not_waited_for() {
+        let shown = state(REVISION, vec![monitor("A", "/w/new", Stage::Active)]);
+        let outcomes = Outcomes::new(&names(&["A"]), &[], REVISION, shown.clone());
+        assert!(outcomes.is_finished());
+        assert_eq!(outcomes.finish()["A"], Outcome::Shown);
+        let again = Outcomes::new(&names(&["A"]), &names(&["A"]), REVISION, shown);
+        assert!(!again.is_finished(), "a new try ends by itself");
+    }
+
+    /// The settings name it, the machine does not have it. An old failure is not
+    /// the reason.
+    #[test]
+    fn a_wallpaper_the_service_does_not_find_fails_by_its_name() {
+        let lost = OutputStatus {
+            desired: None,
+            wallpaper: Some("123".into()),
+            last_failure: Some(Problem::new(ProblemCode::ActivationFailed, "old")),
+            ..monitor("A", "/w/new", Stage::Stopped)
+        };
+        let after = state(REVISION, vec![lost]);
+        let outcomes = Outcomes::new(&names(&["A"]), &names(&["A"]), REVISION, after);
+        assert!(outcomes.is_finished());
+        let Outcome::Failed { message } = &outcomes.finish()["A"] else {
+            panic!("nothing is shown");
+        };
+        assert!(message.contains("wallpaper 123"), "{message}");
+        assert!(!message.contains("old"), "{message}");
     }
 
     /// Events lost on the way: the state after them tells.

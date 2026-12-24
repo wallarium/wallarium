@@ -61,6 +61,19 @@ impl Sent {
         (!assignments.is_empty()).then_some(Self { assignments })
     }
 
+    /// What a change asks for on `outputs`, as the service holds it in the
+    /// `status` of its reply. `None`: a wallpaper on none of them.
+    pub fn held(status: &Status, outputs: impl IntoIterator<Item = String>) -> Option<Self> {
+        let assignments: BTreeMap<_, _> = outputs
+            .into_iter()
+            .filter_map(|name| {
+                let desired = output_status(Some(status), &name)?.desired.clone()?;
+                Some((name, desired.canonical()))
+            })
+            .collect();
+        (!assignments.is_empty()).then_some(Self { assignments })
+    }
+
     /// What the request assigns.
     pub fn assignments(&self) -> impl Iterator<Item = &Assignment> {
         self.assignments.values()
@@ -604,9 +617,11 @@ impl Feedback {
                             ambiguous = true;
                         }
                     }
-                    Stage::Failed | Stage::RecoveryRequired
-                        if confirms(o.desired.as_ref(), sent) =>
-                    {
+                    // The outcome is still open: it shows, or the manager gives up.
+                    Stage::Failed
+                        if crate::model::restarts_itself(o)
+                            && confirms(o.desired.as_ref(), sent) => {}
+                    _ if crate::model::failed(o) && confirms(o.desired.as_ref(), sent) => {
                         self.snapshot_failures.insert(output.clone(), revision);
                         notices.push(Notice::NotStarted {
                             output: output.clone(),
@@ -1926,6 +1941,45 @@ mod tests {
         );
         assert!(!window.feedback.is_waiting(batch));
         assert!(window.feedback.snapshot(&st).is_empty());
+    }
+
+    #[test]
+    fn a_failed_start_that_is_repeated_keeps_the_wait_open() {
+        use wlr_control::protocol::RestartState;
+        let mut window = terminal();
+        let batch = window.apply(&["eDP-1"], "/w/new", 11);
+        window.feedback.lagged();
+        let mut st = desk();
+        st.revision = 11;
+        st.outputs[0].connected = true;
+        st.outputs[0].stage = Stage::Failed;
+        st.outputs[0].desired = Some(Assignment::new("eDP-1", "/w/new"));
+        for state in [RestartState::Retiring, RestartState::Waiting] {
+            st.outputs[0].process = Some(crate::test_support::restarting(state));
+            assert_eq!(window.feedback.snapshot(&st), []);
+            assert!(window.feedback.is_waiting(batch), "{state:?}");
+        }
+        // The manager gives up: the limit, or a process it cannot be sure of.
+        for (stage, state) in [
+            (Stage::RecoveryRequired, RestartState::Exhausted),
+            (Stage::RecoveryRequired, RestartState::Blocked),
+            (Stage::Failed, RestartState::Blocked),
+            (Stage::Stopped, RestartState::Blocked),
+        ] {
+            let mut window = terminal();
+            let batch = window.apply(&["eDP-1"], "/w/new", 11);
+            window.feedback.lagged();
+            st.outputs[0].stage = Stage::Failed;
+            st.outputs[0].process = Some(crate::test_support::restarting(RestartState::Retiring));
+            assert_eq!(window.feedback.snapshot(&st), []);
+            st.outputs[0].stage = stage;
+            st.outputs[0].process = Some(crate::test_support::restarting(state));
+            assert!(matches!(
+                window.feedback.snapshot(&st)[..],
+                [Notice::NotStarted { .. }]
+            ));
+            assert!(!window.feedback.is_waiting(batch), "{stage:?} {state:?}");
+        }
     }
 
     #[test]

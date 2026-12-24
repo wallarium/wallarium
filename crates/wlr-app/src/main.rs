@@ -71,6 +71,8 @@ mod scene_script_host;
 mod scene_script_live;
 mod scene_sound_control;
 mod scene_video;
+#[expect(dead_code, reason = "the service reads the settings file next")]
+mod settings_library;
 mod shader_cache;
 mod shader_host;
 mod shared_host;

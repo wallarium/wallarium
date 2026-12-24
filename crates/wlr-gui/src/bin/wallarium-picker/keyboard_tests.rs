@@ -231,10 +231,11 @@ impl Desk {
         let config = dir.join("config/wallarium");
         std::fs::create_dir_all(&config).expect("the configuration");
         std::fs::write(
-            config.join("gui.json"),
-            json!({"version": 3, "setup_done": true, "language": "en",
-                "library_folders": [dir.join("library")]})
-            .to_string(),
+            config.join("config.toml"),
+            format!(
+                "[library]\nfolders = [{:?}]\n[window]\nlanguage = \"en\"\n",
+                dir.join("library")
+            ),
         )
         .expect("the preferences");
 
@@ -460,6 +461,7 @@ fn alone(name: &str, test: impl FnOnce(&Desk)) {
         .env(CHILD, &dir)
         .env("HOME", at("home"))
         .env("XDG_CONFIG_HOME", at("config"))
+        .env("XDG_STATE_HOME", at("state"))
         .env("XDG_CACHE_HOME", at("cache"))
         .env("XDG_DATA_HOME", at("data"))
         .env("XDG_RUNTIME_DIR", at("run"))

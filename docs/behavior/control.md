@@ -109,28 +109,28 @@ manager он не заменяет (второй manager не уводит кл�
 
 ### Handshake
 
-Версия протокола — 3.
+Версия протокола — 4.
 
 Клиент:
 
 ```json
-{"hello":{"protocol":3,"client":"wallarium-picker/0.3.0"}}
+{"hello":{"protocol":4,"client":"wallarium-picker/0.3.0"}}
 ```
 
 Manager:
 
 ```json
-{"hello":{"protocol":3,"server":"wallarium/0.1.0",
+{"hello":{"protocol":4,"server":"wallarium/0.1.0",
   "capabilities":["status","subscribe","list-outputs","inspect","set-assignment","remove-assignment"]}}
 ```
 
 или отказ, если версия не поддерживается:
 
 ```json
-{"error":{"code":"unsupported-protocol","message":"protocol 1 is not supported","supported":{"min":3,"max":3}}}
+{"error":{"code":"unsupported-protocol","message":"protocol 1 is not supported","supported":{"min":4,"max":4}}}
 ```
 
-- При другой версии manager отвечает `unsupported-protocol` с `supported` 3…3.
+- При другой версии manager отвечает `unsupported-protocol` с `supported` 4…4.
   Клиент возвращает `UnsupportedProtocol` при отказе в версии, несовпадении версий
   или если ответ на `hello` не удаётся разобрать. Клиент завершает обмен
   без отправки команды и без повтора.
@@ -543,6 +543,39 @@ FPS), защищает чужую правку тех же outputs, сделан
   `recovery-required` получает `failed` с кодом `recovery-required`; остальные outputs
   применяют изменение. Запись сохраняется и в случае, когда восстановления требуют все
   включённые outputs с этими обоями.
+
+### change
+
+Одна команда для всего, что лежит в файле настроек ([configuration](configuration.md#файл-настроек)).
+Ключи и значения пишутся как в файле.
+
+```json
+{"id":7,"request":{"type":"change",
+ "monitors":[{"outputs":["DP-1","DP-2"],"set":{"wallpaper":3412342109,"fps":null}}],
+ "wallpapers":[{"wallpaper":"aurora","set":{"volume":30},"properties":{"city":"Казань"}}],
+ "power":{"idle_after":"15 min"}}}
+```
+
+- Ключа нет — он не меняется; `null` — умолчание. Разделы `[window]` и `[library]` не принимаются: их пишет окно.
+- В какой раздел файла ляжет значение для монитора, решает служба.
+- `outputs` у обоев относится только к `properties`: отличие на этих мониторах. Без него свойство
+  общее, а отличия убираются.
+- Названные обои — выбор, даже если в файле уже они: новая попытка и запуск остановленного монитора.
+- Принимается всё или ничего. Отказ `change-refused` называет каждый негодный ключ в `refused`: `key`,
+  `code` и похожий ключ `similar`. Значение в ответ не входит: оно может быть личным.
+- `config-invalid` — в файле ошибка, `config-read-only` — менять его нельзя.
+- Ответ `changed`: `revision`, `outputs` (каждый кончится одним `transaction`), `without_effect` (принятые ключи,
+  которые на такие обои не действуют) и `status`. Записан ли выбор в файл, говорит `status.config`.
+
+Из командной строки — `wallarium manager change`: объект без `type` из `--config FILE` или из стандартного
+ввода. Отказ печатается в JSON с `refused`, а в stderr — строка о каждом ключе: что исправить.
+
+Служба пока отвечает на `change` отказом `not-supported`: команда заменит `apply`, `set-assignment`,
+`set-wallpaper-audio`, `remove-assignment`, `set-property`, `select-preset`, `reset-properties`,
+`set-settings` и `desktop-policy`.
+
+`preview-properties` (`outputs`, `values`) показывает значения свойств, не сохраняя их; `revert-preview`
+возвращает сохранённые.
 
 ### remove-assignment
 

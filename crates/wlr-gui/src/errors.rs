@@ -159,12 +159,18 @@ pub enum ErrorKey {
     GpuLost,
     /// `gpu-out-of-memory`.
     GpuOutOfMemory,
+    /// [`ErrorCode::ChangeRefused`].
+    ChangeRefused,
+    /// [`ErrorCode::ConfigInvalid`].
+    ConfigInvalid,
+    /// [`ErrorCode::ConfigReadOnly`].
+    ConfigReadOnly,
 }
 
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 64] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -226,6 +232,9 @@ impl ErrorKey {
         Self::BrowserPackageMissing,
         Self::GpuLost,
         Self::GpuOutOfMemory,
+        Self::ChangeRefused,
+        Self::ConfigInvalid,
+        Self::ConfigReadOnly,
     ];
 
     /// The index the UI table is keyed by.
@@ -258,6 +267,9 @@ pub fn code_key(code: ErrorCode) -> ErrorKey {
         ErrorCode::PendingTransaction => ErrorKey::PendingTransaction,
         ErrorCode::RecoveryRequired => ErrorKey::RecoveryRequired,
         ErrorCode::PreflightFailed => ErrorKey::PreflightFailed,
+        ErrorCode::ChangeRefused => ErrorKey::ChangeRefused,
+        ErrorCode::ConfigInvalid => ErrorKey::ConfigInvalid,
+        ErrorCode::ConfigReadOnly => ErrorKey::ConfigReadOnly,
         ErrorCode::PropertyRejected => ErrorKey::PropertyRejected,
         ErrorCode::NotAccepted => ErrorKey::NotAccepted,
         ErrorCode::DeadlineExceeded => ErrorKey::DeadlineExceeded,
@@ -361,6 +373,9 @@ mod tests {
             ErrorCode::PendingTransaction,
             ErrorCode::RecoveryRequired,
             ErrorCode::PreflightFailed,
+            ErrorCode::ChangeRefused,
+            ErrorCode::ConfigInvalid,
+            ErrorCode::ConfigReadOnly,
             ErrorCode::PropertyRejected,
             ErrorCode::NotAccepted,
             ErrorCode::DeadlineExceeded,
@@ -410,7 +425,7 @@ mod tests {
                     .next()?
                     .parse()
                     .ok()?;
-                let text = line.split("@tr(\"").nth(1)?.split("\")").next()?;
+                let text = line.split("@tr(\"").nth(1)?.split('"').next()?;
                 Some((index, text.to_owned()))
             })
             .collect()
@@ -460,7 +475,7 @@ mod tests {
         let what = ui_indices("what");
         let todo = ui_indices("todo");
         assert_eq!(
-            ErrorKey::GpuOutOfMemory.index() + 1,
+            ErrorKey::ConfigReadOnly.index() + 1,
             ErrorKey::ALL.len() as i32,
             "ALL ends with the last variant"
         );

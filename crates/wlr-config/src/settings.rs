@@ -48,13 +48,17 @@ macro_rules! section {
 
             /// Takes the value of a key of [`Self::KEYS`].
             pub(crate) fn take(&mut self, key: &str, item: &Item) -> Result<(), Expected> {
-                match key {
-                    $(stringify!($key) => {
-                        self.$key = Some(read_item(item)?);
-                    })*
-                    _ => unreachable!("the caller checks the key against KEYS"),
+                match $setting::of(key, Some(item))? {
+                    $($setting::$variant(value) => self.$key = value,)*
                 }
                 Ok(())
+            }
+
+            /// The keys that have a value here.
+            pub fn given(&self) -> impl Iterator<Item = $setting> + '_ {
+                [$(self.$key.as_ref().map(|value| $setting::$variant(Some(value.clone()))),)*]
+                    .into_iter()
+                    .flatten()
             }
 
             /// Whether the key of `setting` has a value here.
@@ -66,6 +70,17 @@ macro_rules! section {
         }
 
         impl $setting {
+            /// The key of the section called `key`, one of its `KEYS`, with
+            /// the value `item` means; without an item the key is cleared.
+            pub(crate) fn of(key: &str, item: Option<&Item>) -> Result<Self, Expected> {
+                match key {
+                    $(stringify!($key) => {
+                        Ok(Self::$variant(item.map(read_item).transpose()?))
+                    })*
+                    _ => unreachable!("the caller checks the key against KEYS"),
+                }
+            }
+
             /// The same key without a value.
             pub fn cleared(&self) -> Self {
                 match self {

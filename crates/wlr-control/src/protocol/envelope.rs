@@ -5,9 +5,9 @@ use serde_json::Value;
 
 use super::{Capability, ErrorBody, Event, Reply, Request, ShapeError, valid_label};
 
-/// The protocol version this crate speaks: 3, with sound settings keyed by
-/// wallpaper (decision `audio/sound-belongs-to-wallpaper`).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// The protocol version this crate speaks: 4, with one `change` for everything
+/// in the settings file (decision `architecture/one-settings-file`).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Version of the core: the small part of the protocol that programs outside
 /// this repository rely on (`docs/user/control-socket.md`, decision
@@ -16,7 +16,7 @@ pub const PROTOCOL_VERSION: u32 = 3;
 pub const CORE_VERSION: u32 = 1;
 
 /// What the two ends of a connection agree on, with its version. On the wire a
-/// member of the hello: `"protocol":3` or `"core":1`.
+/// member of the hello: `"protocol":4` or `"core":1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Contract {
@@ -53,7 +53,7 @@ impl std::fmt::Display for Contract {
 /// Upper bound on announced capabilities.
 const MAX_CAPABILITIES: usize = 64;
 
-/// Client handshake: `{"hello":{"protocol":3,"client":"name/version"}}`, or
+/// Client handshake: `{"hello":{"protocol":4,"client":"name/version"}}`, or
 /// with `"core":1` in place of the protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawClientHello")]

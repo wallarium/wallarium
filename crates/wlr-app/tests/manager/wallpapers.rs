@@ -860,7 +860,7 @@ fn stale_expected_audio_is_a_conflict_carrying_the_current_sound() {
     assert_eq!(control::error_code(&error, false), ErrorCode::Conflict);
     assert_eq!(
         control::error_body(&error, false).audio,
-        Some(wire_volume(26))
+        Some(Box::new(wire_volume(26)))
     );
     assert_eq!(fixture.server.revision, before, "nothing changes");
     // The default written out equals the omitted one.

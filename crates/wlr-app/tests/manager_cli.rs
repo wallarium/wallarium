@@ -1257,6 +1257,50 @@ fn cli_refuses_malformed_protocol_2_forms_before_sending() {
     fixture.stop_controller();
 }
 
+/// The change comes from a file or from standard input and is looked at before
+/// the service is asked.
+#[test]
+fn cli_change_reads_a_file_or_standard_input() {
+    use std::io::Write as _;
+
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let change = |from_file: bool, text: &str| {
+        let mut command = typed(&fixture, &["change"]);
+        if from_file {
+            let path = fixture.root.join("change.json");
+            fs::write(&path, text).unwrap();
+            command.arg("--config").arg(path);
+        }
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if !from_file {
+            input.write_all(text.as_bytes()).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{text}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for from_file in [false, true] {
+        for (text, message) in [
+            ("", "not JSON"),
+            ("{}", "names no settings"),
+            (r#"{"window":{"theme":"dark"}}"#, "unknown field `window`"),
+            (
+                r#"{"monitors":[{"set":{"fps":30}}]}"#,
+                "missing field `outputs`",
+            ),
+        ] {
+            let error = change(from_file, text);
+            assert!(error.contains(message), "{text}: {error}");
+        }
+    }
+    assert_eq!(fixture.status()["revision"], 0, "nothing was sent");
+    fixture.stop_controller();
+}
+
 /// `wallarium manager ARGS…` as a user types it: no state directory, the
 /// session's runtime directory in the environment.
 fn typed(fixture: &Fixture, args: &[&str]) -> Command {

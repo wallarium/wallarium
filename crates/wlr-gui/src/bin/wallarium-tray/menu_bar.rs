@@ -46,7 +46,7 @@ impl MenuBarView {
         Self::new(
             Menu::of(summary, service),
             summary.mood,
-            summary.is_reconfiguring(),
+            summary.is_restarting(),
             &summary.description(),
         )
     }
@@ -157,7 +157,7 @@ mod tests {
         let tooltip_only = MenuBarView::new(
             Menu::of(&summary, None),
             summary.mood,
-            summary.is_reconfiguring(),
+            summary.is_restarting(),
             Text::Stopped.get(),
         );
         assert!(shown.same_menu(&tooltip_only));

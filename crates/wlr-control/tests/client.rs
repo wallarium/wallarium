@@ -479,7 +479,7 @@ fn a_newer_manager_is_understood_as_far_as_it_is_known() {
             stream.write_all(format!("{line}\n").as_bytes()).unwrap();
         };
         raw(
-            r#"{"hello":{"protocol":3,"server":"m/2","capabilities":["mind-reading","subscribe"]}}"#,
+            r#"{"hello":{"protocol":4,"server":"m/2","capabilities":["mind-reading","subscribe"]}}"#,
         );
         let _ = peer.request();
         let snapshot = |seq| {

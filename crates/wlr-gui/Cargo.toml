@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 slint.workspace = true
 thiserror.workspace = true
+wlr-config.workspace = true
 wlr-control.workspace = true
 # install.json (service.rs, errors.rs) on every OS: outside Linux and macOS it
 # answers Unsupported; trusted executables: systemctl (Linux), launchctl (macOS).
