@@ -2500,6 +2500,12 @@ impl Worker {
         Ok(())
     }
 
+    /// It was told to show: its frame can be up before the word of it comes.
+    fn may_have_a_frame(&self) -> bool {
+        self.stage == Stage::Prepared
+            && self.activated == Some((self.ticket.request, self.sequence))
+    }
+
     fn activate_once(&mut self) -> Result<()> {
         // A reused worker gets a new ticket and restarts its sequences.
         let key = (self.ticket.request, self.sequence);
@@ -7180,7 +7186,8 @@ impl Server {
         if worker.compositor_lost {
             return Ok(()); // The caller records the compositor loss as the candidate failure.
         }
-        if presented && !worker.closed && worker.exit.is_none() {
+        if presented && worker.stage == Stage::Submitted && !worker.closed && worker.exit.is_none()
+        {
             // Same-layer submission is not a compositor takeover proof.
             // This marks the explicit irreversible retirement boundary.
             worker.stage = Stage::RetiringOld;

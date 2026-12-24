@@ -1066,7 +1066,7 @@ impl Server {
                 ..
             }) => true,
             Some(Owner::Member { id: other, .. }) => other != id,
-            _ => false,
+            _ => self.candidate_holds_the_only_picture(name),
         }
     }
 
@@ -2804,8 +2804,13 @@ impl Server {
                     || (worker.stage == Stage::AudioHandoff
                         && self.controller_withdrawal_pending(name)))
                 && !self.independent_candidate_wanted(name, worker)
-                && !matches!(self.owners(name).showing,
-                    Some(Owner::Independent { ticket, .. }) if ticket == worker.ticket)
+                && !matches!(
+                    self.owners(name).showing,
+                    Some(Owner::Independent {
+                        slot: IndependentSlot::Candidate,
+                        ..
+                    })
+                )
         })?;
         let ticket = worker.ticket;
         self.state.cancel_ticket(name, ticket);

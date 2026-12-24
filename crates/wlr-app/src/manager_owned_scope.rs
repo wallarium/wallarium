@@ -1031,13 +1031,6 @@ impl Recovery {
     pub(super) fn end_reason(&self, ticket: Ticket) -> Option<&str> {
         self.generations.get(&ticket.request)?.failure.as_deref()
     }
-    /// The end of generation `request` is in doubt, and its scope can still
-    /// prove it: a launch may wait for that.
-    pub(super) fn doubted_scope(&self, request: u64) -> bool {
-        self.generations
-            .get(&request)
-            .is_some_and(|generation| generation.doubt.is_some() && generation.scope.is_some())
-    }
     /// The doubt about the process that `name` itself was left with.
     pub(super) fn own_doubt(&self, name: &str) -> Option<&Doubt> {
         self.generations

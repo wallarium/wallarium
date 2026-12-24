@@ -118,6 +118,18 @@ impl Server {
             }
     }
 
+    /// The same for a separate process that prepares on `name`.
+    pub(in crate::manager_runtime) fn candidate_holds_the_only_picture(&self, name: &str) -> bool {
+        self.candidates
+            .get(name)
+            .is_some_and(Worker::may_have_a_frame)
+            && match self.owners(name).showing {
+                None => true,
+                Some(Owner::Independent { slot, .. }) => slot == IndependentSlot::Candidate,
+                Some(Owner::Member { .. }) => false,
+            }
+    }
+
     fn output_owners<'a>(
         &'a self,
         output: &str,
@@ -257,11 +269,14 @@ impl Server {
             if shows {
                 taking_over = true;
                 visit(Role::Showing, owner);
-            } else if wanted && (worker.stage == Stage::AudioHandoff || sound_matches()) {
-                candidate_prepares = true;
-                visit(Role::Preparing, owner);
-            } else if worker.activated.is_some() && worker.stage == Stage::Prepared {
-                presented.push((owner, false));
+            } else {
+                let wanted = wanted && (worker.stage == Stage::AudioHandoff || sound_matches());
+                candidate_prepares = wanted;
+                if wanted {
+                    visit(Role::Preparing, owner);
+                } else if worker.may_have_a_frame() {
+                    presented.push((owner, false));
+                }
             }
         }
         for (slot, groups) in [

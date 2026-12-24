@@ -193,10 +193,10 @@ fn b_on_the_wallpaper_of_running_a_merges_make_before_break() {
     );
 }
 
-/// Two generations do not fit: A and B leave their processes first (A
-/// blinks) and the Shared process starts once they are free.
+/// Two generations do not fit: A goes on with the wallpaper it shows, and B gets
+/// a process of its own.
 #[test]
-fn a_merge_that_does_not_fit_is_break_before_make() {
+fn a_merge_that_does_not_fit_keeps_the_outputs_apart() {
     runtime::assume_candidate_starts(true);
     let mut fixture = fixture();
     fixture.low_memory();
@@ -204,14 +204,13 @@ fn a_merge_that_does_not_fit_is_break_before_make() {
     running(&mut fixture, std::slice::from_ref(&a));
     let server = &mut fixture.server;
     apply(server, Some("B"), &[on(&a, "B")]).expect("the merge is accepted");
-    assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert!(runtime::starts().is_empty(), "no candidate");
-    assert_eq!(server.active["A"].stage, Stage::Retiring, "A goes first");
-    assert!(server.launches().contains(&Launch::Group("a".into())));
+    assert_eq!(server.active["A"].stage, Stage::Active, "A stays");
+    assert_eq!(server.alone().collect::<Vec<_>>(), ["B"]);
 }
 
 #[test]
-fn a_merge_with_memory_below_the_estimate_is_break_before_make_with_the_reason() {
+fn a_merge_with_memory_below_the_estimate_keeps_the_outputs_apart() {
     let mut fixture = fixture();
     let a = fixture.assignment("A");
     running(&mut fixture, std::slice::from_ref(&a));
@@ -238,10 +237,7 @@ fn a_merge_with_memory_below_the_estimate_is_break_before_make_with_the_reason()
         matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("MemAvailable 2560 MiB")),
         "unexpected merge fit: {fit:?}"
     );
-    assert_eq!(
-        server.merge_switch("a", &outputs),
-        GroupSwitch::BreakBeforeMake
-    );
+    assert_eq!(server.merge_switch("a", &outputs), GroupSwitch::Apart);
 }
 
 /// One `apply` of the same wallpaper on two free outputs: one Shared

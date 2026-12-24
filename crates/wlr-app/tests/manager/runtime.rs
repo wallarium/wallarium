@@ -9494,11 +9494,11 @@ fn candidate_reconfigure_after_first_present_reports_recovery_required() {
         json!({"event":"first-present-submitted","request":request,"sequence":sequence,"confirmation":1}),
         json!({"event":"configuring","request":request,"sequence":sequence + 1}),
     ] {
+        drop(take_journal());
         send(&mut candidate_peer, &event).unwrap();
+        server.poll_workers().unwrap();
     }
 
-    drop(take_journal());
-    server.poll_workers().unwrap();
     let lines = take_journal();
     assert_eq!(lines.len(), 1, "expected one candidate failure: {lines:?}");
     let line = &lines[0];

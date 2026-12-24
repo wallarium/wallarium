@@ -89,7 +89,8 @@ fn two_generations_that_do_not_fit_take_the_old_path() {
         matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("MemAvailable")),
         "unexpected group fit: {fit:?}"
     );
-    assert_eq!(server.group_switch("desk"), GroupSwitch::BreakBeforeMake);
+    // For the same wallpaper nothing goes.
+    assert_eq!(server.group_switch("desk"), GroupSwitch::Apart);
     apply_project(server, &other).expect("the new generation waits for the old one");
     let id = planned_group(server, &["A", "B"]);
     assert_ne!(id, "desk");
@@ -149,8 +150,11 @@ fn web_candidate_of_another_project_is_estimated_from_its_shape() {
 fn nothing_shown_to_keep_is_break_before_make() {
     let mut fixture = running();
     let server = &mut fixture.base.server;
-    server.groups.get_mut("desk").unwrap().worker.stage = Stage::Preparing;
-    assert_eq!(server.groups["desk"].worker.stage, Stage::Preparing);
+    let group = server.groups.get_mut("desk").unwrap();
+    group.worker.stage = Stage::Preparing;
+    for member in &mut group.members {
+        member.stage = MemberStage::Preparing;
+    }
     assert_eq!(server.group_switch("desk"), GroupSwitch::BreakBeforeMake);
 }
 
