@@ -329,14 +329,12 @@ impl App {
         let Some(entry) = self.entries.iter().find(|e| e.dir == dir) else {
             return;
         };
-        let assets = self.assets();
-        let content = self.inspected.get(&dir).map(assign::Content::of);
-        let choice = onboarding::first_wallpaper(entry, &output, assets.as_deref(), content);
+        let choice = onboarding::first_wallpaper(entry, &output);
         let label = format!("{} → {output}", entry.meta.title);
-        match onboarding::first_wallpaper_request(self.status.as_ref(), &choice) {
-            Ok(request) => {
+        match assign::apply(self.status.as_ref(), &choice) {
+            Ok(edit) => {
                 if self
-                    .send(request, Pending::FirstWallpaper { label })
+                    .ask(&edit, Vec::new(), Pending::FirstWallpaper { label })
                     .is_some()
                 {
                     if let Some(wizard) = &mut self.wizard {

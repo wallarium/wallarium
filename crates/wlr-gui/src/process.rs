@@ -125,19 +125,6 @@ pub fn short(output: &wlr_control::protocol::OutputStatus) -> String {
     }
 }
 
-/// The `manager` section of `set-settings` for «Draw identical wallpapers once
-/// for all monitors»: the current settings with only `shared_processes`
-/// changed (absent means on, so only «off» is written).
-pub fn with_shared_processes(
-    current: &wlr_control::protocol::ManagerSettings,
-    on: bool,
-) -> wlr_control::protocol::ManagerSettings {
-    wlr_control::protocol::ManagerSettings {
-        shared_processes: (!on).then_some(false),
-        ..current.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use wlr_control::protocol::{OutputStatus, ProcessId, ProcessStatus};
@@ -267,29 +254,5 @@ mod tests {
         );
         assert!(preview_spreads(Some(&st), &names(&["DP-1"])));
         assert!(!preview_spreads(Some(&st), &names(&["eDP-1"])));
-    }
-
-    /// The switch on the settings page is one `set-settings` with the other
-    /// settings as they are.
-    #[test]
-    fn the_shared_processes_switch_is_a_set_settings() {
-        use wlr_control::protocol::{ManagerPower, ManagerSettings, Request};
-        let current = ManagerSettings {
-            power: Some(ManagerPower::default()),
-            shared_processes: None,
-            pointer: None,
-            audio: None,
-            recent: None,
-        };
-        let off = Request::SetSettings {
-            manager: with_shared_processes(&current, false),
-        };
-        let wire = serde_json::to_value(&off).expect("serializes");
-        assert_eq!(wire["type"], "set-settings");
-        assert_eq!(wire["manager"]["shared_processes"], false);
-        assert!(wire["manager"].get("power").is_some(), "power kept");
-        let on = with_shared_processes(&with_shared_processes(&current, false), true);
-        assert_eq!(on.shared_processes, None, "on is the default, not written");
-        assert!(on.shared_processes_or_default());
     }
 }

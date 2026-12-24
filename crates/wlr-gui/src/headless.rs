@@ -13,13 +13,14 @@ use serde::Serialize;
 use wlr_control::{
     client::{Client, ClientError, Subscription},
     protocol::{
-        ErrorBody, ErrorCode, Event, Inspect, MonitorsChange, OutputStatus, Reply, Request,
-        SettingsChange, Status, Verdict,
+        Assignment, ErrorBody, ErrorCode, Event, Inspect, MonitorsChange, OutputStatus, Reply,
+        Request, SettingsChange, Status, Verdict,
     },
 };
 use wlr_host_env::wallpapers::Places;
 
 use crate::{
+    apply_truth::Sent,
     catalog::{
         compat,
         library::{self, Library},
@@ -188,6 +189,11 @@ pub fn put(
         return Err(PutError::Answer);
     };
     let outputs = chosen(monitors, &status)?;
+    let assignments: Vec<_> = outputs
+        .iter()
+        .map(|output| Assignment::new(output, &entry.dir))
+        .collect();
+    let wanted = Sent::wanted(&assignments);
     let request = Request::Change(choice(name, outputs.clone()));
     let outcomes = match client.request(request) {
         Ok(Reply::Changed {
@@ -195,12 +201,12 @@ pub fn put(
             outputs: touched,
             status,
             ..
-        }) => Outcomes::new(&outputs, &touched, revision, status),
+        }) => Outcomes::new(&wanted, &touched, revision, status),
         // Accepted, and what the service made of it has to be asked for.
         Err(ClientError::AcceptedPending { revision, .. }) => {
             match client.request(Request::Status {}) {
                 Ok(Reply::Status(status)) if holds(&status, revision, &outputs, &entry.dir) => {
-                    Outcomes::new(&outputs, &outputs, revision, status)
+                    Outcomes::new(&wanted, &outputs, revision, status)
                 }
                 _ => return Ok(unknown(outputs)),
             }

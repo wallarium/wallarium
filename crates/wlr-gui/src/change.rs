@@ -6,11 +6,16 @@
 //! as in the settings file ([`wlr_config::monitor_keys`]). So a change made
 //! elsewhere meanwhile is neither refused nor lost.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
-use wlr_config::{monitor_keys, property_key, wallpaper_keys};
-use wlr_control::protocol::{Assignment, Keys, MonitorsChange, SettingsChange, WallpaperChange};
+use wlr_config::{monitor_keys, property_key, sound_keys, wallpaper_keys};
+use wlr_control::protocol::{
+    Assignment, Keys, MonitorsChange, SettingsChange, Status, WallpaperAudio, WallpaperChange,
+};
 
 use crate::assign::shown_dir;
 
@@ -86,7 +91,7 @@ impl Edit {
     /// A wallpaper without a name.
     pub fn change(
         &self,
-        name_of: impl Fn(&std::path::Path) -> Option<String>,
+        name_of: impl Fn(&Path) -> Option<String>,
     ) -> Result<SettingsChange, Nameless> {
         let name = |assignment: &Assignment| {
             let directory = shown_dir(assignment);
@@ -127,6 +132,59 @@ impl Edit {
             wallpapers,
             ..SettingsChange::default()
         })
+    }
+}
+
+/// Own values of wallpapers on `outputs`, as `status` shows them there. `values`
+/// says which of a wallpaper; `null` returns to the wallpaper's value.
+///
+/// A value for every monitor that shows the wallpaper belongs to the wallpaper:
+/// it holds on the next monitor too, and differences between monitors go.
+///
+/// # Errors
+///
+/// A wallpaper without a name.
+pub fn properties_on(
+    status: &Status,
+    outputs: &[String],
+    values: impl Fn(&[&Assignment]) -> Keys,
+    name_of: impl Fn(&Path) -> Option<String>,
+) -> Result<SettingsChange, Nameless> {
+    let shown = || {
+        let desired = status.outputs.iter().filter_map(|o| o.desired.as_ref());
+        desired.map(|assignment| (shown_dir(assignment), assignment))
+    };
+    let mut wallpapers: BTreeMap<&Path, Vec<&Assignment>> = BTreeMap::new();
+    for (directory, assignment) in shown() {
+        if outputs.contains(&assignment.output) {
+            wallpapers.entry(directory).or_default().push(assignment);
+        }
+    }
+    let mut change = SettingsChange::default();
+    for (directory, on) in wallpapers {
+        let properties = values(&on);
+        if properties.is_empty() {
+            continue;
+        }
+        let name = name_of(directory).ok_or_else(|| Nameless(directory.to_owned()))?;
+        let everywhere = shown().filter(|(dir, _)| *dir == directory).count() == on.len();
+        change.wallpapers.push(WallpaperChange {
+            wallpaper: name.into(),
+            set: Keys::new(),
+            properties,
+            outputs: (!everywhere).then(|| on.iter().map(|a| a.output.clone()).collect()),
+        });
+    }
+    Ok(change)
+}
+
+/// The sound `after` instead of `before` for the wallpaper called `name`.
+pub fn sound(name: String, before: &WallpaperAudio, after: &WallpaperAudio) -> WallpaperChange {
+    WallpaperChange {
+        wallpaper: name.into(),
+        set: news(sound_keys(before), sound_keys(after)),
+        properties: Keys::new(),
+        outputs: None,
     }
 }
 
@@ -201,7 +259,7 @@ fn merge(
 }
 
 /// The keys of `after` that `before` says differently; one that is gone is `null`.
-fn news(before: Keys, mut after: Keys) -> Keys {
+pub fn news(before: Keys, mut after: Keys) -> Keys {
     for key in before.keys() {
         after.entry(key.clone()).or_insert(Value::Null);
     }
@@ -228,7 +286,7 @@ mod tests {
     }
 
     fn change(edit: &Edit) -> Value {
-        let name = |path: &std::path::Path| Some(path.to_str()?.trim_start_matches("/w/").into());
+        let name = |path: &Path| Some(path.to_str()?.trim_start_matches("/w/").into());
         serde_json::to_value(edit.change(name).expect("names")).expect("JSON")
     }
 
@@ -299,5 +357,60 @@ mod tests {
         assert_eq!(change(&again), asked);
         let nameless = again.change(|_| None);
         assert_eq!(nameless, Err(Nameless("/w/a".into())));
+    }
+
+    #[test]
+    fn a_value_belongs_to_the_wallpaper_unless_some_monitors_are_left_out() {
+        let mut night = on("DP-3", "/w/a");
+        night.preset = Some("/w/night".into());
+        let outputs = [on("DP-1", "/w/a"), on("DP-2", "/w/a"), night];
+        let status = Status {
+            outputs: outputs
+                .iter()
+                .map(|desired| wlr_control::protocol::OutputStatus {
+                    name: desired.output.clone(),
+                    desired: Some(desired.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..crate::test_support::empty_status()
+        };
+        let ask = |outputs: &[&str]| {
+            let outputs: Vec<_> = outputs.iter().map(|name| (*name).to_owned()).collect();
+            let rays = |_: &[&Assignment]| Keys::from([("rays".into(), json!(7))]);
+            let name = |path: &Path| Some(path.file_name()?.to_str()?.to_owned());
+            let change = properties_on(&status, &outputs, rays, name).expect("names");
+            serde_json::to_value(change).expect("JSON")
+        };
+        assert_eq!(
+            ask(&["DP-1", "DP-2", "DP-3"]),
+            json!({"wallpapers": [
+                {"wallpaper": "a", "properties": {"rays": 7}},
+                {"wallpaper": "night", "properties": {"rays": 7}}]})
+        );
+        assert_eq!(
+            ask(&["DP-2"]),
+            json!({"wallpapers": [
+                {"wallpaper": "a", "outputs": ["DP-2"], "properties": {"rays": 7}}]})
+        );
+        assert_eq!(ask(&["DP-9"]), json!({}));
+    }
+
+    #[test]
+    fn a_change_of_sound_names_what_changed() {
+        let before = WallpaperAudio {
+            volume: Some(30),
+            sink: Some("hdmi".into()),
+            ..WallpaperAudio::default()
+        };
+        let after = WallpaperAudio {
+            volume: Some(40),
+            ..before.clone()
+        };
+        let change = sound("a".into(), &before, &after);
+        assert_eq!(
+            serde_json::to_value(change).expect("JSON"),
+            json!({"wallpaper": "a", "set": {"volume": 40}})
+        );
     }
 }

@@ -16,10 +16,6 @@ export global RateBackend {
     in property <[float]> presets: [];
     // Rate the process applies now, 0 while it does not report one.
     in property <float> applied: 0;
-    // A remembered rate that did not fit the new wallpaper: what the user had
-    // and what was set instead (0 when nothing was held to a limit).
-    in property <float> clamped-from: 0;
-    in property <float> clamped-to: 0;
 }
 
 export component PlaybackRateCard inherits Section {
@@ -78,13 +74,10 @@ export component PlaybackRateCard inherits Section {
         }
     }
     if RateBackend.mode == 3: StatusNote {
-        property <bool> clamped: RateBackend.clamped-from > 0;
         has-icon: false;
         data: {
-            text: self.clamped
-                ? @tr("{}× is outside what these wallpapers allow — set to {}×", round(RateBackend.clamped-from * 100) / 100, round(RateBackend.clamped-to * 100) / 100)
-                : RateBackend.applied > 0 ? @tr("Applied: {}×", round(RateBackend.applied * 100) / 100) : "",
-            tint: self.clamped ? Theme.warning : Theme.faint,
+            text: RateBackend.applied > 0 ? @tr("Applied: {}×", round(RateBackend.applied * 100) / 100) : "",
+            tint: Theme.faint,
         };
     }
 }

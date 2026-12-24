@@ -1016,7 +1016,7 @@ mod tests {
 
     /// A monitor the manager knows but the desktop does not have now: in
     /// the list (not connected) with what the manager last saw of it, and a
-    /// wallpaper applied to it goes into the one `set-assignment`.
+    /// wallpaper applied to it goes into the one change.
     #[test]
     fn a_disconnected_monitor_is_listed_and_takes_an_assignment() {
         let mut gone = output_status("DP-2", Stage::WaitingForOutput);
@@ -1033,12 +1033,9 @@ mod tests {
         let choice = crate::assign::ApplyChoice {
             project: "/w/new".into(),
             preset: None,
-            dependencies: Vec::new(),
-            assets: None,
             outputs: vec!["eDP-1".into(), "DP-2".into()],
-            content: None,
         };
-        let request = crate::assign::apply_request(Some(&st), &choice).expect("request");
+        let request = crate::assign::apply(Some(&st), &choice).expect("request");
         assert_eq!(
             crate::test_support::of(&request, "DP-2").project,
             std::path::PathBuf::from("/w/new")

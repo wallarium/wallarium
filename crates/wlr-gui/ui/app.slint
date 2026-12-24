@@ -133,9 +133,7 @@ global ToastText {
         // 40–41: failed writes of the picker's own files (decision `gui/write-errors-reported`).
         if code == 40 { return @tr("Settings were not saved"); }
         if code == 41 { return @tr("The compatibility list was not saved"); }
-        if code == 42 { return @tr("Settings were not saved because the connection was lost. Try again when the service reconnects."); }
         if code == 43 { return @tr("Could not confirm that the setting was saved. Check Settings when the service responds."); }
-        if code == 44 { return @tr("Could not confirm that the setting was saved. The other changes were not sent. Check Settings when the service responds."); }
         if code == 45 { return @tr("Could not find a wallpaper for “{}”. Check the title in the catalog and try again.", arg); }
         if code == 46 { return @tr("Could not apply “{}”. Check its availability and compatibility in the catalog.", arg); }
         if code == 47 { return @tr("Could not apply the selected wallpaper. Choose an available wallpaper in the catalog."); }

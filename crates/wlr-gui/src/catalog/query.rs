@@ -208,6 +208,7 @@ mod tests {
                 size: 0,
             },
             base: None,
+            name: None,
         }
     }
 

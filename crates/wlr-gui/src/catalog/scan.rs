@@ -36,6 +36,10 @@ pub struct CatalogEntry {
     /// every read of the library ([`find_bases`]) and never cached.
     #[serde(skip)]
     pub base: Option<Base>,
+    /// What the settings file calls it. As [`Self::base`], looked up on every
+    /// read of the library.
+    #[serde(skip)]
+    pub name: Option<String>,
 }
 
 /// What a preset is laid over.
@@ -184,6 +188,7 @@ pub fn scan(sources: &[Source], cached: &[CatalogEntry]) -> ScanResult {
                         meta,
                         stamp,
                         base: None,
+                        name: None,
                     });
                 }
                 Err(_) => result.skipped += 1,
@@ -237,6 +242,13 @@ pub fn find_bases(entries: &mut [CatalogEntry], places: &Places<'_>) {
     for entry in entries {
         let dependency = entry.meta.dependency.as_deref();
         entry.base = dependency.and_then(|id| find_base(id, places, &known));
+    }
+}
+
+/// Names every one of `entries` as the settings file does.
+pub fn name_all(entries: &mut [CatalogEntry], places: &Places<'_>) {
+    for entry in entries {
+        entry.name = places.name_of(&entry.dir);
     }
 }
 

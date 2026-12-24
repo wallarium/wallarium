@@ -1565,14 +1565,8 @@ msgstr "Настройки не сохранены"
 msgid "The compatibility list was not saved"
 msgstr "Список совместимости не сохранён"
 
-msgid "Settings were not saved because the connection was lost. Try again when the service reconnects."
-msgstr "Настройки не сохранены: связь со службой прервалась. Повторите после восстановления связи."
-
 msgid "Could not confirm that the setting was saved. Check Settings when the service responds."
 msgstr "Результат сохранения настройки неизвестен. Проверьте настройки, когда служба ответит."
-
-msgid "Could not confirm that the setting was saved. The other changes were not sent. Check Settings when the service responds."
-msgstr "Результат сохранения настройки неизвестен. Остальные изменения не отправлены. Проверьте настройки, когда служба ответит."
 
 msgid "Could not find a wallpaper for “{}”. Check the title in the catalog and try again."
 msgstr "Обои по запросу «{}» не найдены. Проверьте название в каталоге и попробуйте снова."
@@ -1654,9 +1648,6 @@ msgstr "Эти обои не поддерживают изменение ско�
 
 msgid "{}×"
 msgstr "{}×"
-
-msgid "{}× is outside what these wallpapers allow — set to {}×"
-msgstr "{}× — больше, чем позволяют эти обои; установлено {}×"
 
 msgid "Applied: {}×"
 msgstr "Применено: {}×"
@@ -2039,9 +2030,6 @@ msgstr "Звук восстанавливается…"
 msgid "Saved. It plays when the wallpaper is shown again."
 msgstr "Сохранено: зазвучит, когда обои снова покажутся."
 
-msgid "Changed elsewhere; showing the current value."
-msgstr "Изменено в другом месте — показано текущее значение."
-
 msgid "Sound"
 msgstr "Звук"
 
@@ -2198,3 +2186,9 @@ msgstr "Измените настройки в самом файле."
 
 msgid "The last change of the settings was not written. Make it again."
 msgstr "Последняя правка настроек не записалась. Сделайте её ещё раз."
+
+msgid "The wallpaper service did not find this wallpaper."
+msgstr "Служба обоев не нашла эти обои."
+
+msgid "Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."
+msgstr "Проверьте, что папка обоев на месте и добавлена в библиотеку в настройках, и выберите обои снова."

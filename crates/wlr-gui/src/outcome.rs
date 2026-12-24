@@ -51,47 +51,34 @@ pub struct Outcomes {
 }
 
 impl Outcomes {
-    /// Follows a choice of a wallpaper for `chosen`, accepted at `revision`.
+    /// Follows a choice of the `wanted` wallpapers, accepted at `revision`.
     /// `status` is the state right after it and `touched` the outputs that each
     /// end in a `transaction`, both from the reply.
-    pub fn new(chosen: &[String], touched: &[String], revision: u64, status: Status) -> Self {
-        let sent = Sent::held(&status, chosen.iter().cloned());
+    pub fn new(wanted: &Sent, touched: &[String], revision: u64, status: Status) -> Self {
         let mut outcomes = Self {
             feedback: Feedback::default(),
-            sent,
+            sent: Sent::held(&status, wanted.outputs().cloned()),
             revision,
             status,
             waiting: BTreeMap::new(),
             ended: BTreeMap::new(),
         };
-        let mut batches = Vec::new();
-        for name in chosen {
-            let output = outcomes.output(name);
-            if output.is_none_or(|output| output.desired.is_none()) {
-                let outcome = not_held(output);
-                outcomes.ended.insert(name.clone(), outcome);
-                continue;
-            }
-            let connected = output.is_some_and(|output| output.connected);
-            if connected && !touched.contains(name) {
-                // Nothing will be said about a monitor that shows it already.
-                let outcome = outcomes.unsaid(name);
-                if outcome.is_done() {
-                    outcomes.ended.insert(name.clone(), outcome);
-                    continue;
-                }
-            }
-            let batch = outcomes.feedback.begin(
-                name.clone(),
-                Kind::Wallpaper,
-                connected.then(|| name.clone()),
-            );
-            batches.push((name.clone(), batch));
+        for assignment in wanted.assignments() {
+            let name = &assignment.output;
+            let connected = outcomes.output(name).is_some_and(|output| output.connected);
+            let connected = connected.then(|| name.clone());
+            let batch = outcomes
+                .feedback
+                .begin(name.clone(), Kind::Wallpaper, connected);
+            outcomes.waiting.insert(name.clone(), batch);
         }
-        for (name, batch) in batches {
-            outcomes.waiting.insert(name, batch);
-            let sent = outcomes.sent.as_ref().expect("a wallpaper is held");
-            let notices = outcomes.feedback.accepted_in(batch, sent, revision);
+        for assignment in wanted.assignments() {
+            let batch = outcomes.waiting[&assignment.output];
+            let one = Sent::wanted([assignment]);
+            let notices =
+                outcomes
+                    .feedback
+                    .changed_in(batch, &one, touched, revision, &outcomes.status);
             outcomes.conclude(&notices);
         }
         outcomes
@@ -208,22 +195,6 @@ impl Outcomes {
     }
 }
 
-/// Why the service wants nothing on `output` after the change: the settings
-/// name a wallpaper that it did not find. `last_failure` may be about the
-/// wallpaper before.
-fn not_held(output: Option<&OutputStatus>) -> Outcome {
-    let name = output.and_then(|output| output.wallpaper.as_deref());
-    Outcome::Failed {
-        message: match name {
-            Some(name) => format!(
-                "the service did not find wallpaper {name}: check that its folder is still there and \
-                 that the folder it lies in is one of the library folders in the settings"
-            ),
-            None => "the service has no wallpaper for this monitor; try again".into(),
-        },
-    }
-}
-
 /// What `notice` says about `monitor`.
 fn told(notice: &Notice, monitor: &str) -> Option<Outcome> {
     let (about, outcome) = match notice {
@@ -241,6 +212,14 @@ fn told(notice: &Notice, monitor: &str) -> Option<Outcome> {
                 message: message.clone(),
             },
         ),
+        Notice::NotFound { output, wallpaper } => {
+            let name = wallpaper.as_deref().unwrap_or("chosen");
+            let message = format!(
+                "the service did not find wallpaper {name}: check that its folder is still there and \
+                 that the folder it lies in is one of the library folders in the settings"
+            );
+            (output, Outcome::Failed { message })
+        }
     };
     (about == monitor).then_some(outcome)
 }
@@ -314,6 +293,14 @@ mod tests {
         }
     }
 
+    fn wanted(outputs: &[&str]) -> Sent {
+        let assignments: Vec<_> = outputs
+            .iter()
+            .map(|name| Assignment::new(*name, "/w/new"))
+            .collect();
+        Sent::wanted(&assignments)
+    }
+
     fn names(outputs: &[&str]) -> Vec<String> {
         outputs.iter().map(|name| (*name).to_owned()).collect()
     }
@@ -325,7 +312,7 @@ mod tests {
             ..monitor(name, "/w/new", Stage::Preparing)
         };
         let after = state(REVISION, outputs.iter().map(chosen).collect());
-        Outcomes::new(&names(outputs), &names(outputs), REVISION, after)
+        Outcomes::new(&wanted(outputs), &names(outputs), REVISION, after)
     }
 
     /// The outcomes after `events`, in the words of the output.
@@ -471,7 +458,7 @@ mod tests {
         assert_eq!(outcome(&["A"], events), ["A saved"]);
         // Unplugged from the start.
         let after = state(REVISION, vec![away("A")]);
-        let outcomes = Outcomes::new(&names(&["A"]), &[], REVISION, after);
+        let outcomes = Outcomes::new(&wanted(&["A"]), &[], REVISION, after);
         assert!(outcomes.is_finished());
         assert_eq!(outcomes.finish()["A"], Outcome::Saved);
     }
@@ -481,10 +468,10 @@ mod tests {
     #[test]
     fn a_monitor_the_change_does_not_touch_is_not_waited_for() {
         let shown = state(REVISION, vec![monitor("A", "/w/new", Stage::Active)]);
-        let outcomes = Outcomes::new(&names(&["A"]), &[], REVISION, shown.clone());
+        let outcomes = Outcomes::new(&wanted(&["A"]), &[], REVISION, shown.clone());
         assert!(outcomes.is_finished());
         assert_eq!(outcomes.finish()["A"], Outcome::Shown);
-        let again = Outcomes::new(&names(&["A"]), &names(&["A"]), REVISION, shown);
+        let again = Outcomes::new(&wanted(&["A"]), &names(&["A"]), REVISION, shown);
         assert!(!again.is_finished(), "a new try ends by itself");
     }
 
@@ -499,7 +486,7 @@ mod tests {
             ..monitor("A", "/w/new", Stage::Stopped)
         };
         let after = state(REVISION, vec![lost]);
-        let outcomes = Outcomes::new(&names(&["A"]), &names(&["A"]), REVISION, after);
+        let outcomes = Outcomes::new(&wanted(&["A"]), &names(&["A"]), REVISION, after);
         assert!(outcomes.is_finished());
         let Outcome::Failed { message } = &outcomes.finish()["A"] else {
             panic!("nothing is shown");

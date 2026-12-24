@@ -253,7 +253,7 @@ fn hello_without_a_required_capability_never_goes_online() {
                 server: "incomplete/2".into(),
                 capabilities: REQUIRED_CAPABILITIES
                     .into_iter()
-                    .filter(|c| *c != Capability::Settings)
+                    .filter(|c| *c != Capability::Change)
                     .collect(),
             }),
         )
