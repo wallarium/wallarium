@@ -42,12 +42,13 @@ handle() {
 		sleep 1
 	done
 	[ "$unit" = "/usr/lib/systemd/user/$UNIT" ] || return 0
+	# Also where the service does not run: systemd keeps the old unit of one that has failed.
+	[ "$action" = stop ] || user_systemctl 10 daemon-reload >/dev/null
 	user_systemctl 5 is-active --quiet "$UNIT" || return 0
 	if [ "$action" = stop ]; then
 		# The files go next, so this waits; the unit has TimeoutStopSec=30.
 		user_systemctl 40 stop "$UNIT" >/dev/null && return 0
 	else
-		user_systemctl 10 daemon-reload >/dev/null
 		user_systemctl 5 --no-block try-restart "$UNIT" >/dev/null && return 0
 	fi
 	echo "wallarium: cannot $action the wallpaper service of user $name; see: systemctl --user status $UNIT" >&2

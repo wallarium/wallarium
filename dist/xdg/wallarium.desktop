@@ -4,10 +4,10 @@
 # not start graphical-session.target; niri starts `wallarium-session start`.
 Type=Application
 Name=Wallarium session
-Comment=Starts the wallpaper service for this session and stops it at logout
+Comment=Starts the wallpaper service for this session
 # Nothing to start where only this file is left.
 TryExec=wallarium-session
-Exec=wallarium-session session
+Exec=wallarium-session start
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 Terminal=false

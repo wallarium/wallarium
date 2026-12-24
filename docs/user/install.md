@@ -361,7 +361,7 @@ layer-rule {
 
 ```lua
 hl.on("hyprland.start", function()
-    hl.exec_cmd("wallarium-session session")
+    hl.exec_cmd("wallarium-session start")
     hl.exec_cmd("wallarium-tray --wait-for-host 30")
 end)
 
@@ -378,14 +378,14 @@ background shows through for a moment each time you change the wallpaper. Hyprla
 tested):
 
 ```ini
-exec-once = wallarium-session session
+exec-once = wallarium-session start
 exec-once = wallarium-tray --wait-for-host 30
 ```
 
 **Sway** (`~/.config/sway/config`):
 
 ```
-exec wallarium-session session
+exec wallarium-session start
 exec wallarium-tray --wait-for-host 30
 ```
 
@@ -395,13 +395,13 @@ Also remove or comment out the `output * bg ...` line of the default Sway config
 **labwc** (`~/.config/labwc/autostart`) and other wlroots compositors with an autostart file:
 
 ```sh
-wallarium-session session &
+wallarium-session start
 wallarium-tray --wait-for-host 30 &
 ```
 
-The `session` action starts the service with this session's display and stops it when you log out.
-Use it on every compositor that does not start systemd's `graphical-session.target`; niri and KDE
-Plasma do, so `start` is enough there.
+It is the same command on every desktop: it hands the display of your session to the service and starts
+it. The service ends by itself when you log out. (`wallarium-session session`, which older versions of
+this guide used outside niri and Plasma, does the same.)
 
 **KDE Plasma:** create `~/.config/autostart/wallarium-plasma.desktop` with the absolute path of the launcher
 (replace `/home/you`; with an AUR, deb or rpm package it is `/usr/bin/wallarium-session`):
@@ -481,7 +481,7 @@ the absolute path of the launcher (replace `/home/you`):
 [Desktop Entry]
 Type=Application
 Name=Wallarium session
-Exec=/home/you/.local/bin/wallarium-session session
+Exec=/home/you/.local/bin/wallarium-session start
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 ```

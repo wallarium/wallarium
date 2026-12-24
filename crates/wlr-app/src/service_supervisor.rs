@@ -2,7 +2,7 @@
 //! (`systemd --user`) and the kernel (`/proc`, cgroup2) report about the
 //! manager's own service (decision `platform/service-supervisor-adapter`).
 //!
-//! Apart from the notice of its own stop ([`notify_stopping`]), observation
+//! Apart from the notices of its own start and stop ([`Notices`]), observation
 //! only: loaded unit properties (`systemctl show`), the
 //! authenticated user-systemd parent, process lifetimes, the invocation
 //! identity, the ExecStop peer's executable and command line. The
@@ -25,6 +25,7 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -90,17 +91,69 @@ pub(crate) fn supervisor_pid() -> Option<u32> {
     rustix::process::getppid().map(|pid| pid.as_raw_nonzero().get().unsigned_abs())
 }
 
-/// Tells the service manager that this service is stopping by itself
-/// (`sd_notify(3)`). The unit is `deactivating` from then on: a start waits
-/// until this process has ended, and gets a new one with the environment of
-/// then. Outside a unit with `NotifyAccess=` there is nobody to tell.
-pub(crate) fn notify_stopping() {
+/// What the service manager has been told (`sd_notify(3)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    /// Nothing: the start is not over.
+    Nothing,
+    /// The start is not over, and the stop is due right after it.
+    StopIsDue,
+    Ready,
+    Stopping,
+}
+
+/// The notices of this process to its service manager. systemd takes a service
+/// that ends before it was ready for a failed start and starts it again, so
+/// `READY=1` always goes first, whichever thread comes with its news first.
+pub(crate) struct Notices(Mutex<Told>);
+
+/// One service manager watches one process.
+pub(crate) static NOTICES: Notices = Notices(Mutex::new(Told::Nothing));
+
+impl Notices {
+    /// The control socket answers: whoever waits for the start can go on.
+    pub(crate) fn ready(&self) {
+        let mut told = self.0.lock().expect("notices poisoned");
+        match *told {
+            Told::Nothing => {
+                notify(b"READY=1");
+                *told = Told::Ready;
+            }
+            Told::StopIsDue => {
+                // Two messages: systemd reads one as a single state.
+                notify(b"READY=1");
+                notify(b"STOPPING=1");
+                *told = Told::Stopping;
+            }
+            Told::Ready | Told::Stopping => {}
+        }
+    }
+
+    /// The service stops by itself. The unit is `deactivating` from then on: a
+    /// start waits until this process has ended, and gets a new one with the
+    /// environment of then.
+    pub(crate) fn stopping(&self) {
+        let mut told = self.0.lock().expect("notices poisoned");
+        match *told {
+            Told::Nothing => *told = Told::StopIsDue,
+            Told::Ready => {
+                notify(b"STOPPING=1");
+                *told = Told::Stopping;
+            }
+            Told::StopIsDue | Told::Stopping => {}
+        }
+    }
+}
+
+/// Outside a unit with `NotifyAccess=` there is nobody to tell.
+fn notify(state: &[u8]) {
     let Some(address) = std::env::var_os("NOTIFY_SOCKET").filter(|address| !address.is_empty())
     else {
         return;
     };
-    if let Err(error) = send_notification(address.as_bytes(), b"STOPPING=1") {
-        eprintln!("manager: telling the service manager about the stop: {error}");
+    if let Err(error) = send_notification(address.as_bytes(), state) {
+        let state = String::from_utf8_lossy(state);
+        eprintln!("manager: telling the service manager {state}: {error}");
     }
 }
 

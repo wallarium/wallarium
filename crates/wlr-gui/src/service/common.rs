@@ -3,12 +3,11 @@
 
 use std::{
     io::Read,
-    path::Path,
     process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
-use wlr_host_env::{InstallCandidates, InstallError, SelectedInstall};
+use wlr_host_env::{InstallCandidates, InstallError, LoadedInstall, SelectedInstall};
 
 use super::{ServiceCapability, ServiceError};
 use crate::tr;
@@ -21,10 +20,10 @@ pub(super) type Found<B> = Result<(B, SelectedInstall), ServiceCapability>;
 const MAX_OUTPUT_BYTES: u64 = 16 << 10;
 
 /// The service name (`service_unit`) of the chosen installation file and that
-/// file; otherwise the unavailable capability saying why.
+/// file as read; otherwise the unavailable capability saying why.
 pub(super) fn installed_unit(
     candidates: &InstallCandidates,
-) -> Result<(String, SelectedInstall), ServiceCapability> {
+) -> Result<(String, LoadedInstall), ServiceCapability> {
     let loaded = candidates
         .load()
         .map_err(|error| ServiceCapability::Unavailable {
@@ -32,14 +31,13 @@ pub(super) fn installed_unit(
             reason: install_reason(&error),
             field: crate::errors::install_field(&error).map(str::to_owned),
         })?;
-    let install = loaded.selected;
     let Some(unit) = loaded.record.service_unit() else {
         return Err(ServiceCapability::unavailable(tr!(
             "{} names no service (service_unit: null) — the engine was installed without one",
-            install.path.display()
+            loaded.selected.path.display()
         )));
     };
-    Ok((unit.to_owned(), install))
+    Ok((unit.to_owned(), loaded))
 }
 
 /// The reason line of an installation error: for "no file" the translated text
@@ -93,22 +91,21 @@ impl Finished {
     }
 }
 
-/// Runs `program args` with no input and waits for it until `deadline`; past
+/// Runs `command` with no input and waits for it until `deadline`; past
 /// it the child is killed and [`ServiceError::Timeout`] names `verb` and the
 /// action's whole `timeout`.
 pub(super) fn run_tool(
-    program: &Path,
-    args: &[&str],
+    mut command: Command,
     verb: &'static str,
     deadline: Instant,
     timeout: Duration,
 ) -> Result<Finished, ServiceError> {
+    let program = std::path::PathBuf::from(command.get_program());
     let spawn_error = |source| ServiceError::Spawn {
-        program: program.to_owned(),
+        program: program.clone(),
         source,
     };
-    let mut child = Command::new(program)
-        .args(args)
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -167,7 +164,7 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<St
 /// Returns the script and the log of calls, one line per call.
 #[cfg(test)]
 pub(super) fn mock_tool(
-    dir: &Path,
+    dir: &std::path::Path,
     name: &str,
     body: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf) {

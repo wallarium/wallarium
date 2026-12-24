@@ -60,10 +60,8 @@ glibc 2.39 или новее, python3 (сам установщик), загру�
 | `--systemctl PATH` | другой бинарь systemctl |
 | `-h`, `--help` | справка |
 
-Автозапуск сервиса при входе — по выбору пользователя: в niri строка
-`spawn-at-startup "wallarium-session" "start"`, в других Wayland-сеансах —
-`wallarium-session start` из автозапуска сеанса, в X11 (Cinnamon, XFCE, MATE) —
-`wallarium-session session`.
+Автозапуск сервиса при входе — по выбору пользователя: `wallarium-session start` из автозапуска
+любого рабочего стола, в niri — строка `spawn-at-startup "wallarium-session" "start"`.
 
 Рабочее состояние сервиса хранится на tmpfs в `$XDG_RUNTIME_DIR/wallarium/store`.
 При перезапуске сервиса оно сохраняется. После удаления runtime-каталога при выходе

@@ -31,6 +31,11 @@ class ReleaseUnitControls(unittest.TestCase):
         with self.assertRaises(SystemExit):
             probe.release_properties(moved)
 
+    def test_property_named_twice_is_refused(self):
+        text = probe.UNIT_FILE.read_text().replace("[Service]\n", "[Service]\nRestart=always\n")
+        with self.assertRaises(SystemExit):
+            probe.release_properties(text)
+
     def test_launcher_contract_is_required(self):
         text = probe.UNIT_FILE.read_text().replace(
             "wallarium-session stop", "wallarium-session quiesce")

@@ -364,7 +364,7 @@ layer-rule {
 
 ```lua
 hl.on("hyprland.start", function()
-    hl.exec_cmd("wallarium-session session")
+    hl.exec_cmd("wallarium-session start")
     hl.exec_cmd("wallarium-tray --wait-for-host 30")
 end)
 
@@ -381,14 +381,14 @@ hl.layer_rule({
 (не проверено):
 
 ```ini
-exec-once = wallarium-session session
+exec-once = wallarium-session start
 exec-once = wallarium-tray --wait-for-host 30
 ```
 
 **Sway** (`~/.config/sway/config`):
 
 ```
-exec wallarium-session session
+exec wallarium-session start
 exec wallarium-tray --wait-for-host 30
 ```
 
@@ -398,13 +398,13 @@ exec wallarium-tray --wait-for-host 30
 **labwc** (`~/.config/labwc/autostart`) и другие композиторы на wlroots с файлом автозапуска:
 
 ```sh
-wallarium-session session &
+wallarium-session start
 wallarium-tray --wait-for-host 30 &
 ```
 
-Действие `session` запускает службу с дисплеем этого сеанса и останавливает её при выходе из него.
-Используйте его в каждом композиторе, который не запускает `graphical-session.target` из systemd;
-niri и KDE Plasma запускают, поэтому там достаточно `start`.
+Команда одна для любого рабочего стола: она передаёт службе дисплей вашего сеанса и запускает её.
+Когда вы выходите из сеанса, служба завершается сама. (`wallarium-session session` из прежних
+версий этого руководства делает то же самое.)
 
 **KDE Plasma:** создайте `~/.config/autostart/wallarium-plasma.desktop` с абсолютным путём к запускателю
 (замените `/home/you`; у пакетов AUR, deb и rpm это `/usr/bin/wallarium-session`):
@@ -483,7 +483,7 @@ Wallarium выберите другой тип.
 [Desktop Entry]
 Type=Application
 Name=Wallarium session
-Exec=/home/you/.local/bin/wallarium-session session
+Exec=/home/you/.local/bin/wallarium-session start
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 ```

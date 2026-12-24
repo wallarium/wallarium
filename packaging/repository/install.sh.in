@@ -473,7 +473,15 @@ install_home() {
 
 # ------------------------------------------------------------------ the end of the installation
 
-in_wayland() { [ "$(id -u)" != 0 ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; }
+# The service starts now in the user's desktop session, and not without one.
+start_service() {
+	[ "$(id -u)" != 0 ] && [ -n "${XDG_RUNTIME_DIR:-}" ] || return 1
+	if ! /usr/bin/wallarium-session start </dev/null; then
+		warn "the wallpaper service did not start; see: systemctl --user status $UNIT"
+		return 0
+	fi
+	systemctl --user is-active --quiet "$UNIT"
+}
 
 finish_packages() {
 	say ""
@@ -484,13 +492,8 @@ finish_packages() {
 		say "GNOME shows wallpapers through an extension. Log out and in, then switch it on:"
 		say "  gnome-extensions enable wallarium@wallarium.github.io"
 		say "and start the wallpaper service: wallarium-session start"
-	elif in_wayland && { [ "$fresh" = 1 ] || [ "${was_running:-0}" = 1 ]; }; then
-		/usr/bin/wallarium-session start </dev/null ||
-			warn "the wallpaper service did not start; see: systemctl --user status $UNIT"
-	elif [ "${was_running:-0}" = 1 ]; then
-		say "Start the wallpaper service again from your graphical session: wallarium-session start"
-	elif [ "$fresh" = 1 ]; then
-		say "Start the wallpaper service from your graphical session: wallarium-session start"
+	elif [ "$fresh" = 1 ] || [ "${was_running:-0}" = 1 ]; then
+		start_service || say "Start the wallpaper service from your graphical session: wallarium-session start"
 	fi
 	if [ "$fresh" = 1 ]; then
 		say "Choose wallpapers in Wallarium from the applications menu."

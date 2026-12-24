@@ -6,7 +6,8 @@
 //! (decision `platform/cfg-module-boundary`):
 //!
 //! - Linux ([`systemd`]): the systemd user unit named in the installation file
-//!   `install.json`, driven with `systemctl --user start|stop|is-active -- <unit>`;
+//!   `install.json`, started by the launcher of the same file and driven with
+//!   `systemctl --user stop|is-active -- <unit>`;
 //! - macOS ([`launchd`]): the LaunchAgent whose label `install.json` names,
 //!   driven with `launchctl print|bootstrap|kickstart|bootout` in the user's
 //!   `gui/<uid>` domain;
@@ -127,11 +128,18 @@ pub fn capability() -> ServiceCapability {
     }
 }
 
+/// `TimeoutStartSec=` and `TimeoutStopSec=` of the release unit (a test compares
+/// them with the file): systemd itself ends a start or a stop there.
+const UNIT_START: Duration = Duration::from_secs(45);
+const UNIT_STOP: Duration = Duration::from_secs(30);
+/// What the tool may take on top of that.
+const ANSWER: Duration = Duration::from_secs(5);
+
 /// An action on the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Linux `systemctl --user start`: waits until the unit started (its
-    /// `ExecStartPost` too). macOS: loads the LaunchAgent if needed and kicks it.
+    /// Linux: the launcher hands this session over and waits until the service
+    /// answers. macOS: loads the LaunchAgent if needed and kicks it.
     Start,
     /// Linux `systemctl --user stop`: the manager quiesces and exits; nothing
     /// restarts it. macOS: `launchctl bootout`, which `KeepAlive` cannot undo.
@@ -150,12 +158,13 @@ impl Action {
         }
     }
 
-    /// Deadline of the call: above the unit's start (45 s) and stop (30 s) timeouts.
+    /// Deadline of the call. A start can first wait for the service of an
+    /// ended session to stop.
     pub fn timeout(self) -> Duration {
         match self {
-            Self::Start => Duration::from_secs(60),
-            Self::Stop => Duration::from_secs(45),
-            Self::Query => Duration::from_secs(5),
+            Self::Start => UNIT_STOP + UNIT_START + ANSWER,
+            Self::Stop => UNIT_STOP + ANSWER,
+            Self::Query => ANSWER,
         }
     }
 }
@@ -190,7 +199,7 @@ impl UnitState {
 pub enum Outcome {
     /// `start` or `stop` succeeded.
     Done,
-    /// `is-active` answered.
+    /// `is-active` answered; after a start too, where it tells more.
     State(UnitState),
 }
 
@@ -236,6 +245,21 @@ pub enum ServiceError {
         unit: String,
         /// Exit status and the first lines of its error output.
         detail: String,
+    },
+    /// The start worked, and the service has ended by itself.
+    #[error(
+        "{}",
+        action_failed(
+            "start",
+            &tr!(
+                "the display of this session does not answer (see: journalctl --user -u {})",
+                unit
+            )
+        )
+    )]
+    NoDisplay {
+        /// The service name.
+        unit: String,
     },
     /// The background thread could not be created.
     #[error("{}", tr!("could not create a thread to control the wallpaper service: {}", .0))]
@@ -494,12 +518,17 @@ mod tests {
         view.finish(Action::Query, Ok(Outcome::State(UnitState::Activating)));
         assert!(!view.can_start(false));
         assert!(view.can_stop(false));
-        // Launched is not running yet: a service that ends at once must not
-        // look like one that runs.
+        // launchd only launches: a service that ends at once must not look like
+        // one that runs.
         view.begin(Action::Start);
         assert_eq!(view.finish(Action::Start, Ok(Outcome::Done)), None);
         assert_eq!(view.state, None);
         assert!(view.can_start(false));
+        // systemd knows when the service answers.
+        view.begin(Action::Start);
+        let running = Ok(Outcome::State(UnitState::Active));
+        assert_eq!(view.finish(Action::Start, running), None);
+        assert!(!view.can_start(false));
         // A failed start reports and forgets the state.
         view.begin(Action::Start);
         let error = view.finish(
@@ -512,6 +541,19 @@ mod tests {
         assert!(error.is_some_and(|e| e.contains("60 s")));
         assert_eq!(view.state, None);
         assert!(view.busy.is_none());
+    }
+
+    #[test]
+    fn deadlines_follow_the_release_unit() {
+        let unit = include_str!("../../../dist/systemd/wallarium.service");
+        for (key, expected) in [
+            ("TimeoutStartSec=", UNIT_START),
+            ("TimeoutStopSec=", UNIT_STOP),
+        ] {
+            let value = unit.lines().find_map(|line| line.strip_prefix(key));
+            let seconds = value.expect(key).parse().expect("plain seconds");
+            assert_eq!(Duration::from_secs(seconds), expected, "{key}");
+        }
     }
 
     /// The texts of `ServiceError` built from what an adapter would return.

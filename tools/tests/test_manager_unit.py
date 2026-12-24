@@ -86,7 +86,7 @@ class ProbeUnit(unittest.TestCase):
         text = manager_unit.render_launcher("/opt/build/wallarium", "wlr-x-probe-1.service")
         self.assertIn("engine='/opt/build/wallarium'", text)
         self.assertNotIn("wallarium.service", text)
-        self.assertIn("systemctl --user start wlr-x-probe-1.service", text)
+        self.assertIn("\nunit='wlr-x-probe-1.service'\n", text)
 
     def test_status_readers_on_a_status_of_a_real_manager(self):
         status = json.loads((FIXTURES / "probe-status.json").read_text())

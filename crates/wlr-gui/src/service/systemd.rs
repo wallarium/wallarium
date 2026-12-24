@@ -1,12 +1,15 @@
 //! Linux: the systemd user unit named in `install.json`, driven with
-//! `systemctl --user --no-ask-password start|stop|is-active -- <unit>`.
+//! `systemctl --user --no-ask-password stop|is-active -- <unit>`, and started by
+//! the launcher of the same file, as at login: it hands the display of this
+//! session to the service (decision `packaging/one-login-command`).
 
 use std::{
     path::PathBuf,
+    process::Command,
     time::{Duration, Instant},
 };
 
-use wlr_host_env::InstallCandidates;
+use wlr_host_env::{InstallCandidates, TrustedExecutable};
 
 use super::{
     Action, Outcome, SYSTEMCTL_SETTING, ServiceCapability, ServiceError, UnitState,
@@ -17,7 +20,7 @@ use crate::tr;
 /// The capability of this process: its installation files and the trusted `systemctl`.
 pub(super) fn capability() -> Found<Systemd> {
     capability_at(&InstallCandidates::from_env(), || {
-        wlr_host_env::TrustedExecutable::resolve(
+        TrustedExecutable::resolve(
             "systemctl",
             SYSTEMCTL_SETTING,
             wlr_host_env::Visibility::Host,
@@ -33,17 +36,25 @@ fn capability_at(
     systemctl: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Found<Systemd> {
     let (unit, install) = common::installed_unit(candidates)?;
+    let launcher = install.record.launcher().map(Into::into);
     let systemctl = systemctl().map_err(|reason| {
         ServiceCapability::unavailable(tr!("systemctl unavailable: {}", reason))
     })?;
-    Ok((Systemd { systemctl, unit }, install))
+    let systemd = Systemd {
+        systemctl,
+        unit,
+        launcher,
+    };
+    Ok((systemd, install.selected))
 }
 
-/// The resolved `systemctl` and the unit.
+/// The resolved `systemctl`, the unit and what starts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Systemd {
     systemctl: PathBuf,
     unit: String,
+    /// Without one `systemctl` starts the unit with the environment it has.
+    launcher: Option<PathBuf>,
 }
 
 impl Systemd {
@@ -52,35 +63,87 @@ impl Systemd {
         &self.unit
     }
 
-    /// One `systemctl` call for `action`, within `timeout`.
+    /// Carries out `action` within `timeout`.
     pub(super) fn run(&self, action: Action, timeout: Duration) -> Result<Outcome, ServiceError> {
-        let verb = verb(action);
-        let finished = common::run_tool(
-            &self.systemctl,
-            &["--user", "--no-ask-password", verb, "--", &self.unit],
-            verb,
-            Instant::now() + timeout,
-            timeout,
-        )?;
-        if action == Action::Query {
-            // is-active exits non-zero for every state but `active`; the word decides.
-            let word = finished.stdout.lines().next().unwrap_or_default().trim();
-            if !word.is_empty() {
-                return Ok(Outcome::State(parse_state(word)));
+        let deadline = Instant::now() + timeout;
+        match action {
+            Action::Query => self.state(deadline, timeout).map(Outcome::State),
+            Action::Stop => {
+                self.call(self.systemctl("stop"), "stop", deadline, timeout)?;
+                Ok(Outcome::Done)
             }
-        } else if finished.status.success() {
-            return Ok(Outcome::Done);
+            Action::Start => {
+                self.call(self.start_command()?, "start", deadline, timeout)?;
+                // The start waits until the service answers. One that is not
+                // there now had no display to live for.
+                match self.state(deadline, timeout)? {
+                    UnitState::Inactive | UnitState::Deactivating => Err(ServiceError::NoDisplay {
+                        unit: self.unit.clone(),
+                    }),
+                    state => Ok(Outcome::State(state)),
+                }
+            }
         }
-        Err(finished.failure(verb, &self.unit))
     }
-}
 
-/// The `systemctl` verb of `action`.
-fn verb(action: Action) -> &'static str {
-    match action {
-        Action::Start => "start",
-        Action::Stop => "stop",
-        Action::Query => "is-active",
+    fn systemctl(&self, verb: &str) -> Command {
+        let mut command = Command::new(&self.systemctl);
+        command.args(["--user", "--no-ask-password", verb, "--", &self.unit]);
+        command
+    }
+
+    fn start_command(&self) -> Result<Command, ServiceError> {
+        let Some(launcher) = &self.launcher else {
+            return Ok(self.systemctl("start"));
+        };
+        // Now and not once at the start of the window: an update replaces it.
+        let user = rustix::process::geteuid().as_raw();
+        let launcher = TrustedExecutable::verify_owned(launcher, user).map_err(|error| {
+            ServiceError::Failed {
+                verb: "start",
+                unit: self.unit.clone(),
+                detail: error.to_string(),
+            }
+        })?;
+        let mut command = Command::new(launcher.path());
+        command.arg("start");
+        // The launcher calls the admitted systemctl.
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let first = self.systemctl.parent().map(PathBuf::from);
+        let path = first
+            .into_iter()
+            .chain(std::env::split_paths(&inherited).filter(|path| !path.as_os_str().is_empty()));
+        if let Ok(path) = std::env::join_paths(path) {
+            command.env("PATH", path);
+        }
+        Ok(command)
+    }
+
+    fn call(
+        &self,
+        command: Command,
+        verb: &'static str,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<(), ServiceError> {
+        let finished = common::run_tool(command, verb, deadline, timeout)?;
+        if finished.status.success() {
+            Ok(())
+        } else {
+            Err(finished.failure(verb, &self.unit))
+        }
+    }
+
+    fn state(&self, deadline: Instant, timeout: Duration) -> Result<UnitState, ServiceError> {
+        let verb = "is-active";
+        let finished = common::run_tool(self.systemctl(verb), verb, deadline, timeout)?;
+        // It exits non-zero for every state but `active`; the word decides.
+        let word = finished.stdout.lines().next().unwrap_or_default().trim();
+        if word.is_empty() {
+            Err(finished.failure(verb, &self.unit))
+        } else {
+            Ok(parse_state(word))
+        }
     }
 }
 
@@ -116,6 +179,7 @@ mod tests {
             backend: Systemd {
                 systemctl,
                 unit: unit.to_owned(),
+                launcher: None,
             },
             source: InstallSource::User,
             install: PathBuf::from("/test/install.json"),
@@ -371,14 +435,48 @@ mod tests {
     #[test]
     fn actions_call_systemctl_user_with_the_unit() {
         let dir = TempDir::new();
-        let (service, log) = mock(&dir, "exit 0");
+        let (service, log) = mock(&dir, "echo active");
         service.start().expect("start");
         service.stop().expect("stop");
         assert_eq!(
             calls(&log),
             "--user --no-ask-password start -- wlr-test.service\n\
+             --user --no-ask-password is-active -- wlr-test.service\n\
              --user --no-ask-password stop -- wlr-test.service\n"
         );
+    }
+
+    /// The launcher of the installation starts the service, and the systemctl it
+    /// finds is the admitted one.
+    #[test]
+    fn the_launcher_starts_the_service() {
+        let dir = TempDir::new();
+        let (mut service, log) = mock(&dir, "echo active");
+        let (launcher, started) =
+            common::mock_tool(dir.path(), "launcher", "systemctl by-the-launcher");
+        service.backend.launcher = Some(launcher.clone());
+        service.start().expect("start");
+        assert_eq!(calls(&started), "start\n");
+        assert_eq!(
+            calls(&log),
+            "by-the-launcher\n--user --no-ask-password is-active -- wlr-test.service\n"
+        );
+
+        let everybody = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+        std::fs::set_permissions(&launcher, everybody).expect("chmod");
+        let error = service.start().expect_err("anybody can write it");
+        assert!(matches!(error, ServiceError::Failed { .. }), "{error}");
+        assert_eq!(calls(&started), "start\n", "it is not run");
+    }
+
+    #[test]
+    fn a_service_that_ended_after_its_start_had_no_display() {
+        for word in ["inactive", "deactivating"] {
+            let dir = TempDir::new();
+            let (service, _) = mock(&dir, &format!("echo {word}"));
+            let error = service.start().expect_err(word);
+            assert!(matches!(error, ServiceError::NoDisplay { .. }), "{error}");
+        }
     }
 
     #[test]

@@ -921,6 +921,31 @@ fn service_epoch_systemctl_omitted_and_explicit_empty_optional_hooks_are_equival
     }
 }
 
+/// The service crashed before an update that changed how its unit reports the
+/// start: the wallpapers come back all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn service_epoch_survives_another_type_of_the_unit() {
+    let fixture = Fixture::new();
+    let mut epoch = fixture.initial();
+    let dirty = fixture.dirty();
+    epoch.prepare_store(&fixture.store, &dirty).unwrap();
+    fixture.save(&dirty);
+    let mut record = epoch.record;
+    record["owner"]["policy"]["Type"] = json!("exec");
+    fixture
+        .store
+        .replace_service_epoch(&serde_json::to_vec(&record).unwrap())
+        .unwrap();
+    let next = bootstrap_with(&fixture.store, &fixture.directory, |_| {
+        let mut current = fixture.current(200);
+        current.owner["policy"]["Type"] = json!("notify");
+        Ok(current)
+    })
+    .unwrap();
+    assert_eq!(next.status()["previous_scope_extinct"], true);
+}
+
 // Fedora ships `service.d/10-timeout-abort.conf` for every service; the unit
 // was refused for having any drop-in, and the installation failed there.
 #[cfg(target_os = "linux")]
@@ -929,7 +954,7 @@ fn service_epoch_admits_drop_ins_and_refuses_what_they_change() {
     let mut unit: BTreeMap<String, String> = [
         ("KillMode", "control-group"),
         ("Restart", "on-failure"),
-        ("Type", "exec"),
+        ("Type", "notify"),
         (
             "DropInPaths",
             "/usr/lib/systemd/user/service.d/10-timeout-abort.conf",
