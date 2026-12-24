@@ -641,6 +641,7 @@ impl Server {
                 self.attempts.insert(name.clone(), Attempts::new(of));
                 continue;
             };
+            let before = attempts.number();
             match asked {
                 _ if !named.contains(name) => attempts.resume_with_neighbour(),
                 Asked::Choice | Asked::Recover => attempts.choose(refusal_key(wanted)),
@@ -652,6 +653,11 @@ impl Server {
                 Asked::Start | Asked::StartAll => attempts.start(),
                 Asked::Edit if changed => attempts.edit(refusal_key(wanted), now),
                 Asked::Edit => attempts.resume_with_neighbour(),
+            }
+            if attempts.number() != before
+                && let Some(output) = self.state.outputs.get_mut(name)
+            {
+                output.failure_before = output.last_failure.clone();
             }
         }
         // What shows already answers for this command.
@@ -779,8 +785,10 @@ impl Server {
         let first = !attempts.has_shown() && attempts.failures().0 == 0;
         attempts.show(attempts.number());
         if first && let Some(output) = self.state.outputs.get_mut(name) {
-            // Another try than the one that failed.
-            output.last_failure = None;
+            let before = output.failure_before.take();
+            output
+                .last_failure
+                .take_if(|last| before.as_ref() == Some(last));
         }
         retried
     }

@@ -790,7 +790,8 @@ impl Server {
             if self.launch_owed_for(&name) || self.owners(&name).preparing.is_some() {
                 continue;
             }
-            if self.standing_doubt(&name).is_some() || self.commit_shown_transaction(&name) {
+            // A wallpaper that shows ends its change, whatever is in doubt.
+            if self.commit_shown_transaction(&name) || self.standing_doubt(&name).is_some() {
                 continue;
             }
             if let Some((code, reason)) = self.outcome_of_stop(&name) {
