@@ -294,9 +294,13 @@ fn fits_canvas(frame: &AtlasFrame, canvas: [u32; 2]) -> bool {
         .iter()
         .zip(canvas)
         .all(|(axis, expected)| {
-            let length = f64::from(axis[0]).hypot(f64::from(axis[1]));
-            length.floor() == f64::from(expected) || length.round() == f64::from(expected)
+            is_cell_side(f64::from(axis[0]).hypot(f64::from(axis[1])), expected)
         })
+}
+
+/// Whether an exact cell side is the one a table stores as `stored`.
+fn is_cell_side(side: f64, stored: u32) -> bool {
+    side.floor() == f64::from(stored) || side.round() == f64::from(stored)
 }
 
 fn validate_corners(
@@ -411,15 +415,12 @@ fn sidecar_cycle(
         return Err(invalid(asset, "atlas sidecar frame count mismatch"));
     }
     for (key, expected) in [("width", extent[0]), ("height", extent[1])] {
-        // The logical extent is the rounded cell size; sidecars store the exact
-        // float cell (85.334 for 512/6).
+        // The logical extent is a whole number; sidecars store the exact float
+        // cell (204.8 for 1024/5, where the table says 204).
         if sequence
             .get(key)
             .and_then(Value::as_f64)
-            .is_none_or(|value| {
-                let error = (value - f64::from(expected)).abs();
-                error.is_nan() || error > 0.5
-            })
+            .is_none_or(|value| !is_cell_side(value, expected))
         {
             return Err(invalid(asset, "atlas sidecar extent mismatch"));
         }
@@ -772,6 +773,12 @@ mod tests {
                 parse(&bytes, Some(&serde_json::to_vec(&author).unwrap())).is_err(),
                 "key={key}"
             );
+        }
+        for width in [127.6, 128.4, 128.9] {
+            let mut author: Value = serde_json::from_slice(&sidecar(64, 1.)).unwrap();
+            author["spritesheetsequences"][0]["width"] = serde_json::json!(width);
+            let author = serde_json::to_vec(&author).unwrap();
+            assert!(parse(&bytes, Some(&author)).is_ok(), "{width}");
         }
         let override_cycle = sidecar(64, 2.);
         assert_eq!(

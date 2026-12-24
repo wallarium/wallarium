@@ -294,6 +294,64 @@ fn malformed_timing_ranges_and_cancellation_never_become_first_frame_success() {
     );
 }
 
+#[test]
+fn alpha_priority_does_not_change_how_a_sheet_is_read() {
+    for variant in [Variant::Texs3R8, Variant::Texs3Rg88] {
+        let input = AtlasFixture::new(variant, Layout::WideCells, 0);
+        let plain = decode(&input);
+        let mut flagged = input.tex().to_vec();
+        flagged[24] |= 0x08; // 0x80000
+        let flagged = crate::texture::decode_particle_atlas(
+            &flagged,
+            Some(input.sidecar()),
+            "sheet.tex",
+            Limits::default(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(flagged.format(), plain.format());
+        assert_eq!(flagged.metadata().frames(), plain.metadata().frames());
+        assert_eq!(flagged.pages()[0].mips, plain.pages()[0].mips);
+    }
+}
+
+#[test]
+fn a_static_sprite_reads_its_channels_by_format_whatever_its_flags() {
+    let tex = |format: u32, flags: u32, pixels: &[u8]| {
+        let mut out = b"TEXV0005\0TEXI0001\0".to_vec();
+        for n in [format, flags, 2, 1, 2, 1, 0] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(b"TEXB0001\0");
+        for n in [1, 1, 2, 1, pixels.len() as u32] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(pixels);
+        out
+    };
+    let cases: [(u32, &[u8], [u8; 8]); 3] = [
+        (9, &[17, 200], [255, 255, 255, 17, 255, 255, 255, 200]),
+        (8, &[17, 200, 90, 30], [17, 17, 17, 200, 90, 90, 90, 30]),
+        (0, &[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 8]),
+    ];
+    for (format, pixels, expected) in cases {
+        for flags in [2, 0x80002] {
+            let root = Root::new();
+            root.write("materials/sprite.tex", &tex(format, flags, pixels));
+            let assets = Assets::open(&root.0, None, Limits::default()).unwrap();
+            let mut budget = 0;
+            let texture = AtlasRegistry::default()
+                .load(&assets, "sprite", &mut budget, &mut || Ok(()))
+                .unwrap();
+            let ParticleTexture::SharedStatic(texture) = texture else {
+                panic!("a static sprite");
+            };
+            assert_eq!(texture.image().rgba, expected, "format {format} {flags:#x}");
+            assert_eq!(budget, expected.len());
+        }
+    }
+}
+
 /// One unpadded embedded image page (TEX storage is padded), as in Workshop
 /// rain sheets: TEXB0003 with FreeImage id 13 (PNG).
 fn embedded_atlas(embedded: u32, format: u32, page: [u32; 2]) -> (Vec<u8>, Vec<u8>) {
