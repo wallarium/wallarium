@@ -173,10 +173,13 @@ impl Round<'_, '_> {
         None
     }
 
+    /// Stores a frame in work. Counting its bytes, giving back its buffer and the
+    /// check are one step: a sum read before the compression would still charge
+    /// for frames that ended meanwhile, whose room others have taken.
     fn store(&self, slot: usize, level: &[u8], offset: [u32; 2]) {
-        let held = self.held(&self.work());
-        let result = self.store.set(slot, level, offset, held);
+        let packed = self.store.pack(level, offset);
         let mut work = self.work();
+        let result = packed.and_then(|frame| self.store.put(slot, frame, self.held(&work)));
         work.frames -= 1;
         if let Err(error) = result {
             work.refused = Some(error);

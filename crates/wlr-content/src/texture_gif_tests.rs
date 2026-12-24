@@ -464,3 +464,65 @@ fn more_frames_begin_as_soon_as_the_stored_ones_turn_out_small() {
     begin(2);
     assert_eq!(round.work().frames, 2);
 }
+
+/// Bytes that LZ4 takes to a little over half their size.
+fn half_noise(bytes: usize) -> Vec<u8> {
+    let mut state = 1_u32;
+    (0..bytes)
+        .map(|at| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            if at % 64 < 36 { state as u8 } else { 0 }
+        })
+        .collect()
+}
+
+/// A frame is compressed while others end and new ones take their room. What was
+/// in work when it began must not count against it when it ends.
+#[test]
+fn a_frame_that_ends_late_is_not_charged_for_those_that_ended_before() {
+    let layout = FrameLayout::rgba([64, 64]);
+    let level = 64 * 64 * 4;
+    let pixels = half_noise(level);
+    // Four frames of the worst case fit beside the page, no more.
+    let bound = lz4_flex::block::get_maximum_output_size(level);
+    let limit = level + level + 4 * (level + bound);
+    let store = FrameStoreBuilder::new(layout, 12, limit, "sheet.tex").unwrap();
+    let round = Round {
+        store: &store,
+        page_bytes: level,
+        level_bytes: level,
+        workers: 4,
+        work: Mutex::default(),
+        stored: Condvar::new(),
+    };
+    let frame = Frame {
+        page: 0,
+        origin: [0; 2],
+        seconds: 1.,
+    };
+    let mut frames: VecDeque<_> = (0..12).map(|slot| (slot, &frame)).collect();
+    let mut begin = || {
+        let part = round.next(&mut frames, &mut None);
+        assert!(matches!(part, Some(Part::Frame(..))));
+    };
+    for _ in 0..4 {
+        begin();
+    }
+    // The first frame is compressed for a long time.
+    let late = store.pack(&pixels, [0; 2]).unwrap();
+    for slot in 1..4 {
+        round.store(slot, &pixels, [0; 2]);
+    }
+    let mut slot = 4;
+    while store.fits(2, round.held(&round.work()) + level) {
+        begin();
+        round.store(slot, &pixels, [0; 2]);
+        slot += 1;
+    }
+    assert!(slot > 4, "others took the room of those that ended");
+    assert!(round.work().refused.is_none());
+    let held = round.held(&round.work());
+    store.put(0, late, held).unwrap();
+}

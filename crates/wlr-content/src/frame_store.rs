@@ -98,7 +98,7 @@ impl FrameLayout {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct StoredLevel {
+pub(crate) struct StoredLevel {
     chunks: Vec<Box<[u8]>>,
     /// Canvas origin inside the level.
     offset: [u32; 2],
@@ -307,6 +307,12 @@ pub(crate) fn crop_rows(
     out
 }
 
+/// A frame ready to be kept by its [`FrameStoreBuilder`].
+pub(crate) enum PackedFrame {
+    Still(DecodedImage),
+    Level(StoredLevel),
+}
+
 /// Collects decoded frames in any order and from any thread while their size
 /// stays in budget. A single frame is a still picture, so it is kept as one from the start.
 pub(crate) struct FrameStoreBuilder<'a> {
@@ -388,7 +394,7 @@ impl<'a> FrameStoreBuilder<'a> {
         self.layout.bytes(self.asset)
     }
 
-    /// Stores one frame; `held` are the bytes all callers keep at this moment.
+    /// Stores one frame; `held` are the bytes the caller keeps at this moment.
     pub(crate) fn set(
         &self,
         index: usize,
@@ -396,6 +402,11 @@ impl<'a> FrameStoreBuilder<'a> {
         offset: [u32; 2],
         held: usize,
     ) -> Result<(), ContentError> {
+        self.put(index, self.pack(level, offset)?, held)
+    }
+
+    /// Prepares one frame on any thread, without counting it yet.
+    pub(crate) fn pack(&self, level: &[u8], offset: [u32; 2]) -> Result<PackedFrame, ContentError> {
         let FrameLayout {
             extent, storage, ..
         } = self.layout;
@@ -407,9 +418,8 @@ impl<'a> FrameStoreBuilder<'a> {
         if level.len() != self.level_bytes()? || !inside {
             return Err(invalid(self.asset, "animation frame disagrees with canvas"));
         }
-        self.admit(held)?;
         if self.levels.len() == 1 {
-            return fill(&self.still, self.layout.canvas(level, offset), self.asset);
+            return Ok(PackedFrame::Still(self.layout.canvas(level, offset)));
         }
         let chunk_bytes = self.layout.chunk_bytes(self.asset)?;
         let mut chunks = Vec::with_capacity(level.len().div_ceil(chunk_bytes));
@@ -418,15 +428,32 @@ impl<'a> FrameStoreBuilder<'a> {
         for raw in level.chunks(chunk_bytes) {
             let length = lz4_flex::block::compress_into(raw, &mut scratch)
                 .map_err(|error| invalid(self.asset, format!("frame compression: {error}")))?;
-            self.stored_bytes.fetch_add(length, Ordering::Relaxed);
-            self.admit(held)?;
             chunks.push(Box::from(&scratch[..length]));
         }
-        fill(
-            &self.levels[index],
-            StoredLevel { chunks, offset },
-            self.asset,
-        )
+        Ok(PackedFrame::Level(StoredLevel { chunks, offset }))
+    }
+
+    /// Counts and keeps a prepared frame; `held` are the bytes all callers keep
+    /// at this moment. Threads that share a budget must take `held` and call this
+    /// under one lock.
+    pub(crate) fn put(
+        &self,
+        index: usize,
+        frame: PackedFrame,
+        held: usize,
+    ) -> Result<(), ContentError> {
+        match frame {
+            PackedFrame::Still(image) => {
+                self.admit(held)?;
+                fill(&self.still, image, self.asset)
+            }
+            PackedFrame::Level(level) => {
+                let bytes: usize = level.chunks.iter().map(|chunk| chunk.len()).sum();
+                self.stored_bytes.fetch_add(bytes, Ordering::Relaxed);
+                self.admit(held)?;
+                fill(&self.levels[index], level, self.asset)
+            }
+        }
     }
 
     /// Returns the still picture of a single frame, or the animation. Its
