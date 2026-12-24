@@ -113,6 +113,11 @@ fn what_does_not_concern_the_file_does_not_end_the_wait() {
     fs::write(root.path().join("other"), "x").unwrap();
     fs::read(&path).unwrap();
     assert_eq!(watch.wait(Some(QUIET), &waker), Waited::Elapsed);
+    // Nothing tells this save from the last one but its event, as with two
+    // saves within one tick of a coarse clock.
+    drop(fs::OpenOptions::new().append(true).open(&path).unwrap());
+    assert_eq!(watch.wait(Some(GUARD), &waker), Waited::Changed);
+    assert_eq!(watch.wait(Some(QUIET), &waker), Waited::Elapsed);
     waker.wake();
     assert_eq!(watch.wait(Some(GUARD), &waker), Waited::Woken);
     // A change made before the wait is not missed.

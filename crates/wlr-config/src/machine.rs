@@ -141,20 +141,20 @@ impl Machine<'_> {
         }
     }
 
-    /// The sections about the wallpaper called `name`, the acting one first:
-    /// the one of exactly this name, otherwise the first by name.
+    /// The sections about the wallpaper called `name`, in the order of their
+    /// names. The first one acts, whatever a monitor or a request calls the
+    /// wallpaper: otherwise its sound would depend on which monitor asks, and a
+    /// change could go into a section that does not act.
     pub(crate) fn sections<'s>(
         &self,
         settings: &'s Settings,
         name: &WallpaperName,
     ) -> Vec<(&'s WallpaperName, &'s Wallpaper)> {
-        let mut sections: Vec<_> = settings
+        settings
             .wallpapers
             .iter()
             .filter(|(section, _)| self.same_wallpaper(section, name))
-            .collect();
-        sections.sort_by_key(|(section, _)| *section != name);
-        sections
+            .collect()
     }
 
     /// The section a value for the wallpaper called `name` is written into.

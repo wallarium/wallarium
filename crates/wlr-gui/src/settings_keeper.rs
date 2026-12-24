@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use wlr_config::{Change, ReadError, Settings, SettingsFile, UpdateError};
+use wlr_config::{Busy, Change, ReadError, Settings, SettingsFile, UpdateError};
 use wlr_control::socket_watch::Waker;
 
 use crate::{prefs::Prefs, tr};
@@ -36,8 +36,8 @@ pub enum Trouble {
 /// One look at the file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Seen {
-    /// What it says; `None`: nothing to go by, what was known still holds. Of a
-    /// file with mistakes, the keys without one.
+    /// What it says; `None`: nothing to go by (no file, an empty one, a
+    /// mistake), and what was known still holds.
     pub settings: Option<Settings>,
     /// Whether there is a file.
     pub exists: bool,
@@ -47,59 +47,90 @@ pub struct Seen {
 
 impl Seen {
     fn of(file: &SettingsFile, text: Result<Vec<u8>, ReadError>) -> Self {
+        let nothing = Self {
+            settings: None,
+            exists: true,
+            trouble: None,
+        };
         let text = match text {
             Ok(text) => text,
+            // An editor may have moved it aside for a moment.
             Err(ReadError::Missing) => {
                 return Self {
-                    settings: Some(Settings::default()),
                     exists: false,
-                    trouble: None,
+                    ..nothing
                 };
             }
             Err(error) => {
                 return Self {
-                    settings: None,
-                    exists: true,
-                    trouble: Some(Trouble::Unreadable(error.to_string())),
+                    trouble: Some(Trouble::Unreadable(unreadable(&error))),
+                    ..nothing
                 };
             }
         };
+        let read_only = file.is_read_only().then_some(Trouble::ReadOnly);
+        // A cut save, or a full disk: no text at all.
+        if text.is_empty() {
+            return Self {
+                trouble: read_only,
+                ..nothing
+            };
+        }
         let reading = wlr_config::read(&text);
         let mistake = reading
             .problems
             .iter()
             .find(|problem| problem.severity() == wlr_config::Severity::Error);
-        Self {
-            trouble: match mistake {
-                Some(problem) => Some(Trouble::Mistake(problem.place.line)),
-                None => file.is_read_only().then_some(Trouble::ReadOnly),
+        match mistake {
+            Some(problem) => Self {
+                trouble: Some(Trouble::Mistake(problem.place.line)),
+                ..nothing
             },
-            settings: reading.settings,
-            exists: true,
+            None => Self {
+                settings: reading.settings,
+                trouble: read_only,
+                ..nothing
+            },
         }
     }
 
-    /// The file as it is now, for a program that starts. An editor that keeps it
-    /// open for writing is not waited for longer than a blink.
+    /// The file as it is now, for a program that starts and knows nothing yet: of
+    /// a file with mistakes it gets the keys without one. An editor that keeps
+    /// the file open for writing is not waited for longer than a blink.
     pub fn now(path: &Path) -> Self {
         const BLINK: Duration = Duration::from_millis(100);
-        let file = SettingsFile::new(path);
+        let file = SettingsFile::new(path).within(BLINK);
         let text = Waker::new()
-            .and_then(|waker| Ok((waker, Waker::new()?)))
             .map_err(ReadError::Io)
-            .and_then(|(late, done)| {
-                std::thread::scope(|scope| {
-                    scope.spawn(|| {
-                        if !done.wait(BLINK) {
-                            late.wake();
-                        }
-                    });
-                    let text = file.read(&late);
-                    done.wake();
-                    text
-                })
-            });
-        Self::of(&file, text)
+            .and_then(|waker| file.read(&waker));
+        let valid = text
+            .as_ref()
+            .ok()
+            .and_then(|text| wlr_config::read(text).settings);
+        let seen = Self::of(&file, text);
+        Self {
+            settings: seen.settings.or(valid),
+            ..seen
+        }
+    }
+}
+
+/// Why the file cannot be read, in the interface language.
+fn unreadable(error: &ReadError) -> String {
+    match error {
+        ReadError::Missing => tr!("There is no such file.").to_owned(),
+        ReadError::BrokenLink => tr!("A link on the way leads nowhere.").to_owned(),
+        ReadError::NotAFile => tr!("It is not a file.").to_owned(),
+        ReadError::TooLarge => tr!("It is larger than 1 MiB.").to_owned(),
+        ReadError::ForeignOwner => tr!("It belongs to another user.").to_owned(),
+        ReadError::WritableByAll => {
+            tr!("Every user of this computer can change it. Take that permission away.").to_owned()
+        }
+        ReadError::Busy(Busy::Saved) => tr!("Another program saves it again and again.").to_owned(),
+        ReadError::Busy(Busy::Written | Busy::Turn) | ReadError::Interrupted => {
+            tr!("Another program is writing into it.").to_owned()
+        }
+        ReadError::Io(error) => error.to_string(),
     }
 }
 
@@ -132,6 +163,9 @@ pub enum News {
     },
     /// The changes up to this call are written, or refused.
     Saved(Result<(), UpdateError>),
+    /// They are not written yet, for this reason, in the interface language. The
+    /// keeper goes on trying.
+    Waiting(String),
 }
 
 /// The reason of a refused write in the interface language.
@@ -142,7 +176,8 @@ pub fn refusal(error: &UpdateError) -> String {
             "There is a mistake in line {} of the settings file.",
             problems.first().map_or(1, |problem| problem.place.line)
         ),
-        UpdateError::Read(_) | UpdateError::Io(_) => error.to_string(),
+        UpdateError::Read(error) => tr!("The settings file cannot be read: {}", unreadable(error)),
+        UpdateError::Io(error) => tr!("The settings file cannot be written: {}", error),
     }
 }
 
@@ -150,7 +185,7 @@ pub fn refusal(error: &UpdateError) -> String {
 #[derive(Debug)]
 pub struct Keeper {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Result<(), UpdateError>>>,
 }
 
 #[derive(Debug)]
@@ -211,31 +246,56 @@ impl Keeper {
     }
 }
 
-impl Drop for Keeper {
-    /// Writes what is still to be written. An editor that keeps the file open
-    /// is not waited for: the change is lost then, and the log says so.
-    fn drop(&mut self) {
+impl Keeper {
+    /// Ends the thread after the last change. A busy file is waited for only
+    /// for a moment: the window is closing.
+    ///
+    /// # Errors
+    ///
+    /// The last changes are not in the file.
+    pub fn close(mut self) -> Result<(), UpdateError> {
+        self.end()
+    }
+
+    fn end(&mut self) -> Result<(), UpdateError> {
         self.inbox().ended = true;
         self.shared.waker.wake();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let thread = self.thread.take();
+        thread.map_or(Ok(()), |thread| {
+            thread.join().expect("the keeper does not panic")
+        })
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        if self.thread.is_some()
+            && let Err(error) = self.end()
+        {
+            eprintln!("wallarium-picker: the last change is lost: {error}");
         }
     }
 }
 
-fn keep(file: &SettingsFile, shared: &Shared, news: &dyn Fn(News)) {
+/// How long a closing window waits for a busy file.
+const FAREWELL: Duration = Duration::from_millis(500);
+
+fn keep(file: &SettingsFile, shared: &Shared, news: &dyn Fn(News)) -> Result<(), UpdateError> {
     let mut watch = Watch::new(file.path());
     let mut last_good = String::new();
     let mut pending = Vec::new();
     let mut calls = 0;
     let mut look = true;
+    let mut told = false;
     loop {
-        if look {
+        if look && pending.is_empty() {
             let text = file.read(&shared.waker);
-            // Somebody is writing, and there is something to do meanwhile.
-            look = matches!(text, Err(ReadError::Interrupted));
-            if !look {
+            // Somebody else is at the file: what is known holds, and there may
+            // be something to do meanwhile.
+            look = matches!(text, Err(ReadError::Interrupted | ReadError::Busy(_)));
+            if !matches!(text, Err(ReadError::Interrupted)) {
                 if let Ok(text) = &text
+                    && !text.is_empty()
                     && wlr_config::read(text).is_valid()
                 {
                     last_good = String::from_utf8_lossy(text).into_owned();
@@ -255,32 +315,32 @@ fn keep(file: &SettingsFile, shared: &Shared, news: &dyn Fn(News)) {
             calls = inbox.calls;
             inbox.ended
         };
+        if ended {
+            return if pending.is_empty() {
+                Ok(())
+            } else {
+                let file = file.within(FAREWELL);
+                file.update(&last_good, &pending, &shared.waker).map(drop)
+            };
+        }
         if !pending.is_empty() {
-            if ended {
-                // The window is gone: write now or not at all.
-                shared.waker.wake();
-            }
             match file.update(&last_good, &pending, &shared.waker) {
-                // More changes have come while an editor was waited for.
-                Err(UpdateError::Read(ReadError::Interrupted)) if !ended => {}
+                // More changes have come, or the window closes.
+                Err(UpdateError::Read(ReadError::Interrupted)) => {}
+                Err(UpdateError::Read(error @ ReadError::Busy(_))) => {
+                    if !std::mem::replace(&mut told, true) {
+                        news(News::Waiting(unreadable(&error)));
+                    }
+                }
                 result => {
                     pending.clear();
-                    if let (true, Err(error)) = (ended, &result) {
-                        eprintln!("wallarium-picker: the last change is lost: {error}");
-                    }
+                    told = false;
                     news(News::Saved(result.map(drop)));
                     // Also after a refusal: the application learns why.
                     look = true;
                 }
             }
-            if !ended {
-                continue;
-            }
-        }
-        if ended {
-            return;
-        }
-        if !look {
+        } else if !look {
             look = watch.wait(&shared.waker);
         }
     }
@@ -391,17 +451,63 @@ mod tests {
         fs::write(&path, text).unwrap();
         let (keeper, news) = start(&path);
         seen(&news, |seen, _| {
-            seen.trouble == Some(Trouble::Mistake(3)) && shows(seen, Theme::Dark)
+            seen.trouble == Some(Trouble::Mistake(3)) && seen.settings.is_none()
         });
+        assert!(
+            shows(&Seen::now(&path), Theme::Dark),
+            "a start has nothing better"
+        );
         keeper.change(theme(Theme::Light));
         let refused = news.iter().find_map(|one| match one {
             News::Saved(result) => Some(result.expect_err("refused")),
-            News::Seen { .. } => None,
+            News::Seen { .. } | News::Waiting(_) => None,
         });
         assert!(refusal(&refused.expect("an answer")).contains('3'));
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         fs::write(&path, text.replace("500", "120")).unwrap();
         seen(&news, |seen, _| seen.trouble.is_none());
+    }
+
+    /// The service is stopped in the middle of its turn at the file.
+    #[test]
+    fn the_window_closes_whoever_holds_the_file() {
+        let dir = TempDir::new();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# mine\n").unwrap();
+        let turn = fs::File::open(dir.path()).unwrap();
+        rustix::fs::flock(&turn, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let (keeper, _news) = start(&path);
+        keeper.change(theme(Theme::Dark));
+        let (closed, is_closed) = channel();
+        std::thread::spawn(move || closed.send(keeper.close()).unwrap());
+        let lost = is_closed.recv_timeout(LONG).expect("the window is gone");
+        let lost = lost.expect_err("the change is not in the file");
+        assert!(matches!(
+            lost,
+            UpdateError::Read(ReadError::Busy(Busy::Turn))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\n");
+    }
+
+    /// vim moves the old file aside before it writes the new one, and a full disk
+    /// leaves an empty one: neither means that the person wants the defaults.
+    #[test]
+    fn a_missing_or_empty_file_takes_nothing_away() {
+        let dir = TempDir::new();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[window]\ntheme = \"dark\"\n").unwrap();
+        let (keeper, news) = start(&path);
+        seen(&news, |seen, _| shows(seen, Theme::Dark));
+        fs::rename(&path, dir.path().join("config.toml~")).unwrap();
+        seen(&news, |seen, _| !seen.exists && seen.settings.is_none());
+        fs::write(&path, "").unwrap();
+        seen(&news, |seen, _| seen.exists && seen.settings.is_none());
+        // A change starts from the last text there was.
+        let text_size = WindowSetting::TextSize(wlr_config::Whole::new(120));
+        keeper.change(vec![Change::Window(text_size)]);
+        seen(&news, |seen, _| shows(seen, Theme::Dark));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("dark") && text.contains("120"), "{text}");
     }
 
     #[test]
@@ -433,8 +539,15 @@ mod tests {
             shows(seen, Theme::Light) && changes == call
         });
 
-        let _editor = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        keeper.change(theme(Theme::Dark));
-        drop(keeper);
+        // One that keeps it for long: the person is told, and nothing is lost.
+        let editor = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let call = keeper.change(theme(Theme::Dark));
+        let waits = |one: News| matches!(one, News::Waiting(_));
+        while !waits(news.recv_timeout(LONG).expect("news")) {}
+        drop(editor);
+        seen(&news, |seen, changes| {
+            shows(seen, Theme::Dark) && changes == call
+        });
+        assert!(keeper.close().is_ok());
     }
 }

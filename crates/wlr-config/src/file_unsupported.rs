@@ -4,6 +4,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use wlr_control::socket_watch::Waker;
@@ -23,6 +24,12 @@ impl SettingsFile {
     /// The file at `path`, which need not exist.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
+    }
+
+    /// The same file for a caller that has less time.
+    #[must_use]
+    pub fn within(&self, _: Duration) -> Self {
+        self.clone()
     }
 
     /// The path as given.

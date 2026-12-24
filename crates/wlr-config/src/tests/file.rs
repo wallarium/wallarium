@@ -106,6 +106,16 @@ impl Home {
             .update_in_steps("", &[fps(value)], &self.waker, at)
     }
 
+    /// The text once nobody is in the way.
+    fn read_at_last(&self) -> Vec<u8> {
+        loop {
+            match self.file.read(&self.waker) {
+                Err(ReadError::Busy(_)) => {}
+                read => return read.unwrap(),
+            }
+        }
+    }
+
     /// Our temporary files that are still there.
     fn left_over(&self) -> Vec<OsString> {
         fs::read_dir(self.path().canonicalize().unwrap().parent().unwrap())
@@ -265,6 +275,34 @@ fn a_wait_for_an_editor_can_be_ended_and_loses_nothing() {
     assert_eq!(home.left_over(), [""; 0]);
 }
 
+/// An editor has opened the file for writing and changed nothing yet: only the
+/// lease tells, and only after the swap.
+#[test]
+fn a_file_opened_for_writing_right_before_the_swap_goes_back() {
+    let home = Home::with(TEXT);
+    let mut editor = None;
+    let mut returned = false;
+    let text = home.update_with(99, &mut |at| {
+        returned |= at == Step::PutBack;
+        if at == Step::Swap && editor.is_none() {
+            let path = home.path();
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            editor = Some(thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                file.write_all("# позже\n".as_bytes()).unwrap();
+            }));
+        }
+    });
+    editor.unwrap().join().unwrap();
+    assert!(returned);
+    let text = text.unwrap();
+    assert!(
+        text.contains("# позже") && text.contains("fps = 99"),
+        "{text}"
+    );
+    assert_eq!(home.text(), text);
+}
+
 /// The service has to stop even while the window waits for an editor.
 #[test]
 fn a_program_that_waits_for_an_editor_does_not_hold_the_other() {
@@ -297,6 +335,148 @@ fn a_program_that_waits_for_an_editor_does_not_hold_the_other() {
         drop(held);
         assert!(window.join().unwrap().unwrap().contains("fps = 99"));
     });
+}
+
+/// Somebody saves at every attempt: the program gives up when told to.
+#[test]
+fn a_person_who_never_stops_saving_does_not_hold_the_program() {
+    let home = Home::with(TEXT);
+    let mut attempts = 0;
+    let ended = home.update_with(99, &mut |at| {
+        if at == Step::Swap {
+            attempts += 1;
+            let saved = format!("{TEXT}# {attempts}\n");
+            save(home.path(), Way::Rename, &saved);
+            if attempts == 5 {
+                home.waker.wake();
+            }
+        }
+    });
+    assert!(matches!(
+        ended,
+        Err(UpdateError::Read(ReadError::Interrupted))
+    ));
+    assert_eq!(attempts, 5);
+    assert_eq!(home.text(), format!("{TEXT}# 5\n"));
+}
+
+/// Every wait has an end and says who was in the way.
+#[test]
+fn a_busy_file_is_answered_in_time() {
+    let home = Home::with(TEXT);
+    let hurried = home.file.within(Duration::from_millis(60));
+    let busy = |result: Result<Vec<u8>, ReadError>, by| {
+        assert!(
+            matches!(&result, Err(ReadError::Busy(who)) if *who == by),
+            "{result:?}"
+        );
+    };
+    let change = [fps(5)];
+    let update = |file: &SettingsFile| {
+        let updated = file.update("", &change, &home.waker);
+        updated
+            .map(String::into_bytes)
+            .map_err(|error| match error {
+                UpdateError::Read(error) => error,
+                other => panic!("{other:?}"),
+            })
+    };
+
+    let editor = fs::OpenOptions::new()
+        .append(true)
+        .open(home.path())
+        .unwrap();
+    busy(hurried.read(&home.waker), Busy::Written);
+    busy(update(&hurried), Busy::Written);
+    drop(editor);
+
+    let turn = File::open(home.path().parent().unwrap()).unwrap();
+    rustix::fs::flock(&turn, FlockOperation::LockExclusive).unwrap();
+    busy(hurried.read(&home.waker), Busy::Turn);
+    busy(update(&hurried), Busy::Turn);
+    drop(turn);
+
+    let mut saves = 0;
+    let ended = hurried.update_in_steps("", &change, &home.waker, &mut |at| {
+        if at == Step::Swap {
+            saves += 1;
+            save(home.path(), Way::Rename, &format!("{TEXT}# {saves}\n"));
+        }
+    });
+    assert!(matches!(
+        ended,
+        Err(UpdateError::Read(ReadError::Busy(Busy::Saved)))
+    ));
+    assert_eq!(
+        home.text(),
+        format!("{TEXT}# {saves}\n"),
+        "the last save stays"
+    );
+    assert!(update(&hurried).is_ok());
+}
+
+/// The other program is stopped in the middle of its turn.
+#[test]
+fn a_program_stopped_in_its_turn_does_not_hold_the_other() {
+    let home = Home::with(TEXT);
+    let turn = File::open(home.path().parent().unwrap()).unwrap();
+    rustix::fs::flock(&turn, FlockOperation::LockExclusive).unwrap();
+    home.waker.wake();
+    let read = home.file.read(&home.waker);
+    assert!(matches!(read, Err(ReadError::Interrupted)), "{read:?}");
+    home.waker.wake();
+    let ended = home.update(5);
+    assert!(matches!(
+        ended,
+        Err(UpdateError::Read(ReadError::Interrupted))
+    ));
+    drop(turn);
+    assert!(home.update(5).unwrap().contains("fps = 5"));
+}
+
+/// The person saves right before the swap, right before the first return and,
+/// into the file that is in place by then, before the second.
+#[test]
+fn the_third_of_three_quick_saves_stays() {
+    let home = Home::with(TEXT);
+    let mut saves = 0;
+    let text = home.update_with(99, &mut |at| {
+        let way = match (at, saves) {
+            (Step::Swap | Step::PutBack, 0 | 1) => Way::Rename,
+            (Step::PutBack, 2) => Way::InPlace,
+            _ => return,
+        };
+        saves += 1;
+        save(home.path(), way, &format!("{TEXT}# save {saves}\n"));
+    });
+    assert_eq!(saves, 3);
+    let text = text.unwrap();
+    assert!(
+        text.contains("# save 3\n") && text.contains("fps = 99"),
+        "{text}"
+    );
+    assert_eq!(home.left_over(), [""; 0]);
+}
+
+/// The program died with the person's file displaced, and their editor has only
+/// begun to write into it.
+#[test]
+fn a_displaced_file_somebody_writes_into_is_not_cleaned_away() {
+    let home = Home::with(TEXT);
+    let ours = TEXT.replace("60", "99");
+    fs::write(home.path(), &ours).unwrap();
+    let marks = (mark(ours.as_bytes()), mark(TEXT.as_bytes()));
+    let left = format!(".config.toml.{:016x}-{:016x}.wallarium", marks.0, marks.1);
+    let left = home.path().with_file_name(left);
+    let mut editor = File::create(&left).unwrap();
+    assert_eq!(home.update(99).unwrap(), ours);
+    assert!(left.exists(), "it is still being written");
+    editor
+        .write_all(format!("{TEXT}# mine\n").as_bytes())
+        .unwrap();
+    drop(editor);
+    assert!(home.update(5).unwrap().contains("# mine\n"));
+    assert_eq!(home.left_over(), [""; 0]);
 }
 
 /// The program dies at each moment, also right after the person has saved.
@@ -529,7 +709,11 @@ fn nothing_of_the_person_is_lost_in_a_race() {
                 let mut round = 0;
                 while !stop.load(Ordering::Relaxed) {
                     round = round % 200 + 1;
-                    last = home.file.update(&last, &[change(round)], &waker).unwrap();
+                    last = match home.file.update(&last, &[change(round)], &waker) {
+                        // Two programs that never rest: not this one's turn yet.
+                        Err(UpdateError::Read(ReadError::Busy(_))) => continue,
+                        updated => updated.unwrap(),
+                    };
                     assert!(last.ends_with("# конец\n"), "{last}");
                 }
                 round
@@ -551,7 +735,7 @@ fn nothing_of_the_person_is_lost_in_a_race() {
                 while !stop.load(Ordering::Relaxed) {
                     match home.file.read(&waker) {
                         // Moved aside by the editor at this moment.
-                        Err(ReadError::Missing) => {}
+                        Err(ReadError::Missing | ReadError::Busy(_)) => {}
                         read => {
                             let text = String::from_utf8(read.unwrap()).unwrap();
                             assert!(text.ends_with("# конец\n"), "a part: {text}");
@@ -575,7 +759,7 @@ fn nothing_of_the_person_is_lost_in_a_race() {
             let way = *dice.pick(&WAYS);
             save(home.path(), way, &buffer);
             // Nobody else saves, so each save is there from now on.
-            let text = home.file.read(&home.waker).unwrap();
+            let text = home.read_at_last();
             let text = String::from_utf8(text).unwrap();
             assert!(
                 text.contains(&format!("# человек {round}\n")),
@@ -617,7 +801,7 @@ fn a_reader_does_not_miss_the_moment_of_the_close() {
             }
         });
         for _ in 0..1_000 {
-            assert_eq!(home.file.read(&home.waker).unwrap(), TEXT.as_bytes());
+            assert_eq!(home.read_at_last(), TEXT.as_bytes());
         }
         stop.store(true, Ordering::Relaxed);
     });
@@ -627,7 +811,7 @@ fn a_reader_does_not_miss_the_moment_of_the_close() {
 #[test]
 fn a_lease_is_over_when_the_reading_is() {
     let home = Home::with(TEXT);
-    home.file.read(&home.waker).unwrap();
+    home.read_at_last();
     fs::OpenOptions::new()
         .write(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())

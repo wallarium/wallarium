@@ -153,6 +153,10 @@ fn unreadable(error: &ReadError, say: Say) -> Cow<'static, str> {
             "every user of this computer may change the file; forbid it: chmod o-w",
             "файл может изменить любой пользователь компьютера; запретите это: chmod o-w",
         ),
+        ReadError::Busy(_) => say.pick(
+            "another program keeps writing the file; try again in a moment",
+            "в файл всё время пишет другая программа; попробуйте чуть позже",
+        ),
         ReadError::Interrupted | ReadError::Io(_) => {
             return match say.0 {
                 Language::English => format!("cannot be read: {error}"),

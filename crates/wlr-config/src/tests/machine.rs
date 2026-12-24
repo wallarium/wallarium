@@ -10,8 +10,8 @@ use wlr_control::protocol::{
 
 use super::{Dice, LARGE, SMALL, Shelf, accepted, monitor, wallpaper};
 use crate::{
-    Absent, Expected, Machine, Monitor, Planned, ProblemKind, Refusal, RefusalKind, RemarkKind,
-    Resolved, SectionKind, Wanted, edit, read_change, resolve,
+    Absent, Choice, Expected, Machine, Monitor, Planned, ProblemKind, Refusal, RefusalKind,
+    RemarkKind, Resolved, SectionKind, Wanted, edit, read_change, resolve,
 };
 
 const DELL: &str = "DELL U2720Q";
@@ -261,9 +261,24 @@ fn a_section_is_found_by_any_name_of_the_wallpaper() {
     let request = json!({"wallpapers": [{"wallpaper": "aurora", "set": {"volume": 9}}]});
     assert_eq!(desk.after(by_path, request), by_path.replace('7', "9"));
 
-    // Of two sections the one spelled like the monitor's wallpaper acts.
-    let resolved = desk.resolve(&format!("{by_path}[wallpaper.aurora]\nvolume = 8\n"));
-    assert_eq!(resolved.sound[Path::new("/shelf/aurora")].volume, Some(8));
+    // Of two sections the same one acts, whatever a monitor or a request calls
+    // the wallpaper.
+    let both = format!("{by_path}[wallpaper.aurora]\nvolume = 8\n");
+    let renamed = both.replacen("\"aurora\"", "\"~/Wallpapers/aurora\"", 1);
+    assert_ne!(both, renamed);
+    for text in [&both, &renamed] {
+        let resolved = desk.resolve(text);
+        assert_eq!(resolved.sound[Path::new("/shelf/aurora")].volume, Some(8));
+        for name in ["aurora", "~/Wallpapers/aurora"] {
+            let request = json!({"wallpapers": [
+                {"wallpaper": name, "outputs": ["DP-2"], "properties": {"city": "C"}},
+            ]});
+            let after = desk.resolve(&desk.after(text, request));
+            let city = PropertyValue::Text("C".to_owned());
+            assert_eq!(shown(&after, "DP-2").properties.get("city"), Some(&city));
+        }
+    }
+    let resolved = desk.resolve(&both);
     let acting = RemarkKind::SameWallpaper {
         section: "wallpaper.aurora".to_owned(),
     };
@@ -271,6 +286,12 @@ fn a_section_is_found_by_any_name_of_the_wallpaper() {
         remarks(&resolved),
         [("wallpaper.\"~/Wallpapers/aurora\"", &acting)]
     );
+    // Both can be found in the file.
+    let line = |name| crate::place_of(&both, name).map(|place| place.line);
+    assert_eq!(line(&resolved.remarks[0].key), Some(3));
+    assert_eq!(line("wallpaper.aurora"), Some(5));
+    assert_eq!(line("wallpaper.aurora.volume"), Some(6));
+    assert_eq!(line("wallpaper.nobody"), None);
 }
 
 #[test]
@@ -494,6 +515,41 @@ fn every_key_of_the_file_can_be_requested() {
         }
         assert_eq!(desk.after(&text, request(&keys)), "", "{text}");
     }
+}
+
+/// A choice for all monitors whose pictures come one after another. Written in
+/// parts it would stay on this machine: what moves to the next one is `any`.
+#[test]
+fn a_choice_shown_piece_by_piece_ends_as_one() {
+    let desk = Desk::new();
+    let old = "[monitor.any]\nwallpaper = \"aurora\"\n";
+    let outputs = ["DP-1", "DP-2", "eDP-1"];
+    let request = json!({"monitors": [
+        {"outputs": outputs, "set": {"wallpaper": 3412342109_u64}},
+    ]});
+    let wanted = desk.change(old, request).expect("accepted");
+    let whole = &wanted.choices[0];
+    let write = |text: &str, choice: &Choice| {
+        let changes = choice.placed(&accepted(text), &desk.machine());
+        edit(text, &changes).expect("a valid text")
+    };
+    let mut text = old.to_owned();
+    for shown in outputs {
+        text = write(&text, &whole.only(|one| one == shown).expect("a monitor"));
+    }
+    assert!(text.contains("aurora"), "in parts, any stays old:\n{text}");
+    text = write(&text, whole);
+    let once = write(old, whole);
+    assert_eq!(accepted(&text), accepted(&once), "{text}");
+
+    let mut laptop = Desk::new();
+    laptop.monitors = vec![monitor("eDP-2", "another")];
+    laptop.connected = laptop.monitors.clone();
+    let there = laptop.resolve(&text);
+    assert_eq!(
+        shown(&there, "eDP-2").project,
+        Path::new("/shelf/3412342109")
+    );
 }
 
 /// Shown over the file and written into it are one thing; the parts of a

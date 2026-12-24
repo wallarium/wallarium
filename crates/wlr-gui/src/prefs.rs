@@ -168,6 +168,35 @@ impl Prefs {
     }
 }
 
+/// What the settings file says, and what it will say once everything sent is
+/// written. The next change is told apart from the latter: two quick clicks
+/// come before the first one is in the file.
+#[derive(Debug, Clone, Default)]
+pub struct Ledger {
+    seen: Prefs,
+    sent: Prefs,
+}
+
+impl Ledger {
+    /// The file says `prefs`, with everything sent in it.
+    pub fn seen(&mut self, prefs: Prefs) {
+        self.sent = prefs.clone();
+        self.seen = prefs;
+    }
+
+    /// What to send for the file to say `now`.
+    pub fn send(&mut self, now: &Prefs, home: Option<&Path>) -> Vec<Change> {
+        let changes = now.changes_since(&self.sent, home);
+        self.sent = now.clone();
+        changes
+    }
+
+    /// Nothing of what was sent is in the file: the next change says it again.
+    pub fn refused(&mut self) {
+        self.sent = self.seen.clone();
+    }
+}
+
 fn from_file(path: &UserPath, home: Option<&Path>) -> Option<PathBuf> {
     match path.as_str().strip_prefix("~/") {
         Some(rest) => Some(home?.join(rest)),
@@ -230,6 +259,32 @@ mod tests {
             wlr_config::edit(&text, &back).unwrap().trim_end(),
             mine.trim_end()
         );
+    }
+
+    #[test]
+    fn the_last_of_two_quick_clicks_stays() {
+        let mut ledger = Ledger::default();
+        ledger.seen(of("[window]\ntheme = \"dark\"\n"));
+        let click = |ledger: &mut Ledger, theme| {
+            let now = Prefs {
+                theme,
+                ..Prefs::default()
+            };
+            ledger.send(&now, None)
+        };
+        let theme = |theme| vec![Change::Window(WindowSetting::Theme(theme))];
+        assert_eq!(
+            click(&mut ledger, ThemeChoice::Light),
+            theme(Some(Theme::Light))
+        );
+        // Before the first is written.
+        assert_eq!(
+            click(&mut ledger, ThemeChoice::Dark),
+            theme(Some(Theme::Dark))
+        );
+        assert_eq!(click(&mut ledger, ThemeChoice::Dark), []);
+        ledger.refused();
+        assert_eq!(click(&mut ledger, ThemeChoice::System), theme(None));
     }
 
     #[test]

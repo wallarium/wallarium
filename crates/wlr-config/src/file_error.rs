@@ -26,12 +26,30 @@ pub enum ReadError {
     /// Every user of the machine may write into it.
     #[error("every user may write into the file")]
     WritableByAll,
-    /// The wait for an editor was ended by the [`Waker`].
-    #[error("interrupted while an editor writes the file")]
+    /// Others kept it busy for as long as the caller waits. Nothing is wrong
+    /// with the file: ask again.
+    #[error("{0}")]
+    Busy(Busy),
+    /// The wait for others was ended by the [`Waker`](wlr_control::socket_watch::Waker).
+    #[error("interrupted while the file was busy")]
     Interrupted,
     /// Everything else.
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+/// Who keeps the settings file busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Busy {
+    /// A program has it open for writing.
+    #[error("another program is writing into the file")]
+    Written,
+    /// The other program of ours is at it.
+    #[error("the other program of Wallarium is writing the file")]
+    Turn,
+    /// Somebody saves it again and again.
+    #[error("the file is saved again and again")]
+    Saved,
 }
 
 /// Why nothing was written, or not what was asked for.

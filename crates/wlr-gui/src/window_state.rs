@@ -27,6 +27,10 @@ pub struct WindowState {
     pub hide_unsupported: bool,
     /// The first-run wizard was finished or skipped.
     pub setup_done: bool,
+    /// The last change of the settings could not be written when the window
+    /// closed; the next one says so.
+    #[serde(default)]
+    pub settings_lost: bool,
 }
 
 impl Default for WindowState {
@@ -37,6 +41,7 @@ impl Default for WindowState {
             rating: SavedRating::All,
             hide_unsupported: false,
             setup_done: false,
+            settings_lost: false,
         }
     }
 }

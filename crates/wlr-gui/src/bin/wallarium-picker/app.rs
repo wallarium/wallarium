@@ -40,14 +40,14 @@ use wlr_gui::{
     model::{self, OutputView},
     multi_edit::{Action, ForgetConfirm},
     onboarding,
-    prefs::Prefs,
+    prefs::{Ledger, Prefs},
     problem,
     prop_reset::{self, Reset},
     properties::{self, Property, PropertyKind},
     rejected,
     save_errors::{SaveErrors, UserFile},
     settings_keeper::{self, Keeper, News, Seen, Trouble},
-    toasts,
+    toasts, tr,
     window_state::{self, WindowState},
 };
 use wlr_host_env::steam::{Source, SourceKind, SteamLibraries};
@@ -877,8 +877,8 @@ pub struct App {
     query_timer: Timer,
     toast_timers: Vec<(i32, Timer)>,
     prefs: Prefs,
-    /// What the file said last; `prefs` differ from it until they are written.
-    settings_seen: Prefs,
+    /// What of them is in the settings file.
+    ledger: Ledger,
     settings_path: Option<PathBuf>,
     settings_trouble: Option<Trouble>,
     /// Writes and watches the settings file.
@@ -1002,6 +1002,8 @@ impl App {
             .and_then(|seen| seen.settings.as_ref())
             .map(|settings| Prefs::of(settings, home.as_deref()))
             .unwrap_or_default();
+        let mut ledger = Ledger::default();
+        ledger.seen(prefs.clone());
         let state_path = window_state::file();
         let mut state = state_path
             .as_deref()
@@ -1075,7 +1077,7 @@ impl App {
             hover_timer: Timer::default(),
             query_timer: Timer::default(),
             toast_timers: Vec::new(),
-            settings_seen: prefs.clone(),
+            ledger,
             prefs,
             settings_path,
             settings_trouble: seen.and_then(|seen| seen.trouble),
@@ -1187,6 +1189,7 @@ impl App {
         a11y_ui::wire(window);
         app.borrow().apply_appearance();
         app.borrow_mut().keep_settings();
+        app.borrow_mut().say_lost_settings();
         knobs_ui::wire(window);
         App::start_scan(&app.borrow());
         Ok(())
@@ -3800,6 +3803,17 @@ impl App {
         self.show_settings_trouble();
     }
 
+    /// The window was closed while another program kept the file busy.
+    fn say_lost_settings(&mut self) {
+        if std::mem::take(&mut self.state.settings_lost) {
+            self.save_state();
+            let text = tr!(
+                "The last change of the settings was not written: the file was busy. Make it again."
+            );
+            self.toast(2, 0, text, "");
+        }
+    }
+
     /// The person saved the file, or our own change is in it.
     fn on_settings(&mut self, news: News) {
         match news {
@@ -3808,12 +3822,21 @@ impl App {
                 self.show_settings_trouble();
                 if let Some(settings) = &seen.settings {
                     let prefs = Prefs::of(settings, self.home.as_deref());
-                    self.settings_seen = prefs.clone();
+                    self.ledger.seen(prefs.clone());
                     self.take_prefs(prefs);
                 }
             }
             News::Seen { .. } => {}
+            News::Waiting(reason) => self.toast(
+                2,
+                0,
+                tr!("The settings are not written yet. The window keeps trying."),
+                &reason,
+            ),
             News::Saved(result) => {
+                if result.is_err() {
+                    self.ledger.refused();
+                }
                 let path = self.settings_path.clone().unwrap_or_default();
                 let result =
                     result.map_err(|error| std::io::Error::other(settings_keeper::refusal(&error)));
@@ -3871,9 +3894,8 @@ impl App {
 
     /// Writes what was changed here into the settings file.
     fn save_prefs(&mut self) {
-        let home = self.home.as_deref();
-        let changes = self.prefs.changes_since(&self.settings_seen, home);
         if let Some(keeper) = &self.keeper {
+            let changes = self.ledger.send(&self.prefs, self.home.as_deref());
             self.settings_calls = keeper.change(changes);
         }
     }
@@ -4367,8 +4389,12 @@ impl App {
     /// Saves caches before the window closes.
     pub fn shutdown(&mut self) {
         drop(self.frame_stats.take());
-        // Writes the last change.
-        self.keeper = None;
+        // Writes the last change, or remembers to say that it is lost.
+        if let Some(Err(error)) = self.keeper.take().map(Keeper::close) {
+            eprintln!("wallarium-picker: the last change is lost: {error}");
+            self.state.settings_lost = true;
+            self.save_state();
+        }
         if self.verdicts_dirty > 0 {
             self.save_verdicts();
         }

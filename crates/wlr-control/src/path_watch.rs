@@ -123,6 +123,8 @@ pub struct PathWatch {
 /// Where a path leads.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Found {
+    /// The name the path ends in, links followed as far as they lead.
+    name: Option<OsString>,
     /// The symbolic links on the way.
     links: Vec<Entry>,
     /// The file at the end; `None`: something is missing.
@@ -189,9 +191,17 @@ impl PathWatch {
         let mut look_again = self.watch.is_none();
         loop {
             if look_again {
+                // The change time does not tell apart two saves within one tick
+                // of the kernel's clock; the event itself does.
+                let saved = self.sight == Sight::Contents
+                    && self
+                        .watch
+                        .as_ref()
+                        .zip(self.seen.name.as_deref())
+                        .is_some_and(|(watch, name)| watch.drain_about(name));
                 let (watch, found) = look(&self.path, self.sight);
                 self.watch = watch;
-                if found != self.seen {
+                if saved || found != self.seen {
                     self.seen = found;
                     return Waited::Changed;
                 }
@@ -293,6 +303,7 @@ fn follow(path: &Path, watch: Option<(&DirectoryWatch, Sight)>) -> io::Result<Fo
     while let Some(name) = rest.pop_front() {
         let at = directory.join(&name);
         let last = rest.is_empty();
+        found.name = last.then(|| name.clone());
         let mut info = std::fs::symlink_metadata(&at);
         if last || !info.as_ref().is_ok_and(Metadata::is_dir) {
             match watch {

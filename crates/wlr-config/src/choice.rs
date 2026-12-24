@@ -50,6 +50,10 @@ impl Choice {
     }
 
     /// The part for those of its monitors that `keep` names; `None`: none.
+    ///
+    /// Parts written one after another act like the whole, but on these monitors
+    /// only: each goes into a section of its own and `any` stays old. When the
+    /// last monitor is ready, write the whole choice.
     pub fn only(&self, keep: impl Fn(&str) -> bool) -> Option<Self> {
         let mut outputs = self.outputs.clone();
         outputs.retain(|output| keep(output.as_str()));

@@ -2135,3 +2135,39 @@ msgstr "Файл настроек доступен только для чтен�
 
 msgid "There is a mistake in line {} of the settings file."
 msgstr "Ошибка в строке {} файла настроек."
+
+msgid "There is no such file."
+msgstr "Такого файла нет."
+
+msgid "A link on the way leads nowhere."
+msgstr "Ссылка на пути к нему никуда не ведёт."
+
+msgid "It is not a file."
+msgstr "Это не файл."
+
+msgid "It is larger than 1 MiB."
+msgstr "Он больше 1 МиБ."
+
+msgid "It belongs to another user."
+msgstr "Он принадлежит другому пользователю."
+
+msgid "Every user of this computer can change it. Take that permission away."
+msgstr "Его может изменить любой пользователь компьютера. Снимите это право."
+
+msgid "Another program is writing into it."
+msgstr "В него пишет другая программа."
+
+msgid "The settings file cannot be read: {}"
+msgstr "Файл настроек не читается: {}"
+
+msgid "The settings file cannot be written: {}"
+msgstr "Файл настроек не записывается: {}"
+
+msgid "Another program saves it again and again."
+msgstr "Другая программа сохраняет его снова и снова."
+
+msgid "The settings are not written yet. The window keeps trying."
+msgstr "Настройки ещё не записаны. Окно продолжает пробовать."
+
+msgid "The last change of the settings was not written: the file was busy. Make it again."
+msgstr "Последняя правка настроек не записалась: файл был занят. Сделайте её ещё раз."
