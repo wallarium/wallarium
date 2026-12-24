@@ -11,11 +11,11 @@
 
 # SHA-256 of the release archive. Filled by tools/package.py aur-bin-update from the archive's
 # .sha256 file when a release is cut; makepkg refuses an empty value.
-_archive_sha256='61ff6e2c787172530fc718620a797eab5aa1b58cd4356b9b5ece84de31fa3442'
+_archive_sha256='31d97883213d4e5df272b6060ff3b9585958de4db0e74330c9132a72c29ff292'
 
 pkgname=wallarium-bin
 _name=wallarium
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Live wallpaper engine for Wayland (Wallpaper Engine scenes, video and web wallpapers), prebuilt'
 arch=('x86_64')
