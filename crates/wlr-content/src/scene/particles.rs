@@ -760,9 +760,10 @@ fn refraction_normal(
     Ok(crate::ParticleNormalMap { texture, encoding })
 }
 
-/// Audio response of an emitter or operator (decision `particles/sound-emitter-pulse-law`). Mode 0 (the combo default) leaves the
-/// other fields inert. Absent fields take the defaults the engine documents for an
-/// emitter (bands 0..1, bounds 0.8..1); the exponent is 1.
+/// Audio response of an emitter or operator (decision `particles/sound-emitter-loudest-band`).
+/// Mode 0 (the combo default) leaves the other fields inert. Absent bands and bounds
+/// take the defaults the engine documents for an emitter (0..1 and 0.8..1), an absent
+/// exponent the measured one.
 fn audio_response(
     component: &Value,
     props: &Value,
@@ -795,7 +796,7 @@ fn audio_response(
             props,
             asset,
         )?,
-        exponent: number(component.get("audioprocessingexponent"), 1., props, asset)?,
+        exponent: number(component.get("audioprocessingexponent"), 2., props, asset)?,
     };
     if !audio.is_valid() {
         return Err(invalid(

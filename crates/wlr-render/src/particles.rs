@@ -1107,7 +1107,7 @@ impl ParticleRenderer {
     }
 
     /// Samples every audio-driven emitter's response for the next prepared
-    /// frame; the rate stays constant over that frame's interval (decision `particles/sound-emitter-pulse-law`).
+    /// frame; the rate stays constant over that frame's interval (decision `particles/sound-emitter-loudest-band`).
     pub(crate) fn set_audio_spectrum(&mut self, bands16: &[[f32; 16]; 2]) {
         for draw in &mut self.systems {
             draw.state.simulation.set_audio_spectrum(bands16);

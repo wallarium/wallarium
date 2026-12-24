@@ -34,7 +34,7 @@ enum Emission {
     Burst(u32),
     /// At every tick `k / rate`.
     Ticks,
-    /// At `rate` scaled by the sound of the frame (decision `particles/sound-emitter-pulse-law`).
+    /// At `rate` scaled by the sound of the frame (decision `particles/sound-emitter-loudest-band`).
     Sound,
 }
 

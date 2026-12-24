@@ -1630,6 +1630,67 @@ fn vortex_loads_with_defaults_audio_and_its_control_point() {
     }
 }
 
+/// Part of the force without audio processing that `vortex` and `turbulence` kept at bounds 0-2
+/// under a steady tone of 60 Hz (band 0), of 140 Hz (band 1) and of 60 Hz in the left
+/// channel alone, measured on Wallpaper Engine 2.7.3 (decision
+/// `particles/sound-emitter-loudest-band`).
+#[test]
+fn the_forces_answer_two_tones_as_measured_on_wallpaper_engine() {
+    let measured = [
+        ("vortex", json!({}), [0.233, 0.250, 0.022]),
+        (
+            "vortex",
+            json!({"audioprocessingexponent": 1}),
+            [0.484, 0.499, 0.149],
+        ),
+        (
+            "vortex",
+            json!({"audioprocessingexponent": 2}),
+            [0.233, 0.248, 0.021],
+        ),
+        (
+            "vortex",
+            json!({"audioprocessingfrequencyend": 0}),
+            [0.233, 0.001, 0.023],
+        ),
+        ("turbulence", json!({}), [0.251, 0.277, 0.021]),
+        (
+            "turbulence",
+            json!({"audioprocessingexponent": 1}),
+            [0.493, 0.520, 0.148],
+        ),
+    ];
+    for (name, fields, shares) in measured {
+        let fixture = fixture::Fixture::new();
+        let mut node = fixture::node();
+        let mut operator =
+            json!({"name": name, "audioprocessingmode": 3, "audioprocessingbounds": "0 2"});
+        for (key, value) in fields.as_object().unwrap() {
+            operator[key] = value.clone();
+        }
+        node["operator"] = json!([{"name": "movement", "drag": 1}, operator]);
+        fixture.node("root", &node);
+        let system = &crate::load_scene(&fixture.0, None).unwrap().particles[0];
+        let audio = match name {
+            "vortex" => system.control_points.vortices[0].audio,
+            _ => system.turbulence.unwrap().audio,
+        };
+        let sounds = [(0, [1., 1.]), (1, [1., 1.]), (0, [1., 0.])];
+        for ((band, channels), share) in sounds.into_iter().zip(shares) {
+            let spectrum = channels.map(|level| {
+                let mut channel = [0.; 16];
+                channel[band] = level;
+                channel
+            });
+            let ours: f32 = audio.unwrap().response(&spectrum);
+            assert!(
+                (ours - share).abs() < 0.03,
+                "{name} {fields} band {band} of {channels:?}: {ours}, not {share}"
+            );
+        }
+    }
+}
+
 /// `dust_motes_0` of the engine has no `rate`, its spheres no `distancemax`.
 #[test]
 fn an_emitter_without_rate_and_distance_uses_the_engine_defaults() {
@@ -1659,7 +1720,7 @@ fn an_emitter_without_rate_and_distance_uses_the_engine_defaults() {
 }
 
 #[test]
-fn an_emitter_that_only_names_its_audio_mode_uses_the_documented_response() {
+fn an_emitter_that_only_names_its_audio_mode_listens_as_the_engine_does() {
     let fixture = fixture::Fixture::new();
     let mut node = fixture::node();
     node["emitter"] = json!([{"name": "sphererandom", "rate": 5, "audioprocessingmode": 3}]);
@@ -1667,5 +1728,47 @@ fn an_emitter_that_only_names_its_audio_mode_uses_the_documented_response() {
     let scene = crate::load_scene(&fixture.0, None).unwrap();
     let audio = scene.particles[0].audio_emission.unwrap();
     assert_eq!((audio.bands, audio.bounds), ([0, 1], [0.8, 1.]));
-    assert_eq!(audio.exponent, 1.);
+    assert_eq!(audio.exponent, 2.);
+}
+
+/// Births a second at `rate` 40 and bounds 0-2 under a steady tone of 60 Hz (band
+/// 0) and of 140 Hz (band 1), counted on Wallpaper Engine 2.7.3 (decision
+/// `particles/sound-emitter-loudest-band`).
+#[test]
+fn an_emitter_answers_two_tones_as_measured_on_wallpaper_engine() {
+    let measured = [
+        (json!({}), [9.3, 10.]),
+        (json!({"audioprocessingfrequencyend": 0}), [9.3, 0.]),
+        (json!({"audioprocessingfrequencyend": 1}), [9.3, 10.]),
+        (json!({"audioprocessingfrequencyend": 2}), [9.3, 10.]),
+        (
+            json!({"audioprocessingfrequencystart": 1, "audioprocessingfrequencyend": 1}),
+            [0., 9.9],
+        ),
+        (
+            json!({"audioprocessingfrequencystart": 1, "audioprocessingfrequencyend": 2}),
+            [0.1, 9.8],
+        ),
+        (json!({"audioprocessingexponent": 1}), [19.4, 20.]),
+        (json!({"audioprocessingexponent": 2}), [9.3, 10.]),
+    ];
+    for (fields, births) in measured {
+        let fixture = fixture::Fixture::new();
+        let mut node = fixture::node();
+        let mut emitter = json!({"name": "sphererandom", "rate": 40,
+            "audioprocessingmode": 3, "audioprocessingbounds": "0 2"});
+        for (key, value) in fields.as_object().unwrap() {
+            emitter[key] = value.clone();
+        }
+        node["emitter"] = json!([emitter]);
+        fixture.node("root", &node);
+        let system = &crate::load_scene(&fixture.0, None).unwrap().particles[0];
+        for (band, births) in births.into_iter().enumerate() {
+            let mut channel = [0.; 16];
+            channel[band] = 1.;
+            let response = system.audio_emission.unwrap().response(&[channel; 2]);
+            let ours = system.rate * response;
+            assert!((ours - births).abs() < 0.8, "{fields} band {band}: {ours}");
+        }
+    }
 }
