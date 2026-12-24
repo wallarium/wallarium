@@ -14,14 +14,16 @@ use super::ir_remap::Remap;
 
 const MAX_ITERATIONS: u64 = 50;
 const MAX_STATEMENTS: u64 = 4096;
-const MAX_TEXTURE_OPERATIONS: u64 = 512;
+/// Texture reads of one invocation. The heaviest stock effect, `shine`, gathers
+/// 50 samples in each of five directions.
+const MAX_TEXTURE_READS: u64 = 256;
 const MAX_OPERATIONS: u64 = 50_000;
 const MAX_EXPANDED_CODE_ESTIMATE: u64 = 8 * 1024 * 1024;
 /// Runtime iteration cap of a guarded dynamic loop. Engine spectrum loops need
 /// at most 64 iterations; larger authored counts are cut at this bound.
 const MAX_GUARDED_ITERATIONS: u64 = 256;
 /// Cap of a guarded loop that reads textures (parallax occlusion steps: 24..64).
-/// With the 512 worst-case texture budget it admits one sample per iteration.
+/// Its body may read a texture once per iteration.
 const MAX_GUARDED_TEXTURE_ITERATIONS: u64 = 128;
 fn err(reason: &str) -> String {
     format!("bounded canonical loop: {reason}")
@@ -35,65 +37,57 @@ struct Cost {
 }
 impl Cost {
     fn add(self, other: Self) -> Result<Self, String> {
-        let result = Self {
-            statements: self
-                .statements
-                .checked_add(other.statements)
-                .ok_or_else(|| err("statement overflow"))?,
-            operations: self
-                .operations
-                .checked_add(other.operations)
-                .ok_or_else(|| err("operation overflow"))?,
-            textures: self
-                .textures
-                .checked_add(other.textures)
-                .ok_or_else(|| err("texture-operation overflow"))?,
-        };
-        result.check()?;
-        Ok(result)
+        let sum = |a: u64, b: u64| a.checked_add(b).ok_or_else(|| err("cost overflow"));
+        Ok(Self {
+            statements: sum(self.statements, other.statements)?,
+            operations: sum(self.operations, other.operations)?,
+            textures: sum(self.textures, other.textures)?,
+        })
     }
     fn times(self, count: u64) -> Result<Self, String> {
-        let result = Self {
-            statements: self
-                .statements
-                .checked_mul(count)
-                .ok_or_else(|| err("statement expansion overflow"))?,
-            operations: self
-                .operations
-                .checked_mul(count)
-                .ok_or_else(|| err("operation expansion overflow"))?,
-            textures: self
-                .textures
-                .checked_mul(count)
-                .ok_or_else(|| err("texture expansion overflow"))?,
-        };
-        result.check()?;
-        Ok(result)
+        let product = |cost: u64| cost.checked_mul(count).ok_or_else(|| err("cost overflow"));
+        Ok(Self {
+            statements: product(self.statements)?,
+            operations: product(self.operations)?,
+            textures: product(self.textures)?,
+        })
     }
-    fn check(self) -> Result<(), String> {
-        if self.statements > MAX_STATEMENTS
-            || self.operations > MAX_OPERATIONS
-            || self.textures > MAX_TEXTURE_OPERATIONS
-        {
-            return Err(err(
-                "pre-expansion budget exceeds4096 statements/50000 operations/512 worst-case texture operations",
-            ));
+}
+
+/// What a cost stands for. Expansion clones a loop once in its function, however
+/// often that function is called; an invocation pays for every call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Measure {
+    /// Code of the expanded module.
+    Size,
+    /// Work of one invocation, with every branch taken.
+    Work,
+}
+impl Measure {
+    fn check(self, cost: Cost) -> Result<Cost, String> {
+        match self {
+            Self::Size => {
+                if cost.statements > MAX_STATEMENTS || cost.operations > MAX_OPERATIONS {
+                    return Err(err(
+                        "expanded code exceeds 4096 statements or 50000 operations",
+                    ));
+                }
+                // Conservative generated-code/owned-statement allowance under the
+                // identifier bound below, in addition to the existing final8MiB WGSL cap.
+                if cost.operations * 512 + cost.statements * 256 > MAX_EXPANDED_CODE_ESTIMATE {
+                    return Err(err("pre-expansion code estimate exceeds8MiB"));
+                }
+            }
+            Self::Work => {
+                if cost.operations > MAX_OPERATIONS {
+                    return Err(err("one invocation exceeds 50000 operations"));
+                }
+                if cost.textures > MAX_TEXTURE_READS {
+                    return Err(err("one invocation exceeds 256 texture reads"));
+                }
+            }
         }
-        // Conservative generated-code/owned-statement allowance under the
-        // identifier bound below, in addition to the existing final8MiB WGSL cap.
-        let bytes = self
-            .operations
-            .checked_mul(512)
-            .and_then(|n| {
-                self.statements
-                    .checked_mul(256)
-                    .and_then(|s| n.checked_add(s))
-            })
-            .ok_or_else(|| err("expanded byte estimate overflow"))?;
-        if bytes > MAX_EXPANDED_CODE_ESTIMATE {
-            return Err(err("pre-expansion code estimate exceeds8MiB"));
-        }
-        Ok(())
+        Ok(cost)
     }
 }
 fn pointer(function: &Function, handle: Handle<E>) -> Option<Handle<LocalVariable>> {
@@ -601,6 +595,7 @@ fn reachable(
 }
 struct Budget<'module> {
     module: &'module Module,
+    measure: Measure,
     cache: BTreeMap<Handle<Function>, Cost>,
     active: BTreeSet<Handle<Function>>,
 }
@@ -628,7 +623,9 @@ impl Budget<'_> {
         }
         let mut cost = Cost::default();
         for statement in block {
-            cost = cost.add(self.statement(function, statement, depth)?)?;
+            cost = self
+                .measure
+                .check(cost.add(self.statement(function, statement, depth)?)?)?;
         }
         Ok(cost)
     }
@@ -648,8 +645,7 @@ impl Budget<'_> {
                 let mut result = Cost::default();
                 for handle in range.clone() {
                     let textures = match function.expressions[handle] {
-                        E::ImageSample { .. } => 4,
-                        E::ImageLoad { .. } => 1,
+                        E::ImageSample { .. } | E::ImageLoad { .. } => 1,
                         _ => 0,
                     };
                     result = result.add(Cost {
@@ -660,7 +656,9 @@ impl Budget<'_> {
                 }
                 result
             }
-            S::Call { function, .. } => self.function(*function)?,
+            S::Call { function, .. } if self.measure == Measure::Work => {
+                self.function(*function)?
+            }
             S::Block(inner) => self.block(function, inner, depth + 1)?,
             S::If { accept, reject, .. } => self
                 .block(function, accept, depth + 1)?
@@ -716,10 +714,10 @@ impl Budget<'_> {
                     if iteration
                         .textures
                         .checked_mul(count)
-                        .is_none_or(|work| work > MAX_TEXTURE_OPERATIONS)
+                        .is_none_or(|work| work > MAX_GUARDED_TEXTURE_ITERATIONS)
                     {
                         return Err(err(
-                            "guarded loop runtime texture work exceeds512 worst-case operations",
+                            "guarded loop reads more than one texture per iteration",
                         ));
                     }
                     iteration
@@ -729,7 +727,7 @@ impl Budget<'_> {
             }
             _ => Cost::default(),
         };
-        cost.add(inner)
+        self.measure.check(cost.add(inner)?)
     }
 }
 fn owned_expressions(body: &Block, output: &mut BTreeSet<Handle<E>>) {
@@ -929,19 +927,27 @@ pub(super) fn lower(module: &mut Module) -> Result<bool, String> {
             ||matches!(&ty.inner,naga::TypeInner::Struct { members,.. } if members.iter().any(|member|member.name.as_ref().is_some_and(|name|name.len()>128)))) {
         return Err(err("expanded global/type/member identifier exceeds128 bytes"));
     }
-    let mut budget = Budget {
+    let budget = |measure| Budget {
         module,
+        measure,
         cache: BTreeMap::new(),
         active: BTreeSet::new(),
     };
+    let mut work = budget(Measure::Work);
+    let mut size = budget(Measure::Size);
+    let mut expanded = Cost::default();
+    for handle in &functions {
+        expanded = Measure::Size.check(expanded.add(size.function(*handle)?)?)?;
+    }
     for entry in &module.entry_points {
-        budget
-            .block(&entry.function, &entry.function.body, 0)?
-            .add(Cost {
-                operations: entry.function.expressions.len() as u64,
-                ..Cost::default()
-            })?
-            .check()?;
+        let arena = Cost {
+            operations: entry.function.expressions.len() as u64,
+            ..Cost::default()
+        };
+        let body = work.block(&entry.function, &entry.function.body, 0)?;
+        Measure::Work.check(body.add(arena)?)?;
+        let body = size.block(&entry.function, &entry.function.body, 0)?;
+        expanded = Measure::Size.check(expanded.add(body)?.add(arena)?)?;
     }
     // No statement/block cloning happens until every reachable expansion budget passes.
     // Guard counters are scalar i32; an unused type is discarded by compaction.
@@ -1383,21 +1389,28 @@ mod tests {
     }
 
     #[test]
-    fn call_multiplicity_and_four_fetch_accuracy_cost_are_charged_before_expansion() {
-        let source = "#version 450\nlayout(binding=2) uniform texture2D tex;layout(binding=3) uniform sampler samp;layout(location=0) out vec4 color;\nvec4 gather(){vec4 s=vec4(0);for(int i=0;i<50;++i){s+=texture(sampler2D(tex,samp),vec2(0.5));}return s;}void main(){color=gather()+gather()+gather();}";
-        let mut module = naga::front::glsl::Frontend::default()
-            .parse(
-                &naga::front::glsl::Options::from(naga::ShaderStage::Fragment),
-                source,
-            )
-            .unwrap();
+    fn a_called_loop_is_expanded_once_and_its_reads_count_per_call() {
+        // The shape of the stock `shine` effect: one gathering helper called for
+        // every ray direction, up to 50 samples each.
+        let gather = |calls: usize, samples: usize| {
+            let sum = vec!["gather(vec2(0.1))"; calls].join("+");
+            fragment(&format!(
+                "vec4 gather(vec2 direction){{vec4 s=vec4(0);vec2 uv=vec2(0.5);float drop=float({samples}-1);\
+                 direction=direction*n/drop;for(int i=0;i<{samples};++i){{\
+                 vec4 read=texture(sampler2D(tex,samp),uv);uv-=direction;s+=read*(float(i)/drop);}}return s;}}\
+                 void main(){{color={sum};}}"
+            ))
+        };
+        let mut module = gather(5, 50);
+        assert!(lower(&mut module).unwrap());
         validate(&module);
+        let expanded: usize = module.functions.iter().map(|(_, f)| samples(f).len()).sum();
+        assert_eq!(expanded, 50, "five calls share one expansion");
+
+        let mut module = gather(6, 50);
         let before = format!("{module:?}");
         let error = lower(&mut module).unwrap_err();
-        assert!(
-            error.contains("512 worst-case texture operations"),
-            "{error}"
-        );
+        assert!(error.contains("256 texture reads"), "{error}");
         assert_eq!(format!("{module:?}"), before);
     }
 
