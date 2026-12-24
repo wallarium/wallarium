@@ -25,7 +25,7 @@ pub struct Resolved {
     /// By connector, for every known monitor.
     pub monitors: BTreeMap<String, Planned>,
     /// Sound of the wallpapers above, by the directory it belongs to.
-    pub sound: BTreeMap<PathBuf, WallpaperAudio>,
+    pub sound: BTreeMap<PathBuf, Sound>,
     /// Settings of the service.
     pub manager: ManagerSettings,
     /// Whether the power rules act at all.
@@ -34,13 +34,27 @@ pub struct Resolved {
     pub remarks: Vec<Remark>,
 }
 
+/// Sound of a wallpaper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sound {
+    /// The wallpaper as the file names it.
+    pub wallpaper: WallpaperName,
+    /// How it sounds.
+    pub audio: WallpaperAudio,
+}
+
 /// What a monitor is to show.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Planned {
     /// No wallpaper.
     Nothing,
     /// This one.
-    Show(Box<Assignment>),
+    Show {
+        /// Its name.
+        wallpaper: WallpaperName,
+        /// How to show it.
+        assignment: Box<Assignment>,
+    },
     /// One that cannot be shown here.
     Absent {
         /// Its name.
@@ -125,8 +139,18 @@ pub fn resolve(settings: &Settings, machine: &Machine<'_>) -> Resolved {
 struct Resolver<'a> {
     settings: &'a Settings,
     machine: &'a Machine<'a>,
-    sound: BTreeMap<PathBuf, WallpaperAudio>,
+    sound: BTreeMap<PathBuf, Sound>,
     remarks: Vec<Remark>,
+}
+
+impl Planned {
+    /// The wallpaper the file names, whether it is here or not.
+    pub fn wallpaper(&self) -> Option<&WallpaperName> {
+        match self {
+            Self::Nothing => None,
+            Self::Show { wallpaper, .. } | Self::Absent { wallpaper, .. } => Some(wallpaper),
+        }
+    }
 }
 
 impl<'a> Resolver<'a> {
@@ -144,7 +168,10 @@ impl<'a> Resolver<'a> {
             Ok((project, directory)) => {
                 let assignment =
                     self.assignment(monitor, &effective, &wallpaper, &project, directory);
-                Planned::Show(Box::new(assignment))
+                Planned::Show {
+                    wallpaper,
+                    assignment: Box::new(assignment),
+                }
             }
             Err(why) => Planned::Absent { wallpaper, why },
         }
@@ -214,11 +241,13 @@ impl<'a> Resolver<'a> {
             None => (wallpaper, directory),
         };
         if !self.sound.contains_key(&owner_directory) {
-            let sound = self
+            let audio = self
                 .section(owner)
                 .map(|(_, section)| sound(&section.common))
                 .unwrap_or_default();
-            self.sound.insert(owner_directory, sound);
+            let wallpaper = owner.clone();
+            self.sound
+                .insert(owner_directory, Sound { wallpaper, audio });
         }
         assignment.canonical()
     }

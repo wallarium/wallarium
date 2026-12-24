@@ -22,14 +22,15 @@ use std::{
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use wlr_config::{
-    Change, Machine, Monitor, Planned, ReadError, Resolved, Settings, SettingsFile, Severity,
-    UpdateError, edit, read, read_change, resolve,
+    Absent, Change, Machine, Monitor, Planned, ReadError, Resolved, Settings, SettingsFile,
+    Severity, UpdateError, edit, read, read_change, resolve,
 };
 use wlr_control::{
     path_watch::{PathWatch, Waited, Waker},
     protocol::{
-        ConfigProblem, ConfigState, ConfigStatus, DesktopMode, ErrorBody, ErrorCode, RejectedCode,
-        SettingsChange, TransactionPhase, WithoutEffect,
+        AbsentCode, AbsentWallpaper, ConfigProblem, ConfigState, ConfigStatus, DesktopMode,
+        ErrorBody, ErrorCode, RejectedCode, SettingsChange, Status, TransactionPhase,
+        WithoutEffect,
     },
 };
 use wlr_host_env::steam::{self, SteamLibraries};
@@ -467,6 +468,27 @@ impl Desk {
         }
     }
 
+    /// Puts the names of the file into a `status`, and what of them is not here.
+    pub(super) fn name_wallpapers(&self, status: &mut Status) {
+        let state = self.state();
+        let Some(resolved) = &state.resolved else {
+            return;
+        };
+        for output in &mut status.outputs {
+            let planned = resolved.monitors.get(&output.name);
+            let name = planned.and_then(Planned::wallpaper);
+            output.wallpaper = name.map(ToString::to_string);
+            output.absent = match planned {
+                Some(Planned::Absent { why, .. }) => Some(absent(why)),
+                _ => None,
+            };
+        }
+        for wallpaper in &mut status.wallpapers {
+            let sound = resolved.sound.get(&wallpaper.key);
+            wallpaper.name = sound.map(|sound| sound.wallpaper.to_string());
+        }
+    }
+
     /// Reads the file, writes accepted changes into it and brings the loop what
     /// the person saves, until [`Self::end`]. Requests wait for the first
     /// reading.
@@ -605,20 +627,30 @@ impl Desk {
     }
 }
 
+fn absent(why: &Absent) -> AbsentWallpaper {
+    let (code, base, reason) = match why {
+        Absent::NotFound => (AbsentCode::NotFound, None, None),
+        Absent::BaseNotFound(base) => (AbsentCode::BaseNotFound, Some(base.to_string()), None),
+        Absent::Unsupported(reason) => (AbsentCode::Unsupported, None, Some(reason.clone())),
+        Absent::Broken(reason) => (AbsentCode::Broken, None, Some(reason.clone())),
+    };
+    AbsentWallpaper { code, base, reason }
+}
+
 /// The desired document of what `resolved` asks for on `outputs`.
 fn document(resolved: &Resolved, outputs: impl Fn(&str) -> bool) -> Result<Value> {
     let assignments = resolved.monitors.iter().filter_map(|(output, planned)| {
-        let Planned::Show(assignment) = planned else {
+        let Planned::Show { assignment, .. } = planned else {
             return None;
         };
         outputs(output).then(|| serde_json::to_value(assignment))
     });
     let mut sounds = serde_json::Map::new();
-    for (directory, audio) in &resolved.sound {
+    for (directory, sound) in &resolved.sound {
         let key = directory
             .to_str()
             .context("a wallpaper outside of Unicode")?;
-        sounds.insert(key.to_owned(), json!({ "audio": audio }));
+        sounds.insert(key.to_owned(), json!({ "audio": sound.audio }));
     }
     Ok(json!({
         "version": crate::config::CURRENT_VERSION,
@@ -675,7 +707,7 @@ impl Server {
         for (output, planned) in &resolved.monitors {
             let now = self.desired.get(output);
             match planned {
-                Planned::Show(assignment) => {
+                Planned::Show { assignment, .. } => {
                     let next = Assignment::from_wire(assignment)?;
                     let same_wallpaper = now.is_some_and(|now| {
                         (&now.project, &now.preset) == (&next.project, &next.preset)
@@ -695,8 +727,8 @@ impl Server {
         }
         let mut touched = shown.clone();
         let mut sound_changes = false;
-        for (directory, audio) in &resolved.sound {
-            let next = crate::config::WallpaperAudio::from_wire(audio)?;
+        for (directory, sound) in &resolved.sound {
+            let next = crate::config::WallpaperAudio::from_wire(&sound.audio)?;
             if next != self.wallpapers.audio(directory) {
                 sound_changes = true;
                 touched.extend(self.enabled_outputs_of_wallpaper(directory));

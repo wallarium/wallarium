@@ -495,6 +495,7 @@ mod tests {
         let lost = OutputStatus {
             desired: None,
             wallpaper: Some("123".into()),
+            absent: None,
             last_failure: Some(Problem::new(ProblemCode::ActivationFailed, "broken shader")),
             ..monitor("A", "/w/new", Stage::Stopped)
         };

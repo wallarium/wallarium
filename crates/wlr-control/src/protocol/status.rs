@@ -92,6 +92,33 @@ pub struct ConfigProblem {
     pub code: String,
 }
 
+/// Why a wallpaper of the settings file cannot be shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbsentWallpaper {
+    /// Kind of the reason.
+    pub code: AbsentCode,
+    /// The wallpaper a preset changes, if that one is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// More about it (English, free text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Kind of an [`AbsentWallpaper`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AbsentCode {
+    /// It is not on this machine.
+    NotFound,
+    /// It is a preset, and the wallpaper it changes is not here.
+    BaseNotFound,
+    /// The engine does not run such wallpapers.
+    Unsupported,
+    /// It is damaged.
+    Broken,
+}
+
 /// Audio settings and playback state shared by all assignments of a wallpaper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperStatus {
@@ -213,6 +240,10 @@ pub struct OutputStatus {
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallpaper: Option<String>,
+    /// Why `wallpaper` cannot be shown on this machine. The output keeps what it
+    /// showed before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent: Option<AbsentWallpaper>,
     /// Desired assignment.
     pub desired: Option<Assignment>,
     /// Last failure of the output or of the Shared process it runs in, or

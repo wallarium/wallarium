@@ -47,7 +47,7 @@ pub use names::{FolderName, MonitorName, OneMonitor, Shown, UserPath, WallpaperN
 pub use problem::{Expected, Place, Problem, ProblemKind, Severity};
 pub use read::{MAX_BYTES, Reading, read};
 pub use request::{Refusal, RefusalKind, Wanted, read_change};
-pub use resolve::{Planned, Remark, RemarkKind, Resolved, resolve};
+pub use resolve::{Planned, Remark, RemarkKind, Resolved, Sound, resolve};
 pub use settings::{
     IdleAfter, InputSection, InputSetting, KeepRecent, KeepRecentFor, LibrarySection,
     LibrarySetting, MonitorSection, MonitorSetting, PerformanceSection, PerformanceSetting,
