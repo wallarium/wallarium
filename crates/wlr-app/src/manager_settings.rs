@@ -650,18 +650,21 @@ impl Desk {
         self.waker.wake();
     }
 
-    /// The service is taking `prepared`: the reply already tells of it.
-    fn taking(&self, prepared: &Prepared) {
+    /// The service is taking `prepared`: the reply already tells of it. Returns what
+    /// was absent before.
+    fn taking(&self, prepared: &Prepared) -> BTreeMap<String, AbsentHere> {
         let mut state = self.state();
         state.adopting = !prepared.changes.is_empty();
         state.resolved = Some(prepared.resolved.clone());
+        std::mem::replace(&mut state.absent, prepared.absent.clone())
     }
 
     /// The service has refused it, and `before` acts.
-    fn refused(&self, before: Option<Resolved>) {
+    fn refused(&self, before: Option<Resolved>, absent: BTreeMap<String, AbsentHere>) {
         let mut state = self.state();
         state.adopting = false;
         state.resolved = before;
+        state.absent = absent;
     }
 
     /// The service could not take all of what the file asks for now.
@@ -1132,12 +1135,12 @@ impl Server {
     ) -> Result<()> {
         let desk = self.settings.clone().context("no settings file")?;
         let before = desk.before();
-        desk.taking(&prepared);
+        let absent = desk.taking(&prepared);
         let result = self.adopt_on(&desk, before.as_ref(), conn, prepared, stop);
         if let Err(error) = &result
             && !error.is::<ReplyWriteFailed>()
         {
-            desk.refused(before);
+            desk.refused(before, absent);
         }
         result
     }
@@ -1150,6 +1153,7 @@ impl Server {
         mut prepared: Prepared,
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
+        let mut previewed = self.preview_keys(&prepared.properties);
         let plan = self.plan(before, &prepared)?;
         for (output, why) in &plan.refused {
             self.refuse_output(output, why)?;
@@ -1231,7 +1235,8 @@ impl Server {
                 None => prepared.resolved.monitors.remove(output),
             };
         }
-        self.end_previews(&prepared.properties);
+        previewed.extend(self.preview_keys(&prepared.properties));
+        self.end_previews(previewed);
         touched.retain(|output| self.rejections.owes(output));
         desk.adopted(prepared, self.revision, touched);
         if !plan.postponed.is_empty() {
@@ -1276,15 +1281,35 @@ impl Server {
         Ok((!changes.is_empty()).then_some(changes))
     }
 
-    /// What a client has only shown of the properties it now changes gives way to
-    /// what is saved, also where the change leaves the value as it was.
-    fn end_previews(&mut self, outputs: &BTreeSet<String>) {
-        for output in outputs {
+    /// The processes that show a wallpaper on `outputs`, by the key of their
+    /// previews.
+    fn preview_keys(&self, outputs: &BTreeSet<String>) -> BTreeSet<String> {
+        let keys = outputs.iter().map(|output| {
             let group = self.desired_group_of(output);
-            let key = group.map_or_else(|| output.clone(), |group| format!("@shared:{group}"));
+            group.map_or_else(|| output.clone(), |group| format!("@shared:{group}"))
+        });
+        keys.collect()
+    }
+
+    /// What a client has only shown of the properties it now changes gives way to
+    /// what is saved, also where the change leaves the value as it was, and on the
+    /// monitors that shared the process.
+    fn end_previews(&mut self, keys: BTreeSet<String>) {
+        for key in keys {
+            let output = match key.strip_prefix("@shared:") {
+                Some(id) => self
+                    .desired_edit()
+                    .group(id)
+                    .and_then(|group| group.members.first().cloned()),
+                None => Some(key.clone()),
+            };
+            // A process that is gone has taken its previews along.
+            let Some(output) = output.filter(|output| self.desired.contains_key(output)) else {
+                continue;
+            };
             let mode = wlr_control::protocol::ApplyMode::Preview;
             let revisions = &mut BTreeMap::new();
-            if let Err(error) = self.restore_previewed(&key, output, |_| true, mode, revisions) {
+            if let Err(error) = self.restore_previewed(&key, &output, |_| true, mode, revisions) {
                 eprintln!("manager output {output}: taking a preview back: {error:#}");
             }
         }

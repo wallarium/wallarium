@@ -625,7 +625,7 @@ impl Server {
                 // Whoever starts a wallpaper gives the process before it time.
                 self.answer_doubts(name);
             }
-            if asked == Asked::Choice {
+            if asked == Asked::Choice || chosen.contains(name) {
                 self.reread_files(name);
             }
         }
