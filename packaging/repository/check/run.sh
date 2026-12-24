@@ -2,8 +2,8 @@
 # Checks the repositories and install.sh in clean containers, with throwaway keys and a local server in
 # the place of GitHub; nothing leaves this machine:
 #   run.sh --files DIR --next-files DIR [--out DIR] [IMAGE...]
-# The two directories hold two releases for publish.sh, for example the same archive packed with
-# --release 1 and --release 2. MIRROR replaces the mirror list of Fedora. Needs podman, openssl, gpg and git.
+# The two directories hold two releases for publish.sh, the older one first: two versions, or the same archive
+# packed with --release 1 and --release 2. MIRROR replaces the mirror list of Fedora. Needs podman, openssl, gpg and git.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../.." && pwd -P)
@@ -104,13 +104,17 @@ cp --remove-destination "$out/www/1/site/pacman/x86_64/wallarium.db" "$out/www/l
 cp -Rl "$out/www/2" "$out/www/packages"
 cp -Rl "$out/www/2" "$out/www/repository"
 damage "$out"/www/packages/packages/wallarium[_-][0-9cw]* "$out"/www/repository/packages/wallarium-repository*
-cp "${files[2]}"/wallarium-*-x86_64-linux.tar.zst "$out/www/archives/"
+for set in 1 2; do cp "${files[set]}"/wallarium-*-x86_64-linux.tar.zst "$out/www/archives/"; done
 
 hosts=(wallarium.github.io github.com release-assets.githubusercontent.com new.wallarium.test)
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=wallarium check" -keyout "$out/tls/key.pem" -out "$out/tls/ca.pem" \
 	-addext "subjectAltName=DNS:${hosts[0]},DNS:${hosts[1]},DNS:${hosts[2]},DNS:${hosts[3]}" 2>/dev/null
 mkdir "$out/client"
 cp "$out/tls/ca.pem" "$out/key.asc" "$out/next.asc" "$root/docs/user/install.md" "$out/client/"
+for set in 1 2; do
+	name=$(basename "${files[set]}"/wallarium_*_amd64.deb _amd64.deb)
+	echo "${name#wallarium_}"
+done >"$out/client/versions"
 gpg --with-colons --show-keys "$out/next.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }' >"$out/client/next.fingerprint"
 # A version of wallarium with another autostart file, for dnf; client.sh makes those for dpkg and pacman itself.
 snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' "$root/packaging/linux/build/Containerfile")
@@ -119,9 +123,9 @@ podman run --rm --network none --security-opt label=disable -v "$root:/src:ro" -
 		mkdir /tmp/stage
 		bsdtar -xf /in/wallarium-[0-9]*.x86_64.rpm -C /tmp/stage
 		echo "# another version" >>/tmp/stage/etc/xdg/autostart/wallarium.desktop
-		rpmbuild -bb --quiet --define "_topdir /tmp/rpm" --define "stage /tmp/stage" --define "pkg_version 0.1.0" \
+		rpmbuild -bb --quiet --define "_topdir /tmp/rpm" --define "stage /tmp/stage" --define "pkg_version $1" \
 			--define "pkg_release 99" /src/packaging/linux/packages/wallarium.spec
-		cp /tmp/rpm/RPMS/x86_64/*.rpm /out/other-version.rpm'
+		cp /tmp/rpm/RPMS/x86_64/*.rpm /out/other-version.rpm' bash "$(sed -n '2s/-.*//p' "$out/client/versions")"
 podman network create "$network" >/dev/null
 podman run -d --name "$network" --network "$network" --security-opt label=disable -v "$here/serve.py:/serve.py:ro" \
 	-v "$out/tls:/tls:ro" -v "$out/www:/www:ro" "localhost/wallarium-packages:$snapshot" \
