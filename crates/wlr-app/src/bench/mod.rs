@@ -5,7 +5,13 @@
 //! topology. The b-n1 and b-n2 plans also use the saved binary's pre-B Shared
 //! topology. The b-n2 plan adds hotplug.
 //! `bench cell ...` is the per-process worker; `--video-hwdec PATH` gives it
-//! the VA-API decode helper (decision `video/vaapi-helper-install-binary`). `bench scene DIR` writes the
+//! the VA-API decode helper (decision `video/vaapi-helper-install-binary`),
+//! `--shader-worker PATH` with `--script-worker PATH` loads any Workshop scene,
+//! `--monitor SOURCE` feeds its spectrum. Its JSON names what was measured:
+//! `live_scripts` (the scene ran its SceneScript), `reads_spectrum` (its passes
+//! or scripts read the spectrum), `spectrum_source` (what fed it, `null` for
+//! silence) and `window_monotonic_s` (the window on `CLOCK_MONOTONIC`, to cut
+//! it out of a `perf record -k CLOCK_MONOTONIC`). `bench scene DIR` writes the
 //! synthetic heavy scene. `bench summary --out DIR` rebuilds the summary.
 use anyhow::{Context, Result, bail};
 use std::{path::PathBuf, time::Duration};
@@ -43,6 +49,8 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut divisor = None;
     let mut assets = None;
     let mut script_worker = None;
+    let mut shader_worker = None;
+    let mut monitor = None;
     let mut video_hwdec = None;
     let mut rate = wlr_control::protocol::PlaybackRate::NORMAL;
     while let Some(arg) = args.next() {
@@ -69,6 +77,8 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--divisor" => divisor = Some(value.parse()?),
             "--assets" => assets = Some(PathBuf::from(value)),
             "--script-worker" => script_worker = Some(PathBuf::from(value)),
+            "--shader-worker" => shader_worker = Some(PathBuf::from(value)),
+            "--monitor" => monitor = Some(value),
             "--video-hwdec" => video_hwdec = Some(PathBuf::from(value)),
             "--rate" => {
                 rate = wlr_control::protocol::PlaybackRate::from_f64(value.parse()?)
@@ -81,8 +91,14 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             other => bail!("unknown bench argument {other:?}"),
         }
     }
-    if video_hwdec.is_some() && command != "cell" {
-        bail!("--video-hwdec is only valid for bench cell");
+    for (key, given) in [
+        ("--video-hwdec", video_hwdec.is_some()),
+        ("--shader-worker", shader_worker.is_some()),
+        ("--monitor", monitor.is_some()),
+    ] {
+        if given && command != "cell" {
+            bail!("{key} is only valid for bench cell");
+        }
     }
     match command.as_str() {
         "cell" => {
@@ -108,6 +124,8 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
                 divisor,
                 assets,
                 script_worker,
+                shader_worker,
+                monitor,
                 hotplug,
                 size,
                 rate,
@@ -166,6 +184,8 @@ mod tests {
             divisor: None,
             assets: None,
             script_worker: None,
+            shader_worker: None,
+            monitor: None,
             hotplug,
             size: super::cell::SIZE,
             rate: wlr_control::protocol::PlaybackRate::NORMAL,
@@ -237,18 +257,43 @@ mod tests {
     }
 
     #[test]
-    fn the_decode_helper_is_a_cell_argument_only() {
+    fn cell_only_keys_are_refused_elsewhere() {
         for command in ["matrix", "scene", "summary"] {
-            let error = super::cli(
-                [command, "--video-hwdec", "/nonexistent/wlr-video-hwdec"]
-                    .into_iter()
-                    .map(str::to_owned),
-            )
-            .unwrap_err();
-            assert!(
-                error.to_string().contains("only valid for bench cell"),
-                "{command}: {error:#}"
+            for key in ["--video-hwdec", "--shader-worker", "--monitor"] {
+                let error = super::cli(
+                    [command, key, "/nonexistent"]
+                        .map(str::to_owned)
+                        .into_iter(),
+                )
+                .unwrap_err()
+                .to_string();
+                assert_eq!(
+                    error,
+                    format!("{key} is only valid for bench cell"),
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_worker_is_refused_with_its_key_and_path() {
+        for key in ["--shader-worker", "--script-worker"] {
+            let scene = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/scenes/layered-anchors"
             );
+            let args = [
+                "cell",
+                "--scene",
+                scene,
+                "--output",
+                "60:60",
+                key,
+                "/nonexistent/worker",
+            ];
+            let error = super::cli(args.map(str::to_owned).into_iter()).unwrap_err();
+            assert_eq!(error.to_string(), format!("{key} /nonexistent/worker"));
         }
     }
 

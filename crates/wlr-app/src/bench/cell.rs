@@ -79,6 +79,11 @@ pub(crate) struct CellArgs {
     pub assets: Option<PathBuf>,
     /// SceneScript worker (Workshop scenes with scripts need it).
     pub script_worker: Option<PathBuf>,
+    /// Shader worker: the scene loads as for a display process, with its live
+    /// SceneScript. Without it only scenes that need neither load.
+    pub shader_worker: Option<PathBuf>,
+    /// Audio source of the scene spectrum (`--monitor`); silent without it.
+    pub monitor: Option<String>,
     /// Output that joins the running group after the first third of the
     /// window and leaves it after the second (Shared only).
     pub hotplug: Option<usize>,
@@ -143,7 +148,9 @@ fn snapshot(displays: &[Arc<SimDisplay>], allocations_last: bool, perf: &Perf) -
     }
 }
 
-/// Window instructions and cycles of every thread but the monitor.
+/// Window instructions and cycles of every thread but the monitor, **with the
+/// child processes** (script worker, FFmpeg). `threads` lists this process only,
+/// so the two do not divide by each other.
 fn perf_json(start: &Snapshot, end: &Snapshot, perf: &Perf) -> Value {
     let (process, _) = match perf {
         Ok(counters) => counters,
@@ -301,6 +308,34 @@ struct Hotplug {
     leave: wlr_platform::StopToken,
 }
 
+/// Refuses a source that gives no sound: the wallpaper would run on with a zero
+/// spectrum, and the cell would measure silence under the source's name.
+fn ensure_captured(source: &str) -> Result<()> {
+    let mut capture = wlr_audio::SceneMonitorCapture::new(crate::audio::monitor_target(source))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let captured = loop {
+        if capture.snapshot(Instant::now()).state == wlr_audio::SpectrumState::Fresh {
+            break Ok(());
+        }
+        if let Some(failure) = capture.failure() {
+            break Err(anyhow::anyhow!("--monitor {source}: {}", failure.reason));
+        }
+        if Instant::now() >= deadline {
+            break Err(anyhow::anyhow!("--monitor {source}: no sound within 5 s"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    capture.stop()?;
+    captured
+}
+
+/// `CLOCK_MONOTONIC` in seconds: cuts the measured window out of a profile
+/// recorded with `perf record -k CLOCK_MONOTONIC` (`perf script --time`).
+fn monotonic_s() -> f64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec as f64 + now.tv_nsec as f64 * 1e-9
+}
+
 /// Runs Shared until the measured window closes and returns the window JSON.
 pub(crate) fn run(args: &CellArgs) -> Result<Value> {
     // The inherited counter covers only threads spawned after it.
@@ -332,22 +367,85 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
             resolved.project().file(),
         )?)
     };
-    let mut scene = if video {
-        None
-    } else {
-        Some(
-            wlr_content::load_scene_from_resolved(&resolved, args.assets.as_deref())
-                .context("loading bench scene")?,
-        )
-    };
+    for (key, path) in [
+        ("--shader-worker", &args.shader_worker),
+        ("--script-worker", &args.script_worker),
+    ] {
+        if let Some(path) = path {
+            crate::trusted_worker::Executable::open(path)
+                .with_context(|| format!("{key} {}", path.display()))?;
+        }
+    }
+    if video {
+        for (key, given) in [
+            ("--shader-worker", args.shader_worker.is_some()),
+            ("--monitor", args.monitor.is_some()),
+        ] {
+            ensure!(!given, "{key} is only valid for a scene");
+        }
+    }
+    let stop = wlr_platform::StopToken::default();
     let max_cap = args
         .outputs
         .iter()
         .map(|output| output.cap)
         .max()
         .unwrap_or(60);
+    let mut live_scripts = None;
+    let mut scene = if video {
+        None
+    } else if let Some(path) = &args.shader_worker {
+        let worker = crate::shader_host::ShaderWorker::uncached(path);
+        let live = crate::scene_script_live::load(
+            &resolved,
+            args.assets.as_deref(),
+            args.script_worker.as_deref(),
+            crate::scene_script_live::Clock::Wall,
+            max_cap,
+            wlr_content::SceneCpuBudget::default(),
+            Some(worker),
+            &stop,
+            None,
+        )?
+        .context("the scene load was stopped")?;
+        match live {
+            Some((scene, live)) => {
+                live_scripts = Some(live);
+                Some(scene)
+            }
+            None => Some(
+                crate::shader_host::load_scene_indexed(
+                    &resolved,
+                    args.assets.as_deref(),
+                    worker,
+                    &stop,
+                    None,
+                    &mut Vec::new(),
+                )?
+                .context("the scene load was stopped")?,
+            ),
+        }
+    } else {
+        Some(
+            wlr_content::load_scene_from_resolved(&resolved, args.assets.as_deref())
+                .context("loading bench scene")?,
+        )
+    };
     let mut scripts =
         crate::scene_script_host::Factory::new(args.script_worker.as_deref(), max_cap, None)?;
+    let has_live = live_scripts.is_some();
+    // As for a display process: passes of the scene or its scripts read it.
+    let reads_spectrum = scene.as_ref().is_some_and(crate::scene_audio::has_consumer)
+        || live_scripts
+            .as_ref()
+            .is_some_and(crate::scene_script_live::LiveScripts::reads_audio);
+    if let Some(live) = live_scripts.take() {
+        scripts.set_live(live);
+    }
+    let spectrum_source = args.monitor.as_deref().filter(|_| reads_spectrum);
+    if let Some(source) = spectrum_source {
+        ensure_captured(source)?;
+    }
     let displays: Vec<_> = args
         .outputs
         .iter()
@@ -362,7 +460,6 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
             })
         })
         .collect();
-    let stop = wlr_platform::StopToken::default();
     // Counters are process-wide; this cell's preparations are counted from here.
     let preparations_before =
         wlr_platform::bench::snapshot()[wlr_platform::bench::Counter::SourcePreparations as usize];
@@ -397,6 +494,7 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 std::thread::sleep(warmup);
+                let from = monotonic_s();
                 let start = snapshot(&displays, true, &perf);
                 let mut segments = Vec::new();
                 let mut paces = Vec::new();
@@ -425,6 +523,7 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
                     std::thread::sleep(window);
                     snapshot(&displays, false, &perf)
                 };
+                let to = monotonic_s();
                 stop.stop();
                 let mut value = window_json(&start, &end, &outputs, window);
                 if let (Value::Object(value), Value::Object(perf)) =
@@ -436,6 +535,7 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
                     end.counters[wlr_platform::bench::Counter::SourcePreparations as usize]
                         - preparations_before
                 );
+                value["window_monotonic_s"] = json!([from, to]);
                 if !segments.is_empty() {
                     value["segments"] = json!(segments);
                     value["segment_paces"] = json!(paces);
@@ -458,7 +558,7 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
                 scripts: &mut scripts,
                 management: None,
                 stop: &stop,
-                monitor: None,
+                monitor: spectrum_source,
                 sound: None,
                 placement: wlr_render::Placement::default(),
                 images: None,
@@ -495,6 +595,9 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
         .map_err(|_| anyhow::anyhow!("bench monitor panicked"))?;
     result?;
     let mut value = measured?;
+    value["live_scripts"] = json!(has_live);
+    value["reads_spectrum"] = json!(reads_spectrum);
+    value["spectrum_source"] = json!(spectrum_source);
     value["topology"] = json!(Topology::Shared.name());
     value["rate"] = json!(args.rate.as_f64());
     value["scene"] = json!(
