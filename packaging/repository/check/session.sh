@@ -56,12 +56,20 @@ check "--home is refused next to the packages" bash -c "! runuser -u user -- sh 
 
 # There is no compositor here, so the real engine cannot run; what counts is who restarts the unit.
 as_user mkdir -p /home/user/.config/systemd/user/wallarium.service.d
-printf '[Service]\nType=simple\nExecStart=\nExecStart=/usr/bin/sleep infinity\nExecStop=\n' |
-	as_user tee /home/user/.config/systemd/user/wallarium.service.d/check.conf >/dev/null
-as_user systemctl --user daemon-reload
+as_program() {
+	printf '[Unit]\nConditionEnvironment=\n[Service]\nType=simple\nRestart=no\nExecStart=\nExecStart=%s\nExecStop=\n' "$1" |
+		as_user tee /home/user/.config/systemd/user/wallarium.service.d/check.conf >/dev/null
+	as_user systemctl --user daemon-reload
+}
+# systemd keeps the unit of a failed service in memory, and would start the old one next time.
+as_program /usr/bin/false
+as_user systemctl --user start wallarium.service
+for _ in $(seq 10); do [ "$(unit ActiveState)" = failed ] && break; sleep 1; done
 publication 2
-check "update with the service stopped" update
-[ "$(unit ActiveState)" = inactive ] && pass "  it stays stopped" || fail "  it stays stopped"
+check "update with the service failed" update
+[ "$(unit ActiveState)" = failed ] && [ "$(unit NeedDaemonReload)" = no ] && pass "  it stays stopped, with the new unit" ||
+	fail "  it stays stopped, with the new unit"
+as_program "/usr/bin/sleep infinity"
 check "  removal" script --remove
 publication 1
 rm -f /var/lib/apt/lists/wallarium*
