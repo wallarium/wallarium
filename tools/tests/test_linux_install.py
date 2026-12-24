@@ -371,10 +371,16 @@ exec /bin/rm "$@"
         self.assertEqual(".".join(numbers), version)
         info = json.loads((self.archive / "release-info.json").read_text())
         self.assertEqual(info["cef"], version)
-        # The window tells the user which package to install.
+        build = (repo / "packaging/linux/packages/build.sh").read_text()
+        self.assertEqual(set(re.findall(r"wallarium-cef(\d+)", build)), {version.split(".")[0]})
+
+    def test_the_window_names_no_version_of_the_browser_runtime(self):
+        """The option of the installation command brings the right one."""
         for path in ("crates/wlr-gui/ui/errors.slint", "crates/wlr-gui/translations/ru/LC_MESSAGES/wlr-gui.po"):
-            packages = re.findall(r"wallarium-cef(\d+)", (repo / path).read_text())
-            self.assertEqual(set(packages), {version.split(".")[0]}, path)
+            text = (TOOLS.parent / path).read_text()
+            self.assertNotRegex(text, r"wallarium-cef\d", path)
+            self.assertIn("Run the installation command from github.com/wallarium/wallarium again with the option "
+                          "--web.", text, path)
 
     def test_the_installation_is_writable_only_by_its_owner_under_umask_002(self):
         def writable():
