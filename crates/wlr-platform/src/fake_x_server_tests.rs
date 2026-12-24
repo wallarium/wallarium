@@ -34,11 +34,15 @@ pub(crate) enum Answer {
     Accept,
     /// As to a client without the right authorization.
     Refuse,
+    /// Every place for a client is taken.
+    NoRoom,
 }
 
 struct State {
     stream: UnixStream,
     outputs: Vec<String>,
+    /// The client has its answer to the introduction.
+    introduced: bool,
     /// Number of requests read, which every answer and event carries.
     sequence: u16,
 }
@@ -56,6 +60,7 @@ impl XServer {
         let state = Arc::new(Mutex::new(State {
             stream,
             outputs: names(outputs),
+            introduced: false,
             sequence: 0,
         }));
         let shared = Arc::clone(&state);
@@ -67,8 +72,12 @@ impl XServer {
             state,
             thread: Some(thread),
         };
-        if answer == Answer::Refuse {
-            server.join();
+        while !server.state.lock().unwrap().introduced {
+            assert!(
+                !server.thread.as_ref().is_some_and(JoinHandle::is_finished),
+                "the client does not introduce itself"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         server
     }
@@ -87,10 +96,12 @@ impl XServer {
         state.stream.write_all(&event.serialize()).expect("event");
     }
 
-    fn join(&self) {
-        while !self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+    /// `MappingNotify`, which every client gets unasked.
+    pub(crate) fn stray_event(&self) {
+        let mut event = [0; 32];
+        event[0] = 34;
+        let mut state = self.state.lock().unwrap();
+        state.stream.write_all(&event).expect("event");
     }
 }
 
@@ -128,10 +139,14 @@ fn converse(mut reader: UnixStream, answer: Answer, state: &Mutex<State>) -> std
     let length = |at: usize| usize::from(u16::from_ne_bytes([hello[at], hello[at + 1]]));
     let authorization = length(6).next_multiple_of(4) + length(8).next_multiple_of(4);
     reader.read_exact(&mut vec![0; authorization])?;
-    let setup = if answer == Answer::Refuse {
+    let setup = if answer != Answer::Accept {
         let refusal = SetupFailed {
             protocol_major_version: 11,
-            reason: b"No protocol specified\n".to_vec(),
+            reason: if answer == Answer::NoRoom {
+                b"Maximum number of clients reached".to_vec()
+            } else {
+                b"No protocol specified\n".to_vec()
+            },
             ..SetupFailed::default()
         };
         refusal.serialize()
@@ -149,8 +164,12 @@ fn converse(mut reader: UnixStream, answer: Answer, state: &Mutex<State>) -> std
         };
         setup.serialize()
     };
-    state.lock().unwrap().stream.write_all(&sized(setup, 8))?;
-    if answer == Answer::Refuse {
+    {
+        let mut state = state.lock().unwrap();
+        state.stream.write_all(&sized(setup, 8))?;
+        state.introduced = true;
+    }
+    if answer != Answer::Accept {
         return Ok(());
     }
     loop {

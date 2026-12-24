@@ -296,6 +296,70 @@ fn output_watch_refused_by_an_x_server_is_not_the_end_of_the_session() {
     });
 }
 
+/// `/tmp` was cleaned up: the server goes on listening on the abstract socket.
+#[test]
+fn output_watch_survives_the_deleted_socket_file_of_an_x_server() {
+    let mut display = Display::new("output-watch-x11-file");
+    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let server = XServer::serve(display.accept_stream(), Answer::Accept, &["DP-1"]);
+    wait_for(&watch, "DP-1");
+    display.only_abstract();
+    drop(server);
+    let server = XServer::serve(display.accept_stream(), Answer::Accept, &["DP-2"]);
+    wait_for(&watch, "DP-2");
+    display.end_session();
+    drop(server);
+    eventually("the end is published", || {
+        (watch.snapshot().outputs == WatchedOutputs::SessionOver).then_some(())
+    });
+}
+
+/// A display manager resets its X server for the next session: the process and
+/// the socket stay, the authorization does not.
+#[test]
+fn output_watch_ends_when_the_x_server_is_reset_for_another_session() {
+    let display = Display::new("output-watch-x11-reset");
+    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let server = XServer::serve(display.accept_stream(), Answer::Accept, &["DP-1"]);
+    wait_for(&watch, "DP-1");
+    drop(server);
+    drop(XServer::serve(display.accept_stream(), Answer::Refuse, &[]));
+    eventually("the end is published", || {
+        (watch.snapshot().outputs == WatchedOutputs::SessionOver).then_some(())
+    });
+}
+
+/// A server without room refuses anybody, and closes connections that stay
+/// silent: then the watch asks again.
+#[test]
+fn output_watch_asks_an_x_server_again_that_had_no_room() {
+    let display = Display::new("output-watch-x11-room");
+    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let server = XServer::serve(display.accept_stream(), Answer::Accept, &["DP-1"]);
+    wait_for(&watch, "DP-1");
+    drop(server);
+    drop(XServer::serve(display.accept_stream(), Answer::NoRoom, &[]));
+    drop(display.accept_stream());
+    let _server = XServer::serve(display.accept_stream(), Answer::Accept, &["DP-2"]);
+    wait_for(&watch, "DP-2");
+}
+
+/// The server takes no connections for a while. Neither the start nor the end
+/// of the watch waits for it.
+#[test]
+fn output_watch_waits_for_room_in_the_queue_of_the_display() {
+    let display = Display::with_little_room("output-watch-queue");
+    let waiting = display.session();
+    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    drop(OutputWatch::watch(display.session(), None).expect("another watch"));
+    assert_eq!(watch.snapshot().outputs, WatchedOutputs::Unknown);
+    drop(display.accept());
+    let mut compositor = display.accept();
+    announce(&mut compositor, "DP-1");
+    wait_for(&watch, "DP-1");
+    drop(waiting);
+}
+
 /// A server another client has grabbed answers nobody.
 #[test]
 fn output_watch_stops_while_the_x_server_is_silent() {

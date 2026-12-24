@@ -4,7 +4,13 @@
 
 use std::{
     io::{Read, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixListener, UnixStream},
+        },
+    },
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -154,6 +160,23 @@ impl Display {
     pub(crate) fn assert_quiet(&self, time: Duration) {
         std::thread::sleep(time);
         assert!(self.listener.accept().is_err(), "a client connected");
+    }
+
+    /// Listens on the abstract socket of the same name from now on, and the
+    /// socket file is deleted.
+    pub(crate) fn only_abstract(&mut self) {
+        let socket = self.directory.join("wayland-0");
+        let name = SocketAddr::from_abstract_name(socket.as_os_str().as_bytes()).expect("a name");
+        self.listener = UnixListener::bind_addr(&name).expect("abstract socket");
+        self.listener.set_nonblocking(true).expect("nonblocking");
+        std::fs::remove_file(socket).expect("the socket file");
+    }
+
+    /// A display whose queue has room for one connection.
+    pub(crate) fn with_little_room(test: &str) -> Self {
+        let display = Self::new(test);
+        rustix::net::listen(&display.listener, 0).expect("a short queue");
+        display
     }
 
     /// Nobody listens any more; the socket file stays.

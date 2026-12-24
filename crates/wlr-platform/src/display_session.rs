@@ -8,28 +8,24 @@
 //! again: while somebody listens on that very socket the session lives, and a
 //! connection nobody has accepted yet simply waits in the listener's queue.
 //! Nobody listening (a refused connection, the socket file left behind or not)
-//! is the end, and so is another socket under the same name: the next session
-//! binds its own, often within a second.
+//! is the end, and so is the server of another session under the same name,
+//! which often comes within a second ([`Identity`]).
 //!
 //! Neither is a refusal the end: a protocol error, or an X server that does
 //! not accept the authorization. Asking again would repeat it, so the next
-//! connection asks nothing and only waits to be closed.
+//! connection asks nothing and only waits to be closed. Only an X server that
+//! refuses the very authorization it has accepted before says something else:
+//! it was reset and serves another session now ([`Lost::Replaced`]).
 
 use std::{
     ffi::OsString,
     io::{self, ErrorKind},
-    os::{
-        linux::net::SocketAddrExt,
-        unix::{
-            ffi::OsStrExt,
-            fs::MetadataExt,
-            net::{SocketAddr, UnixStream},
-        },
-    },
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
 
 use crate::backend::Backend;
@@ -67,6 +63,8 @@ pub(crate) enum Lost {
     Closed,
     /// The server refused what was asked on it, or it failed on this side.
     Refused,
+    /// The server goes on, but the session it served is over.
+    Replaced,
 }
 
 /// How following a session ended.
@@ -87,22 +85,72 @@ struct Socket {
 }
 
 impl Socket {
-    fn connect(&self) -> io::Result<UnixStream> {
-        if self.abstract_first {
-            let name = SocketAddr::from_abstract_name(self.path.as_os_str().as_bytes())?;
-            if let Ok(stream) = UnixStream::connect_addr(&name) {
-                return Ok(stream);
-            }
-        }
-        UnixStream::connect(&self.path)
+    /// The connection and the server it has reached. Never waits: `WouldBlock`
+    /// when somebody listens but takes no more connections now.
+    fn connect(&self) -> io::Result<(UnixStream, Identity)> {
+        let stream = self.stream()?;
+        let server = self.identity(&stream)?;
+        Ok((stream, server))
     }
 
-    /// Which socket file is bound at the path: a server binds a new one, with
-    /// an inode of its own, even when it takes over a name. `None` without a
-    /// file, as for an X server that listens only on the abstract socket.
-    fn identity(&self) -> Option<(u64, u64)> {
-        let metadata = std::fs::metadata(&self.path).ok()?;
-        Some((metadata.dev(), metadata.ino()))
+    fn stream(&self) -> io::Result<UnixStream> {
+        if self.abstract_first {
+            match connect(&SocketAddrUnix::new_abstract_name(
+                self.path.as_os_str().as_bytes(),
+            )?) {
+                Err(error) if error.kind() != ErrorKind::WouldBlock => {}
+                reached => return reached,
+            }
+        }
+        connect(&SocketAddrUnix::new(&self.path)?)
+    }
+
+    /// Which server `stream` has reached here.
+    fn identity(&self, stream: &UnixStream) -> io::Result<Identity> {
+        let listener = if self.abstract_first {
+            let peer = rustix::net::sockopt::socket_peercred(stream)?;
+            Some(peer.pid.as_raw_nonzero().get())
+        } else {
+            None
+        };
+        let file = std::fs::metadata(&self.path).ok();
+        Ok(Identity {
+            listener,
+            file: file.map(|file| (file.dev(), file.ino())),
+        })
+    }
+}
+
+fn connect(address: &SocketAddrUnix) -> io::Result<UnixStream> {
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let socket = rustix::net::socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    rustix::net::connect(&socket, address)?;
+    let stream = UnixStream::from(socket);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// What tells the server of one session from that of the next on a display of
+/// the same name.
+#[derive(Clone, Copy, Debug)]
+struct Identity {
+    /// The process that listens, for an X server only. A Wayland socket can
+    /// outlive its compositor in the hands of a wrapper, and its file says all.
+    listener: Option<i32>,
+    /// The socket file: a server binds a new one, with an inode of its own,
+    /// even when it takes over a name. That of an X server says little. It can
+    /// be deleted from `/tmp` while the server goes on listening on the
+    /// abstract socket, or never have existed.
+    file: Option<(u64, u64)>,
+}
+
+impl Identity {
+    fn is(self, first: Self) -> bool {
+        // A listener outside this PID namespace has no number here, and init
+        // listens on behalf of any server.
+        let tells = |pid: i32| pid != 1 && Path::new(&format!("/proc/{pid}")).exists();
+        self.listener == first.listener
+            && (self.listener.is_some_and(tells) || self.file == first.file)
     }
 }
 
@@ -114,11 +162,11 @@ fn nobody_listens(error: &io::Error) -> bool {
     )
 }
 
-/// The first connection to a display, and what tells its session apart.
+/// The display of a session, with the first connection to it.
 pub(crate) struct DisplaySession {
     socket: Socket,
-    identity: Option<(u64, u64)>,
-    stream: UnixStream,
+    /// None when the server took no more connections.
+    first: Option<(UnixStream, Identity)>,
     protocol: Protocol,
 }
 
@@ -160,18 +208,15 @@ impl DisplaySession {
             path,
             abstract_first: matches!(protocol, Protocol::X11 { .. }),
         };
-        let identity = socket.identity();
-        let stream = socket.connect().map_err(|error| {
-            if nobody_listens(&error) {
-                DisplayError::Gone(error)
-            } else {
-                DisplayError::Connect(error)
-            }
-        })?;
+        let first = match socket.connect() {
+            Ok(first) => Some(first),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => None,
+            Err(error) if nobody_listens(&error) => return Err(DisplayError::Gone(error)),
+            Err(error) => return Err(DisplayError::Connect(error)),
+        };
         Ok(Self {
             socket,
-            identity,
-            stream,
+            first,
             protocol,
         })
     }
@@ -189,42 +234,51 @@ impl DisplaySession {
         stop: &UnixStream,
         mut live: impl FnMut(UnixStream) -> Result<(), Lost>,
     ) -> Ended {
-        let mut stream = self.stream;
+        let Self { socket, first, .. } = self;
+        let mut first = first;
+        let mut session = None;
         let mut refused = false;
+        let mut not_before = Instant::now();
         loop {
-            let connected = Instant::now();
+            let (stream, server) = match first.take().map_or_else(|| socket.connect(), Ok) {
+                Ok(connected) => connected,
+                Err(error) if nobody_listens(&error) => return Ended::SessionOver,
+                // The server is too busy to take a connection, or this process
+                // is out of descriptors: nothing tells when to try again.
+                Err(_) => {
+                    if paused(stop, RECONNECT_INTERVAL) {
+                        continue;
+                    }
+                    return Ended::Stopped;
+                }
+            };
+            if !server.is(*session.get_or_insert(server)) {
+                return Ended::SessionOver;
+            }
+            if !paused(stop, not_before.saturating_duration_since(Instant::now())) {
+                return Ended::Stopped;
+            }
+            not_before = Instant::now() + RECONNECT_INTERVAL;
             let ended = if refused {
                 silent(&stream, stop)
             } else {
                 live(stream)
             };
-            let Err(lost) = ended else {
-                return Ended::Stopped;
+            // The next connection is made at once: the end must be known
+            // before a next session starts.
+            refused = match ended {
+                Ok(()) => return Ended::Stopped,
+                Err(Lost::Closed) => false,
+                Err(Lost::Refused) => true,
+                Err(Lost::Replaced) => return Ended::SessionOver,
             };
-            refused = lost == Lost::Refused;
-            // At once: the end must be known before a next session starts.
-            stream = loop {
-                match self.socket.connect() {
-                    Ok(stream) => break stream,
-                    Err(error) if nobody_listens(&error) => return Ended::SessionOver,
-                    // Out of descriptors, say: nothing tells when to try again.
-                    Err(_) => {
-                        if !crate::wayland_watch::pause(stop, RECONNECT_INTERVAL).unwrap_or(false) {
-                            return Ended::Stopped;
-                        }
-                    }
-                }
-            };
-            // After connecting: an unchanged socket is the one it reached.
-            if self.socket.identity() != self.identity {
-                return Ended::SessionOver;
-            }
-            let pause = RECONNECT_INTERVAL.saturating_sub(connected.elapsed());
-            if !crate::wayland_watch::pause(stop, pause).unwrap_or(false) {
-                return Ended::Stopped;
-            }
         }
     }
+}
+
+/// Sleeps for `duration`; false if `stop` became readable meanwhile.
+fn paused(stop: &UnixStream, duration: Duration) -> bool {
+    crate::wayland_watch::pause(stop, duration).unwrap_or(false)
 }
 
 /// Waits on a connection without a word until the server closes it.

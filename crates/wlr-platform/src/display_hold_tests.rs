@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::{DisplayHoldError, linux};
 use crate::display_session::{DisplaySession, Protocol};
+use crate::fake_x_server::{Answer, XServer};
 
 fn hold_socket(socket: PathBuf, protocol: Protocol) -> Result<(), DisplayHoldError> {
     linux::hold(DisplaySession::connect(socket, protocol))
@@ -161,24 +162,36 @@ fn display_hold_wayland_ends_when_the_socket_behind_a_link_is_a_new_one() {
     drop(next);
 }
 
+const X11: Protocol = Protocol::X11 {
+    display: 0,
+    screen: 0,
+};
+
 /// Killed by another client (`xkill`): the server and its session go on.
 #[test]
 fn display_hold_x11_ends_with_the_server_and_not_with_its_connection() {
-    let x11 = Protocol::X11 {
-        display: 0,
-        screen: 0,
-    };
-    let mut held = hold_at("x11", x11, |socket| socket);
-    // MappingNotify, which every client gets unasked.
-    let mut event = [0; 32];
-    event[0] = 34;
-    held.first.write_all(&event).expect("event");
+    let mut held = hold_at("x11", X11, |socket| socket);
+    let first = held.first.try_clone().expect("the server's end");
+    let server = XServer::serve(first, Answer::Accept, &[]);
+    server.stray_event();
     held.assert_held();
     held.crash();
+    drop(server);
     let (second, _) = held.listener.accept().expect("the hold connects again");
-    held.first = second;
+    let server = XServer::serve(second, Answer::Accept, &[]);
     held.assert_held();
     held.end_session();
+    drop(server);
+    held.assert_ended();
+}
+
+#[test]
+fn display_hold_x11_ends_when_the_server_is_reset_for_another_session() {
+    let held = hold_at("x11-reset", X11, |socket| socket);
+    let first = held.first.try_clone().expect("the server's end");
+    drop(XServer::serve(first, Answer::Accept, &[]));
+    let (second, _) = held.listener.accept().expect("the hold connects again");
+    drop(XServer::serve(second, Answer::Refuse, &[]));
     held.assert_ended();
 }
 

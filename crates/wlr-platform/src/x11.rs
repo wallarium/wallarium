@@ -903,30 +903,71 @@ pub(crate) fn scale120(
     Ok(xft_dpi(&reply.value).map_or(120, scale120_from_dpi))
 }
 
-/// Introduces this process to the X server at the other end of `stream`, with
-/// the authorization the environment has for display number `display`.
-///
-/// # Errors
-/// [`Lost::Refused`] when the server does not accept this client,
-/// [`Lost::Closed`] when it went away meanwhile.
-pub(crate) fn connect_over(
-    stream: UnixStream,
+/// How the X server refuses a client it has no room for.
+const NO_ROOM: &[u8] = b"Maximum number of clients reached";
+
+/// This process as a client of one X session, over one connection after
+/// another.
+pub(crate) struct SessionClient {
     display: u16,
     screen: usize,
-) -> Result<RustConnection, Lost> {
-    let connect = || {
-        let (stream, (family, address)) = DefaultStream::from_unix_stream(stream)?;
-        // As x11rb itself: without a readable authorization, try without one.
-        let (name, data) = get_auth(family, &address, display)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        RustConnection::connect_to_stream_with_auth_info(stream, screen, name, data)
-    };
-    connect().map_err(|error: ConnectError| match error {
-        ConnectError::IoError(_) => Lost::Closed,
-        _ => Lost::Refused,
-    })
+    /// The name and the data of the authorization the server has accepted.
+    accepted: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl SessionClient {
+    pub(crate) fn new(display: u16, screen: usize) -> Self {
+        Self {
+            display,
+            screen,
+            accepted: None,
+        }
+    }
+
+    /// The root window of the session's screen.
+    pub(crate) fn root(&self, connection: &RustConnection) -> xproto::Window {
+        // The introduction fails for a screen the server does not have.
+        connection.setup().roots[self.screen].root
+    }
+
+    /// Introduces this process to the server at the other end of `stream`: with
+    /// the authorization it has accepted before, else with that of the
+    /// environment. A display manager can reset its server instead of ending
+    /// it, and gives the next session an authorization of its own.
+    ///
+    /// # Errors
+    /// [`Lost::Replaced`] when the server does not accept any more what it has
+    /// accepted before, [`Lost::Refused`] when it did not accept this client in
+    /// the first place, [`Lost::Closed`] when it went away meanwhile.
+    pub(crate) fn connect(&mut self, stream: UnixStream) -> Result<RustConnection, Lost> {
+        let introduce = || {
+            let (stream, (family, address)) = DefaultStream::from_unix_stream(stream)?;
+            let authorization = self.accepted.clone().unwrap_or_else(|| {
+                // As x11rb itself: without a readable one, try without any.
+                let found = get_auth(family, &address, self.display);
+                found.ok().flatten().unwrap_or_default()
+            });
+            let (name, data) = authorization.clone();
+            RustConnection::connect_to_stream_with_auth_info(stream, self.screen, name, data)
+                .map(|connection| (connection, authorization))
+        };
+        match introduce() {
+            Ok((connection, authorization)) => {
+                self.accepted = Some(authorization);
+                Ok(connection)
+            }
+            Err(ConnectError::IoError(_)) => Err(Lost::Closed),
+            Err(ConnectError::SetupFailed(refusal)) if refusal.reason.starts_with(NO_ROOM) => {
+                Err(Lost::Refused)
+            }
+            Err(ConnectError::SetupFailed(_) | ConnectError::SetupAuthenticate(_))
+                if self.accepted.is_some() =>
+            {
+                Err(Lost::Replaced)
+            }
+            Err(_) => Err(Lost::Refused),
+        }
+    }
 }
 
 /// Hands every event of `connection` to `event` until `stop` becomes readable.

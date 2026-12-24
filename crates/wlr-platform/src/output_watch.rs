@@ -180,7 +180,12 @@ impl OutputWatch {
                     }
                 };
                 let connected = |outputs| publish(WatchedOutputs::Connected(outputs));
-                let protocol = session.protocol();
+                let mut x11 = match session.protocol() {
+                    Protocol::Wayland => None,
+                    Protocol::X11 { display, screen } => {
+                        Some(crate::x11::SessionClient::new(display, screen))
+                    }
+                };
                 let ended = session.follow(&stopped, |stream| {
                     let connection = stream.try_clone().map_err(|_| Lost::Refused)?;
                     published
@@ -191,11 +196,9 @@ impl OutputWatch {
                     if is_stopped(&stopped) {
                         return Ok(());
                     }
-                    let watched = match protocol {
-                        Protocol::Wayland => watch_wayland(stream, &stopped, connected),
-                        Protocol::X11 { display, screen } => {
-                            watch_x11(stream, display, screen, &stopped, connected)
-                        }
+                    let watched = match &mut x11 {
+                        None => watch_wayland(stream, &stopped, connected),
+                        Some(client) => watch_x11(client, stream, &stopped, connected),
                     };
                     let Err(lost) = watched else {
                         return Ok(());
@@ -206,6 +209,7 @@ impl OutputWatch {
                     }
                     publish(match lost {
                         Lost::Closed => WatchedOutputs::CompositorLost,
+                        Lost::Replaced => WatchedOutputs::SessionOver,
                         Lost::Refused => WatchedOutputs::Unknown,
                     });
                     Err(lost)
@@ -276,21 +280,16 @@ fn is_stopped(stop: &UnixStream) -> bool {
 /// readable.
 #[cfg(target_os = "linux")]
 fn watch_x11(
+    client: &mut crate::x11::SessionClient,
     stream: UnixStream,
-    display: u16,
-    screen: usize,
     stop: &UnixStream,
     publish: impl Fn(Vec<OutputDescription>),
 ) -> Result<(), Lost> {
     use crate::x11;
-    use x11rb::{
-        connection::Connection as _,
-        protocol::{Event, xproto::AtomEnum},
-    };
+    use x11rb::protocol::{Event, xproto::AtomEnum};
 
-    let connection = x11::connect_over(stream, display, screen)?;
-    // `connect_over` admits only a screen the server has.
-    let root = connection.setup().roots[screen].root;
+    let connection = client.connect(stream)?;
+    let root = client.root(&connection);
     let changed = Cell::new(false);
     let mut subscribed = false;
     x11::follow_events(

@@ -23,7 +23,8 @@ pub enum DisplayHoldError {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::DisplayHoldError;
-    use crate::display_session::{DisplayError, DisplaySession, silent};
+    use crate::display_session::{DisplayError, DisplaySession, Protocol, silent};
+    use crate::x11::{SessionClient, follow_events};
     use std::os::unix::net::UnixStream;
 
     /// Connects to the display of this session (Wayland or X11, chosen as
@@ -43,7 +44,20 @@ mod linux {
         let session = session.map_err(|error| unreachable(error.into()))?;
         // Nobody stops the hold.
         let (_running, stop) = UnixStream::pair().map_err(|error| unreachable(error.into()))?;
-        session.follow(&stop, |stream| silent(&stream, &stop));
+        match session.protocol() {
+            Protocol::Wayland => session.follow(&stop, |stream| silent(&stream, &stop)),
+            // Only a client the server has accepted learns that it was reset
+            // for another session.
+            Protocol::X11 { display, screen } => {
+                let mut client = SessionClient::new(display, screen);
+                session.follow(&stop, |stream| {
+                    let connection = client.connect(stream)?;
+                    // Nothing is selected; the events every client gets
+                    // (MappingNotify) carry no lifetime meaning.
+                    follow_events(&connection, &stop, |_| {}, || Ok(false))
+                })
+            }
+        };
         Ok(())
     }
 }
