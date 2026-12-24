@@ -43,6 +43,34 @@ struct Process {
     /// Passes until it exits after its goodbye.
     exits_in: Option<usize>,
     ended: bool,
+    /// Its channel is closed: it has to go, whatever it shows.
+    hung_up: bool,
+}
+
+/// The manager took the picture off a monitor before another one was there.
+struct Darkness {
+    output: String,
+    /// The picture, and what the manager took its process for.
+    lost: String,
+    /// [`World::now`] then, and when the next picture came.
+    since: [u64; 3],
+    until: Option<[u64; 3]>,
+}
+
+impl std::fmt::Display for Darkness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { output, lost, .. } = self;
+        write!(f, "{output} loses {lost} before another is there; ")?;
+        let Some(until) = self.until else {
+            return f.write_str("STAYS DARK");
+        };
+        let [passes, minutes, commands] = [0, 1, 2].map(|part| until[part] - self.since[part]);
+        write!(f, "dark for {passes} passes and {minutes} minutes")?;
+        if commands > 0 {
+            write!(f, ", {commands} commands later")?;
+        }
+        Ok(())
+    }
 }
 
 /// What a process says it ran out of when it ends.
@@ -68,6 +96,9 @@ struct World {
     /// Every process that shows this one soon ends of [`Self::shortage`].
     heavy: Assignment,
     shortage: Shortage,
+    /// A process ran out of something: the manager may give up a wallpaper
+    /// that shows well.
+    ran_out: bool,
     /// Passes a process has shown [`Self::heavy`].
     borne: std::collections::BTreeMap<u32, usize>,
     /// [`Process::silent`] of a new process.
@@ -77,6 +108,26 @@ struct World {
     /// The surfaces on each monitor, the topmost last: the process that
     /// presented there and its project.
     pictures: std::collections::BTreeMap<String, Vec<(u32, PathBuf)>>,
+    /// Every picture that came to a monitor, and its project.
+    presented: Vec<(String, PathBuf)>,
+    /// Two processes do not fit into memory: the old one has to go first
+    /// (decision `shared/group-candidate-fit`).
+    scarce: bool,
+    /// The next shared process for these monitors ran out of something or was
+    /// killed: one more try may take the old picture first (decision
+    /// `shared/group-make-before-break`).
+    short_of: std::collections::BTreeSet<String>,
+    /// Pictures of processes that ended since the manager last looked.
+    just_gone: Vec<(String, PathBuf)>,
+    /// Monitors the manager left dark in passing although they were to show.
+    darkened: Vec<Darkness>,
+    /// Passes and accepted commands so far.
+    passes: u64,
+    commands: u64,
+    /// Changes that are said to show and never did.
+    unshown: Vec<String>,
+    /// Commands refused for a reason that is not the person's.
+    denied: Vec<String>,
     /// Processes that do not answer a request to leave.
     deaf: std::collections::BTreeSet<u32>,
     /// Passes between the goodbye of a process and its exit.
@@ -134,6 +185,7 @@ fn launch_children(
             order: 0,
             exits_in: None,
             ended: false,
+            hung_up: false,
         };
         started.borrow_mut().push((worker.owned.id(), process));
         worker
@@ -163,11 +215,21 @@ impl World {
             broken,
             heavy,
             shortage: Shortage::Memory,
+            ran_out: false,
             borne: Default::default(),
             start_up,
             processes: Default::default(),
             unplugged: Default::default(),
             pictures: Default::default(),
+            presented: Vec::new(),
+            scarce: false,
+            short_of: Default::default(),
+            just_gone: Vec::new(),
+            darkened: Vec::new(),
+            passes: 0,
+            commands: 0,
+            denied: Vec::new(),
+            unshown: Vec::new(),
             deaf: Default::default(),
             lingers: 0,
             accepted: None,
@@ -180,6 +242,12 @@ impl World {
             leftovers: Vec::new(),
             early_refusals: false,
         }
+    }
+
+    /// The memory of this desktop holds one process and the reserve, not two.
+    fn run_short(&mut self) {
+        self.scarce = true;
+        crate::manager_runtime::tests::write_memory(&self.fixture.root, 16 * 1024, 1536);
     }
 
     fn server(&mut self) -> &mut Server {
@@ -255,6 +323,8 @@ impl World {
         if let Err(error) = self.server().poll() {
             eprintln!("storm poll: {error:#}");
         }
+        self.just_gone.clear();
+        self.passes += 1;
         self.note_launches();
         self.server().run_accepted_work();
         self.note_launches();
@@ -286,6 +356,10 @@ impl World {
         let process = self.processes.get_mut(&pid).unwrap();
         if std::mem::replace(&mut process.receipt, true) {
             return;
+        }
+        let shown: Vec<String> = self.pictures.keys().cloned().collect();
+        for output in &shown {
+            self.takes_away(output, pid);
         }
         if group {
             self.say(
@@ -343,6 +417,8 @@ impl World {
 
     /// `pid` runs out of something, says so and ends.
     fn run_out(&mut self, pid: u32, of: Shortage) {
+        self.ran_out = true;
+        self.falls_short(pid);
         let process = self.processes.get_mut(&pid).unwrap();
         let request = process.request;
         if !std::mem::replace(&mut process.receipt, true) {
@@ -363,6 +439,80 @@ impl World {
         let surfaces = self.pictures.entry(output.into()).or_default();
         surfaces.retain(|(shown_by, _)| *shown_by != pid);
         surfaces.push((pid, project.to_owned()));
+        self.presented.push((output.into(), project.to_owned()));
+        self.short_of.remove(output);
+        let now = self.now();
+        for dark in &mut self.darkened {
+            if dark.output == output && dark.until.is_none() {
+                dark.until = Some(now);
+            }
+        }
+    }
+
+    /// The manager has `pid` leave `output`, which is to show something: another
+    /// picture has to be there first.
+    fn takes_away(&mut self, output: &str, pid: u32) {
+        let Some(surfaces) = self.pictures.get(output) else {
+            return;
+        };
+        let [(shown_by, project)] = surfaces.as_slice() else {
+            return;
+        };
+        let server = &self.fixture.server;
+        let wanted = server.enabled.contains(output) && server.desired.contains_key(output);
+        // Only another wallpaper is worth a dark monitor, and only the old
+        // process gives way.
+        let another = wanted && server.desired[output].project != *project;
+        let old = !server
+            .candidates
+            .values()
+            .any(|worker| worker.owned.id() == pid)
+            && !server
+                .group_candidates
+                .values()
+                .any(|group| group.worker.owned.id() == pid);
+        let excused = another && old && (self.scarce || self.short_of.contains(output));
+        let whole = !excused && !self.unplugged.contains(output) && !self.processes[&pid].hung_up;
+        if *shown_by == pid && wanted && whole {
+            let project = project.file_name().unwrap_or_default().to_string_lossy();
+            let lost = format!("{project} ({})", self.role(pid));
+            self.darkened.push(Darkness {
+                output: output.into(),
+                lost,
+                since: self.now(),
+                until: None,
+            });
+        }
+    }
+
+    /// Passes, minutes and accepted commands so far.
+    fn now(&self) -> [u64; 3] {
+        [self.passes, self.passed.as_secs() / 60, self.commands]
+    }
+
+    /// What the manager takes `pid` for, to understand a complaint.
+    fn role(&self, pid: u32) -> String {
+        let server = &self.fixture.server;
+        let of = |kind: &str, worker: &crate::manager_runtime::Worker| {
+            (worker.owned.id() == pid).then(|| {
+                let (stage, error) = (worker.stage, worker.error.as_deref());
+                format!("{kind}, {stage:?}, {error:?}")
+            })
+        };
+        let separate = server.active.values().map(|worker| of("shown", worker));
+        let coming = server
+            .candidates
+            .values()
+            .map(|worker| of("coming", worker));
+        let old = server.quarantine.iter().map(|worker| of("old", worker));
+        let shared = server.groups.values();
+        let shared = shared.map(|group| of("shared", &group.worker));
+        let next = server.group_candidates.values();
+        let next = next.map(|group| of("next shared", &group.worker));
+        let mut roles = separate.chain(coming).chain(old).chain(shared).chain(next);
+        roles
+            .find_map(|role| role)
+            .unwrap_or_else(|| "between roles".into())
     }
 
     /// The picture on the monitor of `output`, and the process it is from.
@@ -377,8 +527,26 @@ impl World {
         }
     }
 
+    /// The next shared process is about to run out of something or be killed.
+    fn falls_short(&mut self, pid: u32) {
+        let next = self.fixture.server.group_candidates.values();
+        for group in next.filter(|group| group.worker.owned.id() == pid) {
+            let members = group.specification.members.iter();
+            self.short_of
+                .extend(members.map(|member| member.output.clone()));
+        }
+    }
+
     /// Opens the gate of `pid` and ends it.
     fn end(&mut self, pid: u32, by: rustix::process::Signal) {
+        if by == rustix::process::Signal::KILL {
+            self.falls_short(pid);
+        }
+        for (output, surfaces) in &self.pictures {
+            let shown = surfaces.iter().filter(|(shown_by, _)| *shown_by == pid);
+            self.just_gone
+                .extend(shown.map(|(_, project)| (output.clone(), project.clone())));
+        }
         let process = self.processes.get_mut(&pid).unwrap();
         process.ended = true;
         // A process that already left has closed its end.
@@ -641,6 +809,7 @@ impl World {
             if !process.released.insert(address.ticket.request) {
                 continue;
             }
+            self.takes_away(&address.output, pid);
             if let Some(surfaces) = self.pictures.get_mut(&address.output) {
                 surfaces.retain(|(shown_by, _)| *shown_by != pid);
             }
@@ -688,10 +857,25 @@ impl World {
             } = reply
             {
                 self.accepted = Some(revision);
+                self.commands += 1;
             }
         });
         if let Err(error) = &result {
+            use wlr_control::protocol::ErrorCode;
             eprintln!("storm command refused: {error:#}: {what}");
+            // There is no such wallpaper to act on, or the person has to say
+            // `recover` first: `start` and an unchanged document do not, and
+            // what an unproven end still holds is not removed.
+            let theirs = match crate::manager_runtime::control::error_code(error, false) {
+                ErrorCode::UnknownOutput => true,
+                ErrorCode::RecoveryRequired => ["Start", "Apply", "RemoveAssignment"]
+                    .iter()
+                    .any(|command| what.starts_with(command)),
+                _ => false,
+            };
+            if !theirs {
+                self.denied.push(format!("{error:#}: {what:.200}"));
+            }
         }
         self.note_launches();
         // A stopped process says goodbye before the next pass sees it gone.
