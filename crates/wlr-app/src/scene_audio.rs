@@ -658,8 +658,8 @@ mod tests {
         let mut snapshot = SpectrumSnapshot::zero(SpectrumState::Fresh, 7);
         snapshot.sequence = 19;
         snapshot.captured_at = Some(now - Duration::from_millis(10));
-        snapshot.left[1] = 0.8;
-        snapshot.right[15] = 0.6;
+        snapshot.left[1] = 0.28;
+        snapshot.right[15] = 0.28;
         snapshot.rms = [0.25, 0.5];
         snapshot.peak = [0.75, 1.];
         let mut projection = Projection::default();
@@ -670,11 +670,11 @@ mod tests {
         let reason = "\n\u{1b}é".repeat(1000);
         let line = trace.line(now, &snapshot, &projection.bands, Some(&reason));
         assert!(line.contains("generation=7 sequence=19 age_ns=Some(10000000)"));
-        assert!(line.contains("rms=[0.25, 0.5] peak=[0.75, 1.0] raw_max=[0.8, 0.6]"));
+        assert!(line.contains("rms=[0.25, 0.5] peak=[0.75, 1.0] raw_max=[0.28, 0.28]"));
         assert!(line.ends_with(&format!("failure_reason={:?}", "?".repeat(160))));
         assert!(!line.contains('\n'));
         assert!(line.len() < 2048);
-        // Each band is as loud as it has been lately.
+        // As loud as the loudness at rest.
         assert_eq!(bands.0[1], 1.);
         assert_eq!(bands.1[15], 1.);
         assert_eq!(snapshot.sequence, 19);
@@ -696,7 +696,7 @@ mod tests {
         // publish a newer window, so `captured_at = now + 1ms` is real and fresh.
         let start = Instant::now();
         let mut projection = Projection::default();
-        let old = fresh_window(1, start - Duration::from_millis(10), 0.8);
+        let old = fresh_window(1, start - Duration::from_millis(10), 0.28);
         projection.sample64(old, start);
         assert_eq!(
             projection
@@ -707,7 +707,7 @@ mod tests {
         );
 
         let now = start + Duration::from_millis(66);
-        let newer = fresh_window(2, now + Duration::from_millis(1), 0.2);
+        let newer = fresh_window(2, now + Duration::from_millis(1), 0.07);
         let (left, _) = projection.sample64(newer, now);
         assert_eq!(
             left[1], 1.,
@@ -715,7 +715,7 @@ mod tests {
         );
         let target = projection.target.bands64[0][1];
         assert!(
-            (target - 0.292).abs() < 0.01,
+            (target - 0.261).abs() < 0.01,
             "and becomes the target: {target}"
         );
         assert_eq!(projection.captured_at, newer.captured_at);
@@ -813,8 +813,8 @@ mod tests {
         let mut value = SpectrumSnapshot::zero(SpectrumState::Fresh, 3);
         value.sequence = 1;
         value.captured_at = Some(now);
-        value.left[1] = 0.8;
-        value.right[15] = 0.6;
+        value.left[1] = 0.28;
+        value.right[15] = 0.28;
         let mut projection = Projection::default();
         let bands = projection.sample64(value, now);
         assert_eq!(bands.0[1], 1.);
@@ -841,8 +841,8 @@ mod tests {
         let mut value = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
         value.sequence = 1;
         value.captured_at = Some(now);
-        value.left[60..].fill(0.4);
-        value.right[1] = 0.2;
+        value.left[60..].fill(0.28);
+        value.right[1] = 0.28;
         let mut projection = Projection::default();
         // A beat is there in the frame that hears it.
         let beat = projection.sample(value, now);
@@ -910,7 +910,7 @@ mod tests {
         let mut s = SpectrumSnapshot::zero(SpectrumState::Fresh, 2);
         s.sequence = 5;
         s.captured_at = Some(now);
-        s.left = [1.; 64];
+        s.left = [0.28; 64];
         p.sample64(s, now);
         p.sample64(s, now + Duration::from_millis(60));
         let mut duplicate = s;
@@ -963,7 +963,7 @@ mod tests {
         let mut s = SpectrumSnapshot::zero(SpectrumState::Fresh, 1);
         s.sequence = 1;
         s.captured_at = Some(now);
-        s.left = [1.; 64];
+        s.left = [0.28; 64];
         p.sample64(s, now);
         let bands = p.sample64(s, now + Duration::from_millis(10));
         let mut newer = s;

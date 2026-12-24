@@ -1,14 +1,15 @@
 //! Levels of a spectrum against how loud the sound has been lately, as Wallpaper
 //! Engine gives them to scenes (decision `audio/scene-levels-follow-recent-loudness`).
 //! Web wallpapers get the levels as they are.
-use crate::{SpectrumSnapshot, observation_age};
+use crate::{SAMPLE_RATE, SpectrumSnapshot, observation_age, spectrum::WINDOW};
 use std::time::Instant;
 
 /// Bands of one resolution, left and right.
 pub type Stereo<const N: usize> = [[f32; N]; 2];
 
 /// One analysis window at the three resolutions of a scene. The loud parts of a
-/// song are near 1; a sudden beat may go above it for a moment.
+/// song are near 1; a sound that is suddenly louder is above it until the
+/// loudness catches up.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneLevels {
     pub bands16: Stereo<16>,
@@ -16,33 +17,31 @@ pub struct SceneLevels {
     pub bands64: Stereo<64>,
 }
 
-/// Loudest recent level of every band, which counts as 1.
+const GROUPS: usize = 8;
+const GROUP: usize = 64 / GROUPS;
+
+/// The level that counts as 1 in each group of eight neighbouring bands.
 #[derive(Debug, Clone)]
 pub struct RecentLoudness {
-    peaks16: [f32; 16],
-    peaks32: [f32; 32],
-    peaks64: [f32; 64],
+    groups: [f32; GROUPS],
     last: Option<Instant>,
 }
 
 impl RecentLoudness {
-    /// Seconds in which a peak comes near a louder sound. A beat that is louder
-    /// than what went before shows above 1 until then.
-    const RISE: f32 = 0.03;
-    /// Seconds in which a peak falls to 1/e. Short enough for the beats of a drum at
-    /// 120 a minute to stand out one by one.
-    const FALL: f32 = 0.5;
-    /// A band counts as silent below this part of the loudest one: what leaks into
-    /// an empty band is not music.
-    const LEAST_PART: f32 = 0.05;
+    /// The loudness that silence returns to, so the first sound is not blown up.
+    const AT_REST: f32 = 0.28;
+    /// Units a second it rises and falls at, where 1 is a full-scale sine.
+    const RISE: f32 = 0.29;
+    const FALL: f32 = 0.15;
+    /// A quiet group counts as this part of the loudest one: what leaks into an
+    /// empty group is not music.
+    const LEAST_PART: f32 = 0.4;
     /// Sound below this level stays small instead of filling the range.
     const LEAST_LEVEL: f32 = 0.005;
 
     pub fn new() -> Self {
         Self {
-            peaks16: [0.; 16],
-            peaks32: [0.; 32],
-            peaks64: [0.; 64],
+            groups: [Self::AT_REST; GROUPS],
             last: None,
         }
     }
@@ -50,16 +49,23 @@ impl RecentLoudness {
     /// Takes the next window. Time is that of the sound, not of the frames that
     /// show it.
     pub fn levels(&mut self, window: &SpectrumSnapshot) -> SceneLevels {
+        // A capture that catches up stamps its windows almost alike; the sound in
+        // them is still a window long each.
+        let window_long = WINDOW as f32 / SAMPLE_RATE as f32;
         let passed = match (window.captured_at, self.last) {
             (Some(at), Some(last)) => observation_age(at, last).as_secs_f32(),
-            _ => f32::INFINITY,
-        };
+            _ => window_long,
+        }
+        .max(window_long);
         self.last = window.captured_at.or(self.last);
-        let bands64 = [window.left, window.right];
+        let bands = [window.left, window.right];
+        self.groups = followed(self.groups, &bands, passed);
+        let bands64 = bands
+            .map(|channel| std::array::from_fn(|band| channel[band] / self.groups[band / GROUP]));
         SceneLevels {
-            bands16: scaled(grouped(&bands64), &mut self.peaks16, passed),
-            bands32: scaled(grouped(&bands64), &mut self.peaks32, passed),
-            bands64: scaled(bands64, &mut self.peaks64, passed),
+            bands16: loudest_of(&bands64),
+            bands32: loudest_of(&bands64),
+            bands64,
         }
     }
 }
@@ -70,32 +76,44 @@ impl Default for RecentLoudness {
     }
 }
 
-/// A coarser band is the mean of the neighbours it covers.
-fn grouped<const N: usize>(bands: &Stereo<64>) -> Stereo<N> {
-    let size = 64 / N;
-    bands.map(|channel| {
-        std::array::from_fn(|band| {
-            let covered = &channel[band * size..(band + 1) * size];
-            covered.iter().sum::<f32>() / size as f32
-        })
+/// The loudness of each group after `passed` seconds of `bands`. Both channels
+/// have one loudness, so a sound on one side stays there.
+fn followed(groups: [f32; GROUPS], bands: &Stereo<64>, passed: f32) -> [f32; GROUPS] {
+    let peaks: [f32; GROUPS] = std::array::from_fn(|group| {
+        let covered = group * GROUP..(group + 1) * GROUP;
+        bands
+            .iter()
+            .flat_map(|channel| &channel[covered.clone()])
+            .copied()
+            .fold(0., f32::max)
+    });
+    let loudest = peaks.iter().copied().fold(0., f32::max);
+    std::array::from_fn(|group| {
+        let target = if loudest == 0. {
+            RecentLoudness::AT_REST
+        } else {
+            peaks[group]
+                .max(loudest * RecentLoudness::LEAST_PART)
+                .max(RecentLoudness::LEAST_LEVEL)
+        };
+        target.clamp(
+            groups[group] - RecentLoudness::FALL * passed,
+            groups[group] + RecentLoudness::RISE * passed,
+        )
     })
 }
 
-fn scaled<const N: usize>(bands: Stereo<N>, peaks: &mut [f32; N], passed: f32) -> Stereo<N> {
-    let rise = 1. - (-passed / RecentLoudness::RISE).exp();
-    let keep = (-passed / RecentLoudness::FALL).exp();
-    for (band, peak) in peaks.iter_mut().enumerate() {
-        // Both channels have one peak, so a sound on one side stays there.
-        let level = bands[0][band].max(bands[1][band]);
-        *peak = if level > *peak {
-            *peak + (level - *peak) * rise
-        } else {
-            level.max(*peak * keep)
-        };
-    }
-    let loudest = peaks.iter().copied().fold(0., f32::max);
-    let least = RecentLoudness::LEAST_LEVEL.max(loudest * RecentLoudness::LEAST_PART);
-    bands.map(|channel| std::array::from_fn(|band| channel[band] / peaks[band].max(least)))
+/// A coarser band is the loudest of the neighbours it covers.
+fn loudest_of<const N: usize>(bands: &Stereo<64>) -> Stereo<N> {
+    let size = 64 / N;
+    bands.map(|channel| {
+        std::array::from_fn(|band| {
+            channel[band * size..(band + 1) * size]
+                .iter()
+                .copied()
+                .fold(0., f32::max)
+        })
+    })
 }
 
 #[cfg(test)]

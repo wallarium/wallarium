@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Analysis window covers 42.67 ms at the fixed 48 kHz sample rate.
-const WINDOW: usize = 2048;
+pub(crate) const WINDOW: usize = 2048;
 /// Maximum age before a published spectrum is replaced with stale zeros.
 const FRESH_FOR: Duration = Duration::from_millis(500);
 

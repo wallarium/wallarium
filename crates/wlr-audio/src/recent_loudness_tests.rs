@@ -36,63 +36,85 @@ impl Song {
 }
 
 #[test]
-fn the_loud_parts_are_near_one_at_any_volume_and_silence_is_zero() {
-    for volume in [1., 0.1, 0.03] {
+fn a_steady_tone_is_one_at_any_volume_and_silence_is_zero() {
+    for level in [0.5, 0.25, 0.05, 0.005] {
         let mut song = Song::new();
-        song.hold(0.3 * volume, 1.);
-        let loud = song.hold(0.3 * volume, 0.1);
-        assert!((loud.bands16[0][0] - 1.).abs() < 1e-3, "{volume}: {loud:?}");
-        let quiet = song.hold(0.1 * volume, 0.04);
-        assert!((quiet.bands64[1][40] - 0.363).abs() < 0.01, "{volume}");
-        let silent = song.hold(0., 0.04);
-        assert_eq!(silent.bands32, [[0.; 32]; 2]);
+        let tone = song.hold(level, 4.).bands16;
+        assert!((tone[0][0] - 1.).abs() < 1e-3, "{level}: {tone:?}");
+        assert_eq!(song.hold(0., 0.04).bands32, [[0.; 32]; 2]);
     }
 }
 
 #[test]
-fn weak_noise_and_what_leaks_into_an_empty_band_stay_small() {
+fn noise_too_weak_to_hear_is_not_blown_up() {
+    let noise = Song::new().hold(0.0005, 20.);
+    assert!(noise.bands16[0][3] <= 0.101, "{noise:?}");
+}
+
+/// Tones of 0.2, 0.1, 0.05 and 0.02 in different groups all come to 1 on the
+/// original while their quiet neighbours stay at a quarter or less.
+#[test]
+fn each_group_has_its_own_loudness_but_an_empty_one_is_not_filled() {
     let mut song = Song::new();
-    let noise = song.hold(0.001, 20.);
-    assert!(noise.bands16[0][3] <= 0.21, "{noise:?}");
-    // Bass alone, with a thousandth of it everywhere else.
-    let mut bass = [0.0003; 64];
-    bass[..4].fill(0.3);
-    let mut song = Song::new();
-    let levels = (0..400).map(|_| song.window(bass, bass)).last().unwrap();
-    assert!((levels.bands16[0][0] - 1.).abs() < 1e-3);
-    assert!(levels.bands16[0][1..].iter().all(|level| *level < 0.03));
+    let mut tones = [0.; 64];
+    (tones[4], tones[18], tones[37]) = (0.2, 0.1, 0.08);
+    tones[60] = 0.004;
+    let levels = (0..200).map(|_| song.window(tones, tones)).last().unwrap();
+    for band in [4, 18, 37] {
+        assert!((levels.bands64[0][band] - 1.).abs() < 1e-3, "{band}");
+    }
+    assert!((levels.bands64[0][60] - 0.05).abs() < 1e-3);
 }
 
 #[test]
-fn a_beat_above_what_went_before_shows_above_one_for_a_moment() {
+fn a_jump_in_volume_shows_far_above_one_until_the_loudness_catches_up() {
     let mut song = Song::new();
-    song.hold(0.1, 2.);
-    let beat = song.hold(0.4, 0.04).bands16[0][0];
-    assert!((1.05..1.5).contains(&beat), "{beat}");
-    let after = song.hold(0.4, 0.3).bands16[0][0];
-    assert!((after - 1.).abs() < 0.01, "{after}");
+    song.hold(0.05, 3.);
+    let jump = song.hold(0.5, 0.04).bands16[0][0];
+    assert!((6. ..10.).contains(&jump), "{jump}");
+    let after = song.hold(0.5, 1.6).bands16[0][0];
+    assert!((after - 1.).abs() < 1e-3, "{after}");
 }
 
 #[test]
-fn the_first_sound_does_not_jump_above_one() {
-    let first = Song::new().hold(0.2, 0.04);
-    assert_eq!(first.bands16[0], [1.; 16]);
+fn windows_stamped_alike_by_a_late_capture_count_in_full() {
+    let bands = [0.5; 64];
+    let mut regular = Song::new();
+    let mut late = Song::new();
+    for _ in 0..4 {
+        let expected = regular.window(bands, bands);
+        late.at -= WINDOW;
+        let caught_up = late.window(bands, bands);
+        let error = caught_up.bands16[0][0] - expected.bands16[0][0];
+        assert!(error.abs() < 1e-3, "{error}");
+    }
 }
 
 #[test]
-fn a_quieter_song_fills_the_range_within_half_a_second() {
+fn the_first_sound_is_measured_against_the_loudness_at_rest() {
+    let first = Song::new().hold(0.14, 0.04).bands16[0][0];
+    assert!((first - 0.5).abs() < 0.02, "{first}");
     let mut song = Song::new();
-    song.hold(0.4, 1.);
-    let at_once = song.hold(0.2, 0.04).bands16[0][0];
-    assert!((at_once - 0.544).abs() < 0.01, "{at_once}");
-    let later = song.hold(0.2, 0.5).bands16[0][0];
-    assert!((later - 1.).abs() < 0.01, "{later}");
+    song.hold(0.01, 3.);
+    song.hold(0., 1.);
+    let again = song.hold(0.14, 0.04).bands16[0][0];
+    assert!((again - 0.5).abs() < 0.06, "{again}");
 }
 
 #[test]
 fn a_side_that_is_silent_stays_silent() {
-    let levels = Song::new().window([0.3; 64], [0.; 64]);
+    let levels = Song::new().window([0.28; 64], [0.; 64]);
     assert_eq!(levels.bands16, [[1.; 16], [0.; 16]]);
+}
+
+#[test]
+fn a_coarser_band_is_the_loudest_it_covers() {
+    let mut bands = [0.; 64];
+    bands[5] = 0.28;
+    let levels = Song::new().window(bands, bands);
+    assert_eq!(levels.bands32[0][2], 1.);
+    assert_eq!(levels.bands16[0][1], 1.);
+    assert_eq!(levels.bands16[0][0], 0.);
 }
 
 /// What the default bounds of an emitter ask for: the lowest two of sixteen bands
