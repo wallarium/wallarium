@@ -4,8 +4,9 @@ use super::*;
 use crate::manager_runtime::tests::Fixture;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::{
-    accept_offer, apply_request, dispatch_request, outputs, revision_wait_unobserved, run_accepted,
-    run_until_the_loop_ends,
+    CPU_CHILD, CPU_CHILD_MODE, accept_offer, apply_request,
+    children::{Children, end_with_the_stand, sibling_command},
+    dispatch_request, outputs, revision_wait_unobserved, run_accepted, run_until_the_loop_ends,
 };
 #[cfg(target_os = "linux")]
 use wlr_control::protocol::Request;
@@ -246,8 +247,8 @@ fn launch_refused_before_spawn_when_scope_procs_cannot_open() {
     registered.scope = Some(stand_in_scope(&fixture.root));
     let ticket = registered.ticket;
     fixture.server.recovery.generations.insert(1, registered);
-    let mut command = Command::new("/bin/sleep");
-    command.arg("60");
+    let mut command = fixture.children.command(CPU_CHILD);
+    command.env(CPU_CHILD_MODE, "cpu");
     let mut spawned = false;
     let error = fixture
         .server
@@ -282,14 +283,15 @@ fn launch_with_scope_admits_on_exec_then_confirm_failure_retires_pinned_child() 
     fs::write(&procs, "").unwrap();
     let ticket = registered.ticket;
     fixture.server.recovery.generations.insert(1, registered);
-    let mut command = Command::new("/bin/sleep");
-    command.arg("60");
+    let mut command = fixture.children.command(CPU_CHILD);
+    command.env(CPU_CHILD_MODE, "cpu");
     let mut spawned = None;
     let launch = fixture
         .server
         .recovery
         .spawn_root(ticket, &mut command, |command| {
-            let child = command.spawn()?;
+            let mut child = command.spawn()?;
+            fixture.children.adopt(&mut child);
             spawned = Some((child.id(), fs::read_to_string(&procs)));
             Ok(child)
         })
@@ -335,6 +337,7 @@ fn launch_with_scope_admits_on_exec_then_confirm_failure_retires_pinned_child() 
 fn linux_scope_tree_helper() {
     use std::io::Write;
     assert_eq!(std::env::var("WLR_MANAGER_SCOPE_TREE").unwrap(), "1");
+    end_with_the_stand();
     let mut permission = String::new();
     std::io::stdin().read_line(&mut permission).unwrap();
     assert_eq!(permission, "admit\n");
@@ -351,12 +354,9 @@ fn linux_scope_tree_helper() {
         epoch: "appointed-linux-fixture".into(),
     };
     let nested = capability.create_scope(303, true).unwrap();
-    let mut command = Command::new("/bin/sleep");
-    command
-        .arg("60")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    // It outlives this root, and belongs to the same test.
+    let mut command = sibling_command(CPU_CHILD);
+    command.env(CPU_CHILD_MODE, "cpu").stdout(Stdio::null());
     nested.admit_root_on_exec(&mut command).unwrap();
     let mut child = pinned_test_child(command.spawn().unwrap());
     nested.confirm_root(&child).unwrap();
@@ -372,6 +372,7 @@ fn linux_scope_tree_helper() {
 struct KernelFixture {
     scopes: Vec<Scope>,
     roots: Vec<OwnedProcess>,
+    children: Children,
 }
 #[cfg(target_os = "linux")]
 impl KernelFixture {
@@ -453,24 +454,22 @@ fn linux_scope_root_exit_nested_descendant_and_independent_candidate() {
             capability.create_scope(302, true).unwrap(),
         ],
         roots: Vec::new(),
+        children: Children::new(),
     };
     let held = service.join(fixture.scopes[1].group.name());
     let held_directory =
         File::open(Path::new("/sys/fs/cgroup").join(held.strip_prefix("/").unwrap())).unwrap();
-    let mut active = Command::new("/bin/sleep");
-    active.arg("60");
+    let mut active = fixture.children.command(CPU_CHILD);
+    active.env(CPU_CHILD_MODE, "cpu").stdout(Stdio::null());
     fixture.scopes[0].admit_root_on_exec(&mut active).unwrap();
     let active = pinned_test_child(active.spawn().unwrap());
     fixture.roots.push(active);
     fixture.scopes[0].confirm_root(&fixture.roots[0]).unwrap();
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = fixture
+        .children
+        .command("manager_runtime::owned_scope::tests::linux_scope_tree_helper");
     command
-        .args([
-            "--exact",
-            "manager_runtime::owned_scope::tests::linux_scope_tree_helper",
-            "--ignored",
-            "--nocapture",
-        ])
+        .arg("--ignored")
         .env("WLR_MANAGER_SCOPE_TREE", "1")
         .env(
             "WLR_MANAGER_SCOPE_PARENT_FD",
@@ -481,7 +480,6 @@ fn linux_scope_root_exit_nested_descendant_and_independent_candidate() {
             ),
         )
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     fixture.scopes[1].admit_root_on_exec(&mut command).unwrap();
     let mut child = command.spawn().unwrap();
@@ -2280,14 +2278,15 @@ fn admission_refuses_a_scope_name_that_no_longer_names_the_held_group() {
     fixture.server.recovery.generations.insert(1, registered);
     fs::rename(scopes.join("worker-1"), scopes.join("moved")).unwrap();
     fs::create_dir(scopes.join("worker-1")).unwrap();
-    let mut command = Command::new("/bin/sleep");
-    command.arg("60");
+    let mut command = fixture.children.command(CPU_CHILD);
+    command.env(CPU_CHILD_MODE, "cpu");
     let mut substitute = None;
     let launch = fixture
         .server
         .recovery
         .spawn_root(ticket, &mut command, |command| {
-            let child = command.spawn()?;
+            let mut child = command.spawn()?;
+            fixture.children.adopt(&mut child);
             substitute = Some(fs::write(&procs, format!("{}\n", child.id())));
             Ok(child)
         })
@@ -2897,7 +2896,6 @@ fn a_start_right_after_a_stop_launches_once_the_old_process_is_gone() {
             }
             assert!(!server.output_requires_recovery("A"), "{what}");
             assert_eq!(server.rejections.owed("A"), Some(started), "{what}");
-            seam::drop_handed_in();
         }
     }
 }

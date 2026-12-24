@@ -5,10 +5,7 @@ use super::*;
 use std::os::fd::OwnedFd;
 use std::{
     io::{BufRead, Write},
-    os::{
-        fd::AsFd,
-        unix::fs::{DirBuilderExt, symlink},
-    },
+    os::{fd::AsFd, unix::fs::symlink},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -122,6 +119,10 @@ pub(super) fn apply_request(
     }
 }
 
+#[path = "children.rs"]
+pub(super) mod children;
+use children::Children;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[test]
@@ -234,16 +235,18 @@ pub(super) fn write_memory(root: &Path, total_mib: u64, available_mib: u64) {
 pub(super) struct Fixture {
     pub(super) root: PathBuf,
     pub(super) server: Server,
-    stdout: Vec<std::process::ChildStdout>,
+    /// Wherever the test or the manager left them, they end with the fixture.
+    pub(super) children: Children,
 }
 impl Fixture {
     pub(super) fn new() -> Self {
-        let root = crate::memory_dir::root().join(format!(
-            "wlr-manager-runtime-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        // Not named by PID: a killed test leaves its directory, and a later
+        // one can get the same number.
+        let root = tempfile::Builder::new()
+            .prefix("wlr-manager-runtime-")
+            .tempdir_in(crate::memory_dir::root())
+            .unwrap()
+            .keep();
         let state = root.join("state");
         let mut server = Server::restore(Store::open(&state).unwrap(), &state, false).unwrap();
         // CPU fixtures: the installation's helpers at fixed paths (decision `packaging/worker-paths-install-property`).
@@ -253,7 +256,7 @@ impl Fixture {
         Self {
             root,
             server,
-            stdout: Vec::new(),
+            children: Children::new(),
         }
     }
     #[cfg(target_os = "linux")]
@@ -400,148 +403,131 @@ impl Fixture {
         stdin: Stdio,
         stream: UnixStream,
     ) -> Worker {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "manager_runtime::tests::cpu_owned_child",
-                "--nocapture",
-            ])
-            .env("WLR_MANAGER_CPU_OWNED_CHILD", mode)
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
-        loop {
-            let mut line = String::new();
-            assert!(
-                reader.read_line(&mut line).unwrap() > 0,
-                "CPU child failed before signal guard"
-            );
-            if line.contains("CPU-OWNED-READY") {
-                break;
-            }
-        }
-        self.stdout.push(reader.into_inner());
-        let owned = OwnedProcess::new(child).unwrap();
-        stream.set_nonblocking(true).unwrap();
-        Worker {
-            output: output.to_owned(),
-            owned,
-            stream,
-            token: String::new(),
-            ticket: Ticket {
-                request: 1,
-                connection: 0,
-            },
-            transaction_revision: None,
-            removal_requested: false,
-            removal_refusal: None,
-            sequence: 1,
-            media_sent: None,
-            activated: None,
-            input: Vec::new(),
-            stage: Stage::Active,
-            deadline: None,
-            prepare_limit: crate::manager::worker_prepare_limit(None),
-            clean: None,
-            exit: None,
-            error: None,
-            exhausted: None,
-            exhaustion_recorded: std::cell::Cell::new(false),
-            handoff_exhaustion: None,
-            compositor_lost: false,
-            closed: false,
-            stop: WorkerStop::NotRequested,
-            candidate_retirement: CandidateRetirement::None,
-            stop_error: None,
-            stop_failures: WorkerStopFailures::default(),
-            failure_reported: std::cell::Cell::new(None),
-            preflight: "CPU fake; no native source".into(),
-            degraded: None,
-            script_generation: 0,
-            script_restarting: false,
-            launched: Launched::default(),
-            sound_rebuild: false,
-            audio_hosted: false,
-            audio_audible: false,
-            audio_detached: None,
-            sound_layers: None,
-            visual: VisualRecord::default(),
-            applied_interval: None,
-            frame_stats: None,
-            analysis: None,
-            page: Default::default(),
-            pointer_unavailable: None,
-            desktop_stacking: None,
-            applied_rate: None,
-            replaces_member: false,
+        child_worker(&mut self.children, output, mode, stdin, stream)
+    }
+}
+
+/// A worker over a child of `children` that runs `mode` of [`cpu_owned_child`]
+/// and has installed its signal guard.
+pub(super) fn child_worker(
+    children: &mut Children,
+    output: &str,
+    mode: &str,
+    stdin: Stdio,
+    stream: UnixStream,
+) -> Worker {
+    let mut child = children
+        .command(CPU_CHILD)
+        .env(CPU_CHILD_MODE, mode)
+        .stdin(stdin)
+        .spawn()
+        .unwrap();
+    children.adopt(&mut child);
+    await_ready(children.last_stdout());
+    let owned = OwnedProcess::new(child).unwrap();
+    stream.set_nonblocking(true).unwrap();
+    Worker {
+        output: output.to_owned(),
+        owned,
+        stream,
+        token: String::new(),
+        ticket: Ticket {
+            request: 1,
+            connection: 0,
+        },
+        transaction_revision: None,
+        removal_requested: false,
+        removal_refusal: None,
+        sequence: 1,
+        media_sent: None,
+        activated: None,
+        input: Vec::new(),
+        stage: Stage::Active,
+        deadline: None,
+        prepare_limit: crate::manager::worker_prepare_limit(None),
+        clean: None,
+        exit: None,
+        error: None,
+        exhausted: None,
+        exhaustion_recorded: std::cell::Cell::new(false),
+        handoff_exhaustion: None,
+        compositor_lost: false,
+        closed: false,
+        stop: WorkerStop::NotRequested,
+        candidate_retirement: CandidateRetirement::None,
+        stop_error: None,
+        stop_failures: WorkerStopFailures::default(),
+        failure_reported: std::cell::Cell::new(None),
+        preflight: "CPU fake; no native source".into(),
+        degraded: None,
+        script_generation: 0,
+        script_restarting: false,
+        launched: Launched::default(),
+        sound_rebuild: false,
+        audio_hosted: false,
+        audio_audible: false,
+        audio_detached: None,
+        sound_layers: None,
+        visual: VisualRecord::default(),
+        applied_interval: None,
+        frame_stats: None,
+        analysis: None,
+        page: Default::default(),
+        pointer_unavailable: None,
+        desktop_stacking: None,
+        applied_rate: None,
+        replaces_member: false,
+    }
+}
+
+/// Returns once the child wrote that its signal guard is installed; it
+/// writes nothing after that until it is told to stop.
+pub(super) fn await_ready(stdout: &mut std::process::ChildStdout) {
+    let mut reader = std::io::BufReader::new(stdout);
+    loop {
+        let mut line = String::new();
+        assert!(
+            reader.read_line(&mut line).unwrap() > 0,
+            "CPU child failed before signal guard"
+        );
+        if line.contains("CPU-OWNED-READY") {
+            break;
         }
     }
 }
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.server.recovery.cleanup_test_partials();
-        self.server
-            .recovery
-            .evict_parked(super::owned_scope::EvictReason::Stop);
-        for worker in self
-            .server
-            .active
-            .values_mut()
-            .chain(self.server.candidates.values_mut())
-            .chain(self.server.quarantine.iter_mut())
-        {
-            let _ = worker.owned.request_stop();
+        // An engine the manager launched itself reads its control socket
+        // until the end of the stream.
+        for worker in self.server.workers() {
+            let _ = worker.stream.shutdown(std::net::Shutdown::Both);
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let mut done = true;
-            for worker in self
-                .server
-                .active
-                .values_mut()
-                .chain(self.server.candidates.values_mut())
-                .chain(self.server.quarantine.iter_mut())
-            {
-                done &= worker.owned.try_wait().ok().flatten().is_some();
-            }
-            if done {
-                break;
-            }
-            if Instant::now() >= deadline {
-                for worker in self
-                    .server
-                    .active
-                    .values_mut()
-                    .chain(self.server.candidates.values_mut())
-                    .chain(self.server.quarantine.iter_mut())
-                {
-                    worker.owned.force_stop_for_test();
-                    let _ = worker.owned.try_wait();
-                }
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
+        self.children.end();
+        for worker in self.server.workers() {
+            children::wait_end(worker.owned.exit_fd());
         }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
 
+pub(super) const CPU_CHILD: &str = "manager_runtime::tests::cpu_owned_child";
+/// What [`cpu_owned_child`] does when it is asked to stop.
+pub(super) const CPU_CHILD_MODE: &str = "WLR_MANAGER_CPU_OWNED_CHILD";
+
+/// Lives until it is asked to stop or its stand ends: it has no time limit.
 #[test]
 fn cpu_owned_child() {
-    let Ok(mode) = std::env::var("WLR_MANAGER_CPU_OWNED_CHILD") else {
+    let Ok(mode) = std::env::var(CPU_CHILD_MODE) else {
         return;
     };
-    // Hang guard only: the test parent reaps or kills this child much earlier.
-    const HANG: Duration = Duration::from_secs(60);
+    children::end_with_the_stand();
     let mut stop = wlr_platform::StopToken::default();
     let _guard = crate::termination::install(&mut stop).unwrap();
     let stop_signals = matches!(mode.as_str(), "fail-on-second-stop" | "gated-exit").then(|| {
         let (read, wake) = UnixStream::pair().unwrap();
         wake.set_nonblocking(true).unwrap();
-        read.set_read_timeout(Some(HANG)).unwrap();
         let registration = crate::termination::wake_on_termination(&wake).unwrap();
         (read, registration)
     });
@@ -561,7 +547,6 @@ fn cpu_owned_child() {
         signals.read_exact(&mut signal).unwrap();
         if mode == "gated-exit" {
             let mut gate = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
-            gate.set_read_timeout(Some(HANG)).unwrap();
             gate.read_exact(&mut [0]).expect("read worker exit release");
             return;
         }
@@ -570,8 +555,7 @@ fn cpu_owned_child() {
         signals.read_exact(&mut signal).unwrap();
         std::process::exit(3);
     }
-    let limit = Instant::now() + HANG;
-    while (mode == "hung" || !stop.is_stopped()) && Instant::now() < limit {
+    while mode == "hung" || !stop.is_stopped() {
         thread::sleep(Duration::from_millis(5));
     }
     if mode == "wait-for-release-on-stop" {
@@ -698,13 +682,7 @@ fn signal_interrupted_worker_wire_still_certifies_clean_quiesce() {
 pub(super) fn await_exit(worker: &Worker) {
     let pid = rustix::process::Pid::from_raw(worker.owned.id() as i32).unwrap();
     let ended = wlr_process::exit_watch::exit_fd(pid).unwrap();
-    let mut events = [rustix::event::PollFd::new(
-        &ended,
-        rustix::event::PollFlags::IN,
-    )];
-    while let Err(error) = rustix::event::poll(&mut events, None) {
-        assert_eq!(error, rustix::io::Errno::INTR);
-    }
+    children::wait_exit(&ended);
 }
 
 #[cfg(target_os = "linux")]
@@ -2311,7 +2289,7 @@ fn failed_live_candidate(
         // The first SIGTERM must have reached the child before terminate sends
         // the second one. The child stays live between the two signals.
         let mut first_stop = String::new();
-        std::io::BufReader::new(fixture.stdout.last_mut().unwrap())
+        std::io::BufReader::new(fixture.children.last_stdout())
             .read_line(&mut first_stop)
             .unwrap();
         assert_eq!(first_stop.trim(), "CPU-OWNED-FIRST-STOP");
@@ -11043,6 +11021,7 @@ fn worker_handshake_child() {
     ) else {
         return;
     };
+    children::end_with_the_stand();
     let options = BTreeMap::from([
         ("--connect".to_owned(), connect),
         ("--token".to_owned(), token),
@@ -11052,17 +11031,18 @@ fn worker_handshake_child() {
 }
 
 #[cfg(target_os = "linux")]
-/// An engine that closes its output and lives `seconds` without connecting.
-fn silent_engine(root: &Path, seconds: u32) -> File {
-    let path = root.join("silent-engine");
+/// An engine that closes its output and lives without connecting.
+fn silent_engine(fixture: &Fixture) -> File {
+    let path = fixture.root.join("silent-engine");
+    let lifeline = fixture.children.lifeline_path();
     fs::write(
         &path,
         format!(
             "#!/usr/bin/python3\n\
-             import os, time\n\
+             import os\n\
              os.close(1)\n\
              os.close(2)\n\
-             time.sleep({seconds})\n"
+             open({lifeline:?}, 'rb').read()\n"
         ),
     )
     .unwrap();
@@ -11121,8 +11101,8 @@ fn worker_launch_times_out_at_the_manager_deadline() {
     let mut fixture = Fixture::new();
     let assignment = fixture.assignment("A");
     fixture.install(vec![assignment.clone()]);
+    fixture.server.engine = silent_engine(&fixture);
     let server = &mut fixture.server;
-    server.engine = silent_engine(&fixture.root, 3);
     let ticket = Ticket {
         request: 22,
         connection: 0,
@@ -11143,17 +11123,10 @@ fn worker_launch_times_out_at_the_manager_deadline() {
 #[cfg(target_os = "linux")]
 #[test]
 fn worker_handshake_poll_does_not_wait_and_sees_an_exit() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let handshake = WorkerHandshake::open(&fixture.server.directory, HANDSHAKE_TOKEN).unwrap();
     let path = handshake.path().to_owned();
-    let child = Command::new("sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut owned = OwnedProcess::new(child).unwrap();
+    let mut owned = fixture.cpu_worker("A").0.owned;
     let deadline = Instant::now() + Duration::from_secs(30);
 
     let started = Instant::now();
@@ -11177,21 +11150,16 @@ fn worker_handshake_poll_does_not_wait_and_sees_an_exit() {
 #[cfg(target_os = "linux")]
 #[test]
 fn worker_waiting_for_its_bootstrap_stops_on_sigterm() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let handshake = WorkerHandshake::open(&fixture.server.directory, HANDSHAKE_TOKEN).unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "manager_runtime::tests::worker_handshake_child",
-            "--nocapture",
-        ])
+    let mut child = fixture
+        .children
+        .command("manager_runtime::tests::worker_handshake_child")
         .env("WLR_MANAGER_WORKER_CONNECT", handshake.path())
         .env("WLR_MANAGER_WORKER_TOKEN", HANDSHAKE_TOKEN)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    fixture.children.adopt(&mut child);
     let mut owned = OwnedProcess::new(child).unwrap();
     let _stream = handshake
         .accept_until(&owned, Instant::now() + Duration::from_secs(10))
