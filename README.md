@@ -7,9 +7,10 @@ English · [Русский](README.ru.md) · **[Install](#quick-start)** · [Why
 <p align="center">
   <img src="docs/images/hero.webp" alt="Wallarium on a desktop: the tray menu opens the library, a click changes the wallpaper from a snowy cabin to a purple sea, the colours of the shell follow, then comes a foggy forest with its own clock switched on, and the cabin again" width="960">
 </p>
-<p align="center"><sub>
-<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2282120494">Winter Comfy</a>, <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255">Purple Ocean</a> and <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2142532648">Foggy Forest</a> from the Steam Workshop, chosen in Wallarium. The shell is Dux Modular Shell, and a plugin makes its colours follow the wallpaper.
-</sub></p>
+<p align="center">
+The colours of the desktop change here thanks to a separate <a href="https://github.com/wallarium/wallarium-dms">plugin for Dux Modular Shell</a>.<br>
+<sub>Wallpapers from the Steam Workshop: <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2282120494">Winter Comfy</a>, <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255">Purple Ocean</a> and <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2142532648">Foggy Forest</a></sub>
+</p>
 
 Wallarium plays scene, video and web wallpapers from [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/).
 You pick them in the app window, and each monitor can have its own. Wallpaper Engine itself does not need to run.

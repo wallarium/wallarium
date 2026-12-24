@@ -7,9 +7,10 @@
 <p align="center">
   <img src="docs/images/hero.webp" alt="Wallarium на рабочем столе: из меню в трее открывается библиотека, по щелчку домик в снегу сменяется фиолетовым морем, вслед за обоями меняются цвета оболочки, потом появляется туманный лес, на нём включают часы, и снова домик" width="960">
 </p>
-<p align="center"><sub>
-<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2282120494">Winter Comfy</a>, <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255">Purple Ocean</a> и <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2142532648">Foggy Forest</a> из Мастерской Steam: обои выбирают в Wallarium, а цвета оболочки, Dux Modular Shell, меняются вслед за ними благодаря плагину.
-</sub></p>
+<p align="center">
+Цвета рабочего стола здесь меняет отдельный <a href="https://github.com/wallarium/wallarium-dms">плагин для Dux Modular Shell</a>.<br>
+<sub>Обои из Мастерской Steam: <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2282120494">Winter Comfy</a>, <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255">Purple Ocean</a> и <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2142532648">Foggy Forest</a></sub>
+</p>
 
 Wallarium показывает сцены, видео и веб-обои из [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/).
 Обои выбираются в окне приложения, на каждый монитор можно поставить свои. Запускать сам Wallpaper Engine не нужно.
