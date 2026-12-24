@@ -140,16 +140,12 @@ const VERSION: [i32; 8] = [158, 0, 7, 3749, 158, 0, 8127, 108];
 const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(10);
 
 // Aborting on unwind is intentional: CEF may retain callbacks/native threads. This
-// guard must outlive every post-initialize stack value and prevent Library::drop
-// until the explicit main-thread shutdown has completed.
-struct InitializedLifetime {
-    armed: bool,
-}
+// guard must outlive every post-initialize stack value; the process otherwise ends in
+// `leave`, and nothing after `cef_initialize` returns.
+struct InitializedLifetime;
 impl Drop for InitializedLifetime {
     fn drop(&mut self) {
-        if self.armed {
-            abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
-        }
+        abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
     }
 }
 struct UnloadSentinel {
@@ -444,13 +440,32 @@ fn fail_gpu_path(output: &File, fault: CopyFault) -> ! {
     } else {
         cef_gpu_frames::PROTOCOL_EXIT_CODE
     };
+    // No GPU source lease is released back to CEF on failure.
+    exit_now(exit_code, CALLBACK_DRAIN_TIMEOUT)
+}
+
+/// Ends the process as it is, once queued diagnostics are written.
+fn exit_now(code: u8, drain: Duration) -> ! {
     unsafe extern "C" {
         fn _exit(status: std::ffi::c_int) -> !;
     }
-    super::diagnostic::drain_before_exit(CALLBACK_DRAIN_TIMEOUT);
+    super::diagnostic::drain_before_exit(drain);
     // SAFETY: _exit takes a process status and never returns or runs CEF's
-    // atexit handlers. No GPU source lease is released back to CEF on failure.
-    unsafe { _exit(i32::from(exit_code)) }
+    // atexit handlers.
+    unsafe { _exit(i32::from(code)) }
+}
+
+/// The end of the browser process. CEF is not shut down: that would only release what goes
+/// with the process and its private file system anyway, and takes a busy machine seconds.
+fn leave(outcome: Result<(), WebError>) -> ! {
+    let code = match outcome {
+        Ok(()) => 0,
+        Err(error) => {
+            diagnostic(format_args!("CEF helper: {error}"));
+            1
+        }
+    };
+    exit_now(code, super::diagnostic::DRAIN_TIMEOUT)
 }
 
 /// State that exists once per helper process and outlives every browser view.
@@ -615,16 +630,13 @@ impl View {
         self.generation.store(generation, Ordering::Release);
         self.document_ready.store(false, Ordering::Release);
         // Queue the display update before arming captures for the new generation.
-        // Only the view whose size changed the output retries a capture of the old size.
-        let output_changed = self
-            .process
-            .wayland
-            .as_ref()
-            .is_some_and(|stub| stub.set_view(self.id, viewport.physical_size()));
+        if let Some(stub) = &self.process.wayland {
+            stub.set_view(self.id, viewport.physical_size());
+        }
         self.readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
-            .resize(generation, super::readiness::now(), output_changed);
+            .resize(generation);
         clear_pending_paints(self);
     }
 
@@ -961,26 +973,6 @@ impl ViewRoots {
         // view's browser has closed. Release on this UI thread races with nothing.
         ReleasableRoots(self).release();
         None
-    }
-
-    /// Fails closed unless each root holds exactly its own reference, then hands
-    /// the roots over for release.
-    ///
-    /// # Safety
-    /// Call only on the initialization thread after `cef_shutdown` returned, so a
-    /// count of one proves that CEF holds no reference to the root.
-    unsafe fn check_after_shutdown(self) -> ReleasableRoots {
-        // After CEF shutdown foreign references must be gone; otherwise fail
-        // closed/abort instead of freeing potentially referenced memory or unloading
-        // native code.
-        let counts = self.counts();
-        if counts != [1; 8] {
-            diagnostic(format_args!(
-                "CEF retained handler references after shutdown: {counts:?}"
-            ));
-            abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
-        }
-        ReleasableRoots(self)
     }
 }
 
@@ -1627,22 +1619,26 @@ unsafe extern "C" fn capture_result(
                 return;
             }
         }
-        let expected = {
-            let mut readiness = view
-                .readiness
-                .lock()
-                .unwrap_or_else(|_| std::process::abort());
-            if success != 0 {
-                readiness.answered(id);
-            }
-            readiness.expected(id).is_some()
-        } || view
-            .activation
+        let expected = view
+            .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .expected(id)
-            .is_some();
+            .is_some()
+            || view
+                .activation
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .expected(id)
+                .is_some();
         if !expected {
+            // Too late for a newer size or document, but the page has drawn it.
+            if success != 0 {
+                view.readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .answered(id);
+            }
             return;
         }
         #[cfg(debug_assertions)]
@@ -1714,6 +1710,7 @@ fn finish_capture(view: &View, id: i32, extent: Result<[u32; 2], WebError>) {
         }
         Ok(_) => {}
     }
+    readiness.answered(id);
     readiness.captured(id);
     drop(readiness);
     view.activation
@@ -2903,7 +2900,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     settings.locales_dir_path = locales_path;
     // SAFETY: args/settings backing strings live through initialization; callback
     // roots have stable addresses. Linux sandbox is enabled and null app is supported.
-    let mut lifetime_guard = InitializedLifetime { armed: true };
+    let _lifetime_guard = InitializedLifetime;
     // SAFETY: guarded main-thread initialization uses live args/settings backing
     // strings and verified ABI; stable callback roots remain alive through shutdown.
     let initialized =
@@ -2953,23 +2950,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
             &mut asset_server,
         )
     });
-    // run_process returns only once every browser has closed; the loop state of the
-    // views, which owns CEF references, is gone before shutdown.
-    let retired = views.into_retired();
-    // SAFETY: every browser closed before this point; all view roots/View/Library
-    // stay alive throughout shutdown. This executes on the original initialization
-    // thread, and no later CEF function is called.
-    unsafe {
-        (api.cef_shutdown)();
-    }
-    let roots: Vec<_> = retired
-        .into_iter()
-        // SAFETY: cef_shutdown has just returned on this initialization thread.
-        .map(|roots| unsafe { roots.check_after_shutdown() })
-        .collect();
-    lifetime_guard.armed = false;
-    roots.into_iter().for_each(ReleasableRoots::release);
-    outcome
+    leave(outcome)
 }
 
 /// Process parameters every view of the instance is built from.
@@ -3030,7 +3011,7 @@ fn build_view(
         .as_ref()
         .is_some_and(|stub| stub.set_view(params.id, params.viewport.physical_size()))
     {
-        readiness.resize(params.generation, super::readiness::now(), true);
+        readiness.resize(params.generation);
     }
     Ok(Arc::new(View {
         id: params.id,
@@ -3270,13 +3251,6 @@ impl Views {
         }
     }
 
-    /// The instance stops: every open view closes.
-    fn close_all(&mut self, fault: &mut LoopFault<'_>) {
-        while let Some(view) = self.open.pop() {
-            self.close(view, fault);
-        }
-    }
-
     fn close(&mut self, mut view: OpenView, fault: &mut LoopFault<'_>) {
         view.page.stop();
         view.page.close_browser(fault);
@@ -3288,15 +3262,15 @@ impl Views {
 
     /// Retires each view whose browser reported `before_close`: its sender and buffers
     /// go, its roots wait for CEF's last reference, and a view the host closed releases
-    /// its place, which the host learns from a view-closed status. A browser not closed
-    /// within 2 s aborts: CEF must never shut down with a live browser.
+    /// its place, which the host learns from a view-closed status. A browser that
+    /// does not close at all hangs: the process ends, and the host gets a new one.
     fn progress_close(&mut self, fault: &mut LoopFault<'_>) {
         let mut index = 0;
         while index < self.closing.len() {
             let closing = &mut self.closing[index];
             closing.view.page.close_browser(fault);
             if !closing.view.page.closed() {
-                if closing.since.elapsed() > Duration::from_secs(2) {
+                if closing.since.elapsed() > crate::cef_caps::LEAVING_LIMIT {
                     abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
                 }
                 index += 1;
@@ -3366,11 +3340,6 @@ impl Views {
         }
     }
 
-    /// No view is open or closing: the instance may shut CEF down.
-    fn closed(&self) -> bool {
-        self.open.is_empty() && self.closing.is_empty()
-    }
-
     /// The status of the first view, open or closing, whose renderer ended; an error
     /// for a termination CEF 158 does not define.
     fn renderer_terminated(&self) -> Option<Result<Header, WebError>> {
@@ -3405,16 +3374,6 @@ impl Views {
             .map(|open| &mut open.page.frames)
             .collect();
         channel.dispatch_acks(&mut senders, last)
-    }
-
-    /// The roots left for the check after `cef_shutdown`. A view still open or closing
-    /// here would shut CEF down with a live browser: abort instead.
-    fn into_retired(self) -> Vec<ViewRoots> {
-        if !self.closed() {
-            diagnostic(format_args!("CEF158: shutdown with a live browser"));
-            abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
-        }
-        self.retiring
     }
 }
 
@@ -5560,7 +5519,7 @@ fn spectrum_levels(control: &[u8]) -> Result<Option<SpectrumLevels>, WebError> {
     }))
 }
 
-/// `WLHB`/`WLST`: a fixed instance control that must equal `expected` exactly.
+/// `WLHB`/`WLGR`: a fixed instance control that must equal `expected` exactly.
 fn instance_control(
     control: &[u8],
     expected: [u8; cef_ipc::INSTANCE_CONTROL_BYTES],
@@ -5609,13 +5568,6 @@ fn route_control(
             Addressed::Skip(bytes) => ControlStep::Next(bytes),
             Addressed::Instance(InstanceControl::Heartbeat) => {
                 instance_control(control_bytes, cef_ipc::heartbeat(), fault)
-            }
-            Addressed::Instance(InstanceControl::Stop) => {
-                let step = instance_control(control_bytes, cef_ipc::stop(), fault);
-                if matches!(step, ControlStep::Next(_)) {
-                    fault.stop();
-                }
-                step
             }
             Addressed::Instance(InstanceControl::Spectrum) => {
                 match spectrum_levels(control_bytes) {
@@ -5845,7 +5797,7 @@ fn read_control(
 /// Runs the helper UI loop: pumps CEF, reads and routes control, sends PCM and heartbeats,
 /// and drives every open view through each turn. Process steps (pump, control, PCM,
 /// heartbeat, asset server, frame ACKs) run once a turn, page steps once per open view.
-/// The loop ends after a stop once every browser has closed.
+/// The loop ends with a stop once the host has been told of a renderer that ended.
 fn run_process(
     api: &CefApi,
     process: &Arc<Process>,
@@ -5968,9 +5920,8 @@ fn run_process(
         send_gpu_launched(output, &mut gpu_told, &mut fault);
         send_renderer_terminated(output, &mut terminated, &mut fault);
         if process.stopping.load(Ordering::Acquire) {
-            views.close_all(&mut fault);
-            if views.sound.sender.clear(&process.audio.mailbox).is_err() {
-                process.audio.fail(PcmFault::Recycle);
+            if terminated.is_none() {
+                break;
             }
             phases.finish(UiPhase::Control, &mut phase);
         } else {
@@ -5996,9 +5947,6 @@ fn run_process(
             phases.finish(UiPhase::Publication, &mut phase);
         }
         views.service_closing(output, &mut fault);
-        if process.stopping.load(Ordering::Acquire) && views.closed() && terminated.is_none() {
-            break;
-        }
         for page in views.pages_mut() {
             page.tick_media(api);
         }
@@ -6262,8 +6210,8 @@ mod tests {
             "a control for a view the helper does not hold is never applied to its page"
         );
         assert_eq!(
-            super::address(&ids, &cef_ipc::stop()).unwrap(),
-            Some(Addressed::Instance(cef_ipc::InstanceControl::Stop)),
+            super::address(&ids, &cef_ipc::heartbeat()).unwrap(),
+            Some(Addressed::Instance(cef_ipc::InstanceControl::Heartbeat)),
             "instance controls carry no view"
         );
         assert_eq!(super::address(&ids, b"WLVP\x02\0").unwrap(), None);
@@ -7110,12 +7058,31 @@ mod tests {
 
     #[test]
     fn a_capture_of_another_size_or_without_an_image_qualifies_no_draw() {
-        for extent in [Ok([2, 1]), Err(WebError::Limit("no image"))] {
+        for (extent, fails) in [
+            (Ok([2, 1]), false),
+            (Err(WebError::Limit("no image")), true),
+        ] {
             let (view, id) = capturing_state(crate::cef_general::Outcome::Applied);
             finish_capture(&view, id, extent);
             assert!(!draw(&view, CopyOutcome::Copied));
-            assert!(view.readiness.lock().unwrap().fault().is_some());
+            let readiness = view.readiness.lock().unwrap();
+            assert_eq!(readiness.fault().is_some(), fails);
+            assert_eq!(readiness.answers(), 0, "not what the page was asked for");
         }
+    }
+
+    #[test]
+    fn a_page_that_never_gets_to_its_new_size_is_given_up_for_a_new_browser() {
+        let view = shown_state();
+        view.readiness.lock().unwrap().resize(2);
+        let given_up = given_up(&view, |second| {
+            let now = Duration::from_secs(second);
+            let mut ready = view.readiness.lock().unwrap();
+            let id = ready.request(now, 1).unwrap().id;
+            ready.captured_other_size(id, now);
+        });
+        assert_eq!(given_up, Some((30, Debt::Picture)));
+        assert!(view.readiness.lock().unwrap().fault().is_none());
     }
 
     #[test]
@@ -8141,7 +8108,7 @@ mod tests {
         let given_up = given_up(&view, |second| {
             let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
-            ready.resize(second + 2, now, false);
+            ready.resize(second + 2);
             ready.request(now, 1).expect("another capture is asked for");
         });
         assert_eq!(given_up, Some((30, Debt::Picture)));
@@ -8180,7 +8147,7 @@ mod tests {
             let drawing = given_up(&view, |second| {
                 let now = Duration::from_secs(second);
                 let mut ready = view.readiness.lock().unwrap();
-                ready.resize(second + 2, now, false);
+                ready.resize(second + 2);
                 asked.push_back(ready.request(now, 1).unwrap().id);
                 if asked.len() > behind {
                     ready.answered(asked.pop_front().unwrap());
@@ -8194,7 +8161,7 @@ mod tests {
         let drawing = given_up(&view, |second| {
             let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
-            ready.resize(second + 2, now, false);
+            ready.resize(second + 2);
             let id = ready.request(now, 1).unwrap().id;
             ready.answered(id);
             ready.captured(id);
@@ -8218,10 +8185,7 @@ mod tests {
             .unwrap()
             .request(ticket(1, true))
             .unwrap();
-        view.readiness
-            .lock()
-            .unwrap()
-            .resize(2, Duration::ZERO, true);
+        view.readiness.lock().unwrap().resize(2);
         let change = Page::Shown(Owed {
             change: Some(1),
             ..Owed::default()

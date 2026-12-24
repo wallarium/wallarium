@@ -376,17 +376,10 @@ count = 1
 
 [[exception]]
 check = "sleep"
-path = "crates/wlr-web/src/cef_contained.rs"
-reason = "Contained CEF shutdown polls until the browser scope is empty."
+path = "crates/wlr-web/src/cef_session.rs"
+reason = "The startup test helper polls for scope attestation."
 debt = "web-poll-sleep"
 count = 1
-
-[[exception]]
-check = "sleep"
-path = "crates/wlr-web/src/cef_session.rs"
-reason = "CEF shutdown polls for retirement, and the startup test helper polls for scope attestation."
-debt = "web-poll-sleep"
-count = 2
 
 [[exception]]
 check = "sleep"

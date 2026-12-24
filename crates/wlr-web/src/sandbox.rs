@@ -489,8 +489,8 @@ fn systemctl_within(
     Ok(Some((status.success(), diagnostic)))
 }
 
-/// Stops a user-manager scope within 2.5 seconds and resets its failed state
-/// within one more; an already absent unit counts as stopped.
+/// Has the user manager drop a scope whose processes were killed, and resets its failed
+/// state; an already absent unit counts as stopped.
 pub(crate) fn stop_scope(
     systemctl: &crate::cef_tools::ScopeTool,
     unit: &str,
@@ -498,7 +498,7 @@ pub(crate) fn stop_scope(
     match systemctl_within(
         systemctl,
         &["stop", unit],
-        Duration::from_millis(2500),
+        crate::cef_caps::LEAVING_LIMIT,
         true,
     )? {
         None => {

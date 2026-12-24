@@ -420,7 +420,7 @@ fn failed_navigation(entry: &str, expected: &str) {
             // refused before poll_frame reports the fault.
             let accepted = submit(&mut session, 0);
             assert!(
-                accepted || (navigating && session.instance.disconnected_since.is_some()),
+                accepted || (navigating && session.instance.leaving_since.is_some()),
                 "authored command refused by a live helper: {}",
                 session.diagnostics()
             );
@@ -480,15 +480,8 @@ fn external_main_navigation_is_cancelled_inside_project_boundary() {
     failed_navigation("nav-external.html", "leaves isolated project origin");
 }
 
-// A helper's deliberate exit(1) is operational failure, not evidence of failed
-// retirement. Inspect private ownership and the sticky cleanup failure separately.
 fn retire_after_fault(session: &mut CefInstance) {
-    if let Err(error) = session.stop() {
-        assert!(
-            matches!(error, WebError::Browser(ref message) if message.starts_with("CEF helper exited ") && message.contains("exit status: 1")),
-            "unexpected retirement error: {error}"
-        );
-    }
+    session.stop().expect("the helper has ended by itself");
     assert!(session.instance.child.is_none());
     assert!(session.instance.scope().is_none());
     assert!(session.instance.cleanup_failure.is_none());

@@ -2,8 +2,9 @@
 //! `tools/web_contained_probe.py` runs it as the main process of a transient
 //! `Delegate=yes`, `DelegateSubgroup=manager` user unit; it never runs in a
 //! plain test session (it is `#[ignore]` and needs the probe's state dir).
-use super::Scope;
+use super::{Scope, end_systemd_scope, systemd_group};
 use crate::{
+    cef_caps::LEAVING_LIMIT,
     cef_scope_limits::{ScopeLimits, ViewCount},
     sandbox::ScopeProfile,
 };
@@ -223,4 +224,31 @@ fn live_contained_scope_rewrites_view_limits() {
             "three": [three.memory_max, three.pids_max],
         })
     );
+}
+
+/// The kernel wakes the wait for the end of a scope: a plain file of a fixture cannot
+/// show that. What the scope holds ignores a polite stop.
+#[test]
+#[ignore = "requires a systemd user manager for a scope that stands in for a browser's"]
+fn a_scope_is_ended_at_once_and_its_end_is_noticed() {
+    let unit = format!("wlr-web-end-test-{}.scope", std::process::id());
+    let mut child = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", &format!("--unit={unit}")])
+        .args(["sh", "-c", "trap '' TERM; sleep 600 & sleep 600"])
+        .spawn()
+        .expect("systemd-run");
+    let until = Instant::now() + LEAVING_LIMIT;
+    while systemd_group(child.id(), &unit).is_err() {
+        assert!(Instant::now() < until, "the scope started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let killed = Instant::now();
+    end_systemd_scope(child.id(), &unit).expect("ended");
+    assert!(
+        killed.elapsed() < LEAVING_LIMIT / 2,
+        "{:?}",
+        killed.elapsed()
+    );
+    child.wait().expect("reaped");
+    end_systemd_scope(child.id(), &unit).expect("nothing is left to end");
 }

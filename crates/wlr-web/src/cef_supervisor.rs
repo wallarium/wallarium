@@ -3,18 +3,13 @@
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use super::{CLOSE_GRACE, ResourceCounts, StopCause};
+use super::{LEAVING_LIMIT, ResourceCounts, StopCause};
 use crate::WebError;
 use crate::cef_ipc::{HEADER_BYTES, Header};
 
-pub(crate) const DELIVERY: Duration = Duration::from_millis(200);
-// After reaping, allow the host to drain a full status pipe within its delivery grace.
-const FINAL_WRITE_BUDGET: Duration = Duration::from_millis(150);
-const GRACE_NS: u64 = 2_000_000_000;
-const DELIVERY_NS: u64 = 200_000_000;
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
 const MASK: u64 = (1 << 62) - 1;
 const COUNT_MASK: u64 = (1 << 14) - 1;
 
@@ -27,21 +22,14 @@ fn decode_count(bits: u64) -> Option<u64> {
     (bits & COUNT_MASK).checked_sub(1)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Phase {
-    Closing,
-    Final {
-        signal: bool,
-        status: u8,
-        counts: ResourceCounts,
-    },
-}
+/// How the browser ended, told by the supervisor once it has reaped it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Record {
     pid: u32,
     cause: StopCause,
-    deadline: u64,
-    phase: Phase,
+    signal: bool,
+    status: u8,
+    counts: ResourceCounts,
 }
 
 fn invalid() -> WebError {
@@ -52,8 +40,7 @@ fn cause_bits(cause: StopCause) -> u64 {
         StopCause::HostEof => 1,
         StopCause::HostReadError => 2,
         StopCause::HostLeaseExpired => 3,
-        StopCause::SandboxInputClosed => 5,
-        StopCause::SandboxInputError => 6,
+        StopCause::SandboxNotEnding => 5,
         StopCause::ChildExit => 7,
         StopCause::ChildSignal => 8,
     }
@@ -63,8 +50,7 @@ fn decode_cause(bits: u64) -> Result<StopCause, WebError> {
         1 => Ok(StopCause::HostEof),
         2 => Ok(StopCause::HostReadError),
         3 => Ok(StopCause::HostLeaseExpired),
-        5 => Ok(StopCause::SandboxInputClosed),
-        6 => Ok(StopCause::SandboxInputError),
+        5 => Ok(StopCause::SandboxNotEnding),
         7 => Ok(StopCause::ChildExit),
         8 => Ok(StopCause::ChildSignal),
         _ => Err(invalid()),
@@ -72,26 +58,17 @@ fn decode_cause(bits: u64) -> Result<StopCause, WebError> {
 }
 impl Record {
     fn header(self) -> Header {
-        let phase = match self.phase {
-            Phase::Closing => 1 << 4,
-            Phase::Final {
-                signal,
-                status,
-                counts,
-            } => {
-                (2 << 4)
-                    | ((if signal { 2 } else { 1 }) << 10)
-                    | (u64::from(status) << 12)
-                    | (count_bits(counts.oom) << 20)
-                    | (count_bits(counts.oom_kill) << 34)
-                    | (count_bits(counts.pids_max) << 48)
-            }
-        };
         Header {
             kind: crate::cef_ipc::Kind::Supervisor,
             generation: u64::from(self.pid),
-            sequence: VERSION | phase | (cause_bits(self.cause) << 6),
-            nanos: self.deadline,
+            sequence: VERSION
+                | (cause_bits(self.cause) << 6)
+                | ((if self.signal { 2 } else { 1 }) << 10)
+                | (u64::from(self.status) << 12)
+                | (count_bits(self.counts.oom) << 20)
+                | (count_bits(self.counts.oom_kill) << 34)
+                | (count_bits(self.counts.pids_max) << 48),
+            nanos: 0,
             width: 0,
             height: 0,
             payload: 0,
@@ -103,7 +80,8 @@ impl Record {
         if header.kind != crate::cef_ipc::Kind::Supervisor
             || pid == 0
             || bits & !MASK != 0
-            || bits & 15 != VERSION
+            || bits & 63 != VERSION
+            || header.nanos != 0
             || header.width != 0
             || header.height != 0
             || header.payload != 0
@@ -111,66 +89,37 @@ impl Record {
             return Err(invalid());
         }
         let cause = decode_cause((bits >> 6) & 15)?;
-        let child_cause = matches!(cause, StopCause::ChildExit | StopCause::ChildSignal);
-        if (header.nanos == 0) != child_cause {
+        let exit_kind = (bits >> 10) & 3;
+        let status = ((bits >> 12) & 255) as u8;
+        if !matches!(exit_kind, 1 | 2)
+            || (exit_kind == 2 && !(1..=64).contains(&status))
+            || (cause == StopCause::ChildExit && exit_kind != 1)
+            || (cause == StopCause::ChildSignal && exit_kind != 2)
+        {
             return Err(invalid());
         }
-        let phase = match (bits >> 4) & 3 {
-            1 if bits >> 10 == 0 && !child_cause => Phase::Closing,
-            2 => {
-                let exit_kind = (bits >> 10) & 3;
-                let status = ((bits >> 12) & 255) as u8;
-                if !matches!(exit_kind, 1 | 2)
-                    || (exit_kind == 2 && !(1..=64).contains(&status))
-                    || (cause == StopCause::ChildExit && exit_kind != 1)
-                    || (cause == StopCause::ChildSignal && exit_kind != 2)
-                {
-                    return Err(invalid());
-                }
-                Phase::Final {
-                    signal: exit_kind == 2,
-                    status,
-                    counts: ResourceCounts {
-                        oom: decode_count(bits >> 20),
-                        oom_kill: decode_count(bits >> 34),
-                        pids_max: decode_count(bits >> 48),
-                    },
-                }
-            }
-            _ => return Err(invalid()),
-        };
         Ok(Self {
             pid,
             cause,
-            deadline: header.nanos,
-            phase,
+            signal: exit_kind == 2,
+            status,
+            counts: ResourceCounts {
+                oom: decode_count(bits >> 20),
+                oom_kill: decode_count(bits >> 34),
+                pids_max: decode_count(bits >> 48),
+            },
         })
     }
-    fn validate_time(self, now: u64) -> Result<(), WebError> {
-        if self.deadline != 0 {
-            self.deadline.checked_add(DELIVERY_NS).ok_or_else(invalid)?;
-            let future = now.checked_add(GRACE_NS).ok_or_else(invalid)?;
-            // Expired terminal facts remain facts after a paused host resumes.
-            // They grant no renewed execution grace. Waiting is bounded separately.
-            if self.deadline > future {
-                return Err(invalid());
-            }
-        }
-        Ok(())
-    }
     fn recovery(self) -> Option<crate::CefRecoveryReason> {
-        let Phase::Final { signal, status, .. } = self.phase else {
-            return None;
-        };
         match self.cause {
             StopCause::HostLeaseExpired => Some(crate::CefRecoveryReason::TransportDisconnected),
             StopCause::ChildExit if self.exited_cleanly() => {
                 Some(crate::CefRecoveryReason::TransportDisconnected)
             }
-            StopCause::ChildExit if !signal && status == 137 => {
+            StopCause::ChildExit if self.status == 137 => {
                 Some(crate::CefRecoveryReason::ProcessExited)
             }
-            StopCause::ChildSignal if signal && status == 9 => {
+            StopCause::ChildSignal if self.status == 9 => {
                 Some(crate::CefRecoveryReason::ProcessExited)
             }
             _ => self
@@ -182,38 +131,20 @@ impl Record {
     /// The browser ended itself: a fault, or Chromium's own fatal check, which
     /// traps. bwrap reports the signal as 128 + its number.
     fn crashed(self) -> bool {
-        let Phase::Final { signal, status, .. } = self.phase else {
-            return false;
-        };
         match self.cause {
-            StopCause::ChildExit => !signal && matches!(status, 133 | 134 | 139),
-            StopCause::ChildSignal => signal && matches!(status, 5 | 6 | 11),
+            StopCause::ChildExit => matches!(self.status, 133 | 134 | 139),
+            StopCause::ChildSignal => matches!(self.status, 5 | 6 | 11),
             _ => false,
         }
     }
 
     fn exited_cleanly(self) -> bool {
-        self.cause == StopCause::ChildExit
-            && matches!(
-                self.phase,
-                Phase::Final {
-                    signal: false,
-                    status: 0,
-                    ..
-                }
-            )
+        self.cause == StopCause::ChildExit && self.status == 0
     }
 
     fn frame_path_failed(self) -> bool {
         self.cause == StopCause::ChildExit
-            && matches!(
-                self.phase,
-                Phase::Final {
-                    signal: false,
-                    status: crate::cef_gpu_frames::FAILURE_EXIT_CODE,
-                    ..
-                }
-            )
+            && self.status == crate::cef_gpu_frames::FAILURE_EXIT_CODE
     }
 }
 
@@ -240,19 +171,13 @@ pub(super) fn independent_pipe(original: &impl AsFd) -> Option<File> {
     }
     Some(File::from(fd))
 }
-pub(super) fn emit(pipe: Option<&File>, header: Header) -> bool {
-    // Exactly one atomic <=PIPE_BUF write: WouldBlock/Interrupted/short/error mean
-    // missing evidence. They must never delay sink-close, kill or child reaping.
-    pipe.is_some_and(|fd| rustix::io::write(fd, &header.encode()) == Ok(HEADER_BYTES))
-}
-
 fn write_final(pipe: Option<&File>, header: Header) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
 
     let pipe = pipe.ok_or(ErrorKind::NotConnected)?;
     let bytes = header.encode();
-    let deadline = Instant::now() + FINAL_WRITE_BUDGET;
+    let deadline = Instant::now() + LEAVING_LIMIT;
     loop {
         // A nonblocking write of one header fits PIPE_BUF and is atomic.
         match rustix::io::write(pipe, &bytes) {
@@ -265,10 +190,8 @@ fn write_final(pipe: Option<&File>, header: Header) -> io::Result<()> {
         if remaining.is_zero() {
             return Err(ErrorKind::TimedOut.into());
         }
-        let timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: remaining.subsec_nanos().into(),
-        };
+        let timeout =
+            Timespec::try_from(remaining).map_err(|_| io::Error::from(ErrorKind::TimedOut))?;
         match poll(&mut [PollFd::new(pipe, PollFlags::OUT)], Some(&timeout)) {
             Ok(0) => return Err(ErrorKind::TimedOut.into()),
             Ok(_) | Err(Errno::INTR) => {}
@@ -279,43 +202,19 @@ fn write_final(pipe: Option<&File>, header: Header) -> io::Result<()> {
 
 pub(super) struct Reports {
     pipe: Option<File>,
-    closing: Option<Record>,
 }
 impl Reports {
     pub(super) fn new() -> Self {
         Self {
             pipe: independent_pipe(&std::io::stdout()),
-            closing: None,
         }
     }
     #[cfg(test)]
     pub(super) fn over(pipe: File) -> Self {
-        Self {
-            pipe: Some(pipe),
-            closing: None,
-        }
-    }
-    pub(super) fn closing(&mut self, cause: StopCause, since: Instant) {
-        // Sample kernel clock first: preemption only shortens the reported grace.
-        let kernel = crate::audio::monotonic_nanos();
-        let remaining = (since + CLOSE_GRACE).saturating_duration_since(Instant::now());
-        let Some(deadline) = u64::try_from(remaining.as_nanos())
-            .ok()
-            .and_then(|n| kernel.checked_add(n))
-        else {
-            return;
-        };
-        let record = Record {
-            pid: std::process::id(),
-            cause,
-            deadline,
-            phase: Phase::Closing,
-        };
-        self.closing = Some(record);
-        emit(self.pipe.as_ref(), record.header());
+        Self { pipe: Some(pipe) }
     }
     pub(super) fn final_child(
-        &mut self,
+        &self,
         cause: StopCause,
         status: std::process::ExitStatus,
         counts: ResourceCounts,
@@ -330,22 +229,12 @@ impl Reports {
         let Some(status) = status else {
             return;
         };
-        let deadline = if matches!(cause, StopCause::ChildExit | StopCause::ChildSignal) {
-            0
-        } else if let Some(record) = self.closing.filter(|r| r.cause == cause) {
-            record.deadline
-        } else {
-            return;
-        }; // No invented close deadline if its observation was unavailable.
         let record = Record {
             pid: std::process::id(),
             cause,
-            deadline,
-            phase: Phase::Final {
-                signal,
-                status,
-                counts,
-            },
+            signal,
+            status,
+            counts,
         };
         if let Err(error) = write_final(self.pipe.as_ref(), record.header()) {
             super::emit_stop(
@@ -356,56 +245,26 @@ impl Reports {
     }
 }
 
-/// Outcomes are bound to the owned supervisor PID.
+/// The outcome, bound to the owned supervisor PID.
 #[derive(Debug, Default)]
 pub(crate) struct Observed {
     pid: Option<u32>,
-    closing: Option<Record>,
     final_record: Option<Record>,
-    first_observed: Option<u64>,
 }
 impl Observed {
     pub(crate) fn bind(&mut self, pid: u32) {
         self.pid = Some(pid);
     }
-    pub(crate) fn accept(
-        &mut self,
-        header: Header,
-        now: u64,
-        delivery_started: u64,
-    ) -> Result<(), WebError> {
+    pub(crate) fn accept(&mut self, header: Header) -> Result<(), WebError> {
         let record = Record::decode(header)?;
-        if self.pid != Some(record.pid) {
+        if self.pid != Some(record.pid) || self.final_record.is_some() {
             return Err(invalid());
         }
-        record.validate_time(now)?;
-        if delivery_started > now {
-            return Err(invalid());
-        }
-        if self.final_record.is_some() {
-            return Err(invalid());
-        }
-        if let Some(first) = self.closing
-            && (first.cause != record.cause || first.deadline != record.deadline)
-        {
-            return Err(invalid());
-        }
-        match record.phase {
-            Phase::Closing => {
-                // Exact duplicate is idempotent; changed deadlines/causes are errors.
-                now.checked_add(DELIVERY_NS).ok_or_else(invalid)?;
-                self.closing.get_or_insert(record);
-                self.first_observed.get_or_insert(delivery_started);
-            }
-            Phase::Final { .. } => self.final_record = Some(record),
-        }
+        self.final_record = Some(record);
         Ok(())
     }
     pub(crate) fn final_counts(&self) -> Option<ResourceCounts> {
-        let Phase::Final { counts, .. } = self.final_record?.phase else {
-            return None;
-        };
-        Some(counts)
+        self.final_record.map(|record| record.counts)
     }
     pub(crate) fn final_reason(&self) -> Option<Option<crate::CefRecoveryReason>> {
         self.final_record.map(Record::recovery)
@@ -419,18 +278,6 @@ impl Observed {
     }
     pub(crate) fn crashed(&self) -> bool {
         self.final_record.is_some_and(Record::crashed)
-    }
-    pub(crate) fn closing(&self) -> bool {
-        self.closing.is_some()
-    }
-    pub(crate) fn waiting(&self, now: u64) -> bool {
-        self.closing.is_some_and(|r| {
-            r.cause == StopCause::HostLeaseExpired
-                && self
-                    .first_observed
-                    .and_then(|seen| r.deadline.max(seen).checked_add(DELIVERY_NS))
-                    .is_some_and(|last| now <= last)
-        })
     }
 }
 

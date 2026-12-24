@@ -1,9 +1,7 @@
 use super::*;
-use std::cell::Cell;
 use std::io::{self, Cursor};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
-use std::rc::Rc;
 
 struct SilentClient;
 impl Read for SilentClient {
@@ -57,92 +55,45 @@ impl Write for ErrorSink {
         panic!("forwarding must not flush")
     }
 }
-struct DropSink(Rc<Cell<bool>>);
-impl Write for DropSink {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        panic!("forwarding must not flush")
-    }
-}
-impl Drop for DropSink {
-    fn drop(&mut self) {
-        self.0.set(true);
-    }
-}
-
 #[test]
-fn actual_forward_step_distinguishes_below_equal_above_lease_before_close() {
+fn a_host_silent_for_longer_than_its_lease_ends_the_browser_at_once() {
     let began = Instant::now();
-    let dropped = Rc::new(Cell::new(false));
-    let mut sink = Some(DropSink(Rc::clone(&dropped)));
+    let mut sink = Some(Vec::new());
     let mut forwarding = Forwarding::new(began);
-    let mut reasons = Vec::new();
-    let mut observe = |first| {
-        assert!(
-            !dropped.get(),
-            "first trigger must latch before stdin close"
-        );
-        reasons.push(first);
-    };
     for millis in [4999, 5000] {
-        assert!(
-            !forwarding
-                .step(
-                    &mut SilentClient,
-                    &mut sink,
-                    || began + Duration::from_millis(millis),
-                    &mut observe
-                )
-                .unwrap()
-        );
-        assert!(sink.is_some());
+        assert!(!forwarding.step(
+            &mut SilentClient,
+            &mut sink,
+            || began + Duration::from_millis(millis),
+            &mut |first| panic!("{first:?} at {millis} ms")
+        ));
     }
-    assert!(
-        !forwarding
-            .step(
-                &mut SilentClient,
-                &mut sink,
-                || began + Duration::from_millis(5001),
-                &mut observe
-            )
-            .unwrap()
-    );
-    assert!(sink.is_none() && dropped.get());
+    let mut reasons = Vec::new();
+    assert!(forwarding.step(
+        &mut SilentClient,
+        &mut sink,
+        || began + Duration::from_millis(5001),
+        &mut |first| reasons.push(first)
+    ));
     assert_eq!(reasons.len(), 1);
     assert_eq!(reasons[0].cause, StopCause::HostLeaseExpired);
     assert_eq!(reasons[0].host_age_ms, 5001);
     let original = reasons[0];
-    assert!(
-        !forwarding
-            .step(
-                &mut Cursor::new([]),
-                &mut sink,
-                || began + Duration::from_millis(6000),
-                &mut |_| panic!("first overwritten")
-            )
-            .unwrap()
-    );
-    assert!(
-        forwarding
-            .step(
-                &mut SilentClient,
-                &mut sink,
-                || began + Duration::from_millis(7001),
-                &mut |_| panic!("first overwritten")
-            )
-            .unwrap()
-    );
+    assert!(forwarding.step(
+        &mut Cursor::new([]),
+        &mut sink,
+        || began + Duration::from_millis(6000),
+        &mut |_| panic!("first overwritten")
+    ));
     forwarding.child_exit(
-        std::process::ExitStatus::from_raw(0),
+        std::process::ExitStatus::from_raw(9),
         began + Duration::from_secs(8),
         &mut |_| panic!("first overwritten"),
     );
     assert_eq!(
         forwarding.first,
         Some(original),
-        "later EOF, lease, successful exit cannot replace first cause"
+        "later EOF and the exit it caused cannot replace first cause"
     );
 }
 
@@ -154,63 +105,76 @@ fn every_host_command_renews_lease_and_forwarded_bytes_stay_exact() {
     let mut client = Cursor::new(bytes);
     let mut sink = Some(Vec::new());
     let at = began + Duration::from_millis(4900);
-    forwarding
-        .step(&mut client, &mut sink, || at, &mut |_| {
-            panic!("healthy control failed")
-        })
-        .unwrap();
+    forwarding.step(&mut client, &mut sink, || at, &mut |_| {
+        panic!("healthy control failed")
+    });
     assert_eq!(sink.as_ref().unwrap(), bytes);
-    forwarding
-        .step(
-            &mut SilentClient,
-            &mut sink,
-            || at + HOST_LEASE,
-            &mut |_| panic!("equal lease expired"),
-        )
-        .unwrap();
+    forwarding.step(
+        &mut SilentClient,
+        &mut sink,
+        || at + HOST_LEASE,
+        &mut |_| panic!("equal lease expired"),
+    );
     assert!(forwarding.first.is_none());
     let mut reasons = Vec::new();
-    forwarding
-        .step(
-            &mut Cursor::new([]),
-            &mut sink,
-            || at + HOST_LEASE,
-            &mut |first| reasons.push(first),
-        )
-        .unwrap();
+    forwarding.step(
+        &mut Cursor::new([]),
+        &mut sink,
+        || at + HOST_LEASE,
+        &mut |first| reasons.push(first),
+    );
     assert_eq!(reasons[0].cause, StopCause::HostEof);
 }
 
 #[test]
-fn actual_step_reports_read_zero_and_sink_faults_separately() {
+fn a_failed_command_channel_ends_the_browser_at_once() {
     let began = Instant::now();
     let mut forwarding = Forwarding::new(began);
-    let mut sink = Some(Vec::new());
-    forwarding
-        .step(&mut FailingClient, &mut sink, || began, &mut |_| {})
-        .unwrap();
+    assert!(forwarding.step(
+        &mut FailingClient,
+        &mut Some(Vec::new()),
+        || began,
+        &mut |_| {}
+    ));
     assert_eq!(forwarding.first.unwrap().cause, StopCause::HostReadError);
     assert_eq!(forwarding.first.unwrap().io_errno, Some(5));
-    for (zero, expected) in [
-        (true, StopCause::SandboxInputClosed),
-        (false, StopCause::SandboxInputError),
-    ] {
-        let mut forwarding = Forwarding::new(began);
-        let mut sink = Some(ErrorSink(zero));
-        forwarding
-            .step(&mut Cursor::new(b"x"), &mut sink, || began, &mut |_| {})
-            .unwrap();
-        assert!(
-            sink.is_some(),
-            "write failure closes on next bootstrap turn, as before"
-        );
-        assert_eq!(forwarding.first.unwrap().cause, expected);
-        forwarding
-            .step(&mut SilentClient, &mut sink, || began, &mut |_| {
-                panic!("first overwritten")
-            })
-            .unwrap();
-        assert!(sink.is_none());
+}
+
+/// The helper closes its input by ending. How it ended is its exit status, which comes
+/// once all of the sandbox is gone; the closed pipe is no cause of its own.
+#[test]
+fn a_sandbox_that_takes_no_commands_is_ending_and_killed_only_when_it_hangs() {
+    let began = Instant::now();
+    for zero in [true, false] {
+        for hangs in [false, true] {
+            let mut forwarding = Forwarding::new(began);
+            let mut sink = Some(ErrorSink(zero));
+            let mut client = OpenClient(b"xy");
+            for at in [
+                Duration::ZERO,
+                HOST_LEASE * 3 / 2,
+                LEAVING_LIMIT - Duration::from_millis(1),
+            ] {
+                assert!(
+                    !forwarding.step(&mut client, &mut sink, || began + at, &mut |first| {
+                        panic!("{first:?} at {at:?}")
+                    })
+                );
+                assert!(sink.is_none(), "nothing more is written to it");
+            }
+            let end = began + LEAVING_LIMIT;
+            if hangs {
+                assert!(forwarding.step(&mut client, &mut sink, || end, &mut |_| {}));
+                assert_eq!(forwarding.first.unwrap().cause, StopCause::SandboxNotEnding);
+            } else {
+                forwarding.child_exit(
+                    std::process::ExitStatus::from_raw(86 << 8),
+                    end,
+                    &mut |_| {},
+                );
+                assert_eq!(forwarding.first.unwrap().cause, StopCause::ChildExit);
+            }
+        }
     }
 }
 
@@ -225,14 +189,12 @@ fn full_queue_leaves_excess_bytes_unread_while_sink_blocks() {
     let began = Instant::now();
     let mut forwarding = Forwarding::new(began);
     for turn in 0..32 {
-        let stop = forwarding
-            .step(
-                &mut source,
-                &mut sink,
-                || began + Duration::from_millis(turn),
-                &mut |first| panic!("blocked sink triggered {first:?}"),
-            )
-            .unwrap();
+        let stop = forwarding.step(
+            &mut source,
+            &mut sink,
+            || began + Duration::from_millis(turn),
+            &mut |first| panic!("blocked sink triggered {first:?}"),
+        );
         assert!(!stop, "forwarding stopped on turn {turn}");
         assert!(forwarding.queued.len() <= FORWARD_MAX);
     }
@@ -254,60 +216,45 @@ fn full_queue_survives_lease_and_resumes_in_order_after_partial_write() {
     let mut forwarding = Forwarding::new(began);
     let mut observe = |first| panic!("backpressure or resumed forwarding triggered {first:?}");
     for _ in 0..2 {
-        forwarding
-            .step(&mut source, &mut sink, || began, &mut observe)
-            .unwrap();
+        forwarding.step(&mut source, &mut sink, || began, &mut observe);
     }
     assert_eq!(forwarding.queued.len(), FORWARD_MAX);
 
     let resumed = began + HOST_LEASE * 2;
-    forwarding
-        .step(&mut source, &mut sink, || resumed, &mut observe)
-        .unwrap();
+    forwarding.step(&mut source, &mut sink, || resumed, &mut observe);
     assert!(forwarding.first.is_none());
     assert_eq!(source.0.len(), 2 * FORWARD_MAX);
 
     let partial = 137;
     sink.as_mut().unwrap().write_limit = partial;
-    forwarding
-        .step(&mut source, &mut sink, || resumed, &mut observe)
-        .unwrap();
+    forwarding.step(&mut source, &mut sink, || resumed, &mut observe);
     assert_eq!(source.0.len(), 2 * FORWARD_MAX);
     assert_eq!(forwarding.queued.len(), FORWARD_MAX - partial);
-    forwarding
-        .step(&mut source, &mut sink, || resumed, &mut observe)
-        .unwrap();
+    forwarding.step(&mut source, &mut sink, || resumed, &mut observe);
     assert_eq!(source.0.len(), 2 * FORWARD_MAX - partial);
     assert_eq!(forwarding.queued.len(), FORWARD_MAX - partial);
 
     sink.as_mut().unwrap().write_limit = usize::MAX;
     for _ in 0..8 {
-        forwarding
-            .step(&mut source, &mut sink, || resumed, &mut observe)
-            .unwrap();
+        forwarding.step(&mut source, &mut sink, || resumed, &mut observe);
     }
     assert!(source.0.is_empty());
     assert!(forwarding.queued.is_empty());
     assert_eq!(sink.as_ref().unwrap().output, input);
 
-    forwarding
-        .step(
-            &mut source,
-            &mut sink,
-            || resumed + HOST_LEASE,
-            &mut observe,
-        )
-        .unwrap();
-    forwarding
-        .step(
-            &mut source,
-            &mut sink,
-            || resumed + HOST_LEASE + Duration::from_millis(1),
-            &mut |first| assert_eq!(first.cause, StopCause::HostLeaseExpired),
-        )
-        .unwrap();
+    forwarding.step(
+        &mut source,
+        &mut sink,
+        || resumed + HOST_LEASE,
+        &mut observe,
+    );
+    forwarding.step(
+        &mut source,
+        &mut sink,
+        || resumed + HOST_LEASE + Duration::from_millis(1),
+        &mut |first| assert_eq!(first.cause, StopCause::HostLeaseExpired),
+    );
     assert_eq!(forwarding.first.unwrap().cause, StopCause::HostLeaseExpired);
-    assert!(sink.is_none());
 }
 
 #[test]
@@ -322,33 +269,24 @@ fn host_eof_is_observed_after_full_queue_drains() {
     let mut forwarding = Forwarding::new(began);
     let mut premature_stop = |first| panic!("forwarding stopped before draining: {first:?}");
     for _ in 0..2 {
-        forwarding
-            .step(&mut source, &mut sink, || began, &mut premature_stop)
-            .unwrap();
+        forwarding.step(&mut source, &mut sink, || began, &mut premature_stop);
     }
     assert_eq!(forwarding.queued.len(), FORWARD_MAX);
 
-    forwarding
-        .step(&mut source, &mut sink, || began, &mut premature_stop)
-        .unwrap();
+    forwarding.step(&mut source, &mut sink, || began, &mut premature_stop);
     assert_eq!(forwarding.queued.len(), FORWARD_MAX);
     assert!(forwarding.first.is_none());
 
     sink.as_mut().unwrap().write_limit = usize::MAX;
-    forwarding
-        .step(&mut source, &mut sink, || began, &mut premature_stop)
-        .unwrap();
+    forwarding.step(&mut source, &mut sink, || began, &mut premature_stop);
     assert!(forwarding.queued.is_empty());
     assert_eq!(sink.as_ref().unwrap().output, input);
 
-    forwarding
-        .step(&mut source, &mut sink, || began, &mut |first| {
-            assert_eq!(first.cause, StopCause::HostEof);
-            assert_eq!(first.queued, 0);
-        })
-        .unwrap();
+    forwarding.step(&mut source, &mut sink, || began, &mut |first| {
+        assert_eq!(first.cause, StopCause::HostEof);
+        assert_eq!(first.queued, 0);
+    });
     assert_eq!(forwarding.first.unwrap().cause, StopCause::HostEof);
-    assert!(sink.is_none());
 }
 
 #[test]
@@ -371,14 +309,12 @@ fn real_held_kernel_sink_preserves_queue_bound_without_becoming_lease() {
     let began = Instant::now();
     let mut forwarding = Forwarding::new(began);
     for turn in 0..3 {
-        forwarding
-            .step(
-                &mut client,
-                &mut sink,
-                || began + Duration::from_millis(turn),
-                &mut |first| panic!("held kernel sink triggered {first:?}"),
-            )
-            .unwrap();
+        forwarding.step(
+            &mut client,
+            &mut sink,
+            || began + Duration::from_millis(turn),
+            &mut |first| panic!("held kernel sink triggered {first:?}"),
+        );
         assert!(forwarding.queued.len() <= FORWARD_MAX);
     }
     assert!(sink.is_some());
@@ -557,14 +493,18 @@ fn a_systemd_scope_outlives_the_final_until_the_host_settled_it() {
     let closed = Instant::now();
     drop(host);
     assert_eq!(wrapper.join().unwrap().unwrap(), 0);
-    assert!(closed.elapsed() < CLOSE_GRACE / 2, "{:?}", closed.elapsed());
+    assert!(
+        closed.elapsed() < LEAVING_LIMIT / 2,
+        "{:?}",
+        closed.elapsed()
+    );
 }
 
 /// The host removes a contained group itself, after reading it.
 #[test]
 fn a_contained_wrapper_ends_with_its_final() {
     let (host, _status, wrapper) = ended_wrapper(false);
-    let until = Instant::now() + CLOSE_GRACE;
+    let until = Instant::now() + LEAVING_LIMIT;
     while !wrapper.is_finished() {
         assert!(Instant::now() < until, "nothing to wait for");
         std::thread::sleep(Duration::from_millis(2));

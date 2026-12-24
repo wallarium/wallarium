@@ -4,19 +4,13 @@
 //! limits, their rewrite and usage reads, and the stop deadline.
 use crate::{
     WebError,
+    cef_caps::LEAVING_LIMIT,
     cef_scope_limits::{ScopeLimits, Usage, ViewCount},
     cef_wear::Level,
     sandbox::ScopeProfile,
 };
-use std::{
-    fs::File,
-    io::Read,
-    process::Command,
-    time::{Duration, Instant},
-};
+use std::{fs::File, io::Read, process::Command, time::Instant};
 use wlr_process::cgroup::{CgroupError, Group, GroupLimits, ServiceDelegation};
-
-const STOP_DEADLINE: Duration = Duration::from_secs(2);
 
 fn unavailable(error: CgroupError) -> WebError {
     match error {
@@ -98,18 +92,33 @@ impl Scope {
         (&self.events.0, &self.events.1)
     }
     pub(crate) fn stop(&mut self) -> Result<(), WebError> {
-        self.group.kill().map_err(unavailable)?;
-        let deadline = Instant::now() + STOP_DEADLINE;
-        while self.group.populated().map_err(unavailable)? {
-            if Instant::now() >= deadline {
-                return Err(WebError::IsolationUnavailable(
-                    "contained browser scope extinction timed out".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        end(&self.group)?;
         self.group.remove_empty().map_err(unavailable)
     }
+}
+/// Kills every process of `group` and waits until the kernel tells that none is left.
+///
+/// # Errors
+/// `IsolationUnavailable` when a process cannot be ended, as in a driver that hangs.
+fn end(group: &Group) -> Result<(), WebError> {
+    let killed = group.kill();
+    // A group that its owner removed meanwhile takes no kill and needs none.
+    let limit = killed
+        .as_ref()
+        .map_or(Instant::now(), |()| Instant::now() + LEAVING_LIMIT);
+    if group.wait_empty(limit).map_err(unavailable)? {
+        return Ok(());
+    }
+    killed.map_err(unavailable)?;
+    Err(WebError::IsolationUnavailable(
+        "a killed browser did not end".into(),
+    ))
+}
+/// Kills the transient systemd scope `unit` whose direct member is the supervisor
+/// `pid`; the user manager then removes it. A supervisor not in its scope yet, or not any
+/// more, has no browser there.
+pub(crate) fn end_systemd_scope(pid: u32, unit: &str) -> Result<(), WebError> {
+    systemd_group(pid, unit).map_or(Ok(()), |group| end(&group))
 }
 /// Confirms that the supervisor `pid` is a direct member of the transient
 /// systemd scope `unit` (exact name, not a suffix) and opens its resource
