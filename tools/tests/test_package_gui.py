@@ -356,11 +356,29 @@ class ExtensionTests(GuiFixture):
         shell.chmod(0o755)
         environ = {"HOME": str(self.home), "PATH": str(shell.parent)}
         command = f"gnome-extensions enable {self.extension.name}"
-        first, again = self.install(environ=environ)[1], self.install(environ=environ)[1]
+        def advice():
+            result, text = self.install(environ=environ)
+            self.assertNotIn(command, text)  # the caller says it, last
+            return "\n".join(result["advice"])
+
+        first, again = advice(), advice()
         self.assertIn(command, first)
         self.assertIn("log out and in", first)
         self.assertIn(command, again)
         self.assertNotIn("log out and in", again)
+        # Interrupted after the files and before the record, which still names those of the release before.
+        state = self.data / package.GUI_STATE
+        value = json.loads(state.read_text())
+        value["files"][str(self.extension / "extension.js")] = "0" * 64
+        state.write_text(json.dumps(value))
+        self.assertIn("log out and in", advice())
+        self.assertNotIn("log out and in", advice())
+        state.unlink()  # The first installation was interrupted.
+        self.assertIn("log out and in", advice())
+        # The record of 0.1.0 does not name the extension; unchanged files are those the Shell has.
+        value["files"] = {path: digest for path, digest in value["files"].items() if "/gnome-shell/" not in path}
+        state.write_text(json.dumps(value))
+        self.assertNotIn("log out and in", advice())
 
     def test_files_that_an_earlier_installer_copied_are_taken_over(self):
         # Before this list existed, install.sh copied the extension and gui-install.json did not name it.
@@ -422,6 +440,129 @@ class ExtensionTests(GuiFixture):
         self.assertTrue((self.data / package.INSTALL_FILE).is_file())
         self.uninstall()
         self.assertFalse(self.extension.exists())
+
+    def test_a_link_to_a_whole_folder_is_replaced_and_its_target_stays(self):
+        plasma = self.data / package.PLASMA_WALLPAPER
+        for own, place in ((self.extension, self.extension), (plasma, plasma), (plasma, plasma / "contents/ui")):
+            for dangling in (False, True):
+                with self.subTest(place=place, dangling=dangling):
+                    shutil.rmtree(self.data, ignore_errors=True)
+                    checkout = self.root / "checkout"
+                    shutil.rmtree(checkout, ignore_errors=True)
+                    if not dangling:
+                        checkout.mkdir()
+                        for name in ("metadata.json", "main.qml", "extension.js"):
+                            (checkout / name).write_text("theirs")
+                    place.parent.mkdir(parents=True)
+                    place.symlink_to(checkout)
+                    before = snapshot(self.root / "checkout")
+                    _, text = self.install(dry_run=True)
+                    self.assertIn(f"unlink    {place} -> {checkout}\n", text)
+                    self.assertTrue(place.is_symlink())
+                    self.install()
+                    self.assertFalse(place.is_symlink())
+                    self.assertEqual(snapshot(self.root / "checkout"), before)
+                    self.assertEqual(checkout.exists(), not dangling)
+                    self.assertTrue((own / "metadata.json").is_file())
+                    self.assertTrue((plasma / "contents/ui/main.qml").is_file())
+                    self.assertEqual(self.install()[0]["status"], "unchanged")
+
+    def test_a_link_in_place_of_one_file_is_replaced_and_its_target_stays(self):
+        theirs = self.root / "theirs"
+        for place in (self.extension / "extension.js", self.data / "applications/wallarium-picker.desktop",
+                      self.data / "icons/hicolor/48x48/apps/wallarium.png"):
+            with self.subTest(place=place):
+                self.install()
+                theirs.write_text("theirs")
+                place.unlink()
+                place.symlink_to(theirs)
+                _, text = self.install()
+                self.assertIn(f"unlink    {place} -> {theirs}\n", text)
+                self.assertTrue(place.is_file() and not place.is_symlink())
+                self.assertEqual(theirs.read_text(), "theirs")
+
+    def test_links_to_the_folders_above_ours_are_written_through_and_stay(self):
+        for name in (".", "gnome-shell", "gnome-shell/extensions", "plasma/wallpapers", "applications", "icons"):
+            with self.subTest(name=name):
+                shutil.rmtree(self.home / ".local", ignore_errors=True)
+                elsewhere = self.root / "elsewhere"
+                shutil.rmtree(elsewhere, ignore_errors=True)
+                elsewhere.mkdir()
+                link = Path(os.path.normpath(self.data / name))
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(elsewhere)
+                _, text = self.install()
+                self.assertNotIn("unlink", text)
+                self.assertTrue(link.is_symlink())
+                self.assertTrue(any(path.is_file() for path in elsewhere.rglob("*")))
+                self.assertTrue((self.extension / "extension.js").is_file())
+                self.assertEqual(self.install()[0]["status"], "unchanged")
+                self.uninstall()
+                self.assertTrue(link.is_symlink())
+                self.assertEqual([path for path in elsewhere.rglob("*") if path.is_file()
+                                  and path.name != ".gui-install.lock"], [])
+
+    def test_uninstall_leaves_a_link_and_what_it_points_at(self):
+        self.install()
+        checkout = self.root / "checkout"
+        shutil.move(self.extension, checkout)  # the same bytes as recorded
+        self.extension.symlink_to(checkout)
+        before = snapshot(checkout)
+        with self.without("layoutFeed.js"):
+            _, text = self.uninstall()
+        self.assertEqual(text.count(f"left in place (a link, not written by gui-install): {self.extension}\n"), 1)
+        self.assertTrue(self.extension.is_symlink())
+        self.assertEqual(snapshot(checkout), before)
+
+    def test_refusals_come_before_the_first_change_and_check_finds_them(self):
+        def blocked_folder():
+            self.extension.parent.mkdir(parents=True)
+            self.extension.write_text("a file")
+
+        def blocked_file():
+            (self.extension / "extension.js/sub").mkdir(parents=True)
+
+        def read_only():
+            folder = self.data / "plasma"
+            folder.mkdir(parents=True)
+            folder.chmod(0o555)
+            self.addCleanup(lambda: folder.exists() and folder.chmod(0o755))
+
+        for block, reason in ((blocked_folder, "not a directory"), (blocked_file, "not a regular file"),
+                              (read_only, "cannot write to")):
+            with self.subTest(block=block.__name__):
+                if block is read_only and os.geteuid() == 0:
+                    continue  # root writes everywhere
+                shutil.rmtree(self.data, ignore_errors=True)
+                block()
+                before = snapshot(self.home)
+                options = {"data_home": str(self.data), "niri_config": str(self.config),
+                           "environ": {"HOME": str(self.home)}}
+                with self.assertRaisesRegex(package.PackageError, reason):
+                    package.gui_check(str(self.release), tray_control=Untouchable(), **options)
+                with self.assertRaisesRegex(package.PackageError, reason):
+                    self.install()
+                after = snapshot(self.home)
+                after = {path: row for path, row in after.items() if not path.startswith(str(self.data / "wallarium"))}
+                self.assertEqual(after, before)
+
+    def test_check_passes_while_the_launcher_still_names_the_old_release(self):
+        launcher = self.home / ".local/bin/wallarium-session"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("engine='/old/bin/wallarium'\n")
+        before = snapshot(self.home)
+        package.gui_check(str(self.release), data_home=str(self.data), niri_config=str(self.config),
+                          environ={"HOME": str(self.home)}, tray_control=Untouchable())
+        self.assertEqual(snapshot(self.home), before)
+
+    def test_uninstall_leaves_no_empty_folders_and_no_folder_of_others(self):
+        (self.data / "icons/hicolor/48x48/apps").mkdir(parents=True)
+        (self.data / "icons/hicolor/48x48/apps/other.png").touch()
+        self.install()
+        self.uninstall()
+        self.assertEqual({str(path.relative_to(self.data)) for path in self.data.rglob("*")},
+                         {"icons", "icons/hicolor", "icons/hicolor/48x48", "icons/hicolor/48x48/apps",
+                          "icons/hicolor/48x48/apps/other.png", "wallarium", "wallarium/.gui-install.lock"})
 
     def test_uninstall_deletes_the_extension_but_not_a_changed_file(self):
         self.install()

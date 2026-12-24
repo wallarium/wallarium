@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import mmap
 import os
@@ -116,6 +117,8 @@ PLASMA_FILES = {"plasma/metadata.json": "metadata.json", "plasma/main.qml": "con
 GNOME_UUID = "wallarium@wallarium.github.io"
 GNOME_EXTENSION = "gnome-shell/extensions/" + GNOME_UUID
 GNOME_FILES = ("metadata.json", "extension.js", "layoutFeed.js", "wallpaperWindows.js")
+# Whole directories of ours in folders that Plasma and GNOME share with everybody.
+OWN_FOLDERS = (PLASMA_WALLPAPER, GNOME_EXTENSION)
 GUI_LICENSES = ("Slint-Royalty-free-2.0.md", "ksni-UNLICENSE.txt")
 GUI_STATE = "wallarium/gui-install.json"
 ROLE_PATHS = {"engine": "bin/wallarium"}
@@ -180,8 +183,12 @@ def read_small(path, limit, label, absent=False):
         return None, None
     except OSError as error:
         raise PackageError(f"cannot open {label} {path}: {error}") from error
+    try:
+        info = regular(opened, path)
+    except PackageError:
+        os.close(opened)
+        raise
     with os.fdopen(opened, "rb") as stream:
-        info = regular(stream.fileno(), path)
         require(info.st_size <= limit, f"{label} exceeds {limit} bytes: {path}")
         data = stream.read(limit + 1)
         require(len(data) <= limit, f"{label} grew while reading: {path}")
@@ -405,7 +412,8 @@ def atomic_write(path, data, mode):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
         raise
-    directory_fd = os.open(folder, DIR_FLAGS)
+    # The folder may be a link, as the rename above goes through it: ~/.local/bin of a dotfiles user.
+    directory_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         os.fsync(directory_fd)
     finally:
@@ -730,90 +738,135 @@ def existing_cef_runtime(path):
     return cef_runtime_from_record(data)
 
 
-def gui_targets(data_home):
-    """Installed path -> release-relative source (None for the generated state file)."""
-    rows = {data_home + "/applications/" + name: "share/gui/" + name for name in GUI_DESKTOP}
-    rows[f"{data_home}/icons/hicolor/scalable/apps/{GUI_ICON}.svg"] = f"share/gui/{GUI_ICON}.svg"
+def gui_targets():
+    """Place of an installed file in the data home -> release-relative source."""
+    rows = {"applications/" + name: "share/gui/" + name for name in GUI_DESKTOP}
+    rows[f"icons/hicolor/scalable/apps/{GUI_ICON}.svg"] = f"share/gui/{GUI_ICON}.svg"
     for size in GUI_PNG_SIZES:
-        rows[f"{data_home}/icons/hicolor/{size}x{size}/apps/{GUI_ICON}.png"] = \
-            f"share/gui/icons/{GUI_ICON}-{size}.png"
+        rows[f"icons/hicolor/{size}x{size}/apps/{GUI_ICON}.png"] = f"share/gui/icons/{GUI_ICON}-{size}.png"
     for source, target in PLASMA_FILES.items():
-        rows[f"{data_home}/{PLASMA_WALLPAPER}/{target}"] = "share/gui/" + source
+        rows[f"{PLASMA_WALLPAPER}/{target}"] = "share/gui/" + source
     for name in GNOME_FILES:
-        rows[f"{data_home}/{GNOME_EXTENSION}/{name}"] = f"share/{GNOME_EXTENSION}/{name}"
+        rows[f"{GNOME_EXTENSION}/{name}"] = f"share/{GNOME_EXTENSION}/{name}"
     return rows
 
 
-def real_place(path):
-    """The path with the links of its directory resolved: one installed file has one such name, however
-    the data home was spelled."""
-    folder, name = os.path.split(path)
-    return os.path.join(os.path.realpath(folder), name)
+def link_in_place(data_home, name):
+    """The link that stands where the installed file `name` or a folder of ours above it belongs, or None.
+    The folders above ours are the user's, who may keep them elsewhere: links there are written through."""
+    parts = name.split("/")
+    own = next((folder.count("/") + 1 for folder in OWN_FOLDERS if name.startswith(folder + "/")), len(parts))
+    for count in range(own, len(parts) + 1):
+        path = "/".join([data_home, *parts[:count]])
+        if os.path.islink(path):
+            return path
+    return None
 
 
-def vanished_changes(recorded, installed):
+def install_changes(data_home, files):
+    """The changes that put `files` ({place in the data home: bytes}) there. A link in the place of one of
+    them or of a folder of ours is removed, not followed: what it points at belongs to somebody else."""
+    links, changes = {}, []
+    for name, data in files.items():
+        link = link_in_place(data_home, name)
+        if link is not None:
+            links.setdefault(link, Unlink(link))
+        changes.append(Change(f"{data_home}/{name}", data, link=link))
+    return [*links.values(), *changes]
+
+
+def vanished_changes(data_home, recorded, installed):
     """(changes, notes): delete what gui-install recorded and the list `installed` no longer names. A file
     changed since then stays."""
     changes, notes = [], []
-    for path in sorted(set(recorded) - {real_place(path) for path in installed}):
-        if not os.path.lexists(path):
-            continue
-        change = Change(path, None) if os.path.isfile(path) and not os.path.islink(path) else None
-        if change is not None and hashlib.sha256(change.before).hexdigest() == recorded[path]:
+    for name in sorted(set(recorded) - set(installed)):
+        path, link = f"{data_home}/{name}", link_in_place(data_home, name)
+        if link not in (None, path) or not os.path.lexists(path):
+            continue  # Not our folder any more, or gone.
+        change = Change(path, None) if link is None and os.path.isfile(path) else None
+        if change is not None and hashlib.sha256(change.before).hexdigest() == recorded[name]:
             changes.append(change)
         else:
             notes.append(f"left in place (no longer part of Wallarium, but changed since it was installed): {path}")
     return changes, notes
 
 
-def remove_empty_folders(data_home):
-    """The wallpaper type and the extension are directories: an empty one would stay in the folder where
-    Plasma or GNOME looks for them."""
-    for package in (PLASMA_WALLPAPER, GNOME_EXTENSION):
-        for folder, _, _ in os.walk(f"{data_home}/{package}", topdown=False):
-            with contextlib.suppress(OSError):
+def remove_empty_folders(data_home, changes):
+    """Remove the folders that the deleted files leave empty. Nothing records who created them, but an empty
+    one holds nothing, and whoever needs it creates it, as gui-install does."""
+    for change in changes:
+        if change.kind != "delete" or not change.path.startswith(data_home + "/"):
+            continue
+        folder = os.path.dirname(change.path)
+        while folder != data_home:
+            try:
                 os.rmdir(folder)
+            except OSError:
+                break
+            folder = os.path.dirname(folder)
 
 
-def gnome_notes(data_home, changes, environ):
-    """What is left to the user where GNOME Shell is installed."""
+def gnome_advice(data_home, changes, recorded, installed, environ):
+    """What is left to the user where GNOME Shell is installed. `recorded` is None without a record."""
     environ = os.environ if environ is None else environ
     if shutil.which("gnome-shell", path=environ.get("PATH", "")) is None:
         return []
-    extension = f"{data_home}/{GNOME_EXTENSION}"
-    inside = os.path.realpath(extension) + "/"
-    changed = any(real_place(change.path).startswith(inside) and change.kind != "unchanged" for change in changes)
-    return [f"GNOME (49 or newer) shows wallpapers only through the Wallarium extension, {extension}: "
-            + ("log out and in, so that GNOME loads it, then " if changed else "")
-            + f"switch it on with: gnome-extensions enable {GNOME_UUID}"]
+
+    def extension(files):
+        return {name: digest for name, digest in files.items() if name.startswith(GNOME_EXTENSION + "/")}
+
+    folder = f"{data_home}/{GNOME_EXTENSION}"
+    # The record is written last: after an interrupted installation the files are new and the record is not.
+    # The record of 0.1.0 does not name the extension, which its install.sh copied; the files decide alone.
+    before = {} if recorded is None else extension(recorded)
+    changed = (recorded is None or (before and before != extension(installed))
+               or any(change.path.startswith(folder + "/") and change.kind != "unchanged" for change in changes))
+    return [f"GNOME (49 or newer) shows wallpapers only through the Wallarium extension, installed in {folder}:",
+            *(["  log out and in, so that GNOME loads it"] if changed else []),
+            f"  gnome-extensions enable {GNOME_UUID}"]
+
+
+class Unlink:
+    """A link that is removed so that an ordinary file or folder can take its place; its target stays."""
+
+    kind, label = "unlink", None
+
+    def __init__(self, path):
+        self.path = path
+        self.real = os.readlink(path)  # shown in the plan
+        self.folder = os.path.dirname(path)
+
+    def apply(self):
+        os.unlink(self.path)
 
 
 class Change:
     """One file the operation creates, replaces or deletes (after=None)."""
 
-    def __init__(self, path, after, mode=0o644, label=None, absent_ok=True):
+    def __init__(self, path, after, mode=0o644, label=None, absent_ok=True, link=None):
+        """`link` is the path itself or a folder above it: a link that goes before this change, so nothing
+        is there yet."""
         self.path = path                     # what the user sees
         self.real = path                     # what is written (a symlinked niri config: its target)
         self.label = label
-        info = None
-        with contextlib.suppress(FileNotFoundError):
-            info = os.lstat(path)
-        if info is not None and stat.S_ISLNK(info.st_mode):
+        if link is None and os.path.islink(path):
             require(label == "niri", f"refusing to replace a symlink: {path}")
             self.real = os.path.realpath(path)
             require(self.real.startswith("/") and os.path.isfile(self.real),
                     f"niri config symlink does not point at a regular file: {path}")
-        self.before, before_mode = read_small(self.real, MAX_CONFIG if label == "niri" else MAX_GUI_FILE,
-                                              "existing file", absent=absent_ok)
+        self.created_dirs = []
+        self.folder = os.path.dirname(self.real)  # the nearest one that is there
+        while after is not None:
+            if link is None or not (self.folder + "/").startswith(link + "/"):
+                if os.path.isdir(self.folder):
+                    break
+                require(not os.path.lexists(self.folder), f"not a directory: {self.folder}")
+            self.created_dirs.append(self.folder)
+            self.folder = os.path.dirname(self.folder)
+        self.before, before_mode = (None, None) if link is not None else read_small(
+            self.real, MAX_CONFIG if label == "niri" else MAX_GUI_FILE, "existing file", absent=absent_ok)
         self.mode = before_mode if (before_mode is not None and label == "niri") else mode
         self.after = after
-        self.created_dirs = []
-        if after is not None:
-            folder = os.path.dirname(self.real)
-            while not os.path.isdir(folder):
-                require(not os.path.lexists(folder), f"not a directory: {folder}")
-                self.created_dirs.append(folder)
-                folder = os.path.dirname(folder)
 
     @property
     def kind(self):
@@ -824,6 +877,15 @@ class Change:
         if self.before is None:
             return "create"
         return "modify" if self.label == "niri" else "replace"
+
+    def apply(self):
+        if self.after is None:
+            os.unlink(self.real)
+            return
+        for folder in reversed(self.created_dirs):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(folder, 0o755)
+        atomic_write(self.real, self.after, self.mode)
 
 
 def plan_text(title, changes, notes):
@@ -852,19 +914,6 @@ def launcher_engine(data):
     return absolute(found[0])
 
 
-def apply_changes(changes):
-    for change in changes:
-        if change.kind in ("unchanged", "absent"):
-            continue
-        if change.after is None:
-            os.unlink(change.real)
-            continue
-        for folder in reversed(change.created_dirs):
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(folder, 0o755)
-        atomic_write(change.real, change.after, change.mode)
-
-
 @contextlib.contextmanager
 def gui_lock(data_home):
     folder = data_home + "/wallarium"
@@ -883,13 +932,16 @@ def gui_lock(data_home):
 def run_gui(title, changes, notes, dry_run, out):
     active = [change for change in changes if change.kind not in ("unchanged", "absent")]
     out.write(plan_text(title, changes, notes))
+    for change in active:
+        require(os.access(change.folder, os.W_OK | os.X_OK), f"cannot write to {change.folder}; nothing changed")
     if dry_run:
         out.write("dry-run: nothing changed\n")
         return {"status": "dry-run", "changes": len(active)}
     if not active:
         out.write("nothing to change\n")
         return {"status": "unchanged", "changes": 0}
-    apply_changes(active)
+    for change in active:
+        change.apply()
     return {"status": "applied", "changes": len(active)}
 
 
@@ -915,7 +967,8 @@ def require_engine_release(release_dir, launcher, engine):
 def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None, niri_config=None,
                 environ=None, out=sys.stdout, service_unit=DEFAULT_SERVICE_UNIT,
                 launcher=None, engine=None, tray_autostart="auto",
-                sni_probe=None, cef_runtime=None, tray_control=None, tray_restart=True):
+                sni_probe=None, cef_runtime=None, tray_control=None, tray_restart=True, engine_pending=False):
+    """`engine_pending`: engine-install has not switched to this release yet (a plan only)."""
     release_dir = safe_path(release_dir, "release")
     locations = gui_locations(data_home, niri_config, environ)
     require(tray_autostart in TRAY_AUTOSTART,
@@ -930,7 +983,8 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
             launcher = home.rstrip("/") + "/.local/bin/" + DEFAULT_LAUNCHER_NAME
     if engine is None and os.path.isfile(release_dir + "/" + ROLE_PATHS["engine"]):
         engine = release_dir + "/" + ROLE_PATHS["engine"]
-    require_engine_release(release_dir, launcher, engine)
+    if not engine_pending:
+        require_engine_release(release_dir, launcher, engine)
     install_path = locations["data_home"] + "/" + INSTALL_FILE
     if cef_runtime is None:
         cef_runtime = existing_cef_runtime(install_path)
@@ -938,14 +992,15 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
         check_elf(release_dir + "/bin/" + name, "GUI binary")
     record = install_record(service_unit, launcher, engine, release_workers(release_dir), cef_runtime)
     tray = release_dir + "/bin/wallarium-tray"
-    targets = gui_targets(locations["data_home"])
-    changes, installed_rows = [], {}
-    for path, source in targets.items():
+    files = {}
+    for name, source in gui_targets().items():
         data, _ = read_small(release_dir + "/" + source, MAX_GUI_FILE, "release GUI file")
-        if path.endswith(".desktop"):
-            data = render_desktop(data, os.path.basename(path)[:-len(".desktop")], release_dir)
-        changes.append(Change(path, data))
-        installed_rows[path] = hashlib.sha256(data).hexdigest()
+        if name.endswith(".desktop"):
+            data = render_desktop(data, os.path.basename(name)[:-len(".desktop")], release_dir)
+        files[name] = data
+    files[INSTALL_FILE] = record
+    installed = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    changes = install_changes(locations["data_home"], files)
     niri = locations["niri_config"]
     niri_exists = os.path.lexists(niri)
     if niri_autostart and not niri_exists:
@@ -983,19 +1038,19 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
                          else f"niri autostart block of {tray} updated")
     elif not niri_exists:
         notes.append(f"niri config not found ({niri}); tray autostart not configured")
-    changes.append(Change(install_path, record))
-    installed_rows[install_path] = hashlib.sha256(record).hexdigest()
     previous = gui_state(locations["data_home"])
-    vanished, vanished_notes = vanished_changes(previous["files"] if previous is not None else {}, installed_rows)
+    recorded = previous["files"] if previous is not None else None
+    vanished, vanished_notes = vanished_changes(locations["data_home"], recorded or {}, installed)
     changes.extend(vanished)
     notes.extend(vanished_notes)
-    notes.extend(gnome_notes(locations["data_home"], changes, environ))
+    advice = gnome_advice(locations["data_home"], changes, recorded, installed, environ)
     if service_unit is None:
         notes.append(f"install.json: no service unit; the picker and tray offer no service start/stop ({install_path})")
     elif locations["unit_dir"] and not os.path.lexists(locations["unit_dir"] + "/" + service_unit):
         notes.append(f"service unit {service_unit} not found in {locations['unit_dir']}; install it from "
                      "dist/systemd (packaging.md) or pass --service-unit/--no-service")
-    state = {"version": 1, "release": release_dir, "files": installed_rows, "niri_config": managed_niri}
+    state = {"version": 1, "release": release_dir, "niri_config": managed_niri,
+             "files": {f"{locations['data_home']}/{name}": digest for name, digest in installed.items()}}
     if managed_niri is None and previous is not None:
         state["niri_config"] = previous.get("niri_config")
     changes.append(Change(locations["data_home"] + "/" + GUI_STATE, encode(state), 0o600))
@@ -1012,10 +1067,10 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
     title = f"gui-install {release_dir}:"
     if dry_run:
         result = run_gui(title, changes, notes, True, out)
-        return {**result, "release": release_dir, "tray_autostart": tray_allowed}
+        return {**result, "release": release_dir, "tray_autostart": tray_allowed, "advice": advice}
     with gui_lock(locations["data_home"]):
         result = run_gui(title, changes, notes, False, out)
-        remove_empty_folders(locations["data_home"])
+        remove_empty_folders(locations["data_home"], changes)
         if tray_unit is not None and result["status"] == "unchanged" and old_trays:
             # Files unchanged: the running tray is left as it is.
             out.write("note: files unchanged; the running tray is left as it is\n")
@@ -1025,7 +1080,14 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
         out.write(f"tray: {tray_unit} " + ("running" if tray_result["running"] else "NOT running")
                   + (f" ({tray_result['error']})" if tray_result["error"] else "") + "\n")
         result = {**result, "tray": tray_result}
-    return {**result, "release": release_dir, "tray_autostart": tray_allowed}
+    return {**result, "release": release_dir, "tray_autostart": tray_allowed, "advice": advice}
+
+
+def gui_check(release_dir, **options):
+    """Refuse what gui-install would refuse, before engine-install switches the engine to this release. The
+    tray and the session bus are not asked."""
+    return gui_install(release_dir, **{**options, "dry_run": True, "tray_restart": False}, out=io.StringIO(),
+                       sni_probe=lambda environ: (True, "not asked"), engine_pending=True)
 
 
 def gui_state(data_home):
@@ -1035,7 +1097,11 @@ def gui_state(data_home):
     value = decode(data)
     fields(value, {"version", "release", "files", "niri_config"}, "GUI install state")
     require(value["version"] == 1 and isinstance(value["files"], dict), "unsupported GUI install state")
-    value["files"] = {real_place(absolute(path)): digest for path, digest in value["files"].items()}
+    # By place in the data home: the same one may have been called by another name then.
+    home = next((path[:-len(INSTALL_FILE)] for path in value["files"] if path.endswith("/" + INSTALL_FILE)), None)
+    require(home is not None and all(absolute(path).startswith(home) for path in value["files"]),
+            "GUI install state names files outside its data home")
+    value["files"] = {path[len(home):]: digest for path, digest in value["files"].items()}
     return value
 
 
@@ -1061,19 +1127,23 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
     locations = gui_locations(data_home, niri_config, environ)
     state = gui_state(locations["data_home"])
     recorded = state["files"] if state is not None else {}
-    installed = [*gui_targets(locations["data_home"]), locations["data_home"] + "/" + INSTALL_FILE]
-    changes, notes = vanished_changes(recorded, installed)
-    for path in installed:
+    installed, links = [*gui_targets(), INSTALL_FILE], {}
+    changes, notes = vanished_changes(locations["data_home"], recorded, installed)
+    for name in installed:
+        path, link = f"{locations['data_home']}/{name}", link_in_place(locations["data_home"], name)
+        if link is not None:
+            links[link] = f"left in place (a link, not written by gui-install): {link}"
+            continue
         change = Change(path, None)
         if change.before is None:
             continue
-        digest_now = hashlib.sha256(change.before).hexdigest()
-        managed = recorded.get(real_place(path)) == digest_now or (
+        managed = recorded.get(name) == hashlib.sha256(change.before).hexdigest() or (
             path.endswith(".desktop") and (GUI_RELEASE_KEY + "=").encode() in change.before)
         if managed:
             changes.append(change)
         else:
             notes.append(f"left in place (not written by gui-install or changed since): {path}")
+    notes.extend(links.values())
     niri = locations["niri_config"]
     if niri_autostart:
         require(os.path.lexists(niri), f"niri config not found: {niri}; nothing changed")
@@ -1097,7 +1167,7 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
             for note in stop_trays(tray_control or TrayControl(environ), os.path.dirname(state["release"])):
                 out.write(note + "\n")
         result = run_gui(title, changes, notes, False, out)
-        remove_empty_folders(locations["data_home"])
+        remove_empty_folders(locations["data_home"], changes)
         return result
 
 
@@ -1134,6 +1204,9 @@ def main():
             child.add_argument("--no-tray-restart", action="store_true",
                                help="leave the running tray alone (default: stop it and start this release's "
                                     "tray as a systemd user unit when tray autostart is allowed)")
+            child.add_argument("--check", action="store_true",
+                               help="change nothing and print only why this release could not be installed; "
+                                    "unlike --dry-run, before engine-install has switched to it")
         child.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
         child.add_argument("--data-home", help="default $XDG_DATA_HOME or ~/.local/share")
         child.add_argument("--niri-config", help="default $XDG_CONFIG_HOME/niri/config.kdl")
@@ -1169,12 +1242,17 @@ def main():
             options = {"niri_autostart": args.niri_autostart, "dry_run": args.dry_run, "data_home": args.data_home,
                        "niri_config": args.niri_config}
             if args.command == "gui-install":
-                result = gui_install(args.release_dir, service_unit=None if args.no_service else args.service_unit,
-                                     launcher=args.launcher, engine=args.engine, tray_autostart=args.tray_autostart,
-                                     cef_runtime=args.cef_runtime, tray_restart=not args.no_tray_restart,
-                                     **options)
+                install = gui_check if args.check else gui_install
+                result = install(args.release_dir, service_unit=None if args.no_service else args.service_unit,
+                                 launcher=args.launcher, engine=args.engine, tray_autostart=args.tray_autostart,
+                                 cef_runtime=args.cef_runtime, tray_restart=not args.no_tray_restart,
+                                 **options)
+                if args.check:
+                    return 0
             else:
                 result = gui_uninstall(**options)
+        for step in result.get("advice", ()):
+            print(step, file=sys.stderr)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (PackageError, OSError, UnicodeError, RecursionError) as error:
