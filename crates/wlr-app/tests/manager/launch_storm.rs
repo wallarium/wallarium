@@ -1092,20 +1092,26 @@ impl World {
             let Some((_, picture)) = self.picture(output) else {
                 continue;
             };
-            let settled = server.enabled.contains(output)
-                && self.chosen.get(output) == Some(picture)
+            let settled = self.chosen.get(output) == Some(picture)
                 && !server.rejections.owes(output)
                 && !server.candidates.contains_key(output)
                 && server.recovery_requirement(output).is_none();
-            let Some(wished) = changes::wished(server, output).filter(|_| settled) else {
+            if !settled {
+                continue;
+            }
+            let before = forgotten.get(output).copied().unwrap_or_default();
+            let Some(wished) = changes::wished(server, output) else {
+                // They are being worked out: that settles nothing.
+                self.forgotten.insert(output.to_owned(), before);
                 continue;
             };
+            let on = server.enabled.contains(output);
             let wanted = server.desired.get(output).map(|wanted| &wanted.project);
-            if wanted != Some(picture) || wished.as_ref() != Some(picture) {
+            if !on || wanted != Some(picture) || wished.as_ref() != Some(picture) {
                 let told = format!(
-                    "{output} shows {picture:?}, the service wants {wanted:?}, the settings {wished:?}"
+                    "{output} shows {picture:?}, the service wants {wanted:?} (on: {on}), the settings {wished:?}"
                 );
-                let passes = 1 + forgotten.get(output).unwrap_or(&0);
+                let passes = before + 1;
                 if passes == GOING {
                     self.unshown.push(told);
                 }
