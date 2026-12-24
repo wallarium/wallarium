@@ -1799,6 +1799,66 @@ mod gpu {
         source.leave(0).expect("retire the source");
     }
 
+    /// Two 1x1 frames of 100 ms each, repeated forever.
+    fn blinking() -> wlr_content::ImageSource {
+        let mut data = b"GIF89a\x01\0\x01\0\xf2\0\0".to_vec();
+        data.extend([[0; 3], [255, 0, 0], [0, 255, 0]].as_flattened());
+        data.extend([0; 5 * 3]);
+        data.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+        for colour in [1u8, 2] {
+            data.extend_from_slice(b"\x21\xf9\x04\x04\x0a\0\0\0");
+            data.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\0\x03\x02");
+            data.extend([8 | (colour << 4), 9, 0]);
+        }
+        data.push(0x3b);
+        let image = wlr_content::decode_raw_image(
+            &data,
+            "blinking.gif",
+            wlr_content::Limits::default(),
+            &mut || Ok(()),
+        )
+        .expect("animation");
+        let sampling = wlr_content::TextureSampling {
+            address: wlr_content::TextureAddress::ClampToEdge,
+            mag: wlr_content::TextureFilter::Nearest,
+            min: wlr_content::TextureFilter::Nearest,
+            mip: wlr_content::TextureFilter::Nearest,
+        };
+        wlr_content::ImageSource::Raw(wlr_content::RawImageSource::new(image, sampling))
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
+    fn prepared_frames_are_freed_when_the_last_surface_leaves() {
+        use wlr_platform::Presenter;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/scenes/layered-anchors");
+        let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required"));
+        let producer = producer_with(&gpu, &path, |scene| scene.images[0].source = blinking());
+        let source = Arc::new(SharedSource::new(gpu_core(producer, vec![60, 60])));
+        let buffers = || {
+            let mut core = source.lock();
+            let Some(crate::shared_host::producer::GroupProducer::Scene(producer)) =
+                &mut core.producer
+            else {
+                panic!("a scene is installed");
+            };
+            producer.prepared_frame_buffers()
+        };
+        let (mut first, _first_display) = attach_static_output(&source, &gpu, 0, None);
+        first.present(Duration::ZERO).expect("present");
+        assert!(buffers() > 0, "the next frame is prepared");
+        let (mut second, _second_display) = attach_static_output(&source, &gpu, 1, None);
+
+        first.shutdown().expect("detach the first output");
+        assert!(buffers() > 0, "the second output still shows the scene");
+        second.shutdown().expect("detach the second output");
+        assert_eq!(buffers(), 0);
+        source.leave(0).expect("leave the source");
+        source.leave(1).expect("retire the source");
+    }
+
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
     fn held_present_reaches_the_sink_at_or_after_the_deadline() {

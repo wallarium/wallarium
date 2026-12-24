@@ -422,7 +422,7 @@ fn the_next_frame_is_prepared_and_every_clock_shows_the_right_one() {
     produce(&mut renderer, 20);
     // Nothing is prepared for a hidden layer or a display that stopped.
     renderer.release_prepared_frames();
-    assert_eq!(retained(&mut renderer).uploads.prepared(), None);
+    assert_eq!(retained(&mut renderer).uploads.buffers(), 0);
     let state = wlr_content::ImageLayerState {
         pivot: scene.images[0].pivot,
         origin: scene.images[0].origin,
@@ -437,4 +437,45 @@ fn the_next_frame_is_prepared_and_every_clock_shows_the_right_one() {
         .capture(&gpu, extent, Duration::from_millis(60), 0)
         .unwrap();
     assert_eq!(retained(&mut renderer).uploads.prepared(), None);
+}
+
+/// A job no worker had started may outlive its filling. It must not write into
+/// the buffer when that is filled with another frame.
+#[test]
+fn a_late_job_does_not_write_into_a_reused_buffer() {
+    let gpu = Gpu::new(Gpu::instance(), None).unwrap();
+    let extent = [375, 900];
+    let origins: Vec<_> = (0..8).map(|index| [index * 375, 0]).collect();
+    let format = (0, wlr_content::TexelLayout::Rgba8);
+    let scene = sheet_scene(extent, &sheet(format, [3000, 900], extent, 0.04, &origins));
+    let wlr_content::ImageSource::Raw(source) = &scene.images[0].source else {
+        unreachable!()
+    };
+    let mut renderer = SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    // Every worker waits at the gate, so the jobs of the first frames stay queued.
+    let pool = wlr_cpu::frame_pool::shared(wlr_cpu::frame_pool::THREADS).unwrap();
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    for _ in 0..pool.current_num_threads() {
+        let gate = gate.clone();
+        pool.spawn(move || {
+            let _ = gate.lock().unwrap().recv();
+        });
+    }
+    let mut produce = |millis: u64| {
+        let time = Duration::from_millis(millis);
+        renderer.capture(&gpu, extent, time, 0).unwrap();
+        let target = renderer.timed_images[0].0;
+        let shown = readback(&gpu, &renderer.targets[target], extent).unwrap();
+        assert!(shown == source.frame_at(time).rgba, "{millis} ms");
+    };
+    // Shown frames, discarded ones and the same numbers one cycle later.
+    for millis in [0, 45, 85, 205, 10, 45] {
+        produce(millis);
+    }
+    drop(open);
+    for millis in [85, 125, 165, 205, 325, 365] {
+        produce(millis);
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

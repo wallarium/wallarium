@@ -3,7 +3,10 @@
 
 use std::{
     cell::RefCell,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, PoisonError, RwLock, TryLockError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use wlr_content::{FrameStore, RawImage, RawImageSource, TexelLayout};
@@ -41,26 +44,15 @@ impl UploadLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// The GPU may still read the buffer.
-    Unmapped,
-    Mapped,
-    /// Waiting for a worker of the pool.
-    Queued,
-    Filling,
-    Filled,
-}
-
 #[derive(Debug)]
 struct Upload {
     buffer: wgpu::Buffer,
-    phase: Mutex<Phase>,
-    filled: Condvar,
+    /// Cleared while the GPU may still read the buffer.
+    mapped: Arc<AtomicBool>,
 }
 
 impl Upload {
-    fn new(gpu: &Gpu, layout: UploadLayout) -> Option<Arc<Self>> {
+    fn new(gpu: &Gpu, layout: UploadLayout) -> Option<Self> {
         let buffer = authored::checked(gpu, || {
             Ok(gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("next-animated-frame"),
@@ -70,64 +62,114 @@ impl Upload {
             }))
         })
         .ok()?;
-        Some(Arc::new(Self {
+        Some(Self {
             buffer,
-            phase: Mutex::new(Phase::Mapped),
-            filled: Condvar::new(),
-        }))
+            mapped: Arc::new(AtomicBool::new(true)),
+        })
     }
 
-    fn phase(&self) -> MutexGuard<'_, Phase> {
-        self.phase
-            .lock()
-            .expect("changing a phase cannot panic while holding the lock")
+    fn is_mapped(&self) -> bool {
+        self.mapped.load(Ordering::Acquire)
+    }
+}
+
+/// One filling of a mapped buffer with one frame. It owns the buffer, so a job of
+/// the pool that comes late finds none instead of one given to another frame, and
+/// a worker never frees GPU objects.
+#[derive(Debug)]
+struct Fill {
+    /// Read by those who write chunks; emptied when the buffer is taken back.
+    upload: RwLock<Option<Upload>>,
+    source: RawImageSource,
+    index: usize,
+    layout: UploadLayout,
+    /// First chunk nobody has begun.
+    next: AtomicUsize,
+    count: usize,
+}
+
+impl Fill {
+    /// Expands the next chunk; `false` when none is left.
+    fn step(&self) -> bool {
+        let RawImage::Animated(frames) = self.source.image() else {
+            return false;
+        };
+        if self.next.load(Ordering::Relaxed) >= self.count {
+            return false;
+        }
+        // Held while writing. A chunk begins only under the lock, so whoever
+        // takes the buffer has every begun chunk behind him.
+        let upload = self.upload.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(upload) = &*upload else {
+            return false;
+        };
+        let chunk = self.next.fetch_add(1, Ordering::Relaxed);
+        if chunk >= self.count {
+            return false;
+        }
+        write_chunk(frames, self.index, chunk, self.layout, &upload.buffer);
+        true
     }
 
-    /// The pool's side: fills the buffer unless the frame was needed earlier.
-    fn fill(&self, frames: &FrameStore, index: usize, layout: UploadLayout) {
-        {
-            let mut phase = self.phase();
-            if *phase != Phase::Queued {
-                return;
-            }
-            *phase = Phase::Filling;
-        }
-        write_frame(frames, index, layout, &self.buffer);
-        *self.phase() = Phase::Filled;
-        self.filled.notify_all();
+    /// Expands what a busy pool has not begun, waits for the rest and returns the
+    /// whole frame.
+    fn finish(&self) -> Option<Upload> {
+        while self.step() {}
+        self.take()
     }
 
-    /// Whether the buffer holds its frame. A frame no worker has started is
-    /// taken back: expanding it here is faster than waiting for a busy pool.
-    fn finish(&self) -> bool {
-        let mut phase = self.phase();
-        if *phase == Phase::Queued {
-            *phase = Phase::Mapped;
-        }
-        while *phase == Phase::Filling {
-            phase = self
-                .filled
-                .wait(phase)
-                .expect("changing a phase cannot panic while holding the lock");
-        }
-        *phase == Phase::Filled
+    /// Begins no further chunk.
+    fn cancel(&self) {
+        self.next.store(self.count, Ordering::Relaxed);
+    }
+
+    /// Takes the buffer back after the chunks being written.
+    fn take(&self) -> Option<Upload> {
+        self.upload
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Whether a chunk is being written.
+    fn is_busy(&self) -> bool {
+        matches!(self.upload.try_write(), Err(TryLockError::WouldBlock))
     }
 }
 
 /// Upload buffers of one canvas and the frame prepared in one of them.
 #[derive(Debug, Default)]
 pub(super) struct FrameUploads {
-    /// Buffers without a wanted frame; some are still read by the GPU or filled.
-    spare: Vec<Arc<Upload>>,
-    next: Option<(usize, Arc<Upload>)>,
+    /// Buffers without a frame; the GPU may still read some.
+    spare: Vec<Upload>,
+    /// Cancelled fillings whose last chunks may still be written.
+    cancelled: Vec<Arc<Fill>>,
+    next: Option<Arc<Fill>>,
     /// Copied by the production being recorded.
-    recorded: Option<Arc<Upload>>,
+    recorded: Option<Upload>,
+}
+
+impl Drop for FrameUploads {
+    fn drop(&mut self) {
+        self.cancel_next();
+        for fill in &self.cancelled {
+            // Freed here and not by the worker that finishes last.
+            drop(fill.take());
+        }
+    }
 }
 
 impl FrameUploads {
     #[cfg(test)]
     pub(super) fn prepared(&self) -> Option<usize> {
-        self.next.as_ref().map(|(index, _)| *index)
+        self.next.as_ref().map(|fill| fill.index)
+    }
+
+    pub(super) fn buffers(&self) -> usize {
+        self.spare.len()
+            + self.cancelled.len()
+            + usize::from(self.next.is_some())
+            + usize::from(self.recorded.is_some())
     }
 
     /// Waits until every buffer is free or holds its frame.
@@ -136,11 +178,38 @@ impl FrameUploads {
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let next = self.next.iter().map(|(_, upload)| upload);
-        for upload in self.spare.iter().chain(next) {
-            while matches!(*upload.phase(), Phase::Queued | Phase::Filling) {
-                std::thread::yield_now();
+        let filling =
+            |fill: &Arc<Fill>| fill.next.load(Ordering::Relaxed) < fill.count || fill.is_busy();
+        while !self.spare.iter().all(Upload::is_mapped)
+            || self.next.iter().chain(&self.cancelled).any(filling)
+        {
+            std::thread::yield_now();
+        }
+    }
+
+    fn cancel_next(&mut self) {
+        if let Some(fill) = self.next.take() {
+            fill.cancel();
+            self.cancelled.push(fill);
+        }
+    }
+
+    /// A buffer nobody uses, a new one while there are fewer than [`BUFFERS`].
+    fn free_buffer(&mut self, gpu: &Gpu, layout: UploadLayout) -> Option<Upload> {
+        let Self {
+            spare, cancelled, ..
+        } = self;
+        cancelled.retain(|fill| {
+            let busy = fill.is_busy();
+            if !busy {
+                spare.extend(fill.take());
             }
+            busy
+        });
+        match self.spare.iter().position(Upload::is_mapped) {
+            Some(position) => Some(self.spare.swap_remove(position)),
+            None if self.buffers() < BUFFERS => Upload::new(gpu, layout),
+            None => None,
         }
     }
 
@@ -152,14 +221,12 @@ impl FrameUploads {
         layout: UploadLayout,
         texture: &wgpu::Texture,
     ) -> bool {
-        let Some((prepared, upload)) = self.next.take() else {
+        let prepared = self.next.take_if(|fill| fill.index == index);
+        let Some(upload) = prepared.and_then(|fill| fill.finish()) else {
+            self.cancel_next();
             return false;
         };
-        if prepared != index || !upload.finish() {
-            self.spare.push(upload);
-            return false;
-        }
-        *upload.phase() = Phase::Unmapped;
+        upload.mapped.store(false, Ordering::Release);
         upload.buffer.unmap();
         let (_, rows, size) = authored::upload_copy_layout(layout.texels, layout.extent);
         encoder.copy_buffer_to_texture(
@@ -183,10 +250,10 @@ impl FrameUploads {
         let Some(upload) = self.recorded.take() else {
             return;
         };
-        let mapped = Arc::clone(&upload);
+        let mapped = Arc::clone(&upload.mapped);
         gpu.queue.map_write(upload.buffer.slice(..), move |result| {
             if result.is_ok() {
-                *mapped.phase() = Phase::Mapped;
+                mapped.store(true, Ordering::Release);
             }
         });
         self.spare.push(upload);
@@ -201,40 +268,37 @@ impl FrameUploads {
         index: usize,
         layout: UploadLayout,
     ) {
-        if self.next.as_ref().is_some_and(|(next, _)| *next == index) {
+        if self.next.as_ref().is_some_and(|fill| fill.index == index) {
             return;
         }
+        let RawImage::Animated(frames) = source.image() else {
+            return;
+        };
         let Some(pool) = frame_pool::shared(frame_pool::THREADS) else {
             return;
         };
-        if let Some((_, upload)) = self.next.take() {
-            let mut phase = upload.phase();
-            if *phase == Phase::Queued {
-                *phase = Phase::Mapped;
-            }
-            drop(phase);
-            self.spare.push(upload);
-        }
-        let free = self
-            .spare
-            .iter()
-            .position(|upload| matches!(*upload.phase(), Phase::Mapped | Phase::Filled));
-        let upload = match free {
-            Some(position) => self.spare.swap_remove(position),
-            None if self.spare.len() < BUFFERS => match Upload::new(gpu, layout) {
-                Some(upload) => upload,
-                None => return,
-            },
-            None => return,
+        self.cancel_next();
+        let Some(upload) = self.free_buffer(gpu, layout) else {
+            return;
         };
-        *upload.phase() = Phase::Queued;
-        let (job, source) = (Arc::clone(&upload), source.clone());
-        pool.spawn(move || {
-            if let RawImage::Animated(frames) = source.image() {
-                job.fill(frames, index, layout);
-            }
+        let count = frames.chunk_count(index);
+        let fill = Arc::new(Fill {
+            upload: RwLock::new(Some(upload)),
+            source: source.clone(),
+            index,
+            layout,
+            next: AtomicUsize::new(0),
+            count,
         });
-        self.next = Some((index, upload));
+        // One job per chunk: a worker returns to the work of the current frame
+        // after each.
+        for _ in 0..count {
+            let fill = Arc::clone(&fill);
+            pool.spawn(move || {
+                fill.step();
+            });
+        }
+        self.next = Some(fill);
     }
 }
 
@@ -243,20 +307,23 @@ thread_local! {
     static CHUNK: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Writes a frame into a mapped buffer in aligned rows, its chunks on every free
-/// worker of the pool.
-fn write_frame(frames: &FrameStore, index: usize, layout: UploadLayout, buffer: &wgpu::Buffer) {
+/// Writes one chunk of a frame into a mapped buffer in aligned rows.
+fn write_chunk(
+    frames: &FrameStore,
+    index: usize,
+    chunk: usize,
+    layout: UploadLayout,
+    buffer: &wgpu::Buffer,
+) {
     let row = layout.row();
-    if layout.texels != frames.texels() {
-        write_rows(&frames.rgba(index).rgba, 0, row, buffer);
-        return;
-    }
-    let chunk_rows = frames.chunk_bytes() / row.0;
-    frame_pool::split((0..frames.chunk_count(index)).collect(), |chunk| {
-        CHUNK.with_borrow_mut(|scratch| {
-            frames.expand_chunk(index, chunk, scratch);
-            write_rows(scratch, chunk * chunk_rows, row, buffer);
-        });
+    CHUNK.with_borrow_mut(|scratch| {
+        frames.expand_chunk(index, chunk, scratch);
+        if layout.texels == frames.texels() {
+            write_rows(scratch, chunk * frames.chunk_bytes() / row.0, row, buffer);
+        } else {
+            let (first, rgba) = frames.chunk_rgba(index, chunk, scratch);
+            write_rows(&rgba, first, row, buffer);
+        }
     });
 }
 
@@ -264,6 +331,9 @@ fn write_frame(frames: &FrameStore, index: usize, layout: UploadLayout, buffer: 
 fn write_rows(bytes: &[u8], first: usize, (tight, aligned): (usize, usize), buffer: &wgpu::Buffer) {
     let start = first * aligned;
     let end = start + bytes.len() / tight * aligned;
+    if start == end {
+        return;
+    }
     let mut view = buffer
         .get_mapped_range_mut(start as u64..end as u64)
         .expect("a buffer being filled is mapped and its rows have one writer");

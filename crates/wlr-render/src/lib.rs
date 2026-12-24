@@ -4986,6 +4986,14 @@ impl SceneRenderer {
         }
     }
 
+    /// Upload buffers kept for frames prepared ahead of time.
+    #[doc(hidden)]
+    pub fn prepared_frame_buffers(&mut self) -> usize {
+        timed_sources_mut(&mut self.timed_images, &mut self.images)
+            .map(|source| source.upload_buffers())
+            .sum()
+    }
+
     /// Reports reserved scene GPU bytes for a host's aggregate output admission budget.
     pub fn prepared_gpu_bytes(&self) -> u64 {
         self.prepared_bytes

@@ -33,17 +33,6 @@ impl FramePool {
     }
 }
 
-/// Splits a job of [`FramePool::spawn`] between the workers of its pool and waits
-/// for all parts.
-pub fn split<P: Send>(parts: Vec<P>, process: impl Fn(P) + Sync) {
-    let process = &process;
-    rayon::scope(|scope| {
-        for part in parts {
-            scope.spawn(move |_| process(part));
-        }
-    });
-}
-
 /// Returns the process-wide frame pool, creating it on the first positive limit.
 ///
 /// The first such call supplies the worker limit for the life of the process.

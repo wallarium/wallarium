@@ -221,6 +221,13 @@ impl TimedSource {
         }
     }
 
+    pub(super) fn upload_buffers(&self) -> usize {
+        match self {
+            Self::Retained(frames) => frames.uploads.buffers(),
+            Self::Video(_) => 0,
+        }
+    }
+
     /// The video id of a target that has not received a frame yet.
     pub(super) fn missing_frame(&self) -> Option<VideoTextureId> {
         match self {

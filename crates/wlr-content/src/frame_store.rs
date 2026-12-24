@@ -221,6 +221,36 @@ impl FrameStore {
         expand(stored, buffer);
     }
 
+    /// Converts what [`Self::expand_chunk`] wrote to RGBA8: the first canvas row
+    /// the chunk covers and those rows. A stored row outside the canvas is left out.
+    ///
+    /// # Panics
+    /// If `level` is not the bytes of that chunk.
+    pub fn chunk_rgba(&self, index: usize, chunk: usize, level: &[u8]) -> (usize, Vec<u8>) {
+        let FrameLayout {
+            extent,
+            storage,
+            texels,
+        } = self.layout;
+        let [left, top] = self.offset(index).map(|side| side as usize);
+        let rows = |bytes: usize| bytes * storage[1] as usize / self.frame_bytes;
+        let first = rows(chunk * self.chunk_bytes);
+        let height = rows(level.len());
+        let rgba = texels
+            .rgba_level([storage[0], height as u32], level)
+            .expect("a chunk is whole rows of a stored level");
+        let from = first.max(top);
+        let to = (first + height).min(top + extent[1] as usize).max(from);
+        let canvas = crop_rows(
+            &rgba,
+            storage[0] as usize * 4,
+            [left, from - first],
+            [extent[0] as usize, to - from],
+            4,
+        );
+        (from - top, canvas)
+    }
+
     /// Selects the frame shown after the one active at `active_time`; `None`
     /// when the picture no longer changes.
     pub fn following(&self, active_time: Duration) -> Option<usize> {
