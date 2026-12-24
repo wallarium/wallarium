@@ -185,11 +185,7 @@ fn a_wake_up_ends_the_wait_and_is_kept_for_the_next_one() {
         SocketWatch::new(&socket).wait(Some(GUARD), &waker),
         Waited::Woken
     );
-    assert_eq!(
-        waker.wait(short),
-        Waited::Elapsed,
-        "one wait takes them all"
-    );
+    assert!(!waker.wait(short), "one wait takes them all");
     waker.wake();
-    assert_eq!(waker.wait(GUARD), Waited::Woken);
+    assert!(waker.wait(GUARD));
 }

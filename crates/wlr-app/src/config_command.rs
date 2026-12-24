@@ -6,16 +6,17 @@
 
 use std::{
     borrow::Cow,
-    io::{Read as _, Write as _},
+    io::Write as _,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Result, bail};
-use wlr_config::{Expected, MAX_BYTES, Problem, ProblemKind, SectionKind, Severity, duration_text};
-use wlr_control::{fps::RefreshDivisor, protocol::FPS_RANGE};
+use wlr_config::{
+    Expected, Problem, ProblemKind, ReadError, SectionKind, SettingsFile, Severity, duration_text,
+};
+use wlr_control::{fps::RefreshDivisor, path_watch::Waker, protocol::FPS_RANGE};
 use wlr_host_env::{
     locale::{Language, system_language},
-    untrusted_file::open_regular,
     user_dirs,
 };
 
@@ -58,7 +59,7 @@ fn check(file: Option<&Path>, language: Language) -> Result<()> {
             }
         },
     };
-    let bytes = match read_file(&path) {
+    let bytes = match SettingsFile::new(&path).read(&Waker::new()?) {
         Ok(bytes) => bytes,
         // Before the first choice there is no file, and that is fine.
         Err(ReadError::Missing) if file.is_none() => {
@@ -78,7 +79,7 @@ fn check(file: Option<&Path>, language: Language) -> Result<()> {
                 "{}: {}: {}",
                 path.display(),
                 say.pick("error", "ошибка"),
-                error.sentence(say)
+                unreadable(&error, say)
             );
             std::process::exit(1);
         }
@@ -131,66 +132,36 @@ fn default_file() -> Option<PathBuf> {
         .map(|dir| dir.join("config.toml"))
 }
 
-enum ReadError {
-    Missing,
-    /// A link on the way leads nowhere: the file was there, or is to be.
-    BrokenLink,
-    NotAFile,
-    TooLarge,
-    Io(std::io::Error),
-}
-
-impl ReadError {
-    fn sentence(&self, say: Say) -> Cow<'static, str> {
-        match self {
-            Self::Missing => say.pick("there is no such file", "такого файла нет").into(),
-            Self::BrokenLink => say
-                .pick(
-                    "the link leads nowhere: the file or the disk it is on is not there",
-                    "ссылка ведёт в никуда: нет файла или диска, на котором он лежит",
-                )
-                .into(),
-            Self::NotAFile => say
-                .pick("this is not a regular file", "это не обычный файл")
-                .into(),
-            Self::TooLarge => say
-                .pick(
-                    "the file is larger than 1 MiB; this is not a settings file",
-                    "файл больше 1 МиБ — это не файл настроек",
-                )
-                .into(),
-            Self::Io(error) => match say.0 {
+/// Why the file cannot be read and what to do about it.
+fn unreadable(error: &ReadError, say: Say) -> Cow<'static, str> {
+    match error {
+        ReadError::Missing => say.pick("there is no such file", "такого файла нет"),
+        ReadError::BrokenLink => say.pick(
+            "the link leads nowhere: the file or the disk it is on is not there",
+            "ссылка ведёт в никуда: нет файла или диска, на котором он лежит",
+        ),
+        ReadError::NotAFile => say.pick("this is not a regular file", "это не обычный файл"),
+        ReadError::TooLarge => say.pick(
+            "the file is larger than 1 MiB; this is not a settings file",
+            "файл больше 1 МиБ — это не файл настроек",
+        ),
+        ReadError::ForeignOwner => say.pick(
+            "the file belongs to another user; it has to be yours or of root",
+            "файл принадлежит другому пользователю; он должен быть вашим или root",
+        ),
+        ReadError::WritableByAll => say.pick(
+            "every user of this computer may change the file; forbid it: chmod o-w",
+            "файл может изменить любой пользователь компьютера; запретите это: chmod o-w",
+        ),
+        ReadError::Interrupted | ReadError::Io(_) => {
+            return match say.0 {
                 Language::English => format!("cannot be read: {error}"),
                 Language::Russian => format!("не читается: {error}"),
             }
-            .into(),
+            .into();
         }
     }
-}
-
-/// The file without waiting on a FIFO, and no more of it than [`MAX_BYTES`].
-fn read_file(path: &Path) -> Result<Vec<u8>, ReadError> {
-    let file = open_regular(path).map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound if path.ancestors().any(is_broken_link) => {
-            ReadError::BrokenLink
-        }
-        std::io::ErrorKind::NotFound => ReadError::Missing,
-        std::io::ErrorKind::InvalidInput => ReadError::NotAFile,
-        _ => ReadError::Io(error),
-    })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(ReadError::Io)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(ReadError::TooLarge);
-    }
-    Ok(bytes)
-}
-
-/// Whether `path` itself is a link to something that is not there.
-fn is_broken_link(path: &Path) -> bool {
-    path.is_symlink() && !path.exists()
+    .into()
 }
 
 /// Chooses between the two languages of the product.

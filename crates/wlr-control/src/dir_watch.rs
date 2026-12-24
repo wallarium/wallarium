@@ -52,6 +52,14 @@ impl DirectoryWatch {
         )
     }
 
+    /// Watches the entries of `directory`, the end of writing into one and
+    /// its permissions.
+    pub(crate) fn add_contents(&self, directory: &Path) -> io::Result<()> {
+        use rustix::fs::inotify::WatchFlags;
+        self.add_entries(directory)?;
+        self.add(directory, WatchFlags::CLOSE_WRITE | WatchFlags::ATTRIB)
+    }
+
     /// Watches only that `directory` itself is renamed or removed; what goes on
     /// in it does not wake anyone.
     pub(crate) fn add_place(&self, directory: &Path) -> io::Result<()> {
@@ -70,6 +78,16 @@ impl DirectoryWatch {
                 // One directory may be asked for twice, for both reasons.
                 | WatchFlags::MASK_ADD,
         )?;
+        Ok(())
+    }
+
+    /// Watches the end of writing into one open file.
+    pub(crate) fn add_open_file(&self, file: &std::fs::File) -> io::Result<()> {
+        use rustix::fs::inotify::{self, WatchFlags};
+        use std::os::fd::AsRawFd;
+        // Not by its path: the file may have another one by now.
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        inotify::add_watch(&self.0, path.as_str(), WatchFlags::CLOSE_WRITE)?;
         Ok(())
     }
 
@@ -122,7 +140,15 @@ impl DirectoryWatch {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    pub(crate) fn add_contents(&self, _directory: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub(crate) fn add_place(&self, _directory: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn add_open_file(&self, _file: &std::fs::File) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
