@@ -12,10 +12,12 @@ use std::{
     time::Duration,
 };
 
-use wlr_config::{Change, Problem, ReadError, Settings, SettingsFile, UpdateError, words};
+use wlr_config::{
+    Change, Problem, ProblemKind, ReadError, Settings, SettingsFile, UpdateError, words,
+};
 use wlr_control::socket_watch::Waker;
 
-use crate::{prefs::Prefs, tr};
+use crate::{file_trouble::FileTrouble, prefs::Prefs, tr};
 
 /// Why the application cannot change its settings now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,8 @@ pub enum Trouble {
         first: Problem,
         /// How many follow it.
         more: usize,
+        /// The first one that hides what the library is made of.
+        library: Option<Box<Problem>>,
     },
     /// It cannot be read, for this reason.
     Unreadable(String),
@@ -81,11 +85,13 @@ impl Seen {
             .problems
             .iter()
             .filter(|problem| problem.severity() == wlr_config::Severity::Error);
+        let library = mistakes.clone().find(|problem| hides_library(problem));
         match mistakes.next() {
             Some(problem) => Self {
                 trouble: Some(Trouble::Mistake {
                     first: problem.clone(),
                     more: mistakes.count(),
+                    library: library.cloned().map(Box::new),
                 }),
                 ..nothing
             },
@@ -127,8 +133,8 @@ fn unreadable(error: &ReadError) -> String {
     }
 }
 
-/// The settings for a program that only reads them: the tray, the commands
-/// without a window. What cannot be read is the default.
+/// The settings for a program that only reads them and does without: the tray.
+/// What cannot be read is the default.
 pub fn read_prefs() -> Prefs {
     let Some(path) = crate::paths::settings_file() else {
         return Prefs::default();
@@ -137,10 +143,58 @@ pub fn read_prefs() -> Prefs {
     if let Some(Trouble::Unreadable(reason)) = &seen.trouble {
         eprintln!("{}: {reason}; using defaults", path.display());
     }
+    prefs_of(&seen)
+}
+
+/// The settings for a command that answers what is in the library. A file that
+/// does not say which folders those are is an error: with the default ones the
+/// answer would be a wrong one.
+pub fn read_library_prefs() -> anyhow::Result<Prefs> {
+    let Some(path) = crate::paths::settings_file() else {
+        return Ok(Prefs::default());
+    };
+    let seen = Seen::now(&path);
+    let trouble = match seen.trouble.clone() {
+        None | Some(Trouble::ReadOnly) => None,
+        Some(Trouble::Mistake { first, library, .. }) => {
+            // Nothing is known of a text that is no TOML.
+            let hidden = seen.settings.is_none().then_some(first);
+            library
+                .map(|problem| *problem)
+                .or(hidden)
+                .map(|first| Trouble::Mistake {
+                    first,
+                    more: 0,
+                    library: None,
+                })
+        }
+        unreadable => unreadable,
+    };
+    if let Some(trouble) = FileTrouble::of(None, trouble.as_ref(), &path) {
+        anyhow::bail!("{}: {}", path.display(), trouble.reason());
+    }
+    Ok(prefs_of(&seen))
+}
+
+fn prefs_of(seen: &Seen) -> Prefs {
     let home = crate::paths::home();
-    seen.settings
-        .map(|settings| Prefs::of(&settings, home.as_deref()))
+    let settings = seen.settings.as_ref();
+    settings
+        .map(|settings| Prefs::of(settings, home.as_deref()))
         .unwrap_or_default()
+}
+
+/// Whether the mistake is in the section that names the folders, or in its header.
+fn hides_library(problem: &Problem) -> bool {
+    const LIBRARY: &str = "library";
+    let inside = |key: &str| key.split('.').next() == Some(LIBRARY);
+    problem.key.as_deref().is_some_and(inside)
+        || matches!(
+            problem.kind,
+            ProblemKind::UnknownSection {
+                similar: Some(LIBRARY)
+            }
+        )
 }
 
 /// What the keeper tells the application.

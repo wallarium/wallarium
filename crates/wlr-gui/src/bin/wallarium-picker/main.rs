@@ -72,7 +72,7 @@ fn run_command(
     socket: Option<PathBuf>,
     monitors: &Monitors,
 ) -> anyhow::Result<()> {
-    let prefs = settings_keeper::read_prefs();
+    let prefs = settings_keeper::read_library_prefs()?;
     let home = paths::home();
     let library = library::read(&prefs, home.as_deref(), paths::cache_dir().as_deref());
     match command {
