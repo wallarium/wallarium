@@ -181,7 +181,7 @@ impl AtlasRegistry {
             limits.decoded_bytes = limits
                 .decoded_bytes
                 .min(limits.scene_decoded_bytes.saturating_sub(*budget));
-            let image = crate::decode_texture(&bytes, &path, limits)?;
+            let image = crate::texture::decode_particle_image(&bytes, &path, limits)?;
             let charged = budget
                 .checked_add(image.rgba.len())
                 .filter(|n| *n <= assets.limits.scene_decoded_bytes)

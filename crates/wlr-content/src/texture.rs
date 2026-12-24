@@ -38,6 +38,37 @@ pub fn decode_texture(
     texture.take_first_rgba_mip(asset)
 }
 
+/// Decodes the static picture of a particle sprite. The engine's particle shader
+/// reads one channel as the alpha of white and two as grey with alpha, whatever
+/// the TEX flags say (`ConvertTexture0Format` in `common_fragment.h`).
+///
+/// # Errors
+/// As [`decode_texture`].
+pub(crate) fn decode_particle_image(
+    data: &[u8],
+    asset: &str,
+    limits: Limits,
+) -> Result<DecodedImage, ContentError> {
+    let mut texture = decode_with(data, asset, limits, DecodeProfile::ParticleImage, None)
+        .map_err(DecodeError::into_content)?;
+    let texel: fn(&[u8]) -> [u8; 4] = match texture.texels {
+        TexelLayout::R8 => |raw| [255, 255, 255, raw[0]],
+        TexelLayout::Rg8 => |raw| [raw[0], raw[0], raw[0], raw[1]],
+        _ => return texture.take_first_rgba_mip(asset),
+    };
+    let size = texture.texels.level_bytes([1, 1]).unwrap_or(1) as usize;
+    let mip = texture
+        .mips
+        .first()
+        .ok_or_else(|| invalid(asset, "missing decoded mip zero"))?;
+    rgba_len(mip.width, mip.height, asset, limits)?;
+    Ok(DecodedImage {
+        width: mip.width,
+        height: mip.height,
+        rgba: mip.bytes.chunks_exact(size).flat_map(texel).collect(),
+    })
+}
+
 /// Loads only mip zero with its storage, logical extent and sampling metadata.
 /// Raw BC levels stay in their stored layout and are budgeted in block bytes.
 /// # Errors
@@ -163,6 +194,7 @@ enum DecodeProfile {
     FullRgba,
     MaterialPage,
     LayerSource,
+    ParticleImage,
 }
 
 /// Validated fixed TEX header shared by every TEX profile.
@@ -357,10 +389,12 @@ fn read_header_with_layout(
     } = read_storage_fields(reader, asset, limits)?;
     // Native UNORM channels give the same sampled values as RGBA expansion
     // (decision `render/texture-memory-native-channels`). Spritesheets still use RGBA.
-    let mut texels = match (
-        profile == DecodeProfile::MaterialPage && flags & (FLAG_IS_GIF | FLAG_ALPHA_PRIORITY) == 0,
-        format,
-    ) {
+    let native_channels = match profile {
+        DecodeProfile::MaterialPage => flags & (FLAG_IS_GIF | FLAG_ALPHA_PRIORITY) == 0,
+        DecodeProfile::ParticleImage => flags & FLAG_IS_GIF == 0,
+        _ => false,
+    };
+    let mut texels = match (native_channels, format) {
         (true, 9) => TexelLayout::R8,
         (true, 8) => TexelLayout::Rg8,
         _ => TexelLayout::Rgba8,
@@ -573,7 +607,7 @@ fn decode_with(
     let (header, texels) = read_header_with_layout(&mut reader, asset, limits, profile)?;
     let all_mips = !matches!(
         profile,
-        DecodeProfile::StaticImage | DecodeProfile::NativeSource
+        DecodeProfile::StaticImage | DecodeProfile::NativeSource | DecodeProfile::ParticleImage
     );
     let retain_all = matches!(
         profile,
@@ -800,7 +834,10 @@ pub(crate) fn decode_particle_atlas(
         }
     };
     let flags = reader.u32()?;
-    if flags & 4 == 0 || flags & !(1 | 2 | 4) != 0 {
+    // The particle shader reads R8 and RG88 by format alone, so the flag that
+    // names their alpha channel changes nothing.
+    let known = FLAG_NO_INTERPOLATION | FLAG_CLAMP_UVS | FLAG_IS_GIF | FLAG_ALPHA_PRIORITY;
+    if flags & FLAG_IS_GIF == 0 || flags & !known != 0 {
         return Err(unsupported(
             asset,
             format!("particle atlas sampler/container flags {flags:#x}"),
@@ -1003,7 +1040,8 @@ pub(crate) fn decode_particle_atlas(
                 mip.extent[0],
                 mip.extent[1],
                 raw_format,
-                flags,
+                // Raw channels: the particle shader converts them.
+                flags & !FLAG_ALPHA_PRIORITY,
                 embedded,
                 asset,
                 limits,
