@@ -22,10 +22,11 @@ fn stop(kind: StopKind) -> Stop {
     }
 }
 
-const KINDS: [StopKind; 4] = [
+const KINDS: [StopKind; 5] = [
     StopKind::Launch,
     StopKind::Late,
     StopKind::Repeats,
+    StopKind::Limit,
     StopKind::GpuLost,
 ];
 
@@ -471,7 +472,7 @@ fn failures_in_a_row_stop_and_a_minute_of_running_forgives_them() {
     let stop = attempts.waits_for_recover().unwrap();
     assert_eq!(
         (stop.kind, &stop.problem),
-        (StopKind::Repeats, &problem("last"))
+        (StopKind::Limit, &problem("last"))
     );
     ran.resume(start + Duration::from_secs(60));
     ran.observe(number, true, start);
@@ -556,7 +557,13 @@ fn a_good_minute_forgets_a_sound_fault_and_a_new_volume_the_silence_too() {
 fn each_kind_of_stop_says_who_lifts_it_and_whether_the_next_service_keeps_it() {
     assert_eq!(
         KINDS.map(|kind| (kind.needs_recover(), kind.outlives_service())),
-        [(false, false), (true, false), (true, true), (false, true)]
+        [
+            (false, false),
+            (true, false),
+            (true, true),
+            (true, true),
+            (false, true)
+        ]
     );
 }
 

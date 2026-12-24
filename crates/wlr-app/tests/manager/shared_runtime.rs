@@ -5372,6 +5372,71 @@ fn retired_after_sound_failure(fixture: &mut RuntimeFixture) -> Instant {
     retire_failed_group(fixture, request)
 }
 
+/// A Shared process that ran out of video memory or lost the device says so in
+/// its own receipt, once for all its outputs.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_receipt_of_a_shared_process_names_what_the_device_did() {
+    use wlr_control::protocol::{ProblemCode, RestartState};
+
+    for (cause, code, second) in [
+        (
+            "gpu-out-of-memory",
+            ProblemCode::GpuOutOfMemory,
+            RestartState::Waiting,
+        ),
+        (
+            "gpu-lost",
+            ProblemCode::ProcessExited,
+            RestartState::Blocked,
+        ),
+    ] {
+        let mut fixture = restart_fixture();
+        let mut group = fixture.group.take().unwrap();
+        let specification = group.specification.clone();
+        let owner = group.owner.clone();
+        for failure in 1..=2 {
+            let request = group.worker.ticket.request;
+            send(
+                &mut fixture.peer,
+                &json!({"event":"retired","request":request,"clean":true,"ok":false,
+                    "error":"the device failed","cause":cause}),
+            )
+            .unwrap();
+            kill_root(&mut group);
+            let server = &mut fixture.base.server;
+            server.groups.insert("desk".into(), group);
+            server.poll_groups().unwrap();
+            let now = Instant::now();
+            server.test_extinguish(RESTART_KEY, request, now).unwrap();
+            server.poll_groups().unwrap();
+            assert!(server.groups.is_empty());
+            let status = server.wire_status(&mut super::super::control::WireCache::default());
+            let expected = if failure == 1 {
+                RestartState::Waiting
+            } else {
+                second.clone()
+            };
+            let named = if expected == RestartState::Blocked {
+                ProblemCode::GpuLost
+            } else {
+                code.clone()
+            };
+            for output in members_of(&status) {
+                let restart = process_restart(&status, &output.name).unwrap();
+                assert_eq!(restart.state, expected, "{cause} {failure}");
+                assert_eq!(output.last_failure.as_ref().unwrap().code, named);
+                assert_eq!(restart.reason.as_ref().unwrap().code, named);
+            }
+            if failure == 2 {
+                break;
+            }
+            assert!(server.test_take_restart(RESTART_KEY, now + Duration::from_secs(60)));
+            group = synthetic_restarted_group(&mut fixture, &specification, &owner);
+        }
+    }
+}
+
 /// Deliver a compositor watch snapshot after a root releases its tickets.
 #[cfg(target_os = "linux")]
 fn poll_member_outputs(server: &mut Server) {

@@ -919,16 +919,8 @@ fn shorten(mut story: Story) -> (Story, String) {
 /// repairs a story takes it out: [`tell`] asks for it.
 const KNOWN: &[(&str, &[u64])] = &[
     (
-        "nobody tells how a change ended whose shared process never got ready",
-        &[32, 72, 74, 128, 131, 155, 199, 202, 204, 233, 243],
-    ),
-    (
-        "a monitor stays dark: its launch or restart is lost when the plan of its process changes",
-        &[15, 161, 215],
-    ),
-    (
         "a monitor keeps the older wallpaper: the newer one is never launched",
-        &[52, 126, 205],
+        &[205],
     ),
     (
         "the status calls a monitor stopped that went over into a shared process and shows",

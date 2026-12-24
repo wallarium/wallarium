@@ -3313,6 +3313,8 @@ impl Server {
         // The cause on each output (decision `protocol/status-error-codes`).
         let code = if audio.is_some() {
             wlr_control::protocol::ProblemCode::AudioFailed
+        } else if group.worker.gpu_end == Some(super::GpuEnd::OutOfMemory) {
+            wlr_control::protocol::ProblemCode::GpuOutOfMemory
         } else if was_active {
             wlr_control::protocol::ProblemCode::ProcessExited
         } else {
@@ -4139,8 +4141,10 @@ impl Server {
     /// `groups/exhausted-sound-failures-start-silent`).
     pub(super) fn silence_after_failures(&mut self, id: &str, names: &[String], now: Instant) {
         let limit = |name: &String| {
-            self.launch_stop(name)
-                .is_some_and(|problem| problem.code == ProblemCode::RestartExhausted)
+            self.attempts
+                .get(name)
+                .and_then(|attempts| attempts.waits_for_recover())
+                .is_some_and(|stop| stop.kind == StopKind::Limit)
         };
         if names.is_empty() || !names.iter().all(limit) {
             return;

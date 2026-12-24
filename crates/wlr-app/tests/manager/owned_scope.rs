@@ -40,6 +40,7 @@ fn generation(output: &str, request: u64) -> Generation {
         failed: false,
         counted: false,
         compositor_lost: false,
+        gpu_end: None,
         doubt: None,
     }
 }
@@ -706,6 +707,99 @@ fn one_crash_from_the_limit(server: &mut Server) {
         server.test_failed("A", now);
     }
     server.test_running_since("A", now);
+}
+
+/// The showing process of `A` ends as its receipt says: the graphics device
+/// failed it with `cause`.
+#[cfg(target_os = "linux")]
+fn device_ends_the_process(fixture: &mut Fixture, cause: &str, slept: bool) {
+    // The same wallpaper again.
+    let _ = fs::remove_dir_all(fixture.root.join("project-A"));
+    let (_, ticket, mut peer) = showing_web(fixture, true);
+    let server = &mut fixture.server;
+    if slept {
+        let generation = server
+            .recovery
+            .generations
+            .get_mut(&ticket.request)
+            .unwrap();
+        generation.started = generation.started.test_before_a_sleep();
+    }
+    crate::manager_runtime::send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+            "error":"the device failed","cause":cause}),
+    )
+    .unwrap();
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    worker.exit = None;
+    for _ in 0..3 {
+        server.poll().unwrap();
+    }
+    assert!(!server.recovery.has_generation(ticket.request));
+}
+
+/// The receipt of the process is what tells of a lost device. A driver that
+/// loses it at each wake-up does not stop a good wallpaper.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_receipt_of_a_lost_device_stops_the_wallpaper_at_the_second_loss() {
+    use wlr_control::protocol::{ProblemCode, RestartState, Stage as WireStage};
+
+    let mut fixture = Fixture::new();
+    for (loss, slept) in [(1, true), (2, true), (3, false), (4, true), (5, false)] {
+        device_ends_the_process(&mut fixture, "gpu-lost", slept);
+        let server = &mut fixture.server;
+        let failure = server.state.outputs["A"].last_failure.clone().unwrap();
+        let status = server.wire_status(&mut Default::default());
+        let restart = server.restart_status("A").unwrap();
+        if loss < 5 {
+            assert_eq!(failure.code, ProblemCode::ProcessExited, "loss {loss}");
+            assert_eq!(restart.state, RestartState::Waiting, "loss {loss}");
+            // A minute of picture: the losses in a row are forgiven.
+            let later = Instant::now() + Duration::from_secs(60);
+            assert!(server.test_take_restart("A", later));
+            let attempts = server.attempts_of("A").unwrap();
+            let number = attempts.number();
+            attempts.observe(number, true, later);
+            attempts.observe(number, true, later + crate::restart_policy::STABLE_RUN);
+        } else {
+            assert_eq!(failure.code, ProblemCode::GpuLost);
+            assert_eq!(restart.state, RestartState::Blocked);
+            assert_eq!(status.outputs[0].stage, WireStage::Stopped);
+            assert!(server.launch_stop("A").is_none(), "`start` is enough");
+        }
+    }
+}
+
+/// Out of video memory is an ordinary failure with the ordinary limit, and the
+/// cause is still named when the limit stops it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_receipt_of_spent_video_memory_names_it_at_the_limit_too() {
+    use wlr_control::protocol::{ProblemCode, RestartState};
+
+    let mut fixture = Fixture::new();
+    for failure in 1..=crate::restart_policy::MAX_FAILURES {
+        device_ends_the_process(&mut fixture, "gpu-out-of-memory", false);
+        let server = &mut fixture.server;
+        let status = server.wire_status(&mut Default::default());
+        let output = &status.outputs[0];
+        let restart = server.restart_status("A").unwrap();
+        for named in [&output.last_failure, &restart.reason] {
+            assert_eq!(named.as_ref().unwrap().code, ProblemCode::GpuOutOfMemory);
+        }
+        if failure < crate::restart_policy::MAX_FAILURES {
+            assert_eq!(restart.state, RestartState::Waiting, "failure {failure}");
+            assert!(server.test_take_restart("A", Instant::now() + Duration::from_secs(60)));
+        } else {
+            assert_eq!(restart.state, RestartState::Exhausted);
+            let recovery = output.recovery.as_ref().unwrap();
+            assert_eq!(recovery.code, ProblemCode::GpuOutOfMemory);
+        }
+    }
 }
 
 /// The last allowed crash: the output now waits for the user, and the saved

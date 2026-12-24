@@ -1,5 +1,5 @@
 //! Current-manager generation domains. A saved name is never scope authority.
-use super::attempt::{AttemptNumber, Started};
+use super::attempt::{AttemptNumber, ProcessEnd, Started};
 use super::controller_audio::group_id;
 use super::doubt::Doubt;
 use super::*;
@@ -283,6 +283,7 @@ struct Generation {
     failure: Option<String>,
     retirement_observation: Option<String>,
     compositor_lost: bool,
+    gpu_end: Option<GpuEnd>,
     force_at: Option<Instant>,
     /// Its scope has to be empty by then, killed or not; later the end is in
     /// doubt.
@@ -538,6 +539,7 @@ impl Recovery {
                 failure: None,
                 retirement_observation: None,
                 compositor_lost: false,
+                gpu_end: None,
                 force_at: None,
                 proof_due: None,
                 failed: false,
@@ -726,6 +728,7 @@ impl Recovery {
             generation.clean = worker.clean;
             generation.exit = worker.exit.map(WorkerExit::observed).map(WorkerExit::value);
             generation.compositor_lost = worker.compositor_lost;
+            generation.gpu_end = worker.gpu_end;
             // A clean worker can leave quarantine before its scope is released.
             if generation.scope.is_some()
                 && generation.clean_exit()
@@ -1267,7 +1270,15 @@ impl Server {
         if std::mem::replace(&mut generation.counted, true) {
             return;
         }
-        let (failed, compositor_lost) = (generation.failed, generation.compositor_lost);
+        let failed = generation.failed;
+        let end = match generation.gpu_end {
+            Some(GpuEnd::Lost) => ProcessEnd::GpuLost {
+                through_sleep: generation.started.slept_until(Started::now()),
+            },
+            Some(GpuEnd::OutOfMemory) => ProcessEnd::GpuOutOfMemory,
+            None if generation.compositor_lost => ProcessEnd::CompositorLost,
+            None => ProcessEnd::Failed,
+        };
         let names = match group_id(&proof.output) {
             Some(_) => self.outputs_held_by_root(proof.request),
             None => vec![proof.output.clone()],
@@ -1281,7 +1292,7 @@ impl Server {
             if proof.clean != Some(true) && self.retry_armed(name) {
                 self.stop_armed_retry(name);
             } else if failed {
-                self.process_failed(name, number, compositor_lost, now);
+                self.process_failed(name, number, end, now);
             }
         }
         if failed && let Some(id) = group_id(&proof.output) {
@@ -2048,6 +2059,7 @@ impl Recovery {
                 failure: None,
                 retirement_observation: None,
                 compositor_lost: false,
+                gpu_end: None,
                 force_at: None,
                 proof_due: None,
                 failed: false,

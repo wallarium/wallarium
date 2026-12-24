@@ -107,9 +107,24 @@ pub(super) enum StopKind {
     Late,
     /// Another try would fail the same way.
     Repeats,
+    /// The failures reached their limit.
+    Limit,
     /// The graphics device was lost twice while it ran, by its fault or not.
     /// The user's `start` tries again; the next loss stops it again.
     GpuLost,
+}
+
+/// What ended a process that showed a wallpaper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProcessEnd {
+    Failed,
+    CompositorLost,
+    /// The graphics device was lost. `through_sleep`: by a process that lived
+    /// through a sleep of the machine.
+    GpuLost {
+        through_sleep: bool,
+    },
+    GpuOutOfMemory,
 }
 
 /// When a process was started, by the clock that stops while the machine sleeps
@@ -125,6 +140,15 @@ impl Started {
         Self {
             awake: Instant::now(),
             boot: BootInstant::now(),
+        }
+    }
+
+    /// The same start, as if the machine had slept since it was switched on.
+    #[cfg(test)]
+    pub(super) fn test_before_a_sleep(self) -> Self {
+        Self {
+            boot: BootInstant::from_offset(Duration::ZERO),
+            ..self
         }
     }
 
@@ -173,6 +197,15 @@ impl StopKind {
         }
     }
 
+    /// The kind of a stop that an earlier service saved with `code`.
+    fn of_saved(code: &ProblemCode) -> Self {
+        match code {
+            ProblemCode::GpuLost => Self::GpuLost,
+            ProblemCode::RestartExhausted | ProblemCode::GpuOutOfMemory => Self::Limit,
+            _ => Self::Repeats,
+        }
+    }
+
     /// Only `recover` or the user's choice of a wallpaper lifts it, `start`
     /// does not.
     pub(super) fn needs_recover(self) -> bool {
@@ -181,7 +214,7 @@ impl StopKind {
 
     /// The next service of the same session keeps it.
     pub(super) fn outlives_service(self) -> bool {
-        matches!(self, Self::Repeats | Self::GpuLost)
+        matches!(self, Self::Repeats | Self::Limit | Self::GpuLost)
     }
 }
 
@@ -214,7 +247,7 @@ impl Attempt {
             self.failures.failures = 0;
             self.state = State::Paused { until: now };
         } else {
-            self.stop(StopKind::Repeats, problem);
+            self.stop(StopKind::Limit, problem);
         }
     }
 
@@ -284,7 +317,7 @@ impl Attempts {
         for (name, problem) in stops {
             if let Some(wanted) = desired.get(&name) {
                 let mut attempts = Self::new(refusal_key(wanted));
-                attempts.halt(StopKind::Repeats, problem);
+                attempts.halt(StopKind::of_saved(&problem.code), problem);
                 records.insert(name, attempts);
             }
         }
@@ -804,7 +837,7 @@ impl Server {
         &mut self,
         name: &str,
         number: AttemptNumber,
-        compositor_lost: bool,
+        end: ProcessEnd,
         now: Instant,
     ) {
         let replaced = matches!(
@@ -825,10 +858,10 @@ impl Server {
         }
         let stopped = attempts.waits_for_recover().is_some();
         let limit = |failures: u8, window: usize| {
-            let what = if compositor_lost {
-                "lost its compositor"
-            } else {
-                "failed"
+            let what = match end {
+                ProcessEnd::Failed | ProcessEnd::GpuLost { .. } => "failed",
+                ProcessEnd::CompositorLost => "lost its compositor",
+                ProcessEnd::GpuOutOfMemory => "ran out of video memory or failed",
             };
             format!(
                 "automatic restart stopped: the process of project {project} {what} {failures} times in a row ({window} within an hour); run `manager recover` to start it again"
@@ -836,8 +869,34 @@ impl Server {
         };
         let (failures, window) = attempts.failures();
         let reason = limit(failures.saturating_add(1), window + 1);
-        let problem = crate::manager::problem(ProblemCode::RestartExhausted, &reason);
-        attempts.fail(number, now, problem, None);
+        // Out of video memory the cause says more than the limit does.
+        let code = match end {
+            ProcessEnd::GpuOutOfMemory => ProblemCode::GpuOutOfMemory,
+            _ => ProblemCode::RestartExhausted,
+        };
+        let problem = crate::manager::problem(code, &reason);
+        if let ProcessEnd::GpuLost { through_sleep } = end {
+            let reason = "the graphics device was lost twice within an hour while this wallpaper ran; `manager start` starts it again";
+            let lost = crate::manager::problem(ProblemCode::GpuLost, reason);
+            attempts.lose_gpu(number, now, through_sleep, problem, lost.clone());
+            let stopped = matches!(
+                attempts.state(),
+                State::Stopped(stop) if stop.kind == StopKind::GpuLost
+            );
+            if stopped {
+                eprintln!("manager output {name}: {reason}");
+                if let Some(output) = self.state.outputs.get_mut(name) {
+                    output.last_failure = Some(lost);
+                }
+                self.end_owed_change(name, reason);
+                return;
+            }
+        } else {
+            attempts.fail(number, now, problem, None);
+        }
+        let Some(attempts) = self.attempts.get(name) else {
+            return;
+        };
         if !stopped && attempts.waits_for_recover().is_some() {
             eprintln!("manager output {name}: {reason}");
             self.end_owed_change(name, &reason);
@@ -948,7 +1007,7 @@ impl Server {
         if shared {
             attempts.part(number);
         }
-        self.process_failed(name, number, false, Instant::now());
+        self.process_failed(name, number, ProcessEnd::Failed, Instant::now());
         if self.owners(name).showing.is_none()
             && let Some(output) = self.state.outputs.get_mut(name)
         {
@@ -1120,7 +1179,7 @@ impl Server {
         let doubt = self.standing_doubt(name).map(|doubt| doubt.problem.clone());
         let last_failure = || self.state.outputs.get(name)?.last_failure.clone();
         let (state, delay, reason) = match attempts.map_or(&State::Ready, Attempts::state) {
-            State::Stopped(stop) if stop.problem.code == ProblemCode::RestartExhausted => {
+            State::Stopped(stop) if stop.kind == StopKind::Limit => {
                 (RestartState::Exhausted, None, last_failure())
             }
             State::Stopped(stop) => (
@@ -1181,8 +1240,11 @@ impl Server {
     pub(super) fn test_exhausted(&self, key: &str) -> bool {
         let names = self.test_outputs(key);
         names.iter().any(|name| {
-            self.launch_stop(name)
-                .is_some_and(|problem| problem.code == ProblemCode::RestartExhausted)
+            self.attempts.get(name).is_some_and(|attempts| {
+                attempts
+                    .waits_for_recover()
+                    .is_some_and(|stop| stop.kind == StopKind::Limit)
+            })
         })
     }
 
@@ -1191,7 +1253,7 @@ impl Server {
         let names = self.test_outputs(key);
         for name in &names {
             if let Some(number) = self.attempts_of(name).map(|attempts| attempts.number()) {
-                self.process_failed(name, number, false, now);
+                self.process_failed(name, number, ProcessEnd::Failed, now);
             }
         }
         if let Some(id) = group_id(key) {

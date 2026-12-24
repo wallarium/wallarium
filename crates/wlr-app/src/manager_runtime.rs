@@ -1776,6 +1776,13 @@ impl Launched {
     }
 }
 
+/// How the graphics device ended a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuEnd {
+    Lost,
+    OutOfMemory,
+}
+
 struct Worker {
     output: String,
     owned: OwnedProcess,
@@ -1809,6 +1816,8 @@ struct Worker {
     // Failure of the previous worker that this handoff was waiting on.
     handoff_exhaustion: Option<String>,
     compositor_lost: bool,
+    /// What ended the process was the graphics device.
+    gpu_end: Option<GpuEnd>,
     closed: bool,
     stop: WorkerStop,
     /// A candidate can retain a cleanup barrier after its process stop was handled.
@@ -2171,6 +2180,9 @@ impl Worker {
                 Cow::Owned(format!("{} limit reached; {reason}", limit.name())),
             ),
             (None, Some(diagnostic)) => (ProblemCode::ResourceExhausted, Cow::Borrowed(diagnostic)),
+            (None, None) if self.gpu_end == Some(GpuEnd::OutOfMemory) => {
+                (ProblemCode::GpuOutOfMemory, Cow::Borrowed(reason))
+            }
             (None, None) => (code, Cow::Borrowed(reason)),
         }
     }
@@ -5589,6 +5601,7 @@ impl Server {
             exhaustion_recorded: std::cell::Cell::new(false),
             handoff_exhaustion: None,
             compositor_lost: false,
+            gpu_end: None,
             closed: false,
             stop: WorkerStop::NotRequested,
             candidate_retirement: CandidateRetirement::None,
@@ -7835,16 +7848,17 @@ fn record_retirement(worker: &mut Worker, event: &Value) -> Result<()> {
     } else if event["event"] == "retired" {
         // The whole frame is checked before any state changes: a refused
         // receipt leaves the worker as it was.
-        let compositor_lost = match event.get("cause") {
+        let cause = match event.get("cause") {
             Some(cause) => {
                 ensure!(
                     event["ok"] == false,
                     "successful retirement has a failure cause"
                 );
-                <WorkerFailureCause as serde::Deserialize>::deserialize(cause)?
-                    == WorkerFailureCause::CompositorLost
+                Some(<WorkerFailureCause as serde::Deserialize>::deserialize(
+                    cause,
+                )?)
             }
-            None => false,
+            None => None,
         };
         let exhausted = match event.get("exhausted") {
             Some(limit) => {
@@ -7859,7 +7873,14 @@ fn record_retirement(worker: &mut Worker, event: &Value) -> Result<()> {
         let clean = event["clean"]
             .as_bool()
             .context("cleanup receipt missing")?;
-        worker.compositor_lost |= compositor_lost;
+        match cause {
+            Some(WorkerFailureCause::CompositorLost) => worker.compositor_lost = true,
+            Some(WorkerFailureCause::GpuLost) => worker.gpu_end = Some(GpuEnd::Lost),
+            Some(WorkerFailureCause::GpuOutOfMemory) => {
+                worker.gpu_end = Some(GpuEnd::OutOfMemory);
+            }
+            None => {}
+        }
         worker.exhausted = worker.exhausted.or(exhausted);
         worker.clean = Some(clean);
         if let Some(error) = event["error"].as_str().filter(|error| !error.is_empty()) {
