@@ -568,11 +568,9 @@ FPS), защищает чужую правку тех же outputs, сделан
   которые на такие обои не действуют) и `status`. Записан ли выбор в файл, говорит `status.config`.
 
 Из командной строки — `wallarium manager change`: объект без `type` из `--config FILE` или из стандартного
-ввода. Отказ печатается в JSON с `refused`, а в stderr — строка о каждом ключе: что исправить.
-
-Служба пока отвечает на `change` отказом `not-supported`: команда заменит `apply`, `set-assignment`,
-`set-wallpaper-audio`, `remove-assignment`, `set-property`, `select-preset`, `reset-properties`,
-`set-settings` и `desktop-policy`.
+ввода. Отказ печатается в JSON с `refused`, а в stderr — строка о каждом ключе: что исправить. Если выбранные
+обои показать нельзя (`absent` в `status`), изменение принято, но команда называет монитор, обои и причину и
+завершается с кодом 1. О ключах из `without_effect` — строка в stderr, код 0.
 
 `preview-properties` (`outputs`, `values`) показывает значения свойств, не сохраняя их; `revert-preview`
 возвращает сохранённые.
