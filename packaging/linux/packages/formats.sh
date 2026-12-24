@@ -38,6 +38,15 @@ make_deb() {
 	if [ -f "$here/$name.apparmor" ]; then
 		install -Dm0644 "$here/$name.apparmor" "$tree/etc/apparmor.d/$name"
 	fi
+	# Not as files of the package: Debian allows files in /etc only as conffiles, and about a changed conffile dpkg
+	# asks a question that stops an update without a terminal. The scripts of the package put them there.
+	if [ -d "$tree/etc" ]; then
+		mkdir -p "$tree/usr/share/$name"
+		mv "$tree/etc" "$tree/usr/share/$name/etc"
+		[ "$(cd "$tree/usr/share/$name/etc" && find . -type f -printf '%P\n' | sort | tr '\n' ' ')" = \
+			"$(sed -n "s/^files='\(.*\)'$/\1 /p" "$here/$name.postinst")" ] ||
+			{ echo "$name.postinst does not name the files of $name in /etc" >&2; exit 1; }
+	fi
 
 	local elf shlibs='' private=() elves=()
 	while IFS= read -r elf; do elves+=("$elf"); done \
@@ -59,13 +68,10 @@ make_deb() {
 		"$here/$name.control" > "$tree/DEBIAN/control"
 	mv "$work/md5sums" "$tree/DEBIAN/md5sums"
 	local script
-	for script in postinst prerm postrm; do
+	for script in preinst postinst prerm postrm; do
 		[ ! -f "$here/$name.$script" ] || install -m0755 "$here/$name.$script" "$tree/DEBIAN/$script"
 	done
 	[ ! -f "$here/$name.triggers" ] || install -m0644 "$here/$name.triggers" "$tree/DEBIAN/triggers"
-	if [ -d "$tree/etc" ]; then
-		(cd "$tree" && find etc -type f -printf '/%p\n' | sort) > "$tree/DEBIAN/conffiles"
-	fi
 	dpkg-deb --root-owner-group -Zxz --build "$tree" "$file"
 	finish "$file"
 }

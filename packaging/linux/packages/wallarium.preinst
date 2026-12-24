@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+files='apparmor.d/wallarium xdg/autostart/wallarium.desktop'
+# In 0.1.0 these were configuration files of dpkg, which asks about a changed one and without a terminal stops
+# the updates of the whole system. They move aside for the unpacking, so that dpkg forgets them; postinst puts
+# them back.
+case $1 in
+install | upgrade)
+	for file in $files; do
+		last=/var/lib/wallarium/etc/$file.md5
+		[ ! -e "$last" ] || continue
+		sum=$(dpkg-query -W -f '${Conffiles}\n' wallarium 2>/dev/null | sed -n "s|^ /etc/$file \([0-9a-f]\{32\}\).*|\1|p")
+		[ -n "$sum" ] || continue
+		mkdir -p "$(dirname "$last")"
+		echo "$sum" >"$last"
+		[ ! -e "/etc/$file" ] || mv -f "/etc/$file" "/etc/$file.dpkg-remove"
+	done
+	;;
+esac

@@ -1,9 +1,46 @@
 #!/bin/sh
 set -e
-# A boot loads /etc/apparmor.d by itself; the running system needs the profile now.
-if [ "$1" = configure ] && aa-enabled --quiet 2>/dev/null; then
-	apparmor_parser -r -T /etc/apparmor.d/wallarium ||
-		echo "wallarium: the AppArmor profile was not loaded; web wallpapers may not start" >&2
+files='apparmor.d/wallarium xdg/autostart/wallarium.desktop'
+
+# The files that have to be in /etc. Changes of the user belong elsewhere (/etc/apparmor.d/local/wallarium and
+# ~/.config/autostart), so a new version of a file takes its place without a question; a changed one is kept
+# next to it. A file that the user deleted stays deleted.
+place() {
+	new=/usr/share/wallarium/etc/$1 path=/etc/$1 last=/var/lib/wallarium/etc/$1.md5
+	if [ -e "$path.dpkg-remove" ] && [ ! -e "$path" ]; then mv "$path.dpkg-remove" "$path"; fi
+	shipped=$(md5sum <"$new" | cut -d' ' -f1)
+	before=$(cat "$last" 2>/dev/null || true)
+	if [ -e "$path" ]; then
+		current=$(md5sum <"$path" | cut -d' ' -f1)
+		if [ "$current" != "$shipped" ] && [ "$before" != "$shipped" ]; then
+			if [ "$current" != "$before" ]; then
+				cp -p "$path" "$path.dpkg-old"
+				echo "wallarium: $path has a new version; the one you changed is now $path.dpkg-old"
+			fi
+			put
+		fi
+	elif [ -z "$before" ]; then
+		put
+	fi
+	mkdir -p "$(dirname "$last")"
+	echo "$shipped" >"$last"
+}
+
+put() {
+	mkdir -p "$(dirname "$path")"
+	cp "$new" "$path.dpkg-new"
+	cmp "$new" "$path.dpkg-new"
+	chmod 0644 "$path.dpkg-new"
+	mv -f "$path.dpkg-new" "$path"
+}
+
+if [ "$1" = configure ]; then
+	for file in $files; do place "$file"; done
+	# A boot loads /etc/apparmor.d by itself; the running system needs the profile now.
+	if [ -e /etc/apparmor.d/wallarium ] && aa-enabled --quiet 2>/dev/null; then
+		apparmor_parser -r -T /etc/apparmor.d/wallarium ||
+			echo "wallarium: the AppArmor profile was not loaded; web wallpapers may not start" >&2
+	fi
 fi
 # "triggered": another package changed files in /usr/lib/wallarium (wallarium.triggers).
 case $1 in

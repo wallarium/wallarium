@@ -12,6 +12,8 @@ fail() { echo "FAIL $1"; tail -n 25 /tmp/log | sed 's/^/     | /'; failed=1; }
 check() { if "${@:2}" >/tmp/log 2>&1 </dev/null; then pass "$1"; else fail "$1"; fi; }
 publication() { curl -fsSL "https://wallarium.github.io/select/$1" >/dev/null; }
 
+# Not before the end of the boot: it changes /tmp too.
+systemctl is-system-running --wait >/dev/null 2>&1
 if command -v apt-get >/dev/null; then
 	cp /check/ca.pem /usr/local/share/ca-certificates/check.crt && update-ca-certificates >/dev/null 2>&1
 	update() { apt-get update && apt-get upgrade -y; }
@@ -22,7 +24,6 @@ else
 	trust anchor --store /check/ca.pem
 	update() { pacman -Syu --noconfirm; }
 fi
-systemctl is-system-running --wait >/dev/null 2>&1
 uid=$(id -u user)
 for _ in $(seq 30); do [ -S "/run/user/$uid/systemd/private" ] && break; sleep 1; done
 as_user() { runuser -u user -- env -i HOME=/home/user USER=user PATH=/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }

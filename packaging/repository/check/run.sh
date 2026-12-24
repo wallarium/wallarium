@@ -112,8 +112,17 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=wallarium check" -k
 mkdir "$out/client"
 cp "$out/tls/ca.pem" "$out/key.asc" "$out/next.asc" "$root/docs/user/install.md" "$out/client/"
 gpg --with-colons --show-keys "$out/next.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }' >"$out/client/next.fingerprint"
-podman network create "$network" >/dev/null
+# A version of wallarium with another autostart file, for dnf; client.sh makes those for dpkg and pacman itself.
 snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' "$root/packaging/linux/build/Containerfile")
+podman run --rm --network none --security-opt label=disable -v "$root:/src:ro" -v "${files[2]}:/in:ro" -v "$out/client:/out" \
+	"localhost/wallarium-packages:$snapshot" bash -euc '
+		mkdir /tmp/stage
+		bsdtar -xf /in/wallarium-[0-9]*.x86_64.rpm -C /tmp/stage
+		echo "# another version" >>/tmp/stage/etc/xdg/autostart/wallarium.desktop
+		rpmbuild -bb --quiet --define "_topdir /tmp/rpm" --define "stage /tmp/stage" --define "pkg_version 0.1.0" \
+			--define "pkg_release 99" /src/packaging/linux/packages/wallarium.spec
+		cp /tmp/rpm/RPMS/x86_64/*.rpm /out/other-version.rpm'
+podman network create "$network" >/dev/null
 podman run -d --name "$network" --network "$network" --security-opt label=disable -v "$here/serve.py:/serve.py:ro" \
 	-v "$out/tls:/tls:ro" -v "$out/www:/www:ro" "localhost/wallarium-packages:$snapshot" \
 	python3 /serve.py /tls/ca.pem /tls/key.pem /www >/dev/null

@@ -62,7 +62,8 @@ cp -a %{stage}/. %{buildroot}
 
 %files
 %license /usr/share/licenses/wallarium
-%config(noreplace) /etc/xdg/autostart/wallarium.desktop
+# A new version takes the place of a changed one, which rpm keeps as .rpmsave.
+%config /etc/xdg/autostart/wallarium.desktop
 /usr/bin/wallarium
 /usr/bin/wallarium-picker
 /usr/bin/wallarium-session

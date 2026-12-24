@@ -493,6 +493,93 @@ check "  the package manager works" works
 check "--remove" script --remove
 gone && pass "  nothing left" || fail "  nothing left"
 
+# The files in /etc that the user should not change, but may have. No update asks about them, and no change is lost.
+autostart=/etc/xdg/autostart/wallarium.desktop
+other() { tail -n 1 "$1" 2>/dev/null | grep -qx '# another version'; }
+mine() { tail -n 1 "$1" 2>/dev/null | grep -qx '# mine'; }
+publication 2
+forget >/dev/null 2>&1
+check "installation before other files in /etc" script --no-web
+if [ -n "${tool:-}" ]; then
+	profile=/etc/apparmor.d/wallarium
+	# NAME VERSION: the published package under another version, unpacked for changes.
+	get https://github.com/wallarium/wallarium/releases/download/packages/wallarium_0.1.0-2_amd64.deb >/tmp/same.deb
+	variant() {
+		rm -rf "/tmp/$1"
+		dpkg-deb -R /tmp/same.deb "/tmp/$1"
+		sed -i "s/^Version:.*/Version: $2/" "/tmp/$1/DEBIAN/control"
+	}
+	pack() { dpkg-deb -Znone --root-owner-group -b "/tmp/$1" "/tmp/$1.deb" >/dev/null; }
+	variant next 0.1.0-99
+	for file in $autostart $profile; do echo '# another version' >>/tmp/next/usr/share/wallarium$file; done
+	pack next
+	# As 0.1.0 was: the files are conffiles, and no script knows of them.
+	variant first 0.1.0-0
+	mv /tmp/first/usr/share/wallarium/etc /tmp/first/etc
+	printf '%s\n' $profile $autostart >/tmp/first/DEBIAN/conffiles
+	rm -f /tmp/first/DEBIAN/preinst /tmp/first/DEBIAN/postinst /tmp/first/DEBIAN/postrm
+	pack first
+	install_deb() { dpkg -i "/tmp/$1.deb"; }
+	fresh() { dpkg --purge wallarium && install_deb first; }
+	forgotten() { ! dpkg-query -W -f '${Conffiles}' wallarium | grep -q /etc/; }
+	both() { "$1" $autostart && "$1" $profile; }
+	aside() { mine "$1.dpkg-old"; }
+	nothing_aside() { ! ls $autostart.* $profile.* 2>/dev/null; }
+	change() { for file in $autostart $profile; do echo '# mine' >>$file; done; }
+
+	check "0.1.0 with its conffiles" fresh
+	check "update from 0.1.0" install_deb next
+	both other && nothing_aside && forgotten && pass "  the new files, and dpkg knows of none" || fail "  the new files, and dpkg knows of none"
+	check "0.1.0, changed by the user" fresh
+	change
+	check "update from 0.1.0 with the same files" install_deb same
+	both mine && nothing_aside && forgotten && pass "  the changed ones stay" || fail "  the changed ones stay"
+	check "update with other files" install_deb next
+	both other && both aside && grep -q "$autostart.dpkg-old" /tmp/log && pass "  the changed ones lie next to them, and the user is told" || fail "  the changed ones lie next to them, and the user is told"
+	check "0.1.0, changed by the user" fresh
+	change
+	check "update from 0.1.0 with other files" install_deb next
+	both other && both aside && forgotten && pass "  the changed ones lie next to them" || fail "  the changed ones lie next to them"
+	check "0.1.0, files deleted by the user" fresh
+	rm $autostart $profile
+	check "update from 0.1.0" install_deb next
+	[ ! -e $autostart ] && [ ! -e $profile ] && pass "  they stay deleted" || fail "  they stay deleted"
+	check "removal" dpkg --remove wallarium
+	check "installation" install_deb next
+	both other && pass "  they are back" || fail "  they are back"
+	check "0.1.0, removed but not purged" fresh
+	dpkg --remove wallarium >/dev/null 2>&1
+	check "installation over it" install_deb next
+	both other && nothing_aside && pass "  the new files" || fail "  the new files"
+	change
+	check "purge" dpkg --purge wallarium
+	[ ! -e $autostart ] && [ ! -e $profile ] && nothing_aside && [ ! -e /var/lib/wallarium ] && pass "  no files left" || fail "  no files left"
+else
+	if command -v dnf >/dev/null; then
+		cp /check/other-version.rpm /tmp/next.rpm
+		install_next() { rpm -U --nosignature /tmp/next.rpm; }
+		kept() { mine $autostart.rpmsave && other $autostart; }
+	else
+		mkdir /tmp/next
+		get https://github.com/wallarium/wallarium/releases/download/packages/wallarium-0.1.0-2-x86_64.pkg.tar.zst | bsdtar -xf - -C /tmp/next
+		echo '# another version' >>/tmp/next$autostart
+		sed -i 's/^pkgver = .*/pkgver = 0.1.0-99/' /tmp/next/.PKGINFO
+		rm /tmp/next/.MTREE
+		bsdtar -C /tmp/next -czf /tmp/next.pkg.tar.gz .PKGINFO etc usr
+		install_next() { pacman -U --noconfirm /tmp/next.pkg.tar.gz; }
+		kept() { mine $autostart && other $autostart.pacnew; }
+	fi
+	check "update with another file" install_next
+	other $autostart && [ -z "$(ls $autostart.* 2>/dev/null)" ] && pass "  the new file" || fail "  the new file"
+	script --remove >/dev/null 2>&1 </dev/null
+	check "installation" script --no-web
+	echo '# mine' >>$autostart
+	check "update with another file, changed by the user" install_next
+	kept && grep -q "$autostart" /tmp/log && pass "  the changed one is kept, and the user is told" || fail "  the changed one is kept, and the user is told"
+fi
+script --remove >/dev/null 2>&1 </dev/null
+rm -f $autostart.*
+
 # Without root and without sudo the archive is chosen; the container has no session to install it in.
 useradd -m someone 2>/dev/null
 setpriv --reuid someone --regid someone --clear-groups env HOME=/home/someone sh -c "cat /tmp/install.sh | sh" >/tmp/log 2>&1 </dev/null

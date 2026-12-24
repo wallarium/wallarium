@@ -138,6 +138,17 @@ X11 the service starts through `/etc/xdg/autostart/wallarium.desktop`. In other 
 [set that up yourself](#start-with-your-session). An update restarts the wallpaper service where it is
 running, so the wallpaper disappears for a moment.
 
+Two files are in `/etc`, and a new version of the package may replace them. Make your changes elsewhere:
+
+| File | Your changes |
+|---|---|
+| `/etc/xdg/autostart/wallarium.desktop` | copy it to `~/.config/autostart/wallarium.desktop` and edit the copy; `Hidden=true` there switches the autostart off |
+| `/etc/apparmor.d/wallarium` (deb only) | put rules into `/etc/apparmor.d/local/wallarium`, then `sudo apparmor_parser -r /etc/apparmor.d/wallarium` |
+
+If you changed the file itself, nothing is lost and no question is asked: when a new version of the file comes, yours
+stays next to it as `.dpkg-old` (Ubuntu, Debian) or `.rpmsave` (Fedora). pacman leaves yours in place and puts the
+new one next to it as `.pacnew`.
+
 - **Ubuntu and web wallpapers:** the deb package brings an AppArmor profile, `/etc/apparmor.d/wallarium`,
   that lets the engine start the browser sandbox. The step [described below](#web-wallpapers-on-ubuntu)
   is not needed, and Ubuntu's own rules for bubblewrap stay as they are.
