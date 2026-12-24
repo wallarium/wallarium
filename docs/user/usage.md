@@ -193,7 +193,7 @@ wallarium manager pause  --output eDP-1     # pause one monitor (repeat --output
 wallarium manager resume --output eDP-1
 wallarium manager stop                      # stop the wallpapers (assignments are kept)
 wallarium manager start                     # start the saved assignments again
-wallarium manager recover                   # restart monitors that failed
+wallarium manager recover                   # try again where the service has given up
 wallarium manager apply  --config desired.json   # apply assignments from a file
 ```
 

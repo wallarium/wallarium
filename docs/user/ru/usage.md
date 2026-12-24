@@ -204,7 +204,7 @@ wallarium manager pause  --output eDP-1     # пауза на одном мон�
 wallarium manager resume --output eDP-1
 wallarium manager stop                      # остановить обои (назначения сохраняются)
 wallarium manager start                     # снова запустить сохранённые назначения
-wallarium manager recover                   # перезапустить мониторы со сбоем
+wallarium manager recover                   # попробовать снова там, где служба сдалась
 wallarium manager apply  --config desired.json   # применить назначения из файла
 ```
 
