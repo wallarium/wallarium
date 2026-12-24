@@ -101,10 +101,10 @@ pub use request::{
 pub use status::{
     AnalysisState, AnalysisUnavailableCode, AudioMuteReason, AudioState, AudioStatus,
     DesktopManager, DesktopPolicyStatus, DesktopStacking, FrameSource, FrameStats,
-    InstallationStatus, KindStatus, OutputStatus, ParkedWallpaper, PauseState, PowerEffect,
-    PowerState, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, RejectedAssignment,
-    RejectedCode, RestartState, SeparateReason, SoundStatus, StackingRule, StackingWarning, Stage,
-    Status, Transition, UnavailableCode, WallpaperStatus,
+    InstallationStatus, KindStatus, OutputStatus, PageProblem, PageProblemCode, PageStatus,
+    ParkedWallpaper, PauseState, PowerEffect, PowerState, ProcessId, ProcessKind, ProcessRestart,
+    ProcessStatus, RejectedAssignment, RejectedCode, RestartState, SeparateReason, SoundStatus,
+    StackingRule, StackingWarning, Stage, Status, Transition, UnavailableCode, WallpaperStatus,
 };
 pub use strict::{parse_assignment, parse_manager_settings};
 

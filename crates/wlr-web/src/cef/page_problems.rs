@@ -1,10 +1,11 @@
 //! The problems of the pages of one browser on their way to the host: which are told,
 //! which only counted. A broken page may fail in every frame, or load itself for ever.
-use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::cef_page_problem::{CefPageProblem, CefPageProblemKind as Kind, MAX_TEXT, one_line};
+use crate::cef_page_problem::{
+    CefPagePlace, CefPageProblem, CefPageProblemKind as Kind, MAX_TEXT, one_line,
+};
 use crate::cef_rate::FixedWindow;
 
 const MAX_MESSAGE: usize = 300;
@@ -31,10 +32,37 @@ pub(super) struct PageProblems {
     /// `http://127.0.0.1:<port>` of the project.
     origin: String,
     /// The last problems told, of all documents.
-    told: VecDeque<CefPageProblem>,
+    told: VecDeque<(Kind, String)>,
     document: Document,
     minutes: [FixedWindow; Kind::ALL.len()],
-    waiting: VecDeque<CefPageProblem>,
+    waiting: VecDeque<Told>,
+}
+
+/// A problem on its way to the host.
+#[derive(Debug)]
+struct Told {
+    kind: Kind,
+    text: String,
+    place: Place,
+}
+
+/// Where a problem is.
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    /// The path the page gives for a file of its own origin. A page may name its scripts
+    /// as it likes, so only the server knows whether there is such a file.
+    Own(String),
+    /// An address outside the project, cut to its origin.
+    Foreign(String),
+    /// `blob:`, `data:`, a word of the policy or nothing at all.
+    Nowhere(String),
+}
+
+impl Place {
+    fn text(&self) -> &str {
+        let (Self::Own(text) | Self::Foreign(text) | Self::Nowhere(text)) = self;
+        text
+    }
 }
 
 /// What is known of the document shown now.
@@ -69,7 +97,12 @@ impl PageProblems {
     pub(super) fn new_document(&mut self, now: Instant) {
         let omitted = std::mem::take(&mut self.document).omitted;
         if omitted > 0 {
-            self.tell(Kind::Omitted, &omitted.to_string(), now);
+            self.tell(
+                Kind::Omitted,
+                omitted.to_string(),
+                Place::Nowhere(String::new()),
+                now,
+            );
         }
     }
 
@@ -82,26 +115,37 @@ impl PageProblems {
         if self.document.refused.len() < MAX_REFUSED {
             self.document.refused.insert(path.to_owned());
         }
-        self.tell(kind, &one_line(path, MAX_MESSAGE), now);
+        self.tell(
+            kind,
+            one_line(path, MAX_MESSAGE),
+            Place::Own(path.to_owned()),
+            now,
+        );
     }
 
     pub(super) fn seen(&mut self, seen: &Seen<'_>, now: Instant) {
         let place = self.place(seen.url);
-        // For the browser a missing file and an unknown codec are one error; the server
-        // has told the first.
-        if seen.kind == Kind::Media && self.document.refused.contains(place.as_ref()) {
+        // For the browser an unknown codec, a missing file and a refused address are one
+        // error; the server has told of the second and the policy of the third.
+        if seen.kind == Kind::Media
+            && match &place {
+                Place::Own(path) => self.document.refused.contains(path),
+                Place::Foreign(_) => true,
+                Place::Nowhere(_) => false,
+            }
+        {
             return;
         }
         let mut text = one_line(&self.cut_addresses(seen.message), MAX_MESSAGE);
-        if !place.is_empty() {
-            let place = one_line(&place, MAX_TEXT - MAX_MESSAGE - 16);
+        if !place.text().is_empty() {
+            let place = one_line(place.text(), MAX_TEXT - MAX_MESSAGE - 16);
             text = match (text.is_empty(), seen.line) {
                 (true, _) => place,
                 (false, 1..) => format!("{text} ({place}:{})", seen.line),
                 (false, _) => format!("{text} ({place})"),
             };
         }
-        self.tell(seen.kind, &text, now);
+        self.tell(seen.kind, text, place, now);
     }
 
     /// The page left a rejected `TypeError` uncaught. A refused request ends in one, and
@@ -140,16 +184,15 @@ impl PageProblems {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
-    /// The path of a file of the project, or no more than the origin of anything else.
-    fn place<'a>(&self, url: &'a str) -> Cow<'a, str> {
+    fn place(&self, url: &str) -> Place {
         if self.is_own(url) {
             let path = &url[self.origin.len()..];
-            return path.split(['?', '#']).next().unwrap_or(path).into();
+            let path = path.split(['?', '#']).next().unwrap_or(path);
+            return Place::Own(path.to_owned());
         }
         match url.split_once("://") {
-            Some((scheme, rest)) if !scheme.contains(':') => origin(scheme, rest).into(),
-            // blob:, data: and the words of the policy, as "eval".
-            _ => url.split(':').next().unwrap_or(url).into(),
+            Some((scheme, rest)) if !scheme.contains(':') => Place::Foreign(origin(scheme, rest)),
+            _ => Place::Nowhere(url.split(':').next().unwrap_or(url).to_owned()),
         }
     }
 
@@ -187,9 +230,9 @@ impl PageProblems {
         result + rest
     }
 
-    fn tell(&mut self, kind: Kind, text: &str, now: Instant) {
-        let problem = CefPageProblem::new(kind, text);
-        if self.told.contains(&problem) {
+    fn tell(&mut self, kind: Kind, text: String, place: Place, now: Instant) {
+        let said = (kind, text);
+        if self.told.contains(&said) {
             return;
         }
         let document = &mut self.document;
@@ -209,12 +252,24 @@ impl PageProblems {
         if self.told.len() == MAX_TOLD {
             self.told.pop_front();
         }
-        self.told.push_back(problem.clone());
-        self.waiting.push_back(problem);
+        self.waiting.push_back(Told {
+            kind,
+            text: said.1.clone(),
+            place,
+        });
+        self.told.push_back(said);
     }
 
-    pub(super) fn next(&self) -> Option<&CefPageProblem> {
-        self.waiting.front()
+    /// The next problem for the host. `file` gives the name of the project's file at a
+    /// path, if there is one.
+    pub(super) fn next(&self, file: impl Fn(&str) -> Option<String>) -> Option<CefPageProblem> {
+        let Told { kind, text, place } = self.waiting.front()?;
+        let place = match place {
+            Place::Own(path) => file(path).and_then(|name| CefPagePlace::file(&name)),
+            Place::Foreign(origin) => CefPagePlace::origin(origin),
+            Place::Nowhere(_) => None,
+        };
+        Some(CefPageProblem::new(*kind, text, place))
     }
     pub(super) fn sent(&mut self) {
         self.waiting.pop_front();
@@ -248,8 +303,23 @@ mod tests {
 
     fn told(problems: &mut PageProblems) -> Vec<(Kind, String)> {
         let mut told = Vec::new();
-        while let Some(problem) = problems.next() {
+        while let Some(problem) = problems.next(|_| None) {
             told.push((problem.kind(), problem.text().to_owned()));
+            problems.sent();
+        }
+        told
+    }
+    /// The places told when `film.mp4` and `main.js` are the files of the project.
+    fn places(problems: &mut PageProblems) -> Vec<(Kind, Option<CefPagePlace>)> {
+        let file = |path: &str| {
+            let name = path.trim_start_matches('/');
+            ["film.mp4", "main.js"]
+                .contains(&name)
+                .then(|| name.to_owned())
+        };
+        let mut told = Vec::new();
+        while let Some(problem) = problems.next(file) {
+            told.push((problem.kind(), problem.place().cloned()));
             problems.sent();
         }
         told
@@ -468,6 +538,69 @@ mod tests {
                 (Kind::MissingFile, "/lost.webm".into()),
                 (Kind::Media, "/film.mp4".into())
             ]
+        );
+    }
+
+    #[test]
+    fn a_place_is_a_file_of_the_project_or_a_foreign_origin() {
+        let mut problems = PageProblems::new(PAGE);
+        let now = Instant::now();
+        let file = |name: &str| Some(CefPagePlace::File(name.into()));
+        for (kind, url, place) in [
+            (
+                Kind::Exception,
+                "http://127.0.0.1:4000/main.js?KEY",
+                file("main.js"),
+            ),
+            // A page may call its script anything by a `sourceURL`.
+            (Kind::Exception, "http://127.0.0.1:4000/KEY", None),
+            (Kind::Exception, "KEY", None),
+            (Kind::Exception, "webpack-internal:///./KEY.js", None),
+            (
+                Kind::Media,
+                "http://127.0.0.1:4000/film.mp4",
+                file("film.mp4"),
+            ),
+            (Kind::Media, "blob:http://127.0.0.1:4000/KEY", None),
+        ] {
+            let seen = Seen {
+                kind,
+                message: url,
+                url,
+                line: 0,
+            };
+            problems.seen(&seen, now);
+            assert_eq!(places(&mut problems), [(kind, place)], "{url}");
+        }
+        problems.blocked("img-src", "https://bob:KEY@a.example:81/KEY?KEY", now);
+        problems.blocked("img-src", "https:///KEY", now);
+        assert_eq!(
+            places(&mut problems),
+            [
+                (
+                    Kind::Network,
+                    Some(CefPagePlace::Origin("https://a.example:81".into()))
+                ),
+                (Kind::Network, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_video_at_a_refused_address_is_the_closed_network_and_no_unknown_format() {
+        let mut problems = PageProblems::new(PAGE);
+        let now = Instant::now();
+        problems.blocked("media-src", "https://a.example/film.mp4", now);
+        let film = Seen {
+            kind: Kind::Media,
+            message: "",
+            url: "https://a.example/film.mp4",
+            line: 0,
+        };
+        problems.seen(&film, now);
+        assert_eq!(
+            told(&mut problems),
+            [(Kind::Network, "media-src (https://a.example)".into())]
         );
     }
 

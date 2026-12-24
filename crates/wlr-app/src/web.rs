@@ -11,12 +11,13 @@ use std::{
 use wlr_audio::{MonitorCapture, SpectrumSnapshot, SpectrumState};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_web::{
-    AudioState, CEF_FIRST_PAINT_BUDGET, CefInstance, CefLifetime, CefPageProblem, CefPoll,
-    CefRecovery, CefRecoveryPoll, CefView, CefViewId, CefViewMut, CefViewport, OwnedPaint,
-    Viewport, WebError,
+    AudioState, CEF_FIRST_PAINT_BUDGET, CefInstance, CefLifetime, CefPoll, CefRecovery,
+    CefRecoveryPoll, CefView, CefViewId, CefViewMut, CefViewport, OwnedPaint, Viewport, WebError,
 };
 pub(crate) use wlr_web::{CefConfig, WebAssets};
 
+#[path = "web_page_status.rs"]
+mod page_status;
 #[path = "web_pages.rs"]
 mod web_pages;
 pub(crate) use web_pages::{ClosePageError, WebPageId};
@@ -874,6 +875,7 @@ pub struct WebPlayback {
     monitor_health: crate::audio::MonitorHealth,
     /// Sends the analysis state of `monitor` to the manager (decision `audio/analysis-enabled-by-default`).
     analysis: crate::audio::AnalysisReporter,
+    page_report: page_status::PageReport,
     pcm: Option<crate::web_pcm::WebPcmPlayback>,
     group: Option<crate::audio::GroupClient>,
     management: Option<ManagedPlayback>,
@@ -1080,6 +1082,7 @@ impl WebPlayback {
             monitor: None,
             monitor_health: crate::audio::MonitorHealth::default(),
             analysis: crate::audio::AnalysisReporter::new(None),
+            page_report: page_status::PageReport::default(),
             pcm: None,
             management: None,
             group: None,
@@ -1450,6 +1453,7 @@ impl WebPlayback {
             },
         };
         self.sync_gpu_frame_path();
+        self.report_page();
         let (viewport, generation) = self.trace_viewport();
         if let Some(trace) = &mut self.trace {
             let work = started.elapsed();
@@ -1524,7 +1528,7 @@ impl WebPlayback {
         if let Some(failure) = &self.cleanup_failure {
             bail!("CEF cleanup: {failure}");
         }
-        self.journal_page_problems();
+        self.take_page_problems();
         if !self.recovery_requested
             && self
                 .session
@@ -1743,15 +1747,32 @@ impl WebPlayback {
         }
         self.recreate_browser(&format!("web browser unavailable: {error}"))
     }
-    /// Tells what the page has trouble with. The wallpaper goes on.
-    fn journal_page_problems(&mut self) {
+    /// Tells the journal what the page has trouble with and keeps what the status shows of
+    /// it. The wallpaper goes on.
+    fn take_page_problems(&mut self) {
         let problems = self
             .session
             .as_mut()
             .map(CefInstance::take_page_problems)
             .unwrap_or_default();
-        for line in problems.iter().filter_map(CefPageProblem::journal) {
-            eprintln!("web: {line}");
+        for problem in &problems {
+            if let Some(line) = problem.journal() {
+                eprintln!("web: {line}");
+            }
+            self.page_report.saw(problem.kind(), problem.place());
+        }
+    }
+    /// Tells the manager of a change in what the status shows of the page. A full control
+    /// queue only delays it.
+    fn report_page(&mut self) {
+        let Some(managed) = &self.management else {
+            return;
+        };
+        let told = self.page_report.tell(self.recovery_requested, |page| {
+            managed.control.page_status(page)
+        });
+        if let Err(error) = told {
+            eprintln!("web: page status not sent: {error:#}");
         }
     }
     /// Retires the browser, whether it runs or not, and starts another within the
@@ -1769,7 +1790,7 @@ impl WebPlayback {
                 trace.recoveries = trace.recoveries.saturating_add(1);
             }
         }
-        self.journal_page_problems();
+        self.take_page_problems();
         // The reason may end with all the browser said.
         let line: String = reason
             .lines()
@@ -1842,6 +1863,7 @@ impl WebPlayback {
                     trace.epoch = trace.epoch.saturating_add(1);
                 }
                 self.session = Some(*session);
+                self.page_report.new_browser();
                 self.recovery = None;
                 self.sync_gpu_frame_path();
                 self.restore_pages()?;

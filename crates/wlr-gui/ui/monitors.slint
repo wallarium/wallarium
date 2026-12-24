@@ -9,6 +9,7 @@ import { RejectedCallout } from "rejected.slint";
 import { Button, Callout, DetailsLink, Divider, Dot, EmptyState, Icon, Notice, PolicyRow, ReservedWrapText, Row, Section, Segmented, Spinner, StatusNote, Toggle } from "widgets.slint";
 import { MonitorMap } from "details.slint";
 import { FadingDesktopMapBadge, DesktopNotices, DesktopText } from "desktop_warning.slint";
+import { PageNote } from "page_note.slint";
 import { FitCard } from "fit.slint";
 import { FocusTarget } from "focus.slint";
 import { PlaybackRateCard, RateBackend } from "playback.slint";
@@ -691,44 +692,52 @@ export component MonitorsPage inherits Rectangle {
                         // Current wallpaper.
                         Section {
                             title: @tr("Wallpaper");
-                            Rectangle {
-                                height: 76px;
-                                border-radius: Theme.radius-m;
-                                background: Theme.surface2;
-                                HorizontalLayout {
-                                    padding: 10px;
-                                    spacing: 12px;
-                                    Rectangle {
-                                        width: 100px;
-                                        border-radius: 7px;
-                                        clip: true;
-                                        background: Theme.surface3;
-                                        if m.has-wallpaper: Image {
-                                            width: parent.width;
-                                            height: parent.height;
-                                            source: m.wallpaper-thumb;
-                                            image-fit: cover;
+                            VerticalLayout {
+                                Rectangle {
+                                    height: 76px;
+                                    border-radius: Theme.radius-m;
+                                    background: Theme.surface2;
+                                    HorizontalLayout {
+                                        padding: 10px;
+                                        spacing: 12px;
+                                        Rectangle {
+                                            width: 100px;
+                                            border-radius: 7px;
+                                            clip: true;
+                                            background: Theme.surface3;
+                                            if m.has-wallpaper: Image {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                source: m.wallpaper-thumb;
+                                                image-fit: cover;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 4px;
+                                            Text {
+                                                text: Backend.mixed-wallpaper ? @tr("Different wallpapers")
+                                                    : m.has-wallpaper ? m.wallpaper-title : @tr("Not assigned");
+                                                color: Theme.text;
+                                                font-size: Theme.font-m;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: Backend.mixed-wallpaper ? Backend.mixed-wallpaper-values
+                                                    : m.has-wallpaper ? Backend.monitor-wallpaper-dir : @tr("Choose a wallpaper in the library.");
+                                                color: Theme.faint;
+                                                font-size: Theme.font-xs;
+                                                overflow: elide;
+                                            }
                                         }
                                     }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        spacing: 4px;
-                                        Text {
-                                            text: Backend.mixed-wallpaper ? @tr("Different wallpapers")
-                                                : m.has-wallpaper ? m.wallpaper-title : @tr("Not assigned");
-                                            color: Theme.text;
-                                            font-size: Theme.font-m;
-                                            font-weight: 600;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: Backend.mixed-wallpaper ? Backend.mixed-wallpaper-values
-                                                : m.has-wallpaper ? Backend.monitor-wallpaper-dir : @tr("Choose a wallpaper in the library.");
-                                            color: Theme.faint;
-                                            font-size: Theme.font-xs;
-                                            overflow: elide;
-                                        }
-                                    }
+                                }
+                                PageNote {
+                                    identity: m.name + "/" + m.wallpaper-title;
+                                    page: Backend.mixed-wallpaper
+                                        ? { restarting: false, problem: 0, file: "", network: false, origins: "" }
+                                        : m.page;
                                 }
                             }
                             // Every action goes to all checked monitors at once.

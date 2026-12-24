@@ -11,7 +11,7 @@ use crate::{CefPageProblem, CefPageProblemKind, CefViewId, WebError};
 
 pub(crate) const HEADER_BYTES: usize = 64;
 /// Text of one page problem. With its header it is written to the status pipe at once.
-pub(crate) const MAX_PROBLEM_BYTES: usize = crate::cef_page_problem::MAX_TEXT;
+pub(crate) const MAX_PROBLEM_BYTES: usize = crate::cef_page_problem::MAX_RECORD;
 /// A status is a header, and a page problem has its text after it.
 pub(crate) const MAX_STATUS_BYTES: usize = HEADER_BYTES + MAX_PROBLEM_BYTES;
 /// `WLHB`, `WLGR` and `WLST`: signature, version 1, zeros. They address the instance.
@@ -299,8 +299,8 @@ pub(crate) enum Kind {
     /// 14: the browser starts its GPU process for the `sequence`-th time: with the second
     /// one the first is gone.
     GpuLaunched,
-    /// 15: a page has a problem (its kind in bytes 32..40), told in the UTF-8 text that
-    /// follows the header. The views of an instance show one project: no view is named.
+    /// 15: a page has a problem (its kind in bytes 32..40), told in the UTF-8 record
+    /// that follows the header: its place, if known, a line feed and its text. The views of an instance show one project: no view is named.
     PageProblem(CefPageProblemKind),
 }
 impl Kind {
@@ -836,6 +836,7 @@ pub(crate) fn gpu_launched_status(number: u32) -> Header {
 
 /// The status record of a problem of a page.
 pub(crate) fn page_problem_status(problem: &CefPageProblem) -> Vec<u8> {
+    let record = problem.record();
     let header = Header {
         kind: Kind::PageProblem(problem.kind()),
         generation: 0,
@@ -843,9 +844,9 @@ pub(crate) fn page_problem_status(problem: &CefPageProblem) -> Vec<u8> {
         nanos: problem.kind().code(),
         width: 0,
         height: 0,
-        payload: problem.text().len() as u32,
+        payload: record.len() as u32,
     };
-    [&header.encode(), problem.text().as_bytes()].concat()
+    [&header.encode(), record.as_bytes()].concat()
 }
 
 /// The length of the status record that begins with `start`: of its header until that is
@@ -1562,8 +1563,9 @@ mod tests {
     #[test]
     fn page_problem_status_carries_its_kind_and_a_bounded_text() {
         for kind in CefPageProblemKind::ALL {
-            let text = "ю".repeat(MAX_PROBLEM_BYTES / 2);
-            let record = page_problem_status(&CefPageProblem::new(kind, &text));
+            let text = "ю".repeat(crate::cef_page_problem::MAX_TEXT / 2);
+            let place = crate::CefPagePlace::file(&"n".repeat(255));
+            let record = page_problem_status(&CefPageProblem::new(kind, &text, place));
             assert_eq!(record.len(), MAX_STATUS_BYTES);
             assert_eq!(status_length(&record[..63]).unwrap(), HEADER_BYTES);
             assert_eq!(status_length(&record[..64]).unwrap(), record.len());
@@ -1571,7 +1573,7 @@ mod tests {
             assert_eq!(header.kind, Kind::PageProblem(kind));
         }
         for length in [0, MAX_PROBLEM_BYTES + 1] {
-            let problem = CefPageProblem::new(CefPageProblemKind::Console, "a");
+            let problem = CefPageProblem::new(CefPageProblemKind::Console, "a", None);
             let record = page_problem_status(&problem);
             let mut header = Header::decode(record.first_chunk().unwrap()).unwrap();
             header.payload = length as u32;

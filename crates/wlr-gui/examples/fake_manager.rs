@@ -105,12 +105,12 @@ use wlr_control::{
     protocol::{
         Assignment, ClientFrame, DesktopMode, DesktopPolicyStatus, DesktopStacking, ErrorBody,
         ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
-        ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus, PauseState, PhysicalSize,
-        PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState, Problem, ProblemCode,
-        ProcessId, ProcessKind, ProcessStatus, ProjectKind, PropertyOutcome, PropertySchema,
-        RejectedAssignment, RejectedCode, Reply, Request, SeparateReason, ServerFrame, ServerHello,
-        SharedSupport, Stage, Status, Support, Target, TransactionPhase, Transform, Transition,
-        Verdict, WallpaperCapabilities,
+        ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus, PageStatus, PauseState,
+        PhysicalSize, PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState,
+        Problem, ProblemCode, ProcessId, ProcessKind, ProcessStatus, ProjectKind, PropertyOutcome,
+        PropertySchema, RejectedAssignment, RejectedCode, Reply, Request, SeparateReason,
+        ServerFrame, ServerHello, SharedSupport, Stage, Status, Support, Target, TransactionPhase,
+        Transform, Transition, Verdict, WallpaperCapabilities,
     },
 };
 use wlr_gui::catalog::project::{ProjectType, read_project};
@@ -141,6 +141,7 @@ struct State {
     refuse: Option<(ErrorCode, String)>,
     /// X11 desktop profiles by output (`--desktop OUT=JSON`, platform X11 desktop-profile decision).
     desktop_profiles: BTreeMap<String, DesktopStacking>,
+    pages: BTreeMap<String, PageStatus>,
     /// `last_rejected` of outputs, by name.
     rejected_outputs: BTreeMap<String, RejectedAssignment>,
     /// Every monitor seen, connected now or not, in desktop order.
@@ -201,6 +202,7 @@ fn main() -> anyhow::Result<()> {
     let mut analysis = Analysis::ByKind;
     let mut sound: Option<SoundFlag> = None;
     let mut desktop_profiles: BTreeMap<String, DesktopStacking> = BTreeMap::new();
+    let mut pages: BTreeMap<String, PageStatus> = BTreeMap::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -334,9 +336,15 @@ fn main() -> anyhow::Result<()> {
                 let (output, json) = spec.split_once('=').context("--desktop needs OUT=JSON")?;
                 desktop_profiles.insert(output.into(), serde_json::from_str(json)?);
             }
+            // Web page of an output: --web-page OUT='{"restarting":false,"problem":{…}}'.
+            "--web-page" => {
+                let spec = args.next().context("--web-page needs OUT=JSON")?;
+                let (output, json) = spec.split_once('=').context("--web-page needs OUT=JSON")?;
+                pages.insert(output.into(), serde_json::from_str(json)?);
+            }
             "-h" | "--help" => {
                 println!(
-                    "usage: fake_manager [--socket PATH] [--one-output] [--outputs N] [--divisor] [--fit-mode MODE] [--unplugged] [--disconnected OUT] [--reply-delay-ms N] [--separate] [--pointer-off] [--fps OUT=FPS] [--volume OUT=PERCENT] [--recovery OUT] [--failed OUT] [--rate OUT=RATE] [--refuse CODE MESSAGE] [--analysis active|off|not-needed|unavailable] [--sound degraded|disabled|muted] [--desktop OUT=JSON] [--rejected OUT] [--rejected-code CODE] [--reconfiguring OUTPUT[:PERIOD_MS]]… [PROJECT…]\n\
+                    "usage: fake_manager [--socket PATH] [--one-output] [--outputs N] [--divisor] [--fit-mode MODE] [--unplugged] [--disconnected OUT] [--reply-delay-ms N] [--separate] [--pointer-off] [--fps OUT=FPS] [--volume OUT=PERCENT] [--recovery OUT] [--failed OUT] [--rate OUT=RATE] [--refuse CODE MESSAGE] [--analysis active|off|not-needed|unavailable] [--sound degraded|disabled|muted] [--desktop OUT=JSON] [--web-page OUT=JSON] [--rejected OUT] [--rejected-code CODE] [--reconfiguring OUTPUT[:PERIOD_MS]]… [PROJECT…]\n\
                      --reply-delay-ms N delays replies to forget-output, remove-assignment, stop and start by N milliseconds.\n\
                      --recovery OUT: OUT waits for recover after its process failed before the first frame (script worker missing); --failed OUT: OUT failed.\n\
                      --reconfiguring OUTPUT[:PERIOD_MS]: Start reconfiguring on OUTPUT. Keep it on, or toggle it every PERIOD_MS milliseconds. Repeat for more outputs.\n\
@@ -426,6 +434,7 @@ fn main() -> anyhow::Result<()> {
         next_generation: 1,
         refuse,
         desktop_profiles,
+        pages,
         rejected_outputs: BTreeMap::new(),
         seen: outputs.clone(),
         outputs,
@@ -921,6 +930,7 @@ fn bare_status(state: &State) -> Status {
                     .map(|hz| frames(hz, out.paused));
                 // As a worker reports it once on screen (--desktop).
                 status.desktop = state.desktop_profiles.get(name).cloned();
+                status.page = state.pages.get(name).cloned();
                 status.process = process_of(state, name);
                 status
             })
@@ -2258,6 +2268,7 @@ mod tests {
             manager: ManagerSettings::default(),
             refuse: None,
             desktop_profiles: BTreeMap::new(),
+            pages: BTreeMap::new(),
             rejected_outputs: BTreeMap::new(),
             seen: vec![info],
             process: BTreeMap::new(),

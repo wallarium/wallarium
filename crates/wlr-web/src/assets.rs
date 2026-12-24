@@ -196,6 +196,17 @@ impl WebAssets {
         Ok(Ok((body, mime, encoding)))
     }
 
+    /// The name of the file of the project a request names, if there is one. What the user
+    /// chose from elsewhere is no file of the project.
+    pub(crate) fn file_name(&self, url: &str) -> Option<String> {
+        let name = request_name(url, "GET")?;
+        if self.imports.is_some() && name.as_str().starts_with(crate::cef_imports::PREFIX) {
+            return None;
+        }
+        let file = self.open_regular(name.as_str()).ok()?;
+        file.ok().map(|_| name.0)
+    }
+
     /// Opens a file of the project, or says why it cannot be served.
     ///
     /// # Errors

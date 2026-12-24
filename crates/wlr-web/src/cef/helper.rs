@@ -5936,7 +5936,7 @@ fn run_process(
         for page in views.pages() {
             send_graphics_lost(output, &page.view, &mut fault);
         }
-        send_page_problems(output, process, &mut fault);
+        send_page_problems(output, process, asset_server, &mut fault);
         send_gpu_launched(output, &mut gpu_told, &mut fault);
         send_renderer_terminated(output, &mut terminated, &mut fault);
         if process.stopping.load(Ordering::Acquire) {
@@ -6012,10 +6012,15 @@ fn send_gpu_launched(status: &mut File, told: &mut u32, fault: &mut LoopFault<'_
 
 /// Writes what the pages have trouble with; a full pipe retries next turn. A record is
 /// shorter than `PIPE_BUF`, so the pipe takes all of it or nothing.
-fn send_page_problems(status: &mut File, process: &Process, fault: &mut LoopFault<'_>) {
+fn send_page_problems(
+    status: &mut File,
+    process: &Process,
+    server: &AssetServer,
+    fault: &mut LoopFault<'_>,
+) {
     let mut problems = process.problems();
-    while let Some(problem) = problems.next() {
-        let record = cef_ipc::page_problem_status(problem);
+    while let Some(problem) = problems.next(|path| server.file_name(path)) {
+        let record = cef_ipc::page_problem_status(&problem);
         match status.write(&record) {
             Ok(written) if written == record.len() => problems.sent(),
             Err(error)

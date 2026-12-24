@@ -1699,6 +1699,7 @@ impl Server {
                             })
                         }),
                     audio: self.output_audio_status(name),
+                    page: self.output_page_status(name),
                     process,
                     power: output_power(stage, &decision),
                     applied_interval_ms: applied.map(|interval| interval.as_secs_f64() * 1000.0),

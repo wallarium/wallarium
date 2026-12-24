@@ -7,11 +7,11 @@ mod root;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use wlr_web::CefPageProblemKind as Kind;
 use wlr_web::{
     AudioState, CefConfig, CefInstance, CefLifetime, CefMediaPlayback, CefMediaProperties,
     CefMediaSnapshot, CefPoll, CefUserPropertyState, CefViewId, CefViewport, WebAssets,
 };
+use wlr_web::{CefPagePlace, CefPageProblem, CefPageProblemKind as Kind};
 
 const VIDEO: [&str; 6] = [
     "-f",
@@ -109,9 +109,8 @@ fn a_page_that_calls_on_the_network_is_broken_only_by_what_it_throws() {
     session.stop().unwrap();
 }
 
-/// Shows the page for `seconds` after its first frame and returns what was told, with
-/// whether the journal gets it. The page must be drawing to the end.
-fn told(session: &mut CefInstance, seconds: u64) -> Vec<(Kind, String)> {
+/// Shows the page for `seconds` after its first frame and returns what was told. The page must be drawing to the end.
+fn told(session: &mut CefInstance, seconds: u64) -> Vec<CefPageProblem> {
     let mut problems = Vec::new();
     let started = Instant::now();
     let mut shown: Option<Instant> = None;
@@ -132,24 +131,53 @@ fn told(session: &mut CefInstance, seconds: u64) -> Vec<(Kind, String)> {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(last.elapsed() < Duration::from_secs(2), "it still draws");
+    for problem in &problems {
+        println!(
+            "{problem:?} => {:?}",
+            problem.journal().map(|line| line.to_string())
+        );
+    }
     problems
-        .into_iter()
-        .map(|problem| {
-            println!(
-                "{:?} {} => {:?}",
-                problem.kind(),
-                problem.text(),
-                problem.journal().map(|line| line.to_string())
-            );
-            (problem.kind(), problem.text().to_owned())
-        })
-        .collect()
 }
-fn of(told: &[(Kind, String)], kind: Kind) -> Vec<&str> {
-    told.iter()
-        .filter(|problem| problem.0 == kind)
-        .map(|problem| problem.1.as_str())
-        .collect()
+fn of(told: &[CefPageProblem], kind: Kind) -> Vec<&str> {
+    let of_kind = told.iter().filter(|problem| problem.kind() == kind);
+    of_kind.map(CefPageProblem::text).collect()
+}
+/// The files of the project and the origins the problems of a kind are about, in order.
+fn places(told: &[CefPageProblem], kind: Kind) -> Vec<Option<&str>> {
+    let of_kind = told.iter().filter(|problem| problem.kind() == kind);
+    let mut places: Vec<_> = of_kind
+        .map(|problem| {
+            problem.place().map(|place| match place {
+                CefPagePlace::File(name) => name.as_str(),
+                CefPagePlace::Origin(origin) => origin.as_str(),
+            })
+        })
+        .collect();
+    places.sort_unstable();
+    places
+}
+
+/// What may leave the journal: a page can name a script as it likes, and a video at a
+/// refused address is the closed network and no unknown format.
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_place_is_a_file_of_the_project_or_a_foreign_origin() {
+    let root = project("wlr-problems-places");
+    let mut session = launch(&root, "places.html");
+    let told = told(&mut session, 2);
+    assert_eq!(
+        places(&told, Kind::Exception),
+        [None, Some("load.js"), Some("places.html")],
+        "{told:?}"
+    );
+    assert_eq!(places(&told, Kind::Media), [Some("h264.mp4")], "{told:?}");
+    assert_eq!(
+        places(&told, Kind::Network),
+        [Some("https://films.example.org")],
+        "{told:?}"
+    );
+    session.stop().unwrap();
 }
 
 #[test]
@@ -175,7 +203,7 @@ fn a_sound_page_with_interrupted_media_is_not_called_broken() {
     let mut session = launch(&root, "sound.html");
     let told = told(&mut session, 3);
     assert!(
-        told.iter().all(|problem| problem.0 == Kind::Console),
+        told.iter().all(|problem| problem.kind() == Kind::Console),
         "{told:?}"
     );
     assert!(

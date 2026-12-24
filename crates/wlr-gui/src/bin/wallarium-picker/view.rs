@@ -16,11 +16,12 @@ use wlr_gui::{
     errors::ErrorKey,
     layout::Rect,
     model::{Headline, OutputView, Tone},
+    page_note::PageNote,
     properties::{self, PathKind, Property, PropertyKind},
     rejected::Rejection,
 };
 
-use crate::{DesktopInfo, MonitorData, PropRow, RejectedData};
+use crate::{DesktopInfo, MonitorData, PageInfo, PropRow, RejectedData};
 
 /// Updates rows in place so Slint keeps the repeater delegates for existing indices.
 pub fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
@@ -259,6 +260,7 @@ pub fn monitor(
         error_key,
         error,
         desktop: desktop_info(view),
+        page: page_info(view),
         power_effect: power.0,
         power_cap: power.1,
         power_reason: power.2,
@@ -295,6 +297,18 @@ fn desktop_info(view: &OutputView) -> DesktopInfo {
             codes: d.codes.into(),
         }
     })
+}
+
+/// The page of a web wallpaper on a monitor (`ui/page_note.slint`).
+fn page_info(view: &OutputView) -> PageInfo {
+    let note = PageNote::of_output(view.status.as_ref());
+    PageInfo {
+        restarting: note.restarting,
+        problem: note.problem_code(),
+        file: note.file.into(),
+        network: note.network,
+        origins: note.origins.into(),
+    }
 }
 
 /// The Slint row of a property.

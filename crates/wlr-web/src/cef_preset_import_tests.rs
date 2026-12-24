@@ -180,6 +180,7 @@ fn an_imported_image_may_be_asked_for_any_number_of_times() {
     assets
         .install_imports(properties.imports().unwrap().mounted().unwrap())
         .unwrap();
+    assert_eq!(assets.file_name(&url), None, "no file of the project");
     for _ in 0..600 {
         assert!(
             crate::assets::tests::whole_get(&assets, &url)

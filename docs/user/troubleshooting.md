@@ -95,6 +95,10 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
 - **"untrusted" path.** The runtime folder or one of its parents is writable by other users, or the
   files are symbolic links. Copy real files and run `chmod -R go-w` on the folder.
 - **Errors naming `/bin`, `/lib` or `/sbin`.** The sandbox needs a merged-`/usr` system.
+- **"The wallpaper has an error, part of it may not work" or "The video of this wallpaper is not supported"** under the
+  wallpaper on the Monitors page. The trouble is in the page itself, and it goes on being shown. **Details** names the file when it is
+  known; the journal may say more. A line there about the internet is no fault: wallpapers have no access to it,
+  and many work without.
 - **The page stays black for a few seconds.** Many web wallpapers load slowly on first start; this is
   the page loading, not a crash.
 - **Low frame rate.** A web wallpaper gets a new frame only when its picture changes, so a page that

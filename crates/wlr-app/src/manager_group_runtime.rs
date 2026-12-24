@@ -4512,6 +4512,23 @@ impl Server {
         analysis.map(wlr_control::protocol::AudioStatus::analysis)
     }
 
+    /// The web page output `name` (or its running group) shows, when there is something
+    /// to tell of it.
+    pub(super) fn output_page_status(
+        &self,
+        name: &str,
+    ) -> Option<wlr_control::protocol::PageStatus> {
+        let worker = match self.running_group_of(name) {
+            Some((_, group)) => (!group.stopping && group.error.is_none()).then_some(&group.worker),
+            None => self.active.get(name).or_else(|| self.candidates.get(name)),
+        };
+        worker
+            .filter(|worker| !worker.failed_or_finished())
+            .map(|worker| &worker.page)
+            .filter(|page| **page != wlr_control::protocol::PageStatus::default())
+            .cloned()
+    }
+
     /// Hosted playback health of the sound output `name` plays (or its
     /// running group plays), with the automatic mute reason. A process that
     /// plays its own audible sound (Video, Web) reports `ok` while desktop
@@ -4725,7 +4742,7 @@ impl Server {
         }
         if !matches!(
             event["event"].as_str(),
-            Some("shared-member" | "audio-analysis" | "playback-rate")
+            Some("shared-member" | "audio-analysis" | "page-status" | "playback-rate")
         ) {
             group.dirty = true;
         }
@@ -4916,6 +4933,9 @@ impl Server {
         } else if event["event"] == "audio-analysis" {
             // One capture for the whole group (decision `audio/analysis-enabled-by-default`).
             super::record_analysis(&mut group.worker, &event);
+        } else if event["event"] == "page-status" {
+            // One browser shows the page on every output of the group.
+            super::record_page_status(&mut group.worker, &event);
         } else if event["event"] == "playback-rate" {
             // The group's one media clock (status only).
             super::record_rate(&mut group.worker, &event)?;

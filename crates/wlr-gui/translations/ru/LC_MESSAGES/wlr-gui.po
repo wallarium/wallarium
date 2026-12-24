@@ -1358,6 +1358,32 @@ msgstr "Недоступно: не удаётся прочитать звук к
 msgid "Unavailable: no sound server"
 msgstr "Недоступно: нет звукового сервера"
 
+# --- page of a web wallpaper (ui/page_note.slint) ---
+
+msgid "The wallpaper is being started again"
+msgstr "Обои запускаются заново"
+
+msgid "The wallpaper has an error, part of it may not work"
+msgstr "В обоях ошибка, часть может не работать"
+
+msgid "The video of this wallpaper is not supported"
+msgstr "Видео этих обоев не поддерживается"
+
+msgid "The browser that draws the wallpaper has ended and is starting again. Until then its last picture stays on the screen."
+msgstr "Браузер, который рисует обои, завершился и запускается снова. До этого на экране остаётся последняя картинка."
+
+msgid "One of the wallpaper's scripts ended with an error. The wallpaper goes on, but something in it may be missing or stand still. The journal of the wallpaper service may say more."
+msgstr "Один из скриптов обоев завершился ошибкой. Обои продолжают показ, но что-то в них может не появиться или не двигаться. Больше может сказать журнал службы обоев."
+
+msgid "The browser cannot play a video or sound of this wallpaper: it does not know the format."
+msgstr "Браузер не может воспроизвести видео или звук этих обоев: он не знает этого формата."
+
+msgid "The wallpaper called on the internet, access is closed."
+msgstr "Обои обращались в интернет, доступ закрыт."
+
+msgid "The wallpaper called on the internet, access is closed: {}"
+msgstr "Обои обращались в интернет, доступ закрыт: {}"
+
 # --- x11-warning (ui/desktop_warning.slint) ---
 
 msgid "an unknown program"

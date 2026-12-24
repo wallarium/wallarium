@@ -1999,6 +1999,13 @@ impl WorkerControl {
         self.emit(analysis_event(report))
     }
 
+    /// What the status shows of the page of a web wallpaper; the caller sends each change
+    /// once.
+    #[cfg(target_os = "linux")]
+    pub fn page_status(&self, page: &wlr_control::protocol::PageStatus) -> Result<()> {
+        self.emit(json!({"event":"page-status","page":page}))
+    }
+
     /// Reports that the prepared Video has no playback track.
     pub(crate) fn video_without_audio(&self) -> Result<()> {
         self.emit(json!({"event":"status","video_has_audio":false}))

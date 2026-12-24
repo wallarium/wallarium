@@ -12,14 +12,15 @@ use wlr_control::protocol::{
     ComboValue, DESIRED_VERSION, Dependency, DesiredConfig, DesktopMode, ErrorBody, ErrorCode,
     Event, Execution, Fit, FitSupport, FpsMode, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
     MAX_OUTPUTS, ManagerAudio, ManagerPower, ManagerSettings, Offer, OutputAssignments, OutputInfo,
-    OutputPower, OutputSet, OutputStatus, PROTOCOL_VERSION, PauseState, PhysicalSize, PlaybackRate,
-    PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState, PresentationMode,
-    Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, ProjectKind,
-    PropertyKind, PropertyOutcome, PropertySchema, PropertyValue, ProtocolRange, RecentWallpapers,
-    RejectedCode, RejectionCode, Reply, Request, RestartState, SeparateReason, ServerFrame,
-    ServerHello, SharedSupport, SoundStatus, Stage, Support, Target, TransactionPhase, Transform,
-    ValueSource, Verdict, VideoColor, WallpaperAudio, WallpaperAudioApplied, WallpaperCapabilities,
-    WallpaperSettings, WallpaperStatus, WebRendererPolicy, WebSettings, parse_assignment,
+    OutputPower, OutputSet, OutputStatus, PROTOCOL_VERSION, PageProblem, PageProblemCode,
+    PageStatus, PauseState, PhysicalSize, PlaybackRate, PlaybackRateSupport, PowerEffect,
+    PowerMode, PowerPolicy, PowerState, PresentationMode, Problem, ProblemCode, ProcessId,
+    ProcessKind, ProcessRestart, ProcessStatus, ProjectKind, PropertyKind, PropertyOutcome,
+    PropertySchema, PropertyValue, ProtocolRange, RecentWallpapers, RejectedCode, RejectionCode,
+    Reply, Request, RestartState, SeparateReason, ServerFrame, ServerHello, SharedSupport,
+    SoundStatus, Stage, Support, Target, TransactionPhase, Transform, ValueSource, Verdict,
+    VideoColor, WallpaperAudio, WallpaperAudioApplied, WallpaperCapabilities, WallpaperSettings,
+    WallpaperStatus, WebRendererPolicy, WebSettings, parse_assignment,
 };
 
 /// Serializes, checks the exact JSON, and decodes back to an equal value.
@@ -105,6 +106,14 @@ fn sample_status() -> wlr_control::protocol::Status {
             code: AnalysisUnavailableCode::BackendUnavailable,
             reason: "no PulseAudio server".into(),
         })),
+        page: Some(PageStatus {
+            restarting: true,
+            problem: Some(PageProblem {
+                code: PageProblemCode::MediaUnsupported,
+                file: Some("films/sea.mp4".into()),
+            }),
+            network_blocked: Some(vec!["https://api.example.org".into()]),
+        }),
         ..OutputStatus::default()
     }];
     status.outputs.push(OutputStatus {
@@ -810,6 +819,35 @@ fn audio_status_carries_the_analysis_state() {
             json!({"type":"unavailable","code":text,"reason":"r"}),
         );
     }
+}
+
+#[test]
+fn an_output_tells_of_its_web_page_only_when_there_is_something_to_tell() {
+    let wire = serde_json::to_value(sample_status()).unwrap();
+    assert_eq!(
+        wire["outputs"][0]["page"],
+        json!({"restarting":true,
+            "problem":{"code":"media-unsupported","file":"films/sea.mp4"},
+            "network_blocked":["https://api.example.org"]})
+    );
+    assert_eq!(wire["outputs"][1].get("page"), None);
+    exact(
+        &PageStatus {
+            problem: Some(PageProblem {
+                code: PageProblemCode::ScriptError,
+                file: None,
+            }),
+            ..PageStatus::default()
+        },
+        json!({"restarting":false,"problem":{"code":"script-error"}}),
+    );
+    exact(
+        &PageStatus {
+            network_blocked: Some(Vec::new()),
+            ..PageStatus::default()
+        },
+        json!({"restarting":false,"network_blocked":[]}),
+    );
 }
 
 #[test]
