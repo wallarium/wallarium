@@ -2535,11 +2535,6 @@ impl Server {
             // A Shared process that the plan took the output out of still shows
             // it: its content was refused there, or it committed after the change
             // was accepted. Its picture stays until the next process has one.
-            if owners.showing.is_none() {
-                // It has no picture to keep: it only waits for the monitor.
-                self.release_output_member(name)?;
-                return Ok(false);
-            }
             if !self.output_audio_launch_ready(&assignment) {
                 return Ok(false);
             }

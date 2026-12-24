@@ -1435,3 +1435,37 @@ fn many_stories_leave_no_monitor_dark_without_a_word() {
     let first = number("WLR_STORM_FIRST", 0);
     tell(first..first + number("WLR_STORM_SEEDS", 300));
 }
+
+/// A monitor goes away while its own process prepares beside the shared one
+/// that shows it: both would claim it when it comes back.
+#[test]
+fn a_monitor_that_leaves_its_neighbour_while_away_has_one_owner() {
+    for passes in 0..8 {
+        live_through(&story(
+            2,
+            vec![
+                (choose(Wallpaper::First, &["A", "B"]), Pause::Rest),
+                (choose(Wallpaper::Second, &["B"]), Pause::Passes(passes)),
+                (Act::Unplug(vec!["B"]), Pause::Passes(3)),
+                (Act::Stop(vec!["A"]), Pause::Passes(2)),
+            ],
+        ));
+    }
+    let mut told = story(
+        3,
+        vec![
+            (choose(Wallpaper::First, &["B"]), Pause::Passes(1)),
+            (choose(Wallpaper::First, &["C"]), Pause::Rest),
+            (choose(Wallpaper::Second, &["A", "B"]), Pause::Passes(3)),
+            (
+                Act::Dies(Victim::Shown("B"), Death::LeavesOne),
+                Pause::Passes(1),
+            ),
+            (Act::Dies(Victim::Newest, Death::Quits), Pause::Passes(2)),
+            (Act::Unplug(vec!["B", "C"]), Pause::Passes(1)),
+            (Act::Stop(vec!["A"]), Pause::Passes(1)),
+        ],
+    );
+    told.start_up = 0;
+    live_through(&told);
+}
