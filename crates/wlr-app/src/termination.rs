@@ -227,9 +227,10 @@ mod tests {
     };
 
     const CHILD_MODE: &str = "WLR_TERMINATION_TEST_CHILD";
-    const LIMIT: Duration = Duration::from_secs(5);
-    /// Within the parent's `LIMIT`, so a missing wake fails in the child.
-    const WAKE_LIMIT: Duration = Duration::from_secs(2);
+    /// Only ends a test that hangs; no test expects a speed.
+    const LIMIT: Duration = Duration::from_secs(60);
+    /// Within the parent's `LIMIT`, so what never comes fails in the child, which names it.
+    const CHILD_LIMIT: Duration = Duration::from_secs(30);
 
     /// Unparks the waiting child thread and records that a stop woke it.
     struct Unpark {
@@ -287,7 +288,7 @@ mod tests {
         });
         line("READY");
         if let Some((woken, _registration)) = &woken {
-            let deadline = Instant::now() + WAKE_LIMIT;
+            let deadline = Instant::now() + CHILD_LIMIT;
             while !woken.woken.load(Ordering::SeqCst) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 anyhow::ensure!(!remaining.is_zero(), "signal did not wake the stop waker");
@@ -295,7 +296,7 @@ mod tests {
             }
             anyhow::ensure!(stop.is_stopped(), "woken before the stop request");
         }
-        let deadline = Instant::now() + LIMIT;
+        let deadline = Instant::now() + CHILD_LIMIT;
         while !stop.is_stopped() {
             anyhow::ensure!(Instant::now() < deadline, "child stop deadline exceeded");
             thread::sleep(Duration::from_millis(5));
@@ -324,10 +325,30 @@ mod tests {
         Ok(())
     }
 
+    /// The child starts with no signal blocked. It would inherit the mask of whoever runs
+    /// the tests, and a shell may block SIGINT for its background jobs, as fish does.
+    #[allow(unsafe_code, reason = "std gives a child no signal mask of its own")]
+    fn unblock_signals(command: &mut Command) -> &mut Command {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec it calls only `sigemptyset` and `pthread_sigmask`,
+        // both async-signal-safe, on a set of its own.
+        unsafe {
+            command.pre_exec(|| {
+                let mut none = std::mem::MaybeUninit::uninit();
+                libc::sigemptyset(none.as_mut_ptr());
+                match libc::pthread_sigmask(libc::SIG_SETMASK, none.as_ptr(), std::ptr::null_mut())
+                {
+                    0 => Ok(()),
+                    error => Err(std::io::Error::from_raw_os_error(error)),
+                }
+            })
+        }
+    }
+
     fn exercise(mode: &str, signal: Option<rustix::process::Signal>) {
         let executable = std::env::current_exe().expect("test executable");
         let mut child = OwnedChild(
-            Command::new(executable)
+            unblock_signals(&mut Command::new(executable))
                 .args([
                     "--exact",
                     "termination::tests::signal_child",
@@ -341,7 +362,12 @@ mod tests {
                 .spawn()
                 .expect("spawn isolated signal child"),
         );
+        let mut exited =
+            wlr_process::exit_watch::ExitWatch::new(&child.0).expect("watch the child");
         let output = child.0.stdout.take().expect("child stdout");
+        let words = std::cell::RefCell::new(child.0.stderr.take().expect("child stderr"));
+        let said =
+            || std::io::read_to_string(&mut *words.borrow_mut()).expect("read child diagnostic");
         let (sender, receiver) = mpsc::channel();
         let reader = thread::spawn(move || {
             for text in BufReader::new(output).lines() {
@@ -354,9 +380,13 @@ mod tests {
             let deadline = Instant::now() + LIMIT;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let text = receiver
-                    .recv_timeout(remaining)
-                    .expect("bounded child protocol");
+                let text = match receiver.recv_timeout(remaining) {
+                    Ok(text) => text,
+                    Err(mpsc::RecvTimeoutError::Timeout) => panic!("no {expected} in {LIMIT:?}"),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("the child ended before {expected}: {}", said())
+                    }
+                };
                 if text == expected {
                     break;
                 }
@@ -387,16 +417,16 @@ mod tests {
             await_line("RETIRED");
         }
         let deadline = Instant::now() + LIMIT;
-        let status = loop {
-            if let Some(status) = child.0.try_wait().expect("poll child exit") {
-                break status;
-            }
+        while !exited
+            .wait(deadline.saturating_duration_since(Instant::now()))
+            .expect("watch child exit")
+        {
+            // `wait` may return early (`EINTR`).
             assert!(Instant::now() < deadline, "child did not finish cleanup");
-            thread::sleep(Duration::from_millis(5));
-        };
+        }
+        let status = child.0.wait().expect("reap ended child");
         reader.join().expect("join child protocol reader");
-        let stderr = std::io::read_to_string(child.0.stderr.take().expect("child stderr"))
-            .expect("read child diagnostic");
+        let stderr = said();
         let trailing_output = receiver.try_iter().collect::<Vec<_>>().join("\n");
         let diagnostic = format!("{stderr}\n{trailing_output}");
         if mode == "baseline" {
