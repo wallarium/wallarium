@@ -38,6 +38,8 @@ const MAX_COMMAND_LINE: usize = 16_384;
 
 /// A process by PID and kernel start time (clock ticks since boot): a reused
 /// PID has another start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Lifetime {
     pub(crate) pid: u32,
     pub(crate) starttime: u64,
@@ -380,6 +382,13 @@ impl PinnedProcess {
         let fd = crate::process_supervisor::pidfd_open(pid)?;
         let pid = pid.as_raw_pid() as u32;
         Ok(process(pid)?.map(|(_, start)| Self { pid, start, fd }))
+    }
+    #[cfg(test)]
+    pub(crate) fn lifetime(&self) -> Lifetime {
+        Lifetime {
+            pid: self.pid,
+            starttime: self.start,
+        }
     }
     /// Inode identity of the file the process executes.
     pub(crate) fn executable(&self) -> Result<fs::Metadata> {

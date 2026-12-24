@@ -158,6 +158,16 @@ impl Identity {
     }
 }
 
+/// The process that listens on the display of this session, Wayland or X11:
+/// the compositor, a wrapper that starts it again after a crash, or the X
+/// server. The same one listens as long as the session lasts. None when it is
+/// not known: no display of this machine is named, nobody listens there or takes
+/// a connection now, or the socket belongs to init or another PID namespace.
+#[must_use]
+pub fn display_server() -> Option<rustix::process::Pid> {
+    DisplaySession::from_env().ok()?.server()
+}
+
 /// Whether a failed connect says that nobody listens there.
 fn nobody_listens(error: &io::Error) -> bool {
     matches!(
@@ -227,6 +237,14 @@ impl DisplaySession {
 
     pub(crate) fn protocol(&self) -> Protocol {
         self.protocol
+    }
+
+    /// See [`display_server`].
+    fn server(&self) -> Option<rustix::process::Pid> {
+        let (stream, _) = self.first.as_ref()?;
+        wlr_control::peer_pid(stream)
+            .ok()
+            .filter(|pid| !pid.is_init())
     }
 
     /// Runs `live` on this connection and, each time it was lost, on a new

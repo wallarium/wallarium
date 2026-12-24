@@ -18,6 +18,8 @@ pub(crate) const UNIT_QUERY_WAIT: Duration = Duration::from_secs(3);
 const UNSUPPORTED: &str = "the user service supervisor is Linux-only (systemd)";
 
 /// A process by PID and kernel start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Lifetime {
     pub(crate) pid: u32,
     pub(crate) starttime: u64,
