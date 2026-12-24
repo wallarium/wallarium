@@ -1792,7 +1792,7 @@ impl Server {
         self.consume_scope_extinction(name.to_owned(), vec![proof], now)
     }
     /// When the next restart is due, or the minute of running that forgives the
-    /// failures in a row. A time already observed has been acted on.
+    /// failures in a row and ends the last one. A time already observed has been acted on.
     pub(super) fn restart_deadline(&self, now: Instant) -> Option<Instant> {
         let tick = now + super::event_loop::POLL_TICK;
         let observed = self.recovery.observed_at;
@@ -1804,7 +1804,7 @@ impl Server {
                 if let Some(until) = attempts.resumes_at() {
                     return Some(until).filter(pending);
                 }
-                let counts = attempts.failures().0 > 0 || self.last_shown_is_open(name);
+                let counts = self.failure_is_told(name) || self.last_shown_is_open(name);
                 if !counts || !self.output_running(name) {
                     return None;
                 }

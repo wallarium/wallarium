@@ -27,7 +27,8 @@ use super::wallpapers::Generation;
 use super::{Server, Stage};
 use crate::config::Assignment;
 use crate::restart_policy::{
-    FAILURE_WINDOW, LaunchBudget, MAX_FAILURES, MAX_WINDOW_FAILURES, RestartBudget, retry_delay,
+    FAILURE_WINDOW, LaunchBudget, MAX_FAILURES, MAX_WINDOW_FAILURES, RestartBudget, STABLE_RUN,
+    retry_delay,
 };
 
 /// The records of one output: never more than these two, whatever is tried.
@@ -1287,24 +1288,38 @@ impl Server {
         let running: BTreeSet<String> = self
             .attempts
             .iter()
-            .filter(|(name, attempts)| {
-                (attempts.failures().0 > 0 || self.last_shown_is_open(name))
+            .filter(|(name, _)| {
+                (self.failure_is_told(name) || self.last_shown_is_open(name))
                     && self.output_running(name)
             })
             .map(|(name, _)| name.clone())
             .collect();
         for (name, attempts) in &mut self.attempts {
-            let failed = attempts.failures().0 > 0;
             attempts.observe(attempts.number(), running.contains(name), now);
-            if failed
-                && attempts.failures().0 == 0
+            let well = attempts
+                .running_since()
+                .is_some_and(|since| now.saturating_duration_since(since) >= STABLE_RUN);
+            if running.contains(name)
+                && well
                 && let Some(output) = self.state.outputs.get_mut(name)
             {
-                // It has run well since: that is over.
+                // It has run well since, whichever process failed: that is over.
                 output.last_failure = None;
             }
         }
         self.note_last_shown(now);
+    }
+
+    /// Something of the past is still told of `name`: failures in a row, or the
+    /// last failure, which can be of the process before the one that shows.
+    pub(super) fn failure_is_told(&self, name: &str) -> bool {
+        let counted = self
+            .attempts
+            .get(name)
+            .map(|attempts| attempts.failures().0);
+        let output = self.state.outputs.get(name);
+        counted.is_some_and(|failures| failures > 0)
+            || output.is_some_and(|output| output.last_failure.is_some())
     }
 
     /// The restart of the wallpaper of `name` for the typed status; `None` while

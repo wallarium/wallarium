@@ -569,3 +569,43 @@ fn the_next_service_shows_what_a_refusal_left() {
     assert!(next.enabled.contains("C"));
     assert!(!next.output_requires_recovery("C"), "it starts by itself");
 }
+
+/// The process before dies when another wallpaper is chosen already. That is
+/// told, and is over once the new one has run well for a minute.
+#[test]
+fn the_failure_of_the_process_before_is_over_after_a_good_minute() {
+    for names in SHARES {
+        let what = format!("{names:?}");
+        let mut world = World::new();
+        let [first, second] = world.good.clone();
+        world.assign(&first, names).unwrap();
+        world.settle(&what);
+        world.assign(&second, names).unwrap();
+        world.step();
+        world.kill_shown("A");
+        world.settle_past_backoff(&what);
+        world.all_show(names, &second, &what);
+        let failure = wlr_control::protocol::Problem::bare(ProblemCode::ProcessExited);
+        let server = world.server();
+        for name in names {
+            // Whether the death was seen before the frame of the next one or not.
+            let output = server.state.outputs.get_mut(*name).unwrap();
+            output.last_failure.get_or_insert(failure.clone());
+        }
+        let now = Instant::now();
+        server.observe_running_outputs(now);
+        server.observe_running_outputs(now + Duration::from_secs(59));
+        for name in names {
+            let told = &server.state.outputs[*name].last_failure;
+            assert!(told.is_some(), "{what}: {name}, not over yet");
+        }
+        let end = server.restart_deadline(now);
+        let within = end.is_some_and(|end| end > now && end <= now + Duration::from_secs(60));
+        assert!(within, "{what}: it wakes for that");
+        server.observe_running_outputs(now + Duration::from_secs(61));
+        for name in names {
+            let told = &server.state.outputs[*name].last_failure;
+            assert!(told.is_none(), "{what}: {name}, {told:?}");
+        }
+    }
+}
