@@ -2,9 +2,9 @@
 set -e
 files='apparmor.d/wallarium xdg/autostart/wallarium.desktop'
 
-# The files that have to be in /etc. Changes of the user belong elsewhere (/etc/apparmor.d/local/wallarium and
-# ~/.config/autostart), so a new version of a file takes its place without a question; a changed one is kept
-# next to it. A file that the user deleted stays deleted.
+# FILE WHOSE: a file that has to be in /etc. No update asks about it. When the user and a new version have both
+# changed it, WHOSE is in place, "user" or "package", and the other lies next to it: the new version as .dpkg-dist,
+# or that of the user as .dpkg-old. A file that the user deleted stays deleted.
 place() {
 	new=/usr/share/wallarium/etc/$1 path=/etc/$1 last=/var/lib/wallarium/etc/$1.md5
 	if [ -e "$path.dpkg-remove" ] && [ ! -e "$path" ]; then mv "$path.dpkg-remove" "$path"; fi
@@ -13,29 +13,42 @@ place() {
 	if [ -e "$path" ]; then
 		current=$(md5sum <"$path" | cut -d' ' -f1)
 		if [ "$current" != "$shipped" ] && [ "$before" != "$shipped" ]; then
-			if [ "$current" != "$before" ]; then
+			if [ "$current" = "$before" ]; then
+				put "$path"
+				rm -f "$path.dpkg-dist"
+			elif [ "$2" = user ]; then
+				put "$path.dpkg-dist"
+				echo "wallarium: $path was changed and stays; the new version is $path.dpkg-dist"
+			else
 				cp -p "$path" "$path.dpkg-old"
+				put "$path"
 				echo "wallarium: $path has a new version; the one you changed is now $path.dpkg-old"
 			fi
-			put
 		fi
 	elif [ -z "$before" ]; then
-		put
+		put "$path"
 	fi
 	mkdir -p "$(dirname "$last")"
 	echo "$shipped" >"$last"
 }
 
 put() {
-	mkdir -p "$(dirname "$path")"
+	mkdir -p "$(dirname "$1")"
 	cp "$new" "$path.dpkg-new"
 	cmp "$new" "$path.dpkg-new"
 	chmod 0644 "$path.dpkg-new"
-	mv -f "$path.dpkg-new" "$path"
+	mv -f "$path.dpkg-new" "$1"
 }
 
 if [ "$1" = configure ]; then
-	for file in $files; do place "$file"; done
+	for file in $files; do
+		case $file in
+		# With an old profile web wallpapers may not start; rules of the user belong in local/wallarium.
+		apparmor.d/*) place "$file" package ;;
+		# Whoever switched the autostart off here does not want it back.
+		*) place "$file" user ;;
+		esac
+	done
 	# A boot loads /etc/apparmor.d by itself; the running system needs the profile now.
 	if [ -e /etc/apparmor.d/wallarium ] && aa-enabled --quiet 2>/dev/null; then
 		apparmor_parser -r -T /etc/apparmor.d/wallarium ||

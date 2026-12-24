@@ -13,12 +13,14 @@ remove)
 				mv -f "$path" "$path.dpkg-old"
 			fi
 		fi
+		rm -f "$path.dpkg-dist"
 	done
 	rm -rf /var/lib/wallarium
 	;;
 purge)
 	for file in $files; do
-		rm -f "/etc/$file" "/etc/$file.dpkg-old" "/etc/$file.dpkg-new" "/etc/$file.dpkg-remove"
+		rm -f "/etc/$file" "/etc/$file.dpkg-old" "/etc/$file.dpkg-dist" "/etc/$file.dpkg-new" \
+			"/etc/$file.dpkg-remove"
 	done
 	rm -rf /var/lib/wallarium
 	# The compiled profile that the boot leaves in the cache.

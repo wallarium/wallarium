@@ -8,7 +8,7 @@ case $1 in
 install | upgrade)
 	for file in $files; do
 		last=/var/lib/wallarium/etc/$file.md5
-		[ ! -e "$last" ] || continue
+		# Also over a sum that is there: 0.1.0 may have come after a later version.
 		sum=$(dpkg-query -W -f '${Conffiles}\n' wallarium 2>/dev/null | sed -n "s|^ /etc/$file \([0-9a-f]\{32\}\).*|\1|p")
 		[ -n "$sum" ] || continue
 		mkdir -p "$(dirname "$last")"

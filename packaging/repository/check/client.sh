@@ -523,7 +523,8 @@ if [ -n "${tool:-}" ]; then
 	fresh() { dpkg --purge wallarium && install_deb first; }
 	forgotten() { ! dpkg-query -W -f '${Conffiles}' wallarium | grep -q /etc/; }
 	both() { "$1" $autostart && "$1" $profile; }
-	aside() { mine "$1.dpkg-old"; }
+	# Both changed: the autostart of the user stays, and the profile is the new one.
+	settled() { mine $autostart && other $autostart.dpkg-dist && other $profile && mine $profile.dpkg-old; }
 	nothing_aside() { ! ls $autostart.* $profile.* 2>/dev/null; }
 	change() { for file in $autostart $profile; do echo '# mine' >>$file; done; }
 
@@ -535,11 +536,14 @@ if [ -n "${tool:-}" ]; then
 	check "update from 0.1.0 with the same files" install_deb same
 	both mine && nothing_aside && forgotten && pass "  the changed ones stay" || fail "  the changed ones stay"
 	check "update with other files" install_deb next
-	both other && both aside && grep -q "$autostart.dpkg-old" /tmp/log && pass "  the changed ones lie next to them, and the user is told" || fail "  the changed ones lie next to them, and the user is told"
+	settled && grep -q "$autostart.dpkg-dist" /tmp/log && grep -q "$profile.dpkg-old" /tmp/log && pass "  the autostart of the user stays, the profile is new, and the user is told" || fail "  the autostart of the user stays, the profile is new, and the user is told"
+	check "0.1.0 over the later version" dpkg --force-confold -i /tmp/first.deb
+	check "update from 0.1.0" install_deb same
+	forgotten && ! ls /etc/xdg/autostart/*.dpkg-remove /etc/apparmor.d/*.dpkg-remove 2>/dev/null && mine $autostart && pass "  the autostart of the user stays" || fail "  the autostart of the user stays"
 	check "0.1.0, changed by the user" fresh
 	change
 	check "update from 0.1.0 with other files" install_deb next
-	both other && both aside && forgotten && pass "  the changed ones lie next to them" || fail "  the changed ones lie next to them"
+	settled && forgotten && pass "  the autostart of the user stays, the profile is new" || fail "  the autostart of the user stays, the profile is new"
 	check "0.1.0, files deleted by the user" fresh
 	rm $autostart $profile
 	check "update from 0.1.0" install_deb next
@@ -558,7 +562,7 @@ else
 	if command -v dnf >/dev/null; then
 		cp /check/other-version.rpm /tmp/next.rpm
 		install_next() { rpm -U --nosignature /tmp/next.rpm; }
-		kept() { mine $autostart.rpmsave && other $autostart; }
+		kept() { mine $autostart && other $autostart.rpmnew; }
 	else
 		mkdir /tmp/next
 		get https://github.com/wallarium/wallarium/releases/download/packages/wallarium-0.1.0-2-x86_64.pkg.tar.zst | bsdtar -xf - -C /tmp/next
