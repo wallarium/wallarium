@@ -1222,13 +1222,65 @@ impl Recovery {
     pub(super) fn doubt(&self, request: u64) -> Option<&Doubt> {
         self.generations.get(&request)?.doubt.as_ref()
     }
-    /// A later doubt replaces an earlier one: a newer command met it again.
-    pub(super) fn doubt_end(&mut self, request: u64, doubt: Doubt) {
+    pub(super) fn doubts(&self) -> impl Iterator<Item = &Doubt> {
+        self.generations
+            .values()
+            .filter_map(|generation| generation.doubt.as_ref())
+    }
+    /// The generations whose end is in doubt, with their outputs.
+    pub(super) fn doubted(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.generations
+            .iter()
+            .filter(|(_, generation)| generation.doubt.is_some())
+            .map(|(request, generation)| (*request, generation.output.as_str()))
+    }
+    pub(super) fn doubt_slot(&mut self, request: u64) -> Option<&mut Option<Doubt>> {
+        self.generations
+            .get_mut(&request)
+            .map(|generation| &mut generation.doubt)
+    }
+    /// The output of generation `request` needs `recover` for `doubt`, unless
+    /// a command already answered an earlier one about the same process.
+    pub(super) fn doubt_own_end(&mut self, request: u64, doubt: Doubt) {
         if let Some(generation) = self.generations.get_mut(&request) {
-            generation.doubt = Some(doubt);
+            Doubt::raise(&mut generation.doubt, doubt);
+            let held = generation.doubt.as_mut().expect("just raised");
+            if !held.answered_for(&generation.output) {
+                held.need(&generation.output);
+            }
         }
     }
-    /// A held doubt gets a better reason; its age stays.
+    pub(super) fn answer_doubts(&mut self, name: &str) {
+        for generation in self.generations.values_mut() {
+            if let Some(doubt) = &mut generation.doubt {
+                doubt.answer(name, generation.output == name);
+            }
+        }
+    }
+    /// The outputs among `waiting` whose wait for their own process ran out,
+    /// with the reason; `bounded` generations end a wait themselves.
+    pub(super) fn expire_waits(
+        &mut self,
+        waiting: &BTreeSet<String>,
+        bounded: &BTreeSet<u64>,
+        now: Instant,
+    ) -> Vec<(String, String)> {
+        self.generations
+            .iter_mut()
+            .filter(|(request, _)| !bounded.contains(request))
+            .filter_map(|(_, generation)| {
+                let output = &generation.output;
+                let doubt = generation.doubt.as_mut()?;
+                doubt
+                    .wait_ran_out(output, waiting.contains(output), now)
+                    .then(|| {
+                        let reason = doubt.problem.message.clone().unwrap_or_default();
+                        (output.clone(), reason)
+                    })
+            })
+            .collect()
+    }
+    /// A held doubt gets a better reason; an answer to it stays.
     pub(super) fn explain_doubt(&mut self, request: u64, problem: &wlr_control::protocol::Problem) {
         if let Some(doubt) = self
             .generations
@@ -1571,9 +1623,11 @@ impl Server {
                 .recovery
                 .generations
                 .remove(&proof.request)
-                .is_some_and(|generation| generation.doubt.is_some());
+                .and_then(|generation| generation.doubt)
+                .is_some_and(|doubt| !doubt.answered_for(&name));
             self.release_quarantined_worker(proof.request);
         }
+        // A command that answered for this process has its own launch.
         if doubted {
             self.store_owed = true;
             self.refuse_blocked_restart(&name)?;
@@ -1606,12 +1660,14 @@ impl Server {
     /// The process whose end was in doubt is gone, and the restart of
     /// independent `name` is blocked: starting the same wallpaper would repeat
     /// the failure. The output now waits for the user, also across a service
-    /// restart. An earlier stop of its launches stays as it is.
+    /// restart. An earlier stop of its launches stays as it is, and a launch
+    /// already owed is another command's: this process ending lets it start.
     fn refuse_blocked_restart(&mut self, name: &str) -> Result<()> {
         if self.recovery.shutdown_started()
             || !self.recovery.blocked(name)
             || !self.enabled.contains(name)
             || self.owners(name).has_process()
+            || self.launch_owed_for(name)
         {
             return Ok(());
         }
@@ -1788,6 +1844,7 @@ impl Server {
         }
         if !self.recovery.shutdown_started() {
             let independent = self.expire_superseded_candidates(now);
+            self.expire_doubt_waits(now);
             crate::web::finish(independent, self.expire_group_successor_waits(now))?;
         }
         for group in self
@@ -1877,10 +1934,11 @@ impl Server {
                                     "the wallpaper process ended without confirming its cleanup: {}",
                                     generation.failure.as_deref().unwrap_or(UNREPORTED_END)
                                 ),
-                                self.revision,
                             )
+                            .needed_by(&generation.output)
                         });
-                        if !doubt.answered_by(self.rejections.owed(&generation.output)) {
+                        // Only the user's answer lets it go unproven.
+                        if doubt.stands_for(&generation.output) {
                             continue;
                         }
                     }
@@ -1957,7 +2015,11 @@ impl Server {
                         "manager output {} (request={request}): released without proof that all its processes ended",
                         generation.output
                     ));
-                } else if generation.doubt.is_some() && generation.role == Role::Ordinary {
+                } else if generation.role == Role::Ordinary
+                    && generation
+                        .doubt
+                        .is_some_and(|doubt| !doubt.answered_for(&generation.output))
+                {
                     self.store_owed = true;
                     self.refuse_blocked_restart(&generation.output)?;
                 }

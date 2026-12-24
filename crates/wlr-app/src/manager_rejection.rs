@@ -805,7 +805,7 @@ impl Server {
                 if !holders.is_empty() {
                     const REASON: &str =
                         "displaced resources still held after the presentation cleanup deadline";
-                    self.doubt_holders(holders, REASON);
+                    self.doubt_holders(&name, holders, REASON);
                     if let Some(output) = self.state.outputs.get_mut(&name)
                         && output.recovery_required.is_none()
                     {
@@ -820,6 +820,9 @@ impl Server {
                 }
             }
             if self.superseded_candidate_holds_output(&name) {
+                if self.superseded_candidate_doubted(&name) {
+                    self.fail_waiting(&name, crate::manager::OutputRecoveryRequired::MESSAGE);
+                }
                 continue;
             }
             if !self.launch_owed_for(&name) && !self.output_requires_recovery(&name) {

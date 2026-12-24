@@ -4666,11 +4666,7 @@ fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
         server.enabled = ["A", "B", "C"].map(String::from).into();
         server.previous_doubts.insert(
             "A".into(),
-            doubt::Doubt::new(
-                ProblemCode::CleanupUnconfirmed,
-                "before the stop",
-                server.revision,
-            ),
+            doubt::Doubt::new(ProblemCode::CleanupUnconfirmed, "before the stop").needed_by("A"),
         );
         for (name, code) in [
             ("B", ProblemCode::RestartExhausted),
@@ -4720,11 +4716,7 @@ fn the_census_alone_does_not_settle_a_doubt() {
         let server = &mut fixture.server;
         server.previous_doubts.insert(
             "A".into(),
-            doubt::Doubt::new(
-                ProblemCode::CleanupUnconfirmed,
-                "before the stop",
-                server.revision,
-            ),
+            doubt::Doubt::new(ProblemCode::CleanupUnconfirmed, "before the stop").needed_by("A"),
         );
         let epoch =
             service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100).unwrap();

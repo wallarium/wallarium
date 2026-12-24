@@ -642,13 +642,8 @@ impl Server {
             .filter(|group| !group_retiring(group))
             .flat_map(|group| &group.members)
             .filter(|member| member.expected.address.output == name)
-            .filter(|member| {
-                matches!(
-                    member.stage,
-                    MemberStage::Detaching | MemberStage::DetachUnconfirmed
-                )
-            })
-            .max_by_key(|member| member.stage == MemberStage::DetachUnconfirmed)
+            .filter(|member| member.stage == MemberStage::Detaching)
+            .max_by_key(|member| member_recovery_needed(member))
     }
 
     pub(in crate::manager_runtime) fn shared_member_retirement_timed_out(
@@ -656,16 +651,13 @@ impl Server {
         name: &str,
     ) -> bool {
         self.member_retirement_on(name)
-            .is_some_and(|member| member.stage == MemberStage::DetachUnconfirmed)
+            .is_some_and(member_recovery_needed)
     }
 
     /// The member `address` kept its output past the detach deadline, and what
     /// waited for it gives up.
     pub(super) fn fail_shared_member_handoff(&mut self, address: &MemberAddress) -> Result<()> {
         let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
-        // A newer command met the same member again.
-        let doubt = Doubt::new(code.clone(), MEMBER_DETACH_TIMEOUT, self.revision);
-        self.doubt_member(&address.output, address.group.request(), &doubt);
         self.state.cancel_ticket(&address.output, address.ticket);
         self.record_member_failure(&address.output, code, MEMBER_DETACH_TIMEOUT)?;
         self.fail_recovery_blocked_commit(&address.output, MEMBER_DETACH_TIMEOUT);
@@ -1895,13 +1887,14 @@ impl Server {
                             );
                             outcome = crate::web::finish(outcome, recorded);
                         }
-                        member.doubt = Some(Doubt::new(
-                            ProblemCode::CleanupUnconfirmed,
-                            &reason,
-                            self.revision,
-                        ));
+                        let doubt = Doubt::new(ProblemCode::CleanupUnconfirmed, &reason);
+                        Doubt::raise(&mut member.doubt, doubt);
+                        let output = &member.expected.address.output;
+                        member.doubt.as_mut().expect("just raised").need(output);
                     }
                 }
+                // A launch the user asks for later gets a wait of its own.
+                group.successor_deadline = None;
                 self.recovery.block_group(&group.owner.output, &reason);
                 first_reason.get_or_insert(reason);
             }
@@ -1999,9 +1992,10 @@ impl Server {
             .members
             .iter()
             .filter_map(|member| self.member_retirement_on(&member.output))
-            .max_by_key(|member| member.stage == MemberStage::DetachUnconfirmed);
+            .max_by_key(|member| member_recovery_needed(member));
         if let Some(member) = retiring_member {
-            if member.stage == MemberStage::DetachUnconfirmed {
+            // One the user has answered for is only waited for.
+            if member_recovery_needed(member) {
                 let address = member.expected.address.clone();
                 self.fail_shared_member_handoff(&address)?;
                 return Ok(true);
@@ -2025,7 +2019,12 @@ impl Server {
             .iter()
             .any(|member| self.output_requires_recovery(&member.output))
         {
-            if waiting_for_superseded_candidate {
+            if waiting_for_superseded_candidate
+                && !specification
+                    .members
+                    .iter()
+                    .any(|member| self.superseded_candidate_doubted(&member.output))
+            {
                 // The retiring candidate still has a deadline or a scope
                 // proof to deliver. Its cleanup will settle the queued launch.
                 return Ok(false);
@@ -2186,13 +2185,17 @@ impl Server {
             return Ok(true);
         }
         if let Some(member) = self.member_retirement_on(name)
-            && member.stage == MemberStage::DetachUnconfirmed
+            && member_recovery_needed(member)
         {
             let address = member.expected.address.clone();
             self.fail_shared_member_handoff(&address)?;
             return Ok(true);
         }
         self.retire_stale_output_candidate(name);
+        if self.superseded_candidate_doubted(name) {
+            self.fail_waiting(name, crate::manager::OutputRecoveryRequired::MESSAGE);
+            return Ok(true);
+        }
         if self.superseded_candidate_holds_output(name) {
             // Drop a launch that needs no new process. The live transaction
             // still waits for retirement in settle_transactions.
@@ -2472,11 +2475,7 @@ impl Server {
     /// An already-retiring candidate has lost its role but can hold an output
     /// that a later accepted change needs. Reuse its original stop window.
     pub(in crate::manager_runtime) fn bound_retiring_candidate_wait(&mut self, name: &str) {
-        if self.recovery.shutdown_started()
-            || !(self.rejections.owes(name)
-                || self.launch_owed_for(name)
-                || self.recovery.apply_queued(name))
-        {
+        if self.recovery.shutdown_started() || !self.output_waits(name) {
             return;
         }
         if let Some(worker) = self.candidates.get_mut(name)
@@ -2490,6 +2489,10 @@ impl Server {
             worker.output == name && worker.candidate_retirement == CandidateRetirement::Quarantined
         }) {
             worker.mark_superseded();
+            // Its own deadline is behind it: the doubt bounds this new wait.
+            if self.recovery.doubt(worker.ticket.request).is_some() {
+                worker.deadline = None;
+            }
         }
     }
 
@@ -2657,6 +2660,15 @@ impl Server {
             }
         }
     }
+}
+
+/// The member kept its output past the detach deadline, and nobody has
+/// answered that yet.
+fn member_recovery_needed(member: &GroupMember) -> bool {
+    member
+        .doubt
+        .as_ref()
+        .is_some_and(|doubt| doubt.stands_for(&member.expected.address.output))
 }
 
 fn refusal(code: ErrorCode, message: impl Into<String>) -> anyhow::Error {
@@ -2978,9 +2990,7 @@ impl Server {
             // waiting for its absent output keeps its pending transaction,
             // which `recovered` refuses, and an active one stays running.
             for name in &touched {
-                if self.output_requires_recovery(name) {
-                    self.answer_recovery(name)?;
-                }
+                self.answer_recovery(name)?;
             }
         }
         if startup_subset.is_some() {
@@ -3254,13 +3264,13 @@ impl Server {
             // failed took it) is left to `recover`. `recovered` refuses only
             // an unknown output or a pending one, both excluded here.
             for name in &intent.touched {
-                if (previous.renews(next, name) || intent.again.contains(name))
-                    && self.state.outputs.get(name).is_some_and(|output| {
-                        output.pending.is_none()
-                            && (output.recovery_required.is_some() || self.has_doubt(name))
-                    })
-                    && let Err(error) = self.answer_recovery(name)
-                {
+                if !previous.renews(next, name) && !intent.again.contains(name) {
+                    continue;
+                }
+                let pending = self.state.outputs.get(name);
+                if pending.is_none_or(|output| output.pending.is_some()) {
+                    self.answer_doubts(name);
+                } else if let Err(error) = self.answer_recovery(name) {
                     self.fail_stranded(
                         &[name.clone()].into(),
                         "clearing the recovery requirement",

@@ -14,11 +14,12 @@ impl Server {
                 "active-submitted-not-scanout"
             }
             MemberStage::Active => "native-unbound",
+            MemberStage::Detaching if member.detach_overdue() => "failed",
             MemberStage::Detaching => "retiring-visual",
             MemberStage::Detached
             | MemberStage::CancelledUnbound
             | MemberStage::ReleasedAfterFailure => "stopped",
-            MemberStage::Failed | MemberStage::DetachUnconfirmed => "failed",
+            MemberStage::Failed => "failed",
         })
     }
     /// Typed stage of a running group member, for control protocol status. A
@@ -28,7 +29,13 @@ impl Server {
         name: &str,
     ) -> Option<wlr_control::protocol::Stage> {
         self.group_member_on(name)
-            .map(|member| member_wire_stage(member.stage, member.expected.current.is_some()))
+            .map(|member| {
+                if member.detach_overdue() {
+                    wlr_control::protocol::Stage::Failed
+                } else {
+                    member_wire_stage(member.stage, member.expected.current.is_some())
+                }
+            })
             .or_else(|| {
                 self.group_member_fault(name)
                     .map(|_| wlr_control::protocol::Stage::RecoveryRequired)
@@ -136,7 +143,7 @@ pub(super) fn member_wire_stage(stage: MemberStage, bound: bool) -> wlr_control:
         MemberStage::Detached
         | MemberStage::CancelledUnbound
         | MemberStage::ReleasedAfterFailure => WireStage::Stopped,
-        MemberStage::Failed | MemberStage::DetachUnconfirmed => WireStage::Failed,
+        MemberStage::Failed => WireStage::Failed,
     }
 }
 

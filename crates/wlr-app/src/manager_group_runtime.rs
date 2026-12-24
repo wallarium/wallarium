@@ -1178,8 +1178,6 @@ enum MemberStage {
     CancelledUnbound,
     /// The participant returned after failure and released its native target.
     ReleasedAfterFailure,
-    /// The detach deadline elapsed. The member still holds its output.
-    DetachUnconfirmed,
     Failed,
 }
 
@@ -1214,6 +1212,11 @@ impl GroupMember {
     fn fits_assignment(&self, desired: &Assignment) -> bool {
         let launched = &self.expected.assignment;
         transitions::fit(launched, launched, desired) != transitions::Fit::Relaunch
+    }
+
+    /// The detach deadline elapsed; the member still holds its output.
+    fn detach_overdue(&self) -> bool {
+        self.stage == MemberStage::Detaching && self.doubt.is_some()
     }
 
     fn confirmed_existing_native_frame(&self) -> bool {
@@ -1511,12 +1514,7 @@ impl GroupWorker {
     }
     fn stop_member(&mut self, index: usize, nonce: u64) -> Result<()> {
         let member = &mut self.members[index];
-        if member_detached(member)
-            || matches!(
-                member.stage,
-                MemberStage::Detaching | MemberStage::DetachUnconfirmed
-            )
-        {
+        if member_detached(member) || member.stage == MemberStage::Detaching {
             return Ok(());
         }
         self.dirty = true;
@@ -3181,7 +3179,11 @@ impl Server {
         self.groups
             .values()
             .flat_map(|group| &group.members)
-            .filter_map(|member| member.deadline)
+            .flat_map(|member| {
+                let wait = member.doubt.as_ref().and_then(Doubt::wait_ends);
+                [member.deadline, wait]
+            })
+            .flatten()
             .min()
     }
     /// Whether some member is between stages (preparing, activating,
@@ -3194,12 +3196,10 @@ impl Server {
             .flat_map(|group| &group.members)
             .any(|member| {
                 !member_detached(member)
+                    && !member.detach_overdue()
                     && !matches!(
                         member.stage,
-                        MemberStage::Waiting
-                            | MemberStage::Active
-                            | MemberStage::DetachUnconfirmed
-                            | MemberStage::Failed
+                        MemberStage::Waiting | MemberStage::Active | MemberStage::Failed
                     )
             })
     }
@@ -3518,9 +3518,6 @@ impl Server {
             self.recovery
                 .abort_unsubmitted_audio(group.worker.ticket.request);
         }
-        let successor_wait_expired = group
-            .successor_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline);
         for member in &mut group.members {
             let name = &member.expected.address.output;
             if separated {
@@ -3564,22 +3561,27 @@ impl Server {
             } else if blocked {
                 // Another plan of the same wallpaper would repeat it: the
                 // stop belongs to the output and outlives the process.
-                member.doubt = Some(Doubt::new(code.clone(), &reason, self.revision));
+                Doubt::raise(
+                    &mut member.doubt,
+                    Doubt::new(code.clone(), &reason).needed_by(name),
+                );
                 self.state.candidate_cleanup_refused(
                     name,
                     member.expected.address.ticket,
                     code.clone(),
                     &reason,
                 )
-            } else if successor_wait_expired
-                && member
-                    .doubt
-                    .as_ref()
-                    .is_some_and(|doubt| doubt.problem.code == ProblemCode::CleanupUnconfirmed)
+            } else if member
+                .doubt
+                .as_ref()
+                .is_some_and(|doubt| doubt.problem.code == ProblemCode::CleanupUnconfirmed)
             {
                 self.state.failed(name, code.clone(), &reason)
             } else {
-                member.doubt = Some(Doubt::new(code.clone(), &reason, self.revision));
+                Doubt::raise(
+                    &mut member.doubt,
+                    Doubt::new(code.clone(), &reason).needed_by(name),
+                );
                 self.state
                     .cancel_ticket(name, member.expected.address.ticket);
                 self.record_member_failure(name, code.clone(), &reason)
@@ -4651,38 +4653,75 @@ impl Server {
         result
     }
 
-    /// Doubts about the members that hold `name`.
-    pub(super) fn member_doubts<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Doubt> {
-        self.groups_holding_output(name)
-            .flat_map(|group| &group.members)
-            .filter(move |member| member.expected.address.output == name)
-            .filter_map(|member| member.doubt.as_ref())
-    }
-
-    /// The doubt about the member on `output` of root `root`.
-    pub(super) fn member_doubt(&self, output: &str, root: u64) -> Option<&Doubt> {
+    /// Doubts about the members that still hold their outputs.
+    pub(super) fn member_doubts(&self) -> impl Iterator<Item = &Doubt> {
         self.groups
             .values()
             .chain(self.group_candidates.values())
-            .filter(|group| group.worker.ticket.request == root)
             .flat_map(|group| &group.members)
-            .find(|member| member.expected.address.output == output)?
-            .doubt
-            .as_ref()
+            .filter(|member| !member_detached(member))
+            .filter_map(|member| member.doubt.as_ref())
     }
 
-    /// The end of the member on `output` of root `root` is in doubt.
-    pub(super) fn doubt_member(&mut self, output: &str, root: u64, doubt: &Doubt) {
-        for member in self
-            .groups
+    /// [`Self::member_doubts`] with the output of each member.
+    pub(super) fn member_doubts_mut(&mut self) -> impl Iterator<Item = (&str, &mut Doubt)> {
+        self.groups
+            .values_mut()
+            .chain(self.group_candidates.values_mut())
+            .flat_map(|group| &mut group.members)
+            .filter_map(|member| {
+                let output = member.expected.address.output.as_str();
+                Some((output, member.doubt.as_mut()?))
+            })
+    }
+
+    /// Where the doubt about the member on `output` of root `root` is kept.
+    pub(super) fn member_doubt_slot(
+        &mut self,
+        output: &str,
+        root: u64,
+    ) -> Option<&mut Option<Doubt>> {
+        self.groups
             .values_mut()
             .chain(self.group_candidates.values_mut())
             .filter(|group| group.worker.ticket.request == root)
             .flat_map(|group| &mut group.members)
-            .filter(|member| member.expected.address.output == output && !member_detached(member))
-        {
-            member.doubt = Some(doubt.clone());
-        }
+            .find(|member| member.expected.address.output == output && !member_detached(member))
+            .map(|member| &mut member.doubt)
+    }
+
+    /// The outputs whose member is past its detach deadline under a root that
+    /// goes on; a retiring root has its own deadline.
+    pub(super) fn overdue_members(&self) -> impl Iterator<Item = &str> {
+        self.groups
+            .values()
+            .chain(self.group_candidates.values())
+            .filter(|group| !transitions::group_retiring(group))
+            .flat_map(|group| &group.members)
+            .filter(|member| member.detach_overdue())
+            .map(|member| member.expected.address.output.as_str())
+    }
+
+    /// The outputs among `waiting` whose wait for such a member ran out.
+    pub(super) fn expire_member_waits(
+        &mut self,
+        waiting: &BTreeSet<String>,
+        now: Instant,
+    ) -> Vec<(String, String)> {
+        self.groups
+            .values_mut()
+            .chain(self.group_candidates.values_mut())
+            .filter(|group| !transitions::group_retiring(group))
+            .flat_map(|group| &mut group.members)
+            .filter(|member| member.detach_overdue())
+            .filter_map(|member| {
+                let output = &member.expected.address.output;
+                let doubt = member.doubt.as_mut()?;
+                doubt
+                    .wait_ran_out(output, waiting.contains(output), now)
+                    .then(|| (output.clone(), MEMBER_DETACH_TIMEOUT.to_owned()))
+            })
+            .collect()
     }
 
     /// Called while the retiring generation is out of the group maps.
@@ -4852,11 +4891,7 @@ impl Server {
                 return Ok(());
             }
             ensure!(
-                member.stop_requested
-                    && matches!(
-                        member.stage,
-                        MemberStage::Detaching | MemberStage::DetachUnconfirmed
-                    ),
+                member.stop_requested && member.stage == MemberStage::Detaching,
                 "unsolicited member stop completion"
             );
             if event["event"] == "shared-member-stop-target" {
@@ -4915,10 +4950,7 @@ impl Server {
             member.applied_interval = None;
             member.frame_stats = None;
             if !member_detached(member)
-                && !matches!(
-                    member.stage,
-                    MemberStage::Detaching | MemberStage::DetachUnconfirmed | MemberStage::Failed
-                )
+                && !matches!(member.stage, MemberStage::Detaching | MemberStage::Failed)
             {
                 member.stage = MemberStage::Waiting;
                 // Waiting has no gate: a Preparing/Submitted/Confirming
@@ -5187,7 +5219,6 @@ impl Server {
             if member.stage == MemberStage::Detaching {
                 group.dirty = true;
                 member.deadline = None;
-                member.stage = MemberStage::DetachUnconfirmed;
                 let diagnostic = group
                     .worker
                     .retirement_diagnostic("owned worker retirement deadline elapsed");
@@ -5197,7 +5228,11 @@ impl Server {
                 );
                 let reason = MEMBER_DETACH_TIMEOUT;
                 let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
-                let doubt = Doubt::new(code.clone(), reason, self.revision);
+                // Its end is in doubt; whether that needs `recover` is decided below.
+                Doubt::raise(&mut member.doubt, Doubt::new(code.clone(), reason));
+                let need = |member: &mut GroupMember| {
+                    member.doubt.as_mut().expect("just raised").need(&name);
+                };
                 let owners = self.owners(&name);
                 let still_showing = owners.showing.is_some();
                 let showing_replacement = matches!(
@@ -5212,7 +5247,7 @@ impl Server {
                 if !retiring_root
                     && (showing_replacement || !still_showing || self.launch_owed_for(&name))
                 {
-                    member.doubt = Some(doubt);
+                    need(member);
                     self.fail_shared_member_handoff(&member.expected.address)?;
                     continue;
                 }
@@ -5224,7 +5259,7 @@ impl Server {
                 // Remaining group ownership gates the launches of a separating
                 // group until withdrawal or scope extinction.
                 if !self.separating.contains(&group.specification.id) {
-                    member.doubt = Some(doubt);
+                    need(member);
                 }
                 self.state
                     .cancel_ticket(&name, member.expected.address.ticket);
@@ -5244,10 +5279,7 @@ impl Server {
         }
         let finished = group.members.iter().all(member_detached)
             || (group.members.iter().all(|member| member.stop_requested)
-                && group
-                    .members
-                    .iter()
-                    .any(|member| member.stage == MemberStage::DetachUnconfirmed));
+                && group.members.iter().any(GroupMember::detach_overdue));
         if finished && !group.stopping {
             if group.candidate_phase.is_some() {
                 // There may still be sound from the old generation waiting
@@ -5464,11 +5496,7 @@ impl Server {
                     "non-visual detach result"
                 );
                 ensure!(
-                    member.stop_requested
-                        && matches!(
-                            member.stage,
-                            MemberStage::Detaching | MemberStage::DetachUnconfirmed
-                        ),
+                    member.stop_requested && member.stage == MemberStage::Detaching,
                     "unsolicited member detach"
                 );
                 member.stage = MemberStage::Detached;
@@ -5542,19 +5570,13 @@ impl Server {
             MemberEvent::FrameInterval { interval_ns } => {
                 // Status only, bounded by the codec; no gate depends on it. A
                 // retired member keeps none, a stopping one keeps its last.
-                if !matches!(
-                    member.stage,
-                    MemberStage::Failed | MemberStage::DetachUnconfirmed
-                ) {
+                if member.stage != MemberStage::Failed && !member.detach_overdue() {
                     member.applied_interval = Some(Duration::from_nanos(*interval_ns));
                 }
             }
             MemberEvent::FrameStats(stats) => {
                 // Status only, as `frame-interval`: a retired member keeps none.
-                if !matches!(
-                    member.stage,
-                    MemberStage::Failed | MemberStage::DetachUnconfirmed
-                ) {
+                if member.stage != MemberStage::Failed && !member.detach_overdue() {
                     member.frame_stats = Some(*stats);
                 }
             }
@@ -5608,7 +5630,6 @@ mod stage_tests {
             (MemberStage::Detached, false, Stage::Stopped),
             (MemberStage::CancelledUnbound, false, Stage::Stopped),
             (MemberStage::ReleasedAfterFailure, false, Stage::Stopped),
-            (MemberStage::DetachUnconfirmed, true, Stage::Failed),
             (MemberStage::Failed, true, Stage::Failed),
         ] {
             assert_eq!(

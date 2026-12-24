@@ -814,11 +814,7 @@ fn shared_launch_waits_out_the_detach_stop_and_kill_of_a_silent_retiring_root() 
     server.poll().unwrap();
     let root = &server.groups["desk"];
     assert!(root.stopping, "the manager stopped the silent root");
-    assert!(
-        root.members
-            .iter()
-            .any(|member| member.stage == MemberStage::DetachUnconfirmed)
-    );
+    assert!(root.members.iter().any(|member| member.detach_overdue()));
     assert_eq!(root.successor_deadline, Some(deadline));
     assert!(server.launches.contains(&launch));
     assert!(transaction_outcomes(server, revision).is_empty());
@@ -1408,7 +1404,12 @@ fn assert_unclean_stale_cleanup_outcome(observation: StaleScopeObservation) {
                 .any(|worker| worker.ticket == ticket)
         );
         assert!(server.recovery.has_generation(ticket.request));
-        assert!(server.output_requires_recovery("A"));
+        // Its scope still has until the deadline to prove the end.
+        assert_eq!(
+            server.recovery_requirement("A"),
+            owner_failure.as_ref(),
+            "only the owner's failure needs recover"
+        );
         assert!(server.recovery.doubt(ticket.request).is_some());
         assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
         server.settle_transactions();
@@ -1490,19 +1491,17 @@ fn record_showing_member_cleanup_refusal(
     let doubt = crate::manager_runtime::doubt::Doubt::new(
         ProblemCode::CleanupUnconfirmed,
         "showing member cleanup failed",
-        server.revision,
-    );
+    )
+    .needed_by("A");
     let root = server.groups["desk"].worker.ticket.request;
-    server.doubt_member("A", root, &doubt);
-    let held = server.member_doubt("A", root).unwrap();
-    assert_eq!(held, &doubt);
+    *server.member_doubt_slot("A", root).unwrap() = Some(doubt.clone());
     assert!(
         server.groups["desk"]
             .members
             .iter()
             .any(|member| member.expected.address.ticket == ticket && member.doubt.is_some())
     );
-    held.problem.clone()
+    doubt.problem
 }
 
 fn committed_a(server: &Server) -> Vec<u64> {
@@ -3586,21 +3585,14 @@ fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() 
     }
 
     let server = fixture.server();
-    // A changed intent clears the recovery flag before reconciling. The
-    // released ticket and the deadline outcome cannot substitute for proof.
-    server.state.recovered("A").unwrap();
+    // An accepted command answers for the member before reconciling: the
+    // change waits for its receipt, which nothing else can stand in for.
+    server.answer_recovery("A").unwrap();
     let retry = set_assignment_a(server, replacement);
     let server = fixture.server();
     assert!(server.output_held_by_group("A"));
-    assert!(server.output_requires_recovery("A"));
-    assert_eq!(
-        transaction_outcomes(server, retry),
-        [(
-            "A",
-            TransactionPhase::Failed,
-            Some(RejectedCode::RecoveryRequired)
-        )]
-    );
+    assert!(!server.output_requires_recovery("A"));
+    assert!(transaction_outcomes(server, retry).is_empty());
 
     acknowledge_a_detach(&mut fixture);
     fixture.poll();
@@ -3669,10 +3661,8 @@ fn a_member_detach_timeout_stops_a_replacement_that_does_not_show_yet() {
             assert_ne!(candidate.stop, WorkerStop::NotRequested);
         }
         assert!(server.output_held_by_group("A"));
-        assert_eq!(
-            running_member(server, "A"),
-            (MemberStage::DetachUnconfirmed, true)
-        );
+        assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
+        assert!(server.groups["desk"].members[0].detach_overdue());
         assert_eq!(
             server
                 .recovery_requirement("A")
@@ -3684,6 +3674,85 @@ fn a_member_detach_timeout_stops_a_replacement_that_does_not_show_yet() {
             Some(Owner::Member { id: "desk", address, .. }) if address == &sibling
         ));
         assert!(server.recovery_requirement("B").is_none());
+    }
+}
+
+/// The member of A kept its output past the detach deadline, and the change
+/// that waited for it failed. The user picks another wallpaper for A: that one
+/// waits for the member instead of failing at once, B keeps its picture, and
+/// the detach lets the launch through. A wait that runs out fails it once.
+#[test]
+fn a_new_wallpaper_waits_for_a_member_past_its_detach_deadline() {
+    for acknowledged in [true, false] {
+        let mut fixture = MbbFixture::new();
+        let (ticket, _peer) = prepare_separate_a(&mut fixture);
+        let scopes = fixture.runtime.base.root.join("replaced-scopes");
+        fs::create_dir(&scopes).unwrap();
+        let server = fixture.server();
+        server
+            .recovery
+            .test_hold_removable_generation("A", ticket, &scopes);
+        let first = server.rejections.owed("A").unwrap();
+        let member = &mut server.groups.get_mut("desk").unwrap().members[0];
+        assert_eq!(member.expected.address.output, "A");
+        member.stop_requested = true;
+        member.stage = MemberStage::Detaching;
+        member.deadline = Some(Instant::now() - Duration::from_secs(1));
+        fixture.poll_until("the first change failed", |server| {
+            !transaction_outcomes(server, first).is_empty()
+        });
+        assert!(fixture.server().output_requires_recovery("A"));
+
+        let another = Assignment {
+            output: "A".into(),
+            ..fixture.runtime.base.scene_assignment("another")
+        };
+        let server = fixture.server();
+        run_accepted(server, apply_request(&[another], None, None)).unwrap();
+        let revision = server.rejections.owed("A").expect("the new change waits");
+        assert!(!server.output_requires_recovery("A"));
+        // The replaced process ends without a receipt and its scope proves it:
+        // that end belongs to the first change, not to the new one.
+        fixture.poll_until("the replaced process is gone", |server| {
+            !server.recovery.has_generation(ticket.request)
+        });
+        for _ in 0..3 {
+            fixture.poll();
+            fixture.server().settle_transactions();
+        }
+        let server = fixture.server();
+        assert!(
+            transaction_outcomes(server, revision).is_empty(),
+            "{:?}",
+            server.events.iter().collect::<Vec<_>>()
+        );
+        assert!(server.launch_owed_for("A"));
+        assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+        assert!(server.recovery_requirement("B").is_none());
+
+        if acknowledged {
+            acknowledge_a_detach(&mut fixture);
+            fixture.poll_until("A is free for its launch", |server| {
+                !server.output_held_by_group("A")
+            });
+            let server = fixture.server();
+            assert!(!server.output_requires_recovery("A"));
+            assert!(transaction_outcomes(server, revision).is_empty());
+        } else {
+            let server = fixture.server();
+            let later = Instant::now() + Duration::from_secs(60);
+            server.poll_owned_recovery_at(later).unwrap();
+            assert_eq!(
+                transaction_outcomes(server, revision),
+                [(
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::RecoveryRequired)
+                )]
+            );
+            assert!(server.output_requires_recovery("A"));
+            assert!(server.recovery_requirement("B").is_none());
+        }
     }
 }
 
@@ -4609,12 +4678,17 @@ fn a_quarantined_candidate_fails_a_later_replacement_while_its_scope_is_held() {
     let pid = held.owned.id();
     held.deadline = Some(Instant::now() - Duration::from_secs(1));
 
-    // A changed assignment clears its predecessor's recovery requirement
-    // upon acceptance. The old scope remains under supervision.
-    server.state.recovered("A").unwrap();
+    // A changed assignment answers for its predecessor upon acceptance. The
+    // old scope remains under supervision, and the change waits for it anew.
+    server.answer_recovery("A").unwrap();
     let revision = set_assignment_a(server, wanted.clone());
+    fixture.poll();
+    let server = fixture.server();
     assert!(server.launch_owed_for("A"));
     assert!(transaction_outcomes(server, revision).is_empty());
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
     for _ in 0..3 {
         fixture.poll();
         let server = fixture.server();

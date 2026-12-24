@@ -3697,7 +3697,7 @@ impl Server {
             let saved = &saved["failures"][&name];
             if let Some(unconfirmed) = saved.get("cleanup_unconfirmed") {
                 let problem = crate::config::saved_failure(unconfirmed)?;
-                previous_doubts.insert(name.clone(), doubt::Doubt { problem, revision });
+                previous_doubts.insert(name.clone(), doubt::Doubt::saved(problem, &name));
             }
             if let Some(required) = saved.get("recovery_required") {
                 output.recovery_required = Some(crate::config::saved_failure(required)?);
@@ -3711,8 +3711,8 @@ impl Server {
                     doubt::Doubt::new(
                         ProblemCode::PreviousManagerUnconfirmed,
                         "previous manager cleanup is unconfirmed; saved PIDs are not signalling authority",
-                        revision,
-                    ),
+                    )
+                    .needed_by(name),
                 );
             }
         }
@@ -3986,6 +3986,7 @@ impl Server {
         self.previous_doubts
             .get(name)
             .or_else(|| self.recovery.own_doubt(name))
+            .filter(|doubt| doubt.stands_for(name))
             .map(|doubt| &doubt.problem)
     }
 
@@ -4683,17 +4684,18 @@ impl Server {
                     self.state.cancel(&output);
                 }
                 if recovered {
-                    self.answer_recovery(&output)?;
+                    self.state.recovered(&output)?;
+                    self.store_owed |= self.saved_output_recovery.contains(&output);
                 }
             }
             // A new intent replaces the one whose failure required
             // recovery, as `recover` does (`check_assignment` let it in). A
             // requirement next to a pending transaction is left to `recover`.
             for name in &renewed {
-                if self.state.outputs.get(name).is_some_and(|output| {
-                    output.pending.is_none()
-                        && (output.recovery_required.is_some() || self.has_doubt(name))
-                }) {
+                let pending = self.state.outputs.get(name);
+                if pending.is_some_and(|output| output.pending.is_some()) {
+                    self.answer_doubts(name);
+                } else {
                     self.answer_recovery(name)?;
                 }
             }
@@ -4704,6 +4706,7 @@ impl Server {
             if activation == Some(Activation::Recover) {
                 for assignment in &assignments {
                     self.answer_recovery(&assignment.output)?;
+                    self.state.recovered(&assignment.output)?;
                 }
             }
             for assignment in assignments {
@@ -6807,13 +6810,12 @@ impl Server {
                     && !(worker.exit.is_some()
                         && worker.clean == Some(true)
                         && !self.recovery.fenced(worker.ticket))
-                    // A later accepted change meets the same expired barrier.
+                    // Nothing can prove its end: the user's answer releases it.
+                    && !self.recovery.unprovable(worker.ticket.request)
+                    // One already killed has no deadline left. Its doubt, once
+                    // raised, bounds the wait of a command that answers it.
                     && worker.deadline.map_or_else(
-                        || {
-                            self.rejections.owes(&worker.output)
-                                || self.launch_owed_for(&worker.output)
-                                || self.recovery.apply_queued(&worker.output)
-                        },
+                        || self.recovery.doubt(worker.ticket.request).is_none(),
                         |deadline| now >= deadline,
                     )
             })
@@ -6855,17 +6857,45 @@ impl Server {
     ) -> Result<()> {
         let name = &worker.output;
         let waiting_for_scope = worker.deadline.is_some() && self.recovery.fenced(worker.ticket);
-        self.doubt_end(worker.ticket.request, code.clone(), reason);
+        let request = worker.ticket.request;
+        if waiting_for_scope {
+            // Its scope still has until the deadline to prove the end.
+            if let Some(slot) = self.recovery.doubt_slot(request) {
+                doubt::Doubt::raise(slot, doubt::Doubt::new(code.clone(), reason));
+            }
+        } else {
+            self.doubt_end(request, code.clone(), reason);
+        }
         self.state.cancel_ticket(name, worker.ticket);
         self.state.failed(name, code, reason)?;
         if !waiting_for_scope {
             self.recovery.block_retry_after_retirement(name);
-            self.fail_superseded_candidate_wait(name, reason);
+            // One a command has answered for bounds that command's wait itself.
+            let answered = self.recovery.doubt(request);
+            if answered.is_none_or(|doubt| !doubt.answered_for(name)) {
+                self.fail_waiting(name, reason);
+            }
         }
         Ok(())
     }
 
-    fn fail_superseded_candidate_wait(&mut self, name: &str, reason: &str) {
+    /// The superseded candidate on `name` outlived its deadline, and nobody
+    /// has answered that yet.
+    fn superseded_candidate_doubted(&self, name: &str) -> bool {
+        self.candidates
+            .get(name)
+            .into_iter()
+            .chain(&self.quarantine)
+            .filter(|worker| worker.superseded() && worker.output == name)
+            .any(|worker| {
+                self.recovery
+                    .doubt(worker.ticket.request)
+                    .is_some_and(|doubt| doubt.stands_for(name))
+            })
+    }
+
+    /// What waited for a process on `name` to end gives up.
+    fn fail_waiting(&mut self, name: &str, reason: &str) {
         let launch = self.desired_group_of(name).map_or_else(
             || group_runtime::Launch::Output(name.to_owned()),
             group_runtime::Launch::Group,
@@ -6903,7 +6933,7 @@ impl Server {
                 .message
                 .clone()
                 .unwrap_or_else(|| crate::manager::OutputRecoveryRequired::MESSAGE.to_owned());
-            self.fail_superseded_candidate_wait(name, &reason);
+            self.fail_waiting(name, &reason);
         }
     }
 

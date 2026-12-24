@@ -1016,8 +1016,7 @@ fn unscoped_web_crash_is_held_until_a_command_answers_it() {
     assert!(server.recovery.shutdown_unclean());
 
     assert!(server.validate_recovery(&[assignment]).is_ok());
-    server.revision += 1;
-    server.owe_transactions(&["A".to_owned()].into());
+    server.answer_recovery("A").unwrap();
     server.poll_owned_recovery_at(later).unwrap();
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(server.quarantine.is_empty());
@@ -2510,17 +2509,20 @@ fn a_command_waits_for_the_live_root_of_a_process_without_a_scope() {
     assert!(server.launch_owed_for("A"), "the launch waits for the root");
     assert!(server.rejections.owes("A"));
     assert!(!server.output_requires_recovery("A"));
-    // Met again after the command, the doubt needs the user again.
-    doubt(server);
+    // The wait has an end: then the doubt needs the user again.
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    assert!(!server.launch_owed_for("A"));
+    assert!(!server.rejections.owes("A"));
     assert!(server.output_requires_recovery("A"));
 }
 
-/// The Store keeps a doubt next to the revision it was saved at: the next
-/// service needs `recover` for it, and any command it accepts is newer. The
-/// census of the service's processes answers it without a command.
+/// The Store keeps a doubt nobody has answered: the next service needs
+/// `recover` for it, or the census of the service's processes answers it.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_saved_doubt_is_older_than_every_command_of_the_next_service() {
+fn a_saved_doubt_needs_an_answer_in_the_next_service() {
     let mut fixture = Fixture::new();
     unproven_end(&mut fixture, UnprovenEnd::Silent);
     let server = &mut fixture.server;
@@ -2534,11 +2536,8 @@ fn a_saved_doubt_is_older_than_every_command_of_the_next_service() {
     );
     let mut next = crate::manager_runtime::tests::next_service(&mut fixture, false);
     assert!(next.output_requires_recovery("A"));
-    assert_eq!(next.previous_doubts["A"].revision, next.revision);
-    next.revision += 1;
-    next.owe_transactions(&["A".to_owned()].into());
-    assert!(!next.output_requires_recovery("A"));
     next.answer_recovery("A").unwrap();
+    assert!(!next.output_requires_recovery("A"));
     assert!(next.previous_doubts.is_empty());
 
     let mut fixture = Fixture::new();
@@ -2553,4 +2552,230 @@ fn a_saved_doubt_is_older_than_every_command_of_the_next_service() {
     fixture.server.persist(None, false).unwrap();
     let next = crate::manager_runtime::tests::next_service(&mut fixture, true);
     assert!(!next.output_requires_recovery("A"));
+}
+
+/// `A` is held by a process without a scope whose root still runs: its end is
+/// in doubt and needs `recover`.
+#[cfg(target_os = "linux")]
+fn held_by_a_live_root(fixture: &mut Fixture) -> Ticket {
+    let old = fixture.assignment("A");
+    fixture.install(vec![old]);
+    fixture.server.enabled.insert("A".into());
+    let (mut held, peer) = fixture.hung_worker("A");
+    std::mem::forget(peer);
+    held.stage = Stage::CleanupUnconfirmed;
+    let server = &mut fixture.server;
+    let ticket = server.state.reserve_group_root().unwrap();
+    held.ticket = ticket;
+    server.recovery.test_hold_unfenced_generation("A", ticket);
+    server.recovery.close(ticket, "test", Instant::now());
+    server.quarantine.push(held);
+    server.doubt_end(
+        ticket.request,
+        ProblemCode::CleanupUnconfirmed,
+        "cleanup unconfirmed",
+    );
+    ticket
+}
+
+/// How the change that answered a doubt stopped waiting.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum WaitEnd {
+    Stopped,
+    NoDisplay,
+    LaunchFailed,
+    Superseded,
+    ChosenAgain,
+    SettingsChanged,
+    /// The one end that is about the process itself.
+    RanOut,
+}
+
+/// The user's choice answers the doubt itself. However the change that made it
+/// ends, the process stays answered for and a later command is accepted. Only
+/// a wait for the process that ran out asks again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_answer_to_a_doubt_outlives_the_change_that_gave_it() {
+    use wlr_control::protocol::RejectedCode;
+
+    for end in [
+        WaitEnd::Stopped,
+        WaitEnd::NoDisplay,
+        WaitEnd::LaunchFailed,
+        WaitEnd::Superseded,
+        WaitEnd::ChosenAgain,
+        WaitEnd::SettingsChanged,
+        WaitEnd::RanOut,
+    ] {
+        let mut fixture = Fixture::new();
+        let ticket = held_by_a_live_root(&mut fixture);
+        let [next, other] = ["next", "other"].map(|project| Assignment {
+            output: "A".into(),
+            ..fixture.assignment(project)
+        });
+        let server = &mut fixture.server;
+        assert!(server.output_requires_recovery("A"), "{end:?}");
+        choose(server, &next);
+        assert!(!server.output_requires_recovery("A"), "{end:?}");
+        server.poll().unwrap();
+        assert!(server.launch_owed_for("A"), "{end:?}: it waits");
+
+        match end {
+            WaitEnd::Stopped => {
+                let outputs = outputs(Some("A"));
+                run_accepted(server, Request::Stop { outputs }).unwrap();
+            }
+            WaitEnd::NoDisplay => server.fail_waiting_transactions("no display answers"),
+            WaitEnd::LaunchFailed => {
+                server.launches.clear();
+                let failed = RejectedCode::ActivationFailed;
+                server.fail_outputs(&["A".to_owned()], failed, "test: launch failed");
+            }
+            WaitEnd::Superseded => choose(server, &other),
+            WaitEnd::ChosenAgain => choose(server, &next),
+            WaitEnd::SettingsChanged => {
+                let manager = wlr_control::protocol::ManagerSettings {
+                    pointer: Some(false),
+                    ..Default::default()
+                };
+                run_accepted(server, Request::SetSettings { manager }).unwrap();
+            }
+            WaitEnd::RanOut => {
+                let later = Instant::now() + Duration::from_secs(60);
+                server.poll_owned_recovery_at(later).unwrap();
+                assert!(!server.launch_owed_for("A"));
+            }
+        }
+        server.poll().unwrap();
+        assert!(server.recovery.has_generation(ticket.request), "{end:?}");
+        let ran_out = matches!(end, WaitEnd::RanOut);
+        assert_eq!(server.output_requires_recovery("A"), ran_out, "{end:?}");
+        let start = Request::Start {
+            outputs: outputs(Some("A")),
+        };
+        assert_eq!(run_accepted(server, start).is_err(), ran_out, "{end:?}");
+        if ran_out {
+            // Another choice answers it again, for one more wait.
+            choose(server, &other);
+            assert!(!server.output_requires_recovery("A"));
+        }
+        server.poll().unwrap();
+        assert!(server.launch_owed_for("A"), "{end:?}: it waits again");
+    }
+}
+
+/// `recover` accepted without a display ends `failed`, and still releases the
+/// process: the next session needs no second `recover`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_recover_without_a_display_still_answers() {
+    for end in [UnprovenEnd::Silent, UnprovenEnd::LostDisplay] {
+        let mut fixture = Fixture::new();
+        let (_, ended) = unproven_end(&mut fixture, end);
+        let server = &mut fixture.server;
+        let recover = Request::Recover {
+            outputs: outputs(Some("A")),
+        };
+        run_accepted(server, recover).unwrap();
+        server.fail_waiting_transactions("no display answers");
+        server
+            .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
+            .unwrap();
+        assert!(!server.recovery.has_generation(ended.request), "{end:?}");
+        assert!(!server.output_requires_recovery("A"), "{end:?}");
+    }
+}
+
+/// A superseded candidate without a scope whose root has ended: nothing can
+/// prove more, so the change that gave way to it fails once, and `recover`
+/// starts the output instead of meeting the same doubt again.
+#[cfg(target_os = "linux")]
+#[test]
+fn recover_releases_a_superseded_candidate_nothing_can_prove_ended() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    let mut fixture = Fixture::new();
+    let shown = fixture.assignment("A");
+    fixture.install(vec![shown.clone()]);
+    fixture.server.enabled.insert("A".into());
+    let (mut worker, _peer) = fixture.failing_worker("A");
+    let (again, _again_peer) = fixture.cpu_worker("A");
+    let next = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("next")
+    };
+    let server = &mut fixture.server;
+    worker.ticket = server.state.begin(shown, Instant::now()).unwrap();
+    worker.stage = Stage::Preparing;
+    let ticket = worker.ticket;
+    server.recovery.test_hold_unfenced_generation("A", ticket);
+    server.candidates.insert("A".into(), worker);
+    choose(server, &next);
+    let held = server
+        .candidates
+        .get_mut("A")
+        .filter(|worker| worker.ticket == ticket)
+        .expect("the superseded candidate retires");
+    held.owned.request_stop().unwrap();
+    revision_wait_unobserved(held);
+    for _ in 0..3 {
+        server.poll().unwrap();
+    }
+    // Its stop deadline passes as well: every deadline is behind it.
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    assert!(server.output_requires_recovery("A"));
+    assert!(!server.rejections.owes("A"), "its change has failed");
+
+    seam::hand_in_output_candidate(again);
+    let recover = Request::Recover {
+        outputs: outputs(Some("A")),
+    };
+    run_accepted(server, recover).unwrap();
+    server
+        .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
+        .unwrap();
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert!(!server.output_requires_recovery("A"));
+    assert!(server.candidates.contains_key("A"), "it starts");
+}
+
+/// The process a command answered for ends after it, uncleanly and proven.
+/// That end is no blocked restart of the wallpaper the command chose.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_proven_end_of_an_answered_process_does_not_stop_the_next_wallpaper() {
+    for answered in [true, false] {
+        let mut fixture = Fixture::new();
+        let (_, ticket, _peer) = showing_web(&mut fixture, true);
+        let next = Assignment {
+            output: "A".into(),
+            ..fixture.assignment("next")
+        };
+        let server = &mut fixture.server;
+        let mut held = server.active.remove("A").unwrap();
+        held.stage = Stage::CleanupUnconfirmed;
+        held.owned.request_stop().unwrap();
+        revision_wait_unobserved(&mut held);
+        server.recovery.close(ticket, "test", Instant::now());
+        server.quarantine.push(held);
+        let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
+        let mut blocked = episode(intent);
+        blocked.auto_retry = false;
+        server.recovery.episodes.insert("A".into(), blocked);
+        server.doubt_end(ticket.request, ProblemCode::CleanupUnconfirmed, "doubt");
+        if answered {
+            choose(server, &next);
+        }
+        server.poll_owned_recovery().unwrap();
+        server.poll_owned_recovery().unwrap();
+        assert!(!server.recovery.has_generation(ticket.request));
+        assert_eq!(server.output_requires_recovery("A"), !answered);
+        if answered {
+            assert_eq!(server.state.outputs["A"].recovery_required, None);
+        }
+    }
 }

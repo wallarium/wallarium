@@ -24,10 +24,6 @@ impl GroupGeneration {
             NonZeroU64::new(request).context("zero group generation")?,
         ))
     }
-
-    pub(crate) fn request(self) -> u64 {
-        self.0.get()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

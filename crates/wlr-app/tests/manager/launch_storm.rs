@@ -429,12 +429,7 @@ impl World {
         let leaving: Vec<_> = group
             .members
             .iter()
-            .filter(|member| {
-                matches!(
-                    member.stage,
-                    MemberStage::Detaching | MemberStage::DetachUnconfirmed
-                )
-            })
+            .filter(|member| member.stage == MemberStage::Detaching)
             .map(|member| {
                 (
                     member.expected.address.clone(),

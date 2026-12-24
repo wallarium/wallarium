@@ -271,12 +271,7 @@ impl Server {
                     if address.output != output
                         || member.stop_requested
                         || member_detached(member)
-                        || matches!(
-                            member.stage,
-                            MemberStage::Detaching
-                                | MemberStage::DetachUnconfirmed
-                                | MemberStage::Failed
-                        )
+                        || matches!(member.stage, MemberStage::Detaching | MemberStage::Failed)
                     {
                         continue;
                     }
