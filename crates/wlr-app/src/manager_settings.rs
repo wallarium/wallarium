@@ -46,7 +46,7 @@ use super::{
 use crate::{restart_policy::retry_delay, settings_library::SettingsLibrary};
 
 /// The last good text of the settings file, beside the seen monitors.
-const COPY: &str = "last-good.toml";
+pub(super) const COPY: &str = "last-good.toml";
 
 /// Between two looks at a file that another program is writing.
 const BUSY_PAUSE: Duration = Duration::from_millis(50);
@@ -59,6 +59,8 @@ pub(super) struct Prepared {
     /// What is new, for the file; none if it came from there.
     changes: Vec<Change>,
     resolved: Resolved,
+    /// See [`State::absent`].
+    absent: BTreeMap<String, AbsentHere>,
     /// Outputs the changes are about. They are accepted together or not at all;
     /// every other one stands for itself.
     named: BTreeSet<String>,
@@ -105,9 +107,15 @@ struct State {
     unwritten: Option<String>,
     /// The service is just taking a change.
     adopting: bool,
+    /// Monitors for which the file names a wallpaper that is not here. In
+    /// `resolved` they have the one they showed before, so that its sound and
+    /// everything else the file says about it still acts.
+    absent: BTreeMap<String, AbsentHere>,
     /// Monitors where the wallpaper of the file did not start and nothing else was
     /// there to go back to. They show what ran there last.
     fallen: BTreeMap<String, Fallen>,
+    /// What ran on each monitor last, before this start.
+    last_shown: BTreeMap<String, String>,
     /// The text or the monitors are not what was resolved last.
     stale: bool,
     /// How often in a row something did not work that is tried again by itself:
@@ -131,6 +139,13 @@ struct Pending {
     /// One of its monitors has shown it.
     shown: bool,
     changes: Vec<Change>,
+}
+
+/// A wallpaper of the file that cannot be shown on this machine.
+#[derive(Clone, PartialEq)]
+struct AbsentHere {
+    named: WallpaperName,
+    why: Absent,
 }
 
 /// A wallpaper that stands in for the one of the file until the file names another
@@ -192,6 +207,22 @@ fn changes(pending: &[Pending]) -> Vec<Change> {
     changes.cloned().collect()
 }
 
+/// `text` with these wallpapers on these monitors.
+fn with_shown<'a>(
+    text: &str,
+    shown: impl Iterator<Item = (&'a String, &'a WallpaperName)>,
+) -> String {
+    let changes = shown.filter_map(|(output, wallpaper)| {
+        let name = MonitorName::Named(OneMonitor::parse(output)?);
+        let shown = Shown::Wallpaper(wallpaper.clone());
+        Some(Change::Monitor(
+            name,
+            MonitorSetting::Wallpaper(Some(shown)),
+        ))
+    });
+    edited(text, &changes.collect::<Vec<_>>())
+}
+
 /// The errors of `text`; with one it does not act.
 fn mistakes(text: &[u8]) -> Vec<ConfigProblem> {
     let problems = read(text).problems.into_iter();
@@ -217,14 +248,16 @@ impl Desk {
     /// # Errors
     ///
     /// No descriptors are left.
-    pub(super) fn new(path: &Path, copy: Option<PathBuf>) -> Result<Arc<Self>> {
+    pub(super) fn new(
+        path: &Path,
+        copy: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         let waker = Waker::new().context("preparing the settings file")?;
         Ok(Arc::new(Self {
             file: SettingsFile::new(path),
             copy,
-            home: wlr_host_env::user_dirs::home(wlr_host_env::user_dirs::Os::CURRENT, &|name| {
-                std::env::var_os(name)
-            }),
+            home,
             state: Mutex::default(),
             freed: Condvar::new(),
             waker,
@@ -343,15 +376,55 @@ impl Desk {
             let named = monitor.map(|(monitor, _)| settings.monitor(monitor).wallpaper.value);
             named.is_none_or(|named| named == Shown::Wallpaper(fallen.named.clone()))
         });
-        let stand_in = fallen.iter().filter_map(|(output, fallen)| {
-            let name = MonitorName::Named(OneMonitor::parse(output)?);
-            let shown = Shown::Wallpaper(fallen.shown.clone());
-            Some(Change::Monitor(
-                name,
-                MonitorSetting::Wallpaper(Some(shown)),
-            ))
+        let shown = fallen
+            .iter()
+            .map(|(output, fallen)| (output, &fallen.shown));
+        with_shown(text, shown)
+    }
+
+    /// What `text` asks for here, with the wallpapers that stand in for those that
+    /// did not start or are not here.
+    fn resolve_here(&self, text: &str) -> (Resolved, BTreeMap<String, AbsentHere>) {
+        let text = self.with_fallen(text);
+        let resolved = self.with_machine(&text, resolve);
+        let mut absent = BTreeMap::new();
+        let mut stand_in = BTreeMap::new();
+        {
+            let state = self.state();
+            for (output, planned) in &resolved.monitors {
+                let Planned::Absent { wallpaper, why } = planned else {
+                    continue;
+                };
+                let before = state.resolved.as_ref().and_then(|before| {
+                    match before.monitors.get(output)? {
+                        Planned::Show { wallpaper, .. } => Some(wallpaper.clone()),
+                        _ => None,
+                    }
+                });
+                let last = state.last_shown.get(output);
+                let shown = before.or_else(|| WallpaperName::parse(last?));
+                if let Some(shown) = shown.filter(|shown| shown != wallpaper) {
+                    stand_in.insert(output.clone(), shown);
+                    let named = wallpaper.clone();
+                    let why = why.clone();
+                    absent.insert(output.clone(), AbsentHere { named, why });
+                }
+            }
+        }
+        if absent.is_empty() {
+            return (resolved, absent);
+        }
+        let mut with = self.with_machine(&with_shown(&text, stand_in.iter()), resolve);
+        absent.retain(|output, _| {
+            let here = matches!(with.monitors.get(output), Some(Planned::Show { .. }));
+            if !here {
+                // Gone as well: the one of the file is the one to tell of.
+                let planned = resolved.monitors[output].clone();
+                with.monitors.insert(output.clone(), planned);
+            }
+            here
         });
-        edited(text, &stand_in.collect::<Vec<_>>())
+        (with, absent)
     }
 
     /// The wallpaper of the file does not come up on `output`, and there is nothing
@@ -474,11 +547,11 @@ impl Desk {
         let (wanted, changes, next) = wanted;
         let mut named: BTreeSet<String> =
             wanted.wallpaper_chosen_for().map(str::to_owned).collect();
-        let before = self.with_machine(&self.with_fallen(&text), resolve);
+        let (before, _) = self.resolve_here(&text);
         self.state()
             .fallen
             .retain(|output, _| !named.contains(output));
-        let resolved = self.with_machine(&self.with_fallen(&next), resolve);
+        let (resolved, absent) = self.resolve_here(&next);
         let plans = resolved.monitors.iter();
         named.extend(
             plans
@@ -487,6 +560,7 @@ impl Desk {
         );
         Ok(Prepared {
             resolved,
+            absent,
             named,
             changes,
             chosen: wanted.wallpaper_chosen_for().map(str::to_owned).collect(),
@@ -504,6 +578,7 @@ impl Desk {
     fn adopted(&self, prepared: Prepared, revision: u64, outputs: BTreeSet<String>) {
         let mut state = self.state();
         state.resolved = Some(prepared.resolved);
+        state.absent = prepared.absent;
         state.adopting = false;
         // It takes along what could not be written before.
         state.unwritten = None;
@@ -686,17 +761,20 @@ impl Desk {
         for output in &mut status.outputs {
             let planned = resolved.monitors.get(&output.name);
             let fallen = state.fallen.get(&output.name);
-            let name = fallen
-                .map(|fallen| &fallen.named)
+            let gone = state.absent.get(&output.name);
+            let name = gone
+                .map(|gone| &gone.named)
+                .or_else(|| fallen.map(|fallen| &fallen.named))
                 .or_else(|| planned.and_then(Planned::wallpaper));
             output.wallpaper = name.map(ToString::to_string);
             if output.last_failure.is_none() {
                 output.last_failure = fallen.and_then(|fallen| fallen.why.clone());
             }
-            output.absent = match planned {
-                Some(Planned::Absent { why, .. }) => Some(absent(why)),
-                _ => None,
+            let why = match planned {
+                Some(Planned::Absent { why, .. }) => Some(why),
+                _ => gone.map(|gone| &gone.why),
             };
+            output.absent = why.map(absent);
         }
         for wallpaper in &mut status.wallpapers {
             let sound = resolved.sound.get(&wallpaper.key);
@@ -833,12 +911,13 @@ impl Desk {
         let Some(text) = self.state().text() else {
             return;
         };
-        let resolved = self.with_machine(&self.with_fallen(&text), resolve);
+        let (resolved, absent) = self.resolve_here(&text);
         let mut state = self.state();
-        if state.resolved.as_ref() != Some(&resolved) {
+        if state.resolved.as_ref() != Some(&resolved) || state.absent != absent {
             state.offer = Some(Prepared {
                 changes: Vec::new(),
                 resolved,
+                absent,
                 named: BTreeSet::new(),
                 chosen: BTreeSet::new(),
                 without_effect: Vec::new(),
@@ -931,11 +1010,12 @@ struct Plan {
 }
 
 impl Server {
-    /// Reads the settings file from now on, and follows it. `copy` is the directory
-    /// for the copy of its last good text.
-    pub(super) fn follow_settings(&mut self, path: &Path, copy: Option<&Path>) -> Result<()> {
-        let copy = copy.map(|directory| directory.join(COPY));
-        let desk = Desk::new(path, copy)?;
+    /// Reads the settings file from now on, and follows it.
+    pub(super) fn follow_settings(&mut self, desk: Arc<Desk>) -> Result<()> {
+        let last_shown = self.seen_outputs.last_shown();
+        desk.state().last_shown = last_shown
+            .map(|(output, shown)| (output.clone(), shown.clone()))
+            .collect();
         desk.set_monitors(self.seen_outputs.monitors());
         let waker = self.waker.clone();
         desk.keep(move || waker.wake())?;
@@ -1267,7 +1347,7 @@ impl Server {
 impl Desk {
     /// The desk of `path` with the plan of its text acting, without its thread.
     pub(super) fn acting(path: &Path, monitors: &[&str]) -> (Arc<Self>, Vec<Assignment>) {
-        let desk = Self::new(path, None).unwrap();
+        let desk = Self::new(path, None, None).unwrap();
         let named = monitors.iter().map(|name| {
             let name = OneMonitor::parse(name).unwrap();
             (Monitor::new(name, None), Some(true))

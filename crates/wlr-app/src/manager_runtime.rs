@@ -3097,7 +3097,11 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
     server.intent_restored = true;
     // What the restore has started stays where the file asks for the same.
     if let Some(path) = settings {
-        server.follow_settings(path, intent_directory)?;
+        let copy = intent_directory.map(|directory| directory.join(settings::COPY));
+        let home = wlr_host_env::user_dirs::home(wlr_host_env::user_dirs::Os::CURRENT, &|name| {
+            std::env::var_os(name)
+        });
+        server.follow_settings(settings::Desk::new(path, copy, home)?)?;
     }
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
     let front = std::sync::Arc::new(control::Front::new(
