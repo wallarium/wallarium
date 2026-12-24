@@ -93,6 +93,7 @@ impl VisualLifecycle {
         self.binding = None;
         Ok(())
     }
+    /// Takes the geometry of the shown visual; returns its new identity if that changed.
     pub(crate) fn geometry(
         &mut self,
         size: SurfaceSize,
@@ -100,9 +101,11 @@ impl VisualLifecycle {
         if self.binding.is_some_and(|old| old.size == size) {
             return Ok(None);
         }
+        // The withdrawn visual keeps the geometry it was last shown with. A surface that
+        // lost its buffer is on no output any more, and a compositor may tell it the scale
+        // of none, before or after the answer to the withdrawal.
         if self.fenced() {
-            self.invalidate("visual geometry changed during withdrawal");
-            return self.check().map(|()| None);
+            return Ok(None);
         }
         if self.generation == 0
             || size.css_size.contains(&0)
@@ -262,7 +265,7 @@ mod tests {
         assert!(visual.fenced());
     }
     #[test]
-    fn timeout_and_geometry_or_native_failure_are_permanent_without_late_ack() {
+    fn timeout_and_native_failure_are_permanent_without_late_ack() {
         for reason in [
             "output removed",
             "surface closed",
@@ -282,12 +285,24 @@ mod tests {
         visual.begin(request, now).unwrap();
         assert!(visual.complete(request, now + WAIT).is_err());
         assert!(visual.complete(request, now + WAIT + WAIT).is_err());
-        let (mut visual, request) = active();
-        visual.begin(request, now).unwrap();
-        let mut changed = size();
-        changed.scale120 = 150;
-        assert!(visual.geometry(changed).is_err());
-        assert!(visual.complete(request, now).is_err());
+    }
+    #[test]
+    fn a_withdrawn_visual_keeps_its_last_shown_geometry() {
+        let mut other = size();
+        other.scale120 = 180;
+        for before_the_answer in [true, false] {
+            let (mut visual, request) = active();
+            let now = Instant::now();
+            visual.begin(request, now).unwrap();
+            if before_the_answer {
+                assert_eq!(visual.geometry(other).unwrap(), None);
+            }
+            let receipt = visual.complete(request, now).unwrap().unwrap();
+            assert_eq!(receipt.binding, request.expected);
+            assert_eq!(visual.geometry(other).unwrap(), None);
+            assert_eq!(visual.binding(), Some(request.expected));
+            visual.check().unwrap();
+        }
     }
     #[test]
     fn always_on_geometry_and_checked_generation_do_not_depend_on_pointer_policy() {

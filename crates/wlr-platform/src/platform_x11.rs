@@ -286,18 +286,22 @@ impl State {
     }
 
     fn refresh_input_geometry(&mut self) {
-        if !self.configured || self.closed || self.output_removed || self.input_error.is_some() {
+        // A withdrawn visual takes no input and shows nothing: its size concerns nobody.
+        if self.visual.fenced()
+            || !self.configured
+            || self.closed
+            || self.output_removed
+            || self.input_error.is_some()
+        {
             return;
         }
         let geometry = self.surface_size().and_then(|size| {
             self.visual
                 .geometry(size)
                 .map_err(|error| x11("visual geometry", error))?;
-            if !self.visual.fenced() {
-                self.input
-                    .set_geometry(size)
-                    .map_err(|error| x11("surface input", error))?;
-            }
+            self.input
+                .set_geometry(size)
+                .map_err(|error| x11("surface input", error))?;
             Ok(())
         });
         if let Err(error) = geometry {
