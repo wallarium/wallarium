@@ -16,9 +16,8 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::{CEF_FIRST_PAINT_BUDGET, WebError};
 
-// Wayland output changes and CEF resize notifications reach Chromium asynchronously.
+// A new size of the view and of its Wayland output reaches Chromium asynchronously.
 const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(100);
-const MAX_RESIZE_RETRIES: u8 = 2;
 /// More than any capture of the lowest quality needs.
 pub(super) const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -58,12 +57,6 @@ enum Phase {
 }
 
 #[derive(Debug)]
-struct ResizeRetry {
-    until: Duration,
-    remaining: u8,
-}
-
-#[derive(Debug)]
 pub(super) struct Readiness {
     revision: u64,
     generation: u64,
@@ -76,7 +69,9 @@ pub(super) struct Readiness {
     /// The last capture of this view that has shown a picture, whether anybody still
     /// waited for it: a page too slow for its new sizes is no silent one.
     answered: i32,
-    resize_retry: Option<ResizeRetry>,
+    /// Until when the browser may still show a size from before the last change: after many
+    /// of them it follows late, as slowly as a page may answer.
+    resizing_until: Option<Duration>,
 }
 impl Readiness {
     pub fn new(generation: u64) -> Self {
@@ -90,7 +85,7 @@ impl Readiness {
             phase: Phase::Loading,
             fault: None,
             answered: 0,
-            resize_retry: None,
+            resizing_until: None,
         }
     }
     /// Asks for a capture when the page may be captured now.
@@ -148,17 +143,12 @@ impl Readiness {
         self.reset();
         self.maybe_loaded();
     }
-    pub fn resize(&mut self, generation: u64, now: Duration, output_changed: bool) {
+    pub fn resize(&mut self, generation: u64, now: Duration) {
         if self.phase == Phase::Stopped {
             return;
         }
         self.generation = generation;
-        if output_changed {
-            self.resize_retry = Some(ResizeRetry {
-                until: now + CEF_FIRST_PAINT_BUDGET,
-                remaining: MAX_RESIZE_RETRIES,
-            });
-        }
+        self.resizing_until = Some(now + CEF_FIRST_PAINT_BUDGET);
         self.reset();
         self.maybe_loaded();
     }
@@ -199,18 +189,16 @@ impl Readiness {
         Some(request)
     }
     /// The capture `id` showed another size than the view has: schedules another one
-    /// after a recent change of the output, else the page fails.
+    /// after a recent resize, else the page fails.
     pub fn captured_other_size(&mut self, id: i32, now: Duration) {
         if self.expected(id).is_none() {
             return;
         }
         let at = now + RESIZE_RETRY_DELAY;
-        match &mut self.resize_retry {
-            Some(retry) if retry.remaining > 0 && at <= retry.until => {
-                retry.remaining -= 1;
-                self.phase = Phase::Retry(at);
-            }
-            _ => self.fail("CEF capture extent mismatch"),
+        if self.resizing_until.is_some_and(|until| at <= until) {
+            self.phase = Phase::Retry(at);
+        } else {
+            self.fail("CEF capture extent mismatch");
         }
     }
     /// One allocator for document and activation requests; late IDs cannot alias.
@@ -258,7 +246,7 @@ impl Readiness {
         if matches!(self.phase, Phase::Queued(_, queued) if sequence == queued) {
             self.initial = false;
             self.phase = Phase::Ready;
-            self.resize_retry = None;
+            self.resizing_until = None;
             return true;
         }
         false
@@ -356,7 +344,7 @@ mod tests {
         let mut asked = Vec::new();
         for generation in 2..5 {
             asked.push(state.request(Duration::ZERO, 0).unwrap());
-            state.resize(generation, Duration::ZERO, false);
+            state.resize(generation, Duration::ZERO);
         }
         let last = state.request(Duration::ZERO, 0).unwrap();
         assert_eq!(state.answers(), 0);
@@ -407,7 +395,7 @@ mod tests {
             state.main_loaded();
             state.loading(false);
             let next = state.request(Duration::from_secs(1), 2).unwrap();
-            state.resize(2, Duration::from_secs(2), false);
+            state.resize(2, Duration::from_secs(2));
             assert!(state.expected(next.id).is_none());
             let resized = state.request(Duration::from_secs(2), 2).unwrap();
             assert_eq!(resized.generation, 2);
@@ -415,7 +403,7 @@ mod tests {
             state.stop();
             state.main_loaded();
             state.loading(false);
-            state.resize(3, Duration::from_secs(3), false);
+            state.resize(3, Duration::from_secs(3));
             assert!(state.request(Duration::from_secs(3), 2).is_none());
         }
     }
@@ -433,12 +421,12 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_of_the_old_size_is_repeated_only_after_an_output_change_in_time() {
+    fn a_capture_of_the_old_size_is_repeated_only_after_a_resize_in_time() {
         let mut state = loaded();
-        state.resize(2, Duration::ZERO, true);
+        state.resize(2, Duration::ZERO);
         let mut at = Duration::ZERO;
         let mut old = state.request(at, 0).unwrap();
-        for _ in 0..MAX_RESIZE_RETRIES {
+        while at + RESIZE_RETRY_DELAY <= CEF_FIRST_PAINT_BUDGET {
             state.captured_other_size(old.id, at);
             assert!(state.request(at, 0).is_none(), "the browser needs a moment");
             at += RESIZE_RETRY_DELAY;

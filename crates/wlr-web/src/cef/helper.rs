@@ -630,16 +630,13 @@ impl View {
         self.generation.store(generation, Ordering::Release);
         self.document_ready.store(false, Ordering::Release);
         // Queue the display update before arming captures for the new generation.
-        // Only the view whose size changed the output retries a capture of the old size.
-        let output_changed = self
-            .process
-            .wayland
-            .as_ref()
-            .is_some_and(|stub| stub.set_view(self.id, viewport.physical_size()));
+        if let Some(stub) = &self.process.wayland {
+            stub.set_view(self.id, viewport.physical_size());
+        }
         self.readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
-            .resize(generation, super::readiness::now(), output_changed);
+            .resize(generation, super::readiness::now());
         clear_pending_paints(self);
     }
 
@@ -3001,7 +2998,7 @@ fn build_view(
         .as_ref()
         .is_some_and(|stub| stub.set_view(params.id, params.viewport.physical_size()))
     {
-        readiness.resize(params.generation, super::readiness::now(), true);
+        readiness.resize(params.generation, super::readiness::now());
     }
     Ok(Arc::new(View {
         id: params.id,
@@ -8054,7 +8051,7 @@ mod tests {
         let given_up = given_up(&view, |second| {
             let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
-            ready.resize(second + 2, now, false);
+            ready.resize(second + 2, now);
             ready.request(now, 1).expect("another capture is asked for");
         });
         assert_eq!(given_up, Some((30, Debt::Picture)));
@@ -8093,7 +8090,7 @@ mod tests {
             let drawing = given_up(&view, |second| {
                 let now = Duration::from_secs(second);
                 let mut ready = view.readiness.lock().unwrap();
-                ready.resize(second + 2, now, false);
+                ready.resize(second + 2, now);
                 asked.push_back(ready.request(now, 1).unwrap().id);
                 if asked.len() > behind {
                     ready.answered(asked.pop_front().unwrap());
@@ -8107,7 +8104,7 @@ mod tests {
         let drawing = given_up(&view, |second| {
             let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
-            ready.resize(second + 2, now, false);
+            ready.resize(second + 2, now);
             let id = ready.request(now, 1).unwrap().id;
             ready.answered(id);
             ready.captured(id);
@@ -8131,10 +8128,7 @@ mod tests {
             .unwrap()
             .request(ticket(1, true))
             .unwrap();
-        view.readiness
-            .lock()
-            .unwrap()
-            .resize(2, Duration::ZERO, true);
+        view.readiness.lock().unwrap().resize(2, Duration::ZERO);
         let change = Page::Shown(Owed {
             change: Some(1),
             ..Owed::default()
