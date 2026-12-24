@@ -175,8 +175,8 @@ The five wallpapers: Wallarium on 24 December, the others on the 23rd, on the sa
 
 ## The colours of your wallpaper, in DankMaterialShell
 
-When the wallpaper changes, the shell and your applications are recoloured to match it. The [plugin](https://github.com/wallarium/wallarium-dms) also adds a
-**Live wallpapers** tab to the dash.
+The [DMS plugin](https://github.com/wallarium/wallarium-dms) recolours the shell and your applications to match the current wallpaper. It also adds a
+**Live wallpapers** tab to the dash and an icon for the bar, so you can change the wallpaper without opening Wallarium.
 
 | | |
 |---|---|
