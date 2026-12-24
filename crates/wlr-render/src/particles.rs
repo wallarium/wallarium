@@ -1,22 +1,13 @@
 //! Deterministic native simulation for bounded sprite particle profiles.
 
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
-    f32::consts::TAU,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use wlr_content::{
-    ParticleAlpha, ParticleAlphaComposition, ParticleAlphaOscillation, ParticleAngularMotion,
-    ParticleBlend, ParticleColorChange, ParticleEmitterShape, ParticleSizeChange,
-    ParticleSizeOscillation, ParticleSystem, Scene,
+    ParticleAlpha, ParticleAlphaComposition, ParticleBlend, ParticleEmitterShape, ParticleSystem,
+    Scene,
 };
-use wlr_cpu::{
-    budget::FrameBudget,
-    frame_pool::{self, PoolTiming},
-};
+use wlr_cpu::{budget::FrameBudget, frame_pool::PoolTiming};
 
 use crate::{
     EntryPoint, Gpu, ImageTarget, Pipeline, RenderError,
@@ -27,13 +18,17 @@ use crate::{
 
 #[path = "particle_atlas.rs"]
 mod atlas;
-#[path = "particles/continuous.rs"]
-mod continuous;
+#[path = "particles/birth.rs"]
+mod birth;
+#[path = "particles/cells.rs"]
+mod cells;
 #[path = "particles/event_death.rs"]
 mod event_death;
 #[cfg(test)]
 #[path = "particles/fade_tests.rs"]
 mod fade_tests;
+#[path = "particles/field.rs"]
+mod field;
 #[cfg(test)]
 #[path = "particles/fireworks_tests.rs"]
 mod fireworks_tests;
@@ -43,27 +38,41 @@ mod frame_blend_tests;
 #[cfg(test)]
 #[path = "particles/late_frame_tests.rs"]
 mod late_frame_tests;
+#[path = "particles/law.rs"]
+mod law;
+#[path = "particles/math.rs"]
+mod math;
+#[path = "particles/noise.rs"]
+mod noise;
 #[cfg(test)]
 #[path = "particles/orientation_tests.rs"]
 mod orientation_tests;
+#[cfg(test)]
+#[path = "particles/recorded_tests.rs"]
+mod recorded_tests;
 #[path = "particles/rope.rs"]
 mod rope;
+#[cfg(test)]
+#[path = "particles/rope_tests.rs"]
+mod rope_tests;
 #[path = "particles/scene_clock.rs"]
 mod scene_clock;
+#[path = "particles/schedule.rs"]
+mod schedule;
+#[path = "particles/simulation.rs"]
+mod simulation;
 #[path = "particles/turbulence.rs"]
 mod turbulence;
 #[path = "particles/worldspace.rs"]
 mod worldspace;
+use law::Poses;
+use schedule::Lifespan;
+use simulation::Simulation;
 
 const MAX_PARTICLES: u32 = wlr_content::PARTICLE_MAX_CAPACITY;
-// Retain only small ordinary windows. Larger systems keep the old transient
-// evaluator/storage instead of multiplying retained CPU memory by64 systems.
-const MAX_RETAINED_BIRTHS: usize = 1024;
 const MAX_SYSTEMS: usize = 64;
 const MAX_SIZE_CHANGES: usize = 64;
 const MAX_HALF_SIZE: f64 = 500_000_000_000.;
-/// Small batches prepare locally to avoid dispatching short jobs to the pool.
-const PARALLEL_MIN_PARTICLES: usize = 512;
 /// Simulation work one prepared particle frame may spend across all systems of
 /// a scene (decision `particles/shared-limits-frame-budget`): pool admission/expiry steps, continuous grid steps,
 /// ropetrail samples, pointer force evaluations and event-graph evaluations, one unit each. A live frame
@@ -92,77 +101,58 @@ fn frame_work_error() -> RenderError {
 }
 // A fixed seed makes captures independent of process addresses and frame cadence.
 const SEED: u64 = 0x57e1_9a4b_d13c_6027;
-// Independent stream of the sphere emitter's radial speed draw.
-const EMITTER_SPEED_DOMAIN: u64 = 0x3c6e_f372_fe94_f82b;
-const RANDOM_FRAME_DOMAIN: u64 = 0xa54f_f53a_5f1d_36f1;
-
+/// A particle, or a segment of a ribbon, as the vertex shader reads it.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
 struct Instance {
     // Position and velocity use scene axes when the system is worldspace.
     position_size: [f32; 4],
     color: [f32; 4],
-    rotation: [f32; 4],
-    uv_origin_x: [f32; 4],
-    uv_y: [f32; 4],
-    velocity: [f32; 4],
-    birth_model: [[f32; 4]; 4],
-    // Next frame UV origin (xy) and blend weight (z).
-    uv_next: [f32; 4],
-    // Next frame UV axes, packed as basis_x (xy) and basis_y (zw).
-    uv_next_basis: [f32; 4],
+    /// A segment of a ribbon, which never turns, keeps here where its texture
+    /// begins and ends.
+    rotation: [f32; 3],
+    /// Frame of the atlas and the one after it.
+    frames: [u16; 2],
+    velocity: [f32; 3],
+    /// Weight of the second frame.
+    blend: f32,
 }
 
 impl Instance {
-    fn apply_frame(&mut self, frame: Option<atlas::FrameSample>) -> Option<usize> {
-        let selected = frame.unwrap_or_else(|| atlas::FrameSample::single(atlas::FrameUv::STATIC));
-        let current = selected.current;
-        self.uv_origin_x = [
-            current.origin[0],
-            current.origin[1],
-            current.basis_x[0],
-            current.basis_x[1],
-        ];
-        self.uv_y = [current.basis_y[0], current.basis_y[1], 0., 0.];
-        let next = selected.next;
-        self.uv_next = [next.origin[0], next.origin[1], selected.blend, 0.];
-        frame.map(|_| {
-            self.uv_next_basis = [
-                next.basis_x[0],
-                next.basis_x[1],
-                next.basis_y[0],
-                next.basis_y[1],
-            ];
-            current.page
-        })
+    const EMPTY: Self = Self {
+        position_size: [0.; 4],
+        color: [0.; 4],
+        rotation: [0.; 3],
+        frames: [0; 2],
+        velocity: [0.; 3],
+        blend: 0.,
+    };
+
+    fn new<const N: usize>(poses: &Poses<N>, lane: usize, frame: atlas::FrameSample) -> Self {
+        let [x, y, z] = math::column(&poses.position, lane);
+        let [r, g, b] = math::column(&poses.color, lane);
+        Self {
+            position_size: [x, y, z, poses.size[lane]],
+            color: [r, g, b, poses.alpha[lane]],
+            rotation: math::column(&poses.angle, lane),
+            frames: [frame.current, frame.next],
+            velocity: math::column(&poses.velocity, lane),
+            blend: frame.blend,
+        }
+    }
+
+    fn is_finite(&self) -> bool {
+        self.position_size
+            .iter()
+            .chain(&self.velocity)
+            .all(|value| value.is_finite())
     }
 }
 
+/// What a system draws in one frame.
 #[derive(Debug, Default)]
 struct Snapshot {
     instances: Vec<Instance>,
-    // Parallel only for atlases; preserves birth order, never page-regroups.
-    pages: Vec<usize>,
-    // Ropetrail only: (birth, born, age) of each living instance, in order.
-    sources: Vec<(u64, Duration, Duration)>,
-}
-impl Snapshot {
-    /// Empties every buffer, keeping its capacity for the next frame.
-    fn cleared(mut self) -> Self {
-        self.instances.clear();
-        self.pages.clear();
-        self.sources.clear();
-        self
-    }
-
-    fn push(&mut self, instance: Option<Instance>, frame: Option<atlas::FrameSample>) {
-        if let Some(mut instance) = instance {
-            if let Some(page) = instance.apply_frame(frame) {
-                self.pages.push(page);
-            }
-            self.instances.push(instance);
-        }
-    }
 }
 
 #[repr(C)]
@@ -173,6 +163,7 @@ struct Uniform {
     projection: [f32; 4],
     texture_ratio: [f32; 4],
     atlas_format: [u32; 4],
+    /// Length factor, its limits, and 1 for trails or 2 for ribbons.
     trail: [f32; 4],
     eye_local: [f32; 4],
     refraction: [f32; 4],
@@ -187,2097 +178,235 @@ struct Uniform {
 const UNIFORM_RESERVATION: u64 = 256;
 const _: () = assert!(std::mem::size_of::<Uniform>() <= UNIFORM_RESERVATION as usize);
 
-#[derive(Debug, Clone, Copy)]
-struct NaturalDeath {
-    birth: u64,
-    born: Duration,
-    at: Duration,
-}
-
-/// Lifetime initializer: uniform range, optionally biased by `u^exponent`.
-#[derive(Debug, Clone, Copy)]
-struct Lifetime {
-    range: [f32; 2],
-    exponent: f32,
-}
-impl From<[f32; 2]> for Lifetime {
-    fn from(range: [f32; 2]) -> Self {
-        Self {
-            range,
-            exponent: 1.,
-        }
-    }
-}
-impl Lifetime {
-    /// One draw at the established lifetime RNG position; exponent one keeps the
-    /// exact legacy uniform sampling (including unordered endpoints).
-    fn draw(self, rng: &mut Random) -> f32 {
-        if self.exponent == 1. {
-            rng.range(self.range)
-        } else {
-            biased_size(self.range, self.exponent, rng.unit())
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct EmissionPool {
-    next_tick: u64,
-    admitted: u64,
-    living: BTreeMap<u64, Duration>,
-    deaths: BinaryHeap<Reverse<(Duration, u64)>>,
-    last_time: Option<Duration>,
-    /// Local end of emission (exclusive): the followed parent's death for a
-    /// continuous `eventfollow` child; `None` emits forever.
-    end: Option<Duration>,
-    /// Audio-driven emitter: emissions accumulated up to `last_time`.
-    emitted: f64,
-}
-
-impl EmissionPool {
-    /// Audio-driven emission (decision `particles/sound-emitter-pulse-law`): over `(last, now]` the emitter
-    /// runs at the constant `slope = rate · response` sampled for this frame,
-    /// so the n-th birth happens where the accumulated count crosses n.
-    /// Silence (`slope == 0`) emits nothing; ticks found full are dropped.
-    fn advance_warped(
-        &mut self,
-        now: Duration,
-        slope: f64,
-        capacity: u32,
-        lifetime: Lifetime,
-        seed: u64,
-        work: &mut usize,
-    ) -> Result<(), RenderError> {
-        if self.last_time.is_some_and(|previous| previous > now) {
-            *self = self.restarted();
-        }
-        let result = self.advance_warped_inner(now, slope, capacity, lifetime, seed, work);
-        if result.is_err() {
-            *self = self.restarted();
-        }
-        result
-    }
-
-    fn advance_warped_inner(
-        &mut self,
-        now: Duration,
-        slope: f64,
-        capacity: u32,
-        lifetime: Lifetime,
-        seed: u64,
-        work: &mut usize,
-    ) -> Result<(), RenderError> {
-        let last = self.last_time.unwrap_or(Duration::ZERO);
-        let start = self.emitted;
-        let end = start + slope * (now - last).as_secs_f64();
-        if !end.is_finite() || end >= u64::MAX as f64 {
-            return Err(RenderError::Input(
-                "particle audio emission count exceeds supported range".into(),
-            ));
-        }
-        self.next_tick = self.next_tick.max(1);
-        while self.next_tick as f64 <= end {
-            charge(work, 1)?;
-            let offset = (self.next_tick as f64 - start) / slope;
-            let birth_time = last
-                .checked_add(Duration::try_from_secs_f64(offset.max(0.)).map_err(|_| {
-                    RenderError::Input("particle audio birth timestamp overflow".into())
-                })?)
-                .ok_or_else(|| RenderError::Input("particle audio birth clock overflow".into()))?
-                .min(now);
-            self.expire(birth_time);
-            if self.living.len() < capacity as usize {
-                self.admitted = self.admitted.checked_add(1).ok_or_else(|| {
-                    RenderError::Input("particle admitted sequence overflow".into())
-                })?;
-                let mut rng = random_for_birth(seed, self.admitted);
-                let death = birth_time
-                    .checked_add(Duration::from_secs_f32(lifetime.draw(&mut rng)))
-                    .ok_or_else(|| RenderError::Input("particle expiry overflow".into()))?;
-                self.living.insert(self.admitted, birth_time);
-                self.deaths.push(Reverse((death, self.admitted)));
-            }
-            self.next_tick += 1;
-        }
-        self.expire(now);
-        self.emitted = end;
-        self.last_time = Some(now);
-        Ok(())
-    }
-
-    /// Removes every particle expired at or before `time`.
-    fn expire(&mut self, time: Duration) {
-        while let Some(Reverse((death, id))) = self.deaths.peek().copied() {
-            if death > time {
-                break;
-            }
-            self.deaths.pop();
-            self.living.remove(&id);
-        }
-    }
-}
-
-/// Optional natural-death and birth event outputs of one pool advance.
-#[derive(Default)]
-struct PoolSinks<'a> {
-    deaths: Option<&'a mut Vec<NaturalDeath>>,
-    births: Option<&'a mut Vec<NaturalDeath>>,
-}
-
-impl EmissionPool {
-    fn tick_time(tick: u64, rate: f64) -> Result<Duration, RenderError> {
-        Duration::try_from_secs_f64(tick as f64 / rate)
-            .map_err(|_| RenderError::Input("particle emission timestamp overflow".into()))
-    }
-
-    #[cfg(test)]
-    fn advance(
-        &mut self,
-        now: Duration,
-        rate: f32,
-        capacity: u32,
-        lifetime: impl Into<Lifetime>,
-        seed: u64,
-    ) -> Result<usize, RenderError> {
-        self.advance_events(
-            now,
-            rate,
-            capacity,
-            lifetime.into(),
-            seed,
-            PoolSinks::default(),
-            &mut 0,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one pool clock step with optional event sinks and the frame work counter"
-    )]
-    fn advance_events(
-        &mut self,
-        now: Duration,
-        rate: f32,
-        capacity: u32,
-        lifetime: Lifetime,
-        seed: u64,
-        sinks: PoolSinks<'_>,
-        work: &mut usize,
-    ) -> Result<usize, RenderError> {
-        if self.last_time.is_some_and(|previous| previous > now) {
-            *self = self.restarted();
-        }
-        let rate = f64::from(rate);
-        if now.as_secs_f64() * rate >= u64::MAX as f64 {
-            return Err(RenderError::Input(
-                "particle emission clock exceeds supported tick range".into(),
-            ));
-        }
-        self.next_tick = self.next_tick.max(1);
-        let result = self.advance_inner(now, rate, capacity, lifetime, seed, sinks, work);
-        if result.is_err() {
-            // A failed replay cannot turn into an apparently successful partial scene.
-            *self = self.restarted();
-        }
-        result
-    }
-
-    /// An empty pool with the same emission window.
-    fn restarted(&self) -> Self {
-        Self {
-            end: self.end,
-            ..Self::default()
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one pool clock step with optional event sinks and the frame work counter"
-    )]
-    fn advance_inner(
-        &mut self,
-        now: Duration,
-        rate: f64,
-        capacity: u32,
-        lifetime: Lifetime,
-        seed: u64,
-        sinks: PoolSinks<'_>,
-        work: &mut usize,
-    ) -> Result<usize, RenderError> {
-        let PoolSinks {
-            mut deaths,
-            mut births,
-        } = sinks;
-        let mut events = 0;
-        loop {
-            let birth_time = Self::tick_time(self.next_tick, rate)?;
-            // A bounded emission window (continuous event child) admits no
-            // births at or after its end; expiries continue below.
-            if birth_time > now || self.end.is_some_and(|end| birth_time >= end) {
-                break;
-            }
-            events += 1;
-            charge(work, 1)?;
-            while let Some(Reverse((death, id))) = self.deaths.peek().copied() {
-                if death > birth_time {
-                    break;
-                }
-                self.deaths.pop();
-                let born = self
-                    .living
-                    .remove(&id)
-                    .expect("natural death belongs to a live admission");
-                if let Some(events) = deaths.as_deref_mut() {
-                    events.push(NaturalDeath {
-                        birth: id,
-                        born,
-                        at: death,
-                    });
-                }
-            }
-            if self.living.len() == capacity as usize {
-                let Reverse((death, _)) = *self.deaths.peek().expect("full pool has an expiry");
-                if death > now {
-                    break;
-                }
-                // Full-pool ticks are dropped, never accumulated as an emission burst.
-                // Jump directly to the first tick at/after the earliest expiry.
-                let mut next = (death.as_secs_f64() * rate).ceil() as u64;
-                next = next.max(self.next_tick + 1);
-                while Self::tick_time(next, rate)? < death {
-                    next += 1;
-                }
-                while next > self.next_tick + 1 && Self::tick_time(next - 1, rate)? >= death {
-                    next -= 1;
-                }
-                self.next_tick = next;
-                continue;
-            }
-            self.admitted = self
-                .admitted
-                .checked_add(1)
-                .ok_or_else(|| RenderError::Input("particle admitted sequence overflow".into()))?;
-            let mut rng = random_for_birth(seed, self.admitted);
-            let lifetime = Duration::from_secs_f32(lifetime.draw(&mut rng));
-            let death = birth_time
-                .checked_add(lifetime)
-                .ok_or_else(|| RenderError::Input("particle expiry overflow".into()))?;
-            self.living.insert(self.admitted, birth_time);
-            if let Some(events) = births.as_deref_mut() {
-                events.push(NaturalDeath {
-                    birth: self.admitted,
-                    born: birth_time,
-                    at: birth_time,
-                });
-            }
-            self.deaths.push(Reverse((death, self.admitted)));
-            self.next_tick += 1;
-        }
-        while let Some(Reverse((death, id))) = self.deaths.peek().copied() {
-            if death > now {
-                break;
-            }
-            self.deaths.pop();
-            let born = self
-                .living
-                .remove(&id)
-                .expect("natural death belongs to a live admission");
-            if let Some(events) = deaths.as_deref_mut() {
-                events.push(NaturalDeath {
-                    birth: id,
-                    born,
-                    at: death,
-                });
-            }
-        }
-        self.last_time = Some(now);
-        Ok(events)
-    }
-}
-
 fn random_for_birth(seed: u64, birth: u64) -> Random {
     Random(seed ^ birth.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
-#[derive(Debug)]
-struct SampleMotion {
-    initial: continuous::Initial,
-    velocity: [f64; 3],
-    /// Per-axis `oscillateposition` draws: frequency, amplitude (times mask
-    /// and speed) and phase.
-    oscillation: [[f32; 3]; 3],
-    lifetime: f32,
-}
-
-#[derive(Debug)]
-struct LocalSample {
-    instance: Instance,
-    motion: SampleMotion,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct NoiseBirthClockOverflow;
-
-impl NoiseBirthClockOverflow {
-    fn into_render(self) -> RenderError {
-        RenderError::Input("particle birth noise source clock overflow".into())
+/// Refuses a system outside the bounds that the laws of motion rely on.
+fn validate(system: &ParticleSystem) -> Result<(), RenderError> {
+    if system.size_changes.len() > MAX_SIZE_CHANGES {
+        return Err(RenderError::Input(
+            "particle sizechange count exceeds 64".into(),
+        ));
     }
-}
-
-#[derive(Debug)]
-struct SnapshotParticle {
-    birth: u64,
-    born: Duration,
-    age: Duration,
-    frame: Option<atlas::FrameSample>,
-}
-
-#[derive(Debug)]
-struct PendingSample {
-    instance: Instance,
-    request: continuous::Request,
-    clock: Result<continuous::Clock, continuous::ClockError>,
-    frame: Option<atlas::FrameSample>,
-    known_basis: Option<worldspace::Matrix>,
-    lifetime: f32,
-}
-
-type PreparedSample = Result<Option<PendingSample>, (u64, NoiseBirthClockOverflow)>;
-
-impl PendingSample {
-    fn admitted(sample: &PreparedSample) -> &Self {
-        let Ok(Some(entry)) = sample else {
-            unreachable!("ordered admission retains only admitted samples");
-        };
-        entry
-    }
-
-    fn admitted_mut(sample: &mut PreparedSample) -> &mut Self {
-        let Ok(Some(entry)) = sample else {
-            unreachable!("ordered admission retains only admitted samples");
-        };
-        entry
-    }
-}
-
-#[derive(Debug)]
-struct Simulation {
-    birth_cache: Vec<Option<(u64, birth_cache::Birth)>>,
-    allow_birth_cache: bool,
-    #[cfg(test)]
-    birth_work: birth_cache::Work,
-    #[cfg(test)]
-    reference_births: bool,
-    worldspace: Option<worldspace::State>,
-    angular_motion: Option<ParticleAngularMotion>,
-    trail: Option<wlr_content::ParticleTrail>,
-    rope: Option<wlr_content::ParticleRope>,
-    perspective: bool,
-    rotation_min: [f32; 3],
-    rotation_max: [f32; 3],
-    max_count: u32,
-    rate: f32,
-    emission_burst: Option<u32>,
-    /// Audio-driven rate (decision `particles/sound-emitter-pulse-law`) and the response of the frame being
-    /// prepared (set by [`ParticleRenderer::set_audio_spectrum`]).
-    audio: Option<wlr_content::ParticleAudioResponse>,
-    audio_response: f32,
-    burst_finished: bool,
-    track_deaths: bool,
-    track_births: bool,
-    event_clock: Option<Duration>,
-    pending_deaths: Vec<NaturalDeath>,
-    pending_births: Vec<NaturalDeath>,
-    /// Speed of this system's clock against the scene clock.
-    playback_rate: f64,
-    start_time: f32,
-    sequence_multiplier: f32,
-    random_frame: bool,
-    frame_blend: bool,
-    speed: f32,
-    size_multiplier: f32,
-    color_multiplier: [f32; 3],
-    emitter_origin: [f32; 3],
-    emitter_shape: ParticleEmitterShape,
-    emitter_speed: [f32; 2],
-    sequence: Option<wlr_content::ParticleSequence>,
-    alpha: Option<ParticleAlpha>,
-    alpha_oscillation: Option<ParticleAlphaOscillation>,
-    alpha_change: Option<wlr_content::ParticleAlphaChange>,
-    alpha_composition: ParticleAlphaComposition,
-    size_oscillation: Option<ParticleSizeOscillation>,
-    color_change: Option<ParticleColorChange>,
-    turbulent_velocity: Option<turbulence::Field>,
-    /// Shared continuous solver, including pointer attraction when authored.
-    turbulence: Option<continuous::Field>,
-    source_origin: Duration,
-    continuous_time: Option<Duration>,
-    alpha_multiplier: f32,
-    directions: [f32; 3],
-    sign: [f32; 3],
-    lifetime: [f32; 2],
-    lifetime_exponent: f32,
-    size: [f32; 2],
-    size_exponent: f32,
-    size_changes: Vec<ParticleSizeChange>,
-    velocity_min: [f32; 3],
-    velocity_max: [f32; 3],
-    color_min: [f32; 3],
-    color_max: [f32; 3],
-    gravity: [f32; 3],
-    linear_drag: f32,
-    frequency: [f32; 2],
-    phase: [f32; 2],
-    amplitude: [f32; 2],
-    mask: [f32; 3],
-    fade_in: f32,
-    fade_out: f32,
-    seed: u64,
-    pool: Option<EmissionPool>,
-    /// Buffers of the last consumed snapshot, refilled by the next one so a
-    /// steady frame does not allocate (see [`Simulation::recycle`]).
-    spare: Snapshot,
-    /// Second buffer set for rope rebuilds: input particles vs output segments.
-    rope_spare: Snapshot,
-    snapshot_inputs: Vec<SnapshotParticle>,
-    prepared_samples: Vec<PreparedSample>,
-    continuous_batch: continuous::Batch,
-    #[cfg(test)]
-    unbatched_continuous: bool,
-}
-
-impl Simulation {
-    /// One draw picks a point between both colours for all channels: a range of
-    /// greys stays grey (decision `particles/colorrandom-one-draw`).
-    fn birth_color(&self, axis: usize, tint: f32) -> f32 {
-        let (min, max) = (self.color_min[axis], self.color_max[axis]);
-        (min + (max - min) * tint) * self.color_multiplier[axis]
-    }
-
-    const SNAPSHOT_SLOT_BYTES: u64 = (std::mem::size_of::<SnapshotParticle>()
-        + std::mem::size_of::<PreparedSample>()) as u64
-        + continuous::Batch::SLOT_BYTES;
-
-    fn rate_birth_window(&self) -> u64 {
-        (self.rate * self.lifetime[0].max(self.lifetime[1])).ceil() as u64
-    }
-
-    fn max_snapshot_batch(&self, event_child: bool) -> usize {
-        if self.turbulence.is_none() {
-            0
-        } else if let Some(count) = self.emission_burst {
-            count.min(self.max_count) as usize
-        } else if self.rate == 0. {
-            0
-        } else if self.pool.is_some() || event_child {
-            // Continuous event children use a pool once their slot is admitted.
-            self.max_count as usize
-        } else {
-            // The analytic loop visits the full window. Pool selection uses the
-            // f64 product, and the valid integer cap is exactly representable in
-            // f32, so rounding the product for the loop cannot exceed that cap.
-            self.rate_birth_window() as usize
-        }
-    }
-
-    /// Retained buffers. The scene also charges temporary broadcast records.
-    fn snapshot_reservation(max_batch: usize) -> Option<u64> {
-        (max_batch as u64)
-            .checked_mul(Self::SNAPSHOT_SLOT_BYTES)?
-            .checked_add(
-                continuous::Batch::prefix_capacity(max_batch) as u64
-                    * std::mem::size_of::<usize>() as u64,
-            )
-    }
-
-    #[cfg(test)]
-    fn new(system: &ParticleSystem, seed: u64) -> Result<Self, RenderError> {
-        Self::new_for_slot(system, seed, false)
-    }
-
-    fn new_for_slot(
-        system: &ParticleSystem,
-        seed: u64,
-        event_child: bool,
-    ) -> Result<Self, RenderError> {
-        let mut simulation = Self::validated(system, seed)?;
-        let max_batch = simulation.max_snapshot_batch(event_child);
-        simulation.snapshot_inputs = Vec::with_capacity(max_batch);
-        simulation.prepared_samples = Vec::with_capacity(max_batch);
-        simulation.continuous_batch = continuous::Batch::with_capacity(max_batch);
-        Ok(simulation)
-    }
-
-    // Scene reservation validates the same configuration before allocating scratch buffers.
-    fn validated(system: &ParticleSystem, seed: u64) -> Result<Self, RenderError> {
-        if system.size_changes.len() > MAX_SIZE_CHANGES {
-            return Err(RenderError::Input(
-                "particle sizechange count exceeds 64".into(),
-            ));
-        }
-        let result = Self {
-            birth_cache: Vec::new(),
-            allow_birth_cache: true,
-            #[cfg(test)]
-            birth_work: birth_cache::Work::default(),
-            #[cfg(test)]
-            reference_births: false,
-            worldspace: system
-                .placement
-                .worldspace
-                .then(|| worldspace::State::new(system.placement.model))
-                .transpose()?,
-            angular_motion: system.angular_motion,
-            trail: system.trail,
-            rope: system.rope,
-            perspective: system.perspective,
-            rotation_min: system.rotation_min,
-            rotation_max: system.rotation_max,
-            max_count: system.max_count,
-            rate: system.rate,
-            emission_burst: system.emission_burst,
-            burst_finished: false,
-            track_deaths: system
-                .event_children
-                .iter()
-                .any(|child| child.trigger == wlr_content::ParticleEventTrigger::Death),
-            track_births: system
-                .event_children
-                .iter()
-                .any(|child| child.trigger != wlr_content::ParticleEventTrigger::Death),
-            event_clock: None,
-            pending_deaths: Vec::new(),
-            pending_births: Vec::new(),
-            playback_rate: f64::from(system.playback_rate),
-            start_time: system.start_time,
-            sequence_multiplier: system.sequence_multiplier,
-            random_frame: system.random_frame,
-            frame_blend: system.frame_blend,
-            speed: system.speed,
-            size_multiplier: system.size_multiplier,
-            color_multiplier: system.color_multiplier,
-            emitter_origin: system.emitter_origin,
-            emitter_shape: system.emitter_shape,
-            emitter_speed: system.emitter_speed,
-            sequence: system.sequence,
-            alpha: system.alpha,
-            alpha_oscillation: system.alpha_oscillation,
-            alpha_change: system.alpha_change,
-            alpha_composition: system.alpha_composition,
-            size_oscillation: system.size_oscillation,
-            color_change: system.color_change,
-            turbulent_velocity: system.turbulent_velocity.map(turbulence::Field::new),
-            turbulence: continuous::Field::for_system(system, seed)?,
-            source_origin: Duration::ZERO,
-            continuous_time: None,
-            alpha_multiplier: system.alpha_multiplier,
-            directions: system.directions,
-            sign: system.sign,
-            lifetime: system.lifetime,
-            lifetime_exponent: system.lifetime_exponent,
-            size: system.size,
-            size_exponent: system.size_exponent,
-            // Simulation owns this bounded list independently of the loaded Scene.
-            // This setup copy never runs in snapshot/particle hot paths.
-            size_changes: system.size_changes.clone(),
-            velocity_min: system.velocity_min,
-            velocity_max: system.velocity_max,
-            color_min: system.color_min,
-            color_max: system.color_max,
-            gravity: system.gravity,
-            linear_drag: system.linear_drag,
-            frequency: system.oscillation_frequency,
-            phase: system.oscillation_phase,
-            amplitude: system.oscillation_scale,
-            mask: system.oscillation_mask,
-            fade_in: system.fade_in,
-            fade_out: system.fade_out,
-            seed,
-            audio: system.audio_emission,
-            audio_response: 0.,
-            pool: (((!system.event_children.is_empty()
-                || system.placement.worldspace
-                || system.audio_emission.is_some())
-                && system.emission_burst.is_none())
-                || (system.rate as f64 * system.lifetime[0].max(system.lifetime[1]) as f64).ceil()
-                    > f64::from(system.max_count))
-            .then(EmissionPool::default),
-            spare: Snapshot::default(),
-            rope_spare: Snapshot::default(),
-            snapshot_inputs: Vec::new(),
-            prepared_samples: Vec::new(),
-            continuous_batch: continuous::Batch::default(),
-            #[cfg(test)]
-            unbatched_continuous: false,
-        };
-        result.validate(&system.control_points)?;
-        Ok(result)
-    }
-
-    fn validate(&self, control: &wlr_content::ParticleControlPoints) -> Result<(), RenderError> {
-        let wlr_content::ParticleControlPoints {
-            attractions,
-            vortices,
-            ..
-        } = control;
-        let values = [
-            self.rate,
-            self.start_time,
-            self.speed,
-            self.size_multiplier,
-            self.size_exponent,
-            self.lifetime_exponent,
-            self.alpha_multiplier,
-            self.fade_in,
-            self.fade_out,
-            self.linear_drag,
-        ];
-        let vectors: &[&[f32]] = &[
-            &self.rotation_min,
-            &self.rotation_max,
-            &self.color_multiplier,
-            &self.emitter_origin,
-            &self.directions,
-            &self.sign,
-            &self.lifetime,
-            &self.size,
-            &self.emitter_speed,
-            &self.sequence.map_or([0.; 3], |sequence| sequence.start),
-            &self.sequence.map_or([0.; 3], |sequence| sequence.end),
-            &self.velocity_min,
-            &self.velocity_max,
-            &self.color_min,
-            &self.color_max,
-            &self.gravity,
-            &self.frequency,
-            &self.phase,
-            &self.amplitude,
-            &self.mask,
-        ];
-        if values
-            .iter()
-            .chain(vectors.iter().flat_map(|v| v.iter()))
-            .any(|v| !v.is_finite() || v.abs() > 1_000_000.0)
-            || self
-                .turbulent_velocity
-                .as_ref()
-                .is_some_and(|field| !field.settings.is_valid())
-            || self.trail.is_some_and(|trail| !trail.is_valid())
-            || self.rope.is_some_and(|shape| {
-                !rope::rope_is_valid(shape, self.max_count) || self.trail.is_some()
-            })
-            || self.color_change.is_some_and(|change| !change.is_valid())
-            || (self.alpha_change.is_some()
-                != matches!(
-                    self.alpha_composition,
-                    ParticleAlphaComposition::ChangeThenOscillation
-                        | ParticleAlphaComposition::OscillationThenChange
-                ))
-            || self.alpha_change.is_some_and(|change| {
-                !change.is_valid() || self.fade_in != 0. || self.fade_out != 1.
-            })
-            || self
-                .alpha_oscillation
-                .is_some_and(|envelope| !envelope.is_valid())
-            || (matches!(
-                self.alpha_composition,
-                ParticleAlphaComposition::OscillationThenFade
-                    | ParticleAlphaComposition::OscillationThenChange
-            ) && self.alpha_oscillation.is_none())
-            || self.size_oscillation.is_some_and(|envelope| {
-                let max = f64::from(self.size[0].max(self.size[1]))
-                    * f64::from(self.size_multiplier)
-                    * 0.5
-                    * f64::from(envelope.scale[1]);
-                !envelope.is_valid()
-                    || !self.size_changes.is_empty()
-                    || !max.is_finite()
-                    || max > MAX_HALF_SIZE
-            })
-            || self.angular_motion.is_some_and(|motion| {
-                motion
-                    .velocity_min
-                    .iter()
-                    .chain(&motion.velocity_max)
-                    .chain(&motion.acceleration)
-                    .any(|value| !value.is_finite() || value.abs() > 1_000_000.)
-                    || !motion.drag.is_finite()
-                    || motion.drag.abs() > 1_000_000.
-            })
-            || self.audio.is_some_and(|audio| {
-                !audio.is_valid()
-                    || self.emission_burst.is_some()
-                    || self.track_deaths
-                    || self.track_births
-            })
-            || self.emission_burst.is_some_and(|count| {
-                count == 0 || count > MAX_PARTICLES || self.rate != 0. || self.start_time != 0.
-            })
-            || !(1..=MAX_PARTICLES).contains(&self.max_count)
-            || !(0.0..=wlr_content::PARTICLE_MAX_RATE).contains(&self.rate)
-            || !self.sequence_multiplier.is_finite()
-            || !(0.0..=1024.0).contains(&self.sequence_multiplier)
-            || !(0. ..=wlr_content::PARTICLE_MAX_PREWARM * wlr_content::PARTICLE_MAX_PLAYBACK_RATE)
-                .contains(&self.start_time)
-            || !(0. ..=f64::from(wlr_content::PARTICLE_MAX_PLAYBACK_RATE))
-                .contains(&self.playback_rate)
-            || self.lifetime.iter().any(|v| *v <= 0.0 || *v > 3600.0)
-            || match self.emitter_shape {
-                ParticleEmitterShape::Sphere { distance } => distance
-                    .iter()
-                    .any(|value| !value.is_finite() || !(0. ..=1_000_000.).contains(value)),
-                ParticleEmitterShape::Box {
-                    distance_min,
-                    distance_max,
-                } => {
-                    distance_min
-                        .iter()
-                        .chain(&distance_max)
-                        .any(|value| !value.is_finite() || !(0. ..=1_000_000.).contains(value))
-                        || self.sign != [0.; 3]
-                }
-            }
-            || self.alpha.is_some_and(|alpha| {
-                !(0. ..=1.).contains(&alpha.min)
-                    || !(0. ..=1.).contains(&alpha.max)
-                    || !alpha.exponent.is_finite()
-                    || !(0. ..=1_000_000.).contains(&alpha.exponent)
-                    || alpha.exponent == 0.
-            })
-            || self.alpha_multiplier < 0.
-            || self
-                .sequence
-                .is_some_and(|sequence| !(2..=1024).contains(&sequence.count))
-            || self.lifetime_exponent <= 0.
-            || (self.lifetime_exponent != 1. && self.lifetime[0] > self.lifetime[1])
-            || (self.emitter_speed != [0.; 2]
-                && !matches!(self.emitter_shape, ParticleEmitterShape::Sphere { .. }))
-            || self.size.iter().any(|v| *v <= 0.0)
-            || self.size_multiplier <= 0.0
-            || self.size_exponent <= 0.
-            || (self.size_exponent != 1. && self.size[0] > self.size[1])
-            || self.size_changes.iter().any(|change| {
-                let max_birth_size = f64::from(self.size[0].max(self.size[1]))
-                    * f64::from(self.size_multiplier)
-                    * 0.5;
-                !(0. ..=1.).contains(&change.start_time)
-                    || !(change.start_time..=1.).contains(&change.end_time)
-                    || [change.start_value, change.end_value]
-                        .into_iter()
-                        .any(|value| {
-                            !(0. ..=1_000_000.).contains(&value)
-                                || !(max_birth_size * f64::from(value)).is_finite()
-                                || max_birth_size * f64::from(value) > MAX_HALF_SIZE
-                        })
-            })
-            || !(0.0..=1.0).contains(&self.fade_in)
-            // A fade-out start before the fade-in end is valid: the fade-in
-            // branch wins up to its end, as in upstream `alphafade`
-            // (3047405322 Rain_Splash: in 0.5, out 0.01; decision `particles/eventspawn-continuous-child`).
-            || !(0.0..=1.0).contains(&self.fade_out)
-            || self.sign.iter().any(|v| ![-1.0, 0.0, 1.0].contains(v))
-        {
-            return Err(RenderError::Input(
-                "invalid bounded particle parameters".into(),
-            ));
-        }
-        let max_life = self.lifetime[0].max(self.lifetime[1]);
-        let operator_acceleration_bound: f64 = attractions
-            .iter()
-            .map(|attraction| f64::from(attraction.scale.abs()))
-            .chain(
-                vortices
-                    .iter()
-                    .map(|vortex| f64::from(vortex.speed[0].abs().max(vortex.speed[1].abs()))),
-            )
-            .sum();
-        if !drag_fits_f32(
-            self.linear_drag,
-            self.speed,
-            max_life,
-            self.velocity_min.map(|v| {
-                v - self
-                    .turbulent_velocity
-                    .as_ref()
-                    .map_or(0., |field| field.settings.speed[1])
-                    - self.emitter_speed[0].abs().max(self.emitter_speed[1].abs())
-            }),
-            self.velocity_max.map(|v| {
-                v + self
-                    .turbulent_velocity
-                    .as_ref()
-                    .map_or(0., |field| field.settings.speed[1])
-                    + self.emitter_speed[0].abs().max(self.emitter_speed[1].abs())
-            }),
-            self.gravity
-                .map(|axis| f64::from(axis.abs()) + operator_acceleration_bound),
-            !attractions.is_empty() || !vortices.is_empty(),
-        ) || self.angular_motion.is_some_and(|motion| {
-            !drag_fits_f32(
-                motion.drag,
-                self.speed,
-                max_life,
-                motion.velocity_min,
-                motion.velocity_max,
-                motion.acceleration.map(|axis| f64::from(axis.abs())),
-                false,
-            )
-        }) {
-            return Err(RenderError::Input(
-                "particle drag exceeds finite lifetime motion envelope".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn snapshot(&mut self, time: Duration) -> Result<Vec<Instance>, RenderError> {
-        self.snapshot_with_atlas(time, None)
-            .map(|snapshot| snapshot.instances)
-    }
-
-    #[cfg(test)]
-    fn snapshot_with_atlas(
-        &mut self,
-        time: Duration,
-        atlas: Option<&atlas::Playback>,
-    ) -> Result<Snapshot, RenderError> {
-        let mut work = 0;
-        let result = self.snapshot_with_atlas_budget(time, atlas, &mut work);
-        if result.is_err() {
-            self.reset_temporal();
-        }
-        result
-    }
-
-    fn snapshot_with_atlas_budget(
-        &mut self,
-        time: Duration,
-        atlas: Option<&atlas::Playback>,
-        work: &mut usize,
-    ) -> Result<Snapshot, RenderError> {
-        self.snapshot_reusing(time, atlas, work, None)
-    }
-
-    /// The system's own clock at a scene time: birth, life, motion and
-    /// operators run on it (decision `particles/instance-rate-is-playback`).
-    fn clock(&self, scene: Duration) -> Duration {
-        scene.mul_f64(self.playback_rate)
-    }
-
-    fn has_continuous_motion(&self) -> bool {
-        self.turbulence
+    let wlr_content::ParticleControlPoints {
+        attractions,
+        vortices,
+        ..
+    } = &system.control_points;
+    let has_children = !system.event_children.is_empty();
+    let values = [
+        system.rate,
+        system.start_time,
+        system.speed,
+        system.size_multiplier,
+        system.size_exponent,
+        system.lifetime_exponent,
+        system.alpha_multiplier,
+        system.fade_in,
+        system.fade_out,
+        system.linear_drag,
+    ];
+    let vectors: &[&[f32]] = &[
+        &system.rotation_min,
+        &system.rotation_max,
+        &system.color_multiplier,
+        &system.emitter_origin,
+        &system.directions,
+        &system.sign,
+        &system.lifetime,
+        &system.size,
+        &system.emitter_speed,
+        &system.sequence.map_or([0.; 3], |sequence| sequence.start),
+        &system.sequence.map_or([0.; 3], |sequence| sequence.end),
+        &system.velocity_min,
+        &system.velocity_max,
+        &system.color_min,
+        &system.color_max,
+        &system.gravity,
+        &system.oscillation_frequency,
+        &system.oscillation_phase,
+        &system.oscillation_scale,
+        &system.oscillation_mask,
+    ];
+    if values
+        .iter()
+        .chain(vectors.iter().flat_map(|v| v.iter()))
+        .any(|v| !v.is_finite() || v.abs() > 1_000_000.0)
+        || system
+            .turbulent_velocity
             .as_ref()
-            .is_some_and(continuous::Field::is_active)
-    }
-
-    #[cfg(test)]
-    fn set_continuous_parallelism(&mut self, parallelism: continuous::Parallelism) {
-        self.turbulence
-            .as_mut()
-            .unwrap()
-            .set_parallelism(parallelism);
-    }
-
-    fn ordinary_births(&self) -> bool {
-        self.allow_birth_cache
-            && (self.rate * self.lifetime[0].max(self.lifetime[1])).ceil() as usize
-                <= MAX_RETAINED_BIRTHS
-            && self.pool.is_none()
-            && self.emission_burst.is_none()
-            && !self.track_deaths
-            && !self.track_births
-            && self.worldspace.is_none()
-            && !self.has_continuous_motion()
-            && self.trail.is_none()
-            && self.turbulent_velocity.is_none()
-            && self.emitter_speed == [0.; 2]
-            && self.rope.is_none()
-            && self.sequence.is_none()
-    }
-
-    fn lifetime_law(&self) -> Lifetime {
-        Lifetime {
-            range: self.lifetime,
-            exponent: self.lifetime_exponent,
-        }
-    }
-
-    fn snapshot_reusing(
-        &mut self,
-        time: Duration,
-        atlas: Option<&atlas::Playback>,
-        work: &mut usize,
-        reuse: Option<Vec<Instance>>,
-    ) -> Result<Snapshot, RenderError> {
-        let snapshot = self.snapshot_particles(time, atlas, work, reuse)?;
-        match self.rope {
-            None => Ok(snapshot),
-            Some(rope) => self.rope_snapshot(rope, snapshot, work),
-        }
-    }
-
-    /// Storage for a new snapshot: `reuse` instances if given, otherwise the
-    /// spare buffers returned by [`Simulation::recycle`]; always empty.
-    fn fresh_snapshot(&mut self, reuse: Option<Vec<Instance>>) -> Snapshot {
-        let mut result = std::mem::take(&mut self.spare).cleared();
-        if let Some(mut instances) = reuse {
-            instances.clear();
-            result.instances = instances;
-        }
-        result
-    }
-
-    /// Returns a consumed snapshot's buffers for the next frame. An empty,
-    /// never-filled snapshot (an inactive event node) keeps the current spare.
-    fn recycle(&mut self, snapshot: Snapshot) {
-        if snapshot.instances.capacity() >= self.spare.instances.capacity() {
-            self.spare = snapshot;
-        }
-    }
-
-    fn record_source(
-        &self,
-        result: &mut Snapshot,
-        instance: &Option<Instance>,
-        birth: u64,
-        born: Duration,
-        age: Duration,
-    ) {
-        if matches!(self.rope, Some(wlr_content::ParticleRope::Trail { .. })) && instance.is_some()
-        {
-            result.sources.push((birth, born, age));
-        }
-    }
-
-    fn snapshot_sampled<T>(
-        &mut self,
-        mut particles: impl Iterator<Item = T>,
-        mut prepare: impl FnMut(&mut Self, T) -> Result<SnapshotParticle, RenderError>,
-        result: &mut Snapshot,
-        work: &mut usize,
-    ) -> Result<(), RenderError> {
-        let batched = self.has_continuous_motion();
-        #[cfg(test)]
-        let batched = batched && !self.unbatched_continuous;
-        if !batched {
-            for particle in particles {
-                let SnapshotParticle {
-                    birth,
-                    born,
-                    age,
-                    frame,
-                } = prepare(self, particle)?;
-                let instance = self.sample_state(birth, born, age, true, work)?;
-                self.record_source(result, &instance, birth, born, age);
-                result.push(instance, frame);
-            }
-            return Ok(());
-        }
-
-        let deaths_before = self.pending_deaths.len();
-        let mut inputs = std::mem::take(&mut self.snapshot_inputs);
-        let mut prepared = std::mem::take(&mut self.prepared_samples);
-        let collected: Result<(), RenderError> = particles.try_for_each(|particle| {
-            inputs.push(prepare(self, particle)?);
-            Ok(())
-        });
-
-        let prepare_sample = |input: &SnapshotParticle| self.prepare_continuous_sample(input);
-        if inputs.len() >= PARALLEL_MIN_PARTICLES
-            && let Some(field) = &self.turbulence
-            && let Some(pool) = field.parallel_pool()
-        {
-            prepared.resize_with(inputs.len(), || Ok(None));
-            let mut output = prepared.as_mut_slice();
-            let ranges =
-                frame_pool::chunk_ranges(inputs.len(), pool.current_num_threads(), |end| end);
-            let chunks = ranges.map(|range| {
-                let slots = frame_pool::take_chunk(&mut output, range.len());
-                (&inputs[range], slots)
-            });
-            let timing = frame_pool::broadcast_chunks(
-                pool,
-                chunks,
-                field.pool_timing.is_some(),
-                |(inputs, slots)| {
-                    for (input, slot) in inputs.iter().zip(slots) {
-                        *slot = prepare_sample(input);
-                    }
-                },
-            );
-            if let Some(total) = self
-                .turbulence
-                .as_mut()
-                .and_then(|field| field.pool_timing.as_mut())
-            {
-                total.add(timing);
-            }
-        } else {
-            prepared.extend(inputs.iter().map(prepare_sample));
-        }
-        inputs.clear();
-        self.snapshot_inputs = inputs;
-
-        // Callers reset temporal state on failure, so admissions past an earlier
-        // integration error are never observed. Compact the array in place only
-        // when preparation skips particles.
-        let mut admitted = Ok(());
-        prepared.retain_mut(|sample| {
-            if admitted.is_err() {
-                return false;
-            }
-            let entry = match sample {
-                Ok(Some(entry)) => entry,
-                Ok(None) => return false,
-                Err((birth, error)) => {
-                    admitted = Err((*birth, error.into_render()));
-                    return false;
-                }
-            };
-            // Snapshot birth IDs are strictly increasing. Each admission
-            // inserts only its own ID, leaving later frozen bases intact.
-            if entry.known_basis.is_none()
-                && let Some(state) = &mut self.worldspace
-            {
-                let continuous::Query { birth, born, .. } = entry.request.query;
-                match state.basis(birth, born, entry.lifetime, self.max_count) {
-                    Ok(basis) => entry.request.apply_basis(basis),
-                    Err(error) => {
-                        admitted = Err((birth, error));
-                        return false;
-                    }
-                }
-            }
-            true
-        });
-        let committed = self.finish_snapshot_batch(&mut prepared, result, work);
-        prepared.clear();
-        self.prepared_samples = prepared;
-        // The admitted prefix precedes either preparation error in particle order.
-        if let Err((birth, error)) = committed.and(admitted) {
-            let keep =
-                self.pending_deaths[deaths_before..].partition_point(|death| death.birth <= birth);
-            self.pending_deaths.truncate(deaths_before + keep);
-            return Err(error);
-        }
-        collected
-    }
-
-    fn prepare_continuous_sample(&self, input: &SnapshotParticle) -> PreparedSample {
-        let SnapshotParticle {
-            birth,
-            born,
-            age,
-            frame,
-        } = *input;
-        let Some(LocalSample {
-            mut instance,
-            motion,
-        }) = self
-            .prepare_motion(birth, born, age, true)
-            .map_err(|error| (birth, error))?
-        else {
-            return Ok(None);
-        };
-        let known_basis = self.worldspace.as_ref().and_then(|state| {
-            instance.birth_model = worldspace::IDENTITY;
-            state.stored_basis(birth, born)
-        });
-        let request = self.continuous_request(birth, born, age, &motion, known_basis);
-        Ok(Some(PendingSample {
-            instance,
-            clock: continuous::Clock::new(request.query),
-            request,
-            frame,
-            known_basis,
-            lifetime: motion.lifetime,
-        }))
-    }
-
-    fn finish_snapshot_batch(
-        &mut self,
-        pending: &mut [PreparedSample],
-        result: &mut Snapshot,
-        work: &mut usize,
-    ) -> Result<(), (u64, RenderError)> {
-        let worldspace = self.worldspace.is_some();
-        let trail = self.trail.is_some();
-        let track_sources = matches!(self.rope, Some(wlr_content::ParticleRope::Trail { .. }));
-        let finish = |entry: &mut PendingSample, motion| {
-            Self::finish_state(
-                &mut entry.instance,
-                [0.; 3],
-                worldspace,
-                trail,
-                Some((&entry.request, motion)),
-            )?;
-            Ok(entry.instance.apply_frame(entry.frame))
-        };
-        let mut push = |entry: &PendingSample, page| {
-            if track_sources {
-                let continuous::Query {
-                    birth, born, age, ..
-                } = entry.request.query;
-                result.sources.push((birth, born, age));
-            }
-            if let Some(page) = page {
-                result.pages.push(page);
-            }
-            result.instances.push(entry.instance);
-        };
-        let field = self
-            .turbulence
-            .as_mut()
-            .expect("batch requires an active field");
-        let batch = &mut self.continuous_batch;
-        field.integrate_batch(pending, self.max_count, *work, batch, finish);
-        let prefix = field.commit_batch(pending, self.max_count, work, batch, &mut push)?;
-        for entry in pending[prefix..]
-            .iter_mut()
-            .map(PendingSample::admitted_mut)
-        {
-            let birth = entry.request.query.birth;
-            let at_birth = |error| (birth, error);
-            let motion = field
-                .sample_prepared(&entry.request, entry.clock, self.max_count, work)
-                .map_err(at_birth)?;
-            let page = finish(entry, motion).map_err(at_birth)?;
-            push(entry, page);
-        }
-        Ok(())
-    }
-
-    fn snapshot_particles(
-        &mut self,
-        time: Duration,
-        atlas: Option<&atlas::Playback>,
-        work: &mut usize,
-        reuse: Option<Vec<Instance>>,
-    ) -> Result<Snapshot, RenderError> {
-        if let Some(state) = &mut self.worldspace {
-            let now = if self.emission_burst.is_some() {
-                time
-            } else {
-                time.checked_add(Duration::from_secs_f32(self.start_time))
-                    .ok_or_else(|| RenderError::Input("worldspace prewarm clock overflow".into()))?
-            };
-            state.begin(now);
-        }
-        if let Some(field) = self.turbulence.as_mut().filter(|field| field.is_active()) {
-            if self.continuous_time.is_some_and(|last| time < last) {
-                field.reset();
-            }
-            field.begin_frame();
-            self.continuous_time = Some(time);
-        }
-        if let Some(count) = self.emission_burst {
-            let now = time; // Finite event children explicitly forbid prewarm.
-            if self.event_clock.is_some_and(|previous| previous > now) {
-                self.event_clock = None;
-                self.pending_deaths.clear();
-            }
-            let mut result = self.fresh_snapshot(reuse);
-            let mut naturally_finished = true;
-            self.snapshot_sampled(
-                1..=u64::from(count.min(self.max_count)),
-                |simulation, birth| {
-                    let mut rng = random_for_birth(simulation.seed, birth);
-                    let death = Duration::from_secs_f32(simulation.lifetime_law().draw(&mut rng));
-                    naturally_finished &= death <= now;
-                    if simulation.track_deaths
-                        && death <= now
-                        && simulation
-                            .event_clock
-                            .is_none_or(|previous| previous < death)
-                    {
-                        simulation.pending_deaths.push(NaturalDeath {
-                            birth,
-                            born: Duration::ZERO,
-                            at: death,
-                        });
-                    }
-                    Ok(SnapshotParticle {
-                        birth,
-                        born: Duration::ZERO,
-                        age: now,
-                        frame: atlas.map(|atlas| simulation.atlas_frame(atlas, birth, now)),
-                    })
-                },
-                &mut result,
-                work,
-            )?;
-            self.event_clock = Some(now);
-            // Rendering rounds age to f32; lifecycle retains exact Duration expiry.
-            self.burst_finished = naturally_finished;
-            return Ok(result);
-        }
-        if self.rate == 0. {
-            return Ok(self.fresh_snapshot(reuse));
-        }
-        let lifetime = self.lifetime_law();
-        if self.pool.is_some() {
-            let mut result = self.fresh_snapshot(reuse);
-            let pool = self.pool.as_mut().expect("pool checked above");
-            let now = time
-                .checked_add(Duration::from_secs_f32(self.start_time))
-                .ok_or_else(|| RenderError::Input("particle prewarm clock overflow".into()))?;
-            if self.audio.is_some() {
-                pool.advance_warped(
-                    now,
-                    f64::from(self.rate) * f64::from(self.audio_response.clamp(0., 1.)),
-                    self.max_count,
-                    lifetime,
-                    self.seed,
-                    work,
-                )?;
-            } else {
-                pool.advance_events(
-                    now,
-                    self.rate,
-                    self.max_count,
-                    lifetime,
-                    self.seed,
-                    PoolSinks {
-                        deaths: self.track_deaths.then_some(&mut self.pending_deaths),
-                        births: self.track_births.then_some(&mut self.pending_births),
-                    },
-                    work,
-                )?;
-            }
-            let pool = self
-                .pool
-                .as_ref()
-                .expect("pool remains present after advance");
-            if let Some(end) = pool.end {
-                // A windowed (event child) emitter is done once no birth can
-                // follow and its last particle expired.
-                self.burst_finished = now >= end && pool.living.is_empty();
-            }
-            if !self.has_continuous_motion()
-                && self.trail.is_none()
-                && self.worldspace.is_none()
-                && self.rope.is_none()
-            {
-                // Ordinary pooled systems need only shared borrows: avoid copying
-                // every living ID just to enter the mutable new-physics solver.
-                for (&id, &born) in &pool.living {
-                    let age = now - born;
-                    let frame = atlas.map(|atlas| self.atlas_frame(atlas, id, age));
-                    let noise_born = self
-                        .noise_birth_time(born)
-                        .map_err(NoiseBirthClockOverflow::into_render)?;
-                    result.push(self.particle_at(id, noise_born, age.as_secs_f32()), frame);
-                }
-                return Ok(result);
-            }
-            // Temporarily own the pool so sampling can borrow the living set
-            // while mutating the rest of the simulation.
-            let pool = self
-                .pool
-                .take()
-                .expect("pool remains present after advance");
-            let sampled = self.snapshot_sampled(
-                pool.living.iter().map(|(&id, &born)| (id, born)),
-                |simulation, (birth, born)| {
-                    let age = now - born;
-                    Ok(SnapshotParticle {
-                        birth,
-                        born,
-                        age,
-                        frame: atlas.map(|atlas| simulation.atlas_frame(atlas, birth, age)),
-                    })
-                },
-                &mut result,
-                work,
-            );
-            self.pool = Some(pool);
-            sampled?;
-            return Ok(result);
-        }
-        // Preserve established f64->f32 physics arithmetic. The separate atlas
-        // phase retains active Duration/prewarm/birth precision BEFORE that cast.
-        let now = time.as_secs_f64() + f64::from(self.start_time);
-        let animated_now = if atlas.is_some() {
-            Some(
-                time.checked_add(Duration::from_secs_f32(self.start_time))
-                    .ok_or_else(|| {
-                        RenderError::Input("particle animation prewarm clock overflow".into())
-                    })?,
-            )
-        } else {
-            None
-        };
-        let last = (now * f64::from(self.rate)).floor() as u64;
-        let window = self.rate_birth_window();
-        let first = last.saturating_sub(window).saturating_add(1).max(1);
-        let capacity = window.min(u64::from(self.max_count)) as usize;
-        let mut result = self.fresh_snapshot(reuse);
-        if result.instances.capacity() < capacity {
-            #[cfg(test)]
-            {
-                self.birth_work.instance_capacity_requests += 1;
-                self.birth_work.instance_requested_bytes +=
-                    (capacity * std::mem::size_of::<Instance>()) as u64;
-            }
-            result.instances.reserve_exact(capacity);
-        }
-        let frame = |simulation: &Self, birth| -> Result<_, RenderError> {
-            if let (Some(atlas), Some(active_now)) = (atlas, animated_now) {
-                let born = EmissionPool::tick_time(birth, f64::from(simulation.rate))?;
-                let age = active_now.checked_sub(born).ok_or_else(|| {
-                    RenderError::Input("particle animation birth exceeds active clock".into())
-                })?;
-                Ok(Some(simulation.atlas_frame(atlas, birth, age)))
-            } else {
-                Ok(None)
-            }
-        };
-        if self.has_continuous_motion() || self.trail.is_some() || self.rope.is_some() {
-            let exact_now = time.checked_add(Duration::from_secs_f32(self.start_time));
-            self.snapshot_sampled(
-                first..=last,
-                |simulation, birth| {
-                    let frame = frame(simulation, birth)?;
-                    let born = EmissionPool::tick_time(birth, f64::from(simulation.rate))?;
-                    let now = exact_now.ok_or_else(|| {
-                        RenderError::Input("continuous prewarm clock overflow".into())
-                    })?;
-                    let age = now.checked_sub(born).ok_or_else(|| {
-                        RenderError::Input("continuous birth exceeds source time".into())
-                    })?;
-                    Ok(SnapshotParticle {
-                        birth,
-                        born,
-                        age,
-                        frame,
-                    })
-                },
-                &mut result,
-                work,
-            )?;
-            return Ok(result);
-        }
-        let cached = self.ordinary_births() && atlas.is_none();
-        #[cfg(test)]
-        let cached = cached && !self.reference_births;
-        if cached && self.birth_cache.len() != capacity {
-            self.birth_cache = (0..capacity).map(|_| None).collect();
-        }
-        for birth in first..=last {
-            let age = now - birth as f64 / f64::from(self.rate);
-            let frame = frame(self, birth)?;
-            if cached && capacity != 0 {
-                let index = (birth % capacity as u64) as usize;
-                if self.birth_cache[index]
-                    .as_ref()
-                    .is_none_or(|(id, _)| *id != birth)
-                {
-                    let sample = self.sample_birth(birth);
-                    #[cfg(test)]
-                    {
-                        self.birth_work.birth_samples += 1;
-                    }
-                    self.birth_cache[index] = Some((birth, sample));
-                }
-                #[cfg(test)]
-                {
-                    self.birth_work.cached_evaluations += 1;
-                }
-                let sample = &self.birth_cache[index]
-                    .as_ref()
-                    .expect("populated birth slot")
-                    .1;
-                result.push(self.cached_particle(sample, age as f32), frame);
-                continue;
-            }
-            #[cfg(test)]
-            {
-                self.birth_work.reference_evaluations += 1;
-            }
-            result.push(
-                self.particle_at(
-                    birth,
-                    if self.turbulent_velocity.is_some() {
-                        EmissionPool::tick_time(birth, f64::from(self.rate))?
-                    } else {
-                        Duration::ZERO
-                    },
-                    age as f32,
-                ),
-                frame,
-            );
-        }
-        Ok(result)
-    }
-
-    #[cfg(test)]
-    fn particle(&self, birth: u64, age: f32) -> Option<Instance> {
-        self.particle_at(
-            birth,
-            if self.turbulent_velocity.is_some() {
-                EmissionPool::tick_time(birth, f64::from(self.rate))
-                    .expect("valid test birth timestamp")
-            } else {
-                Duration::ZERO
-            },
-            age,
-        )
-    }
-
-    fn particle_at(&self, birth: u64, born: Duration, age: f32) -> Option<Instance> {
-        self.particle_state(birth, born, age, true)
-    }
-
-    fn particle_state(
-        &self,
-        birth: u64,
-        born: Duration,
-        age: f32,
-        alive_only: bool,
-    ) -> Option<Instance> {
-        self.particle_state_motion(birth, born, age, alive_only, None)
-    }
-
-    fn particle_state_motion(
-        &self,
-        birth: u64,
-        born: Duration,
-        age: f32,
-        alive_only: bool,
-        initial: Option<&mut SampleMotion>,
-    ) -> Option<Instance> {
-        let need_motion = initial.is_some();
-        let mut rng = random_for_birth(self.seed, birth);
-        let lifetime = self.lifetime_law().draw(&mut rng);
-        if age < 0.0 || (alive_only && age >= lifetime) {
-            return None;
-        }
-        let mut position = match self.emitter_shape {
-            ParticleEmitterShape::Sphere { distance } => {
-                // Preserve the established sphere stream, including unused flat Z draw.
-                let theta = rng.range([0., TAU]);
-                if self.perspective {
-                    let z = rng.range([-1., 1.]);
-                    let radial = (1. - z * z).max(0.).sqrt();
-                    let radius = rng.range(distance.map(|r| r * r * r)).cbrt();
-                    [
-                        radial * theta.cos() * radius,
-                        radial * theta.sin() * radius,
-                        z * radius,
-                    ]
-                } else {
-                    let radius = rng.range(distance.map(|r| r * r)).sqrt();
-                    [
-                        theta.cos() * radius,
-                        theta.sin() * radius,
-                        rng.range([-distance[1], distance[1]]),
-                    ]
-                }
-            }
+            .is_some_and(|field| !field.is_valid())
+        || system.trail.is_some_and(|trail| !trail.is_valid())
+        || system.rope.is_some_and(|shape| {
+            !rope::rope_is_valid(shape, system.max_count) || system.trail.is_some()
+        })
+        || system.color_change.is_some_and(|change| !change.is_valid())
+        || (system.alpha_change.is_some()
+            != matches!(
+                system.alpha_composition,
+                ParticleAlphaComposition::ChangeThenOscillation
+                    | ParticleAlphaComposition::OscillationThenChange
+            ))
+        || system.alpha_change.is_some_and(|change| {
+            !change.is_valid() || system.fade_in != 0. || system.fade_out != 1.
+        })
+        || system
+            .alpha_oscillation
+            .is_some_and(|envelope| !envelope.is_valid())
+        || (matches!(
+            system.alpha_composition,
+            ParticleAlphaComposition::OscillationThenFade
+                | ParticleAlphaComposition::OscillationThenChange
+        ) && system.alpha_oscillation.is_none())
+        || system.size_oscillation.is_some_and(|envelope| {
+            let max = f64::from(system.size[0].max(system.size[1]))
+                * f64::from(system.size_multiplier)
+                * 0.5
+                * f64::from(envelope.scale[1]);
+            !envelope.is_valid()
+                || !system.size_changes.is_empty()
+                || !max.is_finite()
+                || max > MAX_HALF_SIZE
+        })
+        || system.angular_motion.is_some_and(|motion| {
+            motion
+                .velocity_min
+                .iter()
+                .chain(&motion.velocity_max)
+                .chain(&motion.acceleration)
+                .any(|value| !value.is_finite() || value.abs() > 1_000_000.)
+                || !motion.drag.is_finite()
+                || motion.drag.abs() > 1_000_000.
+        })
+        || system.audio_emission.is_some_and(|audio| {
+            !audio.is_valid()
+                || system.emission_burst.is_some()
+                || has_children
+        })
+        || system.emission_burst.is_some_and(|count| {
+            count == 0 || count > MAX_PARTICLES || system.rate != 0. || system.start_time != 0.
+        })
+        || !(1..=MAX_PARTICLES).contains(&system.max_count)
+        || !(0.0..=wlr_content::PARTICLE_MAX_RATE).contains(&system.rate)
+        || !system.sequence_multiplier.is_finite()
+        || !(0.0..=1024.0).contains(&system.sequence_multiplier)
+        || !(0. ..=wlr_content::PARTICLE_MAX_PREWARM * wlr_content::PARTICLE_MAX_PLAYBACK_RATE)
+            .contains(&system.start_time)
+        || !(0. ..=wlr_content::PARTICLE_MAX_PLAYBACK_RATE)
+            .contains(&system.playback_rate)
+        || system.lifetime.iter().any(|v| *v <= 0.0 || *v > 3600.0)
+        || match system.emitter_shape {
+            ParticleEmitterShape::Sphere { distance } => distance
+                .iter()
+                .any(|value| !value.is_finite() || !(0. ..=1_000_000.).contains(value)),
             ParticleEmitterShape::Box {
                 distance_min,
                 distance_max,
             } => {
-                let samples = std::array::from_fn(|_| [rng.unit(), rng.unit()]);
-                box_position(distance_min, distance_max, samples)
-            }
-        };
-        for (axis, value) in position.iter_mut().enumerate() {
-            *value *= self.directions[axis];
-            if self.sign[axis] != 0.0 {
-                *value = value.abs() * self.sign[axis];
+                distance_min
+                    .iter()
+                    .chain(&distance_max)
+                    .any(|value| !value.is_finite() || !(0. ..=1_000_000.).contains(value))
+                    || system.sign != [0.; 3]
             }
         }
-        // Radial emitter speed points away from the spawn center, along the
-        // scaled and sign-folded volume offset (upstream: +Y for a zero offset).
-        let emitter_velocity = self.emitter_velocity(birth, position);
-        for (axis, value) in position.iter_mut().enumerate() {
-            *value += self.emitter_origin[axis] * if axis == 1 { -1.0 } else { 1.0 };
-        }
-        if let Some(sequence) = self.sequence {
-            // The n-th admission spawns at its step between the two points.
-            let t = sequence.fraction(birth.saturating_sub(1));
-            position = std::array::from_fn(|axis| {
-                (sequence.start[axis] + (sequence.end[axis] - sequence.start[axis]) * t)
-                    * if axis == 1 { -1.0 } else { 1.0 }
-            });
-        }
-        // Noise samples existing port-local emitter coordinates, including its
-        // established Y conversion. Only authored direction vectors flip Y below.
-        let birth_position = position;
-        let birth_size = if self.size_exponent == 1. {
-            // Preserve exact legacy sampling, including sorted uniform endpoints.
-            rng.range(self.size)
-        } else {
-            biased_size(self.size, self.size_exponent, rng.unit())
-        } * self.size_multiplier
-            * 0.5;
-        let mut size = birth_size;
-        for change in &self.size_changes {
-            // Pinned Almamu assignment law; original-WE composition unverified.
-            // Every operator reads the same immutable birth size, in authored order.
-            size = birth_size * size_change(change, age / lifetime);
-        }
-        let mut color = [0.0; 4];
-        let mut initial_velocity = [0.; 3];
-        let mut current_velocity = [0.; 3];
-        let mut oscillation = [[0f32; 3]; 3];
-        let tint = rng.unit();
-        for axis in 0..3 {
-            let direction = if axis == 1 { -1.0 } else { 1.0 };
-            let velocity = rng.range([self.velocity_min[axis], self.velocity_max[axis]]);
-            initial_velocity[axis] = f64::from(velocity) * f64::from(direction);
-            if self.linear_drag == 0. {
-                // Keep exact legacy arithmetic and RNG order for zero drag.
-                let velocity = velocity * self.speed * direction;
-                position[axis] +=
-                    velocity * age + 0.5 * self.gravity[axis] * self.speed * direction * age * age;
-            } else {
-                position[axis] += (f64::from(direction)
-                    * motion_offset(
-                        velocity,
-                        self.gravity[axis],
-                        self.speed,
-                        self.linear_drag,
-                        age,
-                    )) as f32;
-            }
-            if need_motion {
-                let t = f64::from(age);
-                let drag = f64::from(self.linear_drag);
-                let gravity = f64::from(self.gravity[axis]) * f64::from(direction);
-                let first = if drag == 0. {
-                    t
-                } else {
-                    -(-drag * t).exp_m1() / drag
-                };
-                current_velocity[axis] = f64::from(self.speed)
-                    * (initial_velocity[axis] * (-drag * t).exp() + gravity * first);
-            }
-            color[axis] = self.birth_color(axis, tint);
-            let frequency = rng.range(self.frequency);
-            let amplitude = rng.range(self.amplitude);
-            let phase = rng.range([self.phase[0], self.phase[1] + TAU]);
-            if need_motion {
-                oscillation[0][axis] = frequency;
-                oscillation[1][axis] = amplitude * self.mask[axis] * self.speed;
-                oscillation[2][axis] = phase;
-                current_velocity[axis] -= f64::from(amplitude)
-                    * f64::from(self.mask[axis])
-                    * f64::from(self.speed)
-                    * f64::from(frequency)
-                    * f64::from((frequency * age + phase).sin());
-            }
-            // Exact integral of the upstream derivative-of-cosine operator.
-            position[axis] += amplitude
-                * self.mask[axis]
-                * self.speed
-                * ((frequency * age + phase).cos() - phase.cos());
-        }
-        if let Some(change) = self.color_change {
-            let life = age / lifetime;
-            let envelope = if life <= change.start_time {
-                change.start_value
-            } else if life >= change.end_time {
-                change.end_value
-            } else {
-                let fraction = (life - change.start_time) / (change.end_time - change.start_time);
-                std::array::from_fn(|axis| {
-                    change.start_value[axis]
-                        + (change.end_value[axis] - change.start_value[axis]) * fraction
-                })
-            };
-            for (channel, multiplier) in color[..3].iter_mut().zip(envelope) {
-                *channel *= multiplier;
-            }
-        }
-        let rotation = self.rotation(age, &mut rng);
-        color[3] = alpha(age / lifetime, self.fade_in, self.fade_out)
-            * self
-                .alpha
-                .map_or(1., |distribution| biased_alpha(distribution, rng.unit()))
-            * self.alpha_multiplier;
-        // Assignment envelopes read immutable initialized alpha, never last frame's output.
-        let initialized_alpha = color[3];
-        let changed_alpha = self.alpha_change.map(|change| {
-            let life = age / lifetime;
-            let factor = if life <= change.time[0] {
-                change.value[0]
-            } else if life >= change.time[1] {
-                change.value[1]
-            } else {
-                change.value[0]
-                    + (change.value[1] - change.value[0]) * (life - change.time[0])
-                        / (change.time[1] - change.time[0])
-            };
-            initialized_alpha * factor
-        });
-        if self.alpha_composition == ParticleAlphaComposition::ChangeThenOscillation {
-            color[3] = changed_alpha.expect("validated alpha-change composition");
-        }
-        if let Some(envelope) = self.alpha_oscillation {
-            // These are appended AFTER every existing initialized-alpha/rotation
-            // draw. Stateless replay reconstructs the same two per-birth values;
-            // no unused scale draw or frame-dependent RNG consumption is added.
-            let frequency = rng.range(envelope.frequency);
-            let phase = rng.range(envelope.phase);
-            let theta = std::f64::consts::TAU * f64::from(frequency) * f64::from(age)
-                / f64::from(lifetime)
-                + f64::from(phase);
-            let wave = (theta.cos() + 1.) * 0.5;
-            let multiplier = f64::from(envelope.scale[0])
-                + (f64::from(envelope.scale[1]) - f64::from(envelope.scale[0])) * wave;
-            if matches!(
-                self.alpha_composition,
-                ParticleAlphaComposition::FadeThenOscillation
-                    | ParticleAlphaComposition::ChangeThenOscillation
-            ) {
-                color[3] *= multiplier as f32;
-            }
-        }
-        if self.alpha_composition == ParticleAlphaComposition::OscillationThenChange {
-            color[3] = changed_alpha.expect("validated alpha-change composition");
-        }
-        if let Some(field) = &self.turbulent_velocity {
-            // Append both meaningful draws AFTER all established initialization.
-            let speed = rng.range(field.settings.speed);
-            let phase = rng.range(field.settings.phase);
-            let velocity = field.velocity(birth_position, born, phase, speed, self.perspective);
-            for axis in 0..3 {
-                initial_velocity[axis] += f64::from(velocity[axis]);
-                if need_motion {
-                    current_velocity[axis] += f64::from(self.speed)
-                        * f64::from(velocity[axis])
-                        * (-f64::from(self.linear_drag) * f64::from(age)).exp();
-                }
-                position[axis] +=
-                    motion_offset(velocity[axis], 0., self.speed, self.linear_drag, age) as f32;
-            }
-        }
-        if let Some(velocity) = emitter_velocity {
-            for axis in 0..3 {
-                initial_velocity[axis] += f64::from(velocity[axis]);
-                if need_motion {
-                    current_velocity[axis] += f64::from(self.speed)
-                        * f64::from(velocity[axis])
-                        * (-f64::from(self.linear_drag) * f64::from(age)).exp();
-                }
-                position[axis] +=
-                    motion_offset(velocity[axis], 0., self.speed, self.linear_drag, age) as f32;
-            }
-        }
-        if let Some(envelope) = self.size_oscillation {
-            // New draws follow ALL prior initialization, including alpha and
-            // turbulence. Size never feeds a previous frame's oscillated value.
-            let frequency = rng.range(envelope.frequency);
-            let phase = rng.range(envelope.phase);
-            let theta = std::f64::consts::TAU * f64::from(frequency) * f64::from(age)
-                / f64::from(lifetime)
-                + f64::from(phase);
-            let wave = (theta.cos() + 1.) * 0.5;
-            let multiplier = f64::from(envelope.scale[0])
-                + (f64::from(envelope.scale[1]) - f64::from(envelope.scale[0])) * wave;
-            size = birth_size * multiplier as f32;
-        }
-        if let Some(initial) = initial {
-            *initial = SampleMotion {
-                initial: continuous::Initial {
-                    position: birth_position.map(f64::from),
-                    velocity: initial_velocity,
-                },
-                velocity: current_velocity,
-                oscillation,
-                lifetime,
-            };
-        }
-        Some(Instance {
-            birth_model: [[0.; 4]; 4],
-            position_size: [position[0], position[1], position[2], size],
-            color,
-            rotation,
-            uv_origin_x: [0., 0., 1., 0.],
-            uv_y: [0., 1., 0., 0.],
-            velocity: [0.; 4],
-            uv_next: [0.; 4],
-            uv_next_basis: [0.; 4],
+        || system.alpha.is_some_and(|alpha| {
+            !(0. ..=1.).contains(&alpha.min)
+                || !(0. ..=1.).contains(&alpha.max)
+                || !alpha.exponent.is_finite()
+                || !(0. ..=1_000_000.).contains(&alpha.exponent)
+                || alpha.exponent == 0.
         })
+        || system.alpha_multiplier < 0.
+        || system
+            .sequence
+            .is_some_and(|sequence| !(2..=1024).contains(&sequence.count))
+        || system.lifetime_exponent <= 0.
+        || (system.lifetime_exponent != 1. && system.lifetime[0] > system.lifetime[1])
+        || (system.emitter_speed != [0.; 2]
+            && !matches!(system.emitter_shape, ParticleEmitterShape::Sphere { .. }))
+        || system.size.iter().any(|v| *v <= 0.0)
+        || system.size_multiplier <= 0.0
+        || system.size_exponent <= 0.
+        || (system.size_exponent != 1. && system.size[0] > system.size[1])
+        || system.size_changes.iter().any(|change| {
+            let max_birth_size = f64::from(system.size[0].max(system.size[1]))
+                * f64::from(system.size_multiplier)
+                * 0.5;
+            !(0. ..=1.).contains(&change.start_time)
+                || !(change.start_time..=1.).contains(&change.end_time)
+                || [change.start_value, change.end_value]
+                    .into_iter()
+                    .any(|value| {
+                        !(0. ..=1_000_000.).contains(&value)
+                            || !(max_birth_size * f64::from(value)).is_finite()
+                            || max_birth_size * f64::from(value) > MAX_HALF_SIZE
+                    })
+        })
+        || !(0.0..=1.0).contains(&system.fade_in)
+        // A fade-out start before the fade-in end is valid: the fade-in
+        // branch wins up to its end, as in upstream `alphafade`
+        // (3047405322 Rain_Splash: in 0.5, out 0.01; decision `particles/eventspawn-continuous-child`).
+        || !(0.0..=1.0).contains(&system.fade_out)
+        || system.sign.iter().any(|v| ![-1.0, 0.0, 1.0].contains(v))
+    {
+        return Err(RenderError::Input(
+            "invalid bounded particle parameters".into(),
+        ));
     }
-
-    fn atlas_frame(
-        &self,
-        atlas: &atlas::Playback,
-        birth: u64,
-        age: Duration,
-    ) -> atlas::FrameSample {
-        if self.random_frame {
-            // Own RNG domain: the frame is fixed for the particle's whole life.
-            return atlas
-                .frame_random(random_for_birth(self.seed ^ RANDOM_FRAME_DOMAIN, birth).unit());
-        }
-        // The first draw from the birth stream is also the lifetime used by
-        // particle_state_motion for lifetime-based operators.
-        let lifetime = self
-            .lifetime_law()
-            .draw(&mut random_for_birth(self.seed, birth));
-        atlas.frame_sequence(age, lifetime, self.sequence_multiplier, self.frame_blend)
+    let max_life = system.lifetime[0].max(system.lifetime[1]);
+    let operator_acceleration_bound: f64 = attractions
+        .iter()
+        .map(|attraction| f64::from(attraction.scale.abs()))
+        .chain(
+            vortices
+                .iter()
+                .map(|vortex| f64::from(vortex.speed[0].abs().max(vortex.speed[1].abs()))),
+        )
+        .sum();
+    if !drag_fits_f32(
+        system.linear_drag,
+        system.speed,
+        max_life,
+        system.velocity_min.map(|v| {
+            v - system
+                .turbulent_velocity
+                .as_ref()
+                .map_or(0., |field| field.speed[1])
+                - system.emitter_speed[0]
+                    .abs()
+                    .max(system.emitter_speed[1].abs())
+        }),
+        system.velocity_max.map(|v| {
+            v + system
+                .turbulent_velocity
+                .as_ref()
+                .map_or(0., |field| field.speed[1])
+                + system.emitter_speed[0]
+                    .abs()
+                    .max(system.emitter_speed[1].abs())
+        }),
+        system
+            .gravity
+            .map(|axis| f64::from(axis.abs()) + operator_acceleration_bound),
+        !attractions.is_empty() || !vortices.is_empty(),
+    ) || system.angular_motion.is_some_and(|motion| {
+        !drag_fits_f32(
+            motion.drag,
+            system.speed,
+            max_life,
+            motion.velocity_min,
+            motion.velocity_max,
+            motion.acceleration.map(|axis| f64::from(axis.abs())),
+            false,
+        )
+    }) {
+        return Err(RenderError::Input(
+            "particle drag exceeds finite lifetime motion envelope".into(),
+        ));
     }
-
-    /// Separate RNG domain: systems without emitter speed keep every stream.
-    fn emitter_velocity(&self, birth: u64, offset: [f32; 3]) -> Option<[f32; 3]> {
-        if self.emitter_speed == [0.; 2] {
-            return None;
-        }
-        let speed =
-            random_for_birth(self.seed ^ EMITTER_SPEED_DOMAIN, birth).range(self.emitter_speed);
-        let largest = offset.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let direction = if largest == 0. {
-            [0., 1., 0.]
-        } else {
-            let scaled = offset.map(|v| v / largest);
-            let length = scaled.iter().map(|v| v * v).sum::<f32>().sqrt();
-            scaled.map(|v| v / length)
-        };
-        Some(direction.map(|v| v * speed))
-    }
-
-    fn set_model(&mut self, model: [[f32; 4]; 4]) -> Result<(), RenderError> {
-        if let Some(state) = &mut self.worldspace {
-            state.set_model(model)?;
-        }
-        if let Some(field) = &mut self.turbulence {
-            field.set_model(model);
-        }
-        Ok(())
-    }
-
-    fn set_pointer_position(&mut self, position: Option<[f32; 2]>, size: [u32; 2]) {
-        if let Some(field) = &mut self.turbulence {
-            field.set_pointer_position(position, size);
-        }
-    }
-
-    fn reset_temporal(&mut self) {
-        if let Some(state) = &mut self.worldspace {
-            state.reset();
-        }
-        self.continuous_time = None;
-        if self.pool.is_some() {
-            self.pool = Some(EmissionPool::default());
-        }
-        self.pending_deaths.clear();
-        self.pending_births.clear();
-        self.event_clock = None;
-        self.burst_finished = false;
-        if let Some(field) = &mut self.turbulence {
-            field.reset();
-        }
-    }
-
-    fn sample_state(
-        &mut self,
-        birth: u64,
-        born: Duration,
-        age: Duration,
-        alive: bool,
-        work: &mut usize,
-    ) -> Result<Option<Instance>, RenderError> {
-        let continuous = self.has_continuous_motion();
-        let trail = self.trail.is_some();
-        if !continuous && !trail && self.worldspace.is_none() {
-            return Ok(self.particle_state(
-                birth,
-                self.noise_birth_time(born)
-                    .map_err(NoiseBirthClockOverflow::into_render)?,
-                age.as_secs_f32(),
-                alive,
-            ));
-        }
-        let Some(mut sample) = self
-            .prepare_motion(birth, born, age, alive)
-            .map_err(NoiseBirthClockOverflow::into_render)?
-        else {
-            return Ok(None);
-        };
-        let basis = self.admit_basis(birth, born, &mut sample)?;
-        let request = if continuous {
-            Some(self.continuous_request(birth, born, age, &sample.motion, basis))
-        } else {
-            if let Some(basis) = basis {
-                self.transform_analytic_sample(&mut sample, basis, age);
-            }
-            None
-        };
-        let motion = if let Some(request) = &request {
-            let field = self
-                .turbulence
-                .as_mut()
-                .expect("active continuous motion requires a field");
-            let motion = field.sample(
-                request.query,
-                request.initial,
-                request.dynamics,
-                self.max_count,
-                work,
-            )?;
-            Some((request, motion))
-        } else {
-            None
-        };
-        Self::finish_state(
-            &mut sample.instance,
-            sample.motion.velocity,
-            basis.is_some(),
-            trail,
-            motion,
-        )?;
-        Ok(Some(sample.instance))
-    }
-
-    fn noise_birth_time(&self, born: Duration) -> Result<Duration, NoiseBirthClockOverflow> {
-        if self.turbulent_velocity.is_some() {
-            self.source_origin
-                .checked_add(born)
-                .ok_or(NoiseBirthClockOverflow)
-        } else {
-            Ok(born)
-        }
-    }
-
-    fn prepare_motion(
-        &self,
-        birth: u64,
-        born: Duration,
-        age: Duration,
-        alive: bool,
-    ) -> Result<Option<LocalSample>, NoiseBirthClockOverflow> {
-        let noise_born = self.noise_birth_time(born)?;
-        let mut motion = SampleMotion {
-            initial: continuous::Initial {
-                position: [0.; 3],
-                velocity: [0.; 3],
-            },
-            velocity: [0.; 3],
-            oscillation: [[0.; 3]; 3],
-            lifetime: 0.,
-        };
-        let Some(instance) = self.particle_state_motion(
-            birth,
-            noise_born,
-            age.as_secs_f32(),
-            alive,
-            Some(&mut motion),
-        ) else {
-            return Ok(None);
-        };
-        Ok(Some(LocalSample { instance, motion }))
-    }
-
-    fn admit_basis(
-        &mut self,
-        birth: u64,
-        born: Duration,
-        sample: &mut LocalSample,
-    ) -> Result<Option<worldspace::Matrix>, RenderError> {
-        if let Some(state) = &mut self.worldspace {
-            let basis = state.basis(birth, born, sample.motion.lifetime, self.max_count)?;
-            sample.instance.birth_model = worldspace::IDENTITY;
-            Ok(Some(basis))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn transform_analytic_sample(
-        &self,
-        sample: &mut LocalSample,
-        basis: [[f32; 4]; 4],
-        age: Duration,
-    ) {
-        let LocalSample {
-            instance, motion, ..
-        } = sample;
-        // Move the analytic gravity contribution from emitter axes to
-        // scene axes. The remaining motion follows the frozen basis.
-        let force_offset: [f64; 3] = std::array::from_fn(|axis| {
-            motion_offset(
-                0.,
-                self.gravity[axis],
-                self.speed,
-                self.linear_drag,
-                age.as_secs_f32(),
-            ) * if axis == 1 { -1. } else { 1. }
-        });
-        let without_force = std::array::from_fn(|axis| {
-            f64::from(instance.position_size[axis]) - force_offset[axis]
-        });
-        let position = worldspace::point(basis, without_force);
-        let position: [f32; 3] =
-            std::array::from_fn(|axis| (position[axis] + force_offset[axis]) as f32);
-        instance.position_size[..3].copy_from_slice(&position);
-        if self.trail.is_some() {
-            let t = age.as_secs_f64();
-            let drag = f64::from(self.linear_drag);
-            let first = if drag == 0. {
-                t
-            } else {
-                -(-drag * t).exp_m1() / drag
-            };
-            let force_velocity: [f64; 3] = std::array::from_fn(|axis| {
-                f64::from(self.speed)
-                    * f64::from(self.gravity[axis])
-                    * if axis == 1 { -first } else { first }
-            });
-            let without_force =
-                std::array::from_fn(|axis| motion.velocity[axis] - force_velocity[axis]);
-            let velocity = worldspace::vector(basis, without_force);
-            motion.velocity = std::array::from_fn(|axis| velocity[axis] + force_velocity[axis]);
-        }
-    }
-
-    fn continuous_request(
-        &self,
-        birth: u64,
-        born: Duration,
-        age: Duration,
-        motion: &SampleMotion,
-        birth_basis: Option<worldspace::Matrix>,
-    ) -> continuous::Request {
-        let gravity = std::array::from_fn(|axis| {
-            f64::from(self.gravity[axis]) * if axis == 1 { -1. } else { 1. }
-        });
-        // oscillateposition rides on the integrated base path: the field
-        // is sampled at the visible point base + offset (decision `particles/turbulence-with-oscillateposition`).
-        let oscillation = (self.amplitude != [0.; 2]).then(|| continuous::Oscillation {
-            frequency: motion.oscillation[0].map(f64::from),
-            amplitude: motion.oscillation[1].map(f64::from),
-            phase: motion.oscillation[2].map(f64::from),
-            basis: None,
-        });
-        let mut request = continuous::Request {
-            query: continuous::Query {
-                birth,
-                born,
-                source_origin: self.source_origin,
-                age,
-            },
-            initial: motion.initial,
-            dynamics: continuous::Dynamics {
-                gravity,
-                drag: self.linear_drag,
-                speed: self.speed,
-                oscillation,
-            },
-        };
-        if let Some(basis) = birth_basis {
-            request.apply_basis(basis);
-        }
-        request
-    }
-
-    fn finish_state(
-        instance: &mut Instance,
-        mut velocity: [f64; 3],
-        worldspace: bool,
-        trail: bool,
-        motion: Option<(&continuous::Request, continuous::Initial)>,
-    ) -> Result<(), RenderError> {
-        if let Some((request, motion)) = motion {
-            velocity = motion
-                .velocity
-                .map(|v| v * f64::from(request.dynamics.speed));
-            let mut motion_position = motion.position;
-            if let Some(oscillation) = &request.dynamics.oscillation {
-                let age = request.query.age.as_secs_f64();
-                let offset = oscillation.offset(age);
-                let rate = oscillation.velocity(age);
-                for axis in 0..3 {
-                    motion_position[axis] += offset[axis];
-                    velocity[axis] += rate[axis];
-                }
-            }
-            instance.position_size[..3].copy_from_slice(&motion_position.map(|value| value as f32));
-        }
-        if worldspace && instance.position_size[..3].iter().any(|v| !v.is_finite()) {
-            return Err(RenderError::Input(
-                "worldspace particle position exceeds finite storage".into(),
-            ));
-        }
-        if trail {
-            if velocity
-                .into_iter()
-                .any(|v| !v.is_finite() || v.abs() > f64::from(f32::MAX))
-            {
-                return Err(RenderError::Input(
-                    "particle trail velocity exceeds finite storage".into(),
-                ));
-            }
-            instance.velocity = [
-                velocity[0] as f32,
-                velocity[1] as f32,
-                velocity[2] as f32,
-                0.,
-            ];
-        }
-        Ok(())
-    }
-
-    fn rotation(&self, age: f32, rng: &mut Random) -> [f32; 4] {
-        // Preserve existing streams when no rotation initializer consumes randomness.
-        let mut rotation = [0.; 4];
-        if self.rotation_min != [0.; 3] || self.rotation_max != [0.; 3] {
-            for (axis, value) in rotation[..3].iter_mut().enumerate() {
-                *value = rng.range([self.rotation_min[axis], self.rotation_max[axis]]) * self.speed;
-            }
-        }
-        if let Some(motion) = self.angular_motion {
-            for (axis, value) in rotation[..3].iter_mut().enumerate() {
-                let velocity = rng.range([motion.velocity_min[axis], motion.velocity_max[axis]]);
-                // Integrate constant acceleration without frame-step or seek history.
-                // Speed scales angular dynamics once, as it does linear dynamics.
-                let age = f64::from(age);
-                let offset = if motion.drag == 0. {
-                    // Preserve P01's exact zero-drag expression and speed policy.
-                    f64::from(self.speed)
-                        * age
-                        * (f64::from(velocity) + 0.5 * f64::from(motion.acceleration[axis]) * age)
-                } else {
-                    motion_offset(
-                        velocity,
-                        motion.acceleration[axis],
-                        self.speed,
-                        motion.drag,
-                        age as f32,
-                    )
-                };
-                let angle = f64::from(*value) + offset;
-                let pi = std::f64::consts::PI;
-                *value = ((angle + pi).rem_euclid(std::f64::consts::TAU) - pi) as f32;
-            }
-        }
-        rotation
-    }
-}
-
-// Root's declared continuous compatibility law, not Almamu's frame-step Euler:
-// Authored v'=a-d*v, q'=speed*v: speed scales the displacement once.
-fn motion_offset(velocity: f32, force: f32, speed: f32, drag: f32, age: f32) -> f64 {
-    if age == 0. || speed == 0. || (velocity == 0. && force == 0.) {
-        return 0.;
-    }
-    let t = f64::from(age);
-    let d = f64::from(drag);
-    let z = d * t;
-    let first = if z == 0. { t } else { t * -(-z).exp_m1() / z };
-    let second = if z.abs() < 0.001 {
-        // Second integral, expanded to avoid subtracting nearly equal t/F1.
-        t * t
-            * (0.5
-                + z * (-1. / 6. + z * (1. / 24. + z * (-1. / 120. + z * (1. / 720. - z / 5040.)))))
-    } else {
-        (t - first) / d
-    };
-    f64::from(speed) * (f64::from(velocity) * first + f64::from(force) * second)
+    Ok(())
 }
 
 // Repeated at this direct-DTO boundary; the content parser uses the same
@@ -2330,27 +459,6 @@ fn biased_alpha(alpha: ParticleAlpha, sample: f32) -> f32 {
 
 fn biased_size(endpoints: [f32; 2], exponent: f32, sample: f32) -> f32 {
     endpoints[0] + sample.powf(exponent) * (endpoints[1] - endpoints[0])
-}
-
-fn size_change(change: &ParticleSizeChange, life: f32) -> f32 {
-    if life <= change.start_time {
-        change.start_value
-    } else if life >= change.end_time {
-        change.end_value
-    } else {
-        let fraction = (life - change.start_time) / (change.end_time - change.start_time);
-        change.start_value + fraction * (change.end_value - change.start_value)
-    }
-}
-
-fn alpha(life: f32, fade_in: f32, fade_out: f32) -> f32 {
-    if fade_in > 0.0 && life <= fade_in {
-        life / fade_in
-    } else if fade_out < 1.0 && life > fade_out {
-        (1.0 - life) / (1.0 - fade_out)
-    } else {
-        1.0
-    }
 }
 
 struct Random(u64);
@@ -2448,22 +556,17 @@ struct RangeTiming<'a> {
 fn longest_step(systems: &[ParticleDraw]) -> Duration {
     let work: f64 = systems
         .iter()
-        .map(|draw| &draw.state.simulation)
-        .filter_map(|simulation| {
-            let step = simulation.turbulence.as_ref()?.full_step_work();
-            Some(f64::from(simulation.max_count) * step as f64 * simulation.playback_rate)
-        })
+        .map(|draw| draw.state.simulation.work_per_step())
         .sum();
     // The end of a frame falls between two steps and takes one of its own.
     let steps = (MAX_STEP_WORK as f64 / work.max(1.) - 1.).clamp(1., 1e6);
-    Duration::from_secs_f64(steps / continuous::STEPS_PER_SECOND as f64)
+    Duration::from_secs_f64(steps / f64::from(law::STEPS_PER_SECOND))
 }
 
 impl ParticleDraw {
-    /// Uploads one snapshot, copies its atlas pages into the prepared frame
-    /// (one exact-size allocation, none without an atlas) and returns every
-    /// buffer to the simulation for the next frame.
-    fn commit(&mut self, gpu: &Gpu, snapshot: Snapshot) -> PreparedSystem {
+    /// Uploads one snapshot and returns its buffer to the simulation for the next
+    /// frame.
+    fn commit(&mut self, gpu: &Gpu, atlases: &[atlas::Draw], snapshot: Snapshot) -> PreparedSystem {
         if !snapshot.instances.is_empty() {
             gpu.queue.write_buffer(
                 &self.instances,
@@ -2471,10 +574,15 @@ impl ParticleDraw {
                 bytemuck::cast_slice(&snapshot.instances),
             );
         }
-        let prepared = PreparedSystem {
-            count: snapshot.instances.len() as u32,
-            pages: snapshot.pages.clone(),
+        let count = snapshot.instances.len() as u32;
+        let runs = match self.source {
+            DrawSource::Atlas(index) if self.binds.len() > 1 => {
+                let frames = snapshot.instances.iter().map(|one| one.frames[0]);
+                atlases[index].playback.runs(frames)
+            }
+            DrawSource::Atlas(_) | DrawSource::Static(_) => vec![(0, count)],
         };
+        let prepared = PreparedSystem { count, runs };
         self.state.simulation.recycle(snapshot);
         prepared
     }
@@ -2518,7 +626,8 @@ fn recycle_borrows<'b, T>(mut items: Vec<&mut T>) -> Vec<&'b mut T> {
 #[derive(Debug)]
 struct PreparedSystem {
     count: u32,
-    pages: Vec<usize>,
+    /// Neighbours drawn at once: the page they show and the end of the run.
+    runs: Vec<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -2610,11 +719,7 @@ impl ParticleRenderer {
             .map(|(index, system)| {
                 let root = plan.roots.iter().position(|root| root.start == index);
                 Ok((
-                    Simulation::new_for_slot(
-                        system,
-                        SEED.wrapping_add(root.unwrap_or(index) as u64),
-                        root.is_none(),
-                    )?,
+                    Simulation::new(system, SEED.wrapping_add(root.unwrap_or(index) as u64))?,
                     make_uniform_with_atlases(
                         system,
                         [scene.width, scene.height],
@@ -2623,11 +728,22 @@ impl ParticleRenderer {
                 ))
             })
             .collect::<Result<Vec<_>, RenderError>>()?;
+        let frames_entry = wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let layout = gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("particle-bindings"),
                 entries: &[
+                    frames_entry,
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -2652,6 +768,7 @@ impl ParticleRenderer {
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("particle-refraction-bindings"),
                     entries: &[
+                        frames_entry,
                         wgpu::BindGroupLayoutEntry {
                             binding: 0,
                             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -2703,10 +820,12 @@ impl ParticleRenderer {
                     immediate_size: 0,
                 })
         });
+        let whole = atlas::frames_buffer(gpu, &[atlas::FrameUv::WHOLE])?;
         let request_pipeline = |blend, label, layout: &wgpu::PipelineLayout, fragment| {
             let (shader, layout) = (shader.clone(), layout.clone());
             builds.request(crate::authored::STAGE, move |gpu| {
                 gpu.create_pipeline(&Pipeline {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
                     label,
                     layout: &layout,
                     vertex: EntryPoint {
@@ -2716,7 +835,7 @@ impl ParticleRenderer {
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x3, 3 => Uint16x2, 4 => Float32x3, 5 => Float32],
                     })],
                     fragment: EntryPoint {
                         module: &shader,
@@ -2855,11 +974,19 @@ impl ParticleRenderer {
                             .collect(),
                     ),
                 };
+            let frames = match &source {
+                DrawSource::Static(_) => &whole,
+                DrawSource::Atlas(index) => &atlases[*index].frames,
+            };
             let binds = pairs
                 .into_iter()
                 .enumerate()
                 .map(|(page, (view, sampler))| {
                     let mut entries = vec![
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: frames.as_entire_binding(),
+                        },
                         wgpu::BindGroupEntry {
                             binding: 0,
                             resource: uniform.as_entire_binding(),
@@ -2983,12 +1110,7 @@ impl ParticleRenderer {
     /// frame; the rate stays constant over that frame's interval (decision `particles/sound-emitter-pulse-law`).
     pub(crate) fn set_audio_spectrum(&mut self, bands16: &[[f32; 16]; 2]) {
         for draw in &mut self.systems {
-            if let Some(audio) = draw.state.simulation.audio {
-                draw.state.simulation.audio_response = audio.response(bands16);
-            }
-            if let Some(field) = &mut draw.state.simulation.turbulence {
-                field.set_audio_spectrum(bands16);
-            }
+            draw.state.simulation.set_audio_spectrum(bands16);
         }
     }
 
@@ -2999,7 +1121,7 @@ impl ParticleRenderer {
     pub(crate) fn uses_pool(&self) -> bool {
         self.systems
             .iter()
-            .any(|system| system.state.simulation.pool.is_some())
+            .any(|system| system.state.simulation.schedule.emitter.remembers())
     }
 
     pub(crate) fn set_frame_interval(&mut self, interval: Option<Duration>) {
@@ -3019,13 +1141,7 @@ impl ParticleRenderer {
         let elapsed = started.elapsed();
         let mut pool_timing = PoolTiming::default();
         for system in systems {
-            if let Some(timing) = system
-                .state
-                .simulation
-                .turbulence
-                .as_ref()
-                .and_then(|field| field.pool_timing)
-            {
+            if let Some(timing) = system.state.simulation.pool_timing() {
                 pool_timing.add(timing);
             }
         }
@@ -3051,12 +1167,13 @@ impl ParticleRenderer {
             );
         }
         let budget = self.frame_interval;
-        let pool_allowed = self.pool_mode.pool_allowed(budget);
+        let workers: simulation::PoolSource = if self.pool_mode.pool_allowed(budget) {
+            simulation::shared_pool
+        } else {
+            || None
+        };
         for draw in &mut self.systems {
-            if let Some(field) = &mut draw.state.simulation.turbulence {
-                field.pool_allowed = pool_allowed;
-                field.pool_timing = budget.map(|_| PoolTiming::default());
-            }
+            draw.state.simulation.plan_frame(workers, budget.is_some());
         }
 
         if let Some(runtime) = &mut self.event_runtime {
@@ -3072,7 +1189,7 @@ impl ParticleRenderer {
             }
             let mut prepared = Vec::with_capacity(frames.len());
             for (system, snapshot) in self.systems.iter_mut().zip(frames.drain(..)) {
-                prepared.push(system.commit(gpu, snapshot));
+                prepared.push(system.commit(gpu, &self.atlases, snapshot));
             }
             runtime.recycle(frames);
             return Ok(PreparedParticles {
@@ -3080,37 +1197,8 @@ impl ParticleRenderer {
                 system_count: runtime.order.len(),
             });
         }
-        if !self.systems.iter().any(|draw| {
-            draw.state.simulation.has_continuous_motion()
-                || draw.state.simulation.trail.is_some()
-                || draw.state.simulation.worldspace.is_some()
-        }) {
-            let mut systems = Vec::with_capacity(self.systems.len());
-            // One work budget for the whole scene frame (decision `particles/shared-limits-frame-budget`).
-            let mut work = 0;
-            let mut cost = Duration::ZERO;
-            for system in &mut self.systems {
-                // This path interleaves CPU snapshots with uploads.
-                let started = budget.map(|_| Instant::now());
-                let playback = match &system.source {
-                    DrawSource::Static(_) => None,
-                    DrawSource::Atlas(index) => Some(&self.atlases[*index].playback),
-                };
-                let simulation = &mut system.state.simulation;
-                let clock = simulation.clock(time);
-                let snapshot = simulation.snapshot_with_atlas_budget(clock, playback, &mut work)?;
-                if let Some(started) = started {
-                    cost += started.elapsed();
-                }
-                systems.push(system.commit(gpu, snapshot));
-            }
-            self.pool_mode.observe(cost, budget);
-            return Ok(PreparedParticles {
-                system_count: systems.len(),
-                systems,
-            });
-        }
         let started = budget.map(|_| Instant::now());
+        // One work budget for the whole scene frame (decision `particles/shared-limits-frame-budget`).
         let mut work = 0;
         let mut frames = std::mem::take(&mut self.frame_spare);
         frames.clear();
@@ -3120,14 +1208,15 @@ impl ParticleRenderer {
                 DrawSource::Atlas(index) => Some(&self.atlases[*index].playback),
             };
             let simulation = &mut system.state.simulation;
-            simulation.set_model(system.state.params.model)?;
             let clock = simulation.clock(time);
-            let frame = simulation.snapshot_with_atlas_budget(clock, playback, &mut work);
+            let frame = simulation
+                .set_model(system.state.params.model)
+                .and_then(|()| simulation.frame(clock, playback, &mut work));
             match frame {
                 Ok(frame) => frames.push(frame),
                 Err(error) => {
                     for draw in &mut self.systems {
-                        draw.state.simulation.reset_temporal();
+                        draw.state.simulation.reset();
                     }
                     return Err(error);
                 }
@@ -3140,7 +1229,7 @@ impl ParticleRenderer {
         // Complete every bounded CPU solve before committing any GPU frame data.
         let mut systems = Vec::with_capacity(self.systems.len());
         for (system, snapshot) in self.systems.iter_mut().zip(frames.drain(..)) {
-            systems.push(system.commit(gpu, snapshot));
+            systems.push(system.commit(gpu, &self.atlases, snapshot));
         }
         self.frame_spare = frames;
         Ok(PreparedParticles {
@@ -3384,22 +1473,12 @@ impl ParticleRenderer {
         };
         pass.set_pipeline(pipeline.get());
         pass.set_vertex_buffer(0, system.instances.slice(..));
-        if prepared.pages.is_empty() {
-            pass.set_bind_group(0, &system.binds[0], &[]);
-            pass.draw(0..6, 0..prepared.count);
-        } else {
-            // Preserve contiguous birth-order runs and quantized blend stores.
-            let mut start = 0;
-            while start < prepared.pages.len() {
-                let page = prepared.pages[start];
-                let mut end = start + 1;
-                while end < prepared.pages.len() && prepared.pages[end] == page {
-                    end += 1;
-                }
-                pass.set_bind_group(0, &system.binds[page], &[]);
-                pass.draw(0..6, start as u32..end as u32);
-                start = end;
-            }
+        // Birth order holds: particles are never regrouped by page.
+        let mut start = 0;
+        for &(page, end) in &prepared.runs {
+            pass.set_bind_group(0, &system.binds[page as usize], &[]);
+            pass.draw(0..4, start..end);
+            start = end;
         }
         Ok(())
     }
@@ -3529,7 +1608,7 @@ fn make_uniform_with_atlases(
             (Some(trail), _) => [trail.length, trail.min_length, trail.max_length, 1.],
             // Rope segments carry `segment / width` as velocity; dividing by the
             // texture ratio makes each stretched quad span exactly its segment.
-            (None, Some(_)) => [extent[0] as f32 / extent[1] as f32, 0., f32::MAX, 1.],
+            (None, Some(_)) => [extent[0] as f32 / extent[1] as f32, 0., f32::MAX, 2.],
             (None, None) => [0.; 4],
         },
         eye_local: if !system.placement.worldspace
@@ -3771,13 +1850,9 @@ pub(crate) fn reservation(scene: &Scene) -> Result<u64, RenderError> {
             .validated_draw_order()
             .map_err(|error| RenderError::Input(error.to_string()))?;
     }
-    let mut has_snapshot_batch = false;
-    for (index, system) in plan.templates.iter().enumerate() {
-        let simulation = Simulation::validated(system, SEED.wrapping_add(index as u64))?;
-        let event_child = !plan.roots.iter().any(|root| root.start == index);
-        let max_batch = simulation.max_snapshot_batch(event_child);
-        has_snapshot_batch |= max_batch != 0;
-        let snapshot_bytes = Simulation::snapshot_reservation(max_batch);
+    for system in &plan.templates {
+        // The same checks as before drawing.
+        Simulation::new(system, SEED)?;
         make_uniform_with_atlases(system, [scene.width, scene.height], &scene.particle_atlases)?;
         let binding_pages = match &system.texture {
             wlr_content::ParticleTexture::Static(_)
@@ -3862,25 +1937,12 @@ pub(crate) fn reservation(scene: &Scene) -> Result<u64, RenderError> {
         }
         let instance_bytes = drawn_slots(system)
             .checked_mul(std::mem::size_of::<Instance>() as u64)
-            .and_then(|n| n.checked_add(continuous::reservation(system)?))
-            .and_then(|n| n.checked_add(snapshot_bytes?))
-            .and_then(|n| {
-                n.checked_add(if system.placement.worldspace {
-                    u64::from(system.max_count) * 320
-                } else {
-                    0
-                })
-            })
+            .and_then(|n| n.checked_add(u64::from(system.max_count) * Simulation::BYTES_EACH))
             .and_then(|n| n.checked_add(UNIFORM_RESERVATION))
             .and_then(|n| n.checked_add(source))
             .ok_or_else(|| RenderError::Input("particle instance reservation overflow".into()))?;
         bytes = bytes
             .checked_add(instance_bytes)
-            .ok_or_else(|| RenderError::Input("particle total reservation overflow".into()))?;
-    }
-    if has_snapshot_batch {
-        bytes = bytes
-            .checked_add(continuous::Batch::CHUNK_BYTES)
             .ok_or_else(|| RenderError::Input("particle total reservation overflow".into()))?;
     }
     if plan
@@ -4041,7 +2103,7 @@ mod tests {
                 (20. ..=40.).contains(&radius),
                 "orthographic radius {radius}"
             );
-            assert_eq!(p.rotation, [0.2, 0.3, 0.4, 0.]);
+            assert_eq!(p.rotation, [0.2, 0.3, 0.4]);
         }
         let uniform = make_uniform(&system, [200, 100]).unwrap();
         assert_eq!(uniform.texture_ratio[1], 100.);
@@ -4102,9 +2164,6 @@ mod tests {
 
     #[test]
     fn fade_and_closed_form_oscillation_are_continuous() {
-        assert_eq!(alpha(0.05, 0.1, 0.8), 0.5);
-        assert!((alpha(0.9, 0.1, 0.8) - 0.5).abs() < 0.000001);
-        assert_eq!(alpha(0.0, 0.0, 1.0), 1.0);
         let mut config = system();
         config.velocity_min = [0.0; 3];
         config.velocity_max = [0.0; 3];
@@ -4112,7 +2171,7 @@ mod tests {
         config.oscillation_mask = [1.0, 0.0, 0.0];
         // The phase operator extends the authored upper endpoint by TAU.
         // These endpoints therefore pin the phase to exactly one full turn.
-        config.oscillation_phase = [TAU, 0.0];
+        config.oscillation_phase = [std::f32::consts::TAU, 0.0];
         let simulation = Simulation::new(&config, SEED).expect("valid oscillator");
         let start = simulation.particle(1, 0.0).expect("alive");
         assert_eq!(start.position_size[0], 0.0);
@@ -4124,31 +2183,6 @@ mod tests {
             .particle(1, std::f32::consts::FRAC_PI_2)
             .expect("alive at a quarter turn");
         assert!((quarter_turn.position_size[0] + 10.0).abs() < 0.00001);
-    }
-
-    #[test]
-    fn full_pool_drops_ticks_without_backlog_and_recycles_only_expired_slots() {
-        let mut pool = EmissionPool::default();
-        for (millis, ids) in [
-            (249, vec![]),
-            (250, vec![1]),
-            (500, vec![1, 2]),
-            (1000, vec![1, 2]),
-            (1249, vec![1, 2]),
-            (1250, vec![2, 3]),
-            (1500, vec![3, 4]),
-        ] {
-            pool.advance(Duration::from_millis(millis), 4., 2, [1.; 2], SEED)
-                .unwrap();
-            assert_eq!(
-                pool.living.keys().copied().collect::<Vec<_>>(),
-                ids,
-                "time {millis}"
-            );
-            assert!(pool.deaths.len() <= 2);
-        }
-        assert_eq!(pool.living[&3], Duration::from_millis(1250));
-        assert_eq!(pool.living[&4], Duration::from_millis(1500));
     }
 
     #[test]
@@ -4187,109 +2221,15 @@ mod tests {
     }
 
     #[test]
-    fn skipped_ticks_match_a_slow_independent_admission_timeline() {
-        let now = Duration::from_secs(30);
-        let rate = 20.;
-        let capacity = 3;
-        let mut admitted = 0;
-        let mut alive: Vec<(u64, Duration, Duration)> = Vec::new();
-        // Deliberately enumerate every attempted tick, without the production skip jump.
-        for tick in 1..=600 {
-            let born = Duration::from_secs_f64(tick as f64 / 20.);
-            alive.retain(|(_, _, death)| *death > born);
-            if alive.len() < capacity {
-                admitted += 1;
-                let lifetime =
-                    Duration::from_secs_f32(random_for_birth(SEED, admitted).range([0.2, 1.]));
-                alive.push((admitted, born, born + lifetime));
-            }
-        }
-        alive.retain(|(_, _, death)| *death > now);
-        let mut pool = EmissionPool::default();
-        pool.advance(now, rate, capacity as u32, [0.2, 1.], SEED)
-            .unwrap();
-        assert_eq!(pool.admitted, admitted);
-        assert_eq!(
-            pool.living,
-            alive.into_iter().map(|(id, born, _)| (id, born)).collect()
-        );
-    }
-
-    #[test]
-    fn live_active_clock_timeline_bounds_actual_pool_work_without_uptime_replay() {
-        // These active times compose with the presenter's 24h/25h injected-source
-        // oracle. Only authored 15s prewarm is added; no source uptime reaches the pool.
-        let mut pool = EmissionPool::default();
-        let mut cursor = 0;
-        for (active_ms, budget) in [(0, 376), (250, 8), (2250, 52), (2250, 1), (2283, 2)] {
-            let now = Duration::from_secs(15) + Duration::from_millis(active_ms);
-            let events = pool.advance(now, 25., 360, [8., 20.], SEED).unwrap();
-            assert!(
-                events <= budget,
-                "active {active_ms}ms processed {events} steps, limit {budget}"
-            );
-            assert!(
-                pool.next_tick >= cursor,
-                "normal live advances must retain cursor"
-            );
-            if active_ms == 250 {
-                assert!(pool.next_tick > 375, "short advance must not reset prewarm");
-            }
-            cursor = pool.next_tick;
-        }
-        let mut recreated = EmissionPool::default();
-        assert_eq!(
-            recreated
-                .advance(Duration::from_secs(15), 25., 360, [8., 20.], SEED)
-                .unwrap(),
-            375,
-            "recreate performs prewarm only"
-        );
-        let error = pool
-            .advance(
-                Duration::from_secs(48 * 3600 + 15),
-                25.,
-                360,
-                [8., 20.],
-                SEED,
-            )
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("particle frame work exceeds"),
-            "explicit exact capture still enforces replay budget"
-        );
-    }
-
-    #[test]
-    fn pool_replay_budget_fails_explicitly_and_does_not_keep_partial_results() {
-        let mut pool = EmissionPool::default();
-        for _ in 0..2 {
-            let error = pool
-                .advance(Duration::from_secs(100), 100_000., 1, [0.000_001; 2], SEED)
-                .unwrap_err();
-            assert!(error.to_string().contains("particle frame work exceeds"));
-            assert!(pool.living.is_empty());
-            assert!(pool.last_time.is_none());
-        }
-        pool.advance(Duration::from_secs(1), 10000., 1, [0.001; 2], SEED)
-            .unwrap();
-        assert_eq!(pool.living.len(), 1);
-        assert_eq!(
-            pool.deaths.len(),
-            1,
-            "memory stays bounded by pool capacity"
-        );
-    }
-
-    #[test]
     fn invalid_inputs_are_rejected() {
         let mut config = system();
         config.rate = 100.0;
         assert!(
             Simulation::new(&config, SEED)
                 .expect("bounded saturated pool")
-                .pool
-                .is_some()
+                .schedule
+                .emitter
+                .remembers()
         );
         config.rate = 10.0;
         config.oscillation_mask[0] = f32::NAN;
@@ -4403,114 +2343,26 @@ mod gpu_tests {
         );
     }
 
+    /// A refused frame forgets its half-made state: the next one that fits is drawn.
     #[test]
-    #[ignore = "requires local real snow scene via WLR_REAL_SCENE_ROOT/WLR_SHARED_ASSETS and Vulkan"]
-    fn real_saturated_snow_scene_preserves_background_and_replays_particles() {
-        let root =
-            std::env::var_os("WLR_REAL_SCENE_ROOT").expect("explicit real scene root required");
-        let assets =
-            std::env::var_os("WLR_SHARED_ASSETS").expect("explicit shared assets required");
-        let mut scene = wlr_content::load_scene(
-            std::path::Path::new(&root),
-            Some(std::path::Path::new(&assets)),
-        )
-        .unwrap();
-        assert_eq!([scene.width, scene.height], [1920, 1080]);
-        assert_eq!(scene.images.len(), 1);
-        assert_eq!(scene.particles.len(), 1);
-        let system = &scene.particles[0];
-        assert_eq!(
-            (
-                system.max_count,
-                system.rate,
-                system.lifetime,
-                system.start_time
-            ),
-            (360, 25., [8., 20.], 15.),
-            "pinned real snow profile"
-        );
+    #[ignore = "requires Vulkan; a refused particle frame and the one after it"]
+    fn a_scene_goes_on_after_a_refused_frame() {
+        let mut system = super::tests::system();
+        system.placement.worldspace = true;
+        let scene = super::fireworks_tests::scene(vec![system], [64, 64]);
         let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
-        let particles = std::mem::take(&mut scene.particles);
-        let mut background_renderer =
-            crate::SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
-        let background = background_renderer
-            .capture(&gpu, [1920, 1080], Duration::ZERO, 0)
-            .unwrap();
-        assert!(
-            background
-                == scene.images[0]
-                    .source
-                    .as_texture()
-                    .expect("texture fixture")
-                    .rgba,
-            "unmodified background asset must survive at native resolution"
-        );
-        scene.particles = particles;
-        let mut renderer =
-            crate::SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
-        let mut first = None;
-        let mut previous = None;
-        for second in [0, 2, 20, 60, 0] {
-            let pixels = renderer
-                .capture(&gpu, [1920, 1080], Duration::from_secs(second), 0)
-                .unwrap();
-            let changed = pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(background.as_chunks::<4>().0)
-                .filter(|(a, b)| a != b)
-                .count();
-            assert!(
-                (100..200000).contains(&changed),
-                "visible localized snow expected, t={second}: {changed}"
-            );
-            assert!(
-                pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(background.as_chunks::<4>().0)
-                    .all(|(a, b)| a[0] >= b[0] && a[1] >= b[1] && a[2] >= b[2]),
-                "additive snow cannot darken background"
-            );
-            let pool = renderer.particles.systems[0]
-                .state
-                .simulation
-                .pool
-                .as_ref()
-                .expect("saturating path");
-            assert!(pool.living.len() <= 360);
-            println!(
-                "real snow t={second}: changed_pixels={changed}, living={}, admitted={}, attempted={}",
-                pool.living.len(),
-                pool.admitted,
-                (second + 15) * 25
-            );
-            if second == 60 {
-                assert!(
-                    pool.admitted < (second + 15) * 25,
-                    "real scene must exercise capacity drops"
-                );
-            }
-            if let Some(previous) = &previous {
-                assert!(
-                    pixels != *previous,
-                    "real particles must move/recycle over time"
-                );
-            }
-            if let Some(first) = &first {
-                if second == 0 {
-                    assert!(
-                        pixels == *first,
-                        "backward replay must restore exact real scene frame"
-                    );
-                }
-            } else {
-                first = Some(pixels.clone());
-            }
-            previous = Some(pixels);
-        }
+        let mut renderer = crate::pipeline_builds::scope(&gpu, |builds| {
+            ParticleRenderer::new(&gpu, builds, &scene, wgpu::TextureFormat::Rgba8Unorm)
+        })
+        .unwrap();
+        let time = Duration::from_secs(1);
+        let sound = renderer.systems[0].state.params.model;
+        renderer.systems[0].state.params.model[0][0] = f32::MAX;
+        let error = renderer.prepare(&gpu, time).unwrap_err();
+        assert!(error.to_string().contains("exceeds finite storage"));
+        renderer.systems[0].state.params.model = sound;
+        let prepared = renderer.prepare(&gpu, time).unwrap();
+        assert_eq!(prepared.systems[0].count, 10);
     }
 
     #[test]
@@ -4747,6 +2599,9 @@ mod frame_reuse_tests;
 #[path = "particles/parallel_tests.rs"]
 mod parallel_tests;
 #[cfg(test)]
+#[path = "particles/pointer_attract_tests.rs"]
+mod pointer_attract_tests;
+#[cfg(test)]
 #[path = "particles/wave2_bench_tests.rs"]
 mod wave2_bench_tests;
 #[cfg(test)]
@@ -4767,16 +2622,10 @@ fn a_random_colour_lies_on_the_line_between_both_authored_colours() {
     let mut distinct = std::collections::BTreeSet::new();
     for birth in 0..16 {
         let time = Duration::from_millis(1);
-        let [r, g, b, _] = greys
-            .particle_state(birth, time, 0.001, true)
-            .unwrap()
-            .color;
+        let [r, g, b, _] = greys.particle_state(birth, time, 0.001).unwrap().color;
         assert!(r == g && g == b, "{r} {g} {b}");
         distinct.insert(r.to_bits());
-        let [r, g, b, _] = mixed
-            .particle_state(birth, time, 0.001, true)
-            .unwrap()
-            .color;
+        let [r, g, b, _] = mixed.particle_state(birth, time, 0.001).unwrap().color;
         assert!((r + g - 1.).abs() < 1e-6 && (b - 0.5).abs() < 1e-6);
     }
     assert!(distinct.len() > 8);
@@ -4874,10 +2723,3 @@ fn camera_translation_is_world_axis_render_only_and_preserves_frozen_model_and_t
         assert!(make_uniform(&system, [200, 100]).is_err());
     }
 }
-
-#[path = "particles/birth_cache.rs"]
-mod birth_cache;
-
-#[cfg(test)]
-#[path = "particles/birth_cache_tests.rs"]
-mod birth_cache_tests;

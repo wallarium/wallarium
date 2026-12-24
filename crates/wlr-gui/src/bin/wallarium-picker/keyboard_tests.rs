@@ -10,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -453,7 +456,10 @@ fn alone(name: &str, test: impl FnOnce(&Desk)) {
     if let Some(dir) = std::env::var_os(CHILD) {
         return test(&Desk::open(Path::new(&dir)));
     }
-    let dir = std::env::temp_dir().join(format!("wlr-gui-keys-{}-{name}", std::process::id()));
+    // Short: the manager's socket is in it, and the path of a socket has 107 bytes at most.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("wlr-keys-{}-{number}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a directory");
     let at = |path: &str| -> PathBuf { dir.join(path) };
     let output = Command::new(std::env::current_exe().expect("this test"))

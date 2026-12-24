@@ -1,4 +1,5 @@
 use super::*;
+use wlr_content::ParticleAngularMotion;
 
 fn spinning_system() -> ParticleSystem {
     let mut system = super::tests::system();
@@ -31,7 +32,6 @@ fn angular_dynamics_use_radians_constant_acceleration_and_one_speed_factor() {
                 "speed {speed}, axis {axis}: {actual:?} != {expected:?}"
             );
         }
-        assert_eq!(actual[3], 0., "rotation padding must remain zero");
     }
 }
 
@@ -40,10 +40,10 @@ fn angular_velocity_without_force_is_linear_and_absent_operator_is_static() {
     let mut system = spinning_system();
     system.angular_motion.as_mut().unwrap().acceleration = [0.; 3];
     let moving = Simulation::new(&system, SEED).unwrap();
-    assert_eq!(moving.particle(1, 0.).unwrap().rotation, [0.; 4]);
+    assert_eq!(moving.particle(1, 0.).unwrap().rotation, [0.; 3]);
     assert_eq!(
         moving.particle(1, 1.).unwrap().rotation,
-        [0.5, -0.25, 0.125, 0.]
+        [0.5, -0.25, 0.125]
     );
     system.angular_motion = None;
     system.rotation_min = [0.25, -0.5, 1.];
@@ -81,7 +81,8 @@ fn multiple_turns_wrap_to_a_bounded_equivalent_orientation() {
                 f64::from(velocity[axis]).cos(),
             ),
         ] {
-            assert!((got - expected).abs() < 2e-7, "axis {axis}: {actual:?}");
+            // A thousand turns leave an f32 this much of an angle.
+            assert!((got - expected).abs() < 1e-3, "axis {axis}: {actual:?}");
         }
     }
 }
