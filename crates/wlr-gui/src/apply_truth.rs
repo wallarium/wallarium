@@ -2250,4 +2250,23 @@ mod tests {
         );
         assert_eq!(window.notices, [applied()], "one notice, for the second");
     }
+
+    /// The reply was lost after the save. The wallpaper has a speed of its own in
+    /// the settings file, which the window did not ask for: it is ours all the same.
+    #[test]
+    fn a_lost_reply_is_made_up_with_the_settings_of_the_wallpaper() {
+        let mut window = Window::default();
+        let batch = window.begin(&["eDP-1"]);
+        window.accepted_pending(batch, &to("eDP-1", "/w/new"), 11, Instant::now());
+        let mut st = desk();
+        st.revision = 11;
+        let own = Assignment {
+            playback_rate: crate::playback::field_of(150),
+            ..Assignment::new("eDP-1", "/w/new")
+        };
+        st.outputs[0].desired = Some(own.clone());
+        st.outputs[0].confirmed = Some(own);
+        assert_eq!(window.feedback.snapshot(&st), [applied()]);
+        assert!(!window.feedback.is_waiting(batch));
+    }
 }

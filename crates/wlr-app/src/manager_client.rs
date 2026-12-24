@@ -95,12 +95,20 @@ fn told(chosen: &[String], without_effect: &[WithoutEffect], status: &Status) ->
         .filter_map(|output| {
             let absent = output.absent.as_ref()?;
             let name = output.wallpaper.as_deref().unwrap_or("?");
-            Some(format!("\n  {}: {}", output.name, missing(name, absent)))
+            let stays = match output.desired {
+                Some(_) => "; the previous wallpaper stays",
+                None => "",
+            };
+            Some(format!(
+                "\n  {}: {}{stays}",
+                output.name,
+                missing(name, absent)
+            ))
         })
         .collect();
     ensure!(
         absent.is_empty(),
-        "the change is accepted, but a chosen wallpaper cannot be shown and the previous one stays:{absent}"
+        "the change is accepted, but a chosen wallpaper cannot be shown:{absent}"
     );
     Ok(())
 }
@@ -1052,6 +1060,7 @@ mod tests {
             error.contains("DP-1: there is no wallpaper auorra"),
             "{error}"
         );
+        assert!(!error.contains("stays"), "nothing was there: {error}");
         let base = status(json!({"code":"base-not-found","base":"12"}));
         let error = super::told(&chosen, &[], &base).unwrap_err().to_string();
         assert!(error.contains("the wallpaper 12"), "{error}");

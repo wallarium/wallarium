@@ -8,6 +8,7 @@ import { Backend } from "backend.slint";
 import { Button, Callout, Icon, IconButton, Spinner, TextField, Toggle } from "widgets.slint";
 import { ServiceBackend } from "service.slint";
 import { FocusTarget } from "focus.slint";
+import { SettingsFileTrouble } from "settings_file.slint";
 
 // A recommended first wallpaper.
 export struct PickData {
@@ -207,6 +208,7 @@ component LibraryStep inherits VerticalLayout {
         title: @tr("Where are your wallpapers?");
         text: @tr("The app finds Wallpaper Engine in Steam libraries and can show your own folders. The engine scans nothing itself: paths are passed to it explicitly.");
     }
+    if Backend.settings-trouble != 0: SettingsFileTrouble { }
     // Opened with no source at all: the focus starts in the folder field.
     init => {
         if Onboarding.first-focus == 2 {
@@ -219,6 +221,7 @@ component LibraryStep inherits VerticalLayout {
         folder-field := TextField {
             horizontal-stretch: 1;
             placeholder: @tr("/path/to/wallpaper folder or project");
+            enabled: Backend.settings-trouble == 0;
             text <=> Backend.new-folder;
             accepted => { Backend.add-folder(); }
         }
@@ -226,7 +229,7 @@ component LibraryStep inherits VerticalLayout {
             text: @tr("Add folder");
             has-icon: true;
             icon: @image-url("icons/plus.svg");
-            enabled: Backend.new-folder != "";
+            enabled: Backend.settings-trouble == 0 && Backend.new-folder != "";
             clicked => { Backend.add-folder(); }
         }
         rescan := Button {
@@ -297,6 +300,7 @@ component LibraryStep inherits VerticalLayout {
             if source.kind != 2: Toggle {
                 y: (parent.height - self.height) / 2;
                 label: Labels.source(source.kind);
+                enabled: Backend.settings-trouble == 0;
                 checked: source.enabled;
                 toggled(v) => { Onboarding.toggle-source(source.path, v); }
             }
@@ -304,6 +308,8 @@ component LibraryStep inherits VerticalLayout {
                 y: (parent.height - self.height) / 2;
                 icon: @image-url("icons/trash.svg");
                 label: @tr("Remove folder");
+                enabled: Backend.settings-trouble == 0;
+                opacity: Backend.settings-trouble == 0 ? 1 : 0.5;
                 clicked => { Backend.remove-folder(source.path); }
             }
         }
@@ -327,6 +333,7 @@ component AssetsStep inherits VerticalLayout {
         font-size: Theme.font-s;
         wrap: word-wrap;
     }
+    if Backend.settings-trouble != 0: SettingsFileTrouble { }
     // Opened without assets: the focus starts in their folder field.
     init => {
         if Onboarding.first-focus == 3 {
@@ -339,12 +346,13 @@ component AssetsStep inherits VerticalLayout {
         assets-field := TextField {
             horizontal-stretch: 1;
             placeholder: @tr("/path/to/wallpaper_engine/assets");
+            enabled: Backend.settings-trouble == 0;
             text <=> Onboarding.assets-input;
             accepted => { Onboarding.set-assets(); }
         }
         Button {
             text: @tr("Use this folder");
-            enabled: Onboarding.assets-input != "";
+            enabled: Backend.settings-trouble == 0 && Onboarding.assets-input != "";
             clicked => { Onboarding.set-assets(); }
         }
     }
@@ -363,6 +371,7 @@ component AssetsStep inherits VerticalLayout {
             Button {
                 text: @tr("Use the one found in Steam");
                 compact: true;
+                enabled: Backend.settings-trouble == 0;
                 clicked => { Onboarding.reset-assets(); }
             }
         }

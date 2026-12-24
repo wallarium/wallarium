@@ -157,6 +157,12 @@ fn serve(stream: UnixStream, manager: &Mutex<Manager>) -> Option<()> {
         Request::Inspect { .. } => Reply::Inspect(inspect()),
         Request::Change(change) => {
             let own = |assignment: &mut Assignment| {
+                for monitors in &change.monitors {
+                    let fps = monitors.set.get("fps").and_then(|fps| fps.as_u64());
+                    if monitors.outputs.contains(&assignment.output) && fps.is_some() {
+                        assignment.fps = fps.and_then(|fps| fps.try_into().ok());
+                    }
+                }
                 for wallpaper in &change.wallpapers {
                     let outputs = wallpaper.outputs.as_ref();
                     if outputs.is_none_or(|outputs| outputs.contains(&assignment.output)) {
@@ -607,5 +613,33 @@ fn ctrl_enter_works_after_another_page() {
         }
         desk.ctrl_enter(0);
         desk.wait("applied", |desk| desk.applied().len() == 1);
+    });
+}
+
+/// The service has not answered «Apply» yet, and the user goes on.
+#[test]
+fn an_edit_made_before_the_answer_stays() {
+    const PAUSE: i32 = 2;
+    alone("an_edit_made_before_the_answer_stays", |desk| {
+        let backend = desk.backend();
+        backend.set_page(1);
+        backend.invoke_page_changed(1);
+        desk.settle();
+        backend.set_edit_fps(48.0);
+        backend.invoke_settings_edited();
+        assert!(backend.get_settings_dirty());
+        backend.invoke_settings_apply();
+        assert!(backend.get_settings_busy());
+        backend.set_edit_occ_mode(PAUSE);
+        backend.invoke_settings_edited();
+        desk.wait("the answer", |desk| !desk.backend().get_settings_busy());
+        desk.settle();
+        assert_eq!(desk.changes().len(), 1);
+        assert_eq!(backend.get_edit_fps().round() as i32, 48);
+        assert_eq!(backend.get_edit_occ_mode(), PAUSE);
+        assert!(
+            backend.get_settings_dirty(),
+            "it waits for the next «Apply»"
+        );
     });
 }

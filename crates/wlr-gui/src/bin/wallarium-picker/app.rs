@@ -2675,19 +2675,9 @@ impl App {
     /// or one the service shows.
     fn wallpaper_name(&self, dir: &Path) -> Option<String> {
         let entry = self.entries.iter().find(|entry| entry.dir == dir);
-        entry.and_then(|entry| entry.name.clone()).or_else(|| {
-            let status = self.status.as_ref()?;
-            // `wallpaper` of an output is the one of the file, which it may not show.
-            let mut showing = status.outputs.iter().filter(|o| o.absent.is_none());
-            let shown = showing.find(|output| {
-                let desired = output.desired.as_ref();
-                desired.is_some_and(|desired| assign::shown_dir(desired) == dir)
-            });
-            let sound = || status.wallpapers.iter().find(|sound| sound.key == dir);
-            shown
-                .and_then(|output| output.wallpaper.clone())
-                .or_else(|| sound()?.name.clone())
-        })
+        entry
+            .and_then(|entry| entry.name.clone())
+            .or_else(|| change::name_in(self.status.as_ref()?, dir))
     }
 
     /// Queues a command.
