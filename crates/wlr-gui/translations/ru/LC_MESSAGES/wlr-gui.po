@@ -2124,8 +2124,26 @@ msgstr "Значки рабочего стола не переключены"
 msgid "The settings file is read-only"
 msgstr "Файл настроек доступен только для чтения"
 
-msgid "There is a mistake in the settings file"
-msgstr "В файле настроек ошибка"
+msgid "There is a mistake in the settings file: line {}"
+msgstr "В файле настроек ошибка: строка {}"
+
+msgid "The settings file is empty"
+msgstr "Файл настроек пуст"
+
+msgid "The settings file is gone"
+msgstr "Файл настроек пропал"
+
+msgid "The earlier settings stay in force."
+msgstr "Действуют прежние настройки."
+
+msgid "The wallpapers from before the service restarted stay."
+msgstr "Остаются обои, которые стояли до перезапуска службы."
+
+msgid "Until it is corrected, language, appearance and library cannot be changed here."
+msgstr "Пока файл не исправлен, язык, оформление и библиотеку здесь не изменить."
+
+msgid "The settings file is not in use; the earlier settings are"
+msgstr "Файл настроек не действует, остались прежние настройки"
 
 msgid "The settings file cannot be read"
 msgstr "Файл настроек не читается"
@@ -2133,44 +2151,17 @@ msgstr "Файл настроек не читается"
 msgid "Language, appearance and library are changed in the file itself: {}"
 msgstr "Язык, оформление и библиотека меняются в самом файле: {}"
 
-msgid "Line {} of {}. Until it is corrected, language, appearance and library cannot be changed here. “wallarium config check” explains every mistake."
-msgstr "Строка {}, файл {}. Пока она не исправлена, язык, оформление и библиотеку здесь не изменить. Каждую ошибку объясняет команда «wallarium config check»."
-
 msgid "The settings file is read-only."
 msgstr "Файл настроек доступен только для чтения."
 
 msgid "There is a mistake in line {} of the settings file."
 msgstr "Ошибка в строке {} файла настроек."
 
-msgid "There is no such file."
-msgstr "Такого файла нет."
-
-msgid "A link on the way leads nowhere."
-msgstr "Ссылка на пути к нему никуда не ведёт."
-
-msgid "It is not a file."
-msgstr "Это не файл."
-
-msgid "It is larger than 1 MiB."
-msgstr "Он больше 1 МиБ."
-
-msgid "It belongs to another user."
-msgstr "Он принадлежит другому пользователю."
-
-msgid "Every user of this computer can change it. Take that permission away."
-msgstr "Его может изменить любой пользователь компьютера. Снимите это право."
-
-msgid "Another program is writing into it."
-msgstr "В него пишет другая программа."
-
 msgid "The settings file cannot be read: {}"
 msgstr "Файл настроек не читается: {}"
 
 msgid "The settings file cannot be written: {}"
 msgstr "Файл настроек не записывается: {}"
-
-msgid "Another program saves it again and again."
-msgstr "Другая программа сохраняет его снова и снова."
 
 msgid "The settings are not written yet. The window keeps trying."
 msgstr "Настройки ещё не записаны. Окно продолжает пробовать."

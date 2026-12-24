@@ -260,7 +260,7 @@ fn page_entries_use_the_background_of_their_container() {
     };
 
     for (source, declaration, background) in [
-        (APP, "\n                PageEnter {", "Theme.bg"),
+        (APP, "\n                    PageEnter {", "Theme.bg"),
         (APP, "if root.monitors-visited: PageEnter {", "Theme.bg"),
         (
             APP,

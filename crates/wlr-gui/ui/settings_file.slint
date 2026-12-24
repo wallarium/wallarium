@@ -1,15 +1,23 @@
-// Why the settings cannot be changed from the window now: the page of settings
-// and the setup wizard say it the same way.
+// What is wrong with the settings file. One text wherever it is said: above every
+// page while the file does not act, on the page of settings while it only cannot
+// be written, and in the setup wizard, which covers both.
 
 import { Backend } from "backend.slint";
-import { Callout } from "widgets.slint";
+import { Button, Callout } from "widgets.slint";
 
 export component SettingsFileTrouble inherits Callout {
-    tone: Backend.settings-trouble == 1 ? 0 : 2;
-    title: Backend.settings-trouble == 1 ? @tr("The settings file is read-only")
-        : Backend.settings-trouble == 2 ? @tr("There is a mistake in the settings file")
-        : @tr("The settings file cannot be read");
-    text: Backend.settings-trouble == 1 ? @tr("Language, appearance and library are changed in the file itself: {}", Backend.settings-file)
-        : Backend.settings-trouble == 2 ? @tr("Line {} of {}. Until it is corrected, language, appearance and library cannot be changed here. “wallarium config check” explains every mistake.", Backend.settings-mistake-line, Backend.settings-file)
-        : Backend.settings-file + ": " + Backend.settings-unreadable;
+    tone: Backend.file-does-not-act ? 2 : 0;
+    title: Backend.file-trouble-title;
+    text: Backend.file-trouble-text;
+    if Backend.file-trouble-folder != "": HorizontalLayout {
+        padding-top: 4px;
+        alignment: start;
+        Button {
+            text: @tr("Open folder");
+            compact: true;
+            has-icon: true;
+            icon: @image-url("icons/folder.svg");
+            clicked => { Backend.open-folder(Backend.file-trouble-folder); }
+        }
+    }
 }

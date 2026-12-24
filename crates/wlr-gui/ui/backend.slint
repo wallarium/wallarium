@@ -375,10 +375,14 @@ export global Backend {
     in-out property <bool> prefetch-verdicts: true;
     // The person's settings file (settings_keeper::Trouble): 0 it can be changed,
     // 1 read-only, 2 a mistake in `settings-mistake-line`, 3 unreadable.
-    in property <string> settings-file;
-    in property <int> settings-trouble: 0;
-    in property <int> settings-mistake-line;
-    in property <string> settings-unreadable;
+    // The window cannot write its own settings into the file.
+    in property <bool> settings-locked;
+    // What is wrong with the settings file; an empty title: nothing.
+    in property <string> file-trouble-title;
+    in property <string> file-trouble-text;
+    in property <string> file-trouble-folder;
+    // What the person wrote there does not act: said above every page.
+    in property <bool> file-does-not-act;
     // Interface language: 0 system, 1 English, 2 Russian (i18n::LanguageChoice).
     in-out property <int> language-choice: 0;
 

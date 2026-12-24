@@ -22,6 +22,7 @@ pub mod catalog;
 pub mod change;
 pub mod desktop_warning;
 pub mod errors;
+pub mod file_trouble;
 pub mod fit;
 pub mod frames;
 pub mod grid;

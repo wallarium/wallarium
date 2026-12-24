@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use wlr_config::{Busy, Change, ReadError, Settings, SettingsFile, UpdateError};
+use wlr_config::{Change, Problem, ReadError, Settings, SettingsFile, UpdateError, words};
 use wlr_control::socket_watch::Waker;
 
 use crate::{prefs::Prefs, tr};
@@ -22,8 +22,8 @@ use crate::{prefs::Prefs, tr};
 pub enum Trouble {
     /// The person has closed the file for writing, or it is not theirs.
     ReadOnly,
-    /// The first mistake is in this line.
-    Mistake(usize),
+    /// The first mistake.
+    Mistake(Problem),
     /// It cannot be read, for this reason.
     Unreadable(String),
 }
@@ -78,7 +78,7 @@ impl Seen {
             .find(|problem| problem.severity() == wlr_config::Severity::Error);
         match mistake {
             Some(problem) => Self {
-                trouble: Some(Trouble::Mistake(problem.place.line)),
+                trouble: Some(Trouble::Mistake(problem.clone())),
                 ..nothing
             },
             None => Self {
@@ -113,19 +113,9 @@ impl Seen {
 /// Why the file cannot be read, in the interface language.
 fn unreadable(error: &ReadError) -> String {
     match error {
-        ReadError::Missing => tr!("There is no such file.").to_owned(),
-        ReadError::BrokenLink => tr!("A link on the way leads nowhere.").to_owned(),
-        ReadError::NotAFile => tr!("It is not a file.").to_owned(),
-        ReadError::TooLarge => tr!("It is larger than 1 MiB.").to_owned(),
-        ReadError::ForeignOwner => tr!("It belongs to another user.").to_owned(),
-        ReadError::WritableByAll => {
-            tr!("Every user of this computer can change it. Take that permission away.").to_owned()
-        }
-        ReadError::Busy(Busy::Saved) => tr!("Another program saves it again and again.").to_owned(),
-        ReadError::Busy(Busy::Written | Busy::Turn) | ReadError::Interrupted => {
-            tr!("Another program is writing into it.").to_owned()
-        }
+        // The title above it says already that the file cannot be read.
         ReadError::Io(error) => error.to_string(),
+        error => words::unreadable(error, words::Say(crate::i18n::language())).into_owned(),
     }
 }
 
@@ -449,7 +439,8 @@ mod tests {
         fs::write(&path, text).unwrap();
         let (keeper, news) = start(&path);
         seen(&news, |seen, _| {
-            seen.trouble == Some(Trouble::Mistake(3)) && seen.settings.is_none()
+            matches!(&seen.trouble, Some(Trouble::Mistake(problem)) if problem.place.line == 3)
+                && seen.settings.is_none()
         });
         assert!(
             shows(&Seen::now(&path), Theme::Dark),
@@ -509,7 +500,7 @@ mod tests {
         let lost = lost.expect_err("the change is not in the file");
         assert!(matches!(
             lost,
-            UpdateError::Read(ReadError::Busy(Busy::Turn))
+            UpdateError::Read(ReadError::Busy(wlr_config::Busy::Turn))
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\n");
     }

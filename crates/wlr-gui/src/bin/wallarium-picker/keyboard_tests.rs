@@ -29,8 +29,9 @@ use slint::{
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
-        Assignment, ClientFrame, Event, Inspect, Offer, OutputInfo, OutputStatus, PropertyValue,
-        Reply, Request, ServerFrame, ServerHello, SettingsChange, Stage, Status,
+        Assignment, ClientFrame, ConfigProblem, ConfigState, ConfigStatus, EarlierText,
+        EarlierTextCause, Event, Inspect, Offer, OutputInfo, OutputStatus, PropertyValue, Reply,
+        Request, ServerFrame, ServerHello, SettingsChange, Stage, Status,
     },
 };
 use wlr_gui::{
@@ -64,6 +65,19 @@ impl Manager {
         for output in &mut status.outputs {
             output.desired.iter_mut().for_each(&edit);
         }
+        self.publish();
+    }
+
+    /// Says what the service thinks of the settings file.
+    fn config(&mut self, config: ConfigStatus) {
+        let status = self.status.as_mut().expect("a status");
+        status.revision += 1;
+        status.config = Some(config);
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        let status = self.status.as_ref().expect("a status");
         let frame = ServerFrame::Event(Event::StatusChanged {
             seq: status.revision,
             status: status.clone(),
@@ -642,4 +656,80 @@ fn an_edit_made_before_the_answer_stays() {
             "it waits for the next «Apply»"
         );
     });
+}
+
+#[test]
+fn a_settings_file_that_does_not_act_is_said_until_it_is_corrected() {
+    alone(
+        "a_settings_file_that_does_not_act_is_said_until_it_is_corrected",
+        |desk| {
+            let path = wlr_gui::paths::settings_file().expect("its path");
+            let valid = std::fs::read_to_string(&path).expect("the settings");
+            let say = |because: Option<EarlierTextCause>, problems: Vec<ConfigProblem>| {
+                desk.manager
+                    .lock()
+                    .expect("the manager")
+                    .config(ConfigStatus {
+                        path: path.clone(),
+                        state: ConfigState::Saved {},
+                        problems,
+                        earlier_text: because.map(|because| EarlierText {
+                            because,
+                            saved_at: Some(1),
+                            reason: None,
+                        }),
+                    });
+            };
+            let backend = desk.backend();
+
+            // An editor that empties the file for a moment is not worth a word.
+            say(Some(EarlierTextCause::Empty), Vec::new());
+            desk.settle();
+            assert!(!backend.get_file_does_not_act(), "too early");
+            say(None, Vec::new());
+            desk.settle();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(1500) {
+                desk.turn();
+                assert!(!backend.get_file_does_not_act(), "it is over");
+            }
+
+            let line = valid.lines().count() + 2;
+            std::fs::write(&path, format!("{valid}[monitor.any]\nfsp = 30\n")).expect("a mistake");
+            say(
+                Some(EarlierTextCause::Mistakes),
+                vec![ConfigProblem {
+                    line,
+                    column: 1,
+                    key: Some("monitor.any.fsp".into()),
+                    code: "unknown-key".into(),
+                }],
+            );
+            desk.wait("the mistake is explained", |desk| {
+                let backend = desk.backend();
+                backend.get_file_does_not_act() && backend.get_file_trouble_text().contains("fps")
+            });
+            assert!(
+                backend
+                    .get_file_trouble_title()
+                    .ends_with(&format!("line {line}"))
+            );
+            assert!(backend.get_settings_locked());
+
+            // Another trouble takes its place at once.
+            say(Some(EarlierTextCause::Missing), Vec::new());
+            desk.wait("the file is gone", |desk| {
+                desk.backend().get_file_trouble_title() == "The settings file is gone"
+            });
+
+            std::fs::write(&path, &valid).expect("the settings");
+            say(None, Vec::new());
+            desk.wait("all is well", |desk| {
+                let backend = desk.backend();
+                !backend.get_file_does_not_act()
+                    && backend.get_file_trouble_title().is_empty()
+                    && !backend.get_settings_locked()
+            });
+        },
+    );
 }

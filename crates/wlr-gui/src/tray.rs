@@ -13,6 +13,7 @@ use crate::{
         compat::needs_browser_package,
         project::{ProjectType, read_project},
     },
+    file_trouble::FileTrouble,
     link::Offline,
     model::{Activity, failed, restarts_itself},
     problem, tr,
@@ -54,6 +55,8 @@ pub struct Summary {
     pub reconfiguring: Vec<String>,
     /// Monitors whose failed wallpaper starts again by itself ([`restarts_itself`]).
     pub restarts_itself: Vec<String>,
+    /// What is wrong with the settings file while an earlier text acts.
+    pub file_trouble: Option<String>,
 }
 
 /// What a tray menu item does.
@@ -130,6 +133,7 @@ impl Summary {
             failures: Vec::new(),
             reconfiguring: Vec::new(),
             restarts_itself: Vec::new(),
+            file_trouble: None,
         }
     }
 
@@ -191,6 +195,8 @@ impl Summary {
             failures,
             reconfiguring: names(&|o| o.transition.is_some()),
             restarts_itself: names(&restarts_itself),
+            file_trouble: FileTrouble::of_service(status.config.as_ref())
+                .map(|trouble| trouble.title()),
         }
     }
 
@@ -218,6 +224,8 @@ impl Summary {
             let names = [&self.reconfiguring[..], &self.restarts_itself[..]].concat();
             lines.push(tr!("Restarting: {}", names.join(", ")));
         }
+        lines.extend(self.file_trouble.clone());
+        lines.retain(|line| !line.is_empty());
         lines.join("\n")
     }
 
@@ -262,6 +270,9 @@ impl Summary {
         }
         if !self.restarts_itself.is_empty() {
             menu.push(MenuEntry::Note(Text::RestartDueNote.get()));
+        }
+        if self.file_trouble.is_some() {
+            menu.push(MenuEntry::Note(Text::SettingsFileNote.get()));
         }
         if let Mood::Offline(offline) = self.mood {
             menu.push(MenuEntry::Note(Text::of_offline(offline).get()));
@@ -317,6 +328,7 @@ pub enum Text {
     Failed,
     ReconfiguringNote,
     RestartDueNote,
+    SettingsFileNote,
 }
 
 impl Text {
@@ -359,6 +371,9 @@ impl Text {
             Self::ReconfiguringNote => tr!("Restarting… the screens blanked for a moment"),
             Self::RestartDueNote => {
                 tr!("The wallpaper stopped with an error and starts again by itself")
+            }
+            Self::SettingsFileNote => {
+                tr!("The settings file is not in use; the earlier settings are")
             }
         }
     }
@@ -730,5 +745,26 @@ mod tests {
             assert_eq!(given_up.mood, Mood::Error, "{stage:?} {state:?}");
             assert!(!given_up.is_restarting());
         }
+    }
+
+    #[test]
+    fn a_settings_file_that_does_not_act_is_said_in_the_tray() {
+        use crate::file_trouble::tests::{config, earlier};
+        use wlr_control::protocol::EarlierTextCause;
+
+        let mut shown = status(vec![output("DP-1", Stage::Active, false, true)]);
+        let fine = Summary::of(&shown);
+        assert_eq!(fine.description(), "Running: 1 / 1");
+
+        shown.config = Some(config(earlier(EarlierTextCause::Mistakes)));
+        let broken = Summary::of(&shown);
+        assert_eq!(broken.mood, Mood::Running, "the wallpapers are fine");
+        assert_eq!(
+            broken.description(),
+            "Running: 1 / 1\nThere is a mistake in the settings file: line 2"
+        );
+        let note = MenuEntry::Note(Text::SettingsFileNote.get());
+        assert!(broken.menu().contains(&note));
+        assert!(!fine.menu().contains(&note));
     }
 }

@@ -9,6 +9,7 @@ description = "A person's settings: the file, its problems and edits, and what t
 
 [dependencies]
 wlr-control.workspace = true
+wlr-host-env.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml_edit.workspace = true
