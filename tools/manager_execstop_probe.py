@@ -107,8 +107,8 @@ def main():
             recovery = service_recovery(current)
             require(recovery["automatic_supported"] is True,
                     f"service_recovery unsupported: {recovery.get('unsupported_reason')}")
-            require(recovery["previous_scope_extinct"] is False,
-                    "start after a clean quiesce must not be a recovery")
+            require(current["previous_owner_unconfirmed"] is False,
+                    "start after a clean quiesce must wait for nobody")
             return current
 
         def stop(kind):

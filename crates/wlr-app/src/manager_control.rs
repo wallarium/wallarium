@@ -1573,7 +1573,7 @@ impl Server {
             .map(|name| {
                 let state = self.state.outputs.get(name);
                 let worker = self.candidates.get(name).or_else(|| self.active.get(name));
-                let stage = if self.unclean_owner {
+                let stage = if self.previous.is_some() {
                     protocol::Stage::RecoveryRequired
                 } else if self.waits_for_restart(name) {
                     // The manager starts it again by itself: the output has
@@ -1703,7 +1703,7 @@ impl Server {
         Status {
             revision: self.revision,
             durability_unknown: self.uncertain,
-            previous_owner_unconfirmed: self.unclean_owner,
+            previous_owner_unconfirmed: self.previous.is_some(),
             last_error: self.last_error.clone(),
             desktop_policy: protocol::DesktopPolicyStatus {
                 mode: match self.desktop.mode {

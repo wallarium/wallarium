@@ -276,8 +276,9 @@ impl Refusals {
             MAX_BYTES,
             "version",
             FILE_VERSION,
+            |document| decode(document, &engine),
         ) {
-            Ok(document) => document.map(|value| decode(value, &engine)).transpose(),
+            Ok(order) => Ok(order),
             Err(error) if error.is::<SetAsideError>() => return Err(error),
             Err(error) => Err(error),
         };

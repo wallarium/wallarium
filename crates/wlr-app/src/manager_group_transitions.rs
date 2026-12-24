@@ -2873,7 +2873,7 @@ impl Server {
             .context("accepted intent missing from Store")?;
         let mut document: Value = serde_json::from_slice(&bytes)?;
         document["confirmed"] = serde_json::from_slice(&self.state.confirmed().encode()?)?;
-        match self.write_store(&mut document, true)? {
+        match self.write_store(&mut document)? {
             Durability::Durable => Ok(()),
             Durability::VisibleNotSynced(reason) => {
                 self.uncertain = true;

@@ -432,7 +432,7 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
   владельца) и защищено блокировкой от двух одновременных writer-процессов.
 - Схемы состояния manager: `intent.json` — 9, `manager.json` — 6,
   `outputs.json` — 1, `topology-refusals.json` — 1,
-  `service-epoch.json` — 4, `desktop-policy.json` — 2. При другой или нечитаемой версии manager пишет одну
+  `desktop-policy.json` — 2. При другой или нечитаемой версии и при испорченном содержимом manager пишет одну
   строку в журнал, переименовывает файл в `<имя>.old-v<N>` (`<имя>.old-vunknown`,
   если версию прочитать нельзя) и стартует со значениями по умолчанию для этого файла.
 - В `intent.json` и `manager.json` рядом с `desired` поле `wallpaper_recency` хранит

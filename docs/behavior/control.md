@@ -989,7 +989,7 @@ Video — все три, Web и прочие — только умолчание
 
 | Код | Когда |
 | --- | --- |
-| `not-supported` | Для остановки с общим процессом показа manager требует аттестованный ExecStop текущего сервиса. Отказ возможен при другом процессе, другом unit или неподтверждённой эпохе. Причина и её kebab-case код — в `message` (`Shared ExecStop service attestation unavailable: <код>: <причина>`) |
+| `not-supported` | Для остановки с общим процессом показа manager требует аттестованный ExecStop текущего сервиса. Отказ возможен при другом процессе, другом unit или неаттестованном сервисе. Причина и её kebab-case код — в `message` (`Shared ExecStop service attestation unavailable: <код>: <причина>`) |
 | `recovery-required` | Есть ошибка manager, не подтверждена очистка предыдущего manager или output общего процесса ждёт `recover` |
 | `pending-transaction` | Идёт подготовка или смена обоев, состояние изменилось во время offer — повторить после |
 | `durability-uncertain` | Устойчивость Store не подтверждена |
@@ -1336,8 +1336,8 @@ JSON-объекту в строке, без обёртки `event`. От себ�
 - `revision` — номер последнего сохранённого намерения.
 - `durability_unknown` — устойчивость последней записи не подтверждена:
   мутации, кроме `stop`, отклоняются (`durability-uncertain`) до восстановления.
-- `previous_owner_unconfirmed` — очистка прежнего manager не подтверждена
-  (`recovery-required` для мутаций).
+- `previous_owner_unconfirmed` — ещё живы процессы прежнего manager. До их конца мутации
+  получают `recovery-required`, обои не запускаются; потом запускаются сами.
 - Назначения `confirmed` и `desired` — в формате файла назначений.
 - **Проблемы** — `last_error` (manager целиком), `outputs[].last_failure`,
   `outputs[].recovery` и `process.restart.reason` — это `null` или объект
@@ -1359,7 +1359,7 @@ JSON-объекту в строке, без обёртки `event`. От себ�
   | `script-worker-missing` | Обоям нужен SceneScript, а доверенного script worker нет. Самая конкретная причина: если сбой вызван этим, код — он, а не `activation-failed` или `restart-blocked` | `recovery`, `last_failure`, `restart.reason` |
   | `observation-failed` | Manager потерял канал управления работающего процесса показа | `recovery`, `last_failure` |
   | `cleanup-unconfirmed` | Прежний процесс показа не завершился к сроку: его выход, область или поверхности не подтверждены. Обои запустятся сами, когда конец доказан | `recovery`, `restart.reason`, `last_failure` |
-  | `previous-manager-unconfirmed` | Очистка прежнего manager не подтверждена (и `previous_owner_unconfirmed`) | `recovery` |
+  | `previous-manager-unconfirmed` | Ещё живы процессы прежнего manager (и `previous_owner_unconfirmed`), `message` их называет. Обои запустятся сами, когда они завершатся | `recovery` |
   | `restart-exhausted` | Обои падали или теряли compositor пять раз подряд или десять раз за час (`restart.state: exhausted`) | `recovery` |
   | `restart-blocked` | Обои не дошли до первого кадра, и вернуться не к чему: повтор дал бы тот же сбой (`restart.state: blocked`). Сам сбой — в `last_failure` | `recovery`, `restart.reason` |
   | `gpu-lost` | Видеокарта потеряна дважды за час, пока показывались эти обои. Виновник неизвестен. После первой потери код — `process-exited`, и обои запускаются снова. Потеря у процесса, пережившего сон машины, в счёт двух не идёт | `last_failure`, `restart.reason` |

@@ -1476,7 +1476,10 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
         "saving the desktop policy failed",
     ));
     assert!(fixture.server.quiesce_ready(false).unwrap().is_some());
-    fixture.server.unclean_owner = true;
+    fixture.server.previous = Some(previous::Previous::for_test(
+        &fixture.server.directory,
+        std::process::id(),
+    ));
     fixture.server.persist(None, true).unwrap();
     let before = fixture.server.store.read().unwrap();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());

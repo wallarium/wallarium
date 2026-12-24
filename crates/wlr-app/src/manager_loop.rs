@@ -5,6 +5,7 @@
 //! * a worker or group-root process exits (its pidfd);
 //! * the spare display process connects or exits (its handshake socket, its
 //!   pidfd), a parked display process exits (its pidfd);
+//! * a process of an earlier manager ends (its pidfd);
 //! * the shared [`Waker`]: a pushed control request, the accept thread's end,
 //!   a changed desktop signal (layout, idle, lock, power supply), a
 //!   managed-audio event or actor end, a change of the desktop outputs;
@@ -81,6 +82,13 @@ pub(super) fn run(
         // used is asked of the watch itself, so no step below depends on this
         // one coming first.
         if let Err(error) = server.poll_outputs() {
+            server.last_error = Some(crate::manager::problem(
+                wlr_control::protocol::ProblemCode::InternalError,
+                &bounded(&error),
+            ));
+            failed = true;
+        }
+        if let Err(error) = server.poll_previous(stop) {
             server.last_error = Some(crate::manager::problem(
                 wlr_control::protocol::ProblemCode::InternalError,
                 &bounded(&error),
@@ -210,6 +218,7 @@ fn wait(server: &Server, inputs: &LoopInputs<'_>, due: Option<Instant>) -> Resul
             .recovery
             .spare_fds()
             .chain(server.recovery.parked_fds())
+            .chain(server.previous.iter().flat_map(previous::Previous::fds))
             .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)),
     );
     let timeout = due.map(|due| {

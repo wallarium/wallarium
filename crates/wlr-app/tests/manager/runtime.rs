@@ -3875,74 +3875,6 @@ fn poll_worker_end(fixture: &mut Fixture, recovery_first: bool, empty_scope: Opt
     outcome
 }
 
-// The old manager reported the legacy policy for this unfenced launch.
-// The worker's first action also checks the existing admission ordering.
-#[cfg(target_os = "linux")]
-#[test]
-fn uncovered_unfenced_launch_requires_durable_epoch_invalidation_before_spawn() {
-    for fail_sync in [false, true] {
-        let mut fixture = Fixture::new();
-        let web = fixture.web_assignment("A");
-        fixture.install(vec![web.clone()]);
-        let server = &mut fixture.server;
-        server.service_epoch = Some(
-            service_recovery::Epoch::test_undelegated_bootstrap(&server.store, &server.directory)
-                .unwrap(),
-        );
-        let engine = fixture.root.join("observe-epoch");
-        let observed = server.directory.join("coverage-at-spawn");
-        fs::write(
-            &engine,
-            "#!/usr/bin/python3\n\
-             import json, pathlib, sys\n\
-             state = pathlib.Path(sys.argv[sys.argv.index('--connect') + 1]).parent\n\
-             epoch = json.loads((state / 'service-epoch.json').read_text())\n\
-             (state / 'coverage-at-spawn').write_text(epoch['coverage'])\n",
-        )
-        .unwrap();
-        fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
-        server.engine = File::open(engine).unwrap();
-        server.persist(None, true).unwrap();
-        let before = server.store.read().unwrap();
-        if fail_sync {
-            server.store.fail_next_directory_sync();
-        }
-
-        let ticket = Ticket {
-            request: 11,
-            connection: 0,
-        };
-        let error = server.spawn(&web, ticket).err().unwrap();
-        let epoch = server.service_epoch.as_ref().unwrap().status();
-        assert_eq!(epoch["coverage"], "unsupported-backend");
-        assert_eq!(server.store.read().unwrap(), before);
-        let persisted: Value =
-            serde_json::from_slice(&server.store.read_service_epoch().unwrap().unwrap()).unwrap();
-        assert_eq!(persisted["coverage"], "unsupported-backend");
-        if fail_sync {
-            assert!(format!("{error:#}").contains("service epoch durability is unconfirmed"));
-            assert_eq!(epoch["durability_unknown"], true);
-            assert_eq!(
-                server.recovery.status()["generations"][0]["root_created"],
-                false
-            );
-            assert!(!observed.exists());
-            let next = Ticket {
-                request: 12,
-                ..ticket
-            };
-            let error = server.spawn(&web, next).err().unwrap();
-            assert!(format!("{error:#}").contains("admission blocked by durability failure"));
-            assert!(!observed.exists());
-        } else {
-            assert!(format!("{error:#}").contains("worker exited during handshake"));
-            assert_eq!(epoch["durability_unknown"], false);
-            assert_eq!(fs::read_to_string(observed).unwrap(), "unsupported-backend");
-        }
-        assert_eq!(server.recovery.status()["policy"], "unsupported");
-    }
-}
-
 // The old scope-proof path dropped the candidate without canceling its pending
 // ticket or recording unconfirmed cleanup when recovery saw the exit first.
 #[cfg(target_os = "linux")]
@@ -4528,9 +4460,12 @@ fn quiesce_refuses_only_what_a_shutdown_cannot_prove() {
         fixture.server.quiesce_state().is_ok(),
         "a diagnostic holds nothing"
     );
-    fixture.server.unclean_owner = true;
+    fixture.server.previous = Some(previous::Previous::for_test(
+        &fixture.server.directory,
+        std::process::id(),
+    ));
     assert!(fixture.server.quiesce_state().is_err());
-    fixture.server.unclean_owner = false;
+    fixture.server.previous = None;
     fixture.server.recovery.mark_shutdown_unclean();
     assert!(
         fixture.server.quiesce_state().is_err(),
@@ -4747,30 +4682,6 @@ fn a_saved_stop_holds_only_in_its_session_and_engine() {
     assert!(!holds(&saved, same), "its files are others");
 }
 
-/// The census of the service does not answer for a Store that its last
-/// manager left marked as owning processes.
-#[cfg(target_os = "linux")]
-#[test]
-fn the_census_alone_does_not_settle_a_doubt() {
-    use wlr_control::protocol::ProblemCode;
-
-    for unclean in [false, true] {
-        let mut fixture = Fixture::new();
-        let assignment = fixture.assignment("A");
-        fixture.install(vec![assignment]);
-        let server = &mut fixture.server;
-        server.previous_doubts.insert(
-            "A".into(),
-            doubt::Doubt::new(ProblemCode::CleanupUnconfirmed, "before the stop").needed_by("A"),
-        );
-        let epoch =
-            service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100).unwrap();
-        server.unclean_owner = unclean;
-        server.enter_service(epoch, owned_scope::Recovery::default());
-        assert_eq!(server.output_requires_recovery("A"), unclean);
-    }
-}
-
 /// The manager of the next service over the stopped `fixture.server`'s Store;
 /// `attested`: the service census answered.
 #[cfg(target_os = "linux")]
@@ -4786,13 +4697,14 @@ pub(super) fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
     drop(std::mem::replace(&mut fixture.server, placeholder));
     let store = Store::reopen(&directory).unwrap();
     let epoch = if attested {
-        service_recovery::synthetic_bootstrap(&store, &directory, 100).unwrap()
+        service_recovery::synthetic_bootstrap(&store, &directory, 100)
     } else {
-        service_recovery::bootstrap(&store, &directory).unwrap()
+        service_recovery::bootstrap(&store, &directory).0
     };
+    let previous = previous::Previous::find(&directory, None).unwrap();
     let mut next =
         Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1)).unwrap();
-    next.enter_service(epoch, owned_scope::Recovery::default());
+    next.enter_service(epoch, owned_scope::Recovery::default(), previous);
     next
 }
 
@@ -9769,12 +9681,11 @@ fn independent_web_without_epoch_coverage_restarts_after_an_unclean_exit() {
     server.enabled.insert("A".into());
     server.state.outputs.get_mut("A").unwrap().running = true;
     server.recovery.test_capability(&fixture.root);
-    let mut epoch =
-        service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100).unwrap();
+    let mut epoch = service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100);
     // An earlier launch the epoch could not contain ended its coverage.
     assert!(matches!(
         epoch
-            .admit(&server.store, &unresolved, &bootstrap(&unresolved), false)
+            .admit(&unresolved, &bootstrap(&unresolved), false)
             .unwrap(),
         service_recovery::Admission::Unsupported
     ));
@@ -10994,8 +10905,11 @@ fn web_group_bootstrap_carries_its_browser_scope_and_pointer() {
         "without the service epoch"
     );
     let directory = server.directory.clone();
-    server.service_epoch =
-        Some(service_recovery::synthetic_bootstrap(&server.store, &directory, 100).unwrap());
+    server.service_epoch = Some(service_recovery::synthetic_bootstrap(
+        &server.store,
+        &directory,
+        100,
+    ));
     assert_eq!(
         server.launch_containment(&owner, ticket, &message).unwrap(),
         beneath,
