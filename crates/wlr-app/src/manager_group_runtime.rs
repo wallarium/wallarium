@@ -2731,23 +2731,14 @@ fn live_independent_worker(worker: &Worker) -> bool {
 }
 
 impl Server {
-    /// The running member on `name` of a group that is being separated
-    /// after its candidate refused its content (decision
-    /// `shared/refusal-cache`): group id and member index. It shows until
-    /// the separate process of `name` presents.
-    pub(crate) fn separating_member(&self, name: &str) -> Option<(String, usize)> {
-        self.separating.iter().find_map(|id| {
-            let group = self
-                .groups
-                .get(id)
-                .filter(|group| !group.stopping && !group.crashed)?;
-            let index = group.members.iter().position(|member| {
-                member.expected.address.output == name
-                    && !member.stop_requested
-                    && !member_detached(member)
-                    && member.stage != MemberStage::Failed
-            })?;
-            Some((id.clone(), index))
+    /// The plan has no process `id` any more: what still runs under it shows its
+    /// outputs until their next processes take over.
+    pub(super) fn group_gives_way(&self, id: &str) -> bool {
+        self.shared_desired.as_ref().is_none_or(|shared| {
+            shared
+                .specifications()
+                .iter()
+                .all(|specification| specification.id != id)
         })
     }
     /// A departing Shared member cannot satisfy a separate output that needs
@@ -2774,7 +2765,7 @@ impl Server {
             .values()
             .flat_map(|group| {
                 group.members.iter().filter(move |member| {
-                    !(self.separating.contains(&group.specification.id) && member_detached(member))
+                    !(member_detached(member) && self.group_gives_way(&group.specification.id))
                 })
             })
             .filter(|member| !released_to_independent(member, &self.active, &self.candidates))
@@ -3320,7 +3311,7 @@ impl Server {
         let mut result = Ok(());
         let mut rolled_back = false;
         let mut blocked = false;
-        let mut separated = self.separating.contains(&group.specification.id);
+        let mut separated = self.group_gives_way(&group.specification.id);
         if compositor_lost {
             group.crashed = true;
             if crashed_now {
@@ -4054,7 +4045,7 @@ impl Server {
                     Completion::ScopeExtinction
                 };
                 self.retain_group_terminal(&group, completion);
-                let separated = self.separating.remove(&id);
+                let separated = self.group_gives_way(&id);
                 for member in &group.members {
                     let name = &member.expected.address.output;
                     if member_detached(member) {
@@ -5129,7 +5120,7 @@ impl Server {
                 }
                 // Remaining group ownership gates the launches of a separating
                 // group until withdrawal or scope extinction.
-                if !self.separating.contains(&group.specification.id) {
+                if !self.group_gives_way(&group.specification.id) {
                     need(member);
                 }
                 self.state
