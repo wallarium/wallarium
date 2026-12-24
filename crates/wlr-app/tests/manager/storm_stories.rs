@@ -1092,6 +1092,12 @@ fn judge(
         ran_out,
     } = scene;
     let last = wish.choices.last().filter(|_| wish.on);
+    // The status is asked what it says, not believed: only the person switches a
+    // monitor off, or a refusal of what was chosen for one that was off.
+    let back_to_off = refused && wish.choices.iter().any(|choice| !choice.was_on);
+    if at_last && last.is_some() && !output.enabled && !back_to_off {
+        return Err("is switched off, and nobody did that".into());
+    }
     if [&output.last_failure, &output.recovery]
         .into_iter()
         .flatten()
