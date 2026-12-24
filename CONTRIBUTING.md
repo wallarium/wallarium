@@ -44,7 +44,7 @@ target/release/wallarium preview "$W" --assets "$A" \
 
 For a video, add `--video-hwdec "$PWD/target/release/wlr-video-hwdec"`; without it the CPU decodes.
 
-To use your build every day, see [installing a source build](docs/user/install.md#installing-a-source-build).
+To use your build every day, see [installing a source build](docs/user/install-manual.md#installing-a-source-build).
 
 ## Checks
 

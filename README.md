@@ -20,7 +20,8 @@ each monitor if you like. Wallpaper Engine itself never has to run. Wallarium is
 - **Desktop:** niri, GNOME 49–51, KDE Plasma 6, Hyprland or Sway. [The whole list](#requirements)
 - **System:** Ubuntu 24.04, Debian 13, Fedora 44, Arch, anything newer or based on them, on an ordinary PC (x86-64).
 - **Steam:** Wallpaper Engine in your library and a few wallpapers from its Workshop. Steam downloads both on Linux too.
-- **Your wallpapers:** most scenes and videos play. Web wallpapers are experimental. Windows programs do not run.
+- **Your wallpapers:** scenes, videos and web pages. Most scenes and videos play; web wallpapers run without access to the internet.
+  Windows programs do not run.
 
 ## Quick start
 
@@ -139,7 +140,7 @@ Change the wallpaper, and the shell and your programs change colour with it. The
 | ![The Live wallpapers tab with a blue wallpaper and a blue shell](docs/images/dms-blue.webp) | ![The same tab with an orange wallpaper and an orange shell](docs/images/dms-orange.webp) |
 
 You need DankMaterialShell 2.1 or newer. For the colours, install `matugen` and choose the theme **Wallarium** in the DMS settings.
-On another desktop, [a short script](docs/user/usage.md#following-the-wallpaper-from-a-script) does the same.
+On another desktop, [a short script](docs/user/command-line.md#follow-the-wallpaper) does the same.
 
 ## Requirements
 
@@ -163,8 +164,9 @@ Tried it on something else? [Tell us how it went](https://github.com/wallarium/w
 
 - **Some scenes do not play.** 3D models, layers tilted in 3D and some particle effects are missing. The window marks such scenes and says why.
   [What is supported](docs/user/features.md)
-- **Web wallpapers** can be slow, and weather or news stays empty without the internet. Pages play WebM, MP3 and some MP4 files; most MP4 files need H.264
-  or AAC, which the browser does not have. Video wallpapers are not affected.
+- **Web wallpapers have no internet,** so weather and news stay empty. They play WebM, MP3 and some MP4 files; most MP4 files need H.264 or AAC, which the
+  browser does not have. Video wallpapers are not affected. Pages with heavy 3D graphics run below 60 frames a second, and a page forgets
+  what it saved when you change the wallpaper or log out. [All limits](docs/user/features.md#web-wallpapers)
 - **The mouse does not reach the wallpaper** on GNOME with desktop icons shown, and on Plasma with icons above the wallpaper.
 - **The service rarely crashes on shutdown or resume.** We are still looking for the cause. It starts again by itself.
 
@@ -177,7 +179,7 @@ Tried it on something else? [Tell us how it went](https://github.com/wallarium/w
 | save power, change the frame rate, edit the settings file | [Configuration](docs/user/configuration.md) |
 | know whether my wallpaper will play | [Supported features](docs/user/features.md) |
 | fix something | [Troubleshooting](docs/user/troubleshooting.md) |
-| control Wallarium from a script or a program | [Command line](docs/user/usage.md#command-line), [control socket](docs/user/control-socket.md) |
+| control Wallarium from a script or a program | [Command line](docs/user/command-line.md), [control socket](docs/user/control-socket.md) |
 | see every measurement | [Benchmarks](docs/user/benchmarks.md) |
 
 Questions and ideas go to [discussions](https://github.com/wallarium/wallarium/discussions), problems to
@@ -195,7 +197,7 @@ tools/dev cargo build --release --locked --workspace --bins
 ```
 
 The programs are then in `target/release/`. [Package names, a trial run, checks](CONTRIBUTING.md#building) ·
-[Install your build](docs/user/install.md#installing-a-source-build) · [Design documents](docs/README.md)
+[Install your build](docs/user/install-manual.md#installing-a-source-build) · [Design documents](docs/README.md)
 
 ## License and thanks
 

@@ -4,7 +4,7 @@
 
 Служба Wallarium слушает локальный сокет. Им могут пользоваться и ваши программы: панель, скрипт, плагин.
 Эта страница описывает **ядро** — часть, которая для них остаётся неизменной. Для shell-скриптов есть готовая
-команда [`wallarium manager watch`](usage.md#следить-за-обоями-из-скрипта).
+команда [`wallarium manager watch`](command-line.md#следить-за-обоями).
 
 ## Что обещано
 
@@ -111,7 +111,7 @@
 `wallarium-picker --list` печатает библиотеку одним JSON-объектом; служба для этого не нужна:
 
 ```json
-{"version":1,"wallpapers":[{"dir":"/path/to/2142532648","title":"Winter Comfy","kind":"scene","preview":"/path/to/preview.gif","usable":true}]}
+{"version":1,"wallpapers":[{"dir":"/path/to/2282120494","title":"Winter Comfy","kind":"scene","preview":"/path/to/preview.gif","tags":["Landscape"],"added":1766600000,"usable":true}]}
 ```
 
 | Поле | Смысл |
@@ -121,6 +121,8 @@
 | `title` | название |
 | `kind` | `scene`, `video` или `web`; другие значения — виды, которые Wallarium не показывает |
 | `preview` | картинка или анимация от автора (может не быть) |
+| `tags` | теги, которые дал автор |
+| `added` | когда их папка появилась или последний раз менялась, в секундах с 1970 года |
 | `usable` | `false` — Wallarium уже знает, что не сможет их показать |
 
 `wallarium-picker --put DIR` с `--output NAME` (можно повторять) или `--all-monitors` ставит обои на мониторы. Команда ждёт,

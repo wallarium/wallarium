@@ -4,7 +4,7 @@ English | [Русский](ru/control-socket.md)
 
 The Wallarium service listens on a local socket. Your own programs may use it: a shell panel, a script, a plugin.
 This page is the **core**, the part that is kept stable for them. For shell scripts there is a ready
-command, [`wallarium manager watch`](usage.md#following-the-wallpaper-from-a-script).
+command, [`wallarium manager watch`](command-line.md#follow-the-wallpaper).
 
 ## What is promised
 
@@ -111,7 +111,7 @@ these two commands are part of the core as well.
 `wallarium-picker --list` prints the library as one JSON object; the service need not run:
 
 ```json
-{"version":1,"wallpapers":[{"dir":"/path/to/2142532648","title":"Winter Comfy","kind":"scene","preview":"/path/to/preview.gif","usable":true}]}
+{"version":1,"wallpapers":[{"dir":"/path/to/2282120494","title":"Winter Comfy","kind":"scene","preview":"/path/to/preview.gif","tags":["Landscape"],"added":1766600000,"usable":true}]}
 ```
 
 | Field | Meaning |
@@ -121,6 +121,8 @@ these two commands are part of the core as well.
 | `title` | its title |
 | `kind` | `scene`, `video` or `web`; other values are kinds Wallarium does not show |
 | `preview` | a picture or an animation made by the author, or absent |
+| `tags` | tags the author gave it |
+| `added` | when its folder appeared or last changed, in seconds since 1970 |
 | `usable` | `false`: Wallarium already knows that it cannot show it |
 
 `wallarium-picker --put DIR` with `--output NAME` (repeatable) or `--all-monitors` puts the wallpaper on monitors. It

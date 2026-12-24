@@ -1,5 +1,50 @@
 # Benchmarks, 2026-12-23 and 2026-12-24
 
+Wallarium NEXT_VERSION, [Waywallen](https://github.com/waywallen/waywallen) 0.7.2 and
+[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) a0ddce5 on one computer: five wallpapers, one monitor and two, and a heavy scene,
+DOOM Visualizer.
+
+- [In short](#in-short)
+- [How to read the tables](#how-to-read-the-tables)
+- [One monitor](#one-monitor-dp-1-niri), two virtual ones with [the same wallpaper](#two-virtual-outputs-the-same-wallpaper-kwin) and with
+  [different ones](#two-virtual-outputs-different-wallpapers-kwin)
+- [No 60 fps limit](#no-60-fps-limit-dp-1-180-hz), [pace of web pages](#pace-of-web-pages-in-wallarium-dp-1-180-hz)
+- [Board power: the build or the evening?](#board-power-the-build-or-the-evening)
+- [Stress test: DOOM Visualizer](#stress-test-doom-visualizer)
+- [Interfaces](#interfaces-measured-on-2026-12-22)
+- [Method](#method)
+
+## In short
+
+One monitor, 60 fps limit. The wallpapers: two scenes (Abstract Landscape, Knight), one 4K video, two web pages (black_clock, Hexagon New).
+
+**Wallarium is ahead**
+
+- of Waywallen in start time and memory on all five, and in CPU on the two scenes: 3–4 % of a core against 17–18 %;
+- of linux-wallpaperengine in memory and CPU on all four that it shows, and in start time on the scenes and the video;
+- in the heavy scene: 55–60 frames a second against 16–17 in Waywallen, for more CPU, memory and power under music.
+
+**Level with Waywallen**
+
+- Hexagon New: power, CPU and frames, about 30 a second in both.
+- black_clock: 39 different frames a second in both. Waywallen sends 50, because it repeats some.
+- Power on the two scenes.
+
+**Wallarium is behind**
+
+- Power on the video and on black_clock: +5 W and +13 W over idle against +2 W and +10 W in Waywallen. The idle differed between the two days; see
+  [the build or the evening](#board-power-the-build-or-the-evening).
+- black_clock appears after 0.80 s, in linux-wallpaperengine after 0.70–0.75 s.
+- Without a limit Waywallen sends 162 frames of black_clock a second, Wallarium 112–113.
+- niri works slightly harder on the two scenes: 4.4–4.9 % of a core against 3.5–3.9 % with Waywallen.
+- Power on Abstract Landscape: +8–9 W against +7 W in linux-wallpaperengine, which does not draw the colour cycle of this scene.
+
+**Two more differences** we came across in Waywallen 0.7.2: the sparks along the sword in
+[this scene](https://steamcommunity.com/sharedfiles/filedetails/?id=946001349) do not appear, nor do they in linux-wallpaperengine; and in niri, with the
+`place-within-backdrop` rule, the wallpaper does not get the mouse. In Wallarium both work.
+
+## How to read the tables
+
 Cells with several values read Wallarium / Waywallen / linux-wallpaperengine; the interface table has the first two. A cell
 is the range over two runs, or the median and the range over more. "Over idle" is the increase over the nearest idle windows
 before and after. "n/s": black screen. An increase inside the spread of idle itself is noise.
