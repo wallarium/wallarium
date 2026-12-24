@@ -89,6 +89,15 @@ impl RestartBudget {
             .then(|| retry_delay(self.failures))
     }
 
+    /// The failures of the last hour alone allow another try at `now`.
+    pub(crate) fn window_allows(&self, now: Instant) -> bool {
+        let recent = self
+            .recent
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) <= FAILURE_WINDOW);
+        recent.count() < MAX_WINDOW_FAILURES
+    }
+
     /// Observation of the restarted owner: a run of [`STABLE_RUN`] resets
     /// the failures in a row (not the window); an interruption starts over.
     pub(crate) fn observe_running(&mut self, running: bool, now: Instant) {

@@ -255,6 +255,27 @@ fn a_content_or_engine_update_resets_the_refusal() {
     assert_eq!(refusal_key(&other), changed);
 }
 
+/// A video or a page can be replaced under the same name, in place: its
+/// `project.json` and directory stay as they were.
+#[test]
+fn a_replaced_main_file_is_another_content() {
+    let fixture = super::super::tests::Fixture::new();
+    for (kind, file) in [("video", "clip.mp4"), ("web", "index.html")] {
+        let assignment = fixture.assignment(kind);
+        let root = &assignment.project;
+        fs::write(
+            root.join("project.json"),
+            format!(r#"{{"type":"{kind}","file":"{file}"}}"#),
+        )
+        .unwrap();
+        fs::write(root.join(file), b"first").unwrap();
+        let key = refusal_key(&assignment);
+        assert_eq!(refusal_key(&assignment), key, "{kind}");
+        fs::write(root.join(file), b"another").unwrap();
+        assert_ne!(refusal_key(&assignment), key, "{kind}");
+    }
+}
+
 /// A long raw recipe is recordable even when it exceeds the resolver's
 /// dependency limit. The planner has no resolved key to look up.
 #[cfg(target_os = "linux")]

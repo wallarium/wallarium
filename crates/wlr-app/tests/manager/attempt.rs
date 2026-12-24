@@ -15,41 +15,45 @@ fn problem(text: &str) -> Problem {
     crate::manager::problem(ProblemCode::ProcessExited, text)
 }
 
-fn stopped(kind: StopKind) -> State {
-    State::Stopped(Stop {
+fn stop(kind: StopKind) -> Stop {
+    Stop {
         problem: problem("before"),
         kind,
-    })
+    }
 }
 
-const KINDS: [StopKind; 3] = [StopKind::Launch, StopKind::TimedOut, StopKind::Repeats];
+const KINDS: [StopKind; 3] = [StopKind::Launch, StopKind::Late, StopKind::Repeats];
 
-/// `x` in `state`, with every counter used.
+/// `x`, which has shown, in `state` and with every counter used.
 fn in_state(state: State, now: Instant) -> Attempts {
     let mut attempts = Attempts::new(key("x"));
-    attempts.wanted.failures.fail(now);
-    attempts.wanted.launches.admit(now, false);
-    attempts.wanted.retry_used = true;
-    attempts.wanted.sound = Sound::Failed(SoundFault {
+    let number = attempts.begin();
+    attempts.show(number);
+    let wanted = &mut attempts.wanted;
+    wanted.failures.fail(now);
+    wanted.launches.admit(now, false);
+    wanted.retry_used = true;
+    wanted.sound = Sound::Failed(SoundFault {
         failures: 1,
         last: "underrun".into(),
     });
-    attempts.wanted.state = state;
+    wanted.state = state;
     attempts
 }
 
 fn states(now: Instant) -> Vec<State> {
     let mut states = vec![State::Ready, State::Paused { until: now }];
-    states.extend(KINDS.map(stopped));
+    states.extend(KINDS.map(|kind| State::Stopped(stop(kind))));
     states
 }
 
-fn is_fresh(attempt: &Attempt) -> bool {
-    attempt.state == State::Ready
-        && attempt.failures.failures == 0
-        && attempt.failures.recent.is_empty()
-        && !attempt.retry_used
-        && attempt.sound == Sound::Normal
+fn is_fresh(attempts: &Attempts) -> bool {
+    let wanted = &attempts.wanted;
+    wanted.state == State::Ready
+        && wanted.failures.failures == 0
+        && wanted.failures.recent.is_empty()
+        && !wanted.retry_used
+        && wanted.sound == Sound::Normal
 }
 
 /// One row of the table: the state after an event for each state before it.
@@ -61,24 +65,68 @@ fn row(now: Instant, event: impl Fn(&mut Attempts), after: impl Fn(&State) -> St
     }
 }
 
-fn unchanged(state: &State) -> State {
-    state.clone()
+fn unless_paused(before: &State) -> State {
+    match before {
+        State::Paused { .. } => State::Ready,
+        other => other.clone(),
+    }
 }
 
 #[test]
-fn a_choice_is_a_fresh_try_from_every_state() {
+fn a_choice_is_a_try_with_nothing_held_against_it() {
     let now = Instant::now();
     for before in states(now) {
         let mut same = in_state(before.clone(), now);
         same.choose(key("x"));
-        assert!(is_fresh(&same.wanted), "the same from {before:?}");
+        assert!(is_fresh(&same), "the same from {before:?}");
         assert!(same.previous.is_none());
 
         let mut other = in_state(before.clone(), now);
         other.choose(key("y"));
-        assert!(is_fresh(&other.wanted), "another from {before:?}");
-        assert_eq!(other.state_of(&key("x")), before, "x keeps its record");
+        assert!(is_fresh(&other), "another from {before:?}");
+        assert_eq!(other.previous.unwrap().state, before, "x keeps its record");
     }
+}
+
+#[test]
+fn an_edit_tries_another_recipe_and_keeps_the_failures_of_the_hour() {
+    let now = Instant::now();
+    row(now, |attempts| attempts.edit(key("x"), now), State::clone);
+    row(
+        now,
+        |attempts| attempts.edit(key("y"), now),
+        |_| State::Ready,
+    );
+    let mut attempts = in_state(State::Ready, now);
+    attempts.edit(key("y"), now);
+    assert_eq!(attempts.wanted.failures.failures, 0);
+    assert_eq!(attempts.wanted.failures.recent.len(), 1);
+}
+
+/// Something edits a wallpaper that crashes every half a minute: each recipe
+/// is another try, but not for ever. The user's own choice starts anew.
+#[test]
+fn edits_do_not_restart_a_crashing_wallpaper_for_ever() {
+    let start = Instant::now();
+    let mut now = start;
+    let mut attempts = Attempts::new(key("0"));
+    let mut processes = 0;
+    for edit in 1..120 {
+        if *attempts.state() == State::Ready {
+            let number = attempts.begin();
+            attempts.show(number);
+            processes += 1;
+            attempts.fail(number, now, problem("crash"), None);
+        }
+        now += Duration::from_secs(30);
+        attempts.edit(key(&edit.to_string()), now);
+    }
+    assert!(now.duration_since(start) < FAILURE_WINDOW);
+    assert_eq!(processes, MAX_WINDOW_FAILURES);
+    assert!(attempts.waits_for_recover().is_some());
+    assert!(attempts.start().is_err());
+    attempts.choose(key("chosen"));
+    assert!(is_fresh(&attempts));
 }
 
 #[test]
@@ -86,42 +134,54 @@ fn start_tries_again_unless_the_wallpaper_waits_for_recover() {
     let now = Instant::now();
     for before in states(now) {
         let mut attempts = in_state(before.clone(), now);
-        let refused = attempts.start().is_err();
-        let waits = matches!(
-            before,
-            State::Stopped(Stop {
-                kind: StopKind::TimedOut | StopKind::Repeats,
-                ..
-            })
-        );
-        assert_eq!(refused, waits, "{before:?}");
+        let waits = matches!(&before, State::Stopped(stop) if stop.kind.needs_recover());
+        assert_eq!(attempts.start().is_err(), waits, "{before:?}");
         if waits {
             assert_eq!(attempts.wanted.state, before);
         } else {
-            assert!(is_fresh(&attempts.wanted), "{before:?}");
+            assert_eq!(attempts.wanted.state, State::Ready, "{before:?}");
+            assert_eq!(attempts.wanted.failures.failures, 0);
+            assert_eq!(attempts.wanted.failures.recent.len(), 1, "of the hour");
         }
     }
 }
 
 #[test]
-fn a_stop_ends_a_pause_and_no_stopped_state() {
-    row(Instant::now(), Attempts::stop, |before| match before {
-        State::Paused { .. } => State::Ready,
-        other => other.clone(),
-    });
+fn a_stop_and_a_neighbour_that_starts_end_a_pause_and_nothing_else() {
+    let now = Instant::now();
+    row(now, Attempts::stop, unless_paused);
+    row(now, Attempts::resume_with_neighbour, unless_paused);
+    let mut attempts = Attempts::new(key("x"));
+    let number = attempts.begin();
+    attempts.fail(number, now, problem("crash"), None);
+    attempts.resume_with_neighbour();
+    assert_eq!(attempts.wanted.failures.failures, 1, "the count stays");
 }
 
-/// The user sees a crash, presses stop and then start: nothing is left to
-/// decide.
+/// The wallpaper crashes, the user presses stop and start, and only then its
+/// end is proven: that failure is not the new try's.
 #[test]
-fn a_crash_then_stop_then_start_is_a_fresh_try() {
+fn a_failure_of_an_earlier_try_changes_no_later_one() {
     let now = Instant::now();
     let mut attempts = Attempts::new(key("x"));
-    attempts.fail(now, problem("crash"), None);
+    let crashed = attempts.begin();
+    attempts.show(crashed);
     attempts.stop();
-    assert!(!attempts.resume(now + Duration::from_secs(60)));
     attempts.start().unwrap();
-    assert!(is_fresh(&attempts.wanted));
+    attempts.fail(crashed, now, problem("crash"), None);
+    assert!(is_fresh(&attempts));
+    // A process that was replaced ends badly, long after another shows.
+    attempts.choose(key("y"));
+    let shown = attempts.begin();
+    attempts.show(shown);
+    let before = format!("{attempts:?}");
+    attempts.fail(crashed, now, problem("exit 1"), None);
+    attempts.show(crashed);
+    attempts.observe(crashed, true, now);
+    assert!(!attempts.retry(crashed, now));
+    let refused = attempts.refuse(crashed, StopKind::Repeats, problem("exit 1"));
+    assert_eq!(refused, Refusal::NotRefused);
+    assert_eq!(format!("{attempts:?}"), before);
 }
 
 #[test]
@@ -132,57 +192,65 @@ fn only_a_pause_that_is_over_resumes_and_it_keeps_its_count() {
         |attempts| {
             attempts.resume(now);
         },
-        |before| match before {
-            State::Paused { .. } => State::Ready,
-            other => other.clone(),
-        },
+        unless_paused,
     );
     let mut attempts = Attempts::new(key("x"));
-    attempts.fail(now, problem("crash"), None);
+    let number = attempts.begin();
+    attempts.fail(number, now, problem("crash"), None);
     let until = attempts.resumes_at().unwrap();
     assert_eq!(until, now + retry_delay(1));
     assert!(!attempts.resume(until - Duration::from_millis(1)));
     assert!(attempts.resume(until));
     assert_eq!(attempts.wanted.failures.failures, 1);
+    assert_eq!(attempts.begin(), number, "the same try goes on");
 }
 
 #[test]
 fn a_launch_nobody_asked_for_needs_ready_and_has_a_limit() {
     let now = Instant::now();
+    for before in states(now) {
+        let mut attempts = in_state(before.clone(), now);
+        let launched = attempts.launch(now, true, problem("limit"));
+        assert_eq!(launched, before == State::Ready, "from {before:?}");
+        assert_eq!(attempts.wanted.state, before);
+    }
+    for shows in [false, true] {
+        let mut attempts = Attempts::new(key("x"));
+        for _ in 0..MAX_OWED_LAUNCHES {
+            assert!(attempts.launch(now, shows, problem("limit")));
+        }
+        assert!(!attempts.launch(now, shows, problem("limit")));
+        // What shows is not stopped, it only gets no further process.
+        let stopped =
+            matches!(attempts.state(), State::Stopped(stop) if stop.kind == StopKind::Launch);
+        assert_eq!(stopped, !shows);
+    }
+}
+
+#[test]
+fn giving_up_stops_an_empty_output_and_leaves_a_picture_alone() {
+    let now = Instant::now();
     row(
         now,
-        |attempts| {
-            attempts.launch(now, false, problem("limit"));
-        },
-        unchanged,
+        |attempts| attempts.give_up(problem("before"), true),
+        State::clone,
     );
-    for before in states(now).into_iter().skip(1) {
-        let mut attempts = in_state(before.clone(), now);
-        assert!(
-            !attempts.launch(now, true, problem("limit")),
-            "from {before:?}"
-        );
-    }
-    let mut attempts = Attempts::new(key("x"));
-    for _ in 0..MAX_OWED_LAUNCHES {
-        assert!(attempts.launch(now, false, problem("limit")));
-    }
-    assert!(!attempts.launch(now, false, problem("limit")));
-    assert_eq!(
-        attempts.wanted.state,
-        State::Stopped(Stop {
-            problem: problem("limit"),
-            kind: StopKind::Launch
-        })
+    row(
+        now,
+        |attempts| attempts.give_up(problem("before"), false),
+        |_| State::Stopped(stop(StopKind::Launch)),
     );
 }
 
 #[test]
-fn a_failure_pauses_or_stops_and_a_stopped_wallpaper_stays_stopped() {
+fn a_failure_pauses_and_a_stopped_wallpaper_stays_stopped() {
     let now = Instant::now();
     row(
         now,
-        |attempts| attempts.fail(now, problem("crash"), None),
+        |attempts| {
+            let number = attempts.wanted.number;
+            attempts.fail(number, now, problem("crash"), None);
+        },
         |before| match before {
             State::Stopped(_) => before.clone(),
             _ => State::Paused {
@@ -199,24 +267,46 @@ fn a_refusal_goes_back_to_the_previous_record_and_remembers_what_it_refused() {
         for kind in KINDS {
             let mut attempts = in_state(before.clone(), now);
             attempts.choose(key("y"));
+            attempts.begin();
             // Another choice before the first is over changes nothing in what
-            // the output goes back to.
+            // the output goes back to, nor does a stop.
             attempts.choose(key("z"));
-            let refusal = attempts.refuse(kind, problem("no first frame"), true);
+            attempts.stop();
+            let number = attempts.begin();
+            let refusal = attempts.refuse(number, kind, problem("no first frame"));
             assert_eq!(refusal, Refusal::WentBack);
             assert_eq!(attempts.wanted.of, key("x"));
             assert_eq!(attempts.wanted.state, before);
             assert_eq!(attempts.wanted.failures.failures, 1, "with its count");
+            let stop = attempts.refused(&key("z")).unwrap();
             assert_eq!(
-                attempts.state_of(&key("z")),
-                State::Stopped(Stop {
-                    problem: problem("no first frame"),
-                    kind
-                })
+                (stop.kind, &stop.problem),
+                (kind, &problem("no first frame"))
             );
-            assert_eq!(attempts.state_of(&key("y")), State::Ready);
+            assert_eq!(attempts.refused(&key("y")), None);
         }
     }
+}
+
+/// The old wallpaper dies while the next one prepares: that is its own
+/// failure, and it is there when the output goes back.
+#[test]
+fn the_previous_wallpaper_counts_its_own_failure() {
+    let now = Instant::now();
+    let mut attempts = Attempts::new(key("x"));
+    let old = attempts.begin();
+    attempts.show(old);
+    attempts.choose(key("y"));
+    let next = attempts.begin();
+    attempts.fail(old, now, problem("crash"), None);
+    assert_eq!(*attempts.state(), State::Ready, "y goes on");
+    attempts.refuse(next, StopKind::Repeats, problem("no"));
+    assert_eq!(
+        *attempts.state(),
+        State::Paused {
+            until: now + retry_delay(1)
+        }
+    );
 }
 
 #[test]
@@ -224,44 +314,63 @@ fn a_refusal_with_nothing_to_go_back_to_stops_the_wallpaper() {
     for kind in KINDS {
         for chosen in [false, true] {
             let mut attempts = Attempts::new(key("x"));
+            attempts.begin();
             if chosen {
+                // x never showed either.
                 attempts.choose(key("y"));
             }
-            let refusal = attempts.refuse(kind, problem("no"), false);
+            let number = attempts.begin();
+            let refusal = attempts.refuse(number, kind, problem("no"));
             assert_eq!(refusal, Refusal::Stopped);
-            assert!(matches!(&attempts.wanted.state, State::Stopped(stop) if stop.kind == kind));
-            assert!(attempts.previous.is_none());
+            assert!(matches!(attempts.state(), State::Stopped(stop) if stop.kind == kind));
         }
     }
+}
+
+/// A shared process that fails before its first frame refuses only what is new
+/// in it: a member that already shows its wallpaper keeps its record.
+#[test]
+fn a_wallpaper_that_has_shown_is_not_refused() {
+    let now = Instant::now();
+    row(
+        now,
+        |attempts| {
+            let number = attempts.begin();
+            let refusal = attempts.refuse(number, StopKind::Repeats, problem("no"));
+            assert_eq!(refusal, Refusal::NotRefused);
+        },
+        State::clone,
+    );
 }
 
 /// What the settings file needs: a wallpaper that was refused is not tried
 /// again by comparing the wanted with the shown, however long it goes on.
 #[test]
-fn a_refused_wallpaper_is_not_tried_again_until_it_is_chosen() {
+fn a_refused_wallpaper_is_remembered_until_it_is_chosen() {
     let now = Instant::now();
     let mut attempts = Attempts::new(key("shown"));
+    let shown = attempts.begin();
+    attempts.show(shown);
     attempts.choose(key("bad"));
-    attempts.refuse(StopKind::Repeats, problem("no"), true);
+    let bad = attempts.begin();
+    attempts.refuse(bad, StopKind::Repeats, problem("no"));
     // The shown one crashes, restarts, runs on, and others come and go.
-    attempts.fail(now, problem("crash"), None);
+    attempts.fail(shown, now, problem("crash"), None);
     assert!(attempts.resume(now + Duration::from_secs(1)));
-    attempts.show();
-    attempts.observe(true, now + Duration::from_secs(2));
-    attempts.observe(true, now + Duration::from_secs(2) + STABLE_RUN);
+    attempts.show(shown);
+    attempts.observe(shown, true, now + Duration::from_secs(2));
+    attempts.observe(shown, true, now + Duration::from_secs(2) + STABLE_RUN);
     attempts.choose(key("temporary"));
-    attempts.show();
+    let temporary = attempts.begin();
+    attempts.show(temporary);
     attempts.stop();
     attempts.start().unwrap();
-    assert!(matches!(
-        attempts.state_of(&key("bad")),
-        State::Stopped(Stop {
-            kind: StopKind::Repeats,
-            ..
-        })
-    ));
+    assert_eq!(
+        attempts.refused(&key("bad")).map(|stop| stop.kind),
+        Some(StopKind::Repeats)
+    );
     attempts.choose(key("bad"));
-    assert_eq!(attempts.state_of(&key("bad")), State::Ready);
+    assert_eq!(attempts.refused(&key("bad")), None);
 }
 
 #[test]
@@ -269,49 +378,53 @@ fn the_retry_after_the_previous_wallpaper_is_off_is_one_until_it_shows() {
     let now = Instant::now();
     let mut attempts = Attempts::new(key("x"));
     attempts.choose(key("y"));
-    assert!(attempts.retry(now));
+    let number = attempts.begin();
+    assert!(attempts.retry(number, now));
     assert!(attempts.resume(now));
-    assert!(!attempts.retry(now));
-    attempts.show();
-    assert!(attempts.retry(now));
+    assert!(!attempts.retry(number, now));
+    attempts.show(number);
+    assert!(attempts.retry(number, now));
 }
 
 #[test]
 fn failures_in_a_row_stop_and_a_minute_of_running_forgives_them() {
     let start = Instant::now();
     let mut attempts = Attempts::new(key("x"));
+    let number = attempts.begin();
     for _ in 1..MAX_FAILURES {
-        attempts.fail(start, problem("crash"), None);
-        assert!(matches!(attempts.wanted.state, State::Paused { .. }));
+        attempts.fail(number, start, problem("crash"), None);
+        assert!(matches!(attempts.state(), State::Paused { .. }));
     }
     let mut ran = attempts.clone();
-    attempts.fail(start, problem("last"), None);
-    assert!(matches!(
-        &attempts.wanted.state,
-        State::Stopped(stop) if stop.kind == StopKind::Repeats && stop.problem == problem("last")
-    ));
+    attempts.fail(number, start, problem("last"), None);
+    let stop = attempts.waits_for_recover().unwrap();
+    assert_eq!(
+        (stop.kind, &stop.problem),
+        (StopKind::Repeats, &problem("last"))
+    );
     ran.resume(start + Duration::from_secs(60));
-    ran.observe(true, start);
-    ran.observe(true, start + STABLE_RUN);
-    ran.fail(start + STABLE_RUN, problem("crash"), None);
-    assert!(matches!(ran.wanted.state, State::Paused { .. }));
+    ran.observe(number, true, start);
+    ran.observe(number, true, start + STABLE_RUN);
+    ran.fail(number, start + STABLE_RUN, problem("crash"), None);
+    assert!(matches!(ran.state(), State::Paused { .. }));
 }
 
 /// A wallpaper that dies a second after each good minute: the count of the
 /// hour stops it, not the count in a row.
 #[test]
 fn a_crash_every_sixty_first_second_ends_within_the_hour() {
-    let mut now = Instant::now();
-    let start = now;
+    let start = Instant::now();
+    let mut now = start;
     let mut attempts = Attempts::new(key("x"));
+    let number = attempts.begin();
     let mut crashes = 0;
-    while !matches!(attempts.wanted.state, State::Stopped(_)) {
+    while !matches!(attempts.state(), State::Stopped(_)) {
         assert!(crashes < MAX_WINDOW_FAILURES, "restarted forever");
-        attempts.observe(true, now);
+        attempts.observe(number, true, now);
         now += STABLE_RUN + Duration::from_secs(1);
-        attempts.observe(true, now);
+        attempts.observe(number, true, now);
         assert_eq!(attempts.wanted.failures.failures, 0, "forgiven in a row");
-        attempts.fail(now, problem("crash"), None);
+        attempts.fail(number, now, problem("crash"), None);
         crashes += 1;
         if let Some(until) = attempts.resumes_at() {
             now = until;
@@ -326,30 +439,26 @@ fn a_crash_every_sixty_first_second_ends_within_the_hour() {
 fn a_series_with_a_sound_fault_gets_one_series_without_sound() {
     let now = Instant::now();
     let mut attempts = Attempts::new(key("x"));
+    let number = attempts.begin();
     // One fault of the sound among others is enough.
-    attempts.fail(now, problem("sound"), Some("underrun".into()));
+    attempts.fail(number, now, problem("sound"), Some("underrun".into()));
     for _ in 1..MAX_FAILURES {
-        attempts.fail(now, problem("crash"), None);
+        attempts.fail(number, now, problem("crash"), None);
     }
     assert!(
-        matches!(&attempts.wanted.sound, Sound::Silent(fault) if fault.failures == 1),
+        matches!(attempts.sound(), Sound::Silent(fault) if fault.failures == 1),
         "{attempts:?}"
     );
     assert_eq!(attempts.resumes_at(), Some(now), "at once");
     for _ in 0..MAX_FAILURES {
-        assert!(!matches!(attempts.wanted.state, State::Stopped(_)));
-        attempts.fail(now, problem("crash"), None);
+        assert!(!matches!(attempts.state(), State::Stopped(_)));
+        attempts.fail(number, now, problem("crash"), None);
     }
-    assert!(matches!(attempts.wanted.state, State::Stopped(_)));
-
-    let mut louder = Attempts::new(key("x"));
-    louder.fail(now, problem("sound"), Some("underrun".into()));
-    louder.sound_changed();
-    assert_eq!(louder.wanted.sound, Sound::Normal);
+    assert!(matches!(attempts.state(), State::Stopped(_)));
 }
 
 #[test]
-fn a_good_minute_forgets_a_sound_fault_but_not_the_silence() {
+fn a_good_minute_forgets_a_sound_fault_and_a_new_volume_the_silence_too() {
     let now = Instant::now();
     let fault = SoundFault {
         failures: 1,
@@ -360,12 +469,16 @@ fn a_good_minute_forgets_a_sound_fault_but_not_the_silence() {
         (Sound::Silent(fault.clone()), Sound::Silent(fault)),
     ] {
         let mut attempts = Attempts::new(key("x"));
+        let number = attempts.begin();
         attempts.wanted.failures.fail(now);
         attempts.wanted.sound = before;
-        attempts.observe(true, now);
-        attempts.observe(true, now + STABLE_RUN);
-        assert_eq!(attempts.wanted.sound, after);
+        attempts.observe(number, true, now);
+        attempts.observe(number, true, now + STABLE_RUN);
+        assert_eq!(*attempts.sound(), after);
+        attempts.sound_changed();
+        assert_eq!(*attempts.sound(), Sound::Normal);
     }
+    row(now, Attempts::sound_changed, State::clone);
 }
 
 #[test]
