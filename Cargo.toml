@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wlr-content", "crates/wlr-cpu", "crates/wlr-render", "crates/wlr-app", "crates/wlr-platform", "crates/wlr-web", "crates/wlr-video", "crates/wlr-video-hwdec", "crates/wlr-audio", "crates/wlr-script", "crates/wlr-script-protocol", "crates/wlr-control", "crates/wlr-shader-worker", "crates/wlr-host-env", "crates/wlr-gui", "crates/wlr-process"]
+members = ["crates/wlr-content", "crates/wlr-cpu", "crates/wlr-render", "crates/wlr-app", "crates/wlr-platform", "crates/wlr-web", "crates/wlr-video", "crates/wlr-video-hwdec", "crates/wlr-audio", "crates/wlr-script", "crates/wlr-script-protocol", "crates/wlr-control", "crates/wlr-config", "crates/wlr-shader-worker", "crates/wlr-host-env", "crates/wlr-gui", "crates/wlr-process"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,6 +20,7 @@ wlr-audio = { path = "crates/wlr-audio" }
 wlr-script = { path = "crates/wlr-script" }
 wlr-script-protocol = { path = "crates/wlr-script-protocol" }
 wlr-control = { path = "crates/wlr-control" }
+wlr-config = { path = "crates/wlr-config" }
 wlr-shader-worker = { path = "crates/wlr-shader-worker" }
 wlr-host-env = { path = "crates/wlr-host-env" }
 wlr-process = { path = "crates/wlr-process" }
@@ -33,6 +34,9 @@ noise = { version = "=0.9.0", default-features = false }
 rayon = "=1.12.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 thiserror = "=2.0.18"
+# The settings file with the place of every key (wlr-config); already in Cargo.lock
+# through build dependencies.
+toml_edit = "=0.25.19"
 # Windows FFI (fs_beneath, wlr-host-env); already in Cargo.lock through rustix/polling.
 windows-sys = "=0.61.2"
 rustix = { version = "=1.1.6", features = ["fs", "time", "event", "net", "thread"] }

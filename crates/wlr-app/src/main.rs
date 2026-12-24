@@ -9,6 +9,7 @@ mod capture_script;
 mod capture_text;
 mod cleanup;
 mod config;
+mod config_command;
 mod control_transport;
 #[cfg_attr(
     not(target_os = "linux"),
@@ -132,10 +133,15 @@ Usage:
       (finds the running service itself; manager --help lists every command)
   wallarium manager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR]
   wallarium manager watch [--pictures] [--state-dir ABSOLUTE_DIR]
+  wallarium config check [FILE]
 
 Inspect --verdict prints only the verdict JSON. Any verdict exits 0.
 Parse or preparation errors exit nonzero. Inspect --shader-worker prepares
 scene shaders in a trusted worker.
+
+Config check reads a settings file (config.toml of the user when FILE is omitted)
+and prints FILE:LINE:COLUMN of every problem with what to write instead. It needs no
+running manager. Exits 1 when the file has errors.
 
 Manager serve is explicit and installs no OS autostart. Apply accepts pending
 intent; status distinguishes waiting/prepared/active and recovery-required.
@@ -258,6 +264,10 @@ fn main() -> Result<()> {
     if args.peek().is_some_and(|command| command == "manager") {
         args.next();
         return manager_runtime::cli(args);
+    }
+    if args.peek().is_some_and(|command| command == "config") {
+        args.next();
+        return config_command::cli(args);
     }
     if args.peek().is_some_and(|command| command == "inspect") {
         let inspect: Vec<String> = args.collect();

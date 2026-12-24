@@ -23,6 +23,7 @@ wlr-render.workspace = true
 wlr-shader-worker.workspace = true
 wlr-platform.workspace = true
 wlr-control.workspace = true
+wlr-config.workspace = true
 wlr-host-env.workspace = true
 wlr-video.workspace = true
 wlr-web.workspace = true
