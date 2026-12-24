@@ -6,7 +6,7 @@
 pub mod menu;
 pub mod repeat;
 
-use wlr_control::protocol::{Stage, Status};
+use wlr_control::protocol::{OutputStatus, Stage, Status};
 
 use crate::{
     catalog::{
@@ -14,7 +14,7 @@ use crate::{
         project::{ProjectType, read_project},
     },
     link::Offline,
-    model::Activity,
+    model::{Activity, restart_due},
     problem, tr,
 };
 use std::path::Path;
@@ -52,6 +52,8 @@ pub struct Summary {
     pub failures: Vec<(String, String)>,
     /// Monitors whose wallpaper the manager is restarting (`transition`).
     pub reconfiguring: Vec<String>,
+    /// Monitors whose failed wallpaper starts again by itself ([`restart_due`]).
+    pub restart_due: Vec<String>,
 }
 
 /// What a tray menu item does.
@@ -127,6 +129,7 @@ impl Summary {
             activity: Activity::default(),
             failures: Vec::new(),
             reconfiguring: Vec::new(),
+            restart_due: Vec::new(),
         }
     }
 
@@ -147,7 +150,8 @@ impl Summary {
             .outputs
             .iter()
             .filter(|o| match o.stage {
-                Stage::Failed | Stage::RecoveryRequired => true,
+                Stage::Failed => !restart_due(o),
+                Stage::RecoveryRequired => true,
                 // Wanted but not running, and the manager knows why: a wallpaper that
                 // was not restored, for one. Stopped by the user it is not `enabled`; an
                 // unplugged monitor has nothing to show, whatever its wallpaper met.
@@ -178,12 +182,10 @@ impl Summary {
                 (o.name.clone(), problem::what(key).to_owned())
             })
             .collect();
-        let reconfiguring = status
-            .outputs
-            .iter()
-            .filter(|o| o.transition.is_some())
-            .map(|o| o.name.clone())
-            .collect();
+        let names = |fits: &dyn Fn(&OutputStatus) -> bool| {
+            let outputs = status.outputs.iter().filter(|o| fits(o));
+            outputs.map(|o| o.name.clone()).collect()
+        };
         let mood = if !failures.is_empty() {
             Mood::Error
         } else if activity.all_paused {
@@ -197,13 +199,15 @@ impl Summary {
             mood,
             activity,
             failures,
-            reconfiguring,
+            reconfiguring: names(&|o| o.transition.is_some()),
+            restart_due: names(&restart_due),
         }
     }
 
-    /// Whether the manager is restarting a wallpaper: the icon shows it.
-    pub fn is_reconfiguring(&self) -> bool {
-        !self.mood.is_offline() && !self.reconfiguring.is_empty()
+    /// Whether a wallpaper is restarting, for a change or after a failure: the
+    /// icon shows it.
+    pub fn is_restarting(&self) -> bool {
+        !self.reconfiguring.is_empty() || !self.restart_due.is_empty()
     }
 
     /// Whether every output that could show is paused manually.
@@ -220,8 +224,9 @@ impl Summary {
         } else if !self.mood.is_offline() && !waiting.is_empty() {
             lines[0] = tr!("Waiting for monitor: {}", waiting.join(", "));
         }
-        if self.is_reconfiguring() {
-            lines.push(tr!("Restarting: {}", self.reconfiguring.join(", ")));
+        if self.is_restarting() {
+            let names = [&self.reconfiguring[..], &self.restart_due[..]].concat();
+            lines.push(tr!("Restarting: {}", names.join(", ")));
         }
         lines.join("\n")
     }
@@ -233,6 +238,7 @@ impl Summary {
             Mood::Offline(offline) => Text::of_offline(offline).get().to_owned(),
             Mood::Idle if activity.assigned == 0 => Text::NoWallpaper.get().to_owned(),
             Mood::Idle if activity.starting > 0 => Text::Starting.get().to_owned(),
+            Mood::Idle if activity.restarting > 0 => Text::Restarting.get().to_owned(),
             Mood::Idle if activity.live() > 0 && !activity.can_pause() => String::new(),
             Mood::Idle => Text::Stopped.get().to_owned(),
             Mood::Paused => Text::Paused.get().to_owned(),
@@ -261,8 +267,11 @@ impl Summary {
             MenuEntry::Separator,
         ];
         let activity = &self.activity;
-        if self.is_reconfiguring() {
+        if !self.reconfiguring.is_empty() {
             menu.push(MenuEntry::Note(Text::ReconfiguringNote.get()));
+        }
+        if !self.restart_due.is_empty() {
+            menu.push(MenuEntry::Note(Text::RestartDueNote.get()));
         }
         if let Mood::Offline(offline) = self.mood {
             menu.push(MenuEntry::Note(Text::of_offline(offline).get()));
@@ -313,9 +322,11 @@ pub enum Text {
     NoWallpaper,
     Stopped,
     Starting,
+    Restarting,
     Paused,
     Failed,
     ReconfiguringNote,
+    RestartDueNote,
 }
 
 impl Text {
@@ -352,16 +363,20 @@ impl Text {
             Self::NoWallpaper => tr!("No wallpaper chosen"),
             Self::Stopped => tr!("Wallpapers stopped"),
             Self::Starting => tr!("Wallpapers starting"),
+            Self::Restarting => tr!("Wallpapers restarting"),
             Self::Paused => tr!("Paused"),
             Self::Failed => tr!("Wallpaper display failed"),
             Self::ReconfiguringNote => tr!("Restarting… the screens blanked for a moment"),
+            Self::RestartDueNote => {
+                tr!("The wallpaper stopped with an error and starts again by itself")
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use wlr_control::protocol::{Assignment, OutputStatus, PauseState, Problem, ProblemCode};
+    use wlr_control::protocol::{Assignment, PauseState, Problem, ProblemCode};
 
     use super::*;
 
@@ -654,7 +669,7 @@ mod tests {
         ]);
         st.outputs[0].transition = Some(wlr_control::protocol::Transition::Reconfiguring);
         let summary = Summary::of(&st);
-        assert!(summary.is_reconfiguring());
+        assert!(summary.is_restarting());
         assert!(
             summary.description().contains("Restarting: A"),
             "{}",
@@ -674,6 +689,50 @@ mod tests {
             ]
         );
         st.outputs[0].transition = None;
-        assert!(!Summary::of(&st).is_reconfiguring());
+        assert!(!Summary::of(&st).is_restarting());
+    }
+
+    /// Nothing to do for the user: no failure, no red icon, and the menu says
+    /// what happens. A failure of another monitor is still one.
+    #[test]
+    fn a_wallpaper_that_starts_again_by_itself_is_not_a_failure() {
+        let mut due = output("DP-1", Stage::Failed, false, true);
+        due.process = Some(crate::test_support::restarting(
+            wlr_control::protocol::RestartState::Waiting,
+        ));
+        let alone = Summary::of(&status(vec![due.clone()]));
+        assert_eq!((alone.mood, alone.failures.len()), (Mood::Idle, 0));
+        assert!(alone.is_restarting());
+        assert_eq!(
+            alone.description(),
+            "Wallpapers restarting\nRestarting: DP-1"
+        );
+        assert!(
+            alone
+                .menu()
+                .contains(&MenuEntry::Note(Text::RestartDueNote.get()))
+        );
+        assert!(
+            !alone
+                .menu()
+                .contains(&MenuEntry::Note(Text::ReconfiguringNote.get()))
+        );
+
+        let shown = output("DP-2", Stage::Active, false, true);
+        assert_eq!(
+            Summary::of(&status(vec![due.clone(), shown])).mood,
+            Mood::Running
+        );
+        let failed = output("DP-2", Stage::Failed, false, true);
+        let both = Summary::of(&status(vec![due.clone(), failed]));
+        assert_eq!((both.mood, both.failures.len()), (Mood::Error, 1));
+
+        due.stage = Stage::RecoveryRequired;
+        due.process = Some(crate::test_support::restarting(
+            wlr_control::protocol::RestartState::Exhausted,
+        ));
+        let given_up = Summary::of(&status(vec![due]));
+        assert_eq!(given_up.mood, Mood::Error);
+        assert!(!given_up.is_restarting());
     }
 }

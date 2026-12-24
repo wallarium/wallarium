@@ -604,6 +604,9 @@ impl Feedback {
                             ambiguous = true;
                         }
                     }
+                    // The outcome is still open: it shows, or the manager gives up.
+                    Stage::Failed
+                        if crate::model::restart_due(o) && confirms(o.desired.as_ref(), sent) => {}
                     Stage::Failed | Stage::RecoveryRequired
                         if confirms(o.desired.as_ref(), sent) =>
                     {
@@ -1926,6 +1929,31 @@ mod tests {
         );
         assert!(!window.feedback.is_waiting(batch));
         assert!(window.feedback.snapshot(&st).is_empty());
+    }
+
+    #[test]
+    fn a_failed_start_that_is_repeated_keeps_the_wait_open() {
+        use wlr_control::protocol::RestartState;
+        let mut window = terminal();
+        let batch = window.apply(&["eDP-1"], "/w/new", 11);
+        window.feedback.lagged();
+        let mut st = desk();
+        st.revision = 11;
+        st.outputs[0].stage = Stage::Failed;
+        st.outputs[0].desired = Some(Assignment::new("eDP-1", "/w/new"));
+        for state in [RestartState::Retiring, RestartState::Waiting] {
+            st.outputs[0].process = Some(crate::test_support::restarting(state));
+            assert_eq!(window.feedback.snapshot(&st), []);
+            assert!(window.feedback.is_waiting(batch), "{state:?}");
+        }
+        // The manager gives up.
+        st.outputs[0].stage = Stage::RecoveryRequired;
+        st.outputs[0].process = Some(crate::test_support::restarting(RestartState::Exhausted));
+        assert!(matches!(
+            window.feedback.snapshot(&st)[..],
+            [Notice::NotStarted { .. }]
+        ));
+        assert!(!window.feedback.is_waiting(batch));
     }
 
     #[test]

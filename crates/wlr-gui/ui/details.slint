@@ -77,8 +77,9 @@ export component MonitorMap inherits Rectangle {
     // The backend updates monitor rows in place, keeping the tile instances mounted.
     for m[i] in root.monitors: Rectangle {
         property <bool> picked: m.selected;
+        property <bool> restarting: m.reconfiguring || m.restart-due;
         property <bool> has-desktop-badge: m.desktop.notices.length > 0;
-        property <int> fps-variant: root.show-fps && m.connected && !m.reconfiguring && m.fps != ""
+        property <int> fps-variant: root.show-fps && m.connected && !restarting && m.fps != ""
             ? A11y.fps-pill(self.width, self.height, fps-full.preferred-width, fps-short.preferred-width,
                 has-desktop-badge ? desktop-icon-size.width : 0px)
             : 0;
@@ -153,8 +154,8 @@ export component MonitorMap inherits Rectangle {
                 overflow: elide;
             }
             Rectangle {
-                property <bool> resolution-shown: tile-labels.height > (show-fps-pill ? 72px : 54px) && !m.reconfiguring;
-                height: m.reconfiguring ? restart-label.preferred-height + 2px
+                property <bool> resolution-shown: tile-labels.height > (show-fps-pill ? 72px : 54px) && !restarting;
+                height: restarting ? restart-label.preferred-height + 2px
                     : self.resolution-shown ? resolution.preferred-height + 2px : 0px;
                 animate height { duration: Theme.normal; easing: ease-out; }
                 clip: true;
@@ -174,10 +175,10 @@ export component MonitorMap inherits Rectangle {
                     height: self.preferred-height;
                     alignment: center;
                     spacing: 6px;
-                    opacity: m.reconfiguring ? 1 : 0;
+                    opacity: restarting ? 1 : 0;
                     visible: self.opacity > 0;
                     animate opacity { duration: Theme.normal; easing: ease-out; }
-                    if m.reconfiguring || restart-label.opacity > 0: Spinner {
+                    if restarting || restart-label.opacity > 0: Spinner {
                         tint: #ffffff;
                         width: 13px;
                         height: 13px;
@@ -195,7 +196,7 @@ export component MonitorMap inherits Rectangle {
         }
         Rectangle {
             background: #00000040;
-            opacity: m.reconfiguring ? 1 : 0;
+            opacity: restarting ? 1 : 0;
             visible: self.opacity > 0;
             animate opacity { duration: Theme.normal; easing: ease-out; }
         }

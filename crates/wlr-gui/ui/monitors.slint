@@ -19,6 +19,7 @@ import { KnobsBackend, MonitorDots, MultiKnobSlider } from "multi_knob_slider.sl
 component StatusChip inherits Rectangle {
     in property <MonitorData> m;
     property <string> rebuilding: @tr("Restarting…");
+    property <bool> restarting: m.reconfiguring || m.restart-due;
     property <length> indicator-size: 12px;
     property <length> side-padding: 10px;
     property <length> icon-gap: 7px;
@@ -64,21 +65,21 @@ component StatusChip inherits Rectangle {
             width: root.indicator-size;
             Dot {
                 tint: Theme.tone-color(m.tone);
-                pulse: !m.reconfiguring && m.tone == 1;
-                opacity: m.reconfiguring ? 0 : 1;
+                pulse: !root.restarting && m.tone == 1;
+                opacity: root.restarting ? 0 : 1;
                 animate opacity { duration: Theme.fast; }
             }
             Spinner {
                 tint: Theme.info;
                 width: root.indicator-size;
                 height: root.indicator-size;
-                opacity: m.reconfiguring ? 1 : 0;
-                visible: m.reconfiguring || self.opacity > 0;
+                opacity: root.restarting ? 1 : 0;
+                visible: root.restarting || self.opacity > 0;
                 animate opacity { duration: Theme.fast; }
             }
         }
         Text {
-            text: m.reconfiguring ? root.rebuilding : Labels.monitor-state(m.stage, m.paused-manual, m.paused-auto, m.connected, m.has-wallpaper, m.power-reason);
+            text: root.restarting ? root.rebuilding : Labels.monitor-state(m.stage, m.paused-manual, m.paused-auto, m.connected, m.has-wallpaper, m.power-reason);
             color: Theme.text;
             font-size: Theme.font-s;
             font-weight: 600;
@@ -324,14 +325,16 @@ component MonitorError inherits Notice {
     init => { if root.shown { root.last-monitor = root.monitor; } }
     changed monitor => { if root.shown { root.last-monitor = root.monitor; } }
     changed identity => { if root.shown { root.details = false; } }
-    shown: monitor.error-key != 0;
-    property <bool> can-recover: displayed.stage == 8 || displayed.stage == 9;
+    shown: monitor.error-key != 0 || monitor.restart-due;
+    // Only when it is up to the user: a wallpaper that starts again by itself is not.
+    property <bool> can-recover: !displayed.restart-due && (displayed.stage == 8 || displayed.stage == 9);
     Callout {
-        tone: root.can-recover ? 3 : 2;
-        title: root.displayed.stage == 9 ? @tr("Recovery needed") : root.displayed.stage == 8 ? @tr("Display failure") : @tr("Message from the wallpaper service");
+        tone: root.displayed.restart-due ? 0 : root.can-recover ? 3 : 2;
+        title: root.displayed.restart-due ? @tr("The wallpaper is restarting…") : root.displayed.stage == 9 ? @tr("Recovery needed") : root.displayed.stage == 8 ? @tr("Display failure") : @tr("Message from the wallpaper service");
         text: ErrorText.what(root.displayed.error-key);
         Text {
-            text: ErrorText.todo(root.displayed.error-key);
+            text: root.displayed.restart-due ? @tr("It starts again by itself; there is nothing to press. If it keeps failing, the “Recover” button appears here.")
+                : ErrorText.todo(root.displayed.error-key);
             color: Theme.muted;
             font-size: Theme.font-s;
             wrap: word-wrap;
@@ -378,7 +381,7 @@ component MonitorNoticeDock inherits ScrollView {
     out property <length> card-width: max(0px, root.content-width - 14px);
     height: min(root.height-limit, notices.preferred-height);
     visible: self.height > 0px;
-    enabled: monitor.error-key != 0 || monitor.rejected.key != 0
+    enabled: monitor.error-key != 0 || monitor.restart-due || monitor.rejected.key != 0
         || monitor.reconfiguring || monitor.desktop.notices.length > 0;
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
@@ -518,6 +521,7 @@ export component MonitorsPage inherits Rectangle {
             : Backend.headline == 4 ? @tr("Wallpapers are starting…")
             : Backend.headline == 5 ? @tr("Wallpapers are stopping…")
             : Backend.headline == 6 ? @tr("Wallpapers stopped")
+            : Backend.headline == 7 ? @tr("Wallpapers are restarting…")
             : "";
         if head == "" { return waiting == "" ? @tr("Which wallpaper is where and how it is shown") : waiting; }
         return waiting == "" ? head : head + " · " + waiting;

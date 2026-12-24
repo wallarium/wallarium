@@ -103,6 +103,9 @@ export struct MonitorData {
     power-reason: int,
     // The manager rebuilds what shows here (`transition: reconfiguring`).
     reconfiguring: bool,
+    // The wallpaper failed and starts again by itself (model::restart_due);
+    // the controls stay.
+    restart-due: bool,
     // The manager rolled back an assignment of the monitor
     // (src/rejected.rs); key 0 without one.
     rejected: RejectedData,
@@ -315,7 +318,7 @@ export global Backend {
     // present; unplugged monitors (waiting-for-output) are listed apart.
     in property <int> showing-count: 0;
     // The state line under the title (model::Headline): 0 none, 1 recovery
-    // needed, 2 failed, 3 running, 4 starting, 5 stopping, 6 stopped.
+    // needed, 2 failed, 3 running, 4 starting, 5 stopping, 6 stopped, 7 restarting.
     in property <int> headline: 0;
     in property <int> present-count: 0;
     in property <string> waiting-names;

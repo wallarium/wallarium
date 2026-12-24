@@ -60,6 +60,9 @@
 //! on OUT to 77 % after that many seconds, as a CLI would.
 //! `--reconfiguring OUTPUT[:PERIOD_MS]` starts OUT in a reconfiguring transition.
 //! With a period, the transition toggles every PERIOD_MS and publishes status.
+//! `--restart OUTPUT=STATE` shows a failed wallpaper in that state of its automatic
+//! restart: `retiring` and `waiting` start again by themselves, `exhausted` and
+//! `blocked` need `recover`.
 //!
 //! Sound analysis (`--analysis MODE`): without it a running Scene or Web
 //! wallpaper reports `audio.analysis_state` `active` and a Video `not-needed`
@@ -107,10 +110,10 @@ use wlr_control::{
         ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
         ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus, PageStatus, PauseState,
         PhysicalSize, PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState,
-        Problem, ProblemCode, ProcessId, ProcessKind, ProcessStatus, ProjectKind, PropertyOutcome,
-        PropertySchema, RejectedAssignment, RejectedCode, Reply, Request, SeparateReason,
-        ServerFrame, ServerHello, SharedSupport, Stage, Status, Support, Target, TransactionPhase,
-        Transform, Transition, Verdict, WallpaperCapabilities,
+        Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, ProjectKind,
+        PropertyOutcome, PropertySchema, RejectedAssignment, RejectedCode, Reply, Request,
+        RestartState, SeparateReason, ServerFrame, ServerHello, SharedSupport, Stage, Status,
+        Support, Target, TransactionPhase, Transform, Transition, Verdict, WallpaperCapabilities,
     },
 };
 use wlr_gui::catalog::project::{ProjectType, read_project};
@@ -126,6 +129,8 @@ struct OutputState {
     failure: Option<Problem>,
     /// Why an explicit `recover` is needed (stage `recovery-required`).
     recovery: Option<Problem>,
+    /// The automatic restart after a failure (`--restart`).
+    restart: Option<RestartState>,
 }
 
 struct State {
@@ -194,6 +199,7 @@ fn main() -> anyhow::Result<()> {
     let mut rejected_outputs: Vec<String> = Vec::new();
     let mut rejected_code = RejectedCode::ActivationFailed;
     let mut reconfiguring_outputs = BTreeMap::new();
+    let mut restarts: BTreeMap<String, RestartState> = BTreeMap::new();
     let mut projects: Vec<PathBuf> = Vec::new();
     let mut start_rates: BTreeMap<String, wlr_control::protocol::PlaybackRate> = BTreeMap::new();
     let mut start_fps: BTreeMap<String, u32> = BTreeMap::new();
@@ -329,6 +335,14 @@ fn main() -> anyhow::Result<()> {
                     },
                 );
             }
+            "--restart" => {
+                let spec = args.next().context("--restart needs OUTPUT=STATE")?;
+                let (output, state) = spec
+                    .split_once('=')
+                    .context("--restart needs OUTPUT=STATE")?;
+                let state = serde_json::from_value(Value::String(state.to_owned()))?;
+                restarts.insert(output.to_owned(), state);
+            }
             "--socket" => socket = Some(args.next().context("--socket needs a path")?.into()),
             // X11 desktop profile of an output: --desktop OUT='{"manager":…,"warnings":[…]}'.
             "--desktop" => {
@@ -344,7 +358,7 @@ fn main() -> anyhow::Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: fake_manager [--socket PATH] [--one-output] [--outputs N] [--divisor] [--fit-mode MODE] [--unplugged] [--disconnected OUT] [--reply-delay-ms N] [--separate] [--pointer-off] [--fps OUT=FPS] [--volume OUT=PERCENT] [--recovery OUT] [--failed OUT] [--rate OUT=RATE] [--refuse CODE MESSAGE] [--analysis active|off|not-needed|unavailable] [--sound degraded|disabled|muted] [--desktop OUT=JSON] [--web-page OUT=JSON] [--rejected OUT] [--rejected-code CODE] [--reconfiguring OUTPUT[:PERIOD_MS]]… [PROJECT…]\n\
+                    "usage: fake_manager [--socket PATH] [--one-output] [--outputs N] [--divisor] [--fit-mode MODE] [--unplugged] [--disconnected OUT] [--reply-delay-ms N] [--separate] [--pointer-off] [--fps OUT=FPS] [--volume OUT=PERCENT] [--recovery OUT] [--failed OUT] [--rate OUT=RATE] [--refuse CODE MESSAGE] [--analysis active|off|not-needed|unavailable] [--sound degraded|disabled|muted] [--desktop OUT=JSON] [--web-page OUT=JSON] [--rejected OUT] [--rejected-code CODE] [--reconfiguring OUTPUT[:PERIOD_MS]]… [--restart OUTPUT=STATE]… [PROJECT…]\n\
                      --reply-delay-ms N delays replies to forget-output, remove-assignment, stop and start by N milliseconds.\n\
                      --recovery OUT: OUT waits for recover after its process failed before the first frame (script worker missing); --failed OUT: OUT failed.\n\
                      --reconfiguring OUTPUT[:PERIOD_MS]: Start reconfiguring on OUTPUT. Keep it on, or toggle it every PERIOD_MS milliseconds. Repeat for more outputs.\n\
@@ -494,6 +508,7 @@ fn main() -> anyhow::Result<()> {
                 generation: Some(generation),
                 failure: None,
                 recovery: None,
+                restart: None,
             },
         );
     }
@@ -538,6 +553,26 @@ fn main() -> anyhow::Result<()> {
             ProblemCode::ActivationFailed,
             "shader effects/blur/main.frag did not compile: 'texSample2D' undeclared identifier at line 42",
         ));
+    }
+    for (name, restart) in restarts {
+        let out = state
+            .assignments
+            .get_mut(&name)
+            .with_context(|| format!("--restart {name}: no such assignment"))?;
+        let message = "display process ended: signal 11 (SIGSEGV)";
+        out.failure = Some(Problem::new(ProblemCode::ProcessExited, message));
+        out.generation = None;
+        out.stage = Stage::Failed;
+        let given_up = match restart {
+            RestartState::Exhausted => Some(ProblemCode::RestartExhausted),
+            RestartState::Blocked => Some(ProblemCode::RestartBlocked),
+            RestartState::Retiring | RestartState::Waiting | RestartState::Restarted => None,
+        };
+        if let Some(code) = given_up {
+            out.stage = Stage::RecoveryRequired;
+            out.recovery = Some(Problem::new(code, message));
+        }
+        out.restart = Some(restart);
     }
     for name in rejected_outputs {
         let out = state
@@ -932,6 +967,18 @@ fn bare_status(state: &State) -> Status {
                 status.desktop = state.desktop_profiles.get(name).cloned();
                 status.page = state.pages.get(name).cloned();
                 status.process = process_of(state, name);
+                if let (Some(process), Some(restart)) = (&mut status.process, out.restart) {
+                    process.restart = Some(ProcessRestart {
+                        state: restart,
+                        project: out.desired.project.display().to_string(),
+                        failures: 1,
+                        limit: 5,
+                        window_failures: 1,
+                        window_limit: 10,
+                        retry_delay_ms: (restart == RestartState::Waiting).then_some(4000),
+                        reason: out.failure.clone(),
+                    });
+                }
                 status
             })
             .collect(),
@@ -1799,6 +1846,7 @@ fn mutate(state: &mut State, request: Request) -> Vec<String> {
                 generation: previous.and_then(|p| p.generation),
                 failure: None,
                 recovery: None,
+                restart: None,
             },
         );
     };
@@ -1855,6 +1903,7 @@ fn mutate(state: &mut State, request: Request) -> Vec<String> {
                     out.stage = Stage::PreparingContent;
                     out.failure = None;
                     out.recovery = None;
+                    out.restart = None;
                     started.push(name);
                 }
             }
@@ -2261,6 +2310,7 @@ mod tests {
                     generation: connected.then_some(1),
                     failure: None,
                     recovery: None,
+                    restart: None,
                 },
             )]),
             subscribers: Vec::new(),

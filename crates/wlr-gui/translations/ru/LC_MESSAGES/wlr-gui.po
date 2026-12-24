@@ -538,6 +538,12 @@ msgstr "ждёт монитор: {}"
 msgid "Wallpapers are starting…"
 msgstr "Обои запускаются…"
 
+msgid "Wallpapers are restarting…"
+msgstr "Обои перезапускаются…"
+
+msgid "It starts again by itself; there is nothing to press. If it keeps failing, the “Recover” button appears here."
+msgstr "Обои запустятся снова сами, нажимать ничего не нужно. Если сбой будет повторяться, здесь появится кнопка «Восстановить»."
+
 msgid "Running {} of {}"
 msgstr "Работают {} из {}"
 
@@ -1681,6 +1687,12 @@ msgstr "Перезапуск: {}"
 
 msgid "Restarting… the screens blanked for a moment"
 msgstr "Перезапуск… экраны на мгновение погасли"
+
+msgid "Wallpapers restarting"
+msgstr "Обои перезапускаются"
+
+msgid "The wallpaper stopped with an error and starts again by itself"
+msgstr "Обои остановились с ошибкой и запустятся снова сами"
 
 # --- protocol-2-monitors-page ---
 

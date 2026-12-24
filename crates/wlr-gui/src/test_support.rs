@@ -50,6 +50,29 @@ pub fn empty_status() -> wlr_control::protocol::Status {
     }
 }
 
+/// A shared display process whose automatic restart is in `state`.
+pub fn restarting(
+    state: wlr_control::protocol::RestartState,
+) -> wlr_control::protocol::ProcessStatus {
+    use wlr_control::protocol::{ProcessId, ProcessKind, ProcessRestart, ProcessStatus};
+    ProcessStatus {
+        kind: ProcessKind::Shared,
+        id: ProcessId("p1".into()),
+        peers: Vec::new(),
+        reason: None,
+        restart: Some(ProcessRestart {
+            state,
+            project: "/w".into(),
+            failures: 1,
+            limit: 5,
+            window_failures: 1,
+            window_limit: 10,
+            retry_delay_ms: None,
+            reason: None,
+        }),
+    }
+}
+
 /// The only assignment of a `set-assignment` (or `apply`) the window built;
 /// panics on anything else.
 pub fn single<E: std::fmt::Debug>(

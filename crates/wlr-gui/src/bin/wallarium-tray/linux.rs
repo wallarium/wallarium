@@ -96,7 +96,7 @@ impl Tray {
     }
 
     fn icon(&self) -> &[Icon] {
-        if self.summary.mood != Mood::Error && self.summary.is_reconfiguring() {
+        if self.summary.mood != Mood::Error && self.summary.is_restarting() {
             return &self.icons.busy[usize::from(self.spin % SPINNER_FRAMES)];
         }
         self.icons.for_mood(self.summary.mood)
@@ -402,7 +402,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
     loop {
         // While the manager restarts a wallpaper, the badge spins; a change the panel may
         // have missed is repeated; otherwise wait for news.
-        let spins = summary.is_reconfiguring();
+        let spins = summary.is_restarting();
         let now = Instant::now();
         let wake = spins
             .then(|| now + SPINNER_STEP)
@@ -770,6 +770,7 @@ mod tests {
             summary: Summary {
                 mood: Mood::Running,
                 reconfiguring: vec!["DP-1".into()],
+                restart_due: Vec::new(),
                 ..Summary::offline()
             },
             spin: 0,

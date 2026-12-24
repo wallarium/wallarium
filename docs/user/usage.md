@@ -108,7 +108,8 @@ waiting for monitor, failed). Check one or more monitors and change their settin
   [power rules](configuration.md#power-rules).
 - **Advanced** (videos only): **Video color conversion on the CPU (compatibility)**.
 - **Forget** removes a disconnected monitor and its settings.
-- **Recover** restarts a monitor that needs recovery after a failure.
+- **Recover** restarts a monitor that needs recovery after a failure. While there is no button and the
+  monitor says "Restarting…", the wallpaper starts again by itself.
 
 Settings on this page take effect with **Apply** (the frame-rate and speed sliders apply at once).
 
