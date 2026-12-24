@@ -14,7 +14,7 @@ use crate::{
         project::{ProjectType, read_project},
     },
     link::Offline,
-    model::{Activity, restarts_itself},
+    model::{Activity, failed, restarts_itself},
     problem, tr,
 };
 use std::path::Path;
@@ -149,17 +149,7 @@ impl Summary {
         let failures: Vec<(String, String)> = status
             .outputs
             .iter()
-            .filter(|o| match o.stage {
-                Stage::Failed => !restarts_itself(o),
-                Stage::RecoveryRequired => true,
-                // Wanted but not running, and the manager knows why: a wallpaper that
-                // was not restored, for one. Stopped by the user it is not `enabled`; an
-                // unplugged monitor has nothing to show, whatever its wallpaper met.
-                Stage::Stopped => {
-                    o.connected && o.enabled && o.desired.is_some() && o.last_failure.is_some()
-                }
-                _ => false,
-            })
+            .filter(|o| failed(o))
             .map(|o| {
                 let code = o
                     .recovery
@@ -732,6 +722,7 @@ mod tests {
             (Stage::RecoveryRequired, RestartState::Exhausted),
             (Stage::RecoveryRequired, RestartState::Blocked),
             (Stage::Failed, RestartState::Blocked),
+            (Stage::Stopped, RestartState::Blocked),
         ] {
             due.stage = stage;
             due.process = Some(crate::test_support::restarting(state));

@@ -69,7 +69,8 @@ export global ErrorText {
         if key == 24 { return @tr("Result unknown — check the monitors"); }
         return self.what(key);
     }
-    public pure function todo(key: int) -> string {
+    // `button` starts the wallpaper again: its label where the text stands.
+    public pure function todo(key: int, button: string) -> string {
         if key == 1 { return @tr("Open the details; if the error repeats, restart the wallpaper service."); }
         if key == 2 { return @tr("Try again in a few seconds."); }
         if key == 3 { return @tr("Wait for the service to restart and try again."); }
@@ -96,12 +97,12 @@ export global ErrorText {
         if key == 24 { return @tr("Check the monitors: the change may have been applied."); }
         if key == 25 { return @tr("Click a monitor on the map."); }
         if key == 26 { return @tr("Apply a wallpaper to this monitor first."); }
-        if key == 27 { return @tr("Update or reinstall the engine so that the script worker is enabled, then press “Recover”. Or choose another wallpaper."); }
-        if key == 28 { return @tr("The reason is in the details. Fix it and press “Recover”, or choose another wallpaper."); }
-        if key == 29 { return @tr("Press “Recover” to start it again; if it keeps crashing, choose another wallpaper."); }
-        if key == 30 { return @tr("Press “Recover”. If it does not help, restart the wallpaper service."); }
-        if key == 31 { return @tr("Press “Recover”. If the failure repeats, the reason is in the details."); }
-        if key == 32 { return @tr("Press “Recover” to try again, or choose another wallpaper; the reason is in the details."); }
+        if key == 27 { return @tr("Update or reinstall the engine so that the script worker is enabled, then press “{}”. Or choose another wallpaper.", button); }
+        if key == 28 { return @tr("The reason is in the details. Fix it and press “{}”, or choose another wallpaper.", button); }
+        if key == 29 { return @tr("Press “{}” to start it again; if it keeps crashing, choose another wallpaper.", button); }
+        if key == 30 { return @tr("Press “{}”. If it does not help, restart the wallpaper service.", button); }
+        if key == 31 { return @tr("Press “{}”. If the failure repeats, the reason is in the details.", button); }
+        if key == 32 { return @tr("Press “{}” to try again, or choose another wallpaper; the reason is in the details.", button); }
         if key == 33 { return @tr("Reinstall the engine: the installer writes a plain file. A link is not followed on purpose."); }
         if key == 34 { return @tr("The installation is damaged — reinstall the engine."); }
         if key == 35 { return @tr("Check the file's permissions (the path is in the details) or reinstall the engine."); }
@@ -112,20 +113,20 @@ export global ErrorText {
         if key == 40 { return @tr("The installer and the app are from different builds: update them to the same build."); }
         if key == 41 { return @tr("The window now shows the current settings; repeat your change."); }
         if key == 42 { return @tr("Remove its wallpaper instead, or disconnect it first."); }
-        if key == 43 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
-        if key == 44 { return @tr("Check that the engine is installed completely (reinstall it if needed), then press “Recover”."); }
-        if key == 45 { return @tr("Choose another wallpaper or press “Recover” to try again; the reason is in the details."); }
+        if key == 43 { return @tr("Press “{}” to start it again; if it keeps happening, choose another wallpaper.", button); }
+        if key == 44 { return @tr("Check that the engine is installed completely (reinstall it if needed), then press “{}”.", button); }
+        if key == 45 { return @tr("Choose another wallpaper or press “{}” to try again; the reason is in the details.", button); }
         if key == 46 { return @tr("Try again; a heavy wallpaper may need a moment more."); }
-        if key == 47 { return @tr("Press “Recover”. If it repeats, restart the wallpaper service."); }
-        if key == 48 { return @tr("Press “Recover”. If it does not help, restart the wallpaper service."); }
+        if key == 47 { return @tr("Press “{}”. If it repeats, restart the wallpaper service.", button); }
+        if key == 48 { return @tr("Press “{}”. If it does not help, restart the wallpaper service.", button); }
         if key == 49 { return @tr("Sound returns after you apply the wallpaper again, change the volume or choose another wallpaper."); }
-        if key == 50 { return @tr("Check the sound system, then press “Recover”."); }
+        if key == 50 { return @tr("Check the sound system, then press “{}”.", button); }
         if key == 51 { return @tr("Choose another wallpaper or restore its subscription; the reason is in the details."); }
         if key == 52 { return @tr("Check the desktop settings and save them again."); }
         if key == 53 { return @tr("If a wallpaper is still visible, restart the wallpaper service."); }
         if key == 54 { return @tr("If the problem stays, restart the wallpaper service and report it with the details attached."); }
         if key == 55 { return @tr("The change may still take effect — check the monitor state."); }
-        if key == 56 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
+        if key == 56 { return @tr("Press “{}” to start it again; if it keeps happening, choose another wallpaper.", button); }
         if key == 57 { return @tr("On GNOME 49 or newer, switch on the Wallarium extension: run “gnome-extensions enable wallarium@wallarium.github.io” in a terminal or use the Extensions app. If GNOME does not find it, log out and in first. Older versions of GNOME are not supported."); }
         if key == 58 { return @tr("Run the installation command from github.com/wallarium/wallarium again with the option --web. If you unpacked the release archive yourself, run its install.sh again without options. Then restart the wallpaper service."); }
         return "";

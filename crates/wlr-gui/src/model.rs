@@ -48,6 +48,26 @@ pub fn restarts_itself(output: &OutputStatus) -> bool {
     }
 }
 
+/// Whether the wallpaper of this output failed and only a person can start it
+/// again. The manager stops one that would only fail again: its process is
+/// ended, so the stage is `stopped`, but nobody asked for that. Stopped by a
+/// person it is not `enabled`; an unplugged monitor has nothing to show.
+pub fn failed(output: &OutputStatus) -> bool {
+    match output.stage {
+        Stage::Failed => !restarts_itself(output),
+        Stage::RecoveryRequired => true,
+        Stage::Stopped => {
+            let restart = output.process.as_ref().and_then(|p| p.restart.as_ref());
+            let given_up = restart.is_some_and(|r| r.state == RestartState::Blocked);
+            output.connected
+                && output.enabled
+                && output.desired.is_some()
+                && (given_up || output.last_failure.is_some())
+        }
+        _ => false,
+    }
+}
+
 /// The stages from the start of a wallpaper to its first frame.
 fn starts(stage: Stage) -> bool {
     matches!(
@@ -76,9 +96,12 @@ pub struct Activity {
     /// Assigned outputs whose display process is stopping for good
     /// (`retiring` without a `transition`: a rebuild counts as starting).
     pub stopping: usize,
-    /// Assigned outputs whose wallpaper failed (`failed`) and does not start
-    /// again by itself.
+    /// Assigned outputs whose wallpaper failed and does not start again by
+    /// itself ([`failed`]), those in `recovery` apart.
     pub failed: usize,
+    /// The ones among them whose process is gone (`stopped`): they are started,
+    /// the others recovered.
+    pub failed_stopped: Vec<String>,
     /// Assigned outputs whose wallpaper failed and is about to start again
     /// ([`restarts_itself`]).
     pub restarting: usize,
@@ -136,8 +159,13 @@ impl Activity {
             stopping: count(&[Stage::Retiring]) - assigned.iter().filter(rebuilt).count(),
             failed: assigned
                 .iter()
-                .filter(|o| o.stage == Stage::Failed && !restarts_itself(o))
+                .filter(|o| o.stage != Stage::RecoveryRequired && failed(o))
                 .count(),
+            failed_stopped: assigned
+                .iter()
+                .filter(|o| o.stage == Stage::Stopped && failed(o))
+                .map(|o| o.name.clone())
+                .collect(),
             restarting,
             recovery: count(&[Stage::RecoveryRequired]),
             waiting: assigned
@@ -174,6 +202,11 @@ impl Activity {
         } else {
             Headline::Stopped
         }
+    }
+
+    /// Whether `recover` has a failed output to act on.
+    pub fn can_recover(&self) -> bool {
+        self.recovery > 0 || self.failed > self.failed_stopped.len()
     }
 
     /// Assigned outputs not stopped (waiting ones included): what `stop` ends.
@@ -282,11 +315,19 @@ impl OutputView {
         self.status.as_ref().is_some_and(restarts_itself)
     }
 
+    /// Whether the wallpaper failed and waits for a person ([`failed`]).
+    pub fn failed(&self) -> bool {
+        self.status.as_ref().is_some_and(failed)
+    }
+
     /// The overall tone for status chips.
     pub fn tone(&self) -> Tone {
+        if self.failed() {
+            return Tone::Error;
+        }
         match self.stage() {
-            Stage::Failed if self.restarts_itself() => Tone::Busy,
-            Stage::Failed | Stage::RecoveryRequired => Tone::Error,
+            // It starts again by itself.
+            Stage::Failed | Stage::RecoveryRequired => Tone::Busy,
             _ if self.reconfiguring() => Tone::Busy,
             _ if self.desired().is_some() && !self.is_connected() => Tone::Warning,
             Stage::WaitingForOutput => Tone::Warning,
@@ -823,6 +864,43 @@ mod tests {
                 activity.headline(),
                 Headline::Failed | Headline::NeedsRecovery
             ));
+        }
+    }
+
+    /// The manager stopped it: another start would only fail again.
+    #[test]
+    fn a_wallpaper_the_manager_stopped_is_a_failure_to_start_by_hand() {
+        let card = |output: &OutputStatus| {
+            let status = Some(output.clone());
+            OutputView {
+                name: "DP-1".into(),
+                info: None,
+                status,
+            }
+        };
+        let given_up = restarting("DP-1", Stage::Stopped, RestartState::Blocked);
+        assert!(card(&given_up).failed());
+        assert_eq!(card(&given_up).tone(), Tone::Error);
+        let running = output_status("DP-2", Stage::Active);
+        let both = Activity::of(&[given_up.clone(), running]);
+        assert_eq!(both.headline(), Headline::Failed);
+        assert_eq!(both.failed_stopped, ["DP-1"]);
+        assert!(!both.can_recover(), "there is nothing to recover");
+        let and_another = Activity::of(&[given_up.clone(), output_status("DP-2", Stage::Failed)]);
+        assert!(and_another.can_recover());
+
+        let by_the_person = OutputStatus {
+            enabled: false,
+            ..given_up.clone()
+        };
+        let unplugged = OutputStatus {
+            connected: false,
+            ..given_up
+        };
+        for quiet in [by_the_person, unplugged] {
+            assert!(!card(&quiet).failed());
+            assert_ne!(card(&quiet).tone(), Tone::Error);
+            assert_eq!(Activity::of(&[quiet]).headline(), Headline::Stopped);
         }
     }
 

@@ -2112,6 +2112,8 @@ impl App {
             b.set_can_pause_all(activity.can_pause());
             b.set_can_stop_all(activity.live() > 0);
             b.set_can_start_all(activity.stopped > 0);
+            b.set_can_recover_all(activity.can_recover());
+            b.set_can_start_failed(!activity.failed_stopped.is_empty());
             b.set_showing_count(i32::try_from(activity.showing).unwrap_or(i32::MAX));
             b.set_headline(view::headline_code(activity.headline()));
             b.set_present_count(i32::try_from(activity.present()).unwrap_or(i32::MAX));
@@ -3673,6 +3675,19 @@ impl App {
         }
     }
 
+    /// «Start» beside the state line: the wallpapers the manager stopped after a
+    /// failure, not those the person stopped.
+    pub fn start_failed(&mut self) {
+        let failed = self
+            .status
+            .as_ref()
+            .map(|status| wlr_gui::model::Activity::of(&status.outputs).failed_stopped)
+            .unwrap_or_default();
+        if let Some(request) = wlr_gui::multi_edit::command(Action::Start, &failed) {
+            self.monitor_command(request, Pending::Start);
+        }
+    }
+
     /// «Forget» of disconnected monitors: asks first (nothing is sent until
     /// the user confirms); one that is connected again is named instead.
     pub fn forget(&mut self, names: Vec<String>) {
@@ -4667,6 +4682,7 @@ fn wire_callbacks(window: &AppWindow) {
             app.monitor_command(Request::Recover { outputs: None }, Pending::Recover);
         })
     });
+    b.on_start_failed(|| with_app(App::start_failed));
     b.on_start_all(|| {
         with_app(move |app| app.monitor_command(Request::Start { outputs: None }, Pending::Start))
     });

@@ -61,8 +61,8 @@
 //! `--reconfiguring OUTPUT[:PERIOD_MS]` starts OUT in a reconfiguring transition.
 //! With a period, the transition toggles every PERIOD_MS and publishes status.
 //! `--restart OUTPUT=STATE` shows a failed wallpaper in that state of its automatic
-//! restart: `retiring`, `waiting` and `restarted` start again by themselves, `exhausted` and
-//! `blocked` need `recover`.
+//! restart: `retiring`, `waiting` and `restarted` start again by themselves, `exhausted` needs
+//! `recover`, `blocked` is stopped until the person starts it.
 //!
 //! Sound analysis (`--analysis MODE`): without it a running Scene or Web
 //! wallpaper reports `audio.analysis_state` `active` and a Video `not-needed`
@@ -564,12 +564,15 @@ fn main() -> anyhow::Result<()> {
         out.generation = None;
         out.stage = match restart {
             RestartState::Restarted => Stage::Preparing,
+            RestartState::Blocked => Stage::Stopped,
             _ => Stage::Failed,
         };
         let given_up = match restart {
             RestartState::Exhausted => Some(ProblemCode::RestartExhausted),
-            RestartState::Blocked => Some(ProblemCode::RestartBlocked),
-            RestartState::Retiring | RestartState::Waiting | RestartState::Restarted => None,
+            RestartState::Retiring
+            | RestartState::Waiting
+            | RestartState::Restarted
+            | RestartState::Blocked => None,
         };
         if let Some(code) = given_up {
             out.stage = Stage::RecoveryRequired;

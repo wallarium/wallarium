@@ -106,6 +106,9 @@ export struct MonitorData {
     // The wallpaper failed and starts again by itself (model::restarts_itself);
     // the controls stay.
     restarts-itself: bool,
+    // It failed and waits for a person (model::failed): with stage 0 they start it,
+    // otherwise they recover it.
+    failed: bool,
     // The manager rolled back an assignment of the monitor
     // (src/rejected.rs); key 0 without one.
     rejected: RejectedData,
@@ -314,6 +317,9 @@ export global Backend {
     in property <bool> can-pause-all: false;
     in property <bool> can-stop-all: false;
     in property <bool> can-start-all: false;
+    // Failed wallpapers to recover; ones the manager stopped, to start.
+    in property <bool> can-recover-all: false;
+    in property <bool> can-start-failed: false;
     // "Showing N of M": active outputs of the assigned ones whose monitor is
     // present; unplugged monitors (waiting-for-output) are listed apart.
     in property <int> showing-count: 0;
@@ -460,6 +466,8 @@ export global Backend {
     // `recover` without an output: every failed output.
     callback recover-all();
     callback start-all();
+    // `start` of the wallpapers the manager stopped after a failure.
+    callback start-failed();
 
     callback set-desktop-policy(int);
     callback global-power-changed();

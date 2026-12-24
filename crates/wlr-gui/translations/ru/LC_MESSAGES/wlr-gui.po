@@ -1282,38 +1282,38 @@ msgstr "выключено"
 msgid "The wallpaper runs scripts, but the engine started it without the script worker."
 msgstr "Обои используют скрипты, а движок запустил их без обработчика скриптов."
 
-msgid "Update or reinstall the engine so that the script worker is enabled, then press “Recover”. Or choose another wallpaper."
-msgstr "Обновите или переустановите движок, чтобы обработчик скриптов был включён, затем нажмите «Восстановить». Или выберите другие обои."
+msgid "Update or reinstall the engine so that the script worker is enabled, then press “{}”. Or choose another wallpaper."
+msgstr "Обновите или переустановите движок, чтобы обработчик скриптов был включён, затем нажмите «{}». Или выберите другие обои."
 
 msgid "The wallpaper failed before showing its first frame; a restart would fail the same way."
 msgstr "Обои упали, не показав первый кадр; перезапуск упадёт так же."
 
-msgid "The reason is in the details. Fix it and press “Recover”, or choose another wallpaper."
-msgstr "Причина — в подробностях. Устраните её и нажмите «Восстановить» или выберите другие обои."
+msgid "The reason is in the details. Fix it and press “{}”, or choose another wallpaper."
+msgstr "Причина — в подробностях. Устраните её и нажмите «{}» или выберите другие обои."
 
 msgid "The wallpaper or the desktop kept crashing, so automatic restart stopped."
 msgstr "Обои или рабочий стол падали раз за разом, и автоматический перезапуск остановлен."
 
-msgid "Press “Recover” to start it again; if it keeps crashing, choose another wallpaper."
-msgstr "Нажмите «Восстановить», чтобы запустить их снова; если падения повторятся, выберите другие обои."
+msgid "Press “{}” to start it again; if it keeps crashing, choose another wallpaper."
+msgstr "Нажмите «{}», чтобы запустить их снова; если падения повторятся, выберите другие обои."
 
 msgid "The wallpaper service could not confirm that an earlier wallpaper process had ended."
 msgstr "Служба обоев не смогла подтвердить, что прежний процесс обоев завершился."
 
-msgid "Press “Recover”. If it does not help, restart the wallpaper service."
-msgstr "Нажмите «Восстановить». Если не поможет, перезапустите службу обоев."
+msgid "Press “{}”. If it does not help, restart the wallpaper service."
+msgstr "Нажмите «{}». Если не поможет, перезапустите службу обоев."
 
 msgid "The wallpaper stopped after a failure and waits for recovery."
 msgstr "Обои остановились после сбоя и ждут восстановления."
 
-msgid "Press “Recover”. If the failure repeats, the reason is in the details."
-msgstr "Нажмите «Восстановить». Если сбой повторится, причина — в подробностях."
+msgid "Press “{}”. If the failure repeats, the reason is in the details."
+msgstr "Нажмите «{}». Если сбой повторится, причина — в подробностях."
 
 msgid "The wallpaper failed to start or stopped with an error."
 msgstr "Обои не запустились или остановились с ошибкой."
 
-msgid "Press “Recover” to try again, or choose another wallpaper; the reason is in the details."
-msgstr "Нажмите «Восстановить», чтобы попробовать снова, или выберите другие обои; причина — в подробностях."
+msgid "Press “{}” to try again, or choose another wallpaper; the reason is in the details."
+msgstr "Нажмите «{}», чтобы попробовать снова, или выберите другие обои; причина — в подробностях."
 
 msgid "The monitor settings changed meanwhile; your change was not saved."
 msgstr "Настройки монитора успели измениться — ваше изменение не сохранено."
@@ -1837,20 +1837,20 @@ msgstr "Процесс обоев неожиданно завершился."
 msgid "The wallpaper was stopped because its browser reached its memory limit."
 msgstr "Обои остановлены, потому что их браузер достиг лимита памяти."
 
-msgid "Press “Recover” to start it again; if it keeps happening, choose another wallpaper."
-msgstr "Нажмите «Восстановить», чтобы снова запустить обои. Если это повторяется, выберите другие обои."
+msgid "Press “{}” to start it again; if it keeps happening, choose another wallpaper."
+msgstr "Нажмите «{}», чтобы снова запустить обои. Если это повторяется, выберите другие обои."
 
 msgid "The engine could not start the wallpaper process."
 msgstr "Движок не смог запустить процесс обоев."
 
-msgid "Check that the engine is installed completely (reinstall it if needed), then press “Recover”."
-msgstr "Проверьте, что движок установлен полностью. При необходимости переустановите его, затем нажмите «Восстановить»."
+msgid "Check that the engine is installed completely (reinstall it if needed), then press “{}”."
+msgstr "Проверьте, что движок установлен полностью. При необходимости переустановите его, затем нажмите «{}»."
 
 msgid "The new wallpaper failed before showing its first frame."
 msgstr "Новые обои завершились с ошибкой до показа первого кадра."
 
-msgid "Choose another wallpaper or press “Recover” to try again; the reason is in the details."
-msgstr "Выберите другие обои или нажмите «Восстановить», чтобы попробовать снова. Причина указана в подробностях."
+msgid "Choose another wallpaper or press “{}” to try again; the reason is in the details."
+msgstr "Выберите другие обои или нажмите «{}», чтобы попробовать снова. Причина указана в подробностях."
 
 msgid "The new wallpaper did not get ready in time."
 msgstr "Новые обои не успели подготовиться к показу."
@@ -1861,8 +1861,8 @@ msgstr "Попробуйте ещё раз. Сложным обоям может
 msgid "The wallpaper service lost contact with the wallpaper process."
 msgstr "Служба обоев потеряла связь с процессом обоев."
 
-msgid "Press “Recover”. If it repeats, restart the wallpaper service."
-msgstr "Нажмите «Восстановить». Если ошибка повторится, перезапустите службу обоев."
+msgid "Press “{}”. If it repeats, restart the wallpaper service."
+msgstr "Нажмите «{}». Если ошибка повторится, перезапустите службу обоев."
 
 msgid "The wallpaper service could not confirm that wallpapers from its previous run had stopped."
 msgstr "Служба обоев не смогла подтвердить, что обои, запущенные ею в прошлый раз, остановились."
@@ -1876,8 +1876,8 @@ msgstr "Чтобы вернуть звук, примените обои зано
 msgid "Sound failed, and the wallpaper could not go on without it."
 msgstr "Из-за ошибки звука обои не смогли продолжить работу."
 
-msgid "Check the sound system, then press “Recover”."
-msgstr "Проверьте звуковую систему, затем нажмите «Восстановить»."
+msgid "Check the sound system, then press “{}”."
+msgstr "Проверьте звуковую систему, затем нажмите «{}»."
 
 msgid "This monitor's saved wallpaper could not be opened; its folder may be gone."
 msgstr "Не удалось открыть сохранённые обои этого монитора: возможно, их папки больше нет."

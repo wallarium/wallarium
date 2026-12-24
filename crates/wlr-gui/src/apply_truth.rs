@@ -608,9 +608,7 @@ impl Feedback {
                     Stage::Failed
                         if crate::model::restarts_itself(o)
                             && confirms(o.desired.as_ref(), sent) => {}
-                    Stage::Failed | Stage::RecoveryRequired
-                        if confirms(o.desired.as_ref(), sent) =>
-                    {
+                    _ if crate::model::failed(o) && confirms(o.desired.as_ref(), sent) => {
                         self.snapshot_failures.insert(output.clone(), revision);
                         notices.push(Notice::NotStarted {
                             output: output.clone(),
@@ -1940,6 +1938,7 @@ mod tests {
         window.feedback.lagged();
         let mut st = desk();
         st.revision = 11;
+        st.outputs[0].connected = true;
         st.outputs[0].stage = Stage::Failed;
         st.outputs[0].desired = Some(Assignment::new("eDP-1", "/w/new"));
         for state in [RestartState::Retiring, RestartState::Waiting] {
@@ -1952,6 +1951,7 @@ mod tests {
             (Stage::RecoveryRequired, RestartState::Exhausted),
             (Stage::RecoveryRequired, RestartState::Blocked),
             (Stage::Failed, RestartState::Blocked),
+            (Stage::Stopped, RestartState::Blocked),
         ] {
             let mut window = terminal();
             let batch = window.apply(&["eDP-1"], "/w/new", 11);

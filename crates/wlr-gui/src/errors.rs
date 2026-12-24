@@ -404,7 +404,7 @@ mod tests {
                     .next()?
                     .parse()
                     .ok()?;
-                let text = line.split("@tr(\"").nth(1)?.split("\")").next()?;
+                let text = line.split("@tr(\"").nth(1)?.split('"').next()?;
                 Some((index, text.to_owned()))
             })
             .collect()
