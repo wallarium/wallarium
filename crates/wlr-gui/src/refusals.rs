@@ -15,7 +15,7 @@ impl Refusals {
     pub fn of(refused: &[RefusedKey]) -> Self {
         let said = refused
             .iter()
-            .filter_map(|key| Some((place(&key.key)?, advice(&key.code))));
+            .filter_map(|key| Some((place(&key.key)?, advice(&key.code)?)));
         Self(said.collect())
     }
 
@@ -24,9 +24,11 @@ impl Refusals {
         self.0.get(place).map_or("", String::as_str)
     }
 
-    /// Whether there is nothing to say.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Whether each of `refused` is said, and there is one.
+    pub fn covers(&self, refused: &[RefusedKey]) -> bool {
+        let said =
+            |key: &RefusedKey| place(&key.key).is_some_and(|place| self.0.contains_key(&place));
+        !refused.is_empty() && refused.iter().all(said)
     }
 }
 
@@ -61,19 +63,18 @@ fn parts(key: &str) -> Vec<String> {
     parts
 }
 
-fn advice(code: &str) -> String {
-    match code {
+/// `None`: the control itself goes, so there is no place to say it.
+fn advice(code: &str) -> Option<String> {
+    let text = match code {
+        "unknown-property" => return None,
         "wrong-value" | "wrong-property-value" => {
             tr!("The wallpaper service does not accept this value. Choose another one.")
-        }
-        "unknown-property" => {
-            tr!("This wallpaper does not have this option any more. Select the wallpaper again.")
         }
         _ => tr!(
             "The wallpaper service does not know this setting. Update the app and the engine to the same build."
         ),
-    }
-    .to_owned()
+    };
+    Some(text.to_owned())
 }
 
 #[cfg(test)]
@@ -87,15 +88,17 @@ mod tests {
             code: code.into(),
             similar: None,
         };
-        let refusals = Refusals::of(&[
+        let keys = [
             refused("monitor.DP-1.fps", "wrong-value"),
             refused(r#"wallpaper."~/a.b \"c\"".mouse"#, "unknown-key"),
             refused(
                 "wallpaper.12.on.DP-1.properties.'my.rays'",
-                "unknown-property",
+                "wrong-property-value",
             ),
             refused("power.idle_after", "wrong-value"),
-        ]);
+        ];
+        let refusals = Refusals::of(&keys);
+        assert!(refusals.covers(&keys));
         for place in [
             "monitor.fps",
             "wallpaper.mouse",
@@ -107,6 +110,9 @@ mod tests {
         assert_eq!(refusals.at("input.mouse"), "", "another setting");
         assert_eq!(refusals.at("monitor.fps"), refusals.at("power.idle_after"));
         assert_ne!(refusals.at("monitor.fps"), refusals.at("wallpaper.mouse"));
-        assert!(Refusals::of(&[]).is_empty());
+        assert!(!Refusals::of(&[]).covers(&[]));
+        // The row of a property that is gone goes too.
+        let gone = [refused("wallpaper.12.properties.rays", "unknown-property")];
+        assert!(!Refusals::of(&gone).covers(&gone));
     }
 }

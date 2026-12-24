@@ -2211,8 +2211,5 @@ msgstr "Одинаково на всех мониторах с этими обо
 msgid "The wallpaper service does not accept this value. Choose another one."
 msgstr "Служба обоев не принимает это значение. Выберите другое."
 
-msgid "This wallpaper does not have this option any more. Select the wallpaper again."
-msgstr "У этих обоев больше нет такой настройки. Выберите обои заново."
-
 msgid "The wallpaper service does not know this setting. Update the app and the engine to the same build."
 msgstr "Служба обоев не знает эту настройку. Обновите приложение и движок до одной сборки."

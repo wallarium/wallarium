@@ -178,6 +178,8 @@ pub enum Pending {
     },
     DesktopPolicy,
     Property,
+    /// A value shown while its control is dragged; the release saves it.
+    Preview,
     /// Re-read the selected wallpaper's effective values on success.
     Reset {
         project: PathBuf,
@@ -199,6 +201,19 @@ pub enum Pending {
 }
 
 impl Pending {
+    /// Whether it follows one control that the user has just moved.
+    fn is_one_control(&self) -> bool {
+        matches!(
+            self,
+            Self::Property
+                | Self::Knob { .. }
+                | Self::WallpaperAudio { .. }
+                | Self::ManagerSwitch
+                | Self::GlobalSettings
+                | Self::DesktopPolicy
+        )
+    }
+
     fn watch_label(&self) -> Option<(&str, Kind)> {
         match self {
             Self::Apply { label } => Some((label, Kind::Wallpaper)),
@@ -400,7 +415,11 @@ impl PendingRequest {
     }
 
     fn failure_toast(&self, failure: &Failure, online: bool) -> Option<CommandToast<'_>> {
-        if matches!(self.action, Pending::Forget { .. })
+        // The release asks again, and its answer is the one that counts.
+        let dragged =
+            matches!(self.action, Pending::Preview) && failure.kind == FailureKind::Refused;
+        if dragged
+            || matches!(self.action, Pending::Forget { .. })
             || (self.disconnected.is_some()
                 && !matches!(
                     failure.kind,
@@ -2998,7 +3017,7 @@ impl App {
                 Pending::DesktopPolicy => self.toast(1, 8, "", ""),
                 Pending::Preset => self.toast(1, 21, "", ""),
                 Pending::GlobalSettings => self.toast(1, 22, "", ""),
-                Pending::Property | Pending::WallpaperAudio { .. } => {}
+                Pending::Property | Pending::Preview | Pending::WallpaperAudio { .. } => {}
                 // `applied` without a new revision (nothing to drop) and
                 // `reprepared` are both success: re-read what applies now.
                 Pending::Reset { project } => {
@@ -3017,9 +3036,21 @@ impl App {
                 let Some(CommandToast::Error { code, error }) = failure_toast else {
                     return;
                 };
-                self.show_refusals(Refusals::of(&failure.refused));
+                let refusals = Refusals::of(&failure.refused);
+                // One control was moved, and the reason stands beside it.
+                let said = refusals.covers(&failure.refused) && pending.action.is_one_control();
+                self.show_refusals(refusals);
                 if pending.takes_knob_back(&self.form) {
                     self.load_monitor_settings(false);
+                }
+                if matches!(pending.action, Pending::Property) {
+                    // The control shows again what the wallpaper has.
+                    self.assigned_details = None;
+                    self.inspect_selected();
+                    self.refresh_details();
+                }
+                if said {
+                    return;
                 }
                 self.error_toast(code, error, &failure.message);
             }
@@ -3231,7 +3262,7 @@ impl App {
                 if let Some(outputs) = output_set(&targets) {
                     let values = BTreeMap::from([(name.to_owned(), wire)]);
                     let request = Request::PreviewProperties { outputs, values };
-                    self.send(request, Pending::Property);
+                    self.send(request, Pending::Preview);
                 }
             }
         }
@@ -4715,6 +4746,29 @@ mod tests {
                 error: ErrorKey::ManagerUnavailable
             }
         );
+    }
+
+    /// A dragged control asks many times; the release says what came of it.
+    #[test]
+    fn a_refused_preview_is_silent_until_the_release() {
+        let failure = |kind| Failure {
+            kind,
+            code: Some(wlr_control::protocol::ErrorCode::PropertyRejected),
+            rejection: Some(wlr_control::protocol::RejectionCode::NotSupported),
+            message: String::new(),
+            refused: Vec::new(),
+        };
+        let toast = |action, kind| {
+            let pending = PendingRequest {
+                action,
+                watch: None,
+                disconnected: None,
+            };
+            pending.failure_toast(&failure(kind), true).is_some()
+        };
+        assert!(!toast(Pending::Preview, FailureKind::Refused));
+        assert!(toast(Pending::Preview, FailureKind::NotRunning));
+        assert!(toast(Pending::Property, FailureKind::Refused));
     }
 
     #[test]
