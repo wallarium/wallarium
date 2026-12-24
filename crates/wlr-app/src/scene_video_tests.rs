@@ -329,6 +329,9 @@ fn scene_video_whose_stream_size_differs_from_its_tex_fails_preparation_by_name(
 /// The only moving layer is a video that is hidden for longer than its loop.
 /// Frames go on meanwhile, so its decoder keeps up and the first picture shown
 /// again is the one of that time, not a fast run through the missed frames.
+///
+/// The test keeps the time: it moves one clip frame at a time and only after the
+/// decoder gave the previous one, however long that takes.
 #[test]
 #[ignore = "requires FFmpeg with libx264 and Vulkan; live scene video texture"]
 fn a_hidden_scene_video_is_at_its_time_when_shown_again() {
@@ -336,9 +339,29 @@ fn a_hidden_scene_video_is_at_its_time_when_shown_again() {
     let mut scene = load(&fixture);
     let gpu = gpu();
     let mut producer = prepare(&gpu, &mut scene).expect("video scene producer");
-    let ms = Duration::from_millis;
     activate(&mut producer, Duration::ZERO);
-    shows(&mut producer, &gpu, ms(250), ms(250));
+    // The middle of frame `index` of the 60 fps clip, counted through its loops.
+    let at = |index: u32| Duration::from_secs(1) * (2 * index + 1) / 120;
+    let step = |producer: &mut SceneProducer, index| {
+        let uploads = producer.source_upload_count();
+        let began = Instant::now();
+        // As the host: frames only while the producer asks for them.
+        while producer.continuous() {
+            producer
+                .produce(&gpu, at(index), 0, None)
+                .expect("production");
+            if producer.source_upload_count() > uploads {
+                return;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the decoder gave no frame {index}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A host without frames still samples the scene clock.
+        producer.media_time(at(index));
+    };
     let show = |producer: &mut SceneProducer, visible| {
         for (image, layer) in scene.images.iter().enumerate() {
             let state = wlr_content::ImageLayerState {
@@ -356,41 +379,24 @@ fn a_hidden_scene_video_is_at_its_time_when_shown_again() {
                 .expect("layer visibility");
         }
     };
-    let hidden = Instant::now();
-    let now = || ms(250) + hidden.elapsed();
+    // Hidden in the first colour of the first loop, shown in the last colour of the third.
+    let (hidden, shown) = (15, 252);
+    for index in 0..=hidden {
+        step(&mut producer, index);
+    }
     show(&mut producer, false);
-    let blank = frame(&mut producer, &gpu, now(), now());
+    let blank = frame(&mut producer, &gpu, at(hidden), at(hidden));
     assert_eq!(
         fixture::pixel(&blank, [8, 8]),
         [0; 3],
         "the video is hidden"
     );
-    // As the host: frames only while the producer asks for them. It ends in the
-    // last colour of the third loop; the video was hidden in the first one.
-    while now() < ms(4200) {
-        let at = now();
-        producer.media_time(at);
-        if producer.continuous() {
-            producer.produce(&gpu, at, 0, None).expect("production");
-        }
-        std::thread::sleep(ms(16));
+    for index in hidden + 1..=shown {
+        step(&mut producer, index);
     }
     show(&mut producer, true);
-    let at = now();
-    let rgba = frame(&mut producer, &gpu, at, at);
-    let [red, green, blue] = fixture::COLORS;
-    assert_eq!(fixture::COLORS[fixture::segment_at(at)], blue, "{at:?}");
-    let shown = fixture::pixel(&rgba, [8, 8]);
-    let is = |colour: [u8; 3]| {
-        shown
-            .iter()
-            .zip(colour)
-            .all(|(shown, colour)| shown.abs_diff(colour) <= 12)
-    };
-    // A decoder on a busy machine may be a colour late, never loops behind.
-    assert!(
-        is(blue) || is(green),
-        "shown again at {at:?}: {shown:?}, hidden on {red:?}"
-    );
+    let again = frame(&mut producer, &gpu, at(shown), at(shown));
+    assert_eq!(fixture::segment_at(at(shown)), 2);
+    fixture::assert_shows(&again, fixture::COLORS[2], "first picture shown again");
     producer.shutdown().expect("clean producer stop");
 }
