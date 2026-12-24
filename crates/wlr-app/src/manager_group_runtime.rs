@@ -3877,9 +3877,11 @@ impl Server {
                 }
                 for member in specification.members {
                     // The process that ended never showed this output. What
-                    // shows it keeps its frame, monitor and state (decision
-                    // `shared/no-candidate-without-output`).
-                    if self.other_process_shows(&member.output) {
+                    // shows it, or prepares for it, keeps its frame, monitor and
+                    // state (decision `shared/no-candidate-without-output`).
+                    if self.other_process_shows(&member.output)
+                        || self.owners(&member.output).has_process()
+                    {
                         continue;
                     }
                     self.state.failed(
