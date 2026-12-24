@@ -2262,14 +2262,15 @@ mod tests {
         }
     }
 
-    /// [`library`] with `aurora` on screen, on `OUTPUT` alone if it is `connected`.
+    /// [`library`] with `aurora` on screen; then the monitors are unplugged unless
+    /// `connected`.
     fn showing(tag: &str, connected: bool) -> (PathBuf, State) {
         let (root, mut state) = library(tag);
+        let (revision, _, mut workers) = accept(&mut state, assign("aurora"));
+        complete(&mut state, &mut workers, revision);
         if !connected {
             state.outputs.clear();
         }
-        let (revision, _, mut workers) = accept(&mut state, assign("aurora"));
-        complete(&mut state, &mut workers, revision);
         (root, state)
     }
 
@@ -2632,6 +2633,7 @@ mod tests {
         for out in state.assignments.values_mut() {
             out.stage = Stage::Active;
         }
+        state.owed.clear();
         let stopped = state.assignments.get_mut("DP-2").unwrap();
         (stopped.enabled, stopped.stage) = (false, Stage::Stopped);
         let (_, events) = subscribe(&mut state);

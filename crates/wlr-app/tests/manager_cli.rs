@@ -401,6 +401,9 @@ fn interrupted_owner_state_refuses_startup_without_service_authority_or_saved_pi
     state["saved_pid_is_diagnostic_only"] = std::process::id().into();
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     let before = fs::read(&path).unwrap();
+    // Of the clean run before; the refused one must not write its own.
+    let epoch = fixture.state().join("service-epoch.json");
+    let _ = fs::remove_file(&epoch);
     let output = fixture.command("serve", &[]);
     assert!(!output.status.success(), "{output:?}");
     assert_eq!(
@@ -418,7 +421,7 @@ fn interrupted_owner_state_refuses_startup_without_service_authority_or_saved_pi
     assert!(stderr.contains(path.to_string_lossy().as_ref()), "{stderr}");
     assert_eq!(fs::read(&path).unwrap(), before);
     assert!(!fixture.state().join("manager.sock").exists());
-    assert!(!fixture.state().join("service-epoch.json").exists());
+    assert!(!epoch.exists());
 }
 
 #[test]
@@ -576,7 +579,7 @@ fn stopped_output_across_orderly_restart(fixture: &mut Fixture) {
     );
     protocol_stop(fixture, "CPU-1");
     fixture.stop_controller();
-    serve_wanted(fixture);
+    fixture.serve();
     // The manager restores the saved intent itself (decision `manager/serve-starts-saved-intent`); its
     // workers fail on the fixture content like the first ones.
     retired(fixture);
@@ -671,7 +674,7 @@ fn restart_keeps_a_full_stop() {
     stopped_output_across_orderly_restart(&mut fixture);
     protocol_stop(&fixture, "CPU-2");
     fixture.stop_controller();
-    serve_wanted(&mut fixture);
+    fixture.serve();
     assert_enabled(&fixture, "CPU-1", false);
     assert_enabled(&fixture, "CPU-2", false);
     fixture.stop_controller();
@@ -685,24 +688,7 @@ fn serve_with_settings(fixture: &mut Fixture) {
         "[monitor.CPU-1]\nwallpaper = {wallpaper}\n\n[monitor.CPU-2]\nwallpaper = {wallpaper}\n"
     );
     fs::write(fixture.root.join("config.toml"), text).unwrap();
-    serve_wanted(fixture);
-}
-
-/// Serves and waits until the service wants what the settings file says: it
-/// answers before it has read the file.
-fn serve_wanted(fixture: &mut Fixture) {
     fixture.serve();
-    let deadline = Instant::now() + CHILD_DEADLINE;
-    loop {
-        let state = controller_state(fixture);
-        let wanted = state.outputs.iter().filter(|one| one.desired.is_some());
-        if wanted.count() == 2 {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the file is not read: {state:?}");
-        // Only paces the polling; the answer comes from the state above.
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]
@@ -715,14 +701,14 @@ fn stop_survives_a_restart_and_a_reboot_and_start_survives_a_reboot() {
     // leaves a dirty Store whose recovery needs an attested user service;
     // that decision is `recovered_restore_starts_an_independent_enabled_subset`.)
     fixture.stop_controller();
-    serve_wanted(&mut fixture);
+    fixture.serve();
     assert_enabled(&fixture, "CPU-1", false);
     assert_enabled(&fixture, "CPU-2", true);
     retired(&fixture);
     fixture.stop_controller();
     // A new boot: empty boot Store, the stop is remembered beside the seen outputs.
     fixture.boot = "state-boot-2";
-    serve_wanted(&mut fixture);
+    fixture.serve();
     assert_enabled(&fixture, "CPU-1", false);
     assert_enabled(&fixture, "CPU-2", true);
     retired(&fixture);
@@ -737,7 +723,7 @@ fn stop_survives_a_restart_and_a_reboot_and_start_survives_a_reboot() {
     retired(&fixture);
     fixture.stop_controller();
     fixture.boot = "state-boot-3";
-    serve_wanted(&mut fixture);
+    fixture.serve();
     assert_enabled(&fixture, "CPU-1", true);
     assert_enabled(&fixture, "CPU-2", true);
     fixture.stop_controller();
@@ -753,7 +739,11 @@ fn protocol_stop(fixture: &Fixture, output: &str) {
         .arg(fixture.state())
         .output()
         .unwrap();
-    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(
+        stopped.status.success(),
+        "{stopped:?}: {:#?}",
+        controller_state(fixture)
+    );
 }
 
 /// The published snapshot includes all commands that have replied.
@@ -1030,7 +1020,7 @@ fn quiesce_preserves_what_is_wanted_and_what_is_stopped() {
     assert_eq!(saved().map(Result::unwrap), kept);
 
     // The next start wants the same and starts nothing.
-    serve_wanted(&mut fixture);
+    fixture.serve();
     let status = fixture.status();
     for name in ["CPU-1", "CPU-2"] {
         let output = named(&status, name);
