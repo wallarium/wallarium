@@ -1,4 +1,5 @@
 //! One Shared process's source owner and addressed native members.
+use super::attempt::StopKind;
 use super::doubt::Doubt;
 use super::*;
 #[cfg(test)]
@@ -3103,92 +3104,6 @@ impl Server {
             });
         }
     }
-    /// Restart state of a configured group the user still has enabled.
-    pub(super) fn group_restart(&self, id: &str) -> Option<wlr_control::protocol::ProcessRestart> {
-        let specification = self
-            .shared_desired
-            .as_ref()?
-            .specifications()
-            .into_iter()
-            .find(|specification| specification.id == id)?;
-        let wanted = specification
-            .members
-            .iter()
-            .any(|member| self.enabled.contains(&member.output));
-        let project = specification.members.first()?.project.display().to_string();
-        wanted
-            .then(|| {
-                self.recovery
-                    .restart_status(&format!("@shared:{id}"), project)
-            })
-            .flatten()
-    }
-    /// The automatic restart of `name`'s group is under way (retiring or
-    /// waiting for its backoff): its members' recovery requirement is the
-    /// restart's, not an action for the user (decision `groups/auto-restart-outputs-failed`).
-    pub(super) fn group_restart_pending(&self, name: &str) -> bool {
-        use wlr_control::protocol::RestartState;
-        self.desired_group_of(name)
-            .and_then(|id| self.group_restart(&id))
-            .is_some_and(|restart| {
-                matches!(
-                    restart.state,
-                    RestartState::Retiring | RestartState::Waiting
-                )
-            })
-    }
-    /// Why a retired group needs explicit `recover`, if its restart gave up.
-    fn group_fault(&self, id: &str) -> Option<wlr_control::protocol::Problem> {
-        use wlr_control::protocol::{ProblemCode, RestartState};
-        if self.groups.contains_key(id) {
-            return None;
-        }
-        let restart = self.group_restart(id)?;
-        let reason = restart
-            .reason
-            .as_ref()
-            .and_then(|reason| reason.message.as_deref())
-            .unwrap_or("unknown");
-        let (code, message) = match restart.state {
-            RestartState::Exhausted => (
-                ProblemCode::RestartExhausted,
-                format!(
-                    "automatic restart stopped: the process of project {} failed {} times in a row ({} within an hour); last failure: {reason}; run `manager recover` to start it again",
-                    restart.project, restart.failures, restart.window_failures
-                ),
-            ),
-            RestartState::Blocked => (
-                ProblemCode::RestartBlocked,
-                format!(
-                    "the process of project {} failed before its first frame, a restart would repeat it; last failure: {reason}; fix the cause, then run `manager recover`",
-                    restart.project
-                ),
-            ),
-            RestartState::Retiring | RestartState::Waiting | RestartState::Restarted => {
-                return None;
-            }
-        };
-        Some(crate::manager::problem(code, &message))
-    }
-    /// [`Self::group_fault`] of the configured group that has `name` as member.
-    /// An output shown by another process, or one whose group is about to
-    /// launch, does not wait for `recover`.
-    pub(super) fn group_member_fault(&self, name: &str) -> Option<wlr_control::protocol::Problem> {
-        if self.other_process_shows(name) {
-            return None;
-        }
-        self.shared_desired
-            .as_ref()?
-            .specifications()
-            .into_iter()
-            .find(|specification| specification.members.iter().any(|m| m.output == name))
-            .filter(|specification| {
-                !self
-                    .launches
-                    .contains(&Launch::Group(specification.id.clone()))
-            })
-            .and_then(|specification| self.group_fault(&specification.id))
-    }
     /// The failure or warning of the running Shared process of group `id`,
     /// shown on each of its outputs as `last_failure` (the former
     /// `groups[].error`): its own error, else the sound it runs without
@@ -3468,8 +3383,8 @@ impl Server {
                     .other_failure = true;
                 self.recovery.failed_active(&group.worker);
             }
-            if !self.recovery.retry_pending(&group.owner.output) {
-                let outputs = self.generation_outputs(group);
+            let outputs = self.generation_outputs(group);
+            if !crashed_now || self.recovery.shutdown_started() {
                 self.fail_outputs(
                     &outputs,
                     wlr_control::protocol::RejectedCode::ActivationFailed,
@@ -3550,7 +3465,6 @@ impl Server {
                         // Failed before its first frame (as an independent
                         // candidate): a restart would repeat it.
                         blocked = true;
-                        self.recovery.block_group(&group.owner.output, &reason);
                         self.fail_outputs(
                             &outputs,
                             wlr_control::protocol::RejectedCode::ActivationFailed,
@@ -3563,8 +3477,8 @@ impl Server {
                         // above) and waits for `recover`; the error is the
                         // caller's once the rest of the cleanup is done.
                         blocked = true;
-                        self.recovery.failed_active(&group.worker);
-                        self.recovery.block_group(&group.owner.output, &reason);
+                        self.recovery
+                            .close(group.worker.ticket, &reason, Instant::now());
                         result = Err(error);
                     }
                 }
@@ -3618,27 +3532,14 @@ impl Server {
             } else if blocked {
                 // Another plan of the same wallpaper would repeat it: the
                 // stop belongs to the output and outlives the process.
-                Doubt::raise(
-                    &mut member.doubt,
-                    Doubt::new(code.clone(), &reason).needed_by(name),
-                );
-                self.state.candidate_cleanup_refused(
-                    name,
-                    member.expected.address.ticket,
-                    code.clone(),
-                    &reason,
-                )
-            } else if member
-                .doubt
-                .as_ref()
-                .is_some_and(|doubt| doubt.problem.code == ProblemCode::CleanupUnconfirmed)
-            {
-                self.state.failed(name, code.clone(), &reason)
+                self.state
+                    .cancel_ticket(name, member.expected.address.ticket);
+                let failure = crate::manager::problem(code.clone(), &reason);
+                self.refuse_launches(name, StopKind::Repeats, failure);
+                Ok(())
             } else {
-                Doubt::raise(
-                    &mut member.doubt,
-                    Doubt::new(code.clone(), &reason).needed_by(name),
-                );
+                // The scope of the root proves its end, or raises the doubt at
+                // its deadline.
                 self.state
                     .cancel_ticket(name, member.expected.address.ticket);
                 self.record_member_failure(name, code.clone(), &reason)
@@ -3650,12 +3551,7 @@ impl Server {
     /// The last failure of `name` is that of its Shared process, unless a stop
     /// of the output's own launches names another.
     fn record_member_failure(&mut self, name: &str, code: ProblemCode, reason: &str) -> Result<()> {
-        if self
-            .state
-            .outputs
-            .get(name)
-            .is_some_and(|output| output.recovery_required.is_some())
-        {
+        if self.launch_stop(name).is_some() {
             return Ok(());
         }
         self.state.failed(name, code, reason)
@@ -3900,8 +3796,10 @@ impl Server {
                     return Err(error);
                 }
                 for name in member_names {
-                    self.state.cleanup_refused(
+                    self.state.cancel(&name);
+                    self.stop_launches(
                         &name,
+                        StopKind::Launch,
                         wlr_control::protocol::ProblemCode::LaunchFailed,
                         &bounded(&error),
                     )?;
@@ -4204,9 +4102,7 @@ impl Server {
             let extinct = group.worker.exit.is_some()
                 && !audio_held
                 && !held
-                && ((self.recovery.restart_ready_generation(key, request)
-                    && self.recovery.last_failure(key).is_some())
-                    || self.recovery.generation_history(request).is_some());
+                && self.recovery.generation_history(request).is_some();
             let signal_retired =
                 signal_shutdown && group.worker.exit.is_some() && !audio_held && !held;
             if signal_retired {
@@ -4263,7 +4159,9 @@ impl Server {
                     self.persist(None, true)?;
                 }
             }
-            if !crashed && !leaving {
+            // Every root leaves with the service, and the answer to the stop
+            // names what went wrong.
+            if !crashed && (!leaving || self.recovery.shutdown_started()) {
                 result = crate::web::finish(result, polled);
             }
         }
@@ -4279,87 +4177,55 @@ impl Server {
                 && group.error.is_none()
         })
     }
-    /// Bounded automatic restart of a crashed Shared group (decision `groups/shared-process-failure-group-error`):
-    /// after its backoff, only once every previous process, scope and audio
-    /// owner is retired, and only for the members the user still has enabled.
-    pub(super) fn restart_groups(&mut self, now: Instant) -> Result<()> {
-        let specifications = self
-            .shared_desired
-            .as_ref()
-            .map(|shared| shared.specifications())
-            .unwrap_or_default();
-        for specification in specifications {
-            let key = format!("@shared:{}", specification.id);
-            let enabled: BTreeSet<String> = specification
-                .members
-                .iter()
-                .map(|member| member.output.clone())
-                .filter(|name| self.enabled.contains(name))
-                .collect();
-            let id = specification.id.clone();
-            if self.launches.contains(&Launch::Group(id.clone())) {
-                // A launch the user asked for owns the next generation.
-                continue;
-            }
-            // Only this group's outputs, process, scope and audio must be
-            // free: other groups and independent outputs keep running.
-            let gated = !self.group_launch_ready(&id, &specification.members);
-            if self.audio_fallback_due(&id, &key) && !enabled.is_empty() {
-                // Every failure of the exhausted episode was the sound's: one
-                // launch without sound instead of an empty desktop.
-                if gated || !self.recovery.restart_without_audio(&key) {
-                    continue;
-                }
-                let health = self.group_audio.entry(id.clone()).or_default();
-                let reason = health.last_audio.take().unwrap_or_default();
-                eprintln!(
-                    "manager shared group {id}: sound failed {} times; running without sound: {reason}",
-                    health.audio_failures
-                );
-                *health = GroupAudioHealth {
-                    silenced: Some((health.audio_failures, reason)),
-                    ..GroupAudioHealth::default()
-                };
-            } else if !self.recovery.retry_due(&key, now, !enabled.is_empty())
-                || gated
-                || !self.recovery.consume_retry(&key, now, true)
-            {
-                continue;
-            }
-            for member in &specification.members {
-                self.state.recovered(&member.output)?;
-            }
-            let specification = if enabled.len() < specification.members.len() {
-                project_enabled_specification(specification, &enabled)?
-            } else {
-                specification
-            };
-            // Runtime marker before any child, as for an accepted Start.
-            self.persist(None, true)?;
-            eprintln!(
-                "manager shared group {}: automatic restart",
-                specification.id
-            );
-            if let Err(error) = self.spawn_group(specification) {
-                // Launch/admission failures repeat for the same input.
-                let reason = bounded(&error);
-                self.recovery.block(&key, &reason);
-                self.fail_transaction(
-                    &super::rejection::Subject::Group(id),
-                    wlr_control::protocol::RejectedCode::ActivationFailed,
-                    &reason,
-                );
+    /// The limit of group `id` is reached and every failure was its sound's:
+    /// one more series without sound instead of an empty desktop (decision
+    /// `groups/exhausted-sound-failures-start-silent`).
+    pub(super) fn silence_after_failures(&mut self, id: &str, names: &[String], now: Instant) {
+        let limit = |name: &String| {
+            self.launch_stop(name)
+                .is_some_and(|problem| problem.code == ProblemCode::RestartExhausted)
+        };
+        if names.is_empty() || !names.iter().all(limit) {
+            return;
+        }
+        let Some(health) = self.group_audio.get_mut(id).filter(|health| {
+            health.audio_failures > 0 && !health.other_failure && health.silenced.is_none()
+        }) else {
+            return;
+        };
+        let reason = health.last_audio.take().unwrap_or_default();
+        eprintln!(
+            "manager shared group {id}: sound failed {} times; running without sound: {reason}",
+            health.audio_failures
+        );
+        *health = GroupAudioHealth {
+            silenced: Some((health.audio_failures, reason)),
+            ..GroupAudioHealth::default()
+        };
+        for name in names {
+            if let Some(attempts) = self.attempts.get_mut(name) {
+                attempts.try_silent(now);
             }
         }
-        Ok(())
     }
-    /// The restart of group `id` stopped at its limit, every failure of the
-    /// episode was its sound, and it has not run without sound yet.
-    fn audio_fallback_due(&self, id: &str, key: &str) -> bool {
-        self.recovery.exhausted(key)
-            && self.group_audio.get(id).is_some_and(|health| {
-                health.audio_failures > 0 && !health.other_failure && health.silenced.is_none()
-            })
+    /// The outputs planned into group `id`.
+    pub(super) fn desired_outputs_of(&self, id: &str) -> Vec<String> {
+        self.subject_outputs(&super::rejection::Subject::Group(id.to_owned()))
+    }
+    /// The process of group `id` failed and the manager starts it again.
+    pub(super) fn group_restarts(&self, id: &str) -> bool {
+        self.desired_outputs_of(id)
+            .iter()
+            .any(|name| self.restart_pending(name))
+    }
+    /// Root `root` has not released its member on `output`.
+    pub(super) fn root_holds(&self, root: u64, output: &str) -> bool {
+        self.groups
+            .values()
+            .chain(self.group_candidates.values())
+            .filter(|group| group.worker.ticket.request == root)
+            .flat_map(|group| &group.members)
+            .any(|member| member.expected.address.output == output && !member_detached(member))
     }
     /// The group `id` is launched without sound (decision `groups/exhausted-sound-failures-start-silent`).
     pub(super) fn group_muted(&self, id: &str) -> bool {
@@ -4407,15 +4273,21 @@ impl Server {
                 "the sound of project {project} failed {failures} times in a row, the group runs without sound; last sound failure: {reason}; apply, start, another wallpaper or a volume change turns the sound back on"
             ),
         );
-        let (limit, window_failures, window_limit) =
-            self.recovery.restart_limits(&format!("@shared:{id}"));
+        let window = self
+            .desired_outputs_of(id)
+            .iter()
+            .filter_map(|name| self.attempts.get(name))
+            .map(|attempts| attempts.failures().1)
+            .max()
+            .unwrap_or(0);
         let restart = wlr_control::protocol::ProcessRestart {
             state: wlr_control::protocol::RestartState::Restarted,
             project,
             failures: *failures,
-            limit,
-            window_failures,
-            window_limit,
+            limit: u32::from(crate::restart_policy::MAX_FAILURES),
+            window_failures: u32::try_from(window).unwrap_or(u32::MAX),
+            window_limit: u32::try_from(crate::restart_policy::MAX_WINDOW_FAILURES)
+                .unwrap_or(u32::MAX),
             retry_delay_ms: None,
             reason: Some(bounded_problem(
                 ProblemCode::AudioDisabledAfterFailures,
@@ -4756,6 +4628,24 @@ impl Server {
             .flat_map(|group| &mut group.members)
             .find(|member| member.expected.address.output == output && !member_detached(member))
             .map(|member| &mut member.doubt)
+    }
+
+    /// The outputs root `root` has not released and no other process shows.
+    pub(super) fn outputs_held_by_root(&self, root: u64) -> Vec<String> {
+        self.groups
+            .values()
+            .chain(self.group_candidates.values())
+            .filter(|group| group.worker.ticket.request == root)
+            .flat_map(|group| &group.members)
+            .filter(|member| !member_detached(member))
+            .map(|member| &member.expected.address)
+            .filter(|address| match self.owners(&address.output).showing {
+                Some(output_owners::Owner::Member { address: shown, .. }) => shown == *address,
+                Some(_) => false,
+                None => true,
+            })
+            .map(|address| address.output.clone())
+            .collect()
     }
 
     /// The outputs whose member is past its detach deadline under a root that

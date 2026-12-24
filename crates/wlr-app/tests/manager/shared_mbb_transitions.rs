@@ -420,7 +420,10 @@ fn an_unclean_displaced_worker_delays_only_its_own_output_until_the_scope_proves
             && !server.recovery.has_generation(old_b.request)
     });
     let server = fixture.server();
-    assert!(server.output_requires_recovery("A"));
+    assert!(
+        !server.output_requires_recovery("A"),
+        "its scope may still tell"
+    );
     assert!(server.recovery_requirement("B").is_none());
     assert_eq!(
         server.group_candidates["desk"].candidate_phase,

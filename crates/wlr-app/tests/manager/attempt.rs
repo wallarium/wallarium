@@ -22,7 +22,12 @@ fn stop(kind: StopKind) -> Stop {
     }
 }
 
-const KINDS: [StopKind; 3] = [StopKind::Launch, StopKind::Late, StopKind::Repeats];
+const KINDS: [StopKind; 4] = [
+    StopKind::Launch,
+    StopKind::Late,
+    StopKind::Repeats,
+    StopKind::GpuLost,
+];
 
 /// `x`, which has shown, in `state` and with every counter used.
 fn in_state(state: State, now: Instant) -> Attempts {
@@ -228,18 +233,84 @@ fn a_launch_nobody_asked_for_needs_ready_and_has_a_limit() {
 }
 
 #[test]
-fn giving_up_stops_an_empty_output_and_leaves_a_picture_alone() {
+fn giving_up_stops_an_empty_output_and_counts_a_failure_beside_a_picture() {
     let now = Instant::now();
     row(
         now,
-        |attempts| attempts.give_up(problem("before"), true),
-        State::clone,
+        |attempts| attempts.give_up(problem("before"), true, now),
+        |before| match before {
+            State::Stopped(_) => before.clone(),
+            State::Ready | State::Paused { .. } => State::Paused {
+                until: now + retry_delay(2),
+            },
+        },
     );
     row(
         now,
-        |attempts| attempts.give_up(problem("before"), false),
+        |attempts| attempts.give_up(problem("before"), false, now),
         |_| State::Stopped(stop(StopKind::Launch)),
     );
+}
+
+/// Each launch leaves a mark, also beside a picture: the tries come to an end.
+#[test]
+fn a_launch_that_always_fails_beside_a_picture_ends() {
+    let mut now = Instant::now();
+    let mut attempts = in_state(State::Ready, now);
+    let mut tries = 0;
+    while !matches!(attempts.state(), State::Stopped(_)) {
+        attempts.resume(now);
+        if attempts.launch(now, true, problem("limit")) {
+            tries += 1;
+            assert!(tries <= MAX_WINDOW_FAILURES, "no end");
+            attempts.give_up(problem("spawn"), true, now);
+        }
+        now += Duration::from_secs(61);
+    }
+}
+
+/// What a failed Shared process or a lack of memory taught holds until the next
+/// try, whoever asks for it, and concerns no other try.
+#[test]
+fn the_next_try_may_share_and_start_beside_again() {
+    let now = Instant::now();
+    let learn = |attempts: &mut Attempts, number| {
+        attempts.part(number);
+        attempts.does_not_fit_beside(number);
+    };
+    let learnt = |attempts: &Attempts| (attempts.runs_alone(), !attempts.fits_beside());
+    let mut attempts = in_state(State::Ready, now);
+    let number = attempts.begin();
+    learn(&mut attempts, number);
+    attempts.fail(number, now, problem("crash"), None);
+    attempts.edit(key("x"), now);
+    assert_eq!(learnt(&attempts), (true, true), "the same try");
+    let next: [fn(&mut Attempts, Instant); 3] = [
+        |attempts, _| attempts.choose(key("x")),
+        |attempts, now| attempts.edit(key("y"), now),
+        |attempts, _| assert!(attempts.start().is_ok()),
+    ];
+    for next in next {
+        let mut attempts = attempts.clone();
+        next(&mut attempts, now);
+        assert_eq!(learnt(&attempts), (false, false), "another try");
+        learn(&mut attempts, number);
+        assert_eq!(
+            learnt(&attempts),
+            (false, false),
+            "a late word of the old one"
+        );
+    }
+}
+
+#[test]
+fn a_failure_beside_a_successor_counts_and_holds_nothing_back() {
+    let now = Instant::now();
+    let mut attempts = in_state(State::Ready, now);
+    let number = attempts.begin();
+    attempts.fail_beside_successor(number, now);
+    assert_eq!(*attempts.state(), State::Ready);
+    assert_eq!(attempts.wanted.failures.failures, 2);
 }
 
 #[test]
@@ -482,9 +553,61 @@ fn a_good_minute_forgets_a_sound_fault_and_a_new_volume_the_silence_too() {
 }
 
 #[test]
-fn only_a_repeat_outlives_the_service_and_only_a_failed_launch_needs_no_recover() {
+fn each_kind_of_stop_says_who_lifts_it_and_whether_the_next_service_keeps_it() {
     assert_eq!(
         KINDS.map(|kind| (kind.needs_recover(), kind.outlives_service())),
-        [(false, false), (true, false), (true, true)]
+        [(false, false), (true, false), (true, true), (false, true)]
     );
+}
+
+/// A wallpaper that takes the graphics device down takes it from everyone.
+#[test]
+fn a_second_loss_of_the_graphics_device_within_the_hour_stops_the_wallpaper() {
+    let start = Instant::now();
+    let lost = || {
+        let mut attempts = Attempts::new(key("x"));
+        let number = attempts.begin();
+        attempts.show(number);
+        attempts.lose_gpu(number, start, problem("lost"), problem("twice"));
+        assert!(
+            matches!(attempts.state(), State::Paused { .. }),
+            "one retry"
+        );
+        attempts.resume(start + Duration::from_secs(1));
+        (attempts, number)
+    };
+    let stops = |attempts: &Attempts| matches!(attempts.state(), State::Stopped(stop) if stop.kind == StopKind::GpuLost && stop.problem == problem("twice"));
+
+    let (mut attempts, number) = lost();
+    let minute = start + 2 * STABLE_RUN;
+    attempts.observe(number, true, start + Duration::from_secs(1));
+    attempts.observe(number, true, minute);
+    attempts.lose_gpu(number, minute, problem("lost"), problem("twice"));
+    assert!(stops(&attempts), "a good minute does not forgive it");
+
+    let (mut attempts, number) = lost();
+    let later = start + FAILURE_WINDOW + Duration::from_secs(1);
+    attempts.lose_gpu(number, later, problem("lost"), problem("twice"));
+    assert!(!stops(&attempts), "an hour does");
+
+    let next: [(fn(&mut Attempts, Instant), bool); 3] = [
+        (|attempts, now| attempts.edit(key("y"), now), true),
+        (|attempts, _| assert!(attempts.start().is_ok()), true),
+        (|attempts, _| attempts.choose(key("x")), false),
+    ];
+    for (next, stopped) in next {
+        let (mut attempts, _) = lost();
+        next(&mut attempts, minute);
+        let number = attempts.begin();
+        attempts.lose_gpu(number, minute, problem("lost"), problem("twice"));
+        assert_eq!(stops(&attempts), stopped, "only a choice forgets it");
+        if stopped {
+            // The button works each time, and each time gives one try.
+            assert!(attempts.start().is_ok());
+            assert_eq!(*attempts.state(), State::Ready);
+            let number = attempts.begin();
+            attempts.lose_gpu(number, minute, problem("lost"), problem("twice"));
+            assert!(stops(&attempts), "the next loss stops it again");
+        }
+    }
 }

@@ -1027,8 +1027,7 @@ fn wallpaper_sound_change_fails_only_the_output_that_requires_recovery() {
     let server = &mut fixture.server;
     server.enabled.insert("A".to_owned());
     server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             ProblemCode::CleanupUnconfirmed,
             "explicit recovery needed",

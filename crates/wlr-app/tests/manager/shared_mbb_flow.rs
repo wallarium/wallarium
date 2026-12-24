@@ -435,8 +435,7 @@ fn wallpaper_sound_shared_member_requiring_recovery_fails_alone() {
     let (_running_peer, _) = running_desk(&mut runtime);
     let server = &mut runtime.base.server;
     server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             ProblemCode::CleanupUnconfirmed,
             "explicit recovery needed",
@@ -491,8 +490,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     server.recovery.submit_audio(RESTART_KEY, running, running);
     for name in ["A", "B"] {
         server
-            .state
-            .cleanup_refused(
+            .test_stop(
                 name,
                 ProblemCode::CleanupUnconfirmed,
                 "explicit recovery needed",

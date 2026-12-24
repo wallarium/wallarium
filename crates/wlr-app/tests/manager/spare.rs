@@ -308,7 +308,7 @@ fn a_spare_that_dies_waiting_is_retired_without_an_episode() {
         assert_eq!(recovery.spares.unused_deaths, death);
         assert!(!recovery.spare_wanted(), "not restarted before a change");
         assert_eq!(recovery.spare_deadline(), None, "the window closed");
-        assert!(recovery.generations.is_empty() && recovery.episodes.is_empty());
+        assert!(recovery.generations.is_empty() && recovery.failing().next().is_none());
         assert!(!recovery.shutdown_unclean());
         assert!(!scopes(&fixture).join(format!("spare-{death}")).exists());
     }

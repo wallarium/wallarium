@@ -900,8 +900,7 @@ impl Server {
                 || self.output_held_by_group(name)
                 || self.recovery.closed(worker.ticket)
                 || self.recovery.partial_output(name)
-                || self.recovery.retry_pending(name)
-                || self.recovery.apply_queued(name)
+                || self.restart_pending(name)
                 || self.launch_owed_for(name)
                 || self.quarantine.iter().any(|worker| worker.output == *name)
                 || (visible && self.output_desktop_paused(name))
@@ -1247,13 +1246,14 @@ impl Server {
             slot.stop();
             return Ok(true);
         }
-        self.state.cleanup_refused(
+        self.stop_launches(
             name,
+            super::attempt::StopKind::Repeats,
             wlr_control::protocol::ProblemCode::AudioFailed,
             &reason,
         )?;
+        self.state.cancel(name);
         if let Some(revision) = visual_handoff {
-            self.recovery.block(name, &reason);
             self.fail_audio_handoff_transaction(name, revision, &reason);
         }
         if let Some(worker) = self.candidates.get_mut(name) {
@@ -2100,7 +2100,7 @@ impl Server {
             && !(slot.request != request && slot.generation_handoff)
         {
             let restarting = group_id(key).is_some_and(|id| {
-                self.recovery.retry_pending(key)
+                self.group_restarts(id)
                     && !self.separating.contains(id)
                     && !self.group_muted(id)
                     && self.shared_desired.as_ref().is_some_and(|shared| {

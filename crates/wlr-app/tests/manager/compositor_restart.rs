@@ -260,7 +260,7 @@ fn a_crash_with_a_restart_ahead_is_no_failure_over_the_core() {
     };
     assert_eq!(stage(server), CoreStage::Active);
     end(server, &mut peer, None);
-    assert!(server.recovery.retry_pending("A"));
+    assert!(server.test_restarts("A"));
     assert_eq!(stage(server), CoreStage::Pending);
     let due = Instant::now() + PAST_BACKOFF;
     assert!(starts(server, Instant::now()).is_empty(), "in the backoff");

@@ -258,10 +258,7 @@ fn a_change_parks_the_previous_process() {
         format!("worker-{}", old_ticket.request)
     );
     assert!(recovery.parked_deadline().is_some(), "the window is open");
-    assert!(
-        fixture.server.recovery.episode("A").is_none(),
-        "parking is no failure"
-    );
+    assert!(!fixture.server.fails_in_a_row("A"), "parking is no failure");
     assert!(!exited(&recovery.parked.parked[0].root), "still alive");
 }
 
@@ -500,7 +497,7 @@ fn an_accepted_show_that_fails_rolls_the_change_back() {
     }
     let output = &server.state.outputs["A"];
     assert!(output.pending.is_none(), "the change rolled back");
-    assert!(output.last_failure.is_some());
+    assert!(output.last_failure.is_none(), "nobody wanted it any more");
     assert_eq!(server.active["A"].ticket, shown, "the picture stays");
     assert!(server.recovery.parked.parked.is_empty());
 }
@@ -739,7 +736,7 @@ fn a_parked_process_that_dies_leaves_without_an_episode() {
         recovery.parked.parked.is_empty() && settled(recovery)
     });
     let recovery = &fixture.server.recovery;
-    assert!(recovery.episode("A").is_none());
+    assert!(!fixture.server.fails_in_a_row("A"));
     assert!(!recovery.shutdown_unclean());
     assert!(recovery.generations.is_empty());
 }

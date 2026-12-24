@@ -307,7 +307,11 @@ impl MbbFixture {
                 Some(member.expected.address.ticket),
                 "the running member keeps its ticket"
             );
-            assert!(output.recovery_required.is_none());
+            assert!(
+                server
+                    .launch_stop(&member.expected.address.output)
+                    .is_none()
+            );
         }
         assert!(received_commands(&mut self.running_peer).is_empty());
     }
@@ -466,6 +470,7 @@ fn an_unplugged_unchanged_member_does_not_hold_the_next_generation() {
                 touched: ["B".to_owned()].into(),
                 again: BTreeSet::new(),
                 start: true,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
             },
             &mut BTreeMap::new(),
         )

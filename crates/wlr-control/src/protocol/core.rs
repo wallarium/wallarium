@@ -221,6 +221,8 @@ impl CoreStage {
             _ if output.transition.is_some() => Self::Pending,
             Stage::Active => Self::Active,
             Stage::RecoveryRequired => Self::Failed,
+            // Nothing starts it any more until the user asks.
+            Stage::Stopped if output.launches_stopped() => Self::Failed,
             // `failed` there means that a restart is due. Without a process for a moment, between the old wallpaper and
             // the new one, the change is still on its way.
             Stage::Failed

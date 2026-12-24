@@ -31,10 +31,10 @@
 //! internal key of the runtime: each member settles its own output's debt.
 use super::doubt::Holder;
 use super::*;
+use crate::manager_runtime::attempt::StopKind;
 use crate::manager_runtime::group_edit::Desired;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
-use crate::manager_runtime::owned_scope::{Episode, IntentSnapshot};
 use wlr_control::protocol;
 
 pub(super) fn launch_failure_code(error: &anyhow::Error) -> protocol::RejectedCode {
@@ -75,15 +75,6 @@ struct Fallback {
 struct RecoveryFallback {
     required: Option<protocol::Problem>,
     last_failure: Option<protocol::Problem>,
-    episode: Option<Episode>,
-}
-
-impl RecoveryFallback {
-    /// Keep the replaced problems here until the Store write succeeds.
-    fn swap_problems(&mut self, output: &mut crate::manager::Output) {
-        std::mem::swap(&mut self.required, &mut output.recovery_required);
-        std::mem::swap(&mut self.last_failure, &mut output.last_failure);
-    }
 }
 
 /// The prior value of a topology setting, restored if an affected process
@@ -181,9 +172,9 @@ impl OwedTransaction {
             deadline: None,
             first_frame: None,
         });
-        cleanup.deadline.get_or_insert_with(|| {
-            Instant::now() + WORKER_STOP_GRACE + WORKER_KILL_RETRY_DELAY + ESCALATION_REAP
-        });
+        cleanup
+            .deadline
+            .get_or_insert_with(|| Instant::now() + super::doubt::FORCED_RETIREMENT);
         if first_frame.is_some() {
             cleanup.first_frame = first_frame;
         }
@@ -351,18 +342,6 @@ impl Server {
         previous_enabled: &BTreeSet<String>,
         touched: &BTreeSet<String>,
     ) {
-        self.arm_rejections_from(previous, previous_enabled, touched, None);
-    }
-
-    /// The independent command path changes its recovery intent before saving.
-    /// Its snapshot supplies the episode from before that change.
-    pub(super) fn arm_rejections_from(
-        &mut self,
-        previous: &Desired,
-        previous_enabled: &BTreeSet<String>,
-        touched: &BTreeSet<String>,
-        recovery_before: Option<&IntentSnapshot>,
-    ) {
         let next = self.desired_edit();
         for name in touched {
             let before = previous.assignments.get(name);
@@ -394,37 +373,10 @@ impl Server {
                         && output.confirmed.is_none()
                 })
                 .and_then(|output| {
-                    let episode = match recovery_before {
-                        Some(snapshot) => snapshot.episode(name),
-                        None => self.recovery.episode(name),
-                    };
-                    if episode.is_some_and(Episode::retry_pending)
-                        || previous.group_of(name).is_some_and(|group| {
-                            self.recovery
-                                .retry_pending(&format!("@shared:{}", group.id))
-                        })
-                    {
-                        return None;
-                    }
-                    // A blocked restart outlives the doubt about its process.
-                    let required = output.recovery_required.clone().or_else(|| {
-                        let doubt = self.standing_doubt(name)?;
-                        let group = previous.group_of(name).and_then(|group| {
-                            self.recovery.episode(&format!("@shared:{}", group.id))
-                        });
-                        [episode, group]
-                            .into_iter()
-                            .flatten()
-                            .find(|episode| episode.awaits_recover())?;
-                        Some(crate::manager::problem(
-                            protocol::ProblemCode::RestartBlocked,
-                            doubt.problem.message.as_deref()?,
-                        ))
-                    })?;
+                    let required = self.launch_stop(name).cloned()?;
                     Some(RecoveryFallback {
                         required: Some(required),
                         last_failure: output.last_failure.clone(),
-                        episode: episode.filter(|episode| episode.awaits_recover()).cloned(),
                     })
                 });
             let (rollback, enabled, recovery) =
@@ -727,6 +679,12 @@ impl Server {
         let (blocked, healthy): (Vec<_>, Vec<_>) = outputs
             .into_iter()
             .partition(|name| self.output_requires_recovery(name));
+        // What waits for the end of a process starts when that is proven.
+        let waiting: Vec<_> = blocked
+            .iter()
+            .filter(|name| self.launch_stop(name).is_none())
+            .cloned()
+            .collect();
         let mut failed = blocked;
         if failed.is_empty() {
             failed = healthy;
@@ -740,6 +698,12 @@ impl Server {
                     None => self.queue_output_launch(&name),
                 }
             }
+        }
+        for name in waiting {
+            self.launches.insert(
+                self.desired_group_of(&name)
+                    .map_or_else(|| Launch::Output(name), Launch::Group),
+            );
         }
         self.fail_outputs(&failed, protocol::RejectedCode::RecoveryRequired, reason);
     }
@@ -794,8 +758,7 @@ impl Server {
             && !self.candidates.contains_key(name)
             && !self.output_held_by_group(name)
             && !self.launch_owed_for(name)
-            && !self.recovery.apply_queued(name)
-            && !self.recovery.retry_pending(name)
+            && !self.restart_pending(name)
         {
             self.fail_output(name, protocol::RejectedCode::ActivationFailed, reason);
         }
@@ -839,8 +802,8 @@ impl Server {
                     const REASON: &str =
                         "displaced resources still held after the presentation cleanup deadline";
                     self.doubt_holders(&name, holders, REASON);
-                    if let Some(output) = self.state.outputs.get_mut(&name)
-                        && output.recovery_required.is_none()
+                    if self.launch_stop(&name).is_none()
+                        && let Some(output) = self.state.outputs.get_mut(&name)
                     {
                         output.last_failure = Some(crate::manager::problem(
                             protocol::ProblemCode::CleanupUnconfirmed,
@@ -1437,6 +1400,7 @@ impl Server {
             self.desired.clone(),
             self.enabled.clone(),
             self.launches.clone(),
+            self.attempts.clone(),
         );
         let topology_before = self.desired_topology();
         let shown_shared: BTreeSet<String> = self
@@ -1461,12 +1425,31 @@ impl Server {
                 enabled.remove(name);
             }
             if let Some(recovery) = &mut fallback.recovery {
-                recovery.swap_problems(
-                    self.state
-                        .outputs
-                        .get_mut(name)
-                        .expect("the blocked output still exists"),
+                let output = self.state.outputs.get_mut(name);
+                std::mem::swap(
+                    &mut recovery.last_failure,
+                    &mut output
+                        .expect("the blocked output still exists")
+                        .last_failure,
                 );
+            }
+        }
+        for (name, fallback) in &restore {
+            let Some(previous) = &fallback.previous else {
+                self.attempts.remove(name);
+                continue;
+            };
+            let of = super::topology_refusals::refusal_key(previous);
+            let Some(attempts) = self.attempts_of(name) else {
+                continue;
+            };
+            let kind = StopKind::of_refusal(code);
+            let problem = crate::manager::problem(protocol::ProblemCode::ActivationFailed, reason);
+            attempts.go_back(of, kind, problem);
+            if let Some(required) = fallback.recovery.as_ref().and_then(|r| r.required.clone())
+                && attempts.waits_for_recover().is_none()
+            {
+                attempts.halt(StopKind::Repeats, required);
             }
         }
         // Restore the settings before planning the fallback topology.
@@ -1501,14 +1484,17 @@ impl Server {
                     self.desired,
                     self.enabled,
                     self.launches,
+                    self.attempts,
                 ) = before;
                 let _ = self.desktop.set_manager(previous_manager);
                 for (name, fallback) in &mut restore {
                     if let Some(recovery) = &mut fallback.recovery {
-                        recovery.swap_problems(
-                            self.state.outputs.get_mut(name).expect(
-                                "the blocked output still exists after a failed Store write",
-                            ),
+                        let output = self.state.outputs.get_mut(name);
+                        std::mem::swap(
+                            &mut recovery.last_failure,
+                            &mut output
+                                .expect("the blocked output still exists")
+                                .last_failure,
                         );
                     }
                 }
@@ -1558,10 +1544,9 @@ impl Server {
             .collect();
         self.fail_outputs(&others, code, reason);
         // Apply the plan after saving the restored setting and assignments.
-        for (name, fallback) in &mut restore {
-            if let Some(recovery) = &mut fallback.recovery {
-                self.recovery
-                    .restore_blocked_episode(name, recovery.episode.take());
+        for (name, fallback) in &restore {
+            if fallback.recovery.is_some() {
+                self.recovery.supersede_current(name);
             }
         }
         let target = self.desired_topology();

@@ -1451,8 +1451,7 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
     fixture.install(vec![a]);
     fixture
         .server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
             "earlier output failure",

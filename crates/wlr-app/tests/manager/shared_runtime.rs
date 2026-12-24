@@ -29,8 +29,7 @@ fn restore_plans_shared_without_the_blocked_output() {
     let server = &mut fixture.server;
     server.enabled = ["A".into(), "B".into(), "C".into()].into();
     server
-        .state
-        .cleanup_refused("A", ProblemCode::ProcessExited, "explicit recovery needed")
+        .test_stop("A", ProblemCode::ProcessExited, "explicit recovery needed")
         .unwrap();
     let required = server.recovery_requirement("A").cloned().unwrap();
     server
@@ -45,7 +44,7 @@ fn restore_plans_shared_without_the_blocked_output() {
         Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
     fixture.server.installation = super::super::install::Installation::fixture(&fixture.root);
-    assert!(fixture.server.saved_output_recovery.contains("A"));
+    assert!(fixture.server.launch_stop("A").is_some());
     fixture.server.recovery.test_capability(&fixture.root);
     let (worker, mut peer) = fixture.cpu_worker("@shared:auto-1");
     transitions::seam::hand_in_group_root(worker, fixture.root.clone());
@@ -1389,14 +1388,13 @@ fn shared_runtime_owned_root_exit_and_clean_ack_do_not_replace_missing_source_re
             .and_then(|problem| problem.message.as_deref())
             .is_some_and(|message| message.contains("source/cleanup"))
     );
+    let outputs = &fixture.base.server.state.outputs;
     assert!(
-        fixture
-            .base
-            .server
-            .state
-            .outputs
-            .keys()
-            .all(|name| fixture.base.server.output_requires_recovery(name))
+        outputs
+            .iter()
+            .all(|(name, output)| output.last_failure.is_some()
+                && !fixture.base.server.output_requires_recovery(name)),
+        "the failure shows, the scope still has to prove the end"
     );
 }
 
@@ -3162,11 +3160,12 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
     let server = &fixture.base.server;
     assert!(server.groups.is_empty());
     assert!(
-        server
-            .state
-            .outputs
-            .values()
-            .all(|output| output.pending.is_none() && output.recovery_required.is_none()),
+        server.nothing_stopped()
+            && server
+                .state
+                .outputs
+                .values()
+                .all(|output| output.pending.is_none()),
         "retirement consumed the parked transaction"
     );
     let actual: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
@@ -3209,10 +3208,12 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
     next.memory_roots = memory_roots(&fixture.base.root);
     assert!(!next.unclean_owner);
     assert!(
-        next.state
-            .outputs
-            .values()
-            .all(|output| output.recovery_required.is_none() && output.pending.is_none())
+        next.nothing_stopped()
+            && next
+                .state
+                .outputs
+                .values()
+                .all(|output| output.pending.is_none())
     );
     // Saved desired has no groups (the plan puts B with A again).
     assert_eq!(next.desired["B"].value().unwrap(), changed.value().unwrap());
@@ -3256,15 +3257,14 @@ fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
     fixture.activate_first();
     let server = &mut fixture.base.server;
     server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "C",
             ProblemCode::RestartExhausted,
             "five failures in a row; run recover",
         )
         .unwrap();
-    server.recovery.test_retired("D", Instant::now());
-    assert!(server.recovery.retry_pending("D"));
+    server.test_failed("D", Instant::now());
+    assert!(server.test_restarts("D"));
     server.launches.insert(Launch::Output("C".into()));
     server.last_error = Some(Problem::new(ProblemCode::RestoreFailed, "C did not start"));
     server.persist(None, true).unwrap();
@@ -3540,27 +3540,28 @@ fn crash_and_retire(fixture: &mut RuntimeFixture, mut group: GroupWorker) -> Ins
             .is_some_and(|message| message.contains("source/cleanup"))
     );
     assert!(server.last_error.is_none());
-    assert!(server.recovery.auto_restarting(RESTART_KEY));
+    assert!(server.test_restarts(RESTART_KEY));
     let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(
         process_restart(&status, "A").unwrap().state,
         wlr_control::protocol::RestartState::Retiring
     );
-    assert!(
-        output_of(&status, "A").recovery.is_some(),
-        "first failure stays visible"
-    );
+    let failed = output_of(&status, "A");
+    assert_eq!(failed.stage, wlr_control::protocol::Stage::Failed);
+    assert!(failed.recovery.is_none(), "the manager restarts it itself");
+    assert!(failed.last_failure.is_some(), "first failure stays visible");
     let now = Instant::now();
     server.test_extinguish(RESTART_KEY, request, now).unwrap();
     server.poll_groups().unwrap();
     let retired = server.groups.remove("desk");
     assert!(retired.is_none(), "an extinct crashed group is retired");
     assert!(
-        server
-            .state
-            .outputs
-            .values()
-            .all(|output| output.recovery_required.is_none() && output.pending.is_none())
+        server.nothing_stopped()
+            && server
+                .state
+                .outputs
+                .values()
+                .all(|output| output.pending.is_none())
     );
     now
 }
@@ -3614,7 +3615,7 @@ fn process_restart(
 /// connected and shows no process; the record is read where status reads it.
 #[cfg(target_os = "linux")]
 fn desk_restart(server: &Server) -> Option<wlr_control::protocol::ProcessRestart> {
-    server.group_restart("desk").or_else(|| {
+    server.restart_status("A").or_else(|| {
         server
             .group_audio_warning("desk")
             .and_then(|(_, restart)| restart)
@@ -3654,35 +3655,29 @@ fn shared_group_returns_once_the_compositor_is_back() {
     server.groups.insert("desk".into(), group);
     server.poll_groups().unwrap();
     assert!(server.groups["desk"].crashed);
-    assert!(server.recovery.auto_restarting(RESTART_KEY));
+    assert!(server.test_restarts(RESTART_KEY));
     let now = Instant::now();
     server.test_extinguish(RESTART_KEY, request, now).unwrap();
     server.poll_groups().unwrap();
     assert!(server.groups.is_empty());
     assert_eq!(
-        server.group_restart("desk").unwrap().state,
+        server.restart_status("A").unwrap().state,
         RestartState::Waiting
     );
-    assert!(
-        server
-            .state
-            .outputs
-            .values()
-            .all(|output| output.recovery_required.is_none())
-    );
+    assert!(server.nothing_stopped());
 
     server.recovery.test_capability(&root);
     let due = now + Duration::from_secs(1);
-    server.restart_automatically(due).unwrap();
+    server.test_restart(due).unwrap();
     assert!(
-        server.recovery.retry_due(RESTART_KEY, due, true),
+        server.test_restart_due(RESTART_KEY, due),
         "nothing is launched on a dead display"
     );
     watch(server, WatchedOutputs::Connected(Vec::new()));
-    server.restart_automatically(due).unwrap();
+    server.test_restart(due).unwrap();
     // The attempt: this CPU capability refuses kernel admission.
     assert_eq!(
-        server.group_restart("desk").unwrap().state,
+        server.restart_status("A").unwrap().state,
         RestartState::Blocked
     );
 }
@@ -3711,34 +3706,18 @@ fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
     assert!(
         members_of(&status)
             .iter()
-            .all(|member| member.stage == WireStage::Stopped)
+            .all(|member| member.stage == WireStage::Failed)
     );
-    assert!(
-        !server
-            .recovery
-            .retry_due(RESTART_KEY, proved + Duration::from_millis(999), true)
-    );
-    assert!(
-        server
-            .recovery
-            .retry_due(RESTART_KEY, proved + Duration::from_secs(1), true)
-    );
+    assert!(!server.test_restart_due(RESTART_KEY, proved + Duration::from_millis(999)));
+    assert!(server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(1)));
     // An unqualified manager never launches a group.
     server
-        .restart_groups(proved + Duration::from_secs(1))
+        .test_restart(proved + Duration::from_secs(1))
         .unwrap();
-    assert!(
-        server
-            .recovery
-            .retry_due(RESTART_KEY, proved + Duration::from_secs(1), true)
-    );
+    assert!(server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(1)));
 
     // The restart (consume + a fresh generation) runs, then crashes again.
-    assert!(
-        server
-            .recovery
-            .consume_retry(RESTART_KEY, proved + Duration::from_secs(1), true)
-    );
+    assert!(server.test_take_restart(RESTART_KEY, proved + Duration::from_secs(1)));
     let second = synthetic_restarted_group(&mut fixture, &specification, &owner);
     let proved = crash_and_retire(&mut fixture, second);
     let server = &mut fixture.base.server;
@@ -3752,17 +3731,13 @@ fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
         (RestartState::Waiting, 2)
     );
     assert_eq!(restart.retry_delay_ms, Some(2000));
-    assert!(
-        !server
-            .recovery
-            .retry_due(RESTART_KEY, proved + Duration::from_millis(1999), true)
-    );
+    assert!(!server.test_restart_due(RESTART_KEY, proved + Duration::from_millis(1999)));
 
     // A qualified manager attempts the restart; this CPU capability refuses
     // kernel admission, which blocks further automatic attempts.
     server.recovery.test_capability(&root);
     server
-        .restart_groups(proved + Duration::from_secs(2))
+        .test_restart(proved + Duration::from_secs(2))
         .unwrap();
     assert!(server.groups.is_empty());
     let status = server.wire_status(&mut super::super::control::WireCache::default());
@@ -3783,11 +3758,7 @@ fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
             .iter()
             .all(|member| member.stage == WireStage::RecoveryRequired)
     );
-    assert!(
-        !server
-            .recovery
-            .retry_due(RESTART_KEY, proved + Duration::from_secs(60), true)
-    );
+    assert!(!server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(60)));
 }
 
 #[cfg(target_os = "linux")]
@@ -3799,9 +3770,7 @@ fn shared_restart_limit_is_a_visible_fault_with_project_and_count() {
     let proved = crash_and_retire(&mut fixture, group);
     let server = &mut fixture.base.server;
     for failure in 2..=5u64 {
-        server
-            .recovery
-            .test_retired(RESTART_KEY, proved + Duration::from_secs(failure * 20));
+        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure * 20));
     }
     let status = server.wire_status(&mut super::super::control::WireCache::default());
     let group = output_of(&status, "A");
@@ -3831,13 +3800,9 @@ fn shared_restart_limit_is_a_visible_fault_with_project_and_count() {
             Some(error)
         );
     }
-    assert!(!server.recovery.retry_due(
-        RESTART_KEY,
-        Instant::now() + Duration::from_secs(3600),
-        true
-    ));
+    assert!(!server.test_restart_due(RESTART_KEY, Instant::now() + Duration::from_secs(3600)));
     server
-        .restart_groups(Instant::now() + Duration::from_secs(3600))
+        .test_restart(Instant::now() + Duration::from_secs(3600))
         .unwrap();
     assert!(server.groups.is_empty(), "no restart after the limit");
 }
@@ -3859,7 +3824,7 @@ fn output_state(
         output.pending.as_ref().map(|pending| pending.ticket),
         output.running,
         output.last_failure.clone(),
-        output.recovery_required.clone(),
+        server.launch_stop(name).cloned(),
     )
 }
 
@@ -3925,7 +3890,7 @@ fn a_failing_group_leaves_the_state_of_an_output_it_released_alone() {
             );
             // The member that stayed in the group is retired as before.
             let b = &server.state.outputs["B"];
-            assert!(b.pending.is_none() && b.recovery_required.is_none());
+            assert!(b.pending.is_none() && server.launch_stop("B").is_none());
         }
     }
 }
@@ -3985,7 +3950,7 @@ fn fail_member_and_retire(
         failed.error
     );
     assert!(server.last_error.is_none());
-    assert!(server.recovery.auto_restarting(RESTART_KEY));
+    assert!(server.test_restarts(RESTART_KEY));
     let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(
         process_restart(&status, "A").unwrap().state,
@@ -4023,31 +3988,24 @@ fn a_failed_member_restarts_its_group_and_its_output_shows_frames_again() {
     assert_eq!((restart.failures, restart.limit), (1, 5));
     assert_eq!(restart.retry_delay_ms, Some(1000));
     assert!(
-        server
-            .state
-            .outputs
-            .values()
-            .all(|output| output.recovery_required.is_none() && output.pending.is_none())
+        server.nothing_stopped()
+            && server
+                .state
+                .outputs
+                .values()
+                .all(|output| output.pending.is_none())
     );
-    assert!(
-        !server
-            .recovery
-            .retry_due(RESTART_KEY, failed_at + Duration::from_millis(999), true)
-    );
+    assert!(!server.test_restart_due(RESTART_KEY, failed_at + Duration::from_millis(999)));
     // The restart takes its attempt after the backoff; the CPU fixture
     // cannot spawn a real root (kernel admission), so the fresh generation
     // is built as `restart_groups` launches it.
-    assert!(
-        server
-            .recovery
-            .consume_retry(RESTART_KEY, failed_at + Duration::from_secs(1), true)
-    );
+    assert!(server.test_take_restart(RESTART_KEY, failed_at + Duration::from_secs(1)));
     fixture.group = Some(restarting_group(&mut fixture, &specification, &owner));
     // A through the real Prepare/Activate/Confirm/commit exchange.
     fixture.activate_first();
     let a = &fixture.base.server.state.outputs["A"];
     assert!(a.running, "the failed member's output shows frames again");
-    assert!(a.pending.is_none() && a.recovery_required.is_none());
+    assert!(a.pending.is_none() && fixture.base.server.launch_stop("A").is_none());
 }
 
 /// Audit F2 (decisions `shared/member-failure-is-group-failure`,
@@ -4081,7 +4039,7 @@ fn member_failures_in_a_row_stop_the_group_restart_at_the_policy_limit() {
             "failure {failure}"
         );
         at += delay;
-        assert!(server.recovery.consume_retry(RESTART_KEY, at, true));
+        assert!(server.test_take_restart(RESTART_KEY, at));
         group = synthetic_restarted_group(&mut fixture, &specification, &owner);
     }
 
@@ -4103,8 +4061,8 @@ fn member_failures_in_a_row_stop_the_group_restart_at_the_policy_limit() {
             .all(|member| member.stage == WireStage::RecoveryRequired)
     );
     let later = at + Duration::from_secs(3600);
-    assert!(!server.recovery.retry_due(RESTART_KEY, later, true));
-    server.restart_groups(later).unwrap();
+    assert!(!server.test_restart_due(RESTART_KEY, later));
+    server.test_restart(later).unwrap();
     assert!(server.groups.is_empty(), "no restart after the limit");
 }
 
@@ -4122,16 +4080,12 @@ fn shared_stop_cancels_restart_while_retiring_and_while_waiting() {
     run_accepted(server, Request::Stop { outputs: None })
         .expect("stop of a crashed group needs no worker reply");
     assert!(server.enabled.is_empty());
-    assert!(!server.recovery.auto_restarting(RESTART_KEY));
+    assert!(!server.test_restarts(RESTART_KEY));
     let now = Instant::now();
     server.test_extinguish(RESTART_KEY, request, now).unwrap();
     server.poll_groups().unwrap();
     assert!(server.groups.is_empty());
-    assert!(
-        !server
-            .recovery
-            .retry_due(RESTART_KEY, now + Duration::from_secs(60), true)
-    );
+    assert!(!server.test_restart_due(RESTART_KEY, now + Duration::from_secs(60)));
     let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert!(
         process_restart(&status, "A").is_none(),
@@ -4145,24 +4099,12 @@ fn shared_stop_cancels_restart_while_retiring_and_while_waiting() {
     let group = fixture.group.take().unwrap();
     let proved = crash_and_retire(&mut fixture, group);
     let server = &mut fixture.base.server;
-    assert!(
-        server
-            .recovery
-            .retry_due(RESTART_KEY, proved + Duration::from_secs(1), true)
-    );
+    assert!(server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(1)));
     run_accepted(server, Request::Stop { outputs: None }).unwrap();
-    assert!(
-        !server
-            .recovery
-            .retry_due(RESTART_KEY, proved + Duration::from_secs(1), true)
-    );
-    assert!(
-        !server
-            .recovery
-            .retry_due(RESTART_KEY, proved + Duration::from_secs(1), false)
-    );
+    assert!(!server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(1)));
+    assert!(!server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(1)));
     server
-        .restart_groups(proved + Duration::from_secs(1))
+        .test_restart(proved + Duration::from_secs(1))
         .unwrap();
     assert!(server.groups.is_empty());
 }
@@ -4192,11 +4134,9 @@ fn shared_recover_of_one_output_recovers_its_whole_process() {
     server.poll_groups().unwrap();
     poll_member_outputs(server);
     for failure in 2..=5u64 {
-        server
-            .recovery
-            .test_retired(RESTART_KEY, now + Duration::from_secs(failure));
+        server.test_failed(RESTART_KEY, now + Duration::from_secs(failure));
     }
-    assert!(server.recovery.exhausted(RESTART_KEY));
+    assert!(server.test_exhausted(RESTART_KEY));
     assert_eq!(server.enabled, ["A", "B"].map(String::from).into());
     server.last_error = Some(wlr_control::protocol::Problem::new(
         wlr_control::protocol::ProblemCode::InternalError,
@@ -4291,11 +4231,9 @@ fn mixed_recover_validates_independent_subset() {
     server.active.insert("B".into(), single);
 
     let failure = "Shared root failed before the first frame";
-    server.recovery.block_group(RESTART_KEY, failure);
     for name in ["A", "C"] {
         server
-            .state
-            .cleanup_refused(name, ProblemCode::RestartBlocked, failure)
+            .test_stop(name, ProblemCode::RestartBlocked, failure)
             .unwrap();
     }
     server.persist(None, true).unwrap();
@@ -4324,13 +4262,6 @@ fn mixed_recover_validates_independent_subset() {
     assert_eq!(server.store.read().unwrap(), saved);
     assert_eq!(server.desired_edit(), desired);
     assert_eq!(barriers(server), before);
-    assert!(
-        server
-            .recovery
-            .episode(RESTART_KEY)
-            .unwrap()
-            .awaits_recover()
-    );
     assert!(server.groups.is_empty() && server.group_candidates.is_empty());
     assert!(server.launches.is_empty() && server.candidates.is_empty());
     assert_eq!(independent(server), b_before);
@@ -4556,7 +4487,7 @@ fn group_in_second_backoff(fixture: &mut RuntimeFixture) -> Instant {
     crash_and_retire(fixture, group);
     let server = &mut fixture.base.server;
     let failed = Instant::now();
-    server.recovery.test_retired(RESTART_KEY, failed);
+    server.test_failed(RESTART_KEY, failed);
     let restart = process_restart(
         &server.wire_status(&mut super::super::control::WireCache::default()),
         "A",
@@ -4629,7 +4560,7 @@ fn shared_restart_fires_at_retry_delay_in_an_idle_loop() {
         wlr_control::protocol::RestartState::Blocked,
         "the restart was attempted: {restart:?}"
     );
-    assert!(!server.recovery.retry_due(RESTART_KEY, Instant::now(), true));
+    assert!(!server.test_restart_due(RESTART_KEY, Instant::now()));
 }
 
 /// (b) A due restart blocked by a state no time changes (here: no delegated
@@ -4652,7 +4583,7 @@ fn shared_restart_blocked_after_its_deadline_does_not_spin() {
     running.finish(&mut fixture.base);
     let server = &fixture.base.server;
     assert!(
-        server.recovery.retry_due(RESTART_KEY, Instant::now(), true),
+        server.test_restart_due(RESTART_KEY, Instant::now()),
         "still due, only blocked"
     );
     assert!(server.groups.is_empty(), "no restart without capability");
@@ -4669,11 +4600,12 @@ fn shared_restart_stable_run_end_is_a_loop_deadline() {
     let specification = group.specification.clone();
     let owner = group.owner.clone();
     let proved = crash_and_retire(&mut fixture, group);
-    assert!(fixture.base.server.recovery.consume_retry(
-        RESTART_KEY,
-        proved + Duration::from_secs(1),
-        true
-    ));
+    assert!(
+        fixture
+            .base
+            .server
+            .test_take_restart(RESTART_KEY, proved + Duration::from_secs(1))
+    );
     let restarted = synthetic_restarted_group(&mut fixture, &specification, &owner);
     let server = &mut fixture.base.server;
     server.groups.insert("desk".into(), restarted);
@@ -4700,9 +4632,7 @@ fn shared_restart_stable_run_end_is_a_loop_deadline() {
     );
     // The run counts from the observation: once it is old enough, the next
     // pass resets the failures and the deadline disappears.
-    server
-        .recovery
-        .test_running_since(RESTART_KEY, before - Duration::from_secs(61));
+    server.test_running_since(RESTART_KEY, before - Duration::from_secs(61));
     server.poll_owned_recovery().unwrap();
     assert!(
         desk_restart(server).is_none(),
@@ -4714,9 +4644,7 @@ fn shared_restart_stable_run_end_is_a_loop_deadline() {
         "then the loop sleeps"
     );
     // While the run lasts, the idle loop does not wake for it.
-    server
-        .recovery
-        .test_running_since(RESTART_KEY, Instant::now());
+    server.test_running_since(RESTART_KEY, Instant::now());
     let running = Running::start(&mut fixture.base);
     running.settle();
     let before = running.iterations();
@@ -4831,7 +4759,7 @@ fn shared_audio_fault_restarts_the_group_like_a_crashed_root() {
             group.error
         );
         assert!(server.last_error.is_none(), "event={event}");
-        assert!(server.recovery.auto_restarting(RESTART_KEY));
+        assert!(server.test_restarts(RESTART_KEY));
         let status = server.wire_status(&mut super::super::control::WireCache::default());
         assert_eq!(
             process_restart(&status, "A").unwrap().state,
@@ -4848,17 +4776,14 @@ fn shared_audio_fault_restarts_the_group_like_a_crashed_root() {
         assert!(server.last_error.is_none());
         assert!(server.owns_nothing());
         assert!(
-            server
-                .state
-                .outputs
-                .values()
-                .all(|output| output.recovery_required.is_none() && output.pending.is_none())
+            server.nothing_stopped()
+                && server
+                    .state
+                    .outputs
+                    .values()
+                    .all(|output| output.pending.is_none())
         );
-        assert!(
-            server
-                .recovery
-                .retry_due(RESTART_KEY, proved + Duration::from_secs(1), true)
-        );
+        assert!(server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(1)));
     }
 }
 
@@ -4878,11 +4803,7 @@ fn shared_audio_fault_before_first_frame_blocks_restart() {
         process_restart(&status, "A").unwrap().state,
         RestartState::Blocked
     );
-    assert!(!server.recovery.retry_due(
-        RESTART_KEY,
-        Instant::now() + Duration::from_secs(60),
-        true
-    ));
+    assert!(!server.test_restart_due(RESTART_KEY, Instant::now() + Duration::from_secs(60)));
 }
 
 #[cfg(target_os = "linux")]
@@ -5168,7 +5089,7 @@ fn shared_cut_failure_with_old_root_present_detaches_candidate_audio() {
         assert_eq!(output.generation, Some(candidate));
         assert_eq!(output.stage, wlr_control::protocol::Stage::Active);
         let state = &server.state.outputs[&output.name];
-        assert!(state.running && state.recovery_required.is_none());
+        assert!(state.running && server.launch_stop(&output.name).is_none());
         assert_eq!(state.confirmed.as_ref(), server.desired.get(&output.name));
         assert!(output.recovery.is_none());
         assert_eq!(
@@ -5245,14 +5166,14 @@ fn shared_cut_failure_with_unhealthy_candidate_root_fails_group() {
     assert_eq!((restart.failures, restart.limit), (1, 5));
     assert_eq!(restart.retry_delay_ms, Some(1000));
     let retry_at = proved + Duration::from_secs(1);
-    assert!(server.recovery.retry_due(RESTART_KEY, retry_at, true));
+    assert!(server.test_restart_due(RESTART_KEY, retry_at));
 
     fixture.poll_until("the old root retired", |server| {
         !server.groups.contains_key("desk")
     });
     let server = fixture.server();
     // The stand-in delegated directory cannot admit a new generation.
-    server.restart_groups(retry_at).unwrap();
+    server.test_restart(retry_at).unwrap();
     assert!(server.groups.is_empty());
     assert_eq!(desk_restart(server).unwrap().state, RestartState::Blocked);
 
@@ -5409,9 +5330,7 @@ fn shared_execstop_after_failed_group_with_nothing_owned_is_a_clean_quiesce() {
     assert!(server.groups.is_empty());
     // Exhausted limit and a stale manager error: nothing left to retire.
     for failure in 2..=5u64 {
-        server
-            .recovery
-            .test_retired(RESTART_KEY, now + Duration::from_secs(failure));
+        server.test_failed(RESTART_KEY, now + Duration::from_secs(failure));
     }
     server.last_error = Some(wlr_control::protocol::Problem::new(
         wlr_control::protocol::ProblemCode::InternalError,
@@ -5549,20 +5468,18 @@ fn shared_sound_failures_exhaust_into_one_launch_without_sound() {
     let proved = retired_after_sound_failure(&mut fixture);
     let server = &mut fixture.base.server;
     for failure in 2..=5u64 {
-        server
-            .recovery
-            .test_retired(RESTART_KEY, proved + Duration::from_secs(failure));
+        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure));
     }
-    assert!(server.recovery.exhausted(RESTART_KEY));
+    assert!(server.test_exhausted(RESTART_KEY));
     let desired = server.shared_desired.clone();
     // Not qualified to launch: nothing changes yet.
-    server.restart_groups(Instant::now()).unwrap();
+    server.test_restart(Instant::now()).unwrap();
     assert!(!server.group_muted("desk"));
     server.recovery.test_capability(&root);
-    server.restart_groups(Instant::now()).unwrap();
+    server.test_restart(Instant::now()).unwrap();
     assert!(server.group_muted("desk"), "one launch without sound");
     assert!(
-        !server.recovery.exhausted(RESTART_KEY),
+        !server.test_exhausted(RESTART_KEY),
         "the launch continued the episode"
     );
     // The CPU capability refuses its kernel admission: an ordinary blocked
@@ -5586,15 +5503,13 @@ fn shared_failure_without_sound_and_mixed_failures_take_the_ordinary_path() {
     let proved = crash_and_retire(&mut fixture, group);
     let server = &mut fixture.base.server;
     for failure in 2..=5u64 {
-        server
-            .recovery
-            .test_retired(RESTART_KEY, proved + Duration::from_secs(failure));
+        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure));
     }
     server.group_audio.get_mut("desk").unwrap().audio_failures = 4;
     server.recovery.test_capability(&root);
-    server.restart_groups(Instant::now()).unwrap();
+    server.test_restart(Instant::now()).unwrap();
     assert!(!server.group_muted("desk"));
-    assert!(server.recovery.exhausted(RESTART_KEY));
+    assert!(server.test_exhausted(RESTART_KEY));
 
     // Muted already: a later exhaustion, sound failures or not, does not
     // mute again; it stays exhausted until the user acts.
@@ -5603,14 +5518,12 @@ fn shared_failure_without_sound_and_mixed_failures_take_the_ordinary_path() {
     let proved = retired_after_sound_failure(&mut fixture);
     let server = &mut fixture.base.server;
     for failure in 2..=5u64 {
-        server
-            .recovery
-            .test_retired(RESTART_KEY, proved + Duration::from_secs(failure));
+        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure));
     }
     server.group_audio.get_mut("desk").unwrap().silenced = Some((5, "earlier".into()));
     server.recovery.test_capability(&root);
-    server.restart_groups(Instant::now()).unwrap();
-    assert!(server.recovery.exhausted(RESTART_KEY));
+    server.test_restart(Instant::now()).unwrap();
+    assert!(server.test_exhausted(RESTART_KEY));
     assert!(server.groups.is_empty());
 }
 
@@ -5622,12 +5535,14 @@ fn running_muted_group(fixture: &mut RuntimeFixture) -> u64 {
     let specification = group.specification.clone();
     let owner = group.owner.clone();
     let proved = retired_after_sound_failure(fixture);
-    // The episode as the fallback launch leaves it (decision `groups/exhausted-sound-failures-start-silent`).
-    let recovery = &mut fixture.base.server.recovery;
+    // As the fallback launch leaves it (decision `groups/exhausted-sound-failures-start-silent`).
+    let server = &mut fixture.base.server;
     for failure in 2..=5u64 {
-        recovery.test_retired(RESTART_KEY, proved + Duration::from_secs(failure));
+        server.test_failed(RESTART_KEY, proved + Duration::from_secs(failure));
     }
-    assert!(recovery.restart_without_audio(RESTART_KEY));
+    let names = server.desired_outputs_of("desk");
+    server.silence_after_failures("desk", &names, proved + Duration::from_secs(5));
+    assert!(server.test_take_restart(RESTART_KEY, proved + Duration::from_secs(5)));
     let muted = synthetic_restarted_group(fixture, &specification, &owner);
     let request = muted.worker.ticket.request;
     let server = &mut fixture.base.server;
@@ -5792,7 +5707,7 @@ fn sound_returns_on_start() {
         "a user restart is no fault"
     );
     // While the muted generation retires nothing is launched.
-    server.restart_groups(Instant::now()).unwrap();
+    server.test_restart(Instant::now()).unwrap();
     server.launch_owed(false).unwrap();
     assert!(server.launches.contains(&owed));
     // Retired: the owed launch starts the group with sound. This CPU
@@ -5896,11 +5811,7 @@ fn shared_recover_is_accepted_while_a_failed_group_retires_and_then_launches() {
     assert!(server.revision > revision, "recover intent was saved");
     assert!(server.launches.contains(&Launch::Group("desk".into())));
     assert!(
-        server
-            .state
-            .outputs
-            .values()
-            .all(|output| output.recovery_required.is_none()),
+        server.nothing_stopped(),
         "recover clears the members' recovery requirement"
     );
     // The old generation still holds the group: nothing launches yet.
@@ -6041,13 +5952,7 @@ fn a_sound_failure_of_a_running_group_keeps_the_picture() {
     );
     assert!(group.terminal.audio_detached);
     assert!(server.last_error.is_none());
-    assert!(
-        server
-            .state
-            .outputs
-            .values()
-            .all(|output| output.recovery_required.is_none())
-    );
+    assert!(server.nothing_stopped());
     assert_eq!(
         received_commands(&mut fixture.peer),
         ["audio-detach"],
@@ -6091,7 +5996,7 @@ fn a_sound_failure_of_a_running_group_keeps_the_picture() {
     );
     // The automatic restart never fires for it.
     server
-        .restart_groups(Instant::now() + Duration::from_secs(3600))
+        .test_restart(Instant::now() + Duration::from_secs(3600))
         .unwrap();
     assert_eq!(server.groups["desk"].worker.ticket.request, request);
 }
@@ -6112,7 +6017,7 @@ fn shared_audio_fault_of_a_running_group_releases_the_sound_and_keeps_the_root()
         assert_eq!(group.worker.ticket.request, request);
         assert!(server.group_muted("desk"));
         assert!(server.last_error.is_none(), "event={event}");
-        assert!(!server.recovery.auto_restarting(RESTART_KEY));
+        assert!(!server.test_restarts(RESTART_KEY));
         assert_eq!(received_commands(&mut fixture.peer), ["audio-detach"]);
     }
 }
@@ -6386,6 +6291,7 @@ fn shared_apply_on_a_fresh_manager_launches_like_the_import() {
             touched,
             again: BTreeSet::new(),
             start: true,
+            asked: crate::manager_runtime::attempt::Asked::Edit,
         },
     );
     assert!(server.revision > 0, "apply was accepted: {result:?}");
@@ -6725,7 +6631,7 @@ fn web_group_crash_with_empty_browser_scope_enters_restart_backoff() {
         .poll_groups()
         .expect("a group crash is not a manager-wide error");
     assert!(server.groups["desk"].crashed);
-    assert!(server.recovery.auto_restarting(RESTART_KEY));
+    assert!(server.test_restarts(RESTART_KEY));
     server.poll_owned_recovery().unwrap();
     assert!(!browser.exists(), "the empty browser scope is removed");
     server.poll_groups().unwrap();

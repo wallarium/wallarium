@@ -1095,6 +1095,7 @@ impl Server {
         for name in &names {
             registry_changed |= self.seen_outputs.forget(name);
             self.supersede_transaction(name);
+            self.attempts.remove(name);
             self.launches
                 .remove(&super::group_runtime::Launch::Output(name.clone()));
             self.rejections.forget(name);
@@ -1286,6 +1287,7 @@ impl Server {
         let mut failures = OutputFailures::default();
         for name in names {
             self.supersede_transaction(name);
+            self.attempts.remove(name);
             self.launches
                 .remove(&super::group_runtime::Launch::Output(name.clone()));
             self.state.cancel(name);
@@ -1322,6 +1324,7 @@ impl Server {
                 touched: names.clone(),
                 again: BTreeSet::new(),
                 start: false,
+                asked: super::attempt::Asked::Edit,
             },
         ));
         failures.failures.retain(|name, _| names.contains(name));
@@ -1465,7 +1468,7 @@ impl Server {
                 id: protocol::ProcessId(format!("output:{name}")),
                 peers: Vec::new(),
                 reason: Some(separate_reason()),
-                restart: None,
+                restart: self.restart_status(name),
             };
         };
         let members: BTreeSet<String> = match self.status_group_outputs(id) {
@@ -1492,7 +1495,7 @@ impl Server {
             reason: (!shared).then(separate_reason),
             // A process running without sound reports its silenced
             // sound as a restart record, as before.
-            restart: self.group_restart(id).or_else(|| {
+            restart: self.restart_status(name).or_else(|| {
                 self.group_audio_warning(id)
                     .and_then(|(_, restart)| restart)
             }),
@@ -1593,16 +1596,13 @@ impl Server {
                 let worker = self.candidates.get(name).or_else(|| self.active.get(name));
                 let stage = if self.unclean_owner {
                     protocol::Stage::RecoveryRequired
+                } else if self.waits_for_restart(name) {
+                    // The manager starts it again by itself: the output has
+                    // failed and does not need `recover` (decision
+                    // `groups/auto-restart-outputs-failed`).
+                    protocol::Stage::Failed
                 } else if self.output_requires_recovery(name) {
-                    // While the group's own restart is under way the member
-                    // has failed, it does not need `recover` (decision `groups/auto-restart-outputs-failed`).
-                    // So does a separate output whose process the manager
-                    // starts again by itself.
-                    if self.group_restart_pending(name) || self.recovery.retry_pending(name) {
-                        protocol::Stage::Failed
-                    } else {
-                        protocol::Stage::RecoveryRequired
-                    }
+                    protocol::Stage::RecoveryRequired
                 } else if let Some(stage) = self.group_output_wire_stage(name) {
                     stage
                 } else {
@@ -1637,7 +1637,6 @@ impl Server {
                     .standing_doubt(name)
                     .map(|doubt| doubt.problem.clone())
                     .filter(|problem| problem.code == ProblemCode::CleanupUnconfirmed)
-                    .or_else(|| self.group_member_fault(name))
                     .or_else(|| self.recovery_requirement(name).cloned());
                 protocol::OutputStatus {
                     last_rejected: self.rejections.wire(name),

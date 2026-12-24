@@ -9,12 +9,22 @@
 //! started for. What happens to a process concerns the record of that try and
 //! no other: the end of one that was replaced says nothing about the wallpaper
 //! that shows.
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use wlr_control::protocol::Problem;
+use anyhow::Result;
+use wlr_control::protocol::{Problem, ProblemCode, ProcessRestart, RejectedCode, RestartState};
 
+use super::controller_audio::group_id;
+use super::group_runtime::Launch;
+use super::rejection::Subject;
 use super::topology::RefusalKey;
-use crate::restart_policy::{LaunchBudget, RestartBudget};
+use super::topology_refusals::refusal_key;
+use super::{Server, Stage};
+use crate::config::Assignment;
+use crate::restart_policy::{
+    FAILURE_WINDOW, LaunchBudget, MAX_FAILURES, MAX_WINDOW_FAILURES, RestartBudget, retry_delay,
+};
 
 /// The records of one output: never more than these three, whatever is tried.
 #[derive(Debug, Clone)]
@@ -39,6 +49,12 @@ pub(super) struct Attempt {
     /// The one retry after the previous wallpaper was taken off is spent.
     retry_used: bool,
     sound: Sound,
+    /// A Shared process for it came to nothing: the output runs separately.
+    alone: bool,
+    /// It does not fit beside the previous process, which has to leave first.
+    not_beside: bool,
+    /// When its process last lost the graphics device.
+    gpu_lost: Option<Instant>,
 }
 
 /// Which try of its output a process was started for.
@@ -84,6 +100,9 @@ pub(super) enum StopKind {
     Late,
     /// Another try would fail the same way.
     Repeats,
+    /// The graphics device was lost twice while it ran, by its fault or not.
+    /// The user's `start` tries again; the next loss stops it again.
+    GpuLost,
 }
 
 /// The sound within one series of failures.
@@ -114,14 +133,23 @@ pub(super) enum Refusal {
 }
 
 impl StopKind {
-    /// Only `recover` or the user's choice of a wallpaper lifts it.
+    /// How a wallpaper refused with `code` before its first frame stops.
+    pub(super) fn of_refusal(code: RejectedCode) -> Self {
+        match code {
+            RejectedCode::ActivationTimeout => Self::Late,
+            _ => Self::Repeats,
+        }
+    }
+
+    /// Only `recover` or the user's choice of a wallpaper lifts it, `start`
+    /// does not.
     pub(super) fn needs_recover(self) -> bool {
-        !matches!(self, Self::Launch)
+        !matches!(self, Self::Launch | Self::GpuLost)
     }
 
     /// The next service of the same session keeps it.
     pub(super) fn outlives_service(self) -> bool {
-        matches!(self, Self::Repeats)
+        matches!(self, Self::Repeats | Self::GpuLost)
     }
 }
 
@@ -186,6 +214,9 @@ impl Attempts {
             launches: LaunchBudget::default(),
             retry_used: false,
             sound: Sound::Normal,
+            alone: false,
+            not_beside: false,
+            gpu_lost: None,
         }
     }
 
@@ -201,6 +232,46 @@ impl Attempts {
             State::Stopped(stop) if stop.kind.needs_recover() => Some(stop),
             State::Ready | State::Paused { .. } | State::Stopped(_) => None,
         }
+    }
+
+    /// The stop the next service of this session keeps.
+    pub(super) fn saved_stop(&self) -> Option<&Problem> {
+        match &self.wanted.state {
+            State::Stopped(stop) if stop.kind.outlives_service() => Some(&stop.problem),
+            State::Ready | State::Paused { .. } | State::Stopped(_) => None,
+        }
+    }
+
+    /// The records a new service starts with: the saved `stops` of the wallpapers
+    /// that are still `desired`.
+    pub(super) fn restored(
+        desired: &BTreeMap<String, Assignment>,
+        stops: Vec<(String, Problem)>,
+    ) -> BTreeMap<String, Self> {
+        let mut records = BTreeMap::new();
+        for (name, problem) in stops {
+            if let Some(wanted) = desired.get(&name) {
+                let mut attempts = Self::new(refusal_key(wanted));
+                attempts.halt(StopKind::Repeats, problem);
+                records.insert(name, attempts);
+            }
+        }
+        records
+    }
+
+    /// The output has `of` again after the wanted wallpaper was refused: with
+    /// the record it had, or a fresh one if that is gone.
+    pub(super) fn go_back(&mut self, of: RefusalKey, kind: StopKind, problem: Problem) {
+        let previous = self
+            .previous
+            .take()
+            .filter(|previous| previous.of == of)
+            .unwrap_or_else(|| Self::fresh(&mut self.next, of));
+        let failed = std::mem::replace(&mut self.wanted, previous);
+        self.refused = Some(Refused {
+            of: failed.of,
+            stop: Stop { problem, kind },
+        });
     }
 
     /// Why wallpaper `of` was refused here, whether it is still wanted or the
@@ -244,12 +315,14 @@ impl Attempts {
             return;
         }
         let window = self.wanted.failures.recent.clone();
+        let gpu_lost = self.wanted.gpu_lost;
         let stop = match &self.wanted.state {
             State::Stopped(stop) if !self.wanted.failures.window_allows(now) => Some(stop.clone()),
             _ => None,
         };
         self.replace(of);
         self.wanted.failures.recent = window;
+        self.wanted.gpu_lost = gpu_lost;
         if let Some(stop) = stop {
             self.wanted.state = State::Stopped(stop);
         }
@@ -261,8 +334,10 @@ impl Attempts {
         if self.waits_for_recover().is_none() {
             let window = self.wanted.failures.recent.clone();
             let progress = self.wanted.progress;
+            let gpu_lost = self.wanted.gpu_lost;
             self.wanted = Self::fresh(&mut self.next, self.wanted.of.clone());
             self.wanted.failures.recent = window;
+            self.wanted.gpu_lost = gpu_lost;
             if progress == Progress::Shown {
                 self.wanted.progress = progress;
             }
@@ -301,8 +376,8 @@ impl Attempts {
             return false;
         }
         let admitted = self.wanted.launches.admit(now, shows);
-        if !admitted {
-            self.give_up(limit, shows);
+        if !admitted && !shows {
+            self.stop_launching(limit);
         }
         admitted
     }
@@ -316,12 +391,47 @@ impl Attempts {
     }
 
     /// The wanted wallpaper cannot be started: the launch failed, memory ran
-    /// out, the process scopes are gone. A picture that shows stays as it is.
-    pub(super) fn give_up(&mut self, problem: Problem, shows: bool) {
-        if !shows {
-            self.wanted.stop(StopKind::Launch, problem);
-            self.previous = None;
+    /// out, the process scopes are gone. While the output shows a picture that
+    /// counts as a failure: it stays, and the next try waits.
+    pub(super) fn give_up(&mut self, problem: Problem, shows: bool, now: Instant) {
+        if shows {
+            self.wanted.fail(now, problem, None);
+        } else {
+            self.stop_launching(problem);
         }
+    }
+
+    fn stop_launching(&mut self, problem: Problem) {
+        self.halt(StopKind::Launch, problem);
+    }
+
+    /// The wanted wallpaper gets no further process, whatever it did so far.
+    pub(super) fn halt(&mut self, kind: StopKind, problem: Problem) {
+        self.wanted.stop(kind, problem);
+        self.previous = None;
+    }
+
+    /// A Shared process of try `number` failed or was late: until the next try
+    /// the output runs separately, whatever the plan could merge.
+    pub(super) fn part(&mut self, number: AttemptNumber) {
+        if self.wanted.number == number {
+            self.wanted.alone = true;
+        }
+    }
+
+    pub(super) fn runs_alone(&self) -> bool {
+        self.wanted.alone
+    }
+
+    /// The process of try `number` did not fit beside the previous one.
+    pub(super) fn does_not_fit_beside(&mut self, number: AttemptNumber) {
+        if self.wanted.number == number {
+            self.wanted.not_beside = true;
+        }
+    }
+
+    pub(super) fn fits_beside(&self) -> bool {
+        !self.wanted.not_beside
     }
 
     /// The process of try `number` ended before its first frame. A wallpaper
@@ -383,6 +493,39 @@ impl Attempts {
         }
     }
 
+    /// The process of try `number` lost the graphics device, which every process
+    /// on that device then loses. One more try; a second loss within the hour
+    /// stops the wallpaper: a minute of picture does not forgive it. `failed`
+    /// tells of one loss, `stopped` of the stop.
+    pub(super) fn lose_gpu(
+        &mut self,
+        number: AttemptNumber,
+        now: Instant,
+        failed: Problem,
+        stopped: Problem,
+    ) {
+        let Some(attempt) = self.of_number(number) else {
+            return;
+        };
+        let again = attempt
+            .gpu_lost
+            .replace(now)
+            .is_some_and(|at| now.saturating_duration_since(at) <= FAILURE_WINDOW);
+        if again {
+            attempt.stop(StopKind::GpuLost, stopped);
+        } else {
+            attempt.fail(now, failed, None);
+        }
+    }
+
+    /// The process of try `number` that showed is gone while another one of the
+    /// same try prepares: the failure counts, but holds nothing back.
+    pub(super) fn fail_beside_successor(&mut self, number: AttemptNumber, now: Instant) {
+        if let Some(attempt) = self.of_number(number) {
+            attempt.failures.fail(now);
+        }
+    }
+
     /// The first frame of try `number` is here: the change is over.
     pub(super) fn show(&mut self, number: AttemptNumber) {
         if self.wanted.number == number {
@@ -412,12 +555,457 @@ impl Attempts {
         self.wanted.sound = Sound::Normal;
     }
 
+    /// The failures in a row and within the hour.
+    pub(super) fn failures(&self) -> (u8, usize) {
+        let failures = &self.wanted.failures;
+        (failures.failures, failures.recent.len())
+    }
+
+    /// Since when its process runs without interruption.
+    pub(super) fn running_since(&self) -> Option<Instant> {
+        self.wanted.failures.running_since
+    }
+
+    /// The try that a new process would get, or the running one has.
+    pub(super) fn number(&self) -> AttemptNumber {
+        self.wanted.number
+    }
+
+    /// The one retry after the previous wallpaper went is under way.
+    pub(super) fn retry_armed(&self) -> bool {
+        self.wanted.retry_used
+            && self.wanted.progress != Progress::Shown
+            && !matches!(self.wanted.state, State::Stopped(_))
+    }
+
+    /// The limit is reached because of the sound alone: one more series without
+    /// it, from `now`.
+    pub(super) fn try_silent(&mut self, now: Instant) {
+        self.wanted.failures.failures = 0;
+        self.wanted.failures.running_since = None;
+        self.wanted.state = State::Paused { until: now };
+    }
+
     /// When the pause ends.
     pub(super) fn resumes_at(&self) -> Option<Instant> {
         match self.wanted.state {
             State::Paused { until } => Some(until),
             State::Ready | State::Stopped(_) => None,
         }
+    }
+}
+
+/// What an accepted command asks of the outputs it is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// These wallpapers, the same ones or others, or `recover`.
+    Choice,
+    /// A document or a setting: a try only where the wallpaper became another.
+    Edit,
+    Start,
+}
+
+impl Server {
+    /// The accepted command `asked` for the wallpapers the `named` outputs have
+    /// now instead of `previous`. The other `touched` ones share a process with
+    /// them and start with it.
+    pub(super) fn follow_command(
+        &mut self,
+        named: &BTreeSet<String>,
+        touched: &BTreeSet<String>,
+        previous: &BTreeMap<String, Assignment>,
+        asked: Asked,
+    ) {
+        let now = Instant::now();
+        for name in touched {
+            let Some(wanted) = self.desired.get(name) else {
+                self.attempts.remove(name);
+                continue;
+            };
+            let changed = previous.get(name) != Some(wanted);
+            let Some(attempts) = self.attempts.get_mut(name) else {
+                let of = refusal_key(wanted);
+                self.attempts.insert(name.clone(), Attempts::new(of));
+                continue;
+            };
+            match asked {
+                _ if !named.contains(name) => attempts.resume_with_neighbour(),
+                Asked::Choice => attempts.choose(refusal_key(wanted)),
+                Asked::Start => {
+                    // One that waits for `recover` was refused before.
+                    let _ = attempts.start();
+                }
+                Asked::Edit if changed => attempts.edit(refusal_key(wanted), now),
+                Asked::Edit => attempts.resume_with_neighbour(),
+            }
+        }
+    }
+
+    /// The record of `name`; an output without a wallpaper has none.
+    pub(super) fn attempts_of(&mut self, name: &str) -> Option<&mut Attempts> {
+        let wanted = self.desired.get(name)?;
+        Some(
+            self.attempts
+                .entry(name.to_owned())
+                .or_insert_with(|| Attempts::new(refusal_key(wanted))),
+        )
+    }
+
+    /// Why the launches of `name` are stopped until `recover` or a choice.
+    pub(super) fn launch_stop(&self, name: &str) -> Option<&Problem> {
+        let stop = self.attempts.get(name)?.waits_for_recover()?;
+        Some(&stop.problem)
+    }
+
+    /// The launches of `name` are stopped: `code` names the cause (decision
+    /// `protocol/status-error-codes`), `reason` is its diagnostic.
+    pub(super) fn stop_launches(
+        &mut self,
+        name: &str,
+        kind: StopKind,
+        code: ProblemCode,
+        reason: &str,
+    ) -> Result<()> {
+        let problem = crate::manager::problem(code.clone(), reason);
+        if let Some(attempts) = self.attempts_of(name) {
+            attempts.halt(kind, problem);
+            self.store_owed = true;
+        }
+        self.state.failed(name, code, reason)
+    }
+
+    /// The launches of `name` were stopped before.
+    #[cfg(test)]
+    pub(super) fn test_stop(&mut self, name: &str, code: ProblemCode, reason: &str) -> Result<()> {
+        self.state.cancel(name);
+        self.stop_launches(name, StopKind::Repeats, code, reason)
+    }
+
+    /// No output waits for `recover` or a choice because of its wallpaper.
+    #[cfg(test)]
+    pub(super) fn nothing_stopped(&self) -> bool {
+        let mut records = self.attempts.values();
+        records.all(|attempts| attempts.waits_for_recover().is_none())
+    }
+
+    /// The process of `name` could not be started.
+    pub(super) fn launch_failed(&mut self, name: &str, reason: &str) -> Result<()> {
+        let shows = self.owners(name).showing.is_some();
+        let problem = crate::manager::problem(ProblemCode::LaunchFailed, reason);
+        if let Some(attempts) = self.attempts_of(name) {
+            attempts.give_up(problem, shows, Instant::now());
+        }
+        self.state.failed(name, ProblemCode::LaunchFailed, reason)
+    }
+
+    /// The user stopped `name`: nothing starts there by itself any more.
+    pub(super) fn end_pause(&mut self, name: &str) {
+        if let Some(attempts) = self.attempts.get_mut(name) {
+            attempts.stop();
+        }
+    }
+}
+
+/// The restarts the manager does by itself.
+impl Server {
+    /// The candidate of `name` failed after the previous wallpaper was taken off:
+    /// one more try, once every process before it is proven gone (decision
+    /// `manager/retry-once-after-destructive-retirement`). `false`: it was spent.
+    pub(super) fn arm_retry(&mut self, name: &str) -> bool {
+        self.attempts_of(name)
+            .is_some_and(|attempts| attempts.retry(attempts.number(), Instant::now()))
+    }
+
+    /// The wanted wallpaper of `name` shows. `true`: by the one retry.
+    pub(super) fn wallpaper_shown(&mut self, name: &str) -> bool {
+        let Some(attempts) = self.attempts_of(name) else {
+            return false;
+        };
+        let retried = attempts.retry_armed();
+        attempts.show(attempts.number());
+        retried
+    }
+
+    pub(super) fn retry_armed(&self, name: &str) -> bool {
+        self.attempts.get(name).is_some_and(Attempts::retry_armed)
+    }
+
+    /// The process of `name` ended by itself, and its end is proven.
+    pub(super) fn process_failed(&mut self, name: &str, compositor_lost: bool, now: Instant) {
+        let Some(attempts) = self.attempts_of(name) else {
+            return;
+        };
+        let stopped = attempts.waits_for_recover().is_some();
+        let limit = |failures: u8, window: usize| {
+            let what = if compositor_lost {
+                "lost its compositor"
+            } else {
+                "failed"
+            };
+            format!(
+                "automatic restart stopped: the wallpaper process {what} again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
+            )
+        };
+        let (failures, window) = attempts.failures();
+        let reason = limit(failures.saturating_add(1), window + 1);
+        let problem = crate::manager::problem(ProblemCode::RestartExhausted, &reason);
+        attempts.fail(attempts.number(), now, problem, None);
+        if !stopped && attempts.waits_for_recover().is_some() {
+            eprintln!("manager output {name}: {reason}");
+            self.end_owed_change(name, &reason);
+        }
+    }
+
+    /// No restart follows by itself: `name` waits for `recover`. The last
+    /// failure stays beside the reason, and an owed change ends here.
+    pub(super) fn stop_restarts(&mut self, name: &str, code: ProblemCode, reason: &str) {
+        if let Some(attempts) = self.attempts_of(name) {
+            attempts.halt(StopKind::Repeats, crate::manager::problem(code, reason));
+        }
+        self.end_owed_change(name, reason);
+    }
+
+    /// The one retry of `name` does not follow a cleanup nobody confirmed.
+    pub(super) fn stop_armed_retry(&mut self, name: &str) {
+        if self.retry_armed(name) {
+            let reason = super::owned_scope::RETRY_CLEANUP_UNCONFIRMED;
+            eprintln!("manager output {name}: {reason}");
+            self.stop_restarts(name, ProblemCode::RestartBlocked, reason);
+        }
+    }
+
+    /// The wallpaper of `name` failed since its last good minute.
+    pub(super) fn fails_in_a_row(&self, name: &str) -> bool {
+        self.attempts
+            .get(name)
+            .is_some_and(|attempts| attempts.failures().0 > 0)
+    }
+
+    fn end_owed_change(&mut self, name: &str, reason: &str) {
+        self.store_owed = true;
+        self.fail_outputs(&[name.to_owned()], RejectedCode::RecoveryRequired, reason);
+    }
+
+    /// The process of the wanted wallpaper of `name` failed by itself and is not
+    /// proven gone yet.
+    fn ending(&self, name: &str) -> bool {
+        self.recovery
+            .failing()
+            .any(|(owner, request)| match group_id(owner) {
+                None => owner == name,
+                Some(_) => self.root_holds(request, name),
+            })
+    }
+
+    /// The manager starts the wallpaper of `name` again by itself: its failed
+    /// process is ending, or the pause runs.
+    pub(super) fn restart_pending(&self, name: &str) -> bool {
+        let Some(attempts) = self.attempts.get(name) else {
+            return self.enabled.contains(name) && self.ending(name);
+        };
+        self.enabled.contains(name)
+            && !matches!(attempts.state(), State::Stopped(_))
+            && (attempts.resumes_at().is_some() || self.ending(name))
+    }
+
+    /// The wallpaper of `name` failed before its first frame and nothing is left
+    /// to go back to: a restart would repeat it.
+    pub(super) fn refuse_launches(&mut self, name: &str, kind: StopKind, failure: Problem) {
+        let stop = Problem {
+            code: ProblemCode::RestartBlocked,
+            ..failure.clone()
+        };
+        if let Some(attempts) = self.attempts_of(name) {
+            attempts.halt(kind, stop);
+        }
+        if let Some(output) = self.state.outputs.get_mut(name) {
+            output.last_failure = Some(failure);
+        }
+        self.store_owed = true;
+    }
+
+    /// Owes the launches whose pause is over. The outputs of a Shared process
+    /// start together, at the last of their times.
+    pub(super) fn resume_restarts(&mut self, now: Instant) {
+        if self.launches_wait_for_display() {
+            return;
+        }
+        let paused = |server: &Self, name: &str| {
+            let until = server.attempts.get(name)?.resumes_at()?;
+            server.enabled.contains(name).then_some(until)
+        };
+        let due: Vec<String> = self
+            .attempts
+            .keys()
+            .filter(|name| paused(self, name).is_some_and(|until| now >= until))
+            .cloned()
+            .collect();
+        for name in due {
+            let launch = match self.desired_group_of(&name) {
+                Some(id) => {
+                    let peers = self.subject_outputs(&Subject::Group(id.clone()));
+                    let waits = |peer: &String| paused(self, peer).is_some_and(|until| now < until);
+                    if peers.iter().any(waits) {
+                        continue;
+                    }
+                    Launch::Group(id)
+                }
+                None => Launch::Output(name.clone()),
+            };
+            if let Some(attempts) = self.attempts.get_mut(&name) {
+                attempts.resume(now);
+            }
+            if let Err(error) = self.recovery.require_restart_capability() {
+                let reason = format!("{error:#}");
+                if let Err(error) = self.launch_failed(&name, &reason) {
+                    eprintln!("manager output {name}: recording the failed restart: {error:#}");
+                }
+                self.fail_outputs(&[name], RejectedCode::ActivationFailed, &reason);
+                continue;
+            }
+            if self.launches.insert(launch) {
+                eprintln!("manager output {name}: automatic restart");
+            }
+        }
+    }
+
+    /// The process that `name` shares or has alone runs and shows its wallpaper.
+    pub(super) fn output_running(&self, name: &str) -> bool {
+        match self.desired_group_of(name) {
+            Some(id) => self.group_running(&format!("@shared:{id}")),
+            None => self
+                .active
+                .get(name)
+                .is_some_and(|worker| worker.stage == Stage::Active),
+        }
+    }
+
+    /// A stable run forgives the failures in a row (decision
+    /// `groups/unified-restart-backoff-policy`).
+    pub(super) fn observe_running_outputs(&mut self, now: Instant) {
+        let running: BTreeSet<String> = self
+            .attempts
+            .iter()
+            .filter(|(name, attempts)| attempts.failures().0 > 0 && self.output_running(name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for (name, attempts) in &mut self.attempts {
+            attempts.observe(attempts.number(), running.contains(name), now);
+        }
+    }
+
+    /// The restart of the wallpaper of `name` for the typed status; `None` while
+    /// nothing failed since the last stable run. The same for a separate process
+    /// and a Shared one.
+    pub(super) fn restart_status(&self, name: &str) -> Option<ProcessRestart> {
+        let wanted = self.desired.get(name)?;
+        let attempts = self.attempts.get(name);
+        let (failures, window) = attempts.map_or((0, 0), Attempts::failures);
+        let doubt = self.standing_doubt(name).map(|doubt| doubt.problem.clone());
+        let last_failure = || self.state.outputs.get(name)?.last_failure.clone();
+        let (state, delay, reason) = match attempts.map_or(&State::Ready, Attempts::state) {
+            State::Stopped(stop) if stop.problem.code == ProblemCode::RestartExhausted => {
+                (RestartState::Exhausted, None, last_failure())
+            }
+            State::Stopped(stop) => (RestartState::Blocked, None, Some(stop.problem.clone())),
+            State::Ready | State::Paused { .. } if doubt.is_some() => {
+                (RestartState::Blocked, None, doubt)
+            }
+            _ if !self.enabled.contains(name) => return None,
+            State::Ready | State::Paused { .. } if self.ending(name) => {
+                (RestartState::Retiring, None, last_failure())
+            }
+            State::Paused { .. } => (
+                RestartState::Waiting,
+                u64::try_from(retry_delay(failures.max(1)).as_millis()).ok(),
+                last_failure(),
+            ),
+            State::Ready if failures == 0 => return None,
+            State::Ready => (RestartState::Restarted, None, last_failure()),
+        };
+        Some(ProcessRestart {
+            state,
+            project: wanted.project.display().to_string(),
+            failures: u32::from(failures),
+            limit: u32::from(MAX_FAILURES),
+            window_failures: u32::try_from(window).unwrap_or(u32::MAX),
+            window_limit: u32::try_from(MAX_WINDOW_FAILURES).unwrap_or(u32::MAX),
+            retry_delay_ms: delay,
+            reason,
+        })
+    }
+}
+
+/// What tests ask by the key of an owner: an output, or `@shared:<id>`.
+#[cfg(test)]
+impl Server {
+    fn test_outputs(&self, key: &str) -> Vec<String> {
+        group_id(key).map_or_else(|| vec![key.to_owned()], |id| self.desired_outputs_of(id))
+    }
+
+    /// The pause of `key` is over at `now`, and its failed process is gone.
+    pub(super) fn test_restart_due(&self, key: &str, now: Instant) -> bool {
+        self.test_outputs(key).iter().any(|name| {
+            let until = self.attempts.get(name).and_then(Attempts::resumes_at);
+            self.enabled.contains(name)
+                && !self.ending(name)
+                && until.is_some_and(|until| now >= until)
+        })
+    }
+
+    pub(super) fn test_restarts(&self, key: &str) -> bool {
+        let names = self.test_outputs(key);
+        names.iter().any(|name| self.restart_pending(name))
+    }
+
+    pub(super) fn test_exhausted(&self, key: &str) -> bool {
+        let names = self.test_outputs(key);
+        names.iter().any(|name| {
+            self.launch_stop(name)
+                .is_some_and(|problem| problem.code == ProblemCode::RestartExhausted)
+        })
+    }
+
+    /// One more failure of `key`, its end proven.
+    pub(super) fn test_failed(&mut self, key: &str, now: Instant) {
+        let names = self.test_outputs(key);
+        for name in &names {
+            self.process_failed(name, false, now);
+        }
+        if let Some(id) = group_id(key) {
+            self.silence_after_failures(id, &names, now);
+        }
+    }
+
+    /// The restarted process of `key` runs since `since`, with failures in a row
+    /// still counted.
+    pub(super) fn test_running_since(&mut self, key: &str, since: Instant) {
+        for name in self.test_outputs(key) {
+            if let Some(attempts) = self.attempts_of(&name) {
+                attempts.wanted.state = State::Ready;
+                let failures = &mut attempts.wanted.failures;
+                failures.failures = failures.failures.max(1);
+                failures.running_since = Some(since);
+            }
+        }
+    }
+
+    /// The restart of `key` due at `now` is taken; the test stands in for its
+    /// process.
+    pub(super) fn test_take_restart(&mut self, key: &str, now: Instant) -> bool {
+        let mut taken = false;
+        for name in self.test_outputs(key) {
+            if let Some(attempts) = self.attempts.get_mut(&name) {
+                taken |= attempts.resume(now);
+            }
+        }
+        taken
+    }
+
+    /// The restarts due at `now` start.
+    pub(super) fn test_restart(&mut self, now: Instant) -> Result<()> {
+        self.resume_restarts(now);
+        self.launch_owed(false)
     }
 }
 

@@ -239,6 +239,21 @@ pub struct OutputStatus {
     pub parked: Vec<ParkedWallpaper>,
 }
 
+impl OutputStatus {
+    /// The manager starts nothing on this output any more until the user asks.
+    pub fn launches_stopped(&self) -> bool {
+        self.process
+            .as_ref()
+            .and_then(|process| process.restart.as_ref())
+            .is_some_and(|restart| {
+                matches!(
+                    restart.state,
+                    RestartState::Blocked | RestartState::Exhausted
+                )
+            })
+    }
+}
+
 /// A wallpaper whose display process is kept after a change of its output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParkedWallpaper {
@@ -678,8 +693,10 @@ pub enum RestartState {
     Restarted,
     /// The limit is reached; automatic restart stopped until `recover`.
     Exhausted,
-    /// The failure cannot be fixed by a restart (the new process failed
-    /// before its first frame); `recover` or a new `apply` is needed.
+    /// The manager starts nothing more by itself: the new process failed
+    /// before its first frame, could not be started, or did not prove its end.
+    /// The stage tells which command helps: `recover` or a new `apply` for
+    /// `recovery-required`, also `start` for `stopped`.
     Blocked,
 }
 

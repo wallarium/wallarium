@@ -156,7 +156,11 @@ impl Server {
             .find(|pending| pending.ticket == ticket)
     }
 
-    pub(super) fn independent_candidate_wanted(&self, output: &str, worker: &Worker) -> bool {
+    pub(in crate::manager_runtime) fn independent_candidate_wanted(
+        &self,
+        output: &str,
+        worker: &Worker,
+    ) -> bool {
         // An independent apply changes the launched assignment. In-place
         // property commits require the output to have finished preparing.
         self.enabled.contains(output)

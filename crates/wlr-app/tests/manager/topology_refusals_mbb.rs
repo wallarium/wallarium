@@ -206,7 +206,7 @@ fn a_refused_candidate_keeps_the_old_picture_until_each_separate_process_present
         let server = fixture.server();
         assert!(server.active.contains_key(&name), "{name} runs separately");
         let output = &server.state.outputs[&name];
-        assert!(output.recovery_required.is_none() && output.pending.is_none());
+        assert!(server.launch_stop(&name).is_none() && output.pending.is_none());
         assert_eq!(output.confirmed.as_ref(), server.desired.get(&name));
         // The worker stays in `active`: the fixture reaps it.
         std::mem::forget(peer);
@@ -691,7 +691,7 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         )
     });
     assert_eq!(transaction_outcomes(server, revision), expected);
-    assert!(!server.launches.contains(&launch));
+    assert!(server.launches.contains(&launch), "it waits for the proof");
     assert_eq!(server.groups["desk"].worker.ticket.request, running);
     assert!(server.groups["desk"].worker.exit.is_none());
     assert!(server.recovery.has_generation(running));
@@ -722,8 +722,7 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         );
         fixture
             .server()
-            .state
-            .cleanup_refused(
+            .test_stop(
                 "B",
                 problem.code.clone(),
                 problem.message.as_deref().unwrap(),
@@ -731,23 +730,30 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
             .unwrap();
         problem
     });
-    fs::write(&scope_events, b"populated 0\n").unwrap();
-    fixture.poll_until("the old scope was released", |server| {
-        !server.recovery.has_generation(running) && server.groups.is_empty()
-    });
-    let server = fixture.server();
-    assert!(server.group_candidates.is_empty());
-    assert!(!server.launches.contains(&launch));
-    assert_eq!(transaction_events(server), failed);
-    assert!(server.recovery_requirement("A").is_none());
-    assert_eq!(server.state.outputs["B"].recovery_required, other_recovery);
-
     let (root, _peer) = fixture
         .runtime
         .base
         .cpu_worker(&format!("@shared:{next_id}"));
     seam::hand_in_group_root(root, scopes);
+    fs::write(&scope_events, b"populated 0\n").unwrap();
+    fixture.poll_until("the old scope was released", |server| {
+        !server.recovery.has_generation(running)
+    });
     let server = fixture.server();
+    server.poll().unwrap();
+    assert_eq!(transaction_events(server), failed);
+    assert!(server.recovery_requirement("A").is_none());
+    assert_eq!(server.launch_stop("B").cloned(), other_recovery);
+    if other_recovery.is_none() {
+        // Nothing else holds it back: it starts without `recover`.
+        assert!(!server.launches.contains(&launch));
+        let group = &server.groups[next_id];
+        assert_ne!(group.worker.ticket.request, running);
+        assert_eq!(group.specification.members.len(), names.len());
+        return;
+    }
+    let root = server.directory.clone();
+    server.recovery.test_capability(&root);
     let reply = run_accepted(server, Request::Recover { outputs: None }).unwrap();
     assert!(
         matches!(
@@ -1142,8 +1148,7 @@ fn assert_first_frame_waits_for_displaced_scope(outcome: ScopeOutcome) {
     let other_failure = matches!(outcome, ScopeOutcome::TimedOutThenOtherFailure);
     if other_failure {
         server
-            .state
-            .cleanup_refused("A", ProblemCode::AudioFailed, "showing worker audio failed")
+            .test_stop("A", ProblemCode::AudioFailed, "showing worker audio failed")
             .unwrap();
     }
     let after_stop_window = cleanup_started + WORKER_STOP_GRACE + Duration::from_secs(1);
@@ -1265,7 +1270,7 @@ fn detached_scope_proof_keeps_a_late_stop_observation_failure() {
     server
         .recovery
         .test_hold_removable_generation("A", ticket, &scopes);
-    server.recovery.restore_blocked_episode("A", None);
+    server.recovery.supersede_current("A");
     let scope_events = scopes.join(format!("worker-{}/cgroup.events", ticket.request));
     fs::write(&scope_events, b"populated 1\n").unwrap();
     let earlier = server.rejections.owed("A").unwrap();
@@ -1366,8 +1371,8 @@ fn assert_unclean_stale_cleanup_outcome(observation: StaleScopeObservation) {
 
     let scope_first = matches!(observation, StaleScopeObservation::BeforeWorkerPoll);
     if scope_first {
-        // Model a generation detached from the restart episode by rollback.
-        fixture.server().recovery.restore_blocked_episode("A", None);
+        // Model a generation superseded by a rollback.
+        fixture.server().recovery.supersede_current("A");
     }
     let reaped_during_stop = matches!(observation, StaleScopeObservation::ReapedDuringStop);
     if reaped_during_stop {
@@ -1408,7 +1413,7 @@ fn assert_unclean_stale_cleanup_outcome(observation: StaleScopeObservation) {
             owner_failure.as_ref(),
             "only the owner's failure needs recover"
         );
-        assert!(server.recovery.doubt(ticket.request).is_some());
+        assert!(server.recovery.doubt(ticket.request).is_none());
         assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
         server.settle_transactions();
         assert!(transaction_outcomes(server, revision).is_empty());
@@ -1446,7 +1451,12 @@ fn assert_unclean_stale_cleanup_outcome(observation: StaleScopeObservation) {
             .last_failure
             .as_ref()
             .map(|problem| &problem.code),
-        Some(&ProblemCode::CleanupUnconfirmed)
+        match (owner_requires_recovery, scope_first) {
+            (true, true) => Some(&ProblemCode::CleanupUnconfirmed),
+            (false, true) => None,
+            (_, false) => Some(&ProblemCode::ProcessExited),
+        },
+        "owner_requires_recovery={owner_requires_recovery} scope_first={scope_first}"
     );
     assert_eq!(server.desired.get("A"), Some(&shown));
     assert!(!server.recovery.has_generation(ticket.request));
@@ -1571,6 +1581,7 @@ fn a_failed_assignment_rolls_back_to_the_picture_reselected_during_preparation()
                     touched: ["A".to_owned()].into(),
                     again: BTreeSet::new(),
                     start: true,
+                    asked: crate::manager_runtime::attempt::Asked::Edit,
                 },
             )
             .unwrap();
@@ -1678,6 +1689,7 @@ fn a_failed_apply_restores_the_saved_assignment_of_a_stopped_output() {
                 touched: ["A".to_owned()].into(),
                 again: BTreeSet::new(),
                 start: false,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
             },
         )
         .unwrap();
@@ -1778,23 +1790,18 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
                 touched: outputs,
                 again: BTreeSet::new(),
                 start: false,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
             },
         )
         .unwrap();
+    server.test_failed("A", Instant::now() - 2 * crate::restart_policy::RETRY_DELAY);
     server
-        .recovery
-        .test_retired("A", Instant::now() - 2 * crate::restart_policy::RETRY_DELAY);
-    server.recovery.block("A", OLD_FAILURE);
-    server
-        .state
-        .cleanup_refused("A", ProblemCode::RestartBlocked, OLD_FAILURE)
+        .test_stop("A", ProblemCode::RestartBlocked, OLD_FAILURE)
         .unwrap();
     let previous_problem = Problem::new(ProblemCode::RestartBlocked, OLD_FAILURE);
     let project = saved_assignment.project.display().to_string();
-    let previous_restart = server
-        .recovery
-        .restart_status("A", project.clone())
-        .unwrap();
+    let previous_restart = server.restart_status("A").unwrap();
+    assert_eq!(previous_restart.project, project);
     assert_eq!(previous_restart.state, RestartState::Blocked);
     assert!(server.enabled.contains("A"));
     assert!(server.state.outputs["A"].confirmed.is_none());
@@ -1854,7 +1861,10 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
         json!([saved_assignment.value().unwrap()])
     );
     assert_eq!(saved["enabled"], json!(["A"]));
-    assert_eq!(saved["failures"]["A"], json!(previous_problem));
+    assert_eq!(
+        saved["failures"]["A"]["recovery_required"],
+        json!(previous_problem)
+    );
     let status = server.wire_status(&mut crate::manager_runtime::control::WireCache::default());
     let output = status
         .outputs
@@ -1866,10 +1876,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     assert!(output.confirmed.is_none());
     assert_eq!(output.recovery.as_ref(), Some(&previous_problem));
     assert_eq!(output.last_failure.as_ref(), Some(&previous_problem));
-    assert_eq!(
-        server.recovery.restart_status("A", project),
-        Some(previous_restart)
-    );
+    assert_eq!(server.restart_status("A"), Some(previous_restart));
     let rejection = output.last_rejected.as_ref().unwrap();
     assert_eq!(rejection.project, replacement.project.display().to_string());
     assert_eq!(rejection.code, RejectedCode::ActivationFailed);
@@ -1960,16 +1967,13 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
                 touched: BTreeSet::from(["A".into()]),
                 again: BTreeSet::new(),
                 start: false,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
             },
         )
         .unwrap();
+    server.test_failed("A", Instant::now() - 2 * crate::restart_policy::RETRY_DELAY);
     server
-        .recovery
-        .test_retired("A", Instant::now() - 2 * crate::restart_policy::RETRY_DELAY);
-    server.recovery.block("A", OLD_FAILURE);
-    server
-        .state
-        .cleanup_refused("A", ProblemCode::RestartBlocked, OLD_FAILURE)
+        .test_stop("A", ProblemCode::RestartBlocked, OLD_FAILURE)
         .unwrap();
 
     let planned_assignments = assignments
@@ -2046,7 +2050,7 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
         assert_eq!(server.desired.get("A"), Some(&saved));
         assert!(server.enabled.contains("A"));
         let a = &server.state.outputs["A"];
-        assert_eq!(a.recovery_required.as_ref(), Some(&previous_problem));
+        assert_eq!(server.launch_stop("A"), Some(&previous_problem));
         assert_eq!(a.last_failure.as_ref(), Some(&previous_problem));
         assert!(a.pending.is_none() && a.candidate.is_none() && !a.running);
         assert!(!server.candidates.contains_key("A"));
@@ -3410,10 +3414,7 @@ fn a_showing_independent_candidate_failure_requires_recovery_for_newer_intent() 
     assert_eq!(server.desired.get("A"), Some(&shown));
     let output = &server.state.outputs["A"];
     assert_eq!(
-        output
-            .recovery_required
-            .as_ref()
-            .map(|problem| &problem.code),
+        server.launch_stop("A").map(|problem| &problem.code),
         Some(&wlr_control::protocol::ProblemCode::ActivationFailed)
     );
     assert!(output.candidate.is_none());
@@ -3566,7 +3567,7 @@ fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() 
             TransactionPhase::Failed,
             Some(RejectedCode::Superseded)
         )));
-        assert!(!server.launches.contains(&Launch::Output("A".into())));
+        assert!(server.launches.contains(&Launch::Output("A".into())));
         assert_eq!(
             server
                 .recovery_requirement("A")
@@ -4282,7 +4283,7 @@ fn a_detaching_member_failure_releases_only_its_own_ticket() {
         Some(ticket)
     );
     assert_eq!(output.connection, crate::manager::Connection::Present);
-    assert!(output.last_failure.is_none() && output.recovery_required.is_none());
+    assert!(output.last_failure.is_none() && server.launch_stop("A").is_none());
     assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
     assert_eq!(server.groups["desk"].worker.ticket.request, root);
     assert!(transactions(server, TransactionPhase::Failed).is_empty());
@@ -4392,7 +4393,7 @@ fn a_clean_receipt_without_timely_reap_fails_the_waiting_revision() {
     assert_eq!(transaction_outcomes(server, revision), failed);
     assert_eq!(server.desired["A"], third);
     assert_eq!(server.rejections.owed("A"), None);
-    assert!(!server.launch_owed_for("A"));
+    assert!(server.launch_owed_for("A"));
     assert!(!server.candidates.contains_key("A"));
     assert_member_ticket(server, member);
     let [held] = server.quarantine.as_mut_slice() else {
@@ -4410,10 +4411,14 @@ fn a_clean_receipt_without_timely_reap_fails_the_waiting_revision() {
     server.settle_transactions();
     assert_eq!(transaction_outcomes(server, revision), failed);
     assert!(server.quarantine.is_empty());
-    assert!(server.output_requires_recovery("A"));
+    assert!(!server.output_requires_recovery("A"), "its end is proven");
     assert_eq!(server.desired["A"], third);
     assert_member_ticket(server, member);
-    assert_eq!(seam::separate_starts().len(), 2);
+    assert_eq!(
+        seam::separate_starts().len(),
+        3,
+        "the wallpaper still comes"
+    );
     assert_eq!(
         transaction_outcomes(server, superseded),
         [(
@@ -4487,7 +4492,7 @@ fn unreaped_unscoped_candidate_fails_the_waiting_revision_without_a_receipt() {
                 )]
             );
             assert_eq!(server.rejections.owed("A"), None);
-            assert!(!server.launch_owed_for("A"));
+            assert_eq!(server.launch_owed_for("A"), !desired_already_showing);
             assert!(server.output_requires_recovery("A"));
             assert_eq!(server.desired["A"], wanted);
             assert_member_ticket(server, member_ticket);
@@ -4615,7 +4620,7 @@ fn a_candidate_stopped_before_replacement_fails_the_successor_at_the_original_de
                 )]
             );
             assert_eq!(server.rejections.owed("A"), None);
-            assert!(!server.launch_owed_for("A"));
+            assert!(server.launch_owed_for("A"));
             assert!(server.output_requires_recovery("A"));
             assert_eq!(server.desired["A"], wanted);
             assert_member_ticket(server, member);
@@ -4673,13 +4678,14 @@ fn a_quarantined_candidate_fails_a_later_replacement_while_its_scope_is_held() {
             Some(RejectedCode::ActivationFailed)
         )]
     );
-    assert!(!server.candidates.contains_key("A"));
-    assert!(server.output_requires_recovery("A"));
-    let [held] = server.quarantine.as_mut_slice() else {
-        panic!("expected the failed candidate in quarantine");
-    };
+    // Its scope may still tell, so nobody is asked; the wallpaper is stopped.
+    assert!(server.standing_doubt("A").is_none());
+    assert!(server.launch_stop("A").is_some());
+    let held = server
+        .candidates
+        .get_mut("A")
+        .expect("supervised until its exit");
     let pid = held.owned.id();
-    held.deadline = Some(Instant::now() - Duration::from_secs(1));
 
     // A changed assignment answers for its predecessor upon acceptance. The
     // old scope remains under supervision, and the change waits for it anew.
@@ -4705,7 +4711,7 @@ fn a_quarantined_candidate_fails_a_later_replacement_while_its_scope_is_held() {
                 Some(RejectedCode::RecoveryRequired)
             )]
         );
-        assert!(!server.launch_owed_for("A"));
+        assert!(server.launch_owed_for("A"));
         assert_eq!(server.desired["A"], wanted);
         assert_eq!(running_member_ticket(server), member);
         assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
@@ -5202,8 +5208,8 @@ fn regrouping_the_reselected_assignment_releases_its_old_member() {
 fn starts_on_its_own(server: &Server, name: &str) -> bool {
     server.launches.contains(&Launch::Output(name.into()))
         || seam::separate_starts()
-            .last()
-            .is_some_and(|(started, _)| started == name)
+            .iter()
+            .any(|(started, _)| started == name)
 }
 
 #[test]
@@ -5337,7 +5343,7 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
                 seam::launches().iter().any(|launched| launched == id)
                     || server.launches.contains(&launch)
             );
-            assert!(server.state.outputs["A"].recovery_required.is_none());
+            assert!(server.launch_stop("A").cloned().is_none());
             continue;
         }
 
@@ -5347,7 +5353,8 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
             Some(RejectedCode::RecoveryRequired),
         )];
         // Scope supervision runs even when another poll path stops early.
-        fixture.server().poll_owned_recovery_saved().unwrap();
+        let late = Instant::now() + Duration::from_secs(60);
+        fixture.server().poll_owned_recovery_at(late).unwrap();
         let server = fixture.server();
         server.output_owners_invariant().unwrap();
         assert!(!server.launches.contains(&launch));
@@ -5370,7 +5377,7 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
                 .iter()
                 .all(|worker| worker.ticket != ticket)
         );
-        assert!(server.output_requires_recovery("A"));
+        assert!(!server.output_requires_recovery("A"), "its end is proven");
         assert!(server.rejections.armed("A"));
         assert!(server.rejections.armed("C"));
         assert_eq!(transaction_outcomes(server, revision), expected);
@@ -5387,7 +5394,7 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
         // C waited for the process of A, not for A.
         assert!(server.rejections.owes("C"));
         assert!(starts_on_its_own(server, "C"));
-        assert!(!starts_on_its_own(server, "A"));
+        assert!(starts_on_its_own(server, "A"));
     }
 }
 
@@ -5669,6 +5676,7 @@ fn regroup_with_c(fixture: &mut MbbFixture, id: &str) {
                 touched: ["C".to_owned()].into(),
                 again: BTreeSet::new(),
                 start: true,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
             },
             &mut BTreeMap::new(),
         )
@@ -5874,6 +5882,7 @@ fn set_assignment_a(server: &mut Server, assignment: Assignment) -> u64 {
                 touched,
                 again: BTreeSet::new(),
                 start: true,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
             },
             &mut BTreeMap::new(),
         )

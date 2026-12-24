@@ -115,7 +115,7 @@ fn shared_refusal_after_prepare_is_cached_and_separates_the_outputs_without_fail
         assert!(server.launches.contains(&Launch::Output(name.into())));
         let output = &server.state.outputs[name];
         assert!(
-            output.recovery_required.is_none() && output.last_failure.is_none(),
+            server.launch_stop(name).is_none() && output.last_failure.is_none(),
             "{name}: {output:?}"
         );
         // The change still owes its one terminal event, now per output.
@@ -139,7 +139,7 @@ fn shared_refusal_after_prepare_is_cached_and_separates_the_outputs_without_fail
         assert!(!server.output_held_by_group(name));
         let output = &server.state.outputs[name];
         assert!(
-            output.recovery_required.is_none() && output.last_failure.is_none(),
+            server.launch_stop(name).is_none() && output.last_failure.is_none(),
             "{name}: {output:?}"
         );
     }

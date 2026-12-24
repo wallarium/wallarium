@@ -265,10 +265,6 @@ pub(crate) struct Output {
     pub connection: Connection,
     pub generation: u64,
     pub running: bool,
-    /// Its launches are stopped until `recover` or another wallpaper. A doubt
-    /// about the end of a process is not recorded here: the process keeps it
-    /// (decision `shared/display-lifecycle-unit`).
-    pub recovery_required: Option<Problem>,
     pub last_failure: Option<Problem>,
 }
 
@@ -315,7 +311,6 @@ impl Default for Output {
             connection: Connection::Unknown,
             generation: 0,
             running: false,
-            recovery_required: None,
             last_failure: None,
         }
     }
@@ -438,7 +433,6 @@ impl Manager {
             output.pending.is_none(),
             "candidate still requires retirement"
         );
-        output.recovery_required = None;
         output.running = false;
         Ok(())
     }
@@ -547,7 +541,6 @@ impl Manager {
             output.candidate.is_none(),
             "retire the previous candidate member before another"
         );
-        ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);
         let candidate = output.open(self.requests.next()?, assignment, now);
         Ok(output.candidate.insert(candidate).ticket)
     }
@@ -615,7 +608,6 @@ impl Manager {
             output.pending.is_none(),
             "cancel and retire the previous candidate before replacing it"
         );
-        ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);
         output.last_failure = None;
         let pending = output.open(self.requests.next()?, assignment, now);
         Ok(output.pending.insert(pending).ticket)
@@ -689,7 +681,6 @@ impl Manager {
             pending.phase == Phase::OldRetired,
             "old session retirement has not been acknowledged"
         );
-        ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);
         let mut config = self.confirmed();
         config
             .assignments
@@ -752,45 +743,6 @@ impl Manager {
             return Ok(());
         }
         self.group_member_unbound(name)
-    }
-
-    /// The launches of the output are stopped until `recover`: `code` names the
-    /// cause (decision `protocol/status-error-codes`), `reason` is its
-    /// diagnostic.
-    pub fn cleanup_refused(
-        &mut self,
-        name: &str,
-        code: ProblemCode,
-        reason: &str,
-    ) -> Result<Option<Pending>> {
-        Ok(self.record_refusal(name, code, reason)?.pending.take())
-    }
-
-    /// [`Self::cleanup_refused`] that releases only the affected ticket.
-    pub(crate) fn candidate_cleanup_refused(
-        &mut self,
-        name: &str,
-        ticket: Ticket,
-        code: ProblemCode,
-        reason: &str,
-    ) -> Result<()> {
-        self.record_refusal(name, code, reason)?;
-        self.cancel_ticket(name, ticket);
-        Ok(())
-    }
-
-    fn record_refusal(
-        &mut self,
-        name: &str,
-        code: ProblemCode,
-        reason: &str,
-    ) -> Result<&mut Output> {
-        ensure!(!reason.is_empty(), "invalid cleanup diagnostic");
-        let output = self.outputs.get_mut(name).context("unknown output")?;
-        let problem = problem(code, reason);
-        output.recovery_required = Some(problem.clone());
-        output.last_failure = Some(problem);
-        Ok(output)
     }
 
     /// The last failure of the output: `code` names the cause, `reason` is

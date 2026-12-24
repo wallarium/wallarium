@@ -981,16 +981,9 @@ fn sound_closing_during_a_user_stop_is_no_failure() {
             group.members.iter().all(|m| m.stage != MemberStage::Failed),
             "members keep their own retirement"
         );
-        assert!(!server.recovery.auto_restarting(RESTART_KEY));
+        assert!(!server.test_restarts(RESTART_KEY));
         assert!(server.last_error.is_none());
-        assert!(
-            server
-                .state
-                .outputs
-                .values()
-                .all(|output| output.recovery_required.is_none()),
-            "no member needs recovery"
-        );
+        assert!(server.nothing_stopped(), "no member needs recovery");
         assert!(process_restart(&status(server), "A").is_none());
     }
 }
@@ -1401,13 +1394,7 @@ fn a_group_wallpaper_failing_before_its_first_frame_relaunches_the_previous_one(
     let restored = planned_group(server, &["A", "B"]);
     assert!(server.launches.contains(&Launch::Group(restored)));
     let wire = status(server);
-    assert!(
-        server
-            .state
-            .outputs
-            .values()
-            .all(|output| output.recovery_required.is_none())
-    );
+    assert!(server.nothing_stopped());
     assert!(
         wire.outputs
             .iter()
@@ -1585,7 +1572,7 @@ fn a_new_assignment_of_the_members_replaces_a_wallpaper_that_requires_recovery()
         assert!(
             server.recovery_requirement(name).is_none(),
             "{name}: {:?}",
-            server.state.outputs[name].recovery_required
+            server.launch_stop(&name).cloned()
         );
     }
     // Its launch waits for the failed generation's retirement, then starts
@@ -1810,13 +1797,13 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
                     touched: members.map(String::from).into(),
                     again: BTreeSet::new(),
                     start: false,
+                    asked: crate::manager_runtime::attempt::Asked::Edit,
                 },
             )
             .unwrap();
         for name in members {
             server
-                .state
-                .cleanup_refused(
+                .test_stop(
                     name,
                     ProblemCode::ActivationFailed,
                     "test: failed before its first frame",
@@ -1881,7 +1868,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
         assert_eq!(seam::launches().len(), launched);
         assert_eq!(transactions(server), events);
         for (name, problem) in members.into_iter().zip(&recovery) {
-            assert_eq!(&server.state.outputs[name].recovery_required, problem);
+            assert_eq!(server.launch_stop(name), problem.as_ref());
             assert_eq!(server.rejections.owed(name), None);
         }
 

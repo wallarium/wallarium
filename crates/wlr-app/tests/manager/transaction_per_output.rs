@@ -326,6 +326,7 @@ fn a_superseded_candidate_ends_each_older_debt() {
                 touched: outputs,
                 again: BTreeSet::new(),
                 start: true,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
             },
         )
         .expect("a newer candidate is owed");
@@ -486,8 +487,7 @@ fn a_new_assignment_clears_recovery_of_an_independent_output() {
     fixture.server.enabled.insert("CPU-1".into());
     fixture
         .server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "CPU-1",
             wlr_control::protocol::ProblemCode::ActivationFailed,
             "test: failed before its first frame",
@@ -561,6 +561,7 @@ fn a_failed_reconcile_leaves_no_output_without_its_terminal_event() {
             touched: ["C", "D"].map(String::from).into(),
             again: BTreeSet::new(),
             start: true,
+            asked: crate::manager_runtime::attempt::Asked::Edit,
         },
     );
     result.expect("accepted: the failure is per output, not the answer");
@@ -686,8 +687,8 @@ fn a_rollback_restores_the_intent_when_the_previous_process_died() {
         .expect("the previous assignment was shown");
     let server = &mut fixture.server;
     // The previous process died: its restart is due after the backoff.
-    server.recovery.test_retired("CPU-1", Instant::now());
-    assert!(server.recovery.awaiting_retry("CPU-1"));
+    server.test_failed("CPU-1", Instant::now());
+    assert!(server.test_restarts("CPU-1"));
     let _ = server.poll();
     if let Some(candidate) = server.candidates.get_mut("CPU-1") {
         candidate.clean = Some(true);
@@ -703,7 +704,7 @@ fn a_rollback_restores_the_intent_when_the_previous_process_died() {
     let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert!(status.outputs[0].last_rejected.is_some());
     assert!(
-        server.recovery.awaiting_retry("CPU-1"),
+        server.test_restarts("CPU-1"),
         "the previous assignment restarts by its own policy"
     );
 }
@@ -727,7 +728,7 @@ fn rollback_writes_the_previous_assignment_after_the_rejected_one() {
         .clone()
         .expect("the previous assignment was saved");
     let server = &mut fixture.server;
-    server.recovery.test_retired("CPU-1", Instant::now());
+    server.test_failed("CPU-1", Instant::now());
     let _ = server.poll();
     if let Some(candidate) = server.candidates.get_mut("CPU-1") {
         candidate.clean = Some(true);
@@ -764,7 +765,7 @@ fn a_restart_after_a_rollback_keeps_the_single_failed() {
     let mut fixture = super::super::tests::Fixture::new();
     let (accepted, _) = independent_change_failing(&mut fixture, false);
     let server = &mut fixture.server;
-    server.recovery.test_retired("CPU-1", Instant::now());
+    server.test_failed("CPU-1", Instant::now());
     let _ = server.poll();
     if let Some(candidate) = server.candidates.get_mut("CPU-1") {
         candidate.clean = Some(true);
@@ -843,7 +844,7 @@ fn a_deferred_launch_that_fails_ends_its_change_failed() {
         // launch fails at its admission.
         server.recovery.test_capability(&root);
         let now = Instant::now();
-        server.recovery.test_retired("CPU-1", now);
+        server.test_failed("CPU-1", now);
         server.owe_transactions(&["CPU-1".to_owned()].into());
         let accepted = server.revision;
         if last_error {
@@ -853,7 +854,7 @@ fn a_deferred_launch_that_fails_ends_its_change_failed() {
             ));
         }
         server.events = Default::default();
-        let _ = server.restart_automatically(now + Duration::from_secs(3600));
+        let _ = server.test_restart(now + Duration::from_secs(3600));
         assert_eq!(
             terminals(server),
             [("CPU-1".to_owned(), TransactionPhase::Failed, accepted)],
@@ -1008,8 +1009,7 @@ fn a_new_assignment_waits_for_an_unconfirmed_previous_worker() {
     server.enabled.insert("A".into());
     server.quarantine.push(held);
     server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
             "test: cleanup unconfirmed",
@@ -1113,6 +1113,7 @@ fn a_failed_reconcile_fails_each_output_without_a_launch() {
                 touched: ["A", "B"].map(String::from).into(),
                 again: BTreeSet::new(),
                 start: true,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
             },
         )
         .expect("accepted: the failure is per output, not the answer");
@@ -1141,7 +1142,7 @@ fn a_waiting_launch_without_the_capability_ends_failed() {
     fixture.install(vec![assignment]);
     let server = &mut fixture.server;
     server.enabled.insert("CPU-1".into());
-    server.recovery.test_retired("CPU-1", Instant::now());
+    server.test_failed("CPU-1", Instant::now());
     server.owe_transactions(&["CPU-1".to_owned()].into());
     let accepted = server.revision;
     server.events = Default::default();
@@ -1168,14 +1169,8 @@ fn capability_loss_keeps_a_live_candidate_owed() {
     // The CPU fixture starts without a delegated capability.
     server.enabled.insert("CPU-1".into());
     let retired_at = Instant::now() - crate::restart_policy::RETRY_DELAY;
-    server.recovery.test_retired("CPU-1", retired_at);
-    assert!(
-        !server
-            .recovery
-            .retarget_closed("CPU-1")
-            .expect("the recorded retirement can be retargeted"),
-        "the new intent starts after backoff"
-    );
+    server.test_failed("CPU-1", retired_at);
+    assert!(server.test_take_restart("CPU-1", Instant::now()));
     server.candidates.insert("CPU-1".into(), candidate);
     server.owe_transactions(&["CPU-1".to_owned()].into());
     let accepted = server.revision;
@@ -1281,8 +1276,8 @@ fn capability_loss_keeps_a_started_shared_generation_owed() {
         member.historical_presents = 0;
         member.actual_confirmed = false;
     }
-    server.recovery.test_retired("A", Instant::now());
-    assert!(server.recovery.awaiting_retry("A"));
+    server.test_failed("A", Instant::now());
+    assert!(server.test_restarts("A"));
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let accepted = server.revision;
     lose_group_capability(&mut fixture);

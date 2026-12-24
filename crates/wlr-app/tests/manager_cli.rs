@@ -9,7 +9,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-use wlr_control::protocol::DESIRED_VERSION;
+use wlr_control::protocol::{DESIRED_VERSION, RestartState};
 use wlr_process::exit_watch::ExitWatch;
 
 #[path = "support/memory_dir.rs"]
@@ -810,11 +810,13 @@ fn retired(fixture: &Fixture) {
             .outputs
             .iter()
             .all(|output| output.transition.is_none())
-            && recovery["episodes"].as_array().is_some_and(|episodes| {
-                episodes.iter().all(|episode| {
-                    episode["phase"]
-                        .as_str()
-                        .is_some_and(|phase| !matches!(phase, "retiring" | "backoff"))
+            && !state.outputs.iter().any(|output| {
+                let restart = output.process.as_ref().and_then(|p| p.restart.as_ref());
+                restart.is_some_and(|restart| {
+                    matches!(
+                        restart.state,
+                        RestartState::Retiring | RestartState::Waiting
+                    )
                 })
             });
         if no_owners && no_pending_launches {

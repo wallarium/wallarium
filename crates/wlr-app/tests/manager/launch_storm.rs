@@ -141,7 +141,7 @@ impl World {
                 crate::manager::Connection::Absent,
                 "{name} shows its wallpaper without a monitor"
             );
-            assert!(server.group_member_fault(name).is_none(), "{name}");
+            assert!(!server.waits_for_restart(name), "{name}");
         }
     }
 
@@ -605,8 +605,7 @@ impl World {
             assert!(
                 server.owners(name).showing.is_some()
                     || output.recovery.is_some()
-                    || server.recovery.retry_pending(name)
-                    || server.group_restart_pending(name),
+                    || server.test_restarts(name),
                 "{what}: {name} shows nothing and says nothing: {:#}",
                 server.status().unwrap()
             );
@@ -618,8 +617,7 @@ impl World {
     /// `name` needs `recover`; what it shows stays.
     fn block(&mut self, name: &str) {
         self.server()
-            .state
-            .cleanup_refused(name, ProblemCode::CleanupUnconfirmed, "still running")
+            .test_stop(name, ProblemCode::CleanupUnconfirmed, "still running")
             .unwrap();
     }
 
@@ -951,8 +949,7 @@ fn a_blocked_member_does_not_leave_its_neighbour_empty() {
         server.state.shown_connection(name, true);
     }
     server
-        .state
-        .cleanup_refused("B", ProblemCode::CleanupUnconfirmed, "still running")
+        .test_stop("B", ProblemCode::CleanupUnconfirmed, "still running")
         .unwrap();
     world.owe_merge(&first);
     world.settle("the launch");
@@ -1137,14 +1134,12 @@ fn check_plan_around(
         .map(|(name, wallpaper)| ((*name).to_owned(), on(wallpapers[wallpaper], name)))
         .collect();
     let server = world.server();
-    let problem = crate::manager::problem(ProblemCode::CleanupUnconfirmed, "blocked");
     for (index, name) in OUTPUTS.iter().enumerate() {
-        server
-            .state
-            .outputs
-            .get_mut(*name)
-            .unwrap()
-            .recovery_required = blocked(index).then(|| problem.clone());
+        if blocked(index) {
+            server
+                .test_stop(name, ProblemCode::CleanupUnconfirmed, "blocked")
+                .unwrap();
+        }
     }
     let home = OUTPUTS.map(|name| match server.owners(name).showing {
         Some(crate::manager_runtime::group_runtime::output_owners::Owner::Member {
@@ -1154,12 +1149,7 @@ fn check_plan_around(
     });
     let plan = server.planned(&assignments, &server.enabled);
     for name in OUTPUTS {
-        server
-            .state
-            .outputs
-            .get_mut(name)
-            .unwrap()
-            .recovery_required = None;
+        server.attempts.remove(name);
     }
     let ids: std::collections::BTreeSet<&String> =
         plan.groups.iter().map(|group| &group.id).collect();
@@ -1756,9 +1746,7 @@ fn run_order(seed: u64) {
         let output = &server.state.outputs[*name];
         let explained = server.output_requires_recovery(name)
             || output.last_failure.is_some()
-            || server.recovery.retry_pending(name)
-            || server.group_member_fault(name).is_some()
-            || server.group_restart_pending(name);
+            || server.test_restarts(name);
         assert!(
             server.owners(name).showing.is_some() || explained,
             "{what}: {name} shows nothing and says nothing: {:#}",
@@ -1766,3 +1754,9 @@ fn run_order(seed: u64) {
         );
     }
 }
+
+#[path = "monitors_come_back.rs"]
+mod monitors_come_back;
+
+#[path = "end_not_proven.rs"]
+mod end_not_proven;

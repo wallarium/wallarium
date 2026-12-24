@@ -6,9 +6,10 @@
 use super::*;
 use wlr_control::protocol::Problem;
 
-/// How long a launch waits for a process whose doubtful end the user already
-/// answered: its whole forced retirement once more.
-const ANSWERED_WAIT: Duration = WORKER_STOP_GRACE
+/// The whole forced retirement of a process. An end that is not proven by then
+/// is in doubt, and a launch waits as long once more for a process whose
+/// doubtful end the user already answered.
+pub(super) const FORCED_RETIREMENT: Duration = WORKER_STOP_GRACE
     .saturating_add(WORKER_KILL_RETRY_DELAY)
     .saturating_add(ESCALATION_REAP);
 
@@ -100,7 +101,7 @@ impl Doubt {
             self.wait_ends = None;
             return false;
         }
-        let ends = *self.wait_ends.get_or_insert(now + ANSWERED_WAIT);
+        let ends = *self.wait_ends.get_or_insert(now + FORCED_RETIREMENT);
         if now < ends {
             return false;
         }
@@ -128,11 +129,10 @@ impl Server {
     }
 
     /// `worker` ended or will end without proof: it confirmed no cleanup, and
-    /// nothing else will tell. A process that lost its display seldom can
-    /// confirm it; its scope then proves the end in the bounded retirement.
+    /// nothing else will tell. A scope tells: its generation raises the doubt
+    /// itself, if the scope is not empty at the deadline.
     pub(super) fn leaves_doubt(&self, worker: &Worker) -> bool {
-        worker.clean != Some(true)
-            && !(worker.compositor_lost && self.recovery.proves_extinction(worker.ticket))
+        worker.clean != Some(true) && !self.recovery.proves_extinction(worker.ticket)
     }
 
     /// Every one of `holders` outlived the deadline of what `name` shows.
@@ -167,11 +167,19 @@ impl Server {
     pub(super) fn recovery_requirement(&self, name: &str) -> Option<&Problem> {
         self.standing_doubt(name)
             .map(|doubt| &doubt.problem)
-            .or_else(|| self.state.outputs.get(name)?.recovery_required.as_ref())
+            .or_else(|| self.launch_stop(name))
     }
 
     pub(super) fn output_requires_recovery(&self, name: &str) -> bool {
         self.recovery_requirement(name).is_some()
+    }
+
+    /// `name` shows nothing and the manager starts its wallpaper again by
+    /// itself. A doubt about the process that ended is the user's to answer.
+    pub(super) fn waits_for_restart(&self, name: &str) -> bool {
+        self.restart_pending(name)
+            && self.owners(name).showing.is_none()
+            && self.standing_doubt(name).is_none()
     }
 
     /// An accepted command answers the doubts of `name`, whatever becomes of
@@ -189,7 +197,13 @@ impl Server {
     pub(super) fn answer_recovery(&mut self, name: &str) -> Result<()> {
         if self.output_requires_recovery(name) {
             self.state.recovered(name)?;
-            self.store_owed |= self.saved_output_recovery.contains(name);
+        }
+        if self.launch_stop(name).is_some()
+            && let Some(wanted) = self.desired.get(name)
+            && let Some(attempts) = self.attempts.get_mut(name)
+        {
+            attempts.choose(super::topology_refusals::refusal_key(wanted));
+            self.store_owed = true;
         }
         self.answer_doubts(name);
         Ok(())
@@ -197,7 +211,7 @@ impl Server {
 
     /// An accepted change of `name`, or a launch for it, is on its way.
     pub(super) fn output_waits(&self, name: &str) -> bool {
-        self.launch_owed_for(name) || self.recovery.apply_queued(name) || self.rejections.owes(name)
+        self.launch_owed_for(name) || self.rejections.owes(name)
     }
 
     /// Bounds the wait for a doubtful end that nothing else bounds: a
@@ -257,17 +271,5 @@ impl Server {
             })
             .map(str::to_owned)
             .collect())
-    }
-
-    /// The launch of `name` gave up waiting for a process to end. That stops
-    /// the attempt, not the process: the proof of the end does not bring the
-    /// launch back.
-    pub(super) fn stop_waiting_launch(&mut self, name: &str, reason: &str) {
-        if let Some(output) = self.state.outputs.get_mut(name) {
-            output.recovery_required.get_or_insert_with(|| {
-                crate::manager::problem(ProblemCode::CleanupUnconfirmed, reason)
-            });
-            self.store_owed = true;
-        }
     }
 }

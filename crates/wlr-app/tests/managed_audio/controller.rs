@@ -578,7 +578,7 @@ impl Launching {
         assert_eq!(worker.stage, Stage::Active);
         assert!(!worker.audio_hosted && worker.audio_detached.is_some());
         let output = &server.state.outputs["A"];
-        assert!(output.pending.is_none() && output.recovery_required.is_none());
+        assert!(output.pending.is_none() && server.launch_stop("A").is_none());
         assert_eq!(
             server.output_sound_status("A").expect("sound status").state,
             wlr_control::protocol::AudioState::Disabled

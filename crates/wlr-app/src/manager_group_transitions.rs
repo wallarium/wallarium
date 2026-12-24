@@ -25,6 +25,7 @@
 //! Pending launches are visible in status as `transition: reconfiguring`.
 use super::output_owners::{GroupSlot, IndependentSlot, OutputOwners, Owner};
 use super::*;
+use crate::manager_runtime::attempt::Asked;
 use crate::manager_runtime::group_edit::Desired;
 
 /// Longest wait of a Shared launch behind a retiring root: the members'
@@ -63,6 +64,8 @@ pub(crate) struct Intent {
     pub(crate) again: BTreeSet<String>,
     /// Whether the touched, enabled outputs must run afterwards.
     pub(crate) start: bool,
+    /// What the user asked of them.
+    pub(crate) asked: Asked,
 }
 
 fn reconciliation_outputs(previous: &Desired, next: &Desired, intent: &Intent) -> BTreeSet<String> {
@@ -707,13 +710,9 @@ impl Server {
             .desired_group_of(&address.output)
             .map_or_else(|| Launch::Output(address.output.clone()), Launch::Group);
         let waited = self.launches.contains(&launch);
-        // A replacement that shows already finishes with the member's receipt.
-        if self.enabled.contains(&address.output)
-            && (waited || self.owners(&address.output).showing.is_none())
-        {
-            self.stop_waiting_launch(&address.output, MEMBER_DETACH_TIMEOUT);
-        }
-        if waited {
+        // Called while its group is out of the map, the doubt is not seen yet:
+        // the launch asks again on the next pass.
+        if waited && self.standing_doubt(&address.output).is_some() {
             self.fail_recovery_blocked_launch(&launch);
         }
         Ok(())
@@ -1857,18 +1856,11 @@ impl Server {
             };
             let origin = if command { "command" } else { "owed" };
             eprintln!("manager: {origin} launch of {what} failed: {failure:#}");
-            if let Launch::Group(_) = &launch {
-                // Shown on each output of the process, as an independent
-                // launch failure is (`launch_output`).
-                let message = format!("launch of {what} failed: {}", bounded(&failure));
-                for name in self.subject_outputs(&subject) {
-                    if let Err(error) = self.state.failed(
-                        &name,
-                        wlr_control::protocol::ProblemCode::LaunchFailed,
-                        &message,
-                    ) {
-                        eprintln!("manager: recording the failed launch on {name}: {error:#}");
-                    }
+            // Shown on each output of the process.
+            let message = format!("launch of {what} failed: {}", bounded(&failure));
+            for name in self.subject_outputs(&subject) {
+                if let Err(error) = self.launch_failed(&name, &message) {
+                    eprintln!("manager: recording the failed launch on {name}: {error:#}");
                 }
             }
         }
@@ -1926,6 +1918,12 @@ impl Server {
                 continue;
             };
             let mut first_reason = None;
+            let stopped: BTreeSet<String> = specification
+                .members
+                .iter()
+                .map(|member| member.output.clone())
+                .filter(|name| self.launch_stop(name).is_some())
+                .collect();
             for group in self
                 .groups
                 .values_mut()
@@ -1945,8 +1943,8 @@ impl Server {
                     .filter(|member| !member_detached(member))
                 {
                     let address = &member.expected.address;
-                    if let Some(output) = self.state.outputs.get(&address.output) {
-                        let stopped = output.recovery_required.is_some();
+                    if self.state.outputs.contains_key(&address.output) {
+                        let stopped = stopped.contains(&address.output);
                         self.state.cancel_ticket(&address.output, address.ticket);
                         if !stopped {
                             let recorded = self.state.failed(
@@ -1964,30 +1962,24 @@ impl Server {
                 }
                 // A launch the user asks for later gets a wait of its own.
                 group.successor_deadline = None;
-                self.recovery.block_group(&group.owner.output, &reason);
                 first_reason.get_or_insert(reason);
             }
             if let Some(reason) = first_reason {
-                let key = format!("@shared:{id}");
                 let launch = Launch::Group(id);
                 self.fail_recovery_blocked_launch_with_reason(&launch, &reason);
-                if !self.launches.contains(&launch) {
-                    self.recovery.block_group(&key, &reason);
-                }
                 self.store_owed = true;
             }
         }
         outcome
     }
 
-    /// Every output of `specification` was there and went away.
+    /// Every output of `specification` was there and went away. The live watch
+    /// tells of a return that no process is left to report.
     fn outputs_went_away(&self, specification: &GroupSpecification) -> bool {
-        specification.members.iter().all(|member| {
-            self.state
-                .outputs
-                .get(&member.output)
-                .is_some_and(|output| output.connection == crate::manager::Connection::Absent)
-        })
+        specification
+            .members
+            .iter()
+            .all(|member| self.output_absent(&member.output))
     }
 
     /// How the next generation of group `id` replaces what its outputs show.
@@ -2071,7 +2063,7 @@ impl Server {
             if member_recovery_needed(member) {
                 let address = member.expected.address.clone();
                 self.fail_shared_member_handoff(&address)?;
-                return Ok(true);
+                return Ok(!self.launches.contains(&Launch::Group(id.to_owned())));
             }
             return Ok(false);
         }
@@ -2239,9 +2231,11 @@ impl Server {
         }
         self.admit_launch(&names)?;
         let key = format!("@shared:{id}");
-        // A launch is a fresh user intent: a new restart episode, with sound.
         self.recovery.change_intent(&key)?;
-        self.group_audio.remove(id);
+        if !names.iter().any(|name| self.fails_in_a_row(name)) {
+            // Not a restart: the sound gets another chance.
+            self.group_audio.remove(id);
+        }
         for member in &specification.members {
             self.state.recovered(&member.output)?;
         }
@@ -2264,12 +2258,12 @@ impl Server {
         {
             let address = member.expected.address.clone();
             self.fail_shared_member_handoff(&address)?;
-            return Ok(true);
+            return Ok(!self.launches.contains(&Launch::Output(name.to_owned())));
         }
         self.retire_stale_output_candidate(name);
         if self.superseded_candidate_doubted(name) {
             self.fail_waiting(name, crate::manager::OutputRecoveryRequired::MESSAGE);
-            return Ok(true);
+            return Ok(!self.launches.contains(&Launch::Output(name.to_owned())));
         }
         if self.superseded_candidate_holds_output(name) {
             // Drop a launch that needs no new process. The live transaction
@@ -2313,6 +2307,7 @@ impl Server {
             }
             if !self.commit_shown_transaction(name) {
                 self.fail_recovery_blocked_launch(&Launch::Output(name.to_owned()));
+                return Ok(!self.launches.contains(&Launch::Output(name.to_owned())));
             }
             return Ok(true);
         }
@@ -3104,6 +3099,12 @@ impl Server {
             touched,
             again,
             start: true,
+            asked: match activation {
+                Some(Activation::Start) => Asked::Start,
+                Some(Activation::Recover) => Asked::Choice,
+                _ if command.chooses() => Asked::Choice,
+                _ => Asked::Edit,
+            },
         };
         if activation == Some(Activation::Recover) {
             // Recovery changed the output state after planning.
@@ -3173,6 +3174,13 @@ impl Server {
                 .map_err(|error| refusal(ErrorCode::NotSupported, format!("{error:#}")))?;
         }
         let current = self.desired_edit();
+        if activation == Activation::Apply
+            && settings_outputs.is_empty()
+            && !self.changes_wallpaper_sound()
+        {
+            let applied = touched.iter().filter_map(|name| next.assignments.get(name));
+            self.check_apply_starts_something(applied, again)?;
+        }
         for group in &groups {
             // `recover` of a group that is still retiring after a failure is
             // accepted: `reconcile` owes its launch (`Launch::Group`), which
@@ -3191,11 +3199,7 @@ impl Server {
             // around it (decision `shared/plan-around-blocked-outputs`).
             for member in group.members.iter().filter(|name| touched.contains(*name)) {
                 ensure!(
-                    activation == Activation::Recover
-                        || current.renews(next, member)
-                        || again.contains(member)
-                        || settings_outputs.contains(member)
-                        || !self.output_requires_recovery(member),
+                    activation != Activation::Start || !self.output_requires_recovery(member),
                     control::Refusal::new(
                         ErrorCode::RecoveryRequired,
                         format!("group member {member} requires recovery: run recover")
@@ -3302,7 +3306,8 @@ impl Server {
                 pointer_outputs.extend(topology_outputs.iter().cloned());
             }
         }
-        let mut touched = intent.touched.clone();
+        let named = &intent.touched;
+        let mut touched = named.clone();
         touched.extend(topology_outputs.iter().chain(&pointer_outputs).cloned());
         if intent.start {
             let relaunches = self.relaunch_outputs(&previous, next, plan_outputs, &touched);
@@ -3312,6 +3317,7 @@ impl Server {
             touched,
             again: intent.again.clone(),
             start: intent.start,
+            asked: intent.asked,
         };
         if let Err(error) = self.set_desired(next) {
             (self.shared_desired, self.desired, self.enabled) = before;
@@ -3362,6 +3368,7 @@ impl Server {
             // Each touched output owes the new revision after its older
             // change ends (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&intent.touched);
+            self.follow_command(named, &intent.touched, &before.1, intent.asked);
             // A new intent replaces the one whose failure required
             // recovery, as `recover` does (`check_transition` let it in).
             // A requirement next to a pending transaction (the cleanup that
@@ -3508,11 +3515,12 @@ impl Server {
             }
             for name in &stopped {
                 self.enabled.remove(*name);
+                self.end_pause(name);
             }
             let key = format!("@shared:{id}");
             if names.iter().all(|name| !self.enabled.contains(name)) {
-                // Stop cancels the bounded restart (decision `groups/user-stop-cancels-recovery`) and an owed launch.
-                self.recovery.cancel_restart(&key);
+                // Stop cancels an owed launch as it does the restart (decision
+                // `groups/user-stop-cancels-recovery`).
                 self.launches.remove(&Launch::Group(id.clone()));
             }
             self.stop_group_candidate_members(&id, touched, nonce, &mut failures);

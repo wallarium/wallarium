@@ -22,24 +22,18 @@ impl Server {
             MemberStage::Failed => "failed",
         })
     }
-    /// Typed stage of a running group member, for control protocol status. A
-    /// member of a retired group whose restart gave up needs `recover`.
+    /// Typed stage of a running group member, for control protocol status.
     pub(crate) fn group_output_wire_stage(
         &self,
         name: &str,
     ) -> Option<wlr_control::protocol::Stage> {
-        self.group_member_on(name)
-            .map(|member| {
-                if member.detach_overdue() {
-                    wlr_control::protocol::Stage::Failed
-                } else {
-                    member_wire_stage(member.stage, member.expected.current.is_some())
-                }
-            })
-            .or_else(|| {
-                self.group_member_fault(name)
-                    .map(|_| wlr_control::protocol::Stage::RecoveryRequired)
-            })
+        self.group_member_on(name).map(|member| {
+            if member.detach_overdue() {
+                wlr_control::protocol::Stage::Failed
+            } else {
+                member_wire_stage(member.stage, member.expected.current.is_some())
+            }
+        })
     }
     /// The outputs of the running process of group `id`, if it runs.
     pub(crate) fn running_group_outputs(&self, id: &str) -> Option<Vec<String>> {
