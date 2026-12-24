@@ -43,7 +43,7 @@ sound and reaction to music, the mouse, the author's options, presets and script
 - changed copies of a few built-in effects: tint, pulse, god rays, water ripple;
 - text in scripts other than Latin, Cyrillic, Arabic and Chinese, Japanese or Korean, or with letter spacing;
 - animated PNG and WebP pictures; camera zoom that is animated or below 1; scripts of the old style;
-- more decoded pictures than the memory limit allows (`BudgetExceeded`).
+- pictures that take more memory than the limit allows (`BudgetExceeded`).
 
 **What is left out, and the scene plays without it**
 

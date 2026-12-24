@@ -89,7 +89,7 @@ wallarium-session start
 ```
 
 It is the same on every desktop. The tray icon is a second command, `wallarium-tray --wait-for-host 30`: it waits up to 30 seconds for your panel.
-Leave it out if you do not want the icon.
+Leave it out if you do not want the icon. Both work from the next login on; for now, just open Wallarium.
 
 After an installation into the home directory the commands are in `~/.local/bin`. If your system does not find them, write the full
 path in the examples below, such as `/home/you/.local/bin/wallarium-session`, and run `PATH=~/.local/bin:$PATH` in the terminal first.
@@ -163,7 +163,8 @@ wallarium-tray --wait-for-host 30 &
 
 ### KDE Plasma
 
-Run this once in a terminal. It adds Wallarium and its tray icon to the autostart:
+Run this once in a terminal. The first `printf` adds Wallarium to the autostart, the second its tray icon. `command -v wallarium-session` has to print a path
+before you do.
 
 ```sh
 mkdir -p ~/.config/autostart
@@ -188,11 +189,12 @@ KDE Plasma** in Wallarium and press **Show desktop icons above the wallpaper**.
 
 ### GNOME
 
-GNOME 49, 50 or 51 on Wayland. GNOME lets no program draw behind the windows, so Wallarium comes with a small extension for it.
+GNOME 49, 50 or 51 on Wayland. GNOME lets no program draw behind the windows, so Wallarium comes with a small extension for it. If you have switched it on already, go to step 3.
 
 1. Log out and in once: GNOME finds new extensions only at login. Do the same after an update that changes the extension.
 2. Switch it on with `gnome-extensions enable wallarium@wallarium.github.io`, or in the Extensions app if you have it.
-3. Run this once in a terminal. It adds Wallarium and its tray icon to the autostart:
+3. Run this once in a terminal. The first `printf` adds Wallarium to the autostart, the second its tray icon. `command -v wallarium-session` has to print a
+   path before you do.
 
    ```sh
    mkdir -p ~/.config/autostart
@@ -293,7 +295,7 @@ the update.
 1. Run [the command](#one-command) once. It replaces the archive or the packages of 0.1.0; a package you
    [built from a recipe](install-manual.md#arch-linux-building-from-a-recipe) may have to go first. From then on your system knows about new versions.
 2. Log out and in. On GNOME this also loads the new extension.
-3. Choose your wallpapers and settings again, this one time. They now live in [one file](configuration.md#the-settings-file) that updates keep.
+3. Choose your wallpapers and settings again, this one time. Some that 0.1.0 refused, such as DOOM Visualizer, play now. They now live in [one file](configuration.md#the-settings-file) that updates keep.
 4. If you already start Wallarium at login, change nothing: the old path and the old `wallarium-session session` still work. If you do not,
    [add it now](#start-with-your-session): Wallarium ends when you log out.
 
@@ -338,12 +340,13 @@ sudo dnf install wallarium wallarium-web
 dnf shows the key before it accepts it: compare the fingerprint with the one in the
 [README](../../README.md#quick-start).
 
-**Arch, CachyOS and others with pacman 6.1 or newer:** install the package, add the line
-`Include = /etc/pacman.d/wallarium.conf` at the end of `/etc/pacman.conf`, then install Wallarium:
+**Arch, CachyOS and others with pacman 6.1 or newer:** the third command adds the line
+`Include = /etc/pacman.d/wallarium.conf` to `/etc/pacman.conf`:
 
 ```sh
 curl -fLO https://wallarium.github.io/wallarium/wallarium-repository.pkg.tar.zst
 sudo pacman -U ./wallarium-repository.pkg.tar.zst
+sudo /usr/share/libalpm/scripts/wallarium-repository add
 sudo pacman -Syu wallarium wallarium-web
 ```
 

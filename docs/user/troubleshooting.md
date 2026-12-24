@@ -151,6 +151,8 @@ Change the rule for windows on the **Monitors** page, and the rules for idle tim
 - **Black for a few seconds:** the page is loading. The first start takes longest.
 - **Few frames:** pages with heavy 3D graphics are slow. A page that moves only now and then also shows few frames, and that is as it should be.
 - **Weather, news or online pictures are missing:** wallpapers have no access to the internet.
+- **Its clock is wrong:** a page takes the time zone of your system, or UTC if that cannot be found out. Set
+  [`timezone`](configuration.md#all-keys) for this wallpaper.
 - **It forgets its score or settings of its own:** a page keeps nothing after a change of wallpaper or a new login.
 - **It ignores the right button or the wheel:** pages get only movement and the left button.
 - **“The video or sound of this wallpaper is not supported”:** the browser has no H.264 and AAC, which most MP4 files use.
@@ -302,7 +304,7 @@ To see the messages from before a restart, write `-b -1` instead of `-b`. Read t
 
 ## Reporting a problem
 
-[Open an issue](https://github.com/wallarium/wallarium/issues/new/choose) and add:
+[Open an issue](https://github.com/wallarium/wallarium/issues/new/choose), in English or Russian, and add:
 
 - your distribution, desktop and graphics card, and the version of Wallarium (**Settings → About**);
 - the lines of the [log](#the-log) from the time of the problem.

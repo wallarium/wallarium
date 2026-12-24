@@ -144,5 +144,5 @@ sh; in fish and zsh, write out the two options of `WORKERS`. Only scenes take th
 | `--web-helper $BIN/wlr-cef-helper --web-runtime /path/to/cef158` | needed for web wallpapers; their preview lasts at most 20 seconds |
 | `--video-hwdec $BIN/wlr-video-hwdec` | for videos: decode on the graphics card in `preview` and `background` |
 
-`wallarium background "$P" --monitor eDP-1 --forever`, with the same options, draws on one monitor without the service until you stop it. It is
+`wallarium background "$P" --assets "$A" $WORKERS --monitor eDP-1 --forever` draws a scene on one monitor without the service until you stop it. It is
 meant for tests.

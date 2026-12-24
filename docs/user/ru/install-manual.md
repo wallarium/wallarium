@@ -81,7 +81,7 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 ```
 
 Чтобы обновить, остановите службу (`systemctl --user stop wallarium.service`), пересоберите пакет по новому рецепту и снова запустите её
-(`wallarium-session start`).
+(`wallarium-session start`). Если остался `wallarium-cef135-bin`, соберите `wallarium-cef158-bin` и удалите старый: `sudo pacman -R wallarium-cef135-bin`.
 
 Если позже подключить репозиторий пакетов, его пакет заменит `wallarium-bin`. А `wallarium-git` сначала удалите сами: `sudo pacman -R wallarium-git`.
 

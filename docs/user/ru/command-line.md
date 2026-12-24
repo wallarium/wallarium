@@ -145,5 +145,5 @@ sh; в fish и zsh пишите оба параметра из `WORKERS` цел�
 | `--web-helper $BIN/wlr-cef-helper --web-runtime /путь/к/cef158` | нужны веб-обоям; их предпросмотр длится не больше 20 секунд |
 | `--video-hwdec $BIN/wlr-video-hwdec` | для видео: декодировать на видеокарте в `preview` и `background` |
 
-`wallarium background "$P" --monitor eDP-1 --forever` с теми же параметрами рисует на одном мониторе без службы, пока вы его не остановите. Это
+`wallarium background "$P" --assets "$A" $WORKERS --monitor eDP-1 --forever` рисует сцену на одном мониторе без службы, пока вы его не остановите. Это
 для проверки.

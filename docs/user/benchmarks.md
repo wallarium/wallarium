@@ -529,12 +529,11 @@ Measured with build c85e06e. The window has been reworked since (catalog and wal
   20.7 ms, so do not compare the players by these two. The virtual outputs had no such control.
 - **Versions:** Wallarium c5393f25, a build on the way from 0.1.0 to the next version, with CEF 158.0.7; Waywallen 0.7.2 with open-wallpaper-engine 0.4.3, official release files;
   linux-wallpaperengine a0ddce5, a Release build as its README advises, packaged for Arch.
-- **Settings:** 60 fps limit (the default is 30 in all three), sound and audio analysis off (on in the stress test), transitions off in Waywallen, an empty
+- **Settings:** 60 fps limit (the default is 30 in all three), sound off, audio analysis off except in the stress test, transitions off in Waywallen, an empty
   profile for each player. linux-wallpaperengine runs both monitors from one process.
-- **Order:** idle, A, B, C, idle, C, B, A, idle; 10-second windows. Web pages on the real monitor: eight alternating pairs of
-  Wallarium and Waywallen, two runs of linux-wallpaperengine. Hexagon New draws at random, so after the first two runs it also got eight
-  pairs on two monitors, alone and with Abstract Landscape. In the second series Wallarium had eight runs of black_clock on the real
-  monitor and two of everything else. A run starts only on a quiet computer; a run disturbed by other
+- **Order:** idle, A, B, C, idle, C, B, A, idle; 10-second windows. Web pages had more runs in Waywallen: eight on the real monitor and, for Hexagon New, which draws at random, also eight on two
+  monitors, alone and with Abstract Landscape. In the second series Wallarium had eight runs of black_clock on the real monitor and two of everything else. Each table
+  names its runs. A run starts only on a quiet computer; a run disturbed by other
   programs is repeated.
 - **Start:** from launching the player with a saved wallpaper to a frame with real content, seen from the compositor; first with empty
   caches, then again. Files were already in the disk cache. On two monitors it is the later one. The window begins 8 s after it.

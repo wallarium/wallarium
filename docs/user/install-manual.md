@@ -79,7 +79,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 ```
 
 To update, stop the service (`systemctl --user stop wallarium.service`), rebuild the package from the new recipe and start the
-service again (`wallarium-session start`).
+service again (`wallarium-session start`). If you still have `wallarium-cef135-bin`, build `wallarium-cef158-bin` and remove the old one:
+`sudo pacman -R wallarium-cef135-bin`.
 
 If you add the package repository later, its package replaces `wallarium-bin`. Remove `wallarium-git` yourself first: `sudo pacman -R wallarium-git`.
 

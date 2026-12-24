@@ -109,6 +109,6 @@ DankMaterialShell. GNOME needs the extension “AppIndicator and KStatusNotifier
 
 **In DankMaterialShell,** the [Wallarium plugin](https://github.com/wallarium/wallarium-dms) adds a **Live wallpapers** tab to the dash. If you choose the theme
 **Wallarium** in the DMS settings, the shell and your programs take their colours from the wallpaper on screen. You need DMS 2.1 or newer, and `matugen`
-for the colours.
+for the colours. The theme appears after the first live wallpaper, under **Theme & colors → Browse**.
 
 **On any other desktop,** [a short script](command-line.md#follow-the-wallpaper) does the same with `matugen` or pywal.

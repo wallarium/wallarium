@@ -17,7 +17,7 @@
 
 ## Design documents
 
-These are in Russian. They say how Wallarium is meant to behave; how it works today, the code shows.
+These are in Russian and describe how Wallarium is meant to behave. For how it works today, see the code.
 
 | | |
 |---|---|
