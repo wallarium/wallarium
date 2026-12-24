@@ -309,6 +309,8 @@ mod unix {
     ///
     /// The window cannot be told, or is still there after some seconds.
     pub fn close(dir: &Path, process: Option<i32>) -> io::Result<Closed> {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset};
+
         let Some((mut window, shown)) = connect(dir)? else {
             return Ok(Closed::Gone);
         };
@@ -316,7 +318,11 @@ mod unix {
             return Ok(Closed::Another);
         }
         window.set_write_timeout(Some(Duration::from_secs(2)))?;
-        window.write_all(format!("{QUIT}\n").as_bytes())?;
+        match window.write_all(format!("{QUIT}\n").as_bytes()) {
+            // It has closed the connection, perhaps because it is ending: see below.
+            Err(error) if matches!(error.kind(), BrokenPipe | ConnectionReset) => {}
+            told => told?,
+        }
         window.set_read_timeout(Some(CLOSE_WAIT))?;
         let ended = window.read(&mut [0]);
         // The end of the connection alone proves nothing: a window that does not
