@@ -66,7 +66,7 @@ in the graphics driver. Only restarting the computer ends that.
 
 Close other wallpaper programs: `swaybg`, `hyprpaper`, `swww`, Waywallen, linux-wallpaperengine. They draw in the same place.
 
-**In DankMaterialShell,** turn off its own wallpaper: the switch is **Use external manager** in the DMS settings, and the Wallarium plugin offers it too.
+**In Dux Modular Shell (DMS),** turn off its own wallpaper: the switch is **Use external manager** in the DMS settings, and the Wallarium plugin offers it too.
 
 **On KDE Plasma** a black desktop means that it is set to the wallpaper type **Wallarium** while Wallarium is not running. Open Wallarium.
 

@@ -175,7 +175,7 @@ Waywallen can also take wallpapers from sources other than Steam. linux-wallpape
 <sub>One 2560×1440 monitor, niri, RTX 4070 SUPER, 60 FPS limit, repeat start with a warm cache; versions as in the DOOM table. DOOM: all measurements on 24 December 2026.
 The five wallpapers: Wallarium on 24 December, the others on the 23rd, on the same computer. [All results and the method](docs/user/benchmarks.md)</sub>
 
-## The colours of your wallpaper, in DankMaterialShell
+## The colours of your wallpaper, in Dux Modular Shell (DMS)
 
 The [DMS plugin](https://github.com/wallarium/wallarium-dms) recolours the shell and your applications to match the current wallpaper. It also adds a
 **Live wallpapers** tab to the dash and an icon for the bar, so you can change the wallpaper without opening Wallarium.
@@ -184,7 +184,7 @@ The [DMS plugin](https://github.com/wallarium/wallarium-dms) recolours the shell
 |---|---|
 | ![The Live wallpapers tab with a blue wallpaper and a blue shell](docs/images/dms-blue.webp) | ![The same tab with an orange wallpaper and an orange shell](docs/images/dms-orange.webp) |
 
-You need DankMaterialShell 2.1 or newer. For the colours to work, install `matugen`; the **Wallarium** theme appears in the DMS settings after the first live wallpaper, and you select it there.
+You need DMS 2.1 or newer; before version 2 it was called DankMaterialShell. For the colours to work, install `matugen`; the **Wallarium** theme appears in the DMS settings after the first live wallpaper, and you select it there.
 On other desktops, [a short script](docs/user/command-line.md#follow-the-wallpaper) does the same.
 
 ## Requirements

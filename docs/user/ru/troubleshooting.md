@@ -66,7 +66,7 @@ wallarium-session start
 
 Закройте другие программы для обоев: `swaybg`, `hyprpaper`, `swww`, Waywallen, linux-wallpaperengine. Они используют тот же слой рабочего стола.
 
-**В DankMaterialShell** отключите его собственные обои: это переключатель **Use external manager** в настройках DMS, его предлагает и плагин Wallarium.
+**В Dux Modular Shell (DMS)** отключите его собственные обои: это переключатель **Use external manager** в настройках DMS, его предлагает и плагин Wallarium.
 
 **В KDE Plasma** рабочий стол остаётся чёрным, если для него выбран тип обоев **Wallarium**, а служба не запущена. Откройте Wallarium.
 

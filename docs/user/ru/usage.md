@@ -101,12 +101,12 @@
 При ошибке в меню появляется строка с её описанием.
 
 Значок запускается отдельной программой `wallarium-tray`. Чтобы он появлялся при входе, добавьте её в [автозапуск](install.md#запуск-вместе-с-сеансом).
-Нужна панель с поддержкой трея: Waybar с модулем `tray`, KDE Plasma, DankMaterialShell. Для GNOME нужно
+Нужна панель с поддержкой трея: Waybar с модулем `tray`, KDE Plasma, Dux Modular Shell. Для GNOME нужно
 расширение «AppIndicator and KStatusNotifierItem Support».
 
 ## Цвета обоев
 
-**В DankMaterialShell** [плагин Wallarium](https://github.com/wallarium/wallarium-dms) добавляет в панель вкладку **Live wallpapers**. Если выбрать
+**В Dux Modular Shell (DMS, раньше DankMaterialShell)** [плагин Wallarium](https://github.com/wallarium/wallarium-dms) добавляет в панель вкладку **Live wallpapers**. Если выбрать
 в настройках DMS тему **Wallarium**, цвета оболочки и программ подбираются по текущим обоям. Нужны DMS 2.1 или новее, а для подбора цветов — `matugen`. Тема
 появляется после установки первых обоев, в **Theme & colors → Browse**.
 

@@ -103,11 +103,11 @@ If something is wrong, the menu says that too.
 
 The icon is a program of its own, `wallarium-tray`. To have it at every login, or not to have it, add it to the
 [autostart](install.md#start-with-your-session) or leave it out. It needs a panel that shows tray icons, such as Waybar with the module `tray`, KDE Plasma or
-DankMaterialShell. GNOME needs the extension “AppIndicator and KStatusNotifierItem Support”.
+Dux Modular Shell. GNOME needs the extension “AppIndicator and KStatusNotifierItem Support”.
 
 ## Colours of the wallpaper
 
-**In DankMaterialShell,** the [Wallarium plugin](https://github.com/wallarium/wallarium-dms) adds a **Live wallpapers** tab to the dash. If you choose the theme
+**In Dux Modular Shell (DMS, formerly DankMaterialShell),** the [Wallarium plugin](https://github.com/wallarium/wallarium-dms) adds a **Live wallpapers** tab to the dash. If you choose the theme
 **Wallarium** in the DMS settings, the shell and your programs take their colours from the wallpaper on screen. You need DMS 2.1 or newer, and `matugen`
 for the colours. The theme appears after the first live wallpaper, under **Theme & colors → Browse**.
 

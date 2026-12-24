@@ -109,7 +109,7 @@ wallarium manager watch --pictures |
 пропускает. События описаны на странице [управляющего сокета](control-socket.md#подписка-на-события). Программы могут подключаться к сокету
 напрямую.
 
-Для DankMaterialShell есть готовый [плагин](https://github.com/wallarium/wallarium-dms).
+Для Dux Modular Shell (DMS) есть готовый [плагин](https://github.com/wallarium/wallarium-dms).
 
 ## Проверить отдельные обои
 

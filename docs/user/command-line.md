@@ -108,7 +108,7 @@ wallarium manager watch --pictures |
 It waits for Wallarium if that is not running and reconnects after a restart. The same picture then comes again, and the script skips it.
 The events are described on the page of the [control socket](control-socket.md#following-the-service), which programs can also use directly.
 
-On DankMaterialShell the [plugin](https://github.com/wallarium/wallarium-dms) does all this for you.
+On Dux Modular Shell (DMS) the [plugin](https://github.com/wallarium/wallarium-dms) does all this for you.
 
 ## Look at one wallpaper
 
