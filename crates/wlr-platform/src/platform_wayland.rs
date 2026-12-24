@@ -1521,7 +1521,13 @@ impl State {
         self.refresh_input_geometry();
     }
     fn refresh_input_geometry(&mut self) {
-        if !self.configured || self.closed || self.output_removed || self.input_error.is_some() {
+        // A withdrawn visual takes no input and shows nothing: its size concerns nobody.
+        if self.visual.fenced()
+            || !self.configured
+            || self.closed
+            || self.output_removed
+            || self.input_error.is_some()
+        {
             return;
         }
         let geometry = physical_size(self.logical, self.scale120).and_then(|physical| {
@@ -1540,11 +1546,9 @@ impl State {
             self.visual
                 .geometry(size)
                 .map_err(|error| wayland("visual geometry", error))?;
-            if !self.visual.fenced() {
-                self.input
-                    .set_geometry(size)
-                    .map_err(|error| wayland("surface input", error))?;
-            }
+            self.input
+                .set_geometry(size)
+                .map_err(|error| wayland("surface input", error))?;
             Ok(())
         });
         if let Err(error) = geometry {
@@ -2266,6 +2270,9 @@ delegate_noop!(State: ignore WpViewport);
 #[cfg(test)]
 #[path = "visual_platform_tests.rs"]
 mod visual_platform_tests;
+#[cfg(test)]
+#[path = "withdrawal_compositor_tests.rs"]
+mod withdrawal_compositor_tests;
 
 #[cfg(test)]
 mod connect_error_tests {

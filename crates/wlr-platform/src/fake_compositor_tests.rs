@@ -134,7 +134,12 @@ impl Display {
     }
 
     pub(crate) fn session_of(&self, protocol: Protocol) -> DisplaySession {
-        DisplaySession::connect(self.directory.join("wayland-0"), protocol).expect("the display")
+        DisplaySession::connect(self.path(), protocol).expect("the display")
+    }
+
+    /// Where the display listens.
+    pub(crate) fn path(&self) -> PathBuf {
+        self.directory.join("wayland-0")
     }
 
     /// The compositor accepts the next client.
