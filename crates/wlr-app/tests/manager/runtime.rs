@@ -57,6 +57,8 @@ pub(super) fn run_until_the_loop_ends(server: &mut Server) {
     assert_eq!(passes.into_inner(), 1);
 }
 
+pub(super) use settings::tests::fixture as changes;
+
 /// Runs a mutating request on a negotiated connection and accepts its offer.
 pub(super) fn run_accepted(server: &mut Server, request: Request) -> Result<ServerFrame> {
     let reply = reply_before_poll(server, request);
@@ -87,7 +89,13 @@ pub(super) fn reply_before_poll(server: &mut Server, request: Request) -> Result
     let result = dispatch_request(server, &controller, request);
     drop(controller);
     let frame = client.join().unwrap();
-    result.map(|()| frame.expect("a final reply"))
+    result?;
+    match frame.expect("a final reply") {
+        ServerFrame::Error { error, .. } => {
+            Err(control::Refusal::new(error.code, error.message).into())
+        }
+        frame => Ok(frame),
+    }
 }
 
 /// Dispatches the already-negotiated request while a peer controls acceptance.
@@ -96,27 +104,43 @@ pub(super) fn dispatch_request(
     controller: &UnixStream,
     request: Request,
 ) -> Result<()> {
+    if let Request::Change(change) = &request {
+        return changes::run_change(server, controller, 7, change);
+    }
+    if let Request::PreviewProperties { outputs, values } = request {
+        dispatch_preview(server, controller, outputs, values);
+        return Ok(());
+    }
     let mut conn = super::control::ControlConn::for_request(controller, 7, &request);
     server.handle_request(&mut conn, request, &wlr_platform::StopToken::default())
 }
 
-pub(super) fn outputs(output: Option<&str>) -> Option<OutputSet> {
-    output.map(|name| OutputSet::one(name).unwrap())
+/// The intake merges previews, and the loop takes them from there.
+fn dispatch_preview(
+    server: &mut Server,
+    controller: &UnixStream,
+    outputs: OutputSet,
+    values: BTreeMap<String, wlr_control::protocol::PropertyValue>,
+) {
+    let previews = std::sync::Arc::new(control::property_control::Previews::default());
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let queue = ControlSender {
+        sender,
+        waker: server.waker.clone(),
+    };
+    previews.coalesce(controller.try_clone().unwrap(), 7, outputs, values, &queue);
+    let queued = receiver.try_recv().expect("one preview");
+    let dispatch = control::Dispatch {
+        stream: queued.stream,
+        incoming: queued.incoming,
+        since: queued.since,
+        dequeued: Instant::now(),
+    };
+    server.dispatch(dispatch, &wlr_platform::StopToken::default());
 }
 
-pub(super) fn apply_request(
-    assignments: &[Assignment],
-    output: Option<&str>,
-    manager: Option<wlr_control::protocol::ManagerSettings>,
-) -> Request {
-    Request::Apply {
-        config: wlr_control::protocol::DesiredConfig {
-            assignments: assignments.iter().map(Assignment::to_wire).collect(),
-            wallpapers: Default::default(),
-            manager,
-        },
-        outputs: outputs(output),
-    }
+pub(super) fn outputs(output: Option<&str>) -> Option<OutputSet> {
+    output.map(|name| OutputSet::one(name).unwrap())
 }
 
 #[path = "children.rs"]
@@ -288,7 +312,9 @@ impl Fixture {
     }
     /// A Web project assigned to `output`.
     pub(super) fn web_assignment(&self, output: &str) -> Assignment {
-        let assignment = self.assignment(output);
+        let mut assignment = self.assignment(output);
+        // As the settings resolve a page.
+        assignment.web = Some(Default::default());
         fs::write(
             assignment.project.join("project.json"),
             br#"{"type":"web","file":"index.html"}"#,
@@ -339,6 +365,8 @@ impl Fixture {
     }
 
     pub(super) fn install(&mut self, assignments: Vec<Assignment>) {
+        // The settings file of before says nothing about these.
+        self.server.settings = None;
         self.server.state = Manager::restore(Config {
             assignments: assignments.clone(),
         });
@@ -1416,9 +1444,7 @@ fn failed_sigkill_then_clean_exit_fails_removal_once() {
         Request::Stop {
             outputs: outputs(Some(OUTPUT)),
         },
-        Request::RemoveAssignment {
-            outputs: OutputSet::one(OUTPUT).unwrap(),
-        },
+        changes::show_nothing(&[OUTPUT]),
     ] {
         let mut fixture = Fixture::new();
         fixture.install(vec![fixture.scene_assignment(OUTPUT)]);
@@ -1435,7 +1461,7 @@ fn failed_sigkill_then_clean_exit_fails_removal_once() {
 
         let reply = run_accepted(server, request).unwrap();
         let ServerFrame::Result {
-            reply: Reply::Accepted { revision, .. },
+            reply: Reply::Accepted { revision, .. } | Reply::Changed { revision, .. },
             ..
         } = reply
         else {
@@ -1633,13 +1659,9 @@ fn unscoped_closed_candidate_stop_escalates_and_releases_candidate_slot() {
     let ticket = server.candidates["A"].ticket;
     let superseded_revision = server.revision;
     server.owe_transactions(&["A".to_owned()].into());
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&replacement), Some("A"), None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&replacement))).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -1752,6 +1774,8 @@ fn superseded_oom_candidate_fails_successor_when_sigkill_keeps_failing() {
         );
         (fixture, release)
     };
+    // As the settings resolve a page.
+    fixture.server.desired.get_mut(OUTPUT).unwrap().web = Some(Default::default());
     let project = &fixture.server.desired[OUTPUT].project;
     fs::write(
         project.join("project.json"),
@@ -1766,13 +1790,9 @@ fn superseded_oom_candidate_fails_successor_when_sigkill_keeps_failing() {
     seam::record_separate_starts();
     let server = &mut fixture.server;
     let ticket = server.candidates[OUTPUT].ticket;
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&replacement))).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -1864,6 +1884,8 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
         Stdio::from(OwnedFd::from(exit_gate)),
         stream,
     );
+    // As the settings resolve a page.
+    fixture.server.desired.get_mut(OUTPUT).unwrap().web = Some(Default::default());
     let project = &fixture.server.desired[OUTPUT].project;
     fs::write(
         project.join("project.json"),
@@ -1879,13 +1901,9 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
     let ticket = server.candidates[OUTPUT].ticket;
     let old_revision = server.revision;
     server.owe_transactions(&[OUTPUT.to_owned()].into());
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&replacement))).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -2050,13 +2068,9 @@ fn owed_launch_fails_when_old_single_enters_quarantine() {
     server.recovery.test_hold_unfenced_generation("A", ticket);
     server.active.insert("A".into(), old);
 
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&replacement), Some("A"), None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&replacement))).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -2143,13 +2157,10 @@ fn owed_launch_fails_behind_old_active_when_candidate_is_quarantined() {
     server.state.outputs.get_mut(OUTPUT).unwrap().running = true;
 
     let apply = |server: &mut Server, assignment: &Assignment| {
-        let reply = run_accepted(
-            server,
-            apply_request(std::slice::from_ref(assignment), Some(OUTPUT), None),
-        )
-        .unwrap();
+        let reply =
+            run_accepted(server, changes::choose(std::slice::from_ref(assignment))).unwrap();
         let ServerFrame::Result {
-            reply: Reply::Accepted { revision, .. },
+            reply: Reply::Changed { revision, .. },
             ..
         } = reply
         else {
@@ -2605,13 +2616,9 @@ fn owed_launch_does_not_start_during_terminate() {
     server.engine = super::control_tests::recording_engine(&fixture.root);
     server.recovery.test_hold_unfenced_generation("A", ticket);
     server.quarantine.push(previous);
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&next), Some("A"), None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&next))).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -3362,12 +3369,7 @@ fn late_removal_failure_uses_removal_revision() {
             },
             false,
         ),
-        (
-            Request::RemoveAssignment {
-                outputs: selected.clone(),
-            },
-            false,
-        ),
+        (changes::show_nothing(&["A", "B"]), false),
         (Request::ForgetOutput { outputs: selected }, true),
     ] {
         for clean in [true, false] {
@@ -3376,7 +3378,7 @@ fn late_removal_failure_uses_removal_revision() {
             fixture.install(assignments.to_vec());
             let workers = assignments.map(|assignment| {
                 let name = assignment.output.clone();
-                let candidate = name == "A" && matches!(&request, Request::RemoveAssignment { .. });
+                let candidate = name == "A" && matches!(&request, Request::Change(_));
                 let (stream, peer) = UnixStream::pair().unwrap();
                 let (release, gate) = UnixStream::pair().unwrap();
                 let mut worker = fixture.owned_child_worker(
@@ -3404,7 +3406,7 @@ fn late_removal_failure_uses_removal_revision() {
             let server = &mut fixture.server;
             let reply = run_accepted(server, request.clone()).unwrap();
             let ServerFrame::Result {
-                reply: Reply::Accepted { revision, .. },
+                reply: Reply::Accepted { revision, .. } | Reply::Changed { revision, .. },
                 ..
             } = reply
             else {
@@ -4551,31 +4553,6 @@ fn accept_independent_quiesce(server: &mut Server) {
 }
 
 #[test]
-fn accepted_quiesce_does_not_retry_pending_intent_write() {
-    let mut fixture = Fixture::new();
-    let assignment = fixture.assignment("A");
-    let server = &mut fixture.server;
-    server.desired.insert(assignment.output.clone(), assignment);
-    server.intent = Some(intent::IntentStore::open(&fixture.root.join("intent")).unwrap());
-    // Model an intent update that reached the runtime Store but not intent.json.
-    server.persist(None, false).unwrap();
-    server.intent_restored = true;
-    accept_independent_quiesce(server);
-
-    // Shared retirement can call the generic persist path to record a failure.
-    let revision = server.revision;
-    server.persist(None, true).unwrap();
-
-    assert_eq!(server.revision, revision + 1);
-    let intent = server.intent.as_ref().unwrap();
-    assert_eq!(
-        intent::tests::settle(intent, Instant::now() + Duration::from_secs(10)),
-        intent::Flush::Settled
-    );
-    assert!(!fixture.root.join("intent").join("intent.json").exists());
-}
-
-#[test]
 fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
     use wlr_control::protocol::ProblemCode;
 
@@ -5274,13 +5251,9 @@ fn assert_sigterm_delivers_pending_failure_before_eof(expired_grace: bool) {
     group_runtime::transitions::seam::hand_in_output_candidate(worker);
     let server = &mut fixture.server;
     let (mut publisher, accept_stop, subscriber) = shutdown_subscription(server);
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&assignment), None, None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&assignment))).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -6374,12 +6347,10 @@ mod audio_withdrawal {
 
         let reply = run_accepted(
             server,
-            Request::SetSettings {
-                manager: ManagerSettings {
-                    pointer: Some(false),
-                    ..ManagerSettings::default()
-                },
-            },
+            changes::service(&ManagerSettings {
+                pointer: Some(false),
+                ..ManagerSettings::default()
+            }),
         )
         .unwrap();
         let revision = match reply {
@@ -6388,7 +6359,7 @@ mod audio_withdrawal {
                 ..
             } => status.revision,
             ServerFrame::Result {
-                reply: Reply::Accepted { revision, .. },
+                reply: Reply::Changed { revision, .. },
                 ..
             } => revision,
             reply => panic!("expected accepted settings, got {reply:?}"),
@@ -6542,17 +6513,15 @@ mod audio_withdrawal {
 
         let reply = run_accepted(
             server,
-            Request::SetSettings {
-                manager: ManagerSettings {
-                    pointer: Some(false),
-                    ..ManagerSettings::default()
-                },
-            },
+            changes::service(&ManagerSettings {
+                pointer: Some(false),
+                ..ManagerSettings::default()
+            }),
         )
         .unwrap();
         let revision = match reply {
             ServerFrame::Result {
-                reply: Reply::Status(status),
+                reply: Reply::Changed { status, .. },
                 ..
             } => status.revision,
             reply => panic!("expected settings status, got {reply:?}"),
@@ -6846,10 +6815,10 @@ mod audio_withdrawal {
 
         group_runtime::transitions::seam::hand_in_output_candidate(candidate);
         server.set_test_volume(&next, 65, false);
-        let request = apply_request(std::slice::from_ref(&next), Some("A"), None);
+        let request = changes::choose(std::slice::from_ref(&next));
         let reply = run_accepted(server, request).unwrap();
         let ServerFrame::Result {
-            reply: Reply::Accepted { revision, .. },
+            reply: Reply::Changed { revision, .. },
             ..
         } = reply
         else {
@@ -6997,7 +6966,7 @@ mod audio_withdrawal {
     #[test]
     fn unmute_commits_hosted_scene_while_another_output_waits() {
         use crate::manager::Connection;
-        use wlr_control::protocol::{Applied, Event, OutputAssignments, Reply, TransactionPhase};
+        use wlr_control::protocol::{Applied, Event, Reply, TransactionPhase};
 
         let mut fixture = Fixture::new();
         let muted = fixture.assignment("A");
@@ -7049,17 +7018,9 @@ mod audio_withdrawal {
         let unmuted = muted.clone();
         server.set_test_volume(&unmuted, 40, false);
         group_runtime::transitions::seam::hand_in_output_candidate(candidate);
-        let reply = run_accepted(
-            server,
-            Request::SetAssignment {
-                assignments: OutputAssignments::new(vec![unmuted.to_wire()]).unwrap(),
-                wallpapers: Default::default(),
-                expected_assignment: None,
-            },
-        )
-        .unwrap();
+        let reply = run_accepted(server, changes::choose([&unmuted])).unwrap();
         let ServerFrame::Result {
-            reply: Reply::Accepted { revision, .. },
+            reply: Reply::Changed { revision, .. },
             ..
         } = reply
         else {
@@ -10340,13 +10301,9 @@ fn apply_while_old_single_retires_launches_after_reap() {
     assert!(server.candidates.is_empty());
     assert!(server.audio.is_empty());
 
-    let applied = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&next), Some(OUTPUT), None),
-    )
-    .unwrap();
+    let applied = run_accepted(server, changes::choose(std::slice::from_ref(&next))).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = applied
     else {

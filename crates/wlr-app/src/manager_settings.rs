@@ -1467,4 +1467,4 @@ impl Desk {
 
 #[cfg(test)]
 #[path = "../tests/manager/settings.rs"]
-mod tests;
+pub(super) mod tests;

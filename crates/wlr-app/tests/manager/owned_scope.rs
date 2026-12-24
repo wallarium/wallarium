@@ -4,7 +4,7 @@ use super::*;
 use crate::manager_runtime::tests::Fixture;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::{
-    CPU_CHILD, CPU_CHILD_MODE, accept_offer, apply_request,
+    CPU_CHILD, CPU_CHILD_MODE, accept_offer, changes,
     children::{Children, end_with_the_stand, sibling_command},
     dispatch_request, outputs, revision_wait_unobserved, run_accepted, run_until_the_loop_ends,
 };
@@ -821,14 +821,10 @@ fn an_edit_of_a_wallpaper_that_could_not_start_is_answered() {
         .unwrap();
     let edited = Assignment {
         fps: assignment.fps / 2,
-        ..assignment
+        ..assignment.clone()
     };
     server.events = Default::default();
-    run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&edited), None, None),
-    )
-    .unwrap();
+    run_accepted(server, changes::edit([(&assignment, &edited)])).unwrap();
     server.run_accepted_work();
     server.poll().unwrap();
     assert!(!server.rejections.owes("A"));
@@ -1524,13 +1520,7 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
             fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap();
             let mut replacement = assignment.clone();
             replacement.fps = 15;
-            assert!(
-                run_accepted(
-                    &mut fixture.server,
-                    apply_request(&[replacement], Some("A"), None)
-                )
-                .is_err()
-            );
+            assert!(run_accepted(&mut fixture.server, changes::choose(&[replacement])).is_err());
             fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(fs::read(&state_path).unwrap(), before_bytes);
             assert_eq!(fixture.server.revision, before_revision);
@@ -2153,24 +2143,14 @@ fn admission_refuses_a_scope_name_that_no_longer_names_the_held_group() {
     }
 }
 
-/// Accepts one `set-assignment`: the user picks `assignment` for its output.
+/// The user picks `assignment` for its output.
 #[cfg(target_os = "linux")]
 fn choose(server: &mut Server, assignment: &Assignment) {
-    run_accepted(
-        server,
-        Request::SetAssignment {
-            assignments: wlr_control::protocol::OutputAssignments::new(vec![assignment.to_wire()])
-                .unwrap(),
-            wallpapers: Default::default(),
-            expected_assignment: None,
-        },
-    )
-    .expect("the user's choice is accepted");
+    run_accepted(server, changes::choose([assignment])).expect("the user's choice is accepted");
 }
 
 /// A series of crashes stopped the wallpaper. The user picks the same one
-/// again: that is the explicit action, and it starts once more. An unchanged
-/// desired document is not a choice and still leaves it to `recover`.
+/// again: that is the explicit action, and it starts once more.
 #[cfg(target_os = "linux")]
 #[test]
 fn choosing_the_same_wallpaper_after_its_crashes_starts_it_again() {
@@ -2189,12 +2169,6 @@ fn choosing_the_same_wallpaper_after_its_crashes_starts_it_again() {
         server.launch_stop("A").as_ref().unwrap().code,
         ProblemCode::RestartExhausted
     );
-    run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&assignment), None, None),
-    )
-    .expect_err("an unchanged document still needs recover");
-
     seam::hand_in_output_candidate(again);
     choose(server, &assignment);
     server
@@ -2469,7 +2443,7 @@ fn the_answer_to_a_doubt_outlives_the_change_that_gave_it() {
                     pointer: Some(false),
                     ..Default::default()
                 };
-                run_accepted(server, Request::SetSettings { manager }).unwrap();
+                run_accepted(server, changes::service(&manager)).unwrap();
             }
             WaitEnd::RanOut => {
                 let later = Instant::now() + Duration::from_secs(60);
@@ -2825,13 +2799,7 @@ fn an_unprovable_end_without_an_assignment_asks_nobody() {
     worker.ticket = ended;
     server.recovery.test_hold_unfenced_generation("A", ended);
     server.active.insert("A".into(), worker);
-    run_accepted(
-        server,
-        Request::RemoveAssignment {
-            outputs: wlr_control::protocol::OutputSet::one("A").unwrap(),
-        },
-    )
-    .unwrap();
+    run_accepted(server, changes::show_nothing(&["A"])).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while server.active.contains_key("A") {
         assert!(Instant::now() < deadline);

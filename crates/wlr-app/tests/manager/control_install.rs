@@ -112,21 +112,17 @@ fn finish(fixture: &mut Fixture, harness: Harness) {
     }
 }
 
-/// (a) `set-assignment` from the GUI, no paths: the worker gets the
-/// installation's script and shader workers.
+/// A choice names no paths: the worker gets the installation's script and shader
+/// workers.
 #[test]
-fn set_assignment_without_paths_gives_the_scene_worker_the_installation_workers() {
+fn a_choice_gives_the_scene_worker_the_installation_workers() {
     let mut fixture = Fixture::new();
     fixture.server.engine = recording_engine(&fixture.root);
     let scene = scripted_scene(&fixture, "DP-1");
-    let request = wire(&scene);
-    let on_wire = serde_json::to_value(&request).unwrap();
-    assert!(on_wire.get("shader_worker").is_none() && on_wire.get("script_worker").is_none());
+    changes::follow(&mut fixture.server, &["DP-1"]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let Reply::Accepted { status, .. } = harness
-        .client()
-        .request(Request::set_assignment(request).unwrap())
-        .unwrap()
+    let Reply::Changed { status, .. } =
+        harness.client().request(changes::choose([&scene])).unwrap()
     else {
         panic!("accepted");
     };
@@ -147,11 +143,11 @@ fn set_assignment_without_paths_gives_the_scene_worker_the_installation_workers(
     assert!(!text.contains("wlr-script-worker"), "{text}");
 }
 
-/// `fit` from the GUI reaches the display process: a `set-assignment` with
+/// `fit` from the GUI reaches the display process: a choice with
 /// `contain` (or a `cover` position) is accepted and the worker's argv
 /// carries `--fit contain` (`--position X,Y`); the default adds neither.
 #[test]
-fn set_assignment_fit_reaches_the_worker_argv() {
+fn a_chosen_fit_reaches_the_worker_argv() {
     use wlr_control::protocol::{Fit, Position};
     let cases: [(Fit, Position, &[&str]); 3] = [
         (Fit::Contain, Position::CENTER, &["--fit", "contain"]),
@@ -165,16 +161,14 @@ fn set_assignment_fit_reaches_the_worker_argv() {
     for (fit, position, expected) in cases {
         let mut fixture = Fixture::new();
         fixture.server.engine = recording_engine(&fixture.root);
-        let scene = scripted_scene(&fixture, "DP-1");
-        let mut request = wire(&scene);
-        request.fit = fit.clone();
-        request.position = position;
+        let mut scene = scripted_scene(&fixture, "DP-1");
+        scene.fit = fit.clone();
+        scene.position = position;
+        changes::follow(&mut fixture.server, &["DP-1"]);
         let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-        let reply = harness
-            .client()
-            .request(Request::set_assignment(request).unwrap())
-            .unwrap();
-        assert!(matches!(reply, Reply::Accepted { .. }), "{fit}: {reply:?}");
+        let request = changes::choose([&scene]);
+        let reply = harness.client().request(request).unwrap();
+        assert!(matches!(reply, Reply::Changed { .. }), "{fit}: {reply:?}");
         let argv = worker_argv(&bootstrap(&fixture.root));
         let placement: Vec<&str> = argv
             .windows(2)
@@ -271,10 +265,11 @@ fn a_gnome_that_cannot_show_a_background_refuses_the_request() {
         lock_notify: false,
     }));
     fixture.server.signals = Signals::new(environment);
-    let assignment = wire(&fixture.assignment("DP-1"));
+    let assignment = fixture.assignment("DP-1");
+    changes::follow(&mut fixture.server, &["DP-1"]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let error = refused(client.request(Request::set_assignment(assignment).unwrap()));
+    let error = refused(client.request(changes::choose([&assignment])));
     assert_eq!(error.code, ErrorCode::DesktopUnsupported, "{error:?}");
     assert!(error.message.contains("GNOME 49 or newer"), "{error:?}");
     fixture.server = harness.finish();
@@ -296,9 +291,10 @@ fn unavailable_scene_is_refused_with_the_code_in_status() {
     fixture.server.engine = recording_engine(&fixture.root);
     fixture.server.installation = install::Installation::unconfigured();
     let scene = scripted_scene(&fixture, "DP-1");
+    changes::follow(&mut fixture.server, &["DP-1"]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let error = refused(client.request(Request::set_assignment(wire(&scene)).unwrap()));
+    let error = refused(client.request(changes::choose([&scene])));
     assert_eq!(error.code, ErrorCode::PreflightFailed, "{error:?}");
     assert!(error.message.contains("scene wallpapers are unavailable"));
     let Reply::Status(status) = client.request(Request::Status {}).unwrap() else {

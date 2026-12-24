@@ -2240,7 +2240,7 @@ fn sound_fault_of_a_running_independent_output_detaches_and_keeps_the_worker() {
 fn desktop_mute_send_failure_leaves_the_other_actor_and_manager_available() {
     use crate::manager_runtime::{
         desktop_policy::Mode,
-        tests::{apply_request, run_accepted},
+        tests::{changes, run_accepted},
     };
     use wlr_audio::other_audio::Snapshot;
     use wlr_control::protocol::{Reply, ServerFrame};
@@ -2297,16 +2297,12 @@ fn desktop_mute_send_failure_leaves_the_other_actor_and_manager_available() {
     assert!(server.last_error.is_none());
 
     server.set_test_volume(&b, 0, false);
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&b), Some("B"), None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&b))).unwrap();
     assert!(
         matches!(
             reply,
             ServerFrame::Result {
-                reply: Reply::Accepted { .. },
+                reply: Reply::Changed { .. },
                 ..
             }
         ),

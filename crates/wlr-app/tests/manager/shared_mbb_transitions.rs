@@ -12,7 +12,7 @@ use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
 use crate::manager_runtime::rejection::Subject;
-use crate::manager_runtime::tests::run_accepted;
+use crate::manager_runtime::tests::{changes, run_accepted};
 use wlr_control::protocol::RejectedCode::{ActivationFailed, Superseded};
 use wlr_control::protocol::TransactionPhase::{Committed, Failed};
 use wlr_control::protocol::{
@@ -380,16 +380,14 @@ fn an_unclean_displaced_worker_delays_only_its_own_output_until_the_scope_proves
     let server = fixture.server();
     let reply = run_accepted(
         server,
-        Request::SetSettings {
-            manager: ManagerSettings {
-                shared_processes: Some(true),
-                ..ManagerSettings::default()
-            },
-        },
+        changes::service(&ManagerSettings {
+            shared_processes: Some(true),
+            ..ManagerSettings::default()
+        }),
     )
     .unwrap();
     let ServerFrame::Result {
-        reply: Reply::Status(status),
+        reply: Reply::Changed { status, .. },
         ..
     } = reply
     else {
@@ -960,17 +958,11 @@ fn assert_removal_through_candidate_commit(phase: CandidatePhase) {
         .expected
         .address
         .ticket;
-    let reply = run_accepted(
-        server,
-        Request::RemoveAssignment {
-            outputs: OutputSet::new(vec!["A".into()]).unwrap(),
-        },
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::show_nothing(&["A"])).unwrap();
     assert!(matches!(
         reply,
         ServerFrame::Result {
-            reply: Reply::Accepted { .. },
+            reply: Reply::Changed { .. },
             ..
         }
     ));
@@ -1031,15 +1023,9 @@ fn removing_showing_candidate_members_reports_only_the_failed_detach() {
     seam::fail_next_member_stop("A");
     let server = fixture.server();
     let before_remove = server.revision;
-    let reply = run_accepted(
-        server,
-        Request::RemoveAssignment {
-            outputs: OutputSet::new(vec!["A".into(), "B".into()]).unwrap(),
-        },
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::show_nothing(&["A", "B"])).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {

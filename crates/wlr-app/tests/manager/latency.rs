@@ -3,15 +3,15 @@
 use super::{
     control_tests::fake_engine,
     latency::{Outcome, ReplyDelivery},
-    tests::Fixture,
+    tests::{Fixture, changes},
     *,
 };
 use std::sync::Arc;
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
-        Applied, ClientFrame, ClientHello, DesiredConfig, ErrorBody, Event, ManagerSettings,
-        OutputAssignments, OutputSet, Reply, Request, ServerFrame, TransactionPhase,
+        Applied, ClientFrame, ClientHello, ErrorBody, Event, ManagerSettings, Reply, Request,
+        ServerFrame, TransactionPhase,
     },
 };
 
@@ -25,6 +25,9 @@ fn queue_request(
     FrameReader<UnixStream>,
     wlr_platform::StopToken,
 ) {
+    if server.settings.is_none() {
+        changes::follow(server, &[OUTPUT, SECOND]);
+    }
     let stop = wlr_platform::StopToken::default();
     let clock = server.latency.clock.clone();
     let hub = match &server.hub {
@@ -37,7 +40,7 @@ fn queue_request(
         crate::scene_admission::Launcher::absent(),
         stop.clone(),
         clock.clone(),
-        None,
+        server.settings.clone(),
     ));
     let (sender, receiver) = mpsc::sync_channel(1);
     let queue = ControlSender {
@@ -86,7 +89,7 @@ fn dispatch_offer(server: &mut Server, id: u64, request: Request, queued_for: Du
     let revision = match peer.read::<ServerFrame>().unwrap() {
         Some(ServerFrame::Result {
             id: reply_id,
-            reply: Reply::Accepted { revision, .. },
+            reply: Reply::Changed { revision, .. },
         }) => {
             assert_eq!(reply_id, id);
             revision
@@ -123,16 +126,15 @@ fn dispatch_refusal(
 }
 
 const OUTPUT: &str = "LATENCY";
+const SECOND: &str = "LATENCY-2";
 
 fn set_assignment(fixture: &Fixture) -> Request {
     let assignment = fixture.assignment(OUTPUT);
-    Request::set_assignment(assignment.to_wire()).unwrap()
+    changes::choose([&assignment])
 }
 
 fn remove_assignment() -> Request {
-    Request::RemoveAssignment {
-        outputs: OutputSet::one(OUTPUT).unwrap(),
-    }
+    changes::show_nothing(&[OUTPUT])
 }
 
 #[test]
@@ -153,14 +155,17 @@ fn received_to_spawn_includes_queue_wait_and_durable_store() {
     super::tests::run_accepted(&mut fixture.server, remove_assignment()).unwrap();
     // The fake engine exits without retirement receipts.
     let _ = fixture.server.poll();
-    let [trace] = fixture.server.latency.emitted.as_slice() else {
+    // The other one is that of the change that stopped the child.
+    let mut traces = fixture.server.latency.emitted.iter();
+    let mut own = traces.by_ref().filter(|trace| trace.request_id == 21);
+    let (Some(trace), None) = (own.next(), own.next()) else {
         panic!("expected one trace after stopping the child");
     };
     let [worker] = trace.workers.as_slice() else {
         panic!("expected one spawned worker");
     };
     assert_eq!(trace.request_id, 21);
-    assert_eq!(trace.kind, "set-assignment");
+    assert_eq!(trace.kind, "change");
     assert_eq!(trace.revision, Some(revision));
     assert_eq!(trace.outcome, Outcome::Error);
     assert_eq!(trace.received_ms, 0);
@@ -197,7 +202,7 @@ fn mutation_without_a_worker_emits_when_dispatch_returns() {
         panic!("expected one trace immediately after the reply");
     };
     assert_eq!(trace.request_id, 22);
-    assert_eq!(trace.kind, "remove-assignment");
+    assert_eq!(trace.kind, "change");
     assert_eq!(trace.revision, Some(revision));
     assert_eq!(trace.outcome, Outcome::Ok);
     assert!(trace.workers.is_empty());
@@ -244,7 +249,7 @@ fn worker_without_first_present_times_out_once() {
 fn client_gone_after_accept_keeps_transaction_outcome() {
     let mut fixture = Fixture::new();
     let desired = fixture.scene_assignment(OUTPUT);
-    let request = Request::set_assignment(desired.to_wire()).unwrap();
+    let request = changes::choose([&desired]);
     let server = &mut fixture.server;
     server.engine = fake_engine(&fixture.root);
     server.latency.clock = latency::Clock::manual();
@@ -319,36 +324,29 @@ fn client_gone_after_accept_keeps_transaction_outcome() {
 }
 
 #[test]
-fn stale_precondition_behind_slow_change_is_logged_as_conflict() {
+fn a_change_refused_behind_a_slow_one_is_logged_with_its_code() {
     let mut fixture = Fixture::new();
     let base = fixture.scene_assignment(OUTPUT);
     let next = Assignment {
         output: OUTPUT.into(),
         ..fixture.scene_assignment("LATENCY-replacement")
     };
-    let expected = base.to_wire();
-    let based_on_original = |assignment: &Assignment| Request::SetAssignment {
-        assignments: OutputAssignments::new(vec![assignment.to_wire()]).unwrap(),
-        wallpapers: Default::default(),
-        expected_assignment: Some(BTreeMap::from([(
-            OUTPUT.to_owned(),
-            Some(expected.clone()),
-        )])),
-    };
-    let first = based_on_original(&next);
-    let stale = based_on_original(&base);
+    let requests = [&next, &base].map(|assignment| changes::choose([assignment]));
     fixture.install(vec![base]);
     let server = &mut fixture.server;
     server.engine = fake_engine(&fixture.root);
     server.latency.clock = latency::Clock::manual();
     server.test_delays.persist = Duration::from_millis(17_700);
+    let [first, refused] = requests;
     let revision = dispatch_offer(server, 27, first, Duration::ZERO);
     assert_eq!(server.revision, revision);
     assert_eq!(server.desired[OUTPUT], next);
 
+    // Nothing here can show a Scene any more.
+    server.installation = install::Installation::unconfigured();
     let queued_for = Duration::from_millis(3425);
-    let refusal = dispatch_refusal(server, 28, stale, queued_for);
-    assert_eq!(refusal.code, ErrorCode::Conflict);
+    let refusal = dispatch_refusal(server, 28, refused, queued_for);
+    assert_eq!(refusal.code, ErrorCode::PreflightFailed);
     assert_eq!(server.revision, revision);
     assert_eq!(server.desired[OUTPUT], next);
 
@@ -357,7 +355,7 @@ fn stale_precondition_behind_slow_change_is_logged_as_conflict() {
     };
     assert_eq!(trace.request_id, 28);
     assert_eq!(trace.outcome, Outcome::Error);
-    assert_eq!(trace.code, Some(ErrorCode::Conflict));
+    assert_eq!(trace.code, Some(ErrorCode::PreflightFailed));
     assert_eq!(trace.revision, None);
     assert_eq!(trace.accepted, None);
     assert_eq!(trace.reply, Some(ReplyDelivery::Sent));
@@ -374,7 +372,7 @@ fn two_scene_outputs_reach_spawn_within_a_second_with_slow_analysis() {
     )
     .unwrap();
     let mut second = first.clone();
-    second.output = "LATENCY-2".into();
+    second.output = SECOND.into();
     let server = &mut fixture.server;
     server.engine = fake_engine(&fixture.root);
     // Exercise real Shared planning while launching only unfenced fake workers.
@@ -389,16 +387,12 @@ fn two_scene_outputs_reach_spawn_within_a_second_with_slow_analysis() {
         server,
     ))));
 
-    // Enabling sharing routes the Apply through the topology commit. Parallax
+    // Enabling sharing routes the change through the topology commit. Parallax
     // keeps both outputs independent, so the fake engine starts twice.
-    let request = Request::Apply {
-        config: DesiredConfig {
-            assignments: [&first, &second].map(Assignment::to_wire).into(),
-            wallpapers: Default::default(),
-            manager: Some(ManagerSettings::default()),
-        },
-        outputs: None,
-    };
+    let request = changes::choose_with(
+        &[first.clone(), second.clone()],
+        &ManagerSettings::default(),
+    );
     dispatch_offer(server, 24, request, Duration::ZERO);
     assert!(server.candidates[&first.output].launched.pointer_enabled);
     assert!(server.candidates[&second.output].launched.pointer_enabled);
@@ -458,6 +452,7 @@ fn one_status_build_per_reply() {
     server.hub = Some(Arc::new(control::Hub::new(control::initial_snapshot(
         server,
     ))));
+    changes::follow(server, &[]);
     server.test_counts.status_builds.set(0);
     let revision = dispatch_offer(server, 25, remove_assignment(), Duration::ZERO);
     assert_eq!(server.test_counts.status_builds.get(), 1);

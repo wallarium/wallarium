@@ -289,7 +289,7 @@ fn sharing_ends_while_one_monitor_is_away() {
             shared_processes: Some(false),
             ..ManagerSettings::default()
         };
-        world.command(Request::SetSettings { manager }).unwrap();
+        world.command(changes::service(&manager)).unwrap();
         world.settle_past_backoff("sharing is off");
         world.all_show(&["A"], &first, "A alone");
         if returns {

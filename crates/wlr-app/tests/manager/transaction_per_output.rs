@@ -20,7 +20,7 @@ use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::transitions::seam;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::rejection::Subject;
-use crate::manager_runtime::tests::{apply_request, run_accepted};
+use crate::manager_runtime::tests::{changes, run_accepted};
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::topology::{PlannedProcess, TopologyPlan};
 #[cfg(target_os = "linux")]
@@ -127,7 +127,7 @@ fn superseded(output: &str, before: u64, after: u64) -> Event {
 fn accepted_revision(server: &mut Server, request: Request) -> u64 {
     let frame = run_accepted(server, request).expect("accepted command");
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Accepted { revision, .. } | Reply::Changed { revision, .. },
         ..
     } = frame
     else {
@@ -137,13 +137,12 @@ fn accepted_revision(server: &mut Server, request: Request) -> u64 {
 }
 
 fn set_assignment(server: &mut Server, assignment: &Assignment) -> u64 {
-    let wire = assignment.to_wire();
-    accepted_revision(server, Request::set_assignment(wire).unwrap())
+    accepted_revision(server, changes::choose([assignment]))
 }
 
 /// Two accepted assignments to a waiting output each get their own outcome.
 #[test]
-fn a_second_set_assignment_ends_the_first_before_its_own_first_frame() {
+fn a_second_choice_ends_the_first_before_its_own_first_frame() {
     let mut fixture = super::super::tests::Fixture::new();
     let first = fixture.assignment("A");
     let mut second = fixture.assignment("A-next");
@@ -180,13 +179,12 @@ fn a_second_set_assignment_ends_the_first_before_its_own_first_frame() {
 
 /// Stopping or removing a waiting output ends only the assignment's debt.
 #[test]
-fn a_stop_or_remove_assignment_ends_the_previous_debt() {
-    let outputs = OutputSet::one("A").unwrap();
+fn a_stop_or_no_wallpaper_ends_the_previous_debt() {
     for command in [
         Request::Stop {
-            outputs: Some(outputs.clone()),
+            outputs: Some(OutputSet::one("A").unwrap()),
         },
-        Request::RemoveAssignment { outputs },
+        changes::show_nothing(&["A"]),
     ] {
         let mut fixture = super::super::tests::Fixture::new();
         let assignment = fixture.assignment("A");
@@ -460,7 +458,7 @@ fn an_independent_launch_failing_after_accept_is_one_failed_not_an_error() {
     let second = fixture.assignment("CPU-2");
     let revision = fixture.server.revision;
     let server = &mut fixture.server;
-    let result = run_accepted(server, apply_request(&[first, second], None, None));
+    let result = run_accepted(server, changes::choose(&[first, second]));
     assert!(server.revision > revision, "accepted");
     result.expect("the launch failure is an event, not the answer");
     let accepted = server.revision;
@@ -476,14 +474,13 @@ fn an_independent_launch_failing_after_accept_is_one_failed_not_an_error() {
 }
 
 /// Review H N21: a new assignment of an output whose wallpaper requires
-/// recovery replaces it, whatever process the output runs in; the same
-/// assignment again still needs `recover`.
+/// recovery replaces it, whatever process the output runs in.
 #[test]
 fn a_new_assignment_clears_recovery_of_an_independent_output() {
     use wlr_control::protocol::ErrorCode;
     let mut fixture = super::super::tests::Fixture::new();
     let old = fixture.assignment("CPU-1");
-    fixture.install(vec![old.clone()]);
+    fixture.install(vec![old]);
     fixture.server.enabled.insert("CPU-1".into());
     fixture
         .server
@@ -497,18 +494,11 @@ fn a_new_assignment_clears_recovery_of_an_independent_output() {
     fs::write(&path, b"not executable").unwrap();
     fixture.server.engine = File::open(&path).unwrap();
     let revision = fixture.server.revision;
-    let error = run_accepted(
-        &mut fixture.server,
-        apply_request(&[old], Some("CPU-1"), None),
-    )
-    .expect_err("the same wallpaper still needs recover");
-    assert_eq!(code(&fixture.server, &error), ErrorCode::RecoveryRequired);
-    assert_eq!(fixture.server.revision, revision, "nothing saved");
     let mut next = fixture.assignment("CPU-1-next");
     next.output = "CPU-1".into();
     let result = run_accepted(
         &mut fixture.server,
-        apply_request(std::slice::from_ref(&next), Some("CPU-1"), None),
+        changes::choose(std::slice::from_ref(&next)),
     );
     if let Err(error) = &result {
         assert_ne!(
@@ -715,55 +705,6 @@ fn a_rollback_restores_the_intent_when_the_previous_process_died() {
     );
 }
 
-/// A rollback before the first frame is a newer intent than the rejected
-/// change: `intent.json` never holds the rejected assignment after the
-/// previous one and ends with the previous one, however the writer
-/// batches the install, the change and the rollback.
-#[test]
-fn rollback_writes_the_previous_assignment_after_the_rejected_one() {
-    use crate::manager_runtime::intent::tests::{probed, project_of};
-
-    let mut fixture = super::super::tests::Fixture::new();
-    let directory = fixture.root.join("intent");
-    let (intent, probes) = probed(&directory, true, None);
-    fixture.server.intent = Some(intent);
-    fixture.server.intent_restored = true;
-    let (_, next) = independent_change_failing(&mut fixture, false);
-    let previous = fixture.server.state.outputs["CPU-1"]
-        .confirmed
-        .clone()
-        .expect("the previous assignment was saved");
-    let server = &mut fixture.server;
-    server.test_failed("CPU-1", Instant::now());
-    let _ = server.poll();
-    if let Some(candidate) = server.candidates.get_mut("CPU-1") {
-        candidate.clean = Some(true);
-    }
-    assert_eq!(server.desired["CPU-1"], previous, "the intent is restored");
-    // Enough for every write the writer can still be handed.
-    for _ in 0..4 {
-        probes.release();
-    }
-
-    let written: Vec<_> = probes
-        .writes(server.intent.as_ref().unwrap())
-        .into_iter()
-        .map(|(_, bytes)| project_of(&bytes))
-        .collect();
-    let previous = json!(previous.project);
-    let next = json!(next.project);
-    assert_ne!(next, previous);
-    assert_eq!(written.last(), Some(&previous), "{written:?}");
-    assert!(
-        !written
-            .windows(2)
-            .any(|pair| pair[0] == previous && pair[1] == next),
-        "the rejected assignment is written after the previous one: {written:?}"
-    );
-    let saved = std::fs::read(directory.join("intent.json")).unwrap();
-    assert_eq!(project_of(&saved), previous);
-}
-
 /// Review K3 B5: the first frame after a rollback keeps the one failed
 /// event and the rejection of the candidate.
 #[test]
@@ -902,7 +843,7 @@ fn a_failed_launch_of_one_output_does_not_block_another() {
     let revision = fixture.server.revision;
     let result = run_accepted(
         &mut fixture.server,
-        apply_request(std::slice::from_ref(&next), Some("B"), None),
+        changes::choose(std::slice::from_ref(&next)),
     );
     if let Err(error) = &result {
         assert_ne!(
@@ -1024,10 +965,7 @@ fn a_new_assignment_waits_for_an_unconfirmed_previous_worker() {
     next.output = "A".into();
     let revision = fixture.server.revision;
     let server = &mut fixture.server;
-    let result = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&next), Some("A"), None),
-    );
+    let result = run_accepted(server, changes::choose(std::slice::from_ref(&next)));
     assert!(server.revision > revision, "accepted: {result:?}");
     let accepted = server.revision;
     assert!(!server.candidates.contains_key("A"), "no second owner");

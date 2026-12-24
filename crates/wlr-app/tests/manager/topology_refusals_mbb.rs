@@ -11,7 +11,7 @@ use crate::manager_runtime::controller_audio::Slot;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::tests::{
-    Fixture, apply_request, outputs, prepare_independent_ticket, reply_before_poll, run_accepted,
+    Fixture, changes, outputs, prepare_independent_ticket, reply_before_poll, run_accepted,
     wait_for_cpu_worker_exit,
 };
 use std::io::Write as _;
@@ -629,9 +629,9 @@ fn accept_launch_behind_retiring_root(next_id: &str) -> RetiringRootLaunch {
 
     let launch = Launch::Group(next_id.to_owned());
     let server = fixture.server();
-    let reply = run_accepted(server, apply_request(&next, None, None)).unwrap();
+    let reply = run_accepted(server, changes::choose(&next)).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -1677,10 +1677,10 @@ fn a_failed_apply_restores_the_saved_assignment_of_a_stopped_output() {
     assert_eq!(server.rejections.owed("A"), None);
 
     seam::hand_in_output_candidate(worker);
-    let apply = apply_request(std::slice::from_ref(&replacement), None, None);
+    let apply = changes::choose(std::slice::from_ref(&replacement));
     let reply = run_accepted(server, apply).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -1788,13 +1788,9 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     assert_eq!(server.rejections.owed("A"), None);
 
     seam::hand_in_output_candidate(worker);
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&replacement), None, None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&replacement))).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -1884,16 +1880,11 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     assert_eq!(server.rejections.owed("A"), None);
     assert!(!server.rejections.armed("A"));
 
-    for request in [
-        Request::Start { outputs: None },
-        apply_request(std::slice::from_ref(&saved_assignment), None, None),
-    ] {
-        let error = run_accepted(server, request).unwrap_err();
-        assert_eq!(
-            crate::manager_runtime::control::error_code(&error, server.uncertain),
-            wlr_control::protocol::ErrorCode::RecoveryRequired
-        );
-    }
+    let error = run_accepted(server, Request::Start { outputs: None }).unwrap_err();
+    assert_eq!(
+        crate::manager_runtime::control::error_code(&error, server.uncertain),
+        wlr_control::protocol::ErrorCode::RecoveryRequired
+    );
     let (worker, _peer) = fixture.cpu_worker("A");
     let server = &mut fixture.server;
     seam::hand_in_output_candidate(worker);
@@ -2027,11 +2018,11 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
     let (worker, mut root_peer) = fixture.failing_worker(&format!("@shared:{id}"));
     seam::hand_in_group_root(worker, scopes);
     let server = &mut fixture.server;
-    let reply = run_accepted(server, apply_request(&assignments, None, None)).unwrap();
+    let reply = run_accepted(server, changes::choose(&assignments)).unwrap();
     assert!(matches!(
         reply,
         ServerFrame::Result {
-            reply: Reply::Accepted { .. },
+            reply: Reply::Changed { .. },
             ..
         }
     ));
@@ -2164,14 +2155,14 @@ fn accepted_assignment_does_not_wait_for_the_full_socket_of_a_superseded_worker(
     }
     assert!(filled > 0);
 
-    let request = Request::set_assignment(c.to_wire()).unwrap();
+    let request = changes::choose([&c]);
     let started = Instant::now();
     let reply = reply_before_poll(server, request).unwrap();
     // The peer never reads, so a wait for the socket lasts the whole limit of a
     // worker command.
     assert!(started.elapsed() < Duration::from_secs(5));
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -2298,24 +2289,22 @@ fn assert_shared_root_hello_after_reply(timed_out: bool, settings_change: bool) 
     seam::hand_in_group_root_with_hello(root_worker, scopes, Some(deadline));
 
     let request = if settings_change {
-        Request::SetSettings {
-            manager: wlr_control::protocol::ManagerSettings {
-                shared_processes: Some(true),
-                ..Default::default()
-            },
-        }
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(true),
+            ..Default::default()
+        })
     } else {
-        apply_request(&[next], None, None)
+        changes::choose(&[next])
     };
     let server = &mut base.server;
     let reply = reply_before_poll(server, request).unwrap();
     let accepted = match reply {
         ServerFrame::Result {
-            reply: Reply::Accepted { revision, .. },
+            reply: Reply::Changed { revision, .. },
             ..
         } if !settings_change => revision,
         ServerFrame::Result {
-            reply: Reply::Status(status),
+            reply: Reply::Changed { status, .. },
             ..
         } if settings_change => {
             assert!(status.settings.shared_processes_or_default());
@@ -2797,15 +2786,7 @@ impl AudioHandoffFixture {
 }
 
 fn accept_assignment(server: &mut Server, assignment: &Assignment) -> u64 {
-    let assignment = assignment.to_wire();
-    let request = Request::set_assignment(assignment).unwrap();
-    match run_accepted(server, request).unwrap() {
-        ServerFrame::Result {
-            reply: Reply::Accepted { revision, .. },
-            ..
-        } => revision,
-        frame => panic!("expected accepted set-assignment, got {frame:?}"),
-    }
+    changes::revision(&run_accepted(server, changes::choose([assignment])).unwrap())
 }
 
 fn retire_independent_worker_for_test(
@@ -3755,7 +3736,7 @@ fn a_new_wallpaper_waits_for_a_member_past_its_detach_deadline() {
             ..fixture.runtime.base.scene_assignment("another")
         };
         let server = fixture.server();
-        run_accepted(server, apply_request(&[another], None, None)).unwrap();
+        run_accepted(server, changes::choose(&[another])).unwrap();
         let revision = server.rejections.owed("A").expect("the new change waits");
         assert!(!server.output_requires_recovery("A"));
         // The replaced process ends without a receipt and its scope proves it:
@@ -4865,13 +4846,11 @@ fn removing_the_reselected_assignment_detaches_the_separating_member() {
         (MemberStage::Active, false)
     );
 
-    let request = Request::RemoveAssignment {
-        outputs: OutputSet::new(vec!["A".into()]).unwrap(),
-    };
+    let request = changes::show_nothing(&["A"]);
     let server = fixture.server();
     let reply = run_accepted(server, request).expect("remove assignment for A");
     let ServerFrame::Result {
-        reply: Reply::Accepted {
+        reply: Reply::Changed {
             revision: accepted_revision,
             ..
         },
@@ -4994,16 +4973,14 @@ fn finish_enabling_shared(reject_group: bool) {
     let before = server.revision;
     let reply = run_accepted(
         server,
-        Request::SetSettings {
-            manager: ManagerSettings {
-                shared_processes: Some(true),
-                ..ManagerSettings::default()
-            },
-        },
+        changes::service(&ManagerSettings {
+            shared_processes: Some(true),
+            ..ManagerSettings::default()
+        }),
     )
     .unwrap();
     let ServerFrame::Result {
-        reply: Reply::Status(status),
+        reply: Reply::Changed { status, .. },
         ..
     } = reply
     else {

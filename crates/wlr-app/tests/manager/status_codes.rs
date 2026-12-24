@@ -155,17 +155,6 @@ fn clean_memory_exhaustion_during_first_confirmation_stops_without_recovery() {
     assert_memory_exhaustion_failed_once(server, OUTPUT, accepted);
 }
 
-fn web_assignment(fixture: &Fixture, name: &str) -> Assignment {
-    let assignment = fixture.assignment(name);
-    fs::write(
-        assignment.project.join("project.json"),
-        br#"{"type":"web","file":"index.html"}"#,
-    )
-    .unwrap();
-    fs::write(assignment.project.join("index.html"), b"<!doctype html>").unwrap();
-    assignment
-}
-
 fn submit_candidate_frame(server: &mut Server, name: &str, peer: &mut UnixStream) {
     let request = server.candidates[name].ticket.request;
     for event in [
@@ -195,7 +184,7 @@ fn confirm_candidate_frame(server: &mut Server, name: &str, peer: &mut UnixStrea
 }
 
 fn start_confirming_web_candidate(fixture: &mut Fixture, name: &str) -> (u64, UnixStream) {
-    let assignment = web_assignment(fixture, name);
+    let assignment = fixture.web_assignment(name);
     let (worker, mut peer) = fixture.failing_worker(name);
     group_runtime::transitions::seam::hand_in_output_candidate(worker);
     let server = &mut fixture.server;
@@ -226,10 +215,10 @@ fn clean_memory_exhaustion_of_retiring_web_worker_preserves_handoff_in_either_po
     const OUTPUT: &str = "A";
     for recovery_first in [false, true] {
         let mut fixture = Fixture::new();
-        let old = web_assignment(&fixture, OUTPUT);
+        let old = fixture.web_assignment(OUTPUT);
         let replacement = Assignment {
             output: OUTPUT.into(),
-            ..web_assignment(&fixture, "NEXT")
+            ..fixture.web_assignment("NEXT")
         };
         fixture.install(vec![old]);
         let (mut worker, mut old_peer) = fixture.hung_worker(OUTPUT);
@@ -249,13 +238,10 @@ fn clean_memory_exhaustion_of_retiring_web_worker_preserves_handoff_in_either_po
             .test_hold_unfenced_generation(OUTPUT, old_ticket);
         server.active.insert(OUTPUT.into(), worker);
 
-        let reply = run_accepted(
-            server,
-            apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
-        )
-        .unwrap();
+        let reply =
+            run_accepted(server, changes::choose(std::slice::from_ref(&replacement))).unwrap();
         let ServerFrame::Result {
-            reply: Reply::Accepted { revision, .. },
+            reply: Reply::Changed { revision, .. },
             ..
         } = reply
         else {
@@ -319,12 +305,10 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
 
     let reply = run_accepted(
         server,
-        Request::SetSettings {
-            manager: ManagerSettings {
-                pointer: Some(false),
-                ..ManagerSettings::default()
-            },
-        },
+        changes::service(&ManagerSettings {
+            pointer: Some(false),
+            ..ManagerSettings::default()
+        }),
     )
     .unwrap();
     let ServerFrame::Result {
@@ -379,7 +363,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
 fn clean_memory_exhaustion_at_reconnect_deadline_settles_start() {
     const OUTPUT: &str = "A";
     let mut fixture = Fixture::new();
-    let assignment = web_assignment(&fixture, OUTPUT);
+    let assignment = fixture.web_assignment(OUTPUT);
     fixture.install(vec![assignment]);
     let (worker, mut peer) = fixture.hung_worker(OUTPUT);
     let ticket = worker.ticket;

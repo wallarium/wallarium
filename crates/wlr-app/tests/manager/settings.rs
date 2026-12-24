@@ -3,6 +3,9 @@
 use super::*;
 use wlr_config::OneMonitor;
 
+#[path = "settings_fixture.rs"]
+pub(in crate::manager_runtime) mod fixture;
+
 const GOOD: &str = "[monitor.DP-1]\nwallpaper = \"none\" # mine\n";
 
 struct Fixture {
