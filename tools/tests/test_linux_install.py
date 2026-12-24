@@ -4,6 +4,7 @@ The archive holds fake ELF binaries; nothing is started and the user's systemd i
 the fake systemctl answers every call itself and logs it.
 """
 
+import fcntl
 import hashlib
 import http.server
 import io
@@ -616,6 +617,13 @@ exec /bin/rm "$@"
         named = re.findall(r"^removing (.*) too: ", done.stdout, re.MULTILINE)
         self.assertEqual(set(named), {str(extension / "extension.js"), str(extension / "notes.txt")})
         self.assertNotIn("left in place", done.stdout)
+        # Without the launcher it is not known which release the files are from, nor which of them were changed.
+        self.assertEqual(self.install().returncode, 0)
+        (self.home / ".local/bin/wallarium-session").unlink()
+        done = self.run_script("uninstall.sh")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("changed or added", done.stdout)
+        self.assertIn(f"removed {extension}\n", done.stdout)
         # Nothing is left, not even an empty folder.
         self.assertFalse((self.home / ".local/share").exists() and list((self.home / ".local/share").iterdir()))
 
@@ -641,6 +649,38 @@ exec /bin/rm "$@"
             self.assertEqual([folder for folder in folders if not (self.home / folder).is_symlink()], [])
             files = [path for path in (self.home / "dotfiles").rglob("*") if not path.is_dir()]
             self.assertEqual(bool(files), name == "install.sh", files)
+
+    def test_scripts_change_nothing_while_another_installation_runs(self):
+        self.assertEqual(self.install().returncode, 0)
+        lock = self.home / ".local/share/wallarium/.install-lock"
+        with lock.open("a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            before = {path: path.lstat().st_mtime_ns for path in self.home.rglob("*") if path != lock}
+            for run in (self.install, lambda: self.run_script("uninstall.sh")):
+                done = run()
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("another installation or removal of Wallarium is running", done.stderr)
+                self.assertEqual({path: path.lstat().st_mtime_ns for path in self.home.rglob("*") if path != lock},
+                                 before)
+        self.assertEqual(self.run_script("uninstall.sh").returncode, 0)
+        self.assertFalse(lock.exists())
+
+    def test_the_lock_covers_every_step_of_the_script(self):
+        # The fake systemctl is asked by engine-install, and by uninstall.sh first of all.
+        lock = self.home / ".local/share/wallarium/.install-lock"
+        self.systemctl.write_text(FAKE_SYSTEMCTL.replace("case", f"flock -n '{lock}' true && echo FREE "
+                                                         '>> "$(dirname "$0")/systemctl.log"\ncase', 1))
+        python = self.stub / "python3"
+        python.write_text(f"""#!/bin/sh
+case "$*" in *gui-install*|*gui-uninstall*) flock -n '{lock}' true && echo FREE >> "{self.stub}/systemctl.log" ;; esac
+exec {sys.executable} "$@"
+""")
+        python.chmod(0o755)
+        for done in (self.install(), self.run_script("uninstall.sh")):
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        log = (self.stub / "systemctl.log").read_text()
+        self.assertIn("daemon-reload", log)
+        self.assertNotIn("FREE", log)
 
     def test_what_gui_install_refuses_is_refused_before_the_engine_is_switched(self):
         extension = self.home / ".local/share/gnome-shell/extensions/wallarium@wallarium.github.io"

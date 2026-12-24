@@ -7,6 +7,7 @@ running or --start was given, then check and report the new manager's readiness.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -16,7 +17,6 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import package as pkg  # noqa: E402  (shared file helpers; package.py dispatches here)
@@ -457,8 +457,9 @@ def read_pending_install(path):
         raise PackageError(f"invalid pending engine install receipt {path}: {error}; remove it by hand") from error
 
 
-def plan(loc, release, out, cef_runtime=None, target_dir=None, *, completing=False):
-    """Everything engine-install would write, computed without changing anything."""
+def plan(loc, release, out, cef_runtime=None, target_dir=None, *, interrupted=None):
+    """Everything engine-install would write, computed without changing anything. `interrupted` is the release
+    whose install did not reach its end."""
     first_install = not os.path.lexists(loc["launcher"])
     old_launcher, old_release = None, None
     old_engine = "none (first install)"
@@ -488,7 +489,7 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, completing=Fal
         (loc["install"], install, record, install_mode or 0o600),
     ]
     same_release = old_release == release
-    if same_release and not completing and all(before == after for _, before, after, _ in files):
+    if same_release and interrupted is None and all(before == after for _, before, after, _ in files):
         log(out, f"engine-install {release}: already the installed release")
         return old_release, engine, templates, files
     lines = [f"engine-install {release}:",
@@ -507,8 +508,10 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, completing=Fal
                      " -> daemon-reload -> start (if previously running or with --start) -> check manager")
     lines.append("State of another version is set aside as *.old-v<N>. "
                  "Choose wallpapers again after a clean start.")
-    if completing:
+    if interrupted == release:
         lines.append(f"note: completing an interrupted install of {release}")
+    elif interrupted is not None:
+        lines.append(f"note: replacing an interrupted install of {interrupted}")
     elif same_release:
         lines.append(f"note: updating installation files for {release}")
     if install is None:
@@ -542,7 +545,7 @@ def set_aside_files(loc):
 def remove_old_store(home, out):
     """Discard the old on-disk Store without traversing symlinks under HOME."""
     name = "wallarium-store"
-    with ExitStack() as opened:
+    with contextlib.ExitStack() as opened:
         try:
             directory = os.open(home, pkg.DIR_FLAGS)
             opened.callback(os.close, directory)
@@ -575,13 +578,21 @@ def install(release, environ=None, systemctl=None, watch=DEFAULT_WATCH, dry_run=
     require(RELEASE_ID.fullmatch(os.path.basename(release)) is not None, f"bad release name: {release}")
     require(os.path.dirname(release) == loc["releases"],
             f"release must be in {loc['releases']} (or pass --releases-dir)")
+    locked = (contextlib.nullcontext() if dry_run
+              else pkg.install_lock(loc["install"].removesuffix("/" + pkg.INSTALL_FILE), environ))
+    with locked:
+        return install_locked(loc, release, environ, systemctl, watch, dry_run, target_dir, status, out, sleep,
+                              cef_runtime, proc, hello, start)
+
+
+def install_locked(loc, release, environ, systemctl, watch, dry_run, target_dir, status, out, sleep, cef_runtime,
+                   proc, hello, start):
+    """`install` while no other one runs: a receipt that is there now was left by one that did not reach its end."""
     pending_path = loc["pending"]
     pending = read_pending_install(pending_path)
     completing = pending is not None
-    if pending is not None:
-        interrupted = pending["release"]
-        require(interrupted == release, f"an interrupted install of {interrupted} is pending ({pending_path}); "
-                f"rerun engine-install --release-dir {interrupted} first")
+    interrupted = pending["release"] if completing else None
+    if interrupted == release:
         # A receipt is written only after the release has been assembled.
         target_dir = None
     systemctl = systemctl or shutil.which("systemctl", path=environ.get("PATH"))
@@ -596,7 +607,7 @@ def install(release, environ=None, systemctl=None, watch=DEFAULT_WATCH, dry_run=
         for name in ENGINE_BINARIES:
             pkg.check_elf(target_dir + "/" + name, "built binary")
     systemd = Systemd(systemctl)
-    old_release, engine, templates, files = plan(loc, release, out, cef_runtime, target_dir, completing=completing)
+    old_release, engine, templates, files = plan(loc, release, out, cef_runtime, target_dir, interrupted=interrupted)
     first_install = old_release is None
     if first_install:
         state = systemd.active()
@@ -622,11 +633,17 @@ def install(release, environ=None, systemctl=None, watch=DEFAULT_WATCH, dry_run=
                 return {"status": "already-installed", "release": release, "pid": pid, "outputs": outputs,
                         "warnings": warnings, "advice": advice}
             log(out, f"the running service does not work: {reason}; starting it anew")
-    if pending is None:
-        pending = {"version": 2, "release": release, "start": active or start}
+    if interrupted != release:
+        # Every file of the installation is written anew, so what an interrupted one left does not matter. What it
+        # was to do at its end does: it has stopped a service that was running, or was asked to start it.
+        wanted = active or start or (completing and pending["start"])
+        pending = {"version": 2, "release": release, "start": wanted}
         os.makedirs(os.path.dirname(pending_path), mode=0o700, exist_ok=True)
         pkg.atomic_write(pending_path, pkg.encode(pending), 0o600)
 
+    if pending["start"] and not active and not start:
+        log(out, f"note: {UNIT} is started at the end: it was running before the interrupted install, "
+                 "or that one was asked to start it")
     result = switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc, status, hello,
                             environ=environ, protocol=protocol, active=active, first_install=first_install,
                             completing=completing, start=pending["start"])

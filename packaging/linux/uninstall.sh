@@ -67,22 +67,32 @@ remove_data() {
 	while [ "$dir" != "$data_home" ] && rmdir "$dir" 2>/dev/null; do dir=$(dirname "$dir"); done
 }
 
-# Remove the whole folder $1, naming first what in it is not as in the folder $2 of the release.
+# Remove the whole folder $1, naming first what in it is not as in the folder $2 of the release, if that is known.
 remove_folder() {
-	if [ -d "$1" ] && [ ! -L "$1" ]; then
+	if [ -n "$release" ] && [ -d "$1" ] && [ ! -L "$1" ]; then
 		find "$1" ! -type d | while IFS= read -r file; do
-			if [ -n "$release" ] && [ ! -L "$file" ] && cmp -s "$file" "$release/$2/${file##*/}"; then continue; fi
+			if [ ! -L "$file" ] && cmp -s "$file" "$release/$2/${file##*/}"; then continue; fi
 			say "removing $file too: changed or added since the installation"
 		done
 	fi
 	remove_data "$1"
 }
 
+python=$(command -v python3 2>/dev/null || true)
+# shellcheck source=packaging/linux/leftovers.sh
+. "$here/share/installer/leftovers.sh"
+if [ -n "$python" ]; then
+	lock_installation
+else
+	warn "python3 not found: whether an installation is running now was not checked"
+fi
+
 # The release the launcher runs, if it is one of ours.
 release=''
 if [ -f "$launcher" ]; then
 	engine=$(sed -n "s/^engine='\(.*\)'$/\1/p" "$launcher")
 	case $engine in "$opt"/releases/*/bin/wallarium) release=${engine%/bin/wallarium} ;; esac
+	[ -d "$release" ] || release=''
 fi
 
 if command -v "$sysctl" >/dev/null 2>&1; then
@@ -111,7 +121,6 @@ if [ -z "$release" ] || [ "$purge" = 1 ]; then
 		remove_data "$data_home/icons/hicolor/${size}x${size}/apps/wallarium.png"
 	done
 fi
-python=$(command -v python3 2>/dev/null || true)
 if [ -n "$release" ] && [ -n "$python" ] && [ -f "$release/share/installer/package.py" ]; then
 	set -- gui-uninstall
 	if [ -f "$niri_config" ] && grep -qF "$NIRI_BEGIN" "$niri_config"; then set -- "$@" --niri-autostart; fi
@@ -122,12 +131,10 @@ for name in wallarium-picker.desktop wallarium-tray.desktop; do
 	entry=$data_home/applications/$name
 	if [ -f "$entry" ] && grep -q "^X-Wallarium-Release=$opt/releases/" "$entry"; then remove_data "$entry"; fi
 done
-# shellcheck source=packaging/linux/leftovers.sh
-. "$here/share/installer/leftovers.sh"
 remove_leftovers "$data_home/wallarium"
 remove "$data_home/wallarium/engine-install-pending.json"
 remove "$data_home/wallarium/gui-install.json"
-remove "$data_home/wallarium/.gui-install.lock"
+remove "$data_home/wallarium/.gui-install.lock" # of releases before this lock covered all
 
 if [ -f "$launcher" ] && grep -q "^engine='$opt/releases/" "$launcher"; then remove "$launcher"; fi
 for name in wallarium wallarium-picker wallarium-tray; do
@@ -148,14 +155,16 @@ done
 remove_partial_runtimes "$data_home/wallarium/runtime"
 rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
 
+# The folder with the lock goes last: from there on another installation may start.
 if [ "$purge" = 1 ]; then
 	remove "$config_home/wallarium"
 	remove "$HOME/.config/wallarium"
 	remove "$HOME/.local/state/wallarium"
 	remove "$HOME/.local/state/wallarium-store"
-	remove "$data_home/wallarium"
 	remove "$cache_home/wallarium"
+	remove "$data_home/wallarium"
 else
+	rm -f "$data_home/wallarium/.install-lock"
 	rmdir "$data_home/wallarium" 2>/dev/null || true
 	say "kept settings and saved state (~/.config/wallarium, ~/.local/state/wallarium); --purge removes them"
 fi
