@@ -28,15 +28,13 @@ use crate::restart_policy::{
     FAILURE_WINDOW, LaunchBudget, MAX_FAILURES, MAX_WINDOW_FAILURES, RestartBudget, retry_delay,
 };
 
-/// The records of one output: never more than these three, whatever is tried.
+/// The records of one output: never more than these two, whatever is tried.
 #[derive(Debug, Clone)]
 pub(super) struct Attempts {
     wanted: Attempt,
     /// What the output goes back to if `wanted` is refused; gone once `wanted`
     /// shows or stops.
     previous: Option<Attempt>,
-    /// The wallpaper refused last, when the output went back from it.
-    refused: Option<Refused>,
     next: u64,
 }
 
@@ -53,8 +51,6 @@ pub(super) struct Attempt {
     sound: Sound,
     /// A Shared process for it came to nothing: the output runs separately.
     alone: bool,
-    /// It does not fit beside the previous process, which has to leave first.
-    not_beside: bool,
     /// When its process last lost the graphics device.
     gpu_lost: Option<Instant>,
 }
@@ -75,12 +71,6 @@ enum Progress {
     /// A process was, and its first frame is not here yet.
     Tried,
     Shown,
-}
-
-#[derive(Debug, Clone)]
-struct Refused {
-    of: RefusalKey,
-    stop: Stop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,18 +168,6 @@ pub(super) struct SoundFault {
     pub(super) last: String,
 }
 
-/// What the end of a process before its first frame means for its output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Refusal {
-    /// The previous wallpaper is the wanted one again.
-    WentBack,
-    /// The wallpaper is stopped: there is nothing to go back to.
-    Stopped,
-    /// The wallpaper has shown before, or the process was not for the wanted
-    /// one: no refusal of it.
-    NotRefused,
-}
-
 impl StopKind {
     /// How a wallpaper refused with `code` before its first frame stops.
     pub(super) fn of_refusal(code: RejectedCode) -> Self {
@@ -265,7 +243,6 @@ impl Attempts {
         Self {
             wanted: Self::fresh(&mut next, of),
             previous: None,
-            refused: None,
             next,
         }
     }
@@ -282,7 +259,6 @@ impl Attempts {
             retry_used: false,
             sound: Sound::Normal,
             alone: false,
-            not_beside: false,
             gpu_lost: None,
         }
     }
@@ -328,34 +304,15 @@ impl Attempts {
 
     /// The output has `of` again after the wanted wallpaper was refused: with
     /// the record it had, or a fresh one if that is gone.
-    pub(super) fn go_back(&mut self, of: RefusalKey, kind: StopKind, problem: Problem) {
-        let previous = self
+    pub(super) fn go_back(&mut self, of: RefusalKey) {
+        self.wanted = self
             .previous
             .take()
             .filter(|previous| previous.of == of)
             .unwrap_or_else(|| Self::fresh(&mut self.next, of));
-        let failed = std::mem::replace(&mut self.wanted, previous);
-        self.refused = Some(Refused {
-            of: failed.of,
-            stop: Stop { problem, kind },
-        });
-    }
-
-    /// Why wallpaper `of` was refused here, whether it is still wanted or the
-    /// output went back from it.
-    pub(super) fn refused(&self, of: &RefusalKey) -> Option<&Stop> {
-        match &self.wanted.state {
-            State::Stopped(stop) if self.wanted.of == *of => Some(stop),
-            _ => self
-                .refused
-                .as_ref()
-                .filter(|refused| refused.of == *of)
-                .map(|refused| &refused.stop),
-        }
     }
 
     fn replace(&mut self, of: RefusalKey) {
-        self.refused.take_if(|refused| refused.of == of);
         let chosen = Self::fresh(&mut self.next, of);
         let left = std::mem::replace(&mut self.wanted, chosen);
         if left.of == self.wanted.of {
@@ -488,41 +445,6 @@ impl Attempts {
 
     pub(super) fn runs_alone(&self) -> bool {
         self.wanted.alone
-    }
-
-    /// The process of try `number` did not fit beside the previous one.
-    pub(super) fn does_not_fit_beside(&mut self, number: AttemptNumber) {
-        if self.wanted.number == number {
-            self.wanted.not_beside = true;
-        }
-    }
-
-    pub(super) fn fits_beside(&self) -> bool {
-        !self.wanted.not_beside
-    }
-
-    /// The process of try `number` ended before its first frame. A wallpaper
-    /// that has shown is not refused: the caller counts a failure, or, while the
-    /// output shows it elsewhere, nothing.
-    pub(super) fn refuse(
-        &mut self,
-        number: AttemptNumber,
-        kind: StopKind,
-        problem: Problem,
-    ) -> Refusal {
-        if self.wanted.number != number || self.wanted.progress == Progress::Shown {
-            return Refusal::NotRefused;
-        }
-        let Some(previous) = self.previous.take() else {
-            self.wanted.stop(kind, problem);
-            return Refusal::Stopped;
-        };
-        let failed = std::mem::replace(&mut self.wanted, previous);
-        self.refused = Some(Refused {
-            of: failed.of,
-            stop: Stop { problem, kind },
-        });
-        Refusal::WentBack
     }
 
     /// The previous wallpaper is off already and the process of try `number`
@@ -942,13 +864,6 @@ impl Server {
         }
     }
 
-    /// The wallpaper of `name` failed since its last good minute.
-    pub(super) fn fails_in_a_row(&self, name: &str) -> bool {
-        self.attempts
-            .get(name)
-            .is_some_and(|attempts| attempts.failures().0 > 0)
-    }
-
     fn end_owed_change(&mut self, name: &str, reason: &str) {
         self.store_owed = true;
         self.fail_outputs(&[name.to_owned()], RejectedCode::RecoveryRequired, reason);
@@ -1169,12 +1084,11 @@ impl Server {
             worker.sound_rebuild = true;
         }
         let group = self.live_member(name).map(|(id, _)| id);
-        if let Some(id) = group {
-            if let Some(group) = self.groups.get_mut(&id)
-                && group.worker.wallpaper_sound_disabled()
-            {
-                group.worker.sound_rebuild = true;
-            }
+        if let Some(id) = group
+            && let Some(group) = self.groups.get_mut(&id)
+            && group.worker.wallpaper_sound_disabled()
+        {
+            group.worker.sound_rebuild = true;
         }
     }
 

@@ -1561,7 +1561,8 @@ fn start_after_logout_seeds_intent_and_creates_clean_service_epoch() {
     assert_eq!(seed.revision, 0);
     assert!(!seed.runtime_active);
     write_ample_memory(&fixture.directory);
-    let mut server = Server::restore(store, &directory, false).unwrap();
+    let mut server =
+        Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     server.memory_roots = memory_roots(&fixture.directory);
     assert_eq!(server.revision, seed.revision);
     assert_eq!(server.enabled, enabled);

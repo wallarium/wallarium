@@ -204,14 +204,24 @@ fn a_restarted_manager_reads_the_refusal_cache_before_planning() {
     let key = refusal_key(&assignment);
     let state = fixture.root.join("refusal-state");
     {
-        let mut server = Server::restore(Store::open(&state).unwrap(), &state, false).unwrap();
+        let mut server = Server::restore(
+            Store::open(&state).unwrap(),
+            &state,
+            crate::desktop_id::DesktopId::for_test(1),
+        )
+        .unwrap();
         server.memory_roots = memory_roots(&fixture.root);
         server
             .refusals
             .record(&server.store, key.clone())
             .expect("the cache is written");
     }
-    let mut server = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut server = Server::restore(
+        Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     server.memory_roots = memory_roots(&fixture.root);
     assert_eq!(
         server.refusals.cache().refused(&key),

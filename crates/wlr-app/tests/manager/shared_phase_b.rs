@@ -1572,7 +1572,7 @@ fn a_new_assignment_of_the_members_replaces_a_wallpaper_that_requires_recovery()
         assert!(
             server.recovery_requirement(name).is_none(),
             "{name}: {:?}",
-            server.launch_stop(&name).cloned()
+            server.launch_stop(name).cloned()
         );
     }
     // Its launch waits for the failed generation's retirement, then starts

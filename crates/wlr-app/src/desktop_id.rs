@@ -37,6 +37,23 @@ impl DesktopId {
         }
     }
 
+    /// Another reading could tell more: the display may not have been there yet.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.boot.is_none() || self.server.is_none()
+    }
+
+    /// One session that every test service runs in.
+    #[cfg(test)]
+    pub(crate) fn for_test(server: u32) -> Self {
+        Self {
+            boot: Some("test".into()),
+            server: Some(Lifetime {
+                pid: server,
+                starttime: 1,
+            }),
+        }
+    }
+
     pub(crate) fn compare(&self, other: &Self) -> Sameness {
         match (&self.boot, &other.boot) {
             (Some(one), Some(two)) if one == two => {}

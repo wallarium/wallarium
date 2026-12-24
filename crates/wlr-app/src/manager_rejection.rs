@@ -31,7 +31,6 @@
 //! internal key of the runtime: each member settles its own output's debt.
 use super::doubt::Holder;
 use super::*;
-use crate::manager_runtime::attempt::StopKind;
 use crate::manager_runtime::group_edit::Desired;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
@@ -63,17 +62,16 @@ struct Fallback {
     previous: Option<Assignment>,
     /// Whether the output was enabled before the change.
     enabled: bool,
-    recovery: Option<RecoveryFallback>,
+    stopped: Option<StoppedBefore>,
     /// The assignment the change saved. A later change of the output
     /// supersedes the fallback: nothing is rolled back.
     expected: Assignment,
 }
 
-/// The earlier recovery requirement and diagnostics of a blocked assignment
-/// (decision `manager/rollback-before-first-frame`).
+/// The previous assignment was stopped. The stop itself is in the record that the
+/// output goes back to (decision `manager/rollback-before-first-frame`).
 #[derive(Debug, Clone)]
-struct RecoveryFallback {
-    required: Option<protocol::Problem>,
+struct StoppedBefore {
     last_failure: Option<protocol::Problem>,
 }
 
@@ -365,28 +363,25 @@ impl Server {
                 && owners.preparing.is_none()
                 && output
                     .is_none_or(|output| output.pending.is_none() && output.candidate.is_none());
-            let recovery = output
+            let stopped = output
                 .filter(|output| {
                     idle && owners.showing.is_none()
                         && was_enabled
                         && before.is_some()
                         && output.confirmed.is_none()
                 })
-                .and_then(|output| {
-                    let required = self.launch_stop(name).cloned()?;
-                    Some(RecoveryFallback {
-                        required: Some(required),
-                        last_failure: output.last_failure.clone(),
-                    })
+                .filter(|_| self.launch_stop(name).is_some())
+                .map(|output| StoppedBefore {
+                    last_failure: output.last_failure.clone(),
                 });
-            let (rollback, enabled, recovery) =
+            let (rollback, enabled, stopped) =
                 match (owners.showing, self.rejections.fallbacks.get(name)) {
                     (None, _) if idle && !was_enabled => (before, false, None),
-                    (None, _) if recovery.is_some() => (before, true, recovery),
+                    (None, _) if stopped.is_some() => (before, true, stopped),
                     (None, Some(earlier))
                         if owes_change
                             && before == Some(&earlier.expected)
-                            && (!earlier.enabled || earlier.recovery.is_some())
+                            && (!earlier.enabled || earlier.stopped.is_some())
                             && earlier.previous.is_some() =>
                     {
                         // A pending replacement still rolls back to the settled
@@ -394,7 +389,7 @@ impl Server {
                         (
                             earlier.previous.as_ref(),
                             earlier.enabled,
-                            earlier.recovery.clone(),
+                            earlier.stopped.clone(),
                         )
                     }
                     (showing, earlier) => {
@@ -410,7 +405,7 @@ impl Server {
             let fallback = Fallback {
                 previous: rollback.cloned(),
                 enabled: rollback.is_some() && enabled,
-                recovery,
+                stopped,
                 expected: after.clone(),
             };
             self.rejections.fallbacks.insert(name.clone(), fallback);
@@ -1409,10 +1404,10 @@ impl Server {
             } else {
                 enabled.remove(name);
             }
-            if let Some(recovery) = &mut fallback.recovery {
+            if let Some(stopped) = &mut fallback.stopped {
                 let output = self.state.outputs.get_mut(name);
                 std::mem::swap(
-                    &mut recovery.last_failure,
+                    &mut stopped.last_failure,
                     &mut output
                         .expect("the blocked output still exists")
                         .last_failure,
@@ -1428,16 +1423,9 @@ impl Server {
             let Some(attempts) = self.attempts_of(name) else {
                 continue;
             };
-            let kind = StopKind::of_refusal(code);
-            let problem = crate::manager::problem(protocol::ProblemCode::ActivationFailed, reason);
             let refused = attempts.number();
-            attempts.go_back(of, kind, problem);
-            if let Some(required) = fallback.recovery.as_ref().and_then(|r| r.required.clone())
-                && attempts.waits_for_recover().is_none()
-            {
-                attempts.halt(StopKind::Repeats, required);
-            }
-            if fallback.recovery.is_some() {
+            attempts.go_back(of);
+            if fallback.stopped.is_some() {
                 self.recovery.supersede_try(name, refused);
             }
         }
@@ -1471,10 +1459,10 @@ impl Server {
                 ) = before;
                 let _ = self.desktop.set_manager(previous_manager);
                 for (name, fallback) in &mut restore {
-                    if let Some(recovery) = &mut fallback.recovery {
+                    if let Some(stopped) = &mut fallback.stopped {
                         let output = self.state.outputs.get_mut(name);
                         std::mem::swap(
-                            &mut recovery.last_failure,
+                            &mut stopped.last_failure,
                             &mut output
                                 .expect("the blocked output still exists")
                                 .last_failure,

@@ -689,7 +689,8 @@ fn no_second_merge_after_a_restart() {
     let assignments = [a.clone(), on(&a, "B")];
     {
         let store = crate::config::Store::open(&state).unwrap();
-        let mut server = Server::restore(store, &state, false).unwrap();
+        let mut server =
+            Server::restore(store, &state, crate::desktop_id::DesktopId::for_test(1)).unwrap();
         server.memory_roots = memory_roots(&root);
         server.recovery.test_capability(&root);
         server.desired = assignments
@@ -711,7 +712,8 @@ fn no_second_merge_after_a_restart() {
     }
     // The manager restarts: the cache is read before anything is planned.
     let store = crate::config::Store::reopen(&state).unwrap();
-    fixture.server = Server::restore(store, &state, false).unwrap();
+    fixture.server =
+        Server::restore(store, &state, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     fixture.server.memory_roots = memory_roots(&root);
     fixture.server.installation = crate::manager_runtime::install::Installation::fixture(&root);
     fixture.server.recovery.test_capability(&root);

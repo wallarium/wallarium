@@ -803,6 +803,46 @@ fn the_receipt_of_spent_video_memory_names_it_at_the_limit_too() {
     }
 }
 
+/// The picture of the previous wallpaper dies by itself while the next one still
+/// prepares. That stops the previous one, not the choice of the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_death_of_the_previous_process_does_not_stop_the_chosen_wallpaper() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    for unanswered in [false, true] {
+        let mut fixture = Fixture::new();
+        let (_, _, _peer) = showing_web(&mut fixture, true);
+        let next = Assignment {
+            output: "A".into(),
+            ..fixture.assignment("next")
+        };
+        let (candidate, _next_peer) = fixture.cpu_worker("A");
+        seam::hand_in_output_candidate(candidate);
+        let server = &mut fixture.server;
+        // The number of the showing process is taken.
+        server.state.reserve_group_root().unwrap();
+        server.poll().unwrap();
+        choose(server, &next);
+        let ticket = server.candidates["A"].ticket;
+        let old = server.active.get_mut("A").unwrap();
+        if unanswered {
+            old.owned.force_stop_for_test();
+        } else {
+            old.owned.request_stop().unwrap();
+        }
+        revision_wait_unobserved(old);
+        for _ in 0..3 {
+            server.poll().unwrap();
+        }
+        assert!(!server.active.contains_key("A"));
+        assert!(server.launch_stop("A").is_none(), "unanswered={unanswered}");
+        assert_eq!(server.desired["A"], next);
+        assert_eq!(server.candidates["A"].ticket, ticket);
+        assert!(server.rejections.owes("A"), "the change goes on");
+    }
+}
+
 /// The last allowed crash: the output now waits for the user, and the saved
 /// requirement says so. It named the end of the last process before, which a
 /// new service settles by itself, so the limit was lost with a restart.
@@ -845,7 +885,7 @@ fn a_crash_at_the_restart_limit_requires_recovery_for_the_limit() {
 #[test]
 fn web_browser_force_kill_waits_for_reap_and_release_waits_for_empty_scope() {
     let mut fixture = Fixture::new();
-    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let (_, ticket, _peer) = showing_web(&mut fixture, true);
     let scope = fixture.root.join(format!("web-{}", ticket.request));
     let events = scope.join("cgroup.events");
     let kill = scope.join("cgroup.kill");
@@ -1064,7 +1104,7 @@ fn web_browser_scope_create_error_withdraws_capability() {
 #[test]
 fn web_browser_scope_is_proven_only_by_its_removal() {
     let mut fixture = Fixture::new();
-    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let (_, ticket, _peer) = showing_web(&mut fixture, true);
     let scope = fixture.root.join(format!("web-{}", ticket.request));
     let late = scope.join("wlr-web-0123456789abcdef0123456789abcdef.scope");
     fs::create_dir(&late).unwrap();
@@ -1162,7 +1202,7 @@ fn deferred_apply_after_compositor_loss_is_launched() {
     server.poll_owned_recovery().unwrap();
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(server.candidates.contains_key("A"));
-    assert!(!server.fails_in_a_row("A"));
+    assert!(server.attempts["A"].failures().0 == 0);
 }
 
 /// During quiesce an orphaned browser of a reaped worker root is killed at

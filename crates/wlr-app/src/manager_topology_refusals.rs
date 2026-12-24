@@ -225,6 +225,11 @@ pub(crate) struct Refusals {
 impl Refusals {
     /// Loads the cache for this engine. An unreadable cache or invalid entries
     /// are logged and treated as empty so planning can recompute the refusals.
+    /// The engine that these refusals are of.
+    pub(crate) fn engine(&self) -> &str {
+        &self.engine.0
+    }
+
     pub(crate) fn load(store: &Store, engine: EngineVersion) -> Result<Self> {
         let decoded = match store.read_current_state(
             TOPOLOGY_REFUSALS_FILE,

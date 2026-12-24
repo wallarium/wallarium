@@ -78,8 +78,6 @@ mod shader_host;
 mod shared_host;
 // The user service manager behind one API: systemd on Linux, Unsupported
 // elsewhere (decision `platform/service-supervisor-adapter`).
-/// Nothing saves it yet: the first user drops the `cfg`.
-#[cfg(test)]
 mod desktop_id;
 #[cfg(target_os = "linux")]
 mod service_supervisor;
