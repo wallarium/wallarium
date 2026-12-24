@@ -199,26 +199,7 @@ fn the_loop_ends_with_the_session() {
     compositor_gone(server);
     start(server, "A").unwrap();
     report_later(server, WatchedOutputs::SessionOver);
-
-    let (_queue, requests) = std::sync::mpsc::sync_channel(1);
-    let receiver = ControlReceiver {
-        receiver: requests,
-        max_wait: ControlQueue::MANAGER.max_wait,
-        waker: server.waker.clone(),
-        clock: server.latency.clock.clone(),
-    };
-    let mut inputs = event_loop::LoopInputs {
-        receiver: &receiver,
-        signals: None,
-        accept: None,
-        endpoint: None,
-    };
-    let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(server)));
-    let mut publisher = control::Publisher::new(hub);
-    let stop = wlr_platform::StopToken::default();
-    let passes = std::sync::atomic::AtomicU64::new(0);
-    event_loop::run(server, &mut inputs, &mut publisher, &stop, &passes).unwrap();
-    assert_eq!(passes.into_inner(), 1);
+    run_until_the_loop_ends(server);
     assert!(!server.rejections.owes("A"), "the change has got its event");
     let failure = server.state.outputs["A"].last_failure.as_ref().unwrap();
     let reason = failure.message.as_deref();
