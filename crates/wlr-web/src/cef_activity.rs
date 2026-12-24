@@ -3,11 +3,13 @@ use crate::{CefViewId, WebError};
 use std::time::{Duration, Instant};
 
 /// How long a page may owe an answer or a picture: to its settings and sound, for a
-/// change of the picture, to become ready for a pause, to finish a pause or a resume.
+/// change of the picture, to become ready for a pause, to finish a pause or a resume. The
+/// browser itself may be silent for as long.
 /// Work of its own or a busy machine is no reason to give the page up sooner than a
 /// new browser would show its first picture.
 pub(crate) const PAGE_BUDGET: Duration = crate::CEF_FIRST_PAINT_BUDGET;
-/// The host waits for the helper's own verdict, and for its way there and back.
+/// The host waits for the helper's own verdict, and for its way there and back. A silent
+/// helper is given up before this.
 pub(crate) const ACK_BUDGET: Duration = PAGE_BUDGET.saturating_add(Duration::from_secs(5));
 
 /// Requested lifecycle of one isolated CEF browser, never a global engine switch.

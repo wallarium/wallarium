@@ -423,7 +423,7 @@ fn failed_host_pread_uses_final_or_leaves_counts_unknown() {
 fn stop_after_oom_propagates_a_typed_error_through_retirement() {
     for use_final in [false, true] {
         let mut peer = Peer::new();
-        let expired = u64::try_from(UI_HEARTBEAT_BUDGET.as_millis()).unwrap() + 1;
+        let expired = u64::try_from(PAGE_BUDGET.as_millis()).unwrap() + 1;
         let timeout = peer.health(expired).unwrap_err();
         assert!(
             timeout.to_string().contains("CEF UI heartbeat timeout"),
@@ -541,7 +541,7 @@ fn scope_stop_failure_preserves_typed_oom_cause() {
 
 fn peer_with_recovery_before_task_limit() -> Peer {
     let mut peer = Peer::new();
-    let expired = u64::try_from(UI_HEARTBEAT_BUDGET.as_millis()).unwrap() + 1;
+    let expired = u64::try_from(PAGE_BUDGET.as_millis()).unwrap() + 1;
     let timeout = peer.health(expired).unwrap_err();
     assert!(timeout.to_string().contains("CEF UI heartbeat timeout"));
     assert_eq!(
@@ -678,7 +678,8 @@ fn partial_status_cannot_become_heartbeat_or_wrapper_success_recovery() {
             assert!(wrapper.wait().unwrap().success());
             peer.owner.instance.child = Some(wrapper);
         }
-        assert!(peer.health(6000).is_err());
+        let expired = u64::try_from(PAGE_BUDGET.as_millis()).unwrap() + 1;
+        assert!(peer.health(expired).is_err());
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.retire();
     }

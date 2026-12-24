@@ -186,8 +186,8 @@ count/CLOEXEC/size, publication, sequence and generation before allocation. Stde
 
 `with_lifetime(CefLifetime::Continuous)` runs until stopped. The default remains
 `Bounded(20s)`; explicit bounded trials accept1second..1day. Legacy `with_timeout`
-keeps1..30seconds. First authored paint has10seconds; steady UI heartbeat has5seconds,
-anchored once at first paint. Host commands renew an independent5second bootstrap lease.
+keeps1..30seconds. First authored paint has30seconds, and so has a silent browser
+after it (one budget, `cef_activity::PAGE_BUDGET`); its exit is seen at once. Host commands renew an independent5second bootstrap lease.
 Host EOF or an expired lease kills the sandbox at once. `stop` kills the whole scope and
 waits for the kernel to tell that it is empty: the browser has nothing to save. Owned
 scopes use--collect, including failed exits.

@@ -33,6 +33,7 @@ pub use fixture::CefHelperFixture;
 
 use rustix::fs::OFlags;
 
+use crate::cef_activity::PAGE_BUDGET;
 use crate::cef_caps::{self, ResourceCounts};
 use crate::cef_gpu::{Angle, BrowserProfile};
 use crate::cef_gpu_frames::{self, CopyWorker, GpuFrameSink};
@@ -44,7 +45,6 @@ use crate::{
     WebAssets, WebError,
 };
 
-const UI_HEARTBEAT_BUDGET: Duration = Duration::from_secs(5);
 // For a first frame that was sent in time and is still in the channel.
 const ACCELERATED_FIRST_PAINT_GRACE_NS: u64 = 200_000_000;
 
@@ -3281,7 +3281,7 @@ impl Instance {
         let first_paint_expired = startup_expired && self.first_paint.is_none();
         let heartbeat_expired = self
             .last_ui_progress()
-            .is_some_and(|last| now.duration_since(last) > UI_HEARTBEAT_BUDGET);
+            .is_some_and(|last| now.duration_since(last) > PAGE_BUDGET);
         let timeout_pending = first_paint_expired || heartbeat_expired;
         let final_reason = self.supervisor.final_reason();
         if !status_drained
@@ -4380,6 +4380,109 @@ mod tests {
             Instant::now() + CEF_FIRST_PAINT_BUDGET,
         );
         session.stop().expect("clean stop");
+    }
+    /// The browser process of `session`: the one that started the zygotes.
+    fn browser(session: &CefInstance) -> u32 {
+        snapshot(session)
+            .into_iter()
+            .find(|pid| {
+                let mut children = Vec::new();
+                descendants(*pid, &mut children);
+                children.iter().any(|child| {
+                    std::fs::read_to_string(format!("/proc/{child}/status"))
+                        .is_ok_and(|status| status.contains(&format!("\nPPid:\t{pid}\n")))
+                        && std::fs::read_to_string(format!("/proc/{child}/cmdline"))
+                            .is_ok_and(|line| line.contains("--type=zygote"))
+                })
+            })
+            .expect("the browser runs its zygotes")
+    }
+    fn signal(pid: u32, signal: rustix::process::Signal) {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        rustix::process::kill_process(pid, signal).expect("signal the owned browser");
+    }
+    /// Services the page for `time`; the error that ends it.
+    fn serviced(session: &mut CefInstance, time: Duration) -> Result<(), WebError> {
+        let until = Instant::now() + time;
+        while Instant::now() < until {
+            let mut page = session.view_mut(crate::CefViewId::FIRST).unwrap();
+            if let CefPoll::Frame(frame) = page.poll_frame()? {
+                page.recycle_paint(frame)?;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+    fn running() -> CefInstance {
+        let config = configuration()
+            .with_lifetime(CefLifetime::Continuous)
+            .expect("continuous");
+        let viewport = Viewport::new(128, 96).expect("viewport");
+        let mut session =
+            CefInstance::launch_project(&config, timed_project(), viewport).expect("launch");
+        let until = Instant::now() + CEF_FIRST_PAINT_BUDGET;
+        painted(&mut session, crate::CefViewId::FIRST, until);
+        session
+    }
+    /// A busy machine keeps the browser's main thread from running for ten seconds. Nothing
+    /// is given up: the same browser then takes the pause and the resume it was asked for.
+    #[test]
+    #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
+    fn a_browser_silent_for_ten_seconds_goes_on() {
+        let mut session = running();
+        let pid = browser(&session);
+        signal(pid, rustix::process::Signal::STOP);
+        session
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .request_browser_activity(crate::CefBrowserActivity::Paused)
+            .expect("request");
+        let silent = serviced(&mut session, Duration::from_secs(10));
+        signal(pid, rustix::process::Signal::CONT);
+        silent.unwrap_or_else(|error| panic!("{:?}: {error}", session.recovery_reason()));
+        until_activity(&mut session, crate::CefBrowserActivityStatus::Paused).expect("pause");
+        session
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .request_browser_activity(crate::CefBrowserActivity::Active)
+            .expect("request");
+        until_activity(&mut session, crate::CefBrowserActivityStatus::Active).expect("resume");
+        painted(
+            &mut session,
+            crate::CefViewId::FIRST,
+            Instant::now() + CEF_FIRST_PAINT_BUDGET,
+        );
+        assert_eq!(browser(&session), pid, "the same browser");
+        session.stop().expect("clean stop");
+    }
+    /// A browser that hangs for good is given up once the budget is over, and may be started
+    /// again. Stopping one never waits for that.
+    #[test]
+    #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
+    fn a_hung_browser_is_given_up_after_the_page_budget_and_stops_at_once() {
+        for given_up in [false, true] {
+            let mut session = running();
+            let tree = snapshot(&session);
+            signal(browser(&session), rustix::process::Signal::STOP);
+            let hung = Instant::now();
+            if given_up {
+                let error = serviced(&mut session, PAGE_BUDGET + Duration::from_secs(5))
+                    .expect_err("a hung browser is given up");
+                let after = hung.elapsed();
+                assert!(after > PAGE_BUDGET - Duration::from_secs(2), "{after:?}");
+                assert_eq!(
+                    session.recovery_reason(),
+                    Some(CefRecoveryReason::HeartbeatTimeout),
+                    "{error}"
+                );
+            } else {
+                serviced(&mut session, Duration::from_secs(1)).expect("not judged yet");
+            }
+            let stopping = Instant::now();
+            session.stop().expect("clean stop");
+            assert!(stopping.elapsed() < Duration::from_secs(3));
+            assert_dead(&tree);
+        }
     }
     #[test]
     #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
