@@ -969,3 +969,34 @@ fn previews_of_a_set_coalesce_like_one_output() {
         ])
     );
 }
+
+/// A property in a `change` goes to the running wallpaper, as it did with a command
+/// of its own: no new process.
+#[test]
+fn a_property_in_a_change_reaches_the_running_wallpaper() {
+    let mut fixture = Fixture::new();
+    let project = scene(&fixture, "CPU-1").project;
+    let path = fixture.root.join("config.toml");
+    let text = format!("[monitor.CPU-1]\nwallpaper = \"{}\"\n", project.display());
+    fs::write(&path, text).unwrap();
+    let (desk, shown) = settings::Desk::acting(&path, &["CPU-1"]);
+    fixture.install(shown);
+    fixture.server.enabled.insert("CPU-1".into());
+    let (mut worker, mut peer) = fixture.cpu_worker("CPU-1");
+    worker.stage = Stage::Active;
+    fixture.server.active.insert("CPU-1".into(), worker);
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    fixture.server.settings = Some(Arc::clone(&desk));
+
+    let change = json!({"wallpapers": [{"wallpaper": project, "properties": {"tint": "#ff0000"}}]});
+    let change = serde_json::from_value(change).unwrap();
+    let prepared = desk.prepare(&change).ok().unwrap();
+    let stop = wlr_platform::StopToken::default();
+    let conn = &mut control::ControlConn::internal();
+    fixture.server.adopt(conn, prepared, &stop).unwrap();
+    assert_tint_command(&mut peer, [1.0, 0.0, 0.0], None);
+    assert!(fixture.server.candidates.is_empty());
+    assert!(!fixture.server.rejections.owes("CPU-1"));
+    let saved = &fixture.server.desired["CPU-1"].properties["tint"];
+    assert_eq!(*saved, wlr_content::PropertyValue::Color([1.0, 0.0, 0.0]));
+}

@@ -515,6 +515,9 @@ enum ApplyOrigin {
         restricted: bool,
     },
     WallpaperAudio,
+    /// The settings file asks for it. The document is complete for the outputs
+    /// that differ; those that are not selected stay stopped.
+    Settings,
     /// Restore the saved intent during manager start-up.
     Restore,
 }
@@ -3000,6 +3003,7 @@ struct Quiesce {
 
 /// The boot-independent intent directory can seed a new boot store.
 fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Result<()> {
+    let intent_directory = intent;
     let store = Store::open(directory)?;
     // The lock is held, so a socket here is what a manager left that has ended.
     // At once: to `quiesce` a socket nobody listens on is a service that leaves.
@@ -3093,7 +3097,7 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
     server.intent_restored = true;
     // What the restore has started stays where the file asks for the same.
     if let Some(path) = settings {
-        server.follow_settings(path)?;
+        server.follow_settings(path, intent_directory)?;
     }
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
     let front = std::sync::Arc::new(control::Front::new(
@@ -4041,6 +4045,7 @@ impl Server {
                 if runtime_active == self.runtime_active() {
                     self.store_owed = false;
                 }
+                self.note_stopped(false);
                 // Once startup has restored the enabled set, a committed
                 // Store update can also update the disk-backed intent. Shared
                 // retirement can save failure facts during an accepted quiesce;
@@ -4333,7 +4338,11 @@ impl Server {
             }
             _ => BTreeSet::new(),
         };
+        let stops_all = matches!(command, ManagerCommand::Stop { outputs: None });
         let result = self.execute_command(conn, command, stop, &blocked);
+        if stops_all {
+            self.note_stopped(true);
+        }
         // A command that saved no intent drops its records with it.
         self.pending_wallpapers = None;
         self.sound_only_outputs.clear();

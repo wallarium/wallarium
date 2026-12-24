@@ -813,8 +813,6 @@ impl Server {
         }
     }
 
-    /// Executes a mutating request. A failed result write leaves the
-    /// command's outcome intact.
     /// Runs one command of a client; its refusal is the reply.
     fn answer(
         &mut self,
@@ -859,6 +857,8 @@ impl Server {
         }
     }
 
+    /// Executes a mutating request. A failed result write leaves the
+    /// command's outcome intact.
     pub(super) fn handle_request(
         &mut self,
         conn: &mut ControlConn<'_>,

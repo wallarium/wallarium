@@ -186,10 +186,10 @@ impl<'a> Resolver<'a> {
         directory: PathBuf,
     ) -> Assignment {
         let mut assignment = Assignment::new(monitor.connector(), &directory);
-        // A preset is told as laid over its base: clients find the sound of the
-        // wallpaper by `project`.
-        if let Some(base) = project.dependencies.first() {
-            assignment.project.clone_from(&base.root);
+        // A preset is told as laid over the wallpaper it changes, the last one of
+        // its chain: clients find the sound by `project`.
+        if let Some(base) = &project.base {
+            assignment.project.clone_from(&base.directory);
             assignment.preset = Some(directory.clone());
         }
         let fps = effective.fps.value;

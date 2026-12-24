@@ -5089,7 +5089,7 @@ fn choosing_the_shown_wallpaper_again_reads_changed_files_only() {
     let ask = |server: &mut Server, asked| {
         let names = BTreeSet::from(["A".to_owned()]);
         let before = server.desired.clone();
-        server.follow_command(&names, &names, &before, asked);
+        server.follow_command(&names, &names, &before, asked, &BTreeSet::new());
         server.launch_owed(true).unwrap();
         server.candidates.contains_key("A")
     };

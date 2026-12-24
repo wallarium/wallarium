@@ -1968,3 +1968,6 @@ mod monitors_come_back;
 
 #[path = "end_not_proven.rs"]
 mod end_not_proven;
+
+#[path = "settings_stories.rs"]
+mod settings_stories;

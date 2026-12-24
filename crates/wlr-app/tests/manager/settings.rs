@@ -18,7 +18,7 @@ impl Fixture {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("config.toml");
         std::fs::write(&path, GOOD).unwrap();
-        let desk = Desk::new(&path).unwrap();
+        let desk = Desk::new(&path, None).unwrap();
         desk.set_monitors(both(Some(true)));
         desk.take_text(Ok(GOOD.into()));
         Self { desk, directory }
@@ -39,7 +39,8 @@ impl Fixture {
 
     /// What is on its way into the file.
     fn settled(&self) -> String {
-        self.desk.state().settled.clone().unwrap()
+        let state = self.desk.state();
+        edited(state.settled.as_ref().unwrap(), &changes(state.shown()))
     }
 
     fn shown(&self, output: &str, revision: u64) {
@@ -90,14 +91,58 @@ fn only_a_text_without_mistakes_replaces_the_acting_one() {
 /// says nothing, and a change is refused with the reason.
 #[test]
 fn an_unreadable_file_at_the_start_is_not_an_empty_one() {
-    let desk = Desk::new(Path::new("/nonexistent/config.toml")).unwrap();
-    desk.take_text(Err(ReadError::NotAFile));
+    let fixture = Fixture::new("unreadable");
+    let directory = fixture.directory.join("folder.toml");
+    std::fs::create_dir(&directory).unwrap();
+    let desk = Desk::new(&directory, None).unwrap();
+    desk.read_file();
     assert_eq!(desk.state().text(), None);
     let refused = desk.prepare(&SettingsChange::default()).err().unwrap();
     assert_eq!(refused.code, ErrorCode::ConfigInvalid);
 
-    desk.take_text(Err(ReadError::Missing));
+    std::fs::remove_dir(&directory).unwrap();
+    desk.read_file();
     assert_eq!(desk.state().text().as_deref(), Some(""));
+}
+
+/// A broken or empty file at the start: the copy of the last good text acts, and
+/// the status says so.
+#[test]
+fn the_copy_acts_when_the_file_gives_no_text_at_the_start() {
+    let fixture = Fixture::new("copy");
+    let copy = fixture.directory.join("last-good.toml");
+    let path = fixture.directory.join("config.toml");
+    let start = || Desk::new(&path, Some(copy.clone())).unwrap();
+    let desk = start();
+    desk.read_file();
+    desk.copy(GOOD);
+    for (text, problems) in [("", 0), ("[monitor.DP-1]\nfps = 0\n", 1)] {
+        std::fs::write(&path, text).unwrap();
+        let desk = start();
+        desk.read_file();
+        assert_eq!(desk.state().text().as_deref(), Some(GOOD), "{text:?}");
+        let status = desk.status();
+        assert_eq!(status.problems.len(), problems);
+        assert!(problems > 0 || matches!(status.state, ConfigState::Failed { .. }));
+    }
+}
+
+/// The person changes the same after the choice of a client: the later one counts,
+/// also over a change that was shown and could not be written.
+#[test]
+fn a_later_edit_of_the_person_drops_a_change_of_the_same() {
+    for waits in [true, false] {
+        let fixture = Fixture::new(if waits { "later-waits" } else { "later-shown" });
+        fixture.accept(25, &["DP-1"], 4);
+        if !waits {
+            fixture.shown("DP-1", 4);
+        }
+        fixture.desk.state().stale = false;
+        let later = "[monitor.DP-1]\nwallpaper = \"none\"\nfps = 40\n";
+        fixture.desk.take_text(Ok(later.into()));
+        assert_eq!(fixture.text(), later);
+        assert!(fixture.desk.state().stale);
+    }
 }
 
 /// A change acts at once and is written when the last monitor has shown it.
@@ -113,7 +158,7 @@ fn a_change_goes_into_the_file_as_a_whole_once_all_have_shown_it() {
     assert_eq!(fixture.settled(), GOOD);
     fixture.shown("DP-1", 4);
     assert!(fixture.settled().contains("fps = 25"));
-    assert!(!fixture.desk.state().unwritten.is_empty());
+    assert_eq!(fixture.desk.state().shown().len(), 1);
 }
 
 /// One monitor that does not show it undoes it on all, and what was accepted after
@@ -141,7 +186,7 @@ fn a_choice_nobody_has_seen_goes_with_the_one_that_replaces_it() {
     fixture.failed("DP-1", 4, RejectedCode::Superseded);
     assert_eq!(fixture.settled(), GOOD, "not shown, not written");
     fixture.accept(26, &["DP-1"], 5);
-    assert_eq!(fixture.desk.state().waiting.len(), 1);
+    assert_eq!(fixture.desk.state().pending.len(), 1);
     fixture.failed("DP-1", 6, RejectedCode::ActivationFailed);
     assert_eq!(fixture.text(), GOOD);
 }

@@ -4,11 +4,7 @@
 //! wallpaper or a monitor this machine does not have is no problem of the file.
 //! The sentences are here; `wlr-config` gives codes and parameters.
 
-use std::{
-    borrow::Cow,
-    io::Write as _,
-    path::Path,
-};
+use std::{borrow::Cow, io::Write as _, path::Path};
 
 use anyhow::{Result, bail};
 use wlr_config::{

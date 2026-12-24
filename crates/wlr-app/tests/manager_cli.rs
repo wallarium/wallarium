@@ -1754,7 +1754,7 @@ fn settings_file(fixture: &mut Fixture) -> PathBuf {
     }
     let intent = fixture.root.join("intent");
     fs::DirBuilder::new().mode(0o700).create(&intent).unwrap();
-    let seen = serde_json::json!({"version":1,"outputs":{"CPU-1":{},"CPU-2":{}}});
+    let seen = serde_json::json!({"version":2,"outputs":{"CPU-1":{},"CPU-2":{}}});
     let seen_path = write_json(fixture, "intent/outputs.json", &seen);
     fs::set_permissions(seen_path, fs::Permissions::from_mode(0o600)).unwrap();
     let path = fixture.root.join("config.toml");
@@ -1830,6 +1830,9 @@ fn the_service_follows_the_settings_file_and_undoes_a_change_that_fails() {
     assert!(outputs[1]["desired"].is_null(), "{reply}");
     assert_eq!(status["settings"]["pointer"], false, "{reply}");
     assert_eq!(status["wallpapers"][0]["audio"]["volume"], 30, "{reply}");
+    assert_eq!(status["wallpapers"][0]["name"], "meadow", "{reply}");
+    assert_eq!(outputs[0]["wallpaper"], "meadow", "{reply}");
+    assert_eq!(status["config"]["state"]["state"], "waiting", "{reply}");
 
     // There is no display to show it on: all of it is undone, and the file was
     // never touched.
@@ -1864,10 +1867,6 @@ fn the_service_follows_the_settings_file_and_undoes_a_change_that_fails() {
             assert_eq!(output.wallpaper.as_deref(), Some("777"), "{output:?}");
             assert_eq!(status.outputs[1].wallpaper.as_deref(), Some("meadow"));
             assert!(status.outputs[1].absent.is_none(), "{status:?}");
-            let named = |one: &wlr_control::protocol::WallpaperStatus| {
-                one.name.as_deref() == Some("meadow") && one.key.ends_with("meadow")
-            };
-            assert!(status.wallpapers.iter().any(named), "{status:?}");
             break;
         }
         assert!(Instant::now() < deadline, "{status:?}");
@@ -1886,5 +1885,74 @@ fn the_service_follows_the_settings_file_and_undoes_a_change_that_fails() {
         "{refused:?}"
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    fixture.stop_controller();
+}
+
+/// A stop is no setting: the file stays as it is, a reboot and an edit of the file
+/// leave the monitor stopped, and a choice of a wallpaper starts it.
+#[test]
+fn a_stopped_monitor_stays_stopped_until_a_wallpaper_is_chosen_for_it() {
+    let mut fixture = Fixture::new();
+    let path = settings_file(&mut fixture);
+    let before = fs::read_to_string(&path).unwrap();
+    fixture.serve();
+    wait_for_wallpaper(&fixture, "aurora");
+    let stopped = fixture.command("stop", &[]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    fixture.stop_controller();
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    // A new boot: nothing is left in the runtime directory.
+    fixture.boot = "state-2";
+    fixture.serve();
+    let wanted = |fixture: &Fixture, fps: u32| {
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        loop {
+            let output = controller_state(fixture).outputs.remove(0);
+            if output
+                .desired
+                .as_ref()
+                .is_some_and(|one| one.fps == Some(fps))
+            {
+                return output;
+            }
+            assert!(Instant::now() < deadline, "{output:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let output = wanted(&fixture, 30);
+    assert!(!output.enabled, "{output:?}");
+    assert!(output.last_rejected.is_none(), "{output:?}");
+    fs::write(&path, before.replace("# calm\n", "# calm\nfps = 24\n")).unwrap();
+    let output = wanted(&fixture, 24);
+    assert!(
+        !output.enabled && output.last_rejected.is_none(),
+        "{output:?}"
+    );
+
+    let request = serde_json::json!({"monitors":[
+        {"outputs":["CPU-1"],"set":{"wallpaper":"canyon"}}]});
+    let request = write_json(&fixture, "change.json", &request);
+    let changed = fixture.command("change", &[&request]);
+    assert!(changed.status.success(), "{changed:?}");
+    let reply: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+    let output = &reply["status"]["outputs"][0];
+    assert_eq!(output["enabled"], true, "{reply}");
+
+    // The start fails without a display: the monitor is stopped again, with the
+    // wallpaper of the file.
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    loop {
+        let output = controller_state(&fixture).outputs.remove(0);
+        let project = output.desired.as_ref().map(|one| &one.project);
+        if !output.enabled && project.is_some_and(|project| project.ends_with("aurora")) {
+            let rejected = output.last_rejected.unwrap();
+            assert!(rejected.project.ends_with("canyon"), "{rejected:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{output:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!fs::read_to_string(&path).unwrap().contains("canyon"));
     fixture.stop_controller();
 }

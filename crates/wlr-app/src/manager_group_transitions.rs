@@ -2984,6 +2984,15 @@ impl Server {
     ) -> Result<bool> {
         let selected = command.outputs();
         let removed = command.removed().cloned().unwrap_or_default();
+        // One way for whatever the settings ask for, with Shared processes or
+        // without.
+        let from_settings = matches!(
+            command,
+            ManagerCommand::Apply {
+                origin: ApplyOrigin::Settings,
+                ..
+            }
+        );
         self.check_removal(&removed)?;
         let restore = matches!(
             command,
@@ -3135,7 +3144,7 @@ impl Server {
             || !self.launches().is_empty()
             || !planned.groups.is_empty()
             || setting_changes
-            || !removed.is_empty()
+            || from_settings
             || self.candidates.keys().any(|name| recovers_handoff(name));
         match &incoming {
             Some(RuntimeConfig::Independent(config)) => {
@@ -3151,7 +3160,7 @@ impl Server {
                         || self.output_held_by_group(name)
                         || self.launch_owed_for(name)
                 });
-                if !concerned && !setting_changes && removed.is_empty() {
+                if !concerned && !setting_changes && !from_settings {
                     return Ok(false);
                 }
             }

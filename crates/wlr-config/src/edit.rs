@@ -55,7 +55,7 @@ pub enum Change {
 
 impl Change {
     /// Sections from the top of the file, and the key.
-    fn path(&self) -> (Vec<String>, String) {
+    pub(crate) fn path(&self) -> (Vec<String>, String) {
         let (sections, key) = match self {
             Self::Monitor(name, setting) => {
                 (vec!["monitor".to_owned(), name.to_string()], setting.key())

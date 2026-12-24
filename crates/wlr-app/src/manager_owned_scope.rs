@@ -1811,7 +1811,8 @@ impl Server {
                 if let Some(until) = attempts.resumes_at() {
                     return Some(until).filter(pending);
                 }
-                if attempts.failures().0 == 0 || !self.output_running(name) {
+                let counts = attempts.failures().0 > 0 || self.last_shown_is_open(name);
+                if !counts || !self.output_running(name) {
                     return None;
                 }
                 match attempts.running_since() {

@@ -1231,12 +1231,16 @@ impl Server {
         let running: BTreeSet<String> = self
             .attempts
             .iter()
-            .filter(|(name, attempts)| attempts.failures().0 > 0 && self.output_running(name))
+            .filter(|(name, attempts)| {
+                (attempts.failures().0 > 0 || self.last_shown_is_open(name))
+                    && self.output_running(name)
+            })
             .map(|(name, _)| name.clone())
             .collect();
         for (name, attempts) in &mut self.attempts {
             attempts.observe(attempts.number(), running.contains(name), now);
         }
+        self.note_last_shown(now);
     }
 
     /// The restart of the wallpaper of `name` for the typed status; `None` while
