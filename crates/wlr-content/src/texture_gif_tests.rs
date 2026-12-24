@@ -394,8 +394,9 @@ fn video_textures_are_explicit_refusals() {
 #[test]
 fn the_pool_never_refuses_a_sheet_that_fits_in_turn() {
     let pool = frame_pool::test_pool(4);
-    // Every frame alike: easy to compress. Noise: grows when compressed.
-    for noise in [false, true] {
+    // As made by `page`, compressed frames are a little larger than raw ones; a
+    // pattern takes less than half, and noise does not compress at all.
+    for pixels in ["page", "pattern", "noise"] {
         let mut sheet = Sheet::grid(&[0.1]);
         sheet.pages = vec![[128, 128]; 6];
         sheet.frame = [32, 32];
@@ -403,11 +404,14 @@ fn the_pool_never_refuses_a_sheet_that_fits_in_turn() {
             .map(|i| (i / 4, 0.1, [(i % 4 * 32) as f32, 0., 32., 0., 0., 32.]))
             .collect();
         let mut data = sheet.bytes();
-        if noise {
-            let first = 18 + 28 + 9 + 4;
-            for page in data[first..].as_chunks_mut::<{ 24 + 128 * 128 * 4 }>().0 {
-                for (i, byte) in (0u32..).zip(&mut page[24..]) {
-                    *byte = (i.wrapping_mul(2_654_435_761) >> 13) as u8;
+        let first = 18 + 28 + 9 + 4;
+        let mut noise = noise();
+        for page in data[first..].as_chunks_mut::<{ 24 + 128 * 128 * 4 }>().0 {
+            for (i, byte) in (0u32..).zip(&mut page[24..]) {
+                match pixels {
+                    "page" => {}
+                    "pattern" => *byte = (i.wrapping_mul(2_654_435_761) >> 13) as u8,
+                    _ => *byte = noise.next().unwrap(),
                 }
             }
         }
@@ -423,7 +427,11 @@ fn the_pool_never_refuses_a_sheet_that_fits_in_turn() {
         for limit in (page..8 * page).step_by(4096) {
             let in_turn = decode(None, limit).ok();
             admitted += usize::from(in_turn.is_some());
-            assert_eq!(decode(Some(&pool), limit).ok(), in_turn, "limit {limit}");
+            assert_eq!(
+                decode(Some(&pool), limit).ok(),
+                in_turn,
+                "{pixels}, limit {limit}"
+            );
         }
         assert!(admitted > 0);
     }
@@ -459,7 +467,7 @@ fn more_frames_begin_as_soon_as_the_stored_ones_turn_out_small() {
     let work = round.work().frames;
     assert_eq!(work, 2);
     assert!(!store.fits(3, round.held(&round.work()) + level));
-    round.store(0, &vec![0; level], [0; 2]);
+    round.in_work(0).store(&vec![0; level], [0; 2]);
     // The first one took next to nothing, so another two may be in work.
     begin(2);
     assert_eq!(round.work().frames, 2);
@@ -467,15 +475,19 @@ fn more_frames_begin_as_soon_as_the_stored_ones_turn_out_small() {
 
 /// Bytes that LZ4 takes to a little over half their size.
 fn half_noise(bytes: usize) -> Vec<u8> {
-    let mut state = 1_u32;
-    (0..bytes)
-        .map(|at| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            if at % 64 < 36 { state as u8 } else { 0 }
-        })
+    noise()
+        .zip(0..bytes)
+        .map(|(byte, at)| if at % 64 < 36 { byte } else { 0 })
         .collect()
+}
+
+fn noise() -> impl Iterator<Item = u8> {
+    std::iter::successors(Some(1_u32), |&state| {
+        let state = state ^ state << 13;
+        let state = state ^ state >> 17;
+        Some(state ^ state << 5)
+    })
+    .map(|state| (state >> 11) as u8)
 }
 
 /// A frame is compressed while others end and new ones take their room. What was
@@ -513,16 +525,128 @@ fn a_frame_that_ends_late_is_not_charged_for_those_that_ended_before() {
     // The first frame is compressed for a long time.
     let late = store.pack(&pixels, [0; 2]).unwrap();
     for slot in 1..4 {
-        round.store(slot, &pixels, [0; 2]);
+        round.in_work(slot).store(&pixels, [0; 2]);
     }
     let mut slot = 4;
     while store.fits(2, round.held(&round.work()) + level) {
         begin();
-        round.store(slot, &pixels, [0; 2]);
+        round.in_work(slot).store(&pixels, [0; 2]);
         slot += 1;
     }
     assert!(slot > 4, "others took the room of those that ended");
     assert!(round.work().refused.is_none());
     let held = round.held(&round.work());
     store.put(0, late, held).unwrap();
+}
+
+#[test]
+fn a_panicking_job_ends_the_round_and_reaches_the_caller() {
+    let (sender, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let layout = FrameLayout::rgba([2, 2]);
+        let store = FrameStoreBuilder::new(layout, 8, 1 << 20, "sheet.tex").unwrap();
+        let round = Round {
+            store: &store,
+            page_bytes: 64,
+            level_bytes: 16,
+            // One frame at a time, so the caller waits for the panicking one.
+            workers: 1,
+            work: Mutex::default(),
+            stored: Condvar::new(),
+        };
+        let frame = Frame {
+            page: 0,
+            origin: [0; 2],
+            seconds: 1.,
+        };
+        let mut frames: VecDeque<_> = (0..8).map(|slot| (slot, &frame)).collect();
+        let parts = std::iter::from_fn(|| round.next(&mut frames, &mut None));
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            frame_pool::test_pool(2).run(parts, |_| {
+                let _in_work = round.in_work(0);
+                panic!("a job fails");
+            });
+        }));
+        let _ = sender.send((ended.is_err(), round.work().frames));
+    });
+    let ended = done.recv_timeout(Duration::from_secs(20));
+    assert_eq!(ended, Ok((true, 0)), "the caller must not wait for ever");
+}
+
+/// Plays one page of four frames, and room for the next page, in every order in
+/// which jobs can begin and end. A page that fits when it is read in turn must
+/// be stored in all of them, within the budget.
+#[test]
+fn every_order_of_beginning_and_ending_stores_a_page_that_fits_in_turn() {
+    let layout = FrameLayout::rgba([16, 16]);
+    let level = 16 * 16 * 4;
+    let page = 4 * level;
+    let kinds = [
+        vec![0; level],
+        half_noise(level),
+        noise().take(level).collect(),
+    ];
+    let packed = |pixels: &Vec<u8>| {
+        let store = FrameStoreBuilder::new(layout, 2, usize::MAX, "sheet.tex").unwrap();
+        let frame = store.pack(pixels, [0; 2]).unwrap();
+        store.put(0, frame, 0).unwrap();
+        store.stored_bytes()
+    };
+    for pixels in &kinds {
+        let in_turn = 5 * packed(pixels) + level + page + level;
+        for limit in (in_turn..in_turn + 2 * page).step_by(97) {
+            // Choices taken at every step, the last one changed first.
+            let mut choices: Vec<(usize, usize)> = Vec::new();
+            loop {
+                let store = FrameStoreBuilder::new(layout, 5, limit, "sheet.tex").unwrap();
+                store.set(4, pixels, [0; 2], page + level).unwrap();
+                let round = Round {
+                    store: &store,
+                    page_bytes: page,
+                    level_bytes: level,
+                    workers: 4,
+                    work: Mutex::default(),
+                    stored: Condvar::new(),
+                };
+                let (mut in_work, mut begun, mut next) = (Vec::new(), 0, Some(page));
+                let mut step = 0;
+                loop {
+                    let begins = round.begins(&round.work(), 4 - begun, next);
+                    let options = in_work.len() + usize::from(begins.is_some());
+                    if options == 0 {
+                        break;
+                    }
+                    if step == choices.len() {
+                        choices.push((0, options));
+                    }
+                    let choice = choices[step].0;
+                    step += 1;
+                    if choice < in_work.len() {
+                        let frame: InWork<'_, '_, '_> = in_work.remove(choice);
+                        frame.store(pixels, [0; 2]);
+                    } else if let Some(Begin::Page) = begins {
+                        round.work().ahead = next.take().unwrap();
+                    } else {
+                        round.work().frames += 1;
+                        in_work.push(round.in_work(begun));
+                        begun += 1;
+                    }
+                    let held = round.held(&round.work());
+                    assert!(store.fits(0, held), "limit {limit}: {choices:?}");
+                }
+                assert_eq!(begun, 4, "limit {limit}: {choices:?}");
+                assert!(round.work().refused.is_none(), "limit {limit}: {choices:?}");
+                while let Some(&(choice, options)) = choices.last() {
+                    if choice + 1 < options {
+                        choices.last_mut().unwrap().0 += 1;
+                        break;
+                    }
+                    choices.pop();
+                }
+                if choices.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
 }

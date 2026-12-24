@@ -755,8 +755,8 @@ fn refraction_normal(
 }
 
 /// Audio response of an emitter or operator (decision `particles/sound-emitter-pulse-law`). Mode 0 (the combo default) leaves the
-/// other fields inert. Absent fields take the `effects/pulse` editor defaults
-/// (bands 0..1, bounds 0.5..1, exponent 1), not upstream's unimplemented ones.
+/// other fields inert. Absent fields take the defaults the engine documents for an
+/// emitter (bands 0..1, bounds 0.8..1); the exponent is 1.
 fn audio_response(
     component: &Value,
     props: &Value,
@@ -785,7 +785,7 @@ fn audio_response(
         ],
         bounds: vector::<2>(
             component.get("audioprocessingbounds"),
-            [0.5, 1.],
+            [0.8, 1.],
             props,
             asset,
         )?,

@@ -380,6 +380,27 @@ fn exact_cap_services_at_the_average_not_the_last_hold() {
     }
 }
 
+/// Decision `particles/late-time-is-dropped`: the particles keep up with the slowest
+/// output that shows the scene, under the cap applied to it now.
+#[test]
+fn planned_interval_follows_the_slowest_shown_output_and_its_applied_cap() {
+    let mut core = core(vec![120, 60]);
+    let interval = |fps: f64| Duration::from_secs_f64(1.0 / fps);
+    assert_eq!(core.planned_interval(), None);
+    for index in 0..2 {
+        core.slot(index).attached = true;
+        core.slot(index).active = true;
+    }
+    assert_eq!(core.planned_interval(), Some(interval(60.)));
+    // Windows over the second output lower its cap, and it returns.
+    core.set_member_interval(1, interval(15.));
+    assert_eq!(core.planned_interval(), Some(interval(15.)));
+    core.set_member_interval(1, interval(60.));
+    assert_eq!(core.planned_interval(), Some(interval(60.)));
+    core.slot(1).active = false;
+    assert_eq!(core.planned_interval(), Some(interval(120.)));
+}
+
 #[test]
 fn particle_frame_interval_uses_attached_outputs_that_can_present() {
     let mut core = core(vec![120, 30]);
@@ -2538,6 +2559,11 @@ mod gpu {
         let times = [0, 16, 33, 50, 500, 1_000, 1_017];
         for path in [heavy.as_path(), fixtures.as_path()] {
             let mut ordinary = producer(&gpu, path);
+            // The times jump: particles drop a delay on both paths alike, to the
+            // nanosecond of the interval the source plans with.
+            ordinary
+                .renderer_mut()
+                .set_planned_interval(Duration::from_secs_f64(1.0 / 60.0));
             let mut core = gpu_core(producer(&gpu, path), vec![60]);
             core.slot(0).attached = true;
             core.slot(0).active = true;
@@ -2670,6 +2696,11 @@ mod gpu {
         for (path, check_parallax) in [(&heavy, false), (&layered, true)] {
             let edit: fn(&mut wlr_content::Scene) = if check_parallax { parallax } else { |_| {} };
             let mut ordinary = producer_with(&gpu, path, edit);
+            // The times jump: particles drop a delay on both paths alike, to the
+            // nanosecond of the interval the source plans with.
+            ordinary
+                .renderer_mut()
+                .set_planned_interval(Duration::from_secs_f64(1.0 / 60.0));
             let mut centred = check_parallax.then(|| producer_with(&gpu, path, edit));
             let source = Arc::new(SharedSource::new(gpu_core(
                 producer_with(&gpu, path, edit),

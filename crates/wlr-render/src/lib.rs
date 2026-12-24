@@ -3651,6 +3651,13 @@ impl SceneRenderer {
         self.particles.set_frame_interval(interval);
     }
 
+    /// Tells the scene of a live display how much scene time passes between two
+    /// planned frames; its particles drop the time of later ones. Without it every
+    /// requested time is computed exactly.
+    pub fn set_planned_interval(&mut self, interval: Duration) {
+        self.particles.set_planned_interval(interval);
+    }
+
     /// Equality key for caching image quad coordinates and group clip tests.
     /// The renderer identity covers composition and group membership fixed at
     /// preparation. The hit revision covers live and animated layer placement

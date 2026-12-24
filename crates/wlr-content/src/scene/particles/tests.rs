@@ -1608,3 +1608,15 @@ fn an_emitter_without_rate_and_distance_uses_the_engine_defaults() {
         assert_eq!(scene.particles[0].emitter_shape, shape);
     }
 }
+
+#[test]
+fn an_emitter_that_only_names_its_audio_mode_uses_the_documented_response() {
+    let fixture = fixture::Fixture::new();
+    let mut node = fixture::node();
+    node["emitter"] = json!([{"name": "sphererandom", "rate": 5, "audioprocessingmode": 3}]);
+    fixture.node("root", &node);
+    let scene = crate::load_scene(&fixture.0, None).unwrap();
+    let audio = scene.particles[0].audio_emission.unwrap();
+    assert_eq!((audio.bands, audio.bounds), ([0, 1], [0.8, 1.]));
+    assert_eq!(audio.exponent, 1.);
+}

@@ -7,7 +7,7 @@ use wlr_cpu::frame_pool::{
 };
 
 const DOMAIN: u64 = 0xa51c_27eb_4830_96df;
-const STEPS_PER_SECOND: u128 = 120;
+pub(super) const STEPS_PER_SECOND: u128 = 120;
 const PARALLEL_MIN_STEPS: usize = 1024;
 
 #[derive(Debug, Default)]
@@ -807,6 +807,15 @@ impl Field {
         let step_limit = MAX_FRAME_WORK.saturating_sub(*work) / step_work;
         let integrated = self.integrate(request, &Planned { plan, step_limit });
         self.commit(birth, capacity, work, integrated)
+    }
+
+    /// Work of one step of one particle once a pointer was seen.
+    pub fn full_step_work(&self) -> usize {
+        1 + self.vortices.len()
+            + self
+                .pointer
+                .as_ref()
+                .map_or(0, |pointer| pointer.attractions.len())
     }
 
     fn step_work(&self) -> usize {

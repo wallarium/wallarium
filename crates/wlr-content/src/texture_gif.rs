@@ -19,7 +19,7 @@ use super::{
     Header, MipEntry, bc, decode_level, decompress_mip, read_header, read_mip_with_layout, rgba_len,
 };
 use crate::assets::Reader;
-use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_FRAMES, crop_rows};
+use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_FRAMES, PackedFrame, crop_rows};
 use crate::{
     AnimationRepeat, ContentError, Limits, RawImage, TexelLayout, TextureSampling, invalid,
     unsupported,
@@ -104,6 +104,11 @@ enum Part<'page, 'source> {
     Frame(usize, &'page Frame),
 }
 
+enum Begin {
+    Page,
+    Frame,
+}
+
 /// What the jobs of one page hold. A page and one of its frames are always
 /// needed. Anything else begins only if everything that must be stored while it
 /// takes memory fits beside it even if nothing compresses: for one more frame the
@@ -126,6 +131,48 @@ struct Work {
     ahead: usize,
     /// Any refusal of a page will do; the texture is refused.
     refused: Option<ContentError>,
+    /// A job panicked. No other begins, and the pool passes the panic on.
+    panicked: bool,
+}
+
+/// A frame in work. It ends in one step whatever happens to it, because the
+/// caller waits for that: with its bytes stored, or by a panic with nothing.
+struct InWork<'round, 'store, 'asset> {
+    round: &'round Round<'store, 'asset>,
+    slot: usize,
+    /// The compressed frame, or why there is none.
+    packed: Option<Result<PackedFrame, ContentError>>,
+}
+
+impl InWork<'_, '_, '_> {
+    /// Compresses the frame, which needs no budget, and ends it.
+    fn store(mut self, level: &[u8], offset: [u32; 2]) {
+        self.packed = Some(self.round.store.pack(level, offset));
+    }
+}
+
+impl Drop for InWork<'_, '_, '_> {
+    /// Counting the bytes, giving back the buffer and the check are one step: a
+    /// sum read before the compression would still charge for frames that ended
+    /// meanwhile, whose room others have taken.
+    fn drop(&mut self) {
+        let Self { round, slot, .. } = *self;
+        let mut work = round.work();
+        let result = match self.packed.take() {
+            Some(packed) => {
+                packed.and_then(|frame| round.store.put(slot, frame, round.held(&work)))
+            }
+            None => {
+                work.panicked = true;
+                Ok(())
+            }
+        };
+        work.frames -= 1;
+        if let Err(error) = result {
+            work.refused = Some(error);
+        }
+        round.stored.notify_one();
+    }
 }
 
 impl Round<'_, '_> {
@@ -137,6 +184,27 @@ impl Round<'_, '_> {
         self.page_bytes + work.ahead + work.frames * self.level_bytes
     }
 
+    /// What may begin now, with `left` frames not begun and `page` bytes of the
+    /// next page if it is still to come.
+    fn begins(&self, work: &Work, left: usize, page: Option<usize>) -> Option<Begin> {
+        if let Some(page) = page {
+            let one = if work.frames == 0 {
+                self.level_bytes
+            } else {
+                0
+            };
+            let held = self.held(work) + one + page;
+            if self.store.fits(work.frames + left, held) {
+                return Some(Begin::Page);
+            }
+        }
+        let another = work.frames < self.workers
+            && self
+                .store
+                .fits(work.frames + 1, self.held(work) + self.level_bytes);
+        (left > 0 && (work.frames == 0 || another)).then_some(Begin::Frame)
+    }
+
     /// Takes the next job, waiting for a frame in work if nothing may begin yet.
     fn next<'page, 'source>(
         &self,
@@ -144,47 +212,34 @@ impl Round<'_, '_> {
         page: &mut Option<&'page MipEntry<'source>>,
     ) -> Option<Part<'page, 'source>> {
         let mut work = self.work();
-        while work.refused.is_none() {
-            if let Some(next) = *page {
-                let one = if work.frames == 0 {
-                    self.level_bytes
-                } else {
-                    0
-                };
-                let held = self.held(&work) + one + next.decoded_len;
-                if self.store.fits(work.frames + frames.len(), held) {
+        while work.refused.is_none() && !work.panicked {
+            let page_bytes = page.map(|page| page.decoded_len);
+            match self.begins(&work, frames.len(), page_bytes) {
+                Some(Begin::Page) => {
+                    let next = page.take()?;
                     work.ahead = next.decoded_len;
-                    *page = None;
                     return Some(Part::Page(next));
                 }
+                Some(Begin::Frame) => {
+                    let (slot, frame) = frames.pop_front()?;
+                    work.frames += 1;
+                    return Some(Part::Frame(slot, frame));
+                }
+                None if frames.is_empty() => return None,
+                None => {
+                    work = self.stored.wait(work).expect("counting work cannot panic");
+                }
             }
-            let begins = work.frames == 0
-                || work.frames < self.workers
-                    && self
-                        .store
-                        .fits(work.frames + 1, self.held(&work) + self.level_bytes);
-            if begins || frames.is_empty() {
-                let (slot, frame) = frames.pop_front()?;
-                work.frames += 1;
-                return Some(Part::Frame(slot, frame));
-            }
-            work = self.stored.wait(work).expect("counting work cannot panic");
         }
         None
     }
 
-    /// Stores a frame in work. Counting its bytes, giving back its buffer and the
-    /// check are one step: a sum read before the compression would still charge
-    /// for frames that ended meanwhile, whose room others have taken.
-    fn store(&self, slot: usize, level: &[u8], offset: [u32; 2]) {
-        let packed = self.store.pack(level, offset);
-        let mut work = self.work();
-        let result = packed.and_then(|frame| self.store.put(slot, frame, self.held(&work)));
-        work.frames -= 1;
-        if let Err(error) = result {
-            work.refused = Some(error);
+    fn in_work(&self, slot: usize) -> InWork<'_, '_, '_> {
+        InWork {
+            round: self,
+            slot,
+            packed: None,
         }
-        self.stored.notify_one();
     }
 }
 
@@ -341,8 +396,9 @@ fn decode_on(
                 );
             }
             Part::Frame(slot, frame) => {
+                let in_work = round.in_work(slot);
                 let (level, offset) = crop(&pixels, page.extent, frame.origin, layout);
-                round.store(slot, &level, offset);
+                in_work.store(&level, offset);
             }
         };
         match pool {
