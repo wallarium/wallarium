@@ -275,6 +275,10 @@ class EngineInstall(InstallFixture):
         for removed in ("rollback", "keep", "migrate", str(self.memory)):
             self.assertNotIn(removed, text)
         self.assertIn(f"your settings, {self.settings}, stay as they are.", text)
+        self.settings.unlink()
+        _, text = self.run_install(dry_run=True)
+        self.assertIn("is set aside as *.old-v<N>.\n", text)
+        self.assertNotIn("your settings", text)
 
     def test_install_order_stop_files_start(self):
         result, text = self.run_install()

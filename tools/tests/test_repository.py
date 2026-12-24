@@ -395,6 +395,40 @@ class InstallScript(Temporary):
         lines = path.read_text().splitlines() if path.exists() else []
         return [line for line in lines if line != "pacman --config /dev/null -Qq"]
 
+    def end_of(self, call, **variables):
+        """What the function calls `call` print in place of the whole script."""
+        values = {"fresh": 0, "copy": 0, "web": 0, "where": "packages", "family": "apt", "reason": "", "have_web": ""}
+        head = "".join(f"{name}='{value}'\n" for name, value in (values | variables).items())
+        done = self.script(self.text.replace('main "$@"\n', head + call + "\n"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_what_an_old_version_chose_has_to_be_chosen_again(self):
+        """Over the packages and over a copy in the home directory of 0.1.0, which had no settings file."""
+        again, stay = "choose your wallpapers and settings again", "chosen wallpapers stay"
+        intent = self.home / ".local/state/wallarium/intent.json"
+        intent.parent.mkdir(parents=True)
+        settings = self.home / ".config/wallarium/config.toml"
+        for text, has_settings in (("{}", False), ('{"project": "/w"}', False), ('{"project": "/w"}', True)):
+            intent.write_text(text)
+            if has_settings:
+                settings.parent.mkdir(parents=True)
+                settings.touch()
+            lost = "project" in text and not has_settings
+            for fresh in (0, 1):
+                end = " ".join(self.end_of("finish_packages", fresh=fresh).split())
+                self.assertEqual(again in end.lower(), lost, end)
+                self.assertEqual("Choose wallpapers in Wallarium" in end, fresh == 1 and not lost, end)
+            plan = " ".join(self.end_of("show_plan", copy=1).split())
+            self.assertEqual(again in plan, lost, plan)
+            self.assertEqual(stay in plan, not lost, plan)
+
+    def test_a_running_service_is_not_to_be_started(self):
+        start = "Start the wallpaper service"
+        self.assertIn(start, self.end_of("finish_packages", was_running=1))
+        self.assertNotIn(start, self.end_of("start_service() { :; }; finish_packages", was_running=1))
+        self.assertNotIn(start, self.end_of("finish_packages"), "an update restarts it by itself")
+
     def test_a_part_of_the_script_does_nothing(self):
         end = len(self.text.rstrip()) - 1
         self.assertEqual(self.text[end], "}")

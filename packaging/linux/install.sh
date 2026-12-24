@@ -470,9 +470,21 @@ say "Wallarium $release_id installed:"
 say "  release   $release"
 say "  launcher  $launcher"
 say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
-say "  settings  $config_home/wallarium/config.toml (yours; installing never changes it)"
+settings=$config_home/wallarium/config.toml
+# A version without a settings file kept the choices in intent.json, and no later one reads it.
+choose_again=0
+if [ -e "$settings" ] || [ -L "$settings" ]; then
+	say "  settings  $settings (yours; installing never changes it)"
+else
+	say "  settings  $settings (written when you choose something)"
+	! grep -qs '"project"' "$HOME/.local/state/wallarium/intent.json" || choose_again=1
+fi
 if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   not changed (--no-cef): Web wallpapers work only with CEF $CEF_VERSION"; fi
-say "Start the service from your graphical session: wallarium-session start"
+if "$sysctl" --user is-active --quiet "$UNIT" 2>/dev/null; then
+	say "The wallpaper service is running."
+else
+	say "Start the service from your graphical session: wallarium-session start"
+fi
 case ":${XDG_CURRENT_DESKTOP:-}:" in
 *:niri:*) say "  at login, in the niri config: spawn-at-startup \"wallarium-session\" \"start\"" ;;
 *:Hyprland:*) say "  at login, in hyprland.lua: hl.on(\"hyprland.start\", function() hl.exec_cmd(\"wallarium-session start\") end)" ;;
@@ -487,7 +499,12 @@ case ":${XDG_CURRENT_DESKTOP:-}:" in
 esac
 # What gui-install leaves to the user: the GNOME extension.
 cat "$work/gui.err"
-say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
+if [ "$choose_again" = 1 ]; then
+	say "Choose your wallpapers and settings again: those of the version before are not carried over, and the"
+	say "screen stays without wallpapers until then. Open Wallarium from the applications menu (wallarium-picker)."
+else
+	say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
+fi
 say "Remove: ./uninstall.sh"
 # Wallpapers that are not shown, with what to do; the installation itself is complete.
 if [ -s "$work/engine.err" ]; then

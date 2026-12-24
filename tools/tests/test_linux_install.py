@@ -31,7 +31,7 @@ from test_package_release import ENVIRON, make_checkout, make_target, BINARIES  
 FAKE_SYSTEMCTL = """#!/bin/sh
 echo "systemctl $*" >> "$(dirname "$0")/systemctl.log"
 case "$*" in
-  *is-active*) echo inactive; exit 3 ;;
+  *is-active*) [ -e "$(dirname "$0")/active" ] && exit 0; echo inactive; exit 3 ;;
 esac
 exit 0
 """
@@ -194,6 +194,37 @@ class LinuxInstall(unittest.TestCase):
             self.assertFalse(os.path.lexists(self.home / ".local/bin" / name), name)
         self.assertFalse(store.exists())
         self.assertTrue(discovery.is_symlink())
+
+    def test_what_an_old_version_chose_has_to_be_chosen_again(self):
+        """0.1.0 kept the choices in intent.json and had no settings file."""
+        again = "Choose your wallpapers and settings again"
+        memory = self.home / ".local/state/wallarium"
+        memory.mkdir(parents=True)
+        intent = memory / "intent.json"
+        settings = self.home / ".config/wallarium/config.toml"
+        nothing, chosen = '{"desired": {"assignments": []}}', '{"desired": {"assignments": [{"project": "/w"}]}}'
+        for text, has_settings in ((nothing, False), (chosen, False), (chosen, True)):
+            intent.write_text(text)
+            if has_settings:
+                settings.parent.mkdir(parents=True)
+                settings.touch()
+            done = self.install()
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            lost = text == chosen and not has_settings
+            self.assertEqual(again in done.stdout, lost, done.stdout)
+            self.assertEqual("Choose wallpapers in Wallarium" in done.stdout, not lost, done.stdout)
+            self.assertEqual("(written when you choose something)" in done.stdout, not has_settings, done.stdout)
+            self.assertEqual("(yours; installing never changes it)" in done.stdout, has_settings, done.stdout)
+
+    def test_a_running_service_is_not_to_be_started(self):
+        start = "Start the service from your graphical session"
+        self.assertIn(start, self.install().stdout)
+        (self.stub / "active").touch()
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn(start, done.stdout)
+        self.assertIn("The wallpaper service is running.", done.stdout)
+        self.assertIn("at login", done.stdout)
 
     def test_the_settings_of_the_user_are_never_changed_and_only_a_purge_removes_them(self):
         text = b'[monitor.any]\nwallpaper = 1 # mine\r\n'
