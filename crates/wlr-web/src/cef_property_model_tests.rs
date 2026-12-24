@@ -222,3 +222,29 @@ fn declared_bool_projects_only_exact_numeric_zero_one_without_truthiness() {
         ));
     }
 }
+
+#[test]
+fn a_personal_value_is_marked_for_the_renderer_and_the_mark_is_not_for_the_page() {
+    let mut project =
+        json!({"city":{"type":"textinput","value":"London"},"level":{"type":"slider","value":1}});
+    let marked = |properties: &Value| {
+        let model = UserProperties::from_snapshot(&snapshot(properties.clone())).unwrap();
+        let mut event = decode_event(model.bytes()).unwrap();
+        let personal = take_personal(&mut event);
+        assert!(event.values().all(|it| it.get(PERSONAL).is_none()));
+        (personal, event)
+    };
+    assert!(!marked(&project).0, "the author's own value");
+    let typed = snapshot(project.take())
+        .with_user_values([(
+            &"city".to_owned(),
+            &wlr_content::PropertyValue::Text("KEY".into()),
+        )])
+        .unwrap();
+    let model = UserProperties::from_snapshot(&typed).unwrap();
+    let mut event = decode_event(model.bytes()).unwrap();
+    assert!(take_personal(&mut event));
+    assert_eq!(event["city"], json!({"value":"KEY"}));
+    assert!(!take_personal(&mut event));
+    assert!(decode_event(br#"{"a":{"value":1,"personal":false}}"#).is_err());
+}

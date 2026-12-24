@@ -5,18 +5,33 @@ use super::{
     page_call::{self, CallError},
     refs::Ref,
 };
-use crate::{WebError, cef_general::Outcome};
+use crate::{
+    WebError,
+    cef_general::Outcome,
+    cef_personal::{Contents, WordsStopped},
+};
 use serde_json::Value;
+use std::convert::Infallible;
+
+/// The page has a function for the values, but gets none: one of them is personal, and
+/// the words of the page are still told.
+pub(super) struct Listens;
 
 /// # Safety
 /// Context has been retained on its renderer thread and is valid for this call.
-pub(super) unsafe fn apply(api: &CefApi, context: &Ref<cef_v8_context_t>, bytes: &[u8]) -> Outcome {
-    let event = match crate::cef_properties::decode_event(bytes) {
-        Ok(event) => event,
-        Err(_) => return Outcome::Failed,
+pub(super) unsafe fn apply(
+    api: &CefApi,
+    context: &Ref<cef_v8_context_t>,
+    bytes: &[u8],
+    words: Option<WordsStopped>,
+) -> Result<Outcome, Listens> {
+    let Ok(mut event) = crate::cef_properties::decode_event(bytes) else {
+        return Ok(Outcome::Failed);
     };
+    let personal = crate::cef_properties::take_personal(&mut event);
+    let contents = || Contents::of(personal, words).ok_or(Listens);
     // SAFETY: the caller retains this renderer-thread context; event is bounded.
-    unsafe { invoke(api, context, "applyUserProperties", &event) }
+    unsafe { invoke(api, context, "applyUserProperties", &event, contents) }
 }
 /// # Safety
 /// Same retained renderer-thread context contract as `apply`.
@@ -29,7 +44,13 @@ pub(super) unsafe fn apply_general(
         return Outcome::Failed;
     };
     // SAFETY: one fixed bounded literal field, no source evaluation or user schema.
-    unsafe { invoke(api, context, "applyGeneralProperties", &event) }
+    let applied: Result<_, Infallible> = unsafe {
+        invoke(api, context, "applyGeneralProperties", &event, || {
+            Ok(Contents::Common)
+        })
+    };
+    let Ok(outcome) = applied;
+    outcome
 }
 // This same bounded fixed payload is passed to typed V8 construction below.
 // It never goes through the user-property schema/envelope decoder.
@@ -40,14 +61,17 @@ fn general_event(fps: u32) -> Result<std::collections::BTreeMap<String, Value>, 
         Value::from(fps),
     )]))
 }
+/// `contents` is asked once the page is known to have the function.
+///
 /// # Safety
 /// Retained entered-thread context and bounded literal event, no handles escape.
-unsafe fn invoke(
+unsafe fn invoke<E>(
     api: &CefApi,
     context: &Ref<cef_v8_context_t>,
     callback: &str,
     event: &std::collections::BTreeMap<String, Value>,
-) -> Outcome {
+    contents: impl FnOnce() -> Result<Contents, E>,
+) -> Result<Outcome, E> {
     // SAFETY: caller supplies a live renderer context. Enter/exit are paired even
     // on normal early errors; no RefCell borrow is held while authored JS runs.
     unsafe {
@@ -56,7 +80,7 @@ unsafe fn invoke(
             .is_some_and(|call| call(context.ptr()) != 0)
             || !context.enter.is_some_and(|call| call(context.ptr()) != 0)
         {
-            return Outcome::Failed;
+            return Ok(Outcome::Failed);
         }
         struct Entered<'a>(&'a Ref<cef_v8_context_t>);
         impl Drop for Entered<'_> {
@@ -72,38 +96,44 @@ unsafe fn invoke(
         }
         let _entered = Entered(context);
         let failed = |_: WebError| CallError::Failed;
-        let call = || -> Result<Outcome, CallError> {
+        let call = || -> Result<Result<Outcome, E>, CallError> {
             let global = Ref::owned(context.get_global.ok_or(CallError::Failed)?(context.ptr()))
                 .ok_or(CallError::Failed)?;
             let Some(listener) = lookup(&global, "wallpaperPropertyListener")? else {
-                return Ok(Outcome::NoListener);
+                return Ok(Ok(Outcome::NoListener));
             };
             if !listener
                 .is_object
                 .is_some_and(|call| call(listener.ptr()) != 0)
             {
-                return Ok(Outcome::NoListener);
+                return Ok(Ok(Outcome::NoListener));
             }
             let Some(function) = lookup(&listener, callback)? else {
-                return Ok(Outcome::NoListener);
+                return Ok(Ok(Outcome::NoListener));
             };
             if !function
                 .is_function
                 .is_some_and(|call| call(function.ptr()) != 0)
             {
-                return Ok(Outcome::NoListener);
+                return Ok(Ok(Outcome::NoListener));
             }
+            let contents = match contents() {
+                Ok(contents) => contents,
+                Err(refused) => return Ok(Err(refused)),
+            };
             let argument = object(api).map_err(failed)?;
             for (key, value) in event {
                 let value = value_to_v8(api, value).map_err(failed)?;
                 define(&argument, key, value).map_err(failed)?;
             }
-            page_call::call(context, &function, Some(&listener), argument)?;
-            Ok(Outcome::Applied)
+            page_call::call(context, &function, Some(&listener), argument, contents)?;
+            Ok(Ok(Outcome::Applied))
         };
-        call().unwrap_or_else(|error| match error {
-            CallError::Threw => Outcome::Threw,
-            CallError::Failed => Outcome::Failed,
+        call().unwrap_or_else(|error| {
+            Ok(match error {
+                CallError::Threw => Outcome::Threw,
+                CallError::Failed => Outcome::Failed,
+            })
         })
     }
 }

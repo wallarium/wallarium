@@ -11,6 +11,9 @@ pub(crate) const MAX_BYTES: usize = 1 << 20;
 pub(crate) const MAX_PROPERTIES: usize = 4096;
 pub(crate) const MAX_NODES: usize = 32768;
 pub(crate) const MAX_DEPTH: usize = 64;
+/// Marks a property whose value may say something of the person. It goes with the value to
+/// the renderer and never to the page.
+const PERSONAL: &str = "personal";
 
 #[derive(Debug)]
 pub(crate) struct UserProperties {
@@ -126,6 +129,16 @@ impl UserProperties {
                 } else {
                     value.clone()
                 };
+                // An imported file reaches the page under a name of the engine.
+                if imported.is_none()
+                    && crate::cef_personal::is_personal(
+                        &wlr_content::PropertySchema::from_authored(key, authored).kind,
+                        authored,
+                        &projected,
+                    )
+                {
+                    property.insert(PERSONAL.into(), Value::Bool(true));
+                }
                 property.insert("value".into(), projected);
             }
             if kind == Some("combo")
@@ -255,8 +268,11 @@ pub(crate) fn decode_event(bytes: &[u8]) -> Result<BTreeMap<String, Value>, WebE
             .ok_or(WebError::Limit("property event entry must be an object"))?;
         if property
             .keys()
-            .any(|field| field != "value" && field != "text")
+            .any(|field| !["value", "text", PERSONAL].contains(&field.as_str()))
             || property.get("text").is_some_and(|text| !text.is_string())
+            || property
+                .get(PERSONAL)
+                .is_some_and(|mark| mark != &Value::Bool(true))
         {
             return Err(WebError::Limit("invalid property event fields"));
         }
@@ -273,6 +289,15 @@ pub(crate) fn decode_event(bytes: &[u8]) -> Result<BTreeMap<String, Value>, WebE
         }
     }
     Ok(event)
+}
+/// Takes the marks off the properties and returns whether there was any.
+pub(crate) fn take_personal(event: &mut BTreeMap<String, Value>) -> bool {
+    event
+        .values_mut()
+        .filter_map(Value::as_object_mut)
+        .filter_map(|property| property.remove(PERSONAL))
+        .count()
+        > 0
 }
 struct LimitedOutput {
     bytes: Vec<u8>,

@@ -8,7 +8,8 @@ use super::generated::*;
 use super::helper::{callback, text};
 use super::refs::Ref;
 use crate::cef_media::{Kind as MediaKind, Snapshot as MediaSnapshot};
-use crate::cef_media_state::{Listeners as MediaListeners, Ticket as MediaTicket};
+use crate::cef_media_state::{Due, Listeners as MediaListeners, Ticket as MediaTicket};
+use crate::cef_personal::{Contents, WordsStopped};
 
 pub(super) const MESSAGE: &str = "wlr.audio.v1";
 
@@ -549,7 +550,7 @@ unsafe extern "C" fn register(
                 return 1;
             };
             if let Some(kind) = super::media_v8::registration_kind(name) {
-                let immediate = with_registration(browser, |registration| {
+                let due = with_registration(browser, |registration| {
                     let registration = registration?;
                     if registration.context.is_same?(
                         registration.context.ptr(),
@@ -558,10 +559,24 @@ unsafe extern "C" fn register(
                     {
                         return None;
                     }
-                    registration.media.register(kind, function.retained())
+                    let due = registration.media.register(kind, function.retained())?;
+                    Some((registration.context_id, due))
                 });
-                if let Some(snapshot) = immediate {
-                    let _ = super::media_v8::invoke(api, &current, function, kind, &snapshot);
+                match due {
+                    Some((_, Due::Part(snapshot, contents))) => {
+                        let _ = super::media_v8::invoke(
+                            api, &current, function, kind, &snapshot, contents,
+                        );
+                    }
+                    Some((context, Due::Held)) => {
+                        if let Some(frame) = current
+                            .get_frame
+                            .and_then(|get| Ref::owned(get(current.ptr())))
+                        {
+                            media_listens(api, frame.ptr(), context);
+                        }
+                    }
+                    None => {}
                 }
                 return 1;
             }
@@ -854,27 +869,61 @@ pub(super) fn audio_early_reject(
     (requested_pid != observed_pid).then_some(5)
 }
 
-fn deliver_media(api: &CefApi, browser: i32, ticket: MediaTicket, snapshot: MediaSnapshot) {
+/// Asks the browser process to stop the words of the page, for a listener that waits.
+///
+/// # Safety
+/// The frame is live on its renderer thread.
+unsafe fn media_listens(api: &CefApi, frame: *mut cef_frame_t, context: i32) {
+    let ticket = MediaTicket {
+        context,
+        process: std::process::id() as i32,
+        // The latest snapshot is sent, whatever its revision.
+        revision: 1,
+    };
+    // SAFETY: caller's live frame.
+    unsafe {
+        let _ = super::media_ipc::send(api, frame, ticket, super::media_ipc::Outgoing::Listens);
+    }
+}
+
+/// Returns whether a listener waits for the words of the page to be stopped.
+fn deliver_media(
+    api: &CefApi,
+    browser: i32,
+    ticket: MediaTicket,
+    snapshot: MediaSnapshot,
+    words: Option<WordsStopped>,
+) -> bool {
     let changed = with_registration(browser, |current| {
         let current = current.filter(|current| current.context_id == ticket.context)?;
-        current.media.accept(snapshot)
+        current.media.accept(snapshot, words)
     });
-    let Some(changed) = changed else { return };
+    let Some(changed) = changed else {
+        return false;
+    };
+    let mut held = false;
     for (kind, changed) in MediaKind::ALL.into_iter().zip(changed) {
         if !changed {
             continue;
         }
         let target = with_registration(browser, |current| {
             let current = current.filter(|current| current.context_id == ticket.context)?;
-            let (listener, snapshot) = current.media.next(kind, ticket.revision)?;
-            Some((current.context.retained(), listener.retained(), snapshot))
+            let (listener, due) = current.media.next(kind, ticket.revision)?;
+            Some((current.context.retained(), listener.retained(), due))
         });
-        if let Some((context, listener, snapshot)) = target {
-            // SAFETY: fetched this live document's retained V8 handles on the
-            // renderer thread; the registry borrow ended before invoking JS.
-            unsafe { super::media_v8::invoke(api, &context, &listener, kind, &snapshot) };
+        match target {
+            Some((context, listener, Due::Part(snapshot, contents))) => {
+                // SAFETY: fetched this live document's retained V8 handles on the
+                // renderer thread; the registry borrow ended before invoking JS.
+                unsafe {
+                    super::media_v8::invoke(api, &context, &listener, kind, &snapshot, contents)
+                };
+            }
+            Some((_, _, Due::Held)) => held = true,
+            None => {}
         }
     }
+    held
 }
 
 unsafe extern "C" fn message_received(
@@ -899,12 +948,16 @@ unsafe extern "C" fn message_received(
                 return 0;
             };
             let api = &*(*this.cast::<Root<cef_render_process_handler_t>>()).api;
-            if let Some(super::media_ipc::Message::State(ticket, snapshot)) =
+            if let Some(super::media_ipc::Message::State(ticket, snapshot, words)) =
                 super::media_ipc::decode(api.cef_string_userfree_utf16_free, message, true)
             {
                 if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
-                    deliver_media(api, browser, ticket, snapshot);
-                    let _ = super::media_ipc::send(api, frame, ticket, None);
+                    let held = deliver_media(api, browser, ticket, snapshot, words);
+                    let received = super::media_ipc::Outgoing::Received;
+                    let _ = super::media_ipc::send(api, frame, ticket, received);
+                    if held {
+                        media_listens(api, frame, ticket.context);
+                    }
                 }
                 return 1;
             }
@@ -1007,8 +1060,11 @@ unsafe extern "C" fn message_received(
             }
             match super::property_ipc::decode(api.cef_string_userfree_utf16_free, message) {
                 Ok(Some(property)) => {
-                    if property.outcome.is_some()
-                        || !(*frame).is_main.is_some_and(|call| call(frame) != 0)
+                    let super::property_ipc::Content::Values { bytes, words } = property.content
+                    else {
+                        return 1;
+                    };
+                    if !(*frame).is_main.is_some_and(|call| call(frame) != 0)
                         || property.ticket.process != std::process::id() as i32
                     {
                         return 1;
@@ -1034,11 +1090,11 @@ unsafe extern "C" fn message_received(
                     let outcome = if !import_bridge_ready {
                         // The exact context/ticket reply keeps the initial property
                         // and capture gate closed on an installation error.
-                        crate::cef_general::Outcome::Failed
+                        Ok(crate::cef_general::Outcome::Failed)
                     } else if already_applied {
-                        crate::cef_general::Outcome::Applied
+                        Ok(crate::cef_general::Outcome::Applied)
                     } else {
-                        super::property_v8::apply(api, &context, &property.bytes)
+                        super::property_v8::apply(api, &context, &bytes, words)
                     };
                     // A callback/getter may reenter and dispose/replace this context.
                     // Never acknowledge it as application to the replacement.
@@ -1050,19 +1106,18 @@ unsafe extern "C" fn message_received(
                             return false;
                         }
                         current.property_document = property.ticket.document;
-                        if outcome.delivered() {
+                        if outcome.as_ref().is_ok_and(|outcome| outcome.delivered()) {
                             current.property_applied = property.ticket.revision;
                         }
                         true
                     });
                     if still_current {
-                        let _ = super::property_ipc::send(
-                            api,
-                            frame,
-                            property.ticket,
-                            Some(outcome),
-                            &[],
-                        );
+                        use super::property_ipc::Outgoing;
+                        let answer = match outcome {
+                            Ok(outcome) => Outgoing::Outcome(outcome),
+                            Err(super::property_v8::Listens) => Outgoing::Listens,
+                        };
+                        let _ = super::property_ipc::send(api, frame, property.ticket, answer);
                     }
                     return 1;
                 }
@@ -1253,7 +1308,8 @@ unsafe extern "C" fn message_received(
                     }
                     stage(5, SendOutcome::Called);
                     // The page goes on without this block of the spectrum.
-                    let _ = super::page_call::call(&context, &listener, None, array);
+                    let _ =
+                        super::page_call::call(&context, &listener, None, array, Contents::Common);
                     stage(6, SendOutcome::Called);
                 }
                 if let Some(exit) = context.exit {

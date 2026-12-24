@@ -33,10 +33,12 @@ pub enum CefPageProblemKind {
     Console,
     /// How many problems of the last document were neither told nor known before.
     Omitted,
+    /// From here on the words of the page are left out, and why.
+    WordsStopped,
 }
 
 impl CefPageProblemKind {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Exception,
         Self::Network,
         Self::Policy,
@@ -46,6 +48,7 @@ impl CefPageProblemKind {
         Self::CutFile,
         Self::Console,
         Self::Omitted,
+        Self::WordsStopped,
     ];
     pub(crate) fn code(self) -> u64 {
         self as u64 + 1
@@ -69,6 +72,7 @@ impl CefPageProblemKind {
             Self::CutFile => "a file did not reach the page",
             Self::Console => "page",
             Self::Omitted => "problems of the page not told",
+            Self::WordsStopped => "the words of the page are left out",
         }
     }
 }
@@ -114,6 +118,7 @@ pub struct CefPageProblem {
     kind: CefPageProblemKind,
     text: String,
     place: Option<CefPagePlace>,
+    without_words: bool,
 }
 
 impl CefPageProblem {
@@ -124,7 +129,29 @@ impl CefPageProblem {
             text if text.is_empty() => kind.name().to_owned(),
             text => text,
         };
-        Self { kind, text, place }
+        Self {
+            kind,
+            text,
+            place,
+            without_words: false,
+        }
+    }
+    /// The same of a page that was given something of the person: `text` holds only the
+    /// words of the engine and of the browser, and names of files of the project.
+    pub(crate) fn without_words(self) -> Self {
+        Self {
+            without_words: true,
+            ..self
+        }
+    }
+    /// Whether the page's own words are left out of the text.
+    pub(crate) const fn is_without_words(&self) -> bool {
+        self.without_words
+    }
+    /// Whether the journal gets it. What the browser writes to the console with more words
+    /// is told there, as long as there are words.
+    pub(crate) fn is_in_journal(&self) -> bool {
+        self.without_words || !self.kind.is_in_console()
     }
     /// What follows the header of its status record.
     pub(crate) fn record(&self) -> String {
@@ -156,10 +183,14 @@ impl CefPageProblem {
         self.place.as_ref()
     }
     /// The line for the journal; `None` when a [`CefPageProblemKind::Console`] problem
-    /// says the same.
+    /// says the same with more words.
     pub fn journal(&self) -> Option<impl fmt::Display + '_> {
-        (!self.kind.is_in_console())
-            .then(|| fmt::from_fn(|f| write!(f, "{}: {}", self.kind.name(), self.text)))
+        self.is_in_journal().then(|| {
+            fmt::from_fn(|f| match self.kind.name() {
+                name if name == self.text => f.write_str(name),
+                name => write!(f, "{name}: {}", self.text),
+            })
+        })
     }
 }
 
@@ -195,9 +226,15 @@ mod tests {
                 .map(|line| line.to_string());
             assert_eq!(journal.is_none(), kind.is_in_console());
             assert!(journal.is_none_or(|line| line.ends_with(": a.js")));
+            let journal = |text| {
+                let problem = CefPageProblem::new(kind, text, None).without_words();
+                problem.journal().unwrap().to_string()
+            };
+            assert!(journal("a.js").ends_with(": a.js"));
+            assert_eq!(journal(""), kind.name());
         }
         assert_eq!(CefPageProblemKind::from_code(0), None);
-        assert_eq!(CefPageProblemKind::from_code(10), None);
+        assert_eq!(CefPageProblemKind::from_code(11), None);
     }
 
     #[test]

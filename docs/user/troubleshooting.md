@@ -108,6 +108,11 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
 - **Part of the page is missing or does not move.** The [service log](#troubleshooting) has lines that
   start with `web:` and name what went wrong in the page: an error of its script, a file that is not in
   the project, or a video the browser cannot play.
+- **The log says "the words of the page are left out".** The page knows a text you entered in the
+  wallpaper's settings or the track being played, and could repeat it in its errors, so the log keeps
+  only the kind of error and its place. That is not a fault. To see the words, start the service with
+  the variable `WLR_WEB_TRACE=1`. **The log then contains private data** (keys, paths, a city, track
+  names): read it before you share it, and remove the variable afterwards.
 
 ## Video problems
 

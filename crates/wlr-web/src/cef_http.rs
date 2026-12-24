@@ -197,16 +197,12 @@ impl AssetServer {
     ) -> Result<(), WebError> {
         self.assets.install_imports(imports)
     }
+    /// Tells which paths are files of the project.
+    pub fn project_files(&self) -> Result<crate::assets::ProjectFiles, WebError> {
+        self.assets.project_files()
+    }
     pub fn url(&self) -> &str {
         &self.url
-    }
-    /// The name in the project of the file at `path` of this origin, if there is one.
-    pub fn file_name(&self, path: &str) -> Option<String> {
-        self.assets.file_name(&format!(
-            "{}{}",
-            crate::assets::ORIGIN,
-            path.strip_prefix('/')?
-        ))
     }
     /// Watches the main navigation `revision` of `view` to `url`; a changed watch drops
     /// the view's earlier evidence. More views than `MAX_VIEWS` is an error.

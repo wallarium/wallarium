@@ -37,6 +37,8 @@ mod cef_frames;
 #[cfg(target_os = "linux")]
 mod cef_general;
 mod cef_identity;
+#[cfg(target_os = "linux")]
+mod cef_personal;
 pub use cef_identity::{
     CefDocumentState, CefFrameIdentity, CefInstanceId, CefUserPropertyState, CefViewId,
     DocumentRevision, PropertyRevision,

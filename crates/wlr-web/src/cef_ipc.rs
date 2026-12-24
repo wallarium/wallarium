@@ -300,7 +300,9 @@ pub(crate) enum Kind {
     /// one the first is gone.
     GpuLaunched,
     /// 15: a page has a problem (its kind in bytes 32..40), told in the UTF-8 record
-    /// that follows the header: its place, if known, a line feed and its text. The views of an instance show one project: no view is named.
+    /// that follows the header: its place, if known, a line feed and its
+    /// text; `sequence` is 1 when the words of the page are left out. The views of an
+    /// instance show one project: no view is named.
     PageProblem(CefPageProblemKind),
 }
 impl Kind {
@@ -520,7 +522,7 @@ impl Header {
                     && header.width == 0
                     && header.height == 0
                     && header.generation == 0
-                    && header.sequence == 0
+                    && header.sequence <= 1
                     && u32_at(48) == 0
                     && u32_at(56) == 0
                     && u32_at(60) == 0 => {}
@@ -840,13 +842,27 @@ pub(crate) fn page_problem_status(problem: &CefPageProblem) -> Vec<u8> {
     let header = Header {
         kind: Kind::PageProblem(problem.kind()),
         generation: 0,
-        sequence: 0,
+        sequence: u64::from(problem.is_without_words()),
         nanos: problem.kind().code(),
         width: 0,
         height: 0,
         payload: record.len() as u32,
     };
     [&header.encode(), record.as_bytes()].concat()
+}
+
+/// The problem told by the status `header` of `kind` and the `record` after it.
+pub(crate) fn page_problem(
+    kind: CefPageProblemKind,
+    header: Header,
+    record: &str,
+) -> CefPageProblem {
+    let problem = CefPageProblem::from_record(kind, record);
+    if header.sequence == 1 {
+        problem.without_words()
+    } else {
+        problem
+    }
 }
 
 /// The length of the status record that begins with `start`: of its header until that is
@@ -1571,6 +1587,13 @@ mod tests {
             assert_eq!(status_length(&record[..64]).unwrap(), record.len());
             let header = Header::decode(record.first_chunk().unwrap()).unwrap();
             assert_eq!(header.kind, Kind::PageProblem(kind));
+            let problem = CefPageProblem::new(kind, "a", crate::CefPagePlace::file("a.js"));
+            for problem in [problem.clone(), problem.without_words()] {
+                let record = page_problem_status(&problem);
+                let header = Header::decode(record.first_chunk().unwrap()).unwrap();
+                let text = std::str::from_utf8(&record[HEADER_BYTES..]).unwrap();
+                assert_eq!(page_problem(kind, header, text), problem);
+            }
         }
         for length in [0, MAX_PROBLEM_BYTES + 1] {
             let problem = CefPageProblem::new(CefPageProblemKind::Console, "a", None);

@@ -52,16 +52,23 @@ fn project(name: &str) -> root::TemporaryRoot {
 }
 
 fn launch(root: &root::TemporaryRoot, entry: &str) -> CefInstance {
+    launch_with(root, entry, &[])
+}
+
+fn launch_with(root: &root::TemporaryRoot, entry: &str, typed: &[(&str, &str)]) -> CefInstance {
     let runtime = PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME"));
-    let properties = wlr_content::load_project(root.path())
-        .unwrap()
-        .property_snapshot()
-        .unwrap();
+    let mut project =
+        wlr_content::resolve_project(root.path(), &std::collections::BTreeMap::new()).unwrap();
+    let typed = typed
+        .iter()
+        .map(|&(name, text)| (name.into(), wlr_content::PropertyValue::Text(text.into())))
+        .collect();
+    project.apply_user_values(&typed).unwrap();
     let config = CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
         .unwrap()
         .with_lifetime(CefLifetime::Continuous)
         .unwrap()
-        .with_user_properties(&properties)
+        .with_user_properties(project.properties())
         .unwrap();
     CefInstance::launch_project_scaled(
         &config,
@@ -269,16 +276,7 @@ fn a_page_that_fails_without_end_is_told_a_few_times() {
 fn handlers_that_throw_are_told_and_get_the_next_value() {
     let root = project("wlr-problems-handlers");
     let mut session = launch(&root, "handlers.html");
-    session
-        .update_media_snapshot(CefMediaSnapshot {
-            enabled: true,
-            playback: CefMediaPlayback::Playing,
-            properties: CefMediaProperties::default(),
-            thumbnail: Default::default(),
-            position: 0.0,
-            duration: 0.0,
-        })
-        .unwrap();
+    play(&mut session, "");
     session.set_spectrum_state(AudioState::Running, 1).unwrap();
     let mut told = told(&mut session, 1);
     session
@@ -312,5 +310,94 @@ fn handlers_that_throw_are_told_and_get_the_next_value() {
         session.view(CefViewId::FIRST).unwrap().user_property_state(),
         CefUserPropertyState::Applied { revision, .. } if revision.get() == 2
     ));
+    session.stop().unwrap();
+}
+
+/// A player plays the track `title`.
+fn play(session: &mut CefInstance, title: &str) {
+    session
+        .update_media_snapshot(CefMediaSnapshot {
+            enabled: true,
+            playback: CefMediaPlayback::Playing,
+            properties: CefMediaProperties {
+                title: title.into(),
+                ..Default::default()
+            },
+            thumbnail: Default::default(),
+            position: 0.0,
+            duration: 0.0,
+        })
+        .unwrap();
+}
+
+/// How many times the reader is told why there are no words.
+fn explained(told: &[CefPageProblem]) -> usize {
+    let explains = |problem: &&CefPageProblem| problem.text().contains("WLR_WEB_TRACE=1");
+    told.iter().filter(explains).count()
+}
+
+const TYPED: [(&str, &str); 2] = [
+    ("key", "PROPKEY123"),
+    ("picture", "/home/user/Pictures/My cat.png"),
+];
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn what_a_person_entered_is_not_told_whatever_the_page_does_with_it() {
+    let root = project("wlr-problems-personal");
+    let mut session = launch_with(&root, "personal.html", &TYPED);
+    let told = told(&mut session, 3);
+    let all = format!("{told:?}").to_lowercase();
+    for part in ["propkey", "propke", "p r o p", "user", "cat", "%20"] {
+        assert!(!all.contains(part), "{part}: {told:?}");
+    }
+    let console = of(&told, Kind::Console);
+    assert_eq!(console[0], "before the settings (/personal.js:3)");
+    assert!(
+        console[1..]
+            .iter()
+            .any(|line| line.contains("(/personal.js:")),
+        "the place is still told: {told:?}"
+    );
+    assert_eq!(of(&told, Kind::MissingFile), [".png"]);
+    assert_eq!(of(&told, Kind::Network), ["connect-src"]);
+    assert_eq!(
+        places(&told, Kind::Network),
+        [None],
+        "the host is made of it"
+    );
+    assert!(places(&told, Kind::Exception).contains(&Some("personal.js")));
+    assert!(!of(&told, Kind::Exception).is_empty());
+    assert_eq!(explained(&told), 1);
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_page_that_does_not_ask_for_what_a_person_entered_or_plays_keeps_its_words() {
+    let root = project("wlr-problems-deaf");
+    let mut session = launch_with(&root, "scripts.html", &TYPED);
+    play(&mut session, "PROPKEY song");
+    let told = told(&mut session, 2);
+    let console = of(&told, Kind::Console);
+    assert!(console.iter().any(|line| line.contains("said by the page")));
+    assert_eq!(explained(&told), 0);
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires WLR_CEF_RUNTIME, FFmpeg, user scope and sandbox"]
+fn a_track_is_given_to_the_page_and_not_told() {
+    let root = project("wlr-problems-track");
+    let mut session = launch(&root, "track.html");
+    play(&mut session, "PROPKEY song");
+    let told = told(&mut session, 3);
+    assert!(!format!("{told:?}").contains("PROPKEY"), "{told:?}");
+    let console = of(&told, Kind::Console);
+    for words in ["before the track", "a player"] {
+        assert!(console.iter().any(|line| line.contains(words)), "{told:?}");
+    }
+    assert_eq!(of(&told, Kind::MissingFile), [".webp"], "the page got it");
+    assert_eq!(explained(&told), 1);
     session.stop().unwrap();
 }

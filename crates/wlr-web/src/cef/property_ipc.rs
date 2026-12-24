@@ -2,14 +2,35 @@
 use super::{generated::*, helper::text, refs::Ref};
 use crate::{
     WebError,
+    cef_personal::WordsStopped,
     cef_properties::MAX_BYTES,
     cef_property_state::{Outcome, Ticket},
 };
 const NAME: &str = "wlr.properties.v1";
 pub(super) struct Message {
     pub ticket: Ticket,
-    pub outcome: Option<Outcome>,
-    pub bytes: Vec<u8>,
+    pub content: Content,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Content {
+    /// To the renderer: the values, and whether the words of the page are stopped.
+    Values {
+        bytes: Vec<u8>,
+        words: Option<WordsStopped>,
+    },
+    /// To the browser: what became of the values.
+    Outcome(Outcome),
+    /// To the browser: the page listens, and has to get a personal value.
+    Listens,
+}
+/// What to send, as [`Content`] of borrowed values.
+pub(super) enum Outgoing<'a> {
+    Values {
+        bytes: &'a [u8],
+        words_stopped: bool,
+    },
+    Outcome(Outcome),
+    Listens,
 }
 /// # Safety
 /// Live API/message on its CEF callback thread; caller owns the incoming message.
@@ -75,12 +96,16 @@ pub(super) unsafe fn decode(
         {
             return Err(WebError::Limit("invalid property message ticket"));
         }
-        let outcome = match int(list.ptr(), 0) {
-            0 => None,
-            1 => Some(Outcome::Applied),
-            2 => Some(Outcome::NoListener),
-            3 => Some(Outcome::Threw),
-            4 => Some(Outcome::Failed),
+        let values = |words_stopped| (None, WordsStopped::told(words_stopped));
+        let answer = |content| (Some(content), None);
+        let (answer, words) = match int(list.ptr(), 0) {
+            0 => values(false),
+            1 => answer(Content::Outcome(Outcome::Applied)),
+            2 => answer(Content::Outcome(Outcome::NoListener)),
+            3 => answer(Content::Outcome(Outcome::Threw)),
+            4 => answer(Content::Outcome(Outcome::Failed)),
+            5 => answer(Content::Listens),
+            6 => values(true),
             _ => return Err(WebError::Limit("invalid property message outcome")),
         };
         let string =
@@ -90,14 +115,9 @@ pub(super) unsafe fn decode(
             // Pinned CefString::DetachToUserFree returns NULL for an empty
             // string. Its VTYPE_STRING was checked above; only ACK has an empty
             // payload contract. A request must still supply its JSON data.
-            return if outcome.is_some() {
-                Ok(Some(Message {
-                    ticket,
-                    outcome,
-                    bytes: Vec::new(),
-                }))
-            } else {
-                Err(WebError::Limit("missing property payload"))
+            return match answer {
+                Some(content) => Ok(Some(Message { ticket, content })),
+                None => Err(WebError::Limit("missing property payload")),
             };
         }
         // CEF owns this bounded UTF16 allocation. UTF8 conversion transiently
@@ -114,14 +134,11 @@ pub(super) unsafe fn decode(
         };
         free_string(string);
         let bytes = decoded?.into_bytes();
-        if bytes.len() > MAX_BYTES || (outcome.is_some() && !bytes.is_empty()) {
+        if bytes.len() > MAX_BYTES || (answer.is_some() && !bytes.is_empty()) {
             return Err(WebError::Limit("property payload budget/envelope"));
         }
-        Ok(Some(Message {
-            ticket,
-            outcome,
-            bytes,
-        }))
+        let content = answer.unwrap_or(Content::Values { bytes, words });
+        Ok(Some(Message { ticket, content }))
     }
 }
 
@@ -131,9 +148,19 @@ pub(super) unsafe fn send(
     api: &CefApi,
     frame: *mut cef_frame_t,
     ticket: Ticket,
-    outcome: Option<Outcome>,
-    bytes: &[u8],
+    outgoing: Outgoing<'_>,
 ) -> Result<(), WebError> {
+    let (kind, bytes) = match outgoing {
+        Outgoing::Values {
+            bytes,
+            words_stopped,
+        } => (if words_stopped { 6 } else { 0 }, bytes),
+        Outgoing::Outcome(Outcome::Applied) => (1, &[][..]),
+        Outgoing::Outcome(Outcome::NoListener) => (2, &[][..]),
+        Outgoing::Outcome(Outcome::Threw) => (3, &[][..]),
+        Outgoing::Outcome(Outcome::Failed) => (4, &[][..]),
+        Outgoing::Listens => (5, &[][..]),
+    };
     if bytes.len() > MAX_BYTES {
         return Err(WebError::Limit("property payload byte budget"));
     }
@@ -157,13 +184,6 @@ pub(super) unsafe fn send(
         {
             return Err(WebError::Limit("property list resize failed"));
         }
-        let kind = match outcome {
-            None => 0,
-            Some(Outcome::Applied) => 1,
-            Some(Outcome::NoListener) => 2,
-            Some(Outcome::Threw) => 3,
-            Some(Outcome::Failed) => 4,
-        };
         let set = list
             .set_int
             .ok_or(WebError::Limit("property list int API"))?;
@@ -196,7 +216,7 @@ pub(super) unsafe fn send(
             .ok_or(WebError::Limit("property message send API"))?;
         send(
             frame,
-            if outcome.is_none() { 1 } else { 0 },
+            u32::from(matches!(outgoing, Outgoing::Values { .. })),
             message.transfer(),
         );
         Ok(())
@@ -345,25 +365,33 @@ mod tests {
             );
             decoded
         };
-        for (kind, outcome) in [
-            (1, Outcome::Applied),
-            (2, Outcome::NoListener),
-            (3, Outcome::Threw),
-            (4, Outcome::Failed),
+        for (kind, content) in [
+            (1, Content::Outcome(Outcome::Applied)),
+            (2, Content::Outcome(Outcome::NoListener)),
+            (3, Content::Outcome(Outcome::Threw)),
+            (4, Content::Outcome(Outcome::Failed)),
+            (5, Content::Listens),
         ] {
             list.values[0] = kind;
             let ack = decode_native().unwrap().unwrap();
-            assert_eq!(ack.outcome, Some(outcome));
-            assert!(ack.bytes.is_empty());
+            assert_eq!(ack.content, content);
             assert_eq!(ack.ticket.document, u64::MAX);
             assert_eq!(ack.ticket.revision, u64::MAX);
         }
-        list.values[0] = 0;
-        assert!(decode_native().is_err(), "NULL request is not JSON data");
-        list.payload = Some(r#"{"x":{"value":1}}"#);
-        let request = decode_native().unwrap().unwrap();
-        assert!(request.outcome.is_none());
-        assert_eq!(request.bytes, br#"{"x":{"value":1}}"#);
+        for (kind, stopped) in [(0, false), (6, true)] {
+            list.values[0] = kind;
+            list.payload = None;
+            assert!(decode_native().is_err(), "NULL request is not JSON data");
+            list.payload = Some(r#"{"x":{"value":1}}"#);
+            let request = decode_native().unwrap().unwrap();
+            assert_eq!(
+                request.content,
+                Content::Values {
+                    bytes: br#"{"x":{"value":1}}"#.to_vec(),
+                    words: WordsStopped::told(stopped),
+                }
+            );
+        }
         list.values[0] = 1;
         assert!(
             decode_native().is_err(),
@@ -382,7 +410,7 @@ mod tests {
             "missing field cannot impersonate typed empty ACK"
         );
         list.size = 8;
-        list.values[0] = 5;
+        list.values[0] = 7;
         assert!(
             decode_native().is_err(),
             "unknown outcome cannot authorize empty ACK"

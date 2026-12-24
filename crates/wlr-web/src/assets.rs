@@ -131,6 +131,9 @@ impl WebAssets {
         self.imports = Some(imports);
         Ok(())
     }
+    pub(crate) fn project_files(&self) -> Result<ProjectFiles, WebError> {
+        Ok(ProjectFiles(self.root.try_clone()?))
+    }
     pub(crate) fn into_mount(self) -> (File, String) {
         (self.root, self.entry)
     }
@@ -196,43 +199,63 @@ impl WebAssets {
         Ok(Ok((body, mime, encoding)))
     }
 
-    /// The name of the file of the project a request names, if there is one. What the user
-    /// chose from elsewhere is no file of the project.
-    pub(crate) fn file_name(&self, url: &str) -> Option<String> {
-        let name = request_name(url, "GET")?;
-        if self.imports.is_some() && name.as_str().starts_with(crate::cef_imports::PREFIX) {
-            return None;
-        }
-        let file = self.open_regular(name.as_str()).ok()?;
-        file.ok().map(|_| name.0)
-    }
-
     /// Opens a file of the project, or says why it cannot be served.
     ///
     /// # Errors
     /// The helper itself ran out of what it needs to open files.
     fn open_regular(&self, name: &str) -> Result<Result<(File, u64), String>, WebError> {
-        use rustix::io::Errno;
-        validate_name(name)?;
-        let file = match rustix::fs::openat2(
-            &self.root,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-        ) {
-            Ok(fd) => File::from(fd),
-            Err(error @ (Errno::MFILE | Errno::NFILE | Errno::NOMEM)) => {
-                return Err(std::io::Error::from(error).into());
-            }
-            Err(error) => return Ok(Err(format!("cannot open securely: {error}"))),
-        };
-        Ok(match file.metadata() {
-            Ok(metadata) if metadata.is_file() => Ok((file, metadata.len())),
-            Ok(_) => Err("not a regular file".into()),
-            Err(error) => Err(error.to_string()),
-        })
+        open_regular(&self.root, name)
     }
+}
+
+/// The names of the files of a project, which are its author's words and nobody else's.
+#[derive(Debug)]
+pub(crate) struct ProjectFiles(File);
+
+impl ProjectFiles {
+    #[cfg(test)]
+    pub fn open(root: &Path) -> std::io::Result<Self> {
+        File::open(root).map(Self)
+    }
+    /// The name of the file of the project at the encoded `path` of an address, if there is
+    /// one. What the user chose from elsewhere is no file of the project.
+    pub fn name(&self, path: &str) -> Option<String> {
+        let path = path.strip_prefix('/')?.split(['?', '#']).next()?;
+        let name = EncodedRequestPath(path).decode()?;
+        let file = open_regular(&self.0, name.as_str()).ok()?;
+        file.ok().map(|_| name.0)
+    }
+}
+
+/// The last extension of `path`, if the engine knows files with it.
+pub(crate) fn known_extension(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    asset_representation(path)?;
+    Some(path.extension()?.to_str()?.to_ascii_lowercase())
+}
+
+/// Opens a file under `root`, or says why it cannot be served.
+fn open_regular(root: &File, name: &str) -> Result<Result<(File, u64), String>, WebError> {
+    use rustix::io::Errno;
+    validate_name(name)?;
+    let file = match rustix::fs::openat2(
+        root,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(error @ (Errno::MFILE | Errno::NFILE | Errno::NOMEM)) => {
+            return Err(std::io::Error::from(error).into());
+        }
+        Err(error) => return Ok(Err(format!("cannot open securely: {error}"))),
+    };
+    Ok(match file.metadata() {
+        Ok(metadata) if metadata.is_file() => Ok((file, metadata.len())),
+        Ok(_) => Err("not a regular file".into()),
+        Err(error) => Err(error.to_string()),
+    })
 }
 
 /// Sound and video go by ranges, as the browser asks for them; other files always whole.

@@ -40,7 +40,8 @@ impl PageReport {
                 | Kind::UnknownFile
                 | Kind::CutFile
                 | Kind::Console
-                | Kind::Omitted,
+                | Kind::Omitted
+                | Kind::WordsStopped,
                 _,
             ) => return,
         };
@@ -151,6 +152,7 @@ mod tests {
             Kind::CutFile,
             Kind::Console,
             Kind::Omitted,
+            Kind::WordsStopped,
         ] {
             report.saw(kind, Some(&file("a.png")));
         }

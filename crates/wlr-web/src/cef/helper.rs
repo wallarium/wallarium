@@ -1580,8 +1580,11 @@ unsafe extern "C" fn console_message(
                 let view = &(*this.cast::<Object<cef_display_handler_t>>()).view;
                 let seen = super::page_problems::Seen {
                     kind: crate::CefPageProblemKind::Console,
-                    message: &super::page_call::bounded(message),
-                    url: &super::page_call::bounded(source),
+                    message: &super::page_call::bounded(
+                        message,
+                        super::page_call::MAX_CONSOLE_UNITS,
+                    ),
+                    url: &super::page_call::bounded(source, super::page_call::MAX_UNITS),
                     line,
                 };
                 view.process.problems().seen(&seen, Instant::now());
@@ -2858,16 +2861,21 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         properties: initial_properties,
         startup_deadline,
     };
+    let transfer_trace = arguments.iter().any(|arg| arg == "--wlr-transfer-trace");
     let process = Arc::new(Process {
         gpu_capture,
         wayland,
-        transfer_trace: arguments.iter().any(|arg| arg == "--wlr-transfer-trace"),
+        transfer_trace,
         paint_rate: AtomicU32::new(frame_rate),
         free_string: api.cef_string_userfree_utf16_free,
         stopping: AtomicBool::new(false),
         started: Instant::now(),
         audio: Audio::new(seed),
-        problems: Mutex::new(super::page_problems::PageProblems::new(asset_server.url())),
+        problems: Mutex::new(super::page_problems::PageProblems::new(
+            asset_server.url(),
+            asset_server.project_files()?,
+            transfer_trace,
+        )),
     });
     let mut views = Views::new(template);
     if arguments
@@ -3429,14 +3437,19 @@ unsafe extern "C" fn renderer_message(
                 return 0;
             }
             let view = &(*this.cast::<Object<cef_client_t>>()).view;
-            if let Some(super::media_ipc::Message::Received(ticket)) =
-                super::media_ipc::decode(view.process.free_string, message, false)
+            if let Some(answer) = super::media_ipc::decode(view.process.free_string, message, false)
             {
+                use super::media_ipc::Message;
                 if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
-                    view.media
-                        .lock()
-                        .unwrap_or_else(|_| std::process::abort())
-                        .acknowledge(ticket);
+                    if matches!(answer, Message::Listens(_)) {
+                        view.process.problems().stop_words();
+                    }
+                    let mut media = view.media.lock().unwrap_or_else(|_| std::process::abort());
+                    match answer {
+                        Message::Received(ticket) => media.acknowledge(ticket),
+                        Message::Listens(ticket) => media.listens(ticket),
+                        Message::State(..) => {}
+                    }
                 }
                 return 1;
             }
@@ -3601,12 +3614,21 @@ unsafe extern "C" fn renderer_message(
                     if !(*frame).is_main.is_some_and(|call| call(frame) != 0) {
                         return 1;
                     }
-                    let Some(outcome) = property.outcome else {
-                        return 1;
-                    };
-                    acknowledge_properties(view, property.ticket, outcome, || {
-                        view.process.started.elapsed()
-                    });
+                    match property.content {
+                        super::property_ipc::Content::Outcome(outcome) => {
+                            acknowledge_properties(view, property.ticket, outcome, || {
+                                view.process.started.elapsed()
+                            });
+                        }
+                        super::property_ipc::Content::Listens => {
+                            view.process.problems().stop_words();
+                            view.properties
+                                .lock()
+                                .unwrap_or_else(|_| std::process::abort())
+                                .listens(property.ticket);
+                        }
+                        super::property_ipc::Content::Values { .. } => {}
+                    }
                     return 1;
                 }
                 Err(_) => {
@@ -4127,7 +4149,11 @@ fn tick_properties(api: &CefApi, view: &View) -> Result<(), WebError> {
             .get_main_frame
             .and_then(|get| Ref::owned(get(browser)))
             .ok_or(WebError::Limit("property delivery has no main frame"))?;
-        super::property_ipc::send(api, frame.ptr(), delivery.ticket, None, &delivery.bytes)?;
+        let values = super::property_ipc::Outgoing::Values {
+            bytes: &delivery.bytes,
+            words_stopped: view.process.problems().words_stopped(),
+        };
+        super::property_ipc::send(api, frame.ptr(), delivery.ticket, values)?;
     }
     Ok(())
 }
@@ -4338,6 +4364,10 @@ fn tick_media(api: &CefApi, view: &View) {
         .unwrap_or_else(|_| std::process::abort())
         .next((context, process, document));
     let Some((ticket, update)) = next else { return };
+    let state = super::media_ipc::Outgoing::State {
+        bytes: &update.bytes,
+        words_stopped: view.process.problems().words_stopped(),
+    };
     let browser = view.browser.load(Ordering::Acquire);
     let sent = !browser.is_null() && {
         // SAFETY: the UI thread owns the live browser through BeforeClose.
@@ -4355,9 +4385,7 @@ fn tick_media(api: &CefApi, view: &View) {
                             .current(&url)
                     })
                 })
-                .and_then(|frame| {
-                    super::media_ipc::send(api, frame.ptr(), ticket, Some(&update.bytes))
-                })
+                .and_then(|frame| super::media_ipc::send(api, frame.ptr(), ticket, state))
                 .is_some()
         }
     };
@@ -5936,7 +5964,7 @@ fn run_process(
         for page in views.pages() {
             send_graphics_lost(output, &page.view, &mut fault);
         }
-        send_page_problems(output, process, asset_server, &mut fault);
+        send_page_problems(output, process, &mut fault);
         send_gpu_launched(output, &mut gpu_told, &mut fault);
         send_renderer_terminated(output, &mut terminated, &mut fault);
         if process.stopping.load(Ordering::Acquire) {
@@ -6012,15 +6040,10 @@ fn send_gpu_launched(status: &mut File, told: &mut u32, fault: &mut LoopFault<'_
 
 /// Writes what the pages have trouble with; a full pipe retries next turn. A record is
 /// shorter than `PIPE_BUF`, so the pipe takes all of it or nothing.
-fn send_page_problems(
-    status: &mut File,
-    process: &Process,
-    server: &AssetServer,
-    fault: &mut LoopFault<'_>,
-) {
+fn send_page_problems(status: &mut File, process: &Process, fault: &mut LoopFault<'_>) {
     let mut problems = process.problems();
-    while let Some(problem) = problems.next(|path| server.file_name(path)) {
-        let record = cef_ipc::page_problem_status(&problem);
+    while let Some(problem) = problems.next() {
+        let record = cef_ipc::page_problem_status(problem);
         match status.write(&record) {
             Ok(written) if written == record.len() => problems.sent(),
             Err(error)
@@ -6482,7 +6505,12 @@ mod tests {
             stopping: AtomicBool::new(false),
             started: Instant::now(),
             audio: Audio::new(0),
-            problems: Mutex::new(super::super::page_problems::PageProblems::new("")),
+            problems: Mutex::new(super::super::page_problems::PageProblems::new(
+                "",
+                crate::assets::ProjectFiles::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+                    .unwrap(),
+                false,
+            )),
         })
     }
 

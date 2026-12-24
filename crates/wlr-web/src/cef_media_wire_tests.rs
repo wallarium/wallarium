@@ -102,7 +102,7 @@ fn queued_final_media_packet_survives_late_helper_poll() {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
     use std::io::{Read, pipe};
 
-    use crate::cef_media_state::{Browser, Listeners};
+    use crate::cef_media_state::{Browser, Due, Listeners};
 
     let paused_snapshot = |mut seed: u32| {
         let pixels: Vec<_> = (0..32 * 32 * 3)
@@ -132,6 +132,7 @@ fn queued_final_media_packet_survives_late_helper_poll() {
     let mut browser = Browser::default();
     let document = (1, 1, 1);
     let mut page = Listeners::default();
+    let words = crate::cef_personal::WordsStopped::told(true);
     assert!(page.register(Kind::Thumbnail, ()).is_none());
 
     sender.offer(paused_snapshot(1).0).unwrap();
@@ -143,8 +144,10 @@ fn queued_final_media_packet_survives_late_helper_poll() {
     let (ticket, first) = browser.next(document).unwrap();
     browser.acknowledge(ticket);
     let first = Snapshot::decode(&first.bytes, 1).unwrap();
-    assert_eq!(page.accept(first), Some([true; 5]));
-    let (_, first) = page.next(Kind::Thumbnail, 1).unwrap();
+    assert_eq!(page.accept(first, words), Some([true; 5]));
+    let Some((_, Due::Part(first, _))) = page.next(Kind::Thumbnail, 1) else {
+        panic!("the first cover is due");
+    };
 
     let (snapshot, png) = paused_snapshot(2);
     sender.offer(snapshot).unwrap();
@@ -180,10 +183,12 @@ fn queued_final_media_packet_survives_late_helper_poll() {
     assert_eq!(latest.revision, 2);
     let latest = Snapshot::decode(&latest.bytes, 2).unwrap();
     assert_eq!(
-        page.accept(latest),
+        page.accept(latest, words),
         Some([false, false, true, false, false])
     );
-    let (_, latest) = page.next(Kind::Thumbnail, 2).unwrap();
+    let Some((_, Due::Part(latest, _))) = page.next(Kind::Thumbnail, 2) else {
+        panic!("the second cover is due");
+    };
     let cover = &latest.part(Kind::Thumbnail)["thumbnail"];
     assert_ne!(cover, &first.part(Kind::Thumbnail)["thumbnail"]);
     let payload = cover
