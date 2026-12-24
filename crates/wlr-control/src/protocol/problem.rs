@@ -61,6 +61,9 @@ pub enum ProblemCode {
     /// the wallpaper starts once more. Not a verdict on the wallpaper: a reset
     /// takes the device from every process that uses it.
     GpuLost,
+    /// Video memory ran out and the display process could not go on. An
+    /// ordinary failure: the usual restarts and their limit apply.
+    GpuOutOfMemory,
     /// The display process could not be started (helper missing or refused,
     /// process scope not created, spawn failed).
     LaunchFailed,
@@ -111,6 +114,7 @@ closed_code_enum!(ProblemCode {
     ProcessExited => "process-exited",
     ResourceExhausted => "resource-exhausted",
     GpuLost => "gpu-lost",
+    GpuOutOfMemory => "gpu-out-of-memory",
     LaunchFailed => "launch-failed",
     ActivationFailed => "activation-failed",
     ActivationTimeout => "activation-timeout",
@@ -130,10 +134,11 @@ closed_code_enum!(ProblemCode {
 
 impl ProblemCode {
     /// Every known code, in declaration order.
-    pub const KNOWN: [Self; 18] = [
+    pub const KNOWN: [Self; 19] = [
         Self::ProcessExited,
         Self::ResourceExhausted,
         Self::GpuLost,
+        Self::GpuOutOfMemory,
         Self::LaunchFailed,
         Self::ActivationFailed,
         Self::ActivationTimeout,

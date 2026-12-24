@@ -157,12 +157,14 @@ pub enum ErrorKey {
     BrowserPackageMissing,
     /// `gpu-lost`.
     GpuLost,
+    /// `gpu-out-of-memory`.
+    GpuOutOfMemory,
 }
 
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 60] = [
+    pub const ALL: [Self; 61] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -223,6 +225,7 @@ impl ErrorKey {
         Self::DesktopUnsupported,
         Self::BrowserPackageMissing,
         Self::GpuLost,
+        Self::GpuOutOfMemory,
     ];
 
     /// The index the UI table is keyed by.
@@ -457,7 +460,7 @@ mod tests {
         let what = ui_indices("what");
         let todo = ui_indices("todo");
         assert_eq!(
-            ErrorKey::GpuLost.index() + 1,
+            ErrorKey::GpuOutOfMemory.index() + 1,
             ErrorKey::ALL.len() as i32,
             "ALL ends with the last variant"
         );
