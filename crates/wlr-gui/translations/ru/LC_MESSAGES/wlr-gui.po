@@ -2169,5 +2169,5 @@ msgstr "Другая программа сохраняет его снова и 
 msgid "The settings are not written yet. The window keeps trying."
 msgstr "Настройки ещё не записаны. Окно продолжает пробовать."
 
-msgid "The last change of the settings was not written: the file was busy. Make it again."
-msgstr "Последняя правка настроек не записалась: файл был занят. Сделайте её ещё раз."
+msgid "The last change of the settings was not written. Make it again."
+msgstr "Последняя правка настроек не записалась. Сделайте её ещё раз."

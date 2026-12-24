@@ -3803,14 +3803,12 @@ impl App {
         self.show_settings_trouble();
     }
 
-    /// The window was closed while another program kept the file busy.
+    /// The last window could not write its last change.
     fn say_lost_settings(&mut self) {
-        if std::mem::take(&mut self.state.settings_lost) {
+        if let Some(reason) = self.state.settings_lost.take() {
             self.save_state();
-            let text = tr!(
-                "The last change of the settings was not written: the file was busy. Make it again."
-            );
-            self.toast(2, 0, text, "");
+            let text = tr!("The last change of the settings was not written. Make it again.");
+            self.toast(2, 0, text, &reason);
         }
     }
 
@@ -4392,7 +4390,7 @@ impl App {
         // Writes the last change, or remembers to say that it is lost.
         if let Some(Err(error)) = self.keeper.take().map(Keeper::close) {
             eprintln!("wallarium-picker: the last change is lost: {error}");
-            self.state.settings_lost = true;
+            self.state.settings_lost = Some(settings_keeper::refusal(&error));
             self.save_state();
         }
         if self.verdicts_dirty > 0 {

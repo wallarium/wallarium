@@ -469,8 +469,17 @@ fn a_displaced_file_somebody_writes_into_is_not_cleaned_away() {
     let left = format!(".config.toml.{:016x}-{:016x}.wallarium", marks.0, marks.1);
     let left = home.path().with_file_name(left);
     let mut editor = File::create(&left).unwrap();
-    assert_eq!(home.update(99).unwrap(), ours);
-    assert!(left.exists(), "it is still being written");
+    // Even an edit that changes nothing waits: it could hide whose turn it is.
+    for value in [99, 98] {
+        let hurried = home.file.within(Duration::from_millis(30));
+        let ended = hurried.update("", &[fps(value)], &home.waker);
+        assert!(matches!(
+            ended,
+            Err(UpdateError::Read(ReadError::Busy(Busy::Written)))
+        ));
+        assert_eq!(home.text(), ours);
+        assert!(left.exists(), "it is still being written");
+    }
     editor
         .write_all(format!("{TEXT}# mine\n").as_bytes())
         .unwrap();
