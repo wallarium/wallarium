@@ -649,7 +649,6 @@ fn removing_assignments_reports_only_the_failed_shared_member() {
         if separating {
             // The running members outlive their old plan and are released
             // by reconcile.
-            server.separating.insert("desk".to_owned());
             server.shared_desired = None;
         }
         let previous = owe_a_and_b(server);
@@ -760,7 +759,7 @@ fn removing_one_output_of_a_shared_process_does_not_restart_the_other() {
     assert!(member(server, "B").stop_requested, "B's member leaves");
     assert!(!member(server, "A").stop_requested, "A is not touched");
     assert_eq!(root(server), before, "A's process was not restarted");
-    assert!(server.candidates.is_empty() && server.launches.is_empty());
+    assert!(server.candidates.is_empty() && server.launches().is_empty());
 }
 
 /// `stop` of one output of a Shared process takes only its member off.
@@ -782,7 +781,7 @@ fn stopping_one_output_of_a_shared_process_does_not_restart_the_other() {
     assert!(member(server, "B").stop_requested);
     assert!(!member(server, "A").stop_requested);
     assert_eq!(root(server), before);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert!(
         transactions(server).is_empty(),
         "a successful stop ends at accepted"
@@ -1087,7 +1086,7 @@ fn a_mixed_reset_leaves_the_transaction_to_apply_when_the_plan_changes() {
             calls.set(call + 1);
             // The restore selection keeps both members. Apply's plan, which
             // its commit reuses after accept, moves B to its own process.
-            let processes = if call < 1 {
+            let processes: Vec<_> = if call < 1 {
                 vec![PlannedProcess::Shared {
                     id: "desk".into(),
                     outputs: ["A", "B"].map(String::from).into(),
@@ -1104,7 +1103,7 @@ fn a_mixed_reset_leaves_the_transaction_to_apply_when_the_plan_changes() {
                     },
                 ]
             };
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         });
         let accepted = server.revision + 1;
         let reply = run_accepted(
@@ -1527,7 +1526,7 @@ fn a_property_on_every_output_of_a_shared_process_goes_live_in_one_revision() {
     assert!(
         server.candidates.is_empty()
             && server.group_candidates.is_empty()
-            && server.launches.is_empty()
+            && server.launches().is_empty()
     );
     assert!(!member(server, "A").stop_requested && !member(server, "B").stop_requested);
     assert_eq!(server.running_recipes()["desk"].properties["tint"], red);
@@ -1838,7 +1837,7 @@ fn reset_of_a_set_keeps_unchanged_outputs_out_of_the_transaction() {
     assert_eq!(root(server), before);
     assert_eq!(member(server, "B").expected.address.ticket, b_ticket);
     assert!(!member(server, "B").stop_requested);
-    assert!(server.group_candidates.is_empty() && server.launches.is_empty());
+    assert!(server.group_candidates.is_empty() && server.launches().is_empty());
 
     let frame = run_accepted(server, reset).expect("a no-op reset succeeded");
     assert!(matches!(frame, ServerFrame::Result {

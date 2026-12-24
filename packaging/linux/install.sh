@@ -470,6 +470,7 @@ say "Wallarium $release_id installed:"
 say "  release   $release"
 say "  launcher  $launcher"
 say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
+say "  settings  $config_home/wallarium/config.toml (yours; installing never changes it)"
 if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   not changed (--no-cef): Web wallpapers work only with CEF $CEF_VERSION"; fi
 say "Start the service from your graphical session: wallarium-session start"
 case ":${XDG_CURRENT_DESKTOP:-}:" in

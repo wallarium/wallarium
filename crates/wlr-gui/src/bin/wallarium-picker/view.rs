@@ -153,6 +153,7 @@ pub fn headline_code(headline: Headline) -> i32 {
         Headline::Starting => 4,
         Headline::Stopping => 5,
         Headline::Stopped => 6,
+        Headline::Restarting => 7,
     }
 }
 
@@ -265,6 +266,8 @@ pub fn monitor(
         power_cap: power.1,
         power_reason: power.2,
         reconfiguring: view.reconfiguring(),
+        restarts_itself: view.restarts_itself(),
+        failed: view.failed(),
         rejected: rejected(marks.rejected),
         process: view
             .status

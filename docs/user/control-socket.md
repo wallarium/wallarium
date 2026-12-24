@@ -75,7 +75,7 @@ A monitor that was unplugged keeps its last picture; whether it is connected is 
 | `outputs[].name` | name of the monitor, such as `DP-1` |
 | `outputs[].connected` | whether it is connected |
 | `outputs[].desired` | the wallpaper chosen for it, or absent: `project` and, for a preset, `preset` |
-| `outputs[].stage` | `active`: that wallpaper is on screen; `pending`: a change is on its way; `failed`: it does not come up by itself any more, open Wallarium and recover it there; `off`: nothing to show (no wallpaper, stopped or unplugged) |
+| `outputs[].stage` | `active`: that wallpaper is on screen; `pending`: a change is on its way; `failed`: it does not come up by itself any more, open Wallarium: it says why and what helps; `off`: nothing to show (no wallpaper, stopped or unplugged) |
 | `outputs[].paused.manual` | whether it was paused by hand |
 | `wallpapers[].key` | a wallpaper with sound settings: the `project` it belongs to |
 | `wallpapers[].audio` | its sound: `volume` from 0 to 100 and `mute` |

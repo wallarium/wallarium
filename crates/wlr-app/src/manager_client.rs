@@ -21,8 +21,8 @@ use wlr_control::{
     discovery::{self, Endpoint, SOCKET_ENV, Source},
     framing::FrameError,
     protocol::{
-        DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet, Reply, Request,
-        parse_manager_settings,
+        DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet, RefusedKey, Reply, Request,
+        SettingsChange, parse_manager_settings,
     },
 };
 
@@ -34,6 +34,7 @@ use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET};
 const CLIENT_NAME: &str = concat!("wallarium-cli/", env!("CARGO_PKG_VERSION"));
 const INSTALL_GUIDE: &str = "https://github.com/wallarium/wallarium/blob/main/docs/user/install.md";
 const PROTOCOL_MISMATCH: &str = "manager is running a different control protocol version. Restart the service with the matching version";
+const OLDER_SERVICE: &str = "the running wallpaper service does not have this command. Restart the service so that it is of the same version as this program";
 
 /// Sends the CLI request `cli` (`command`, `outputs`, `config`, validated by
 /// `manager_runtime::cli`) as a control command, printing the result as JSON on
@@ -341,6 +342,7 @@ fn certify(state_present: bool, from_revision: u64, revision: u64) {
 fn request_error_context(error: &ClientError, otherwise: &'static str) -> &'static str {
     match error {
         ClientError::UnsupportedProtocol { .. } => PROTOCOL_MISMATCH,
+        ClientError::MissingCapability { .. } => OLDER_SERVICE,
         _ => otherwise,
     }
 }
@@ -378,8 +380,67 @@ fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
     if let Some(audio) = &error.audio {
         report["audio"] = serde_json::to_value(audio)?;
     }
+    if !error.refused.is_empty() {
+        report["refused"] = serde_json::to_value(&error.refused)?;
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
-    bail!("manager request refused ({})", error.code)
+    match error.code {
+        ErrorCode::ChangeRefused => bail!(
+            "nothing was changed ({}). Correct and send again:{}",
+            error.code,
+            error.refused.iter().map(correction).collect::<String>()
+        ),
+        ErrorCode::ConfigInvalid => bail!(
+            "nothing was changed ({}): the settings file has a mistake. \
+             \"wallarium config check\" says where and what to write instead",
+            error.code
+        ),
+        ErrorCode::ConfigReadOnly => bail!(
+            "nothing was changed ({}): the settings file is read-only. \
+             Change it where it is made, or make it writable",
+            error.code
+        ),
+        _ => bail!("manager request refused ({})", error.code),
+    }
+}
+
+/// A line about a key of a change that does not fit: what to do about it.
+fn correction(refused: &RefusedKey) -> String {
+    let advice = match refused.code.as_str() {
+        "unknown-key" => "there is no such key",
+        "unknown-wallpaper-key" => {
+            "there is no such key; what the wallpaper itself offers goes into \"properties\""
+        }
+        "belongs-to" => "this key belongs to another part of the change, as in config.toml",
+        "wrong-value" => "the key does not take this value; write it as in config.toml",
+        "wrong-name" => {
+            "this names no wallpaper: write a Workshop number, a folder name or a path from / or ~/"
+        }
+        "workshop-address" => "write the number at the end of the address, not the address",
+        "unknown-monitor" => {
+            "this monitor has never been connected; \"wallarium manager status\" lists the known ones"
+        }
+        "no-monitors" => "name at least one monitor in \"outputs\"",
+        "twice" => "it is there twice; leave one",
+        "same-on-every-monitor" => {
+            "this is the same on every monitor; leave \"outputs\" out or move the key to an entry without it"
+        }
+        "unknown-property" => {
+            "the wallpaper has no such property; \"wallarium inspect --json FOLDER\" lists them"
+        }
+        "wrong-property-value" => {
+            "the property does not take this value; \"wallarium inspect --json FOLDER\" lists what fits"
+        }
+        // A newer service may know more reasons.
+        code => code,
+    };
+    let similar = refused.similar.as_ref();
+    let similar = similar.map(|key| format!("; did you mean {key}?"));
+    format!(
+        "\n  {}: {advice}{}",
+        refused.key,
+        similar.unwrap_or_default()
+    )
 }
 
 /// The control protocol form of a CLI request already validated by `manager_runtime::cli`;
@@ -408,6 +469,15 @@ fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
             "recover" => Request::Recover { outputs },
             "pause" => Request::Pause { outputs },
             "resume" => Request::Resume { outputs },
+            "change" => {
+                let change: SettingsChange = serde_json::from_value(cli["config"].clone())
+                    .context("this is not a change of settings. \"wallarium manager --help\" shows the form")?;
+                ensure!(
+                    !change.is_empty(),
+                    "the change names no settings, so there is nothing to do"
+                );
+                Request::Change(change)
+            }
             "apply" => Request::Apply {
                 config: serde_json::from_value::<DesiredConfig>(cli["config"].clone())
                     .context("apply config does not fit the control protocol")?,
@@ -526,7 +596,11 @@ mod tests {
                 assert!(line.contains("\"hello\""), "{line}");
                 writer
                     .write_all(
-                        b"{\"hello\":{\"protocol\":3,\"server\":\"test/1\",\"capabilities\":[]}}\n",
+                        format!(
+                            "{{\"hello\":{{\"protocol\":{},\"server\":\"test/1\",\"capabilities\":[]}}}}\n",
+                            wlr_control::protocol::PROTOCOL_VERSION
+                        )
+                        .as_bytes(),
                     )
                     .unwrap();
                 line.clear();
@@ -606,6 +680,7 @@ mod tests {
                     Capability::AssignmentPrecondition,
                     Capability::Settings,
                     Capability::WallpaperAudio,
+                    Capability::Change,
                 ],
             }),
         )
@@ -848,6 +923,14 @@ mod tests {
                 json!({"type":"start"}),
             ),
             (
+                json!({"command":"change","outputs":null,"config":{
+                    "monitors":[{"outputs":["A"],"set":{"wallpaper":"aurora","fps":null}}],
+                    "power":{"idle_after":"15 min"}}}),
+                json!({"type":"change",
+                    "monitors":[{"outputs":["A"],"set":{"wallpaper":"aurora","fps":null}}],
+                    "power":{"idle_after":"15 min"}}),
+            ),
+            (
                 json!({"command":"forget-output","outputs":["DP-9"]}),
                 json!({"type":"forget-output","outputs":["DP-9"]}),
             ),
@@ -886,6 +969,43 @@ mod tests {
             assert!(result.is_err(), "the fake manager refuses: {cli}");
             assert_eq!(requests, [expected], "{cli}");
         }
+    }
+
+    /// A refused change names every key and what to do about it.
+    #[test]
+    fn a_refused_change_says_how_to_correct_every_key() {
+        let refusal = |code: ErrorCode, refused: Value| {
+            let mut body = json!({"code":code,"message":"no"});
+            if refused != json!([]) {
+                body["refused"] = refused;
+            }
+            let body: ErrorBody = serde_json::from_value(body).unwrap();
+            refused_text(&body)
+        };
+        let text = refusal(
+            ErrorCode::ChangeRefused,
+            json!([
+                {"key":"monitor.DP-1.fsp","code":"unknown-key","similar":"fps"},
+                {"key":"monitor.DP-9","code":"unknown-monitor"},
+                {"key":"power.idle_after","code":"from-the-future"},
+            ]),
+        );
+        assert_eq!(
+            text,
+            "nothing was changed (change-refused). Correct and send again:\n  \
+             monitor.DP-1.fsp: there is no such key; did you mean fps?\n  \
+             monitor.DP-9: this monitor has never been connected; \
+             \"wallarium manager status\" lists the known ones\n  \
+             power.idle_after: from-the-future"
+        );
+        let text = refusal(ErrorCode::ConfigInvalid, json!([]));
+        assert!(text.contains("wallarium config check"), "{text}");
+        let text = refusal(ErrorCode::ConfigReadOnly, json!([]));
+        assert!(text.contains("read-only"), "{text}");
+    }
+
+    fn refused_text(error: &ErrorBody) -> String {
+        super::refused(error, false).unwrap_err().to_string()
     }
 
     /// `set-settings` with single settings changes only those: the others are

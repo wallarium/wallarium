@@ -326,6 +326,10 @@ pub(super) fn check_request(request: &Value) -> Result<(), ShapeError> {
     let Some(request) = request.as_object() else {
         return Ok(());
     };
+    // `change` holds none of the shared structs, and its `wallpapers` is a list.
+    if request.get("type").and_then(Value::as_str) == Some("change") {
+        return Ok(());
+    }
     // `set-assignment`: output name to assignment, and the precondition's
     // output name to assignment or `null`.
     for key in ["assignments", "expected_assignment"] {

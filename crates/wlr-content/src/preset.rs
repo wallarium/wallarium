@@ -27,6 +27,7 @@ pub struct ResolvedProject {
     project: Project,
     properties: PropertySnapshot,
     base_root: PathBuf,
+    chain: Vec<(String, PathBuf)>,
     import_roots: Vec<File>,
     origins: Vec<ImportOrigin>,
     owner: Arc<()>,
@@ -92,6 +93,13 @@ impl ResolvedProject {
     /// This path does not confer authority to open any preset import.
     pub fn base_root(&self) -> &Path {
         &self.base_root
+    }
+
+    /// The projects the selected preset is laid over, by dependency
+    /// identifier: its own base first, the wallpaper last. Empty for a project
+    /// that is no preset.
+    pub fn bases(&self) -> &[(String, PathBuf)] {
+        &self.chain
     }
 
     /// Enumerates import authorities in selected-outermost to innermost order.
@@ -183,7 +191,22 @@ pub fn resolve_project_with_preset(
 
 /// Resolves an explicitly selected local project using only allowlisted dependencies.
 ///
-/// Dependency identifiers are single bounded ASCII components, never paths.
+/// [`resolve_project_with`] with a map to look the bases up in.
+///
+/// # Errors
+/// As [`resolve_project_with`]; a base outside `dependencies` is missing.
+pub fn resolve_project(
+    selected_root: &Path,
+    dependencies: &BTreeMap<String, PathBuf>,
+) -> Result<ResolvedProject, ContentError> {
+    resolve_project_with(selected_root, |id| dependencies.get(id).cloned())
+}
+
+/// Resolves a local project; `base` names the directory of the project a
+/// preset changes, by its dependency identifier.
+///
+/// `base` is asked only about identifiers that are single bounded ASCII
+/// components, never paths: an authored preset cannot lead it anywhere.
 /// Presets apply from the base outward; the selected preset wins. No root search,
 /// download, subscription or fallback to preset code/material/shader files occurs.
 /// Eight preset hops are allowed; cycles use the identity of opened directories.
@@ -191,13 +214,14 @@ pub fn resolve_project_with_preset(
 /// # Errors
 /// Reports malformed/bounded metadata, missing or unsafe dependencies, cycles,
 /// unsupported base types (including Application) and invalid property budgets.
-pub fn resolve_project(
+pub fn resolve_project_with(
     selected_root: &Path,
-    dependencies: &BTreeMap<String, PathBuf>,
+    mut base: impl FnMut(&str) -> Option<PathBuf>,
 ) -> Result<ResolvedProject, ContentError> {
     let mut next = selected_root.to_owned();
     let mut seen = BTreeSet::new();
     let mut presets = Vec::new();
+    let mut chain = Vec::new();
     let mut import_roots = Vec::new();
     let owner = Arc::new(());
     loop {
@@ -249,21 +273,19 @@ pub fn resolve_project(
                     "unsafe preset dependency identifier",
                 ));
             }
-            next = dependencies
-                .get(dependency)
-                .ok_or_else(|| {
-                    invalid(
-                        "project.json",
-                        "dependency is not in the explicit local allowlist",
-                    )
-                })?
-                .clone();
+            next = base(dependency).ok_or_else(|| {
+                invalid(
+                    "project.json",
+                    "the wallpaper this preset is made for is not on this computer",
+                )
+            })?;
+            chain.push((dependency.to_owned(), next.clone()));
             presets.push(preset);
             import_roots.push(root);
         } else {
-            let mut base = project::project_from_data(data)?;
-            base.detect_unity_webgl(&root);
-            let mut properties = base.property_snapshot()?;
+            let mut project = project::project_from_data(data)?;
+            project.detect_unity_webgl(&root);
+            let mut properties = project.property_snapshot()?;
             let mut value_origins = BTreeMap::new();
             for (index, preset) in presets.iter().enumerate().rev() {
                 properties.apply(preset)?;
@@ -275,7 +297,7 @@ pub fn resolve_project(
                     }
                 }
             }
-            properties.project_into(base.data_mut())?;
+            properties.project_into(project.data_mut())?;
             let base_root = next.canonicalize().map_err(|source| ContentError::Io {
                 asset: "project directory".into(),
                 source,
@@ -294,7 +316,8 @@ pub fn resolve_project(
                 })
                 .collect();
             return Ok(ResolvedProject {
-                project: base,
+                project,
+                chain,
                 properties,
                 base_root,
                 import_roots,
@@ -363,6 +386,35 @@ mod tests {
             "inner_only":{"value":null},
             "base_only":{"value":true}
         }}})
+    }
+
+    /// The identifier is authored by a stranger: it is checked before anybody
+    /// looks for a directory.
+    #[test]
+    fn a_base_is_asked_for_only_by_a_plain_identifier() {
+        let root = tempfile::tempdir().unwrap();
+        let put = |name: &str, text: String| {
+            let directory = root.path().join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("project.json"), text).unwrap();
+            directory
+        };
+        let preset = |of: &str| format!(r#"{{"preset":{{}},"dependency":"{of}"}}"#);
+        for path in ["/etc/nothing/here", "../x", "~/x", ""] {
+            let stranger = put("stranger", preset(path));
+            let refused = resolve_project_with(&stranger, |id| panic!("asked for {id:?}"));
+            assert!(refused.is_err(), "{path:?}");
+        }
+        let base = put("base", r#"{"type":"video","file":"a.mp4"}"#.into());
+        let middle = put("middle", preset("1"));
+        let outer = put("outer", preset("2"));
+        let resolved = resolve_project_with(&outer, |id| {
+            Some(if id == "1" { &base } else { &middle }.clone())
+        })
+        .unwrap();
+        let names: Vec<_> = resolved.bases().iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(names, ["2", "1"]);
+        assert_eq!(resolved.base_root(), base.canonicalize().unwrap());
     }
 
     #[test]

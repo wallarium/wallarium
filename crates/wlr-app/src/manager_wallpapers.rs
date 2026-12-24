@@ -29,7 +29,7 @@ use crate::config::{
 const LIVE_SOUND_SEND: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One running generation, by where the manager keeps it.
-enum Generation {
+pub(super) enum Generation {
     Active(String),
     Candidate(String),
     Group(String),
@@ -39,6 +39,12 @@ enum Generation {
 impl Worker {
     pub(super) fn wallpaper_sound_disabled(&self) -> bool {
         self.launched.silent || self.audio_detached.is_some()
+    }
+
+    /// A command asked for what this process cannot give: its sound back, or the
+    /// files as they are now.
+    pub(super) fn to_rebuild(&self) -> bool {
+        self.sound_rebuild || self.files_changed
     }
 }
 
@@ -343,6 +349,7 @@ impl Server {
         &mut self,
         config: &mut Value,
         origin: ApplyOrigin,
+        removed: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>> {
         let invalid = |error: anyhow::Error| {
             control::Refusal::new(ErrorCode::InvalidRequest, format!("{error:#}"))
@@ -367,11 +374,14 @@ impl Server {
             }
         }
         self.check_wallpaper_edits(&assignments, &edits)?;
-        let (added, blocked) = self.wallpaper_sound_outputs(
+        let (mut added, mut blocked) = self.wallpaper_sound_outputs(
             &edits,
             &assignments,
             origin == ApplyOrigin::WallpaperAudio,
         );
+        // What goes takes no new sound.
+        added.retain(|name| !removed.contains(name));
+        blocked.retain(|name| !removed.contains(name));
         let values = added
             .iter()
             .map(|name| self.desired[name].value())
@@ -571,6 +581,8 @@ impl Server {
                 config,
                 outputs: None,
                 origin: ApplyOrigin::WallpaperAudio,
+                removed: BTreeSet::new(),
+                chosen: BTreeSet::new(),
             },
             stop,
         )
@@ -751,15 +763,7 @@ impl Server {
                         worker.output
                     );
                     worker.sound_rebuild = true;
-                    // A replacement with the new sound (make-before-break).
-                    match generation {
-                        Generation::Active(name) | Generation::Candidate(name) => {
-                            self.queue_output_launch(&name);
-                        }
-                        Generation::Group(id) | Generation::GroupCandidate(id) => {
-                            self.queue_group_launch(&id);
-                        }
-                    }
+                    // That makes it owed a replacement with the new sound.
                 }
             }
         }
@@ -776,7 +780,7 @@ impl Server {
         }
     }
 
-    fn live_sound_worker_mut(&mut self, generation: &Generation) -> Option<&mut Worker> {
+    pub(super) fn live_sound_worker_mut(&mut self, generation: &Generation) -> Option<&mut Worker> {
         match generation {
             Generation::Active(name) => self.active.get_mut(name),
             Generation::Candidate(name) => self.candidates.get_mut(name),
@@ -838,6 +842,7 @@ impl Server {
         keys.extend(self.wallpapers.keys());
         keys.into_iter()
             .map(|key| wlr_control::protocol::WallpaperStatus {
+                name: None,
                 key: key.to_owned(),
                 audio: self.wallpapers.audio(key).wire(),
                 sound: self.wallpaper_sound_status(key),

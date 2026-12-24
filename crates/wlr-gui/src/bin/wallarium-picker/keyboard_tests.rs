@@ -29,8 +29,8 @@ use slint::{
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
-        Assignment, ClientFrame, Event, Inspect, Offer, OutputInfo, OutputStatus, PropertyOutcome,
-        PropertyValue, Reply, Request, ServerFrame, ServerHello, Stage, Status,
+        Assignment, ClientFrame, Event, Inspect, Offer, OutputInfo, OutputStatus, PropertyValue,
+        Reply, Request, ServerFrame, ServerHello, SettingsChange, Stage, Status,
     },
 };
 use wlr_gui::{
@@ -104,6 +104,13 @@ fn inspect() -> Inspect {
     .expect("an inspection")
 }
 
+fn typed(value: &serde_json::Value) -> PropertyValue {
+    match value.as_f64() {
+        Some(number) => PropertyValue::Number(number),
+        None => text(value.as_str().expect("a text")),
+    }
+}
+
 fn output(name: &str, x: i32) -> OutputInfo {
     serde_json::from_value(json!({
         "name": name, "scale": 1.0, "transform": "normal",
@@ -125,10 +132,7 @@ fn serve(stream: UnixStream, manager: &Mutex<Manager>) -> Option<()> {
     let ClientFrame::Request { id, request } = reader.read::<ClientFrame>().ok()?? else {
         return None;
     };
-    if matches!(
-        request,
-        Request::SetProperty { .. } | Request::SetAssignment { .. }
-    ) {
+    if matches!(request, Request::Change(_)) {
         let offer = Offer {
             token: 1,
             meaning: "scripted".into(),
@@ -151,17 +155,23 @@ fn serve(stream: UnixStream, manager: &Mutex<Manager>) -> Option<()> {
             outputs: vec![output("DP-1", 0), output("DP-2", 1920)],
         },
         Request::Inspect { .. } => Reply::Inspect(inspect()),
-        Request::SetProperty { values, .. } => {
-            manager.change(|assignment| assignment.properties.extend(values.clone()));
-            Reply::Property {
-                outcome: PropertyOutcome::Applied,
-                revisions: Default::default(),
-            }
-        }
-        Request::SetAssignment { .. } => {
+        Request::Change(change) => {
+            let own = |assignment: &mut Assignment| {
+                for wallpaper in &change.wallpapers {
+                    let outputs = wallpaper.outputs.as_ref();
+                    if outputs.is_none_or(|outputs| outputs.contains(&assignment.output)) {
+                        let values = wallpaper.properties.iter();
+                        let values = values.map(|(name, value)| (name.clone(), typed(value)));
+                        assignment.properties.extend(values);
+                    }
+                }
+            };
+            manager.change(own);
             let status = manager.status();
-            Reply::Accepted {
+            Reply::Changed {
                 revision: status.revision,
+                outputs: change.wallpaper_chosen_for().map(str::to_owned).collect(),
+                without_effect: Vec::new(),
                 status,
             }
         }
@@ -234,10 +244,11 @@ impl Desk {
         let config = dir.join("config/wallarium");
         std::fs::create_dir_all(&config).expect("the configuration");
         std::fs::write(
-            config.join("gui.json"),
-            json!({"version": 3, "setup_done": true, "language": "en",
-                "library_folders": [dir.join("library")]})
-            .to_string(),
+            config.join("config.toml"),
+            format!(
+                "[library]\nfolders = [{:?}]\n[window]\nlanguage = \"en\"\n",
+                dir.join("library")
+            ),
         )
         .expect("the preferences");
 
@@ -420,32 +431,28 @@ impl Desk {
         panic!("Tab does not reach the field of {name}");
     }
 
-    fn applied(&self) -> Vec<Vec<Assignment>> {
+    fn changes(&self) -> Vec<SettingsChange> {
         let manager = self.manager.lock().expect("the manager");
-        manager
-            .requests
-            .iter()
-            .filter_map(|request| match request {
-                Request::SetAssignment { assignments, .. } => {
-                    Some(assignments.iter().cloned().collect())
-                }
-                _ => None,
-            })
-            .collect()
+        let changes = manager.requests.iter().filter_map(|request| match request {
+            Request::Change(change) => Some(change.clone()),
+            _ => None,
+        });
+        changes.collect()
     }
 
-    /// The outputs and the value of each single property change.
-    fn changed(&self, name: &str) -> Vec<(Vec<String>, PropertyValue)> {
-        let manager = self.manager.lock().expect("the manager");
-        manager
-            .requests
-            .iter()
-            .filter_map(|request| match request {
-                Request::SetProperty {
-                    outputs, values, ..
-                } => Some((outputs.as_slice().to_vec(), values.get(name)?.clone())),
-                _ => None,
-            })
+    /// The changes that choose a wallpaper.
+    fn applied(&self) -> Vec<SettingsChange> {
+        let mut changes = self.changes();
+        changes.retain(|change| change.wallpaper_chosen_for().next().is_some());
+        changes
+    }
+
+    /// The values of the property `name` that were set without a choice.
+    fn changed(&self, name: &str) -> Vec<serde_json::Value> {
+        let mut changes = self.changes();
+        changes.retain(|change| change.wallpaper_chosen_for().next().is_none());
+        let own = changes.iter().flat_map(|change| &change.wallpapers);
+        own.filter_map(|wallpaper| wallpaper.properties.get(name).cloned())
             .collect()
     }
 }
@@ -466,6 +473,7 @@ fn alone(name: &str, test: impl FnOnce(&Desk)) {
         .env(CHILD, &dir)
         .env("HOME", at("home"))
         .env("XDG_CONFIG_HOME", at("config"))
+        .env("XDG_STATE_HOME", at("state"))
         .env("XDG_CACHE_HOME", at("cache"))
         .env("XDG_DATA_HOME", at("data"))
         .env("XDG_RUNTIME_DIR", at("run"))
@@ -498,16 +506,16 @@ fn ctrl_enter_applies_the_number_being_typed() {
         desk.settle();
         let applied = desk.applied();
         assert_eq!(applied.len(), 1);
-        assert_eq!(applied[0].len(), 1, "only the checked monitor");
-        assert_eq!(
-            applied[0][0].properties.get("speed"),
-            Some(&PropertyValue::Number(42.0))
-        );
-        // The other monitor with this wallpaper follows, as after Enter.
-        assert_eq!(
-            desk.changed("speed"),
-            [(vec!["DP-2".to_owned()], PropertyValue::Number(42.0))]
-        );
+        let chosen: Vec<_> = applied[0].wallpaper_chosen_for().collect();
+        assert_eq!(chosen, ["DP-1"], "only the checked monitor");
+        // The value goes with it, for the wallpaper: the other monitor that shows
+        // it follows, as after Enter.
+        let [own] = &applied[0].wallpapers[..] else {
+            panic!("one wallpaper: {applied:?}");
+        };
+        assert_eq!(own.properties["speed"], json!(42.0));
+        assert_eq!(own.outputs, None);
+        assert!(desk.changed("speed").is_empty());
     });
 }
 
@@ -526,10 +534,8 @@ fn ctrl_enter_applies_the_text_being_typed() {
         desk.wait("the wallpaper is applied", |desk| {
             !desk.applied().is_empty()
         });
-        assert_eq!(
-            desk.applied()[0][0].properties.get("caption"),
-            Some(&text("new"))
-        );
+        let applied = desk.applied();
+        assert_eq!(applied[0].wallpapers[0].properties["caption"], json!("new"));
         // The keys go on working: the grid has the focus now.
         desk.settle();
         desk.ctrl_enter(0);
@@ -550,7 +556,7 @@ fn a_field_left_without_enter_changes_nothing() {
         desk.wait("the wallpaper is applied", |desk| {
             !desk.applied().is_empty()
         });
-        assert!(desk.applied()[0][0].properties.is_empty());
+        assert!(desk.applied()[0].wallpapers.is_empty());
         assert!(desk.changed("speed").is_empty() && desk.changed("caption").is_empty());
     });
 }
@@ -568,10 +574,9 @@ fn enter_accepts_the_value_and_ctrl_enter_works_after_it() {
             assert!(desk.applied().is_empty(), "Enter alone applies nothing");
             desk.ctrl_enter(0);
             desk.wait("applied", |desk| desk.applied().len() == 1);
-            assert_eq!(
-                desk.applied()[0][0].properties.get("speed"),
-                Some(&PropertyValue::Number(7.0))
-            );
+            assert_eq!(desk.changed("speed"), [json!(7.0)]);
+            let applied = desk.applied();
+            assert!(applied[0].wallpapers.is_empty(), "it is there already");
         },
     );
 }

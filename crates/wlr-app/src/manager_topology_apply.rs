@@ -55,9 +55,6 @@ impl Server {
                 TopologyAction::Detach { process, output } => {
                     failures.record([&output], self.apply_detach(&process, &output));
                 }
-                TopologyAction::Launch(PlannedProcess::Separate { output, .. }) => {
-                    self.queue_output_launch(&output);
-                }
                 TopologyAction::Release { process, output } => {
                     failures.record(
                         [&output],
@@ -70,6 +67,7 @@ impl Server {
                 // A separate process whose output has no assignment or is
                 // disabled was stopped by its command; an absent one waits.
                 TopologyAction::Keep(_)
+                | TopologyAction::Launch(PlannedProcess::Separate { .. })
                 | TopologyAction::Retire(PlannedProcess::Separate { .. }) => {}
             }
         }

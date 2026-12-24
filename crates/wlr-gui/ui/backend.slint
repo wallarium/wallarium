@@ -103,6 +103,12 @@ export struct MonitorData {
     power-reason: int,
     // The manager rebuilds what shows here (`transition: reconfiguring`).
     reconfiguring: bool,
+    // The wallpaper failed and starts again by itself (model::restarts_itself);
+    // the controls stay.
+    restarts-itself: bool,
+    // It failed and waits for a person (model::failed): with stage 0 they start it,
+    // otherwise they recover it.
+    failed: bool,
     // The manager rolled back an assignment of the monitor
     // (src/rejected.rs); key 0 without one.
     rejected: RejectedData,
@@ -161,7 +167,7 @@ export struct SourceRow {
     label: string,
     count: int,
     missing: bool,
-    // A Steam source can be switched off (gui.json `disabled_sources`); own folders are removed instead.
+    // A Steam source can be switched off (`skip_folders` of the settings file); own folders are removed instead.
     enabled: bool,
 }
 
@@ -311,11 +317,14 @@ export global Backend {
     in property <bool> can-pause-all: false;
     in property <bool> can-stop-all: false;
     in property <bool> can-start-all: false;
+    // Failed wallpapers to recover; ones the manager stopped, to start.
+    in property <bool> can-recover-all: false;
+    in property <bool> can-start-failed: false;
     // "Showing N of M": active outputs of the assigned ones whose monitor is
     // present; unplugged monitors (waiting-for-output) are listed apart.
     in property <int> showing-count: 0;
     // The state line under the title (model::Headline): 0 none, 1 recovery
-    // needed, 2 failed, 3 running, 4 starting, 5 stopping, 6 stopped.
+    // needed, 2 failed, 3 running, 4 starting, 5 stopping, 6 stopped, 7 restarting.
     in property <int> headline: 0;
     in property <int> present-count: 0;
     in property <string> waiting-names;
@@ -362,6 +371,12 @@ export global Backend {
     in property <string> assets-dir;
     in-out property <string> new-folder;
     in-out property <bool> prefetch-verdicts: true;
+    // The person's settings file (settings_keeper::Trouble): 0 it can be changed,
+    // 1 read-only, 2 a mistake in `settings-mistake-line`, 3 unreadable.
+    in property <string> settings-file;
+    in property <int> settings-trouble: 0;
+    in property <int> settings-mistake-line;
+    in property <string> settings-unreadable;
     // Interface language: 0 system, 1 English, 2 Russian (i18n::LanguageChoice).
     in-out property <int> language-choice: 0;
 
@@ -451,6 +466,8 @@ export global Backend {
     // `recover` without an output: every failed output.
     callback recover-all();
     callback start-all();
+    // `start` of the wallpapers the manager stopped after a failure.
+    callback start-failed();
 
     callback set-desktop-policy(int);
     callback global-power-changed();

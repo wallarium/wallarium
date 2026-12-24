@@ -13,7 +13,7 @@ pub enum Start<T> {
 #[derive(Debug)]
 enum Outputs {
     All,
-    Named(OutputSet),
+    Named(Vec<String>),
 }
 
 /// Keeps at most one outstanding destructive command per monitor.
@@ -37,22 +37,28 @@ impl<T> Gate<T> {
     where
         T: Copy,
     {
-        let outputs = match &request {
-            Request::ForgetOutput { outputs } | Request::RemoveAssignment { outputs } => {
-                Some(Some(outputs))
+        let reservation = match &request {
+            Request::ForgetOutput { outputs } => Some(Outputs::Named(outputs.as_slice().to_vec())),
+            Request::Start { outputs } | Request::Stop { outputs } => {
+                let named = |set: &OutputSet| Outputs::Named(set.as_slice().to_vec());
+                Some(outputs.as_ref().map_or(Outputs::All, named))
             }
-            Request::Start { outputs } | Request::Stop { outputs } => Some(outputs.as_ref()),
+            // Taking the wallpaper off.
+            Request::Change(change) => {
+                let outputs: Vec<_> = change.wallpaper_chosen_for().map(str::to_owned).collect();
+                (!outputs.is_empty()).then_some(Outputs::Named(outputs))
+            }
             _ => None,
         };
-        let reservation = match outputs {
-            Some(outputs) => {
-                if self.busy(outputs.map(OutputSet::as_slice)) {
-                    return Start::Ignored;
-                }
-                Some(outputs.cloned().map_or(Outputs::All, Outputs::Named))
+        if let Some(reservation) = &reservation {
+            let taken = match reservation {
+                Outputs::All => self.busy(None),
+                Outputs::Named(outputs) => self.busy(Some(outputs)),
+            };
+            if taken {
+                return Start::Ignored;
             }
-            None => None,
-        };
+        }
         let Some(ticket) = send(request) else {
             return Start::NotSent;
         };
@@ -101,8 +107,9 @@ mod tests {
         let first = OutputSet::one("DP-1").unwrap();
         let second = OutputSet::one("DP-2").unwrap();
         let stop = |outputs| Request::Stop { outputs };
-        let remove = || Request::RemoveAssignment {
-            outputs: first.clone(),
+        let remove = || {
+            crate::multi_edit::command(crate::multi_edit::Action::Remove, first.as_slice())
+                .expect("a command")
         };
 
         assert_eq!(

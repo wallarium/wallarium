@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Assignment, RejectionCode, WallpaperAudio, envelope::ProtocolRange};
+use super::{Assignment, RefusedKey, RejectionCode, WallpaperAudio, envelope::ProtocolRange};
 
 /// Longest `message` the manager sends, in bytes.
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 2048;
@@ -37,6 +37,13 @@ pub enum ErrorCode {
     RecoveryRequired,
     /// The project did not pass preflight.
     PreflightFailed,
+    /// Keys of a `change` do not fit; `refused` names each. Nothing changed.
+    ChangeRefused,
+    /// The settings file has a mistake (`status.config`): the service changes
+    /// nothing in it until the person corrects it.
+    ConfigInvalid,
+    /// The settings file is not for the service to change.
+    ConfigReadOnly,
     /// A property value, property or preset did not pass validation.
     PropertyRejected,
     /// The offer was not accepted (wrong token, silence, disconnect).
@@ -80,6 +87,9 @@ impl ErrorCode {
             Self::PendingTransaction => "pending-transaction",
             Self::RecoveryRequired => "recovery-required",
             Self::PreflightFailed => "preflight-failed",
+            Self::ChangeRefused => "change-refused",
+            Self::ConfigInvalid => "config-invalid",
+            Self::ConfigReadOnly => "config-read-only",
             Self::PropertyRejected => "property-rejected",
             Self::NotAccepted => "not-accepted",
             Self::DeadlineExceeded => "deadline-exceeded",
@@ -113,6 +123,9 @@ pub struct ErrorBody {
     /// Which check failed; only with [`ErrorCode::PropertyRejected`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection: Option<RejectionCode>,
+    /// The keys that do not fit; only with [`ErrorCode::ChangeRefused`].
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub refused: Box<[RefusedKey]>,
     /// The target's current assignment; only with [`ErrorCode::Conflict`],
     /// absent there when the target has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,7 +134,7 @@ pub struct ErrorBody {
     /// of `set-wallpaper-audio`, `{}` when the wallpaper has no record
     /// (decision `audio/sound-belongs-to-wallpaper`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<WallpaperAudio>,
+    pub audio: Option<Box<WallpaperAudio>>,
 }
 
 impl ErrorBody {
@@ -143,6 +156,7 @@ impl ErrorBody {
             retry: code.is_retryable().then_some(true),
             supported: None,
             rejection: None,
+            refused: Box::default(),
             assignment: None,
             audio: None,
         }

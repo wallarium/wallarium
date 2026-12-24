@@ -1,6 +1,6 @@
 //! A stand-in manager for developing and demonstrating the picker without the engine.
 //!
-//! Serves control protocol 3 (`docs/behavior/control.md`) on its own socket with
+//! Serves control protocol 4 (`docs/behavior/control.md`) on its own socket with
 //! the shared `wlr-control` types: handshake, `status`, `subscribe`, `list-outputs`
 //! (two monitors), `inspect` (reads `project.json`), `set-assignment` (with
 //! `wallpapers`), `set-wallpaper-audio`, `apply` (independent outputs only),
@@ -14,6 +14,12 @@
 //! `committed` comes with `active` (the first frame), one per output, not
 //! with `accepted`. A newer command that replaces or stops a pending change
 //! ends its accepted revision with `failed/superseded`.
+//!
+//! `change` keeps a settings text in memory and reads, edits and applies it with
+//! `wlr-config`, as the service does with the file; the older commands work
+//! beside it. Names are looked up in the Steam libraries and in `--library DIR`.
+//! A name that leads nowhere leaves the monitor without a wallpaper (`wallpaper`
+//! without `desired`). `--refuse` refuses it too.
 //!
 //! Display processes (decision `shared/auto-topology`), as the status shows
 //! them: a command merges the outputs it touches whose assignments have the
@@ -31,7 +37,7 @@
 //! `stop` and `start` by N milliseconds.
 //! `--separate` starts with `shared_processes` off. `--pointer-off` starts
 //! with the global mouse switch off. A hello of another protocol version
-//! is refused `unsupported-protocol` with `supported` 3..3.
+//! is refused `unsupported-protocol` with `supported` 4..4.
 //!
 //! Sound belongs to the wallpaper (`status.wallpapers`, keyed by the canonical
 //! base project): `set-wallpaper-audio` checks `expected_audio`, answers
@@ -60,6 +66,9 @@
 //! on OUT to 77 % after that many seconds, as a CLI would.
 //! `--reconfiguring OUTPUT[:PERIOD_MS]` starts OUT in a reconfiguring transition.
 //! With a period, the transition toggles every PERIOD_MS and publishes status.
+//! `--restart OUTPUT=STATE` shows a failed wallpaper in that state of its automatic
+//! restart: `retiring`, `waiting` and `restarted` start again by themselves, `exhausted` needs
+//! `recover`, `blocked` is stopped until the person starts it.
 //!
 //! Sound analysis (`--analysis MODE`): without it a running Scene or Web
 //! wallpaper reports `audio.analysis_state` `active` and a Video `not-needed`
@@ -107,14 +116,22 @@ use wlr_control::{
         ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
         ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus, PageStatus, PauseState,
         PhysicalSize, PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState,
-        Problem, ProblemCode, ProcessId, ProcessKind, ProcessStatus, ProjectKind, PropertyOutcome,
-        PropertySchema, RejectedAssignment, RejectedCode, Reply, Request, SeparateReason,
-        ServerFrame, ServerHello, SharedSupport, Stage, Status, Support, Target, TransactionPhase,
-        Transform, Transition, Verdict, WallpaperCapabilities,
+        Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, ProjectKind,
+        PropertyOutcome, PropertySchema, RejectedAssignment, RejectedCode, Reply, Request,
+        RestartState, SeparateReason, ServerFrame, ServerHello, SettingsChange, SharedSupport,
+        Stage, Status, Support, Target, TransactionPhase, Transform, Transition, Verdict,
+        WallpaperCapabilities,
     },
 };
 use wlr_gui::catalog::project::{ProjectType, read_project};
 use wlr_gui::wallpaper_audio::key_of;
+use wlr_host_env::steam;
+
+#[path = "fake_manager/change.rs"]
+mod change;
+
+use change::{Folders, Held, Plan, Saved};
+use wlr_config::Planned;
 
 struct OutputState {
     desired: Assignment,
@@ -126,6 +143,8 @@ struct OutputState {
     failure: Option<Problem>,
     /// Why an explicit `recover` is needed (stage `recovery-required`).
     recovery: Option<Problem>,
+    /// The automatic restart after a failure (`--restart`).
+    restart: Option<RestartState>,
 }
 
 struct State {
@@ -137,7 +156,7 @@ struct State {
     subscribers: Vec<Sender<Event>>,
     next_generation: u64,
     manager: ManagerSettings,
-    /// Refuse every `apply` and `set-assignment` with this code and message.
+    /// Refuse every `apply`, `set-assignment` and `change` with this code and message.
     refuse: Option<(ErrorCode, String)>,
     /// X11 desktop profiles by output (`--desktop OUT=JSON`, platform X11 desktop-profile decision).
     desktop_profiles: BTreeMap<String, DesktopStacking>,
@@ -156,6 +175,12 @@ struct State {
     wallpapers: BTreeMap<PathBuf, WallpaperAudio>,
     /// Playback state reported for every playing wallpaper (`--sound`).
     sound: Option<SoundFlag>,
+    /// Where `change` finds wallpapers and what names they have.
+    folders: Folders,
+    /// The settings `change` edits.
+    saved: Saved,
+    /// Wallpapers chosen for a monitor and not found, by output.
+    absent: BTreeMap<String, String>,
 }
 
 /// What `--sound` makes every playing wallpaper report.
@@ -194,7 +219,9 @@ fn main() -> anyhow::Result<()> {
     let mut rejected_outputs: Vec<String> = Vec::new();
     let mut rejected_code = RejectedCode::ActivationFailed;
     let mut reconfiguring_outputs = BTreeMap::new();
+    let mut restarts: BTreeMap<String, RestartState> = BTreeMap::new();
     let mut projects: Vec<PathBuf> = Vec::new();
+    let mut library: Vec<PathBuf> = Vec::new();
     let mut start_rates: BTreeMap<String, wlr_control::protocol::PlaybackRate> = BTreeMap::new();
     let mut start_fps: BTreeMap<String, u32> = BTreeMap::new();
     let mut start_volume: BTreeMap<String, u8> = BTreeMap::new();
@@ -265,7 +292,7 @@ fn main() -> anyhow::Result<()> {
                     spec.split_once('=').context("--volume needs OUT=PERCENT")?;
                 start_volume.insert(output.into(), volume.parse()?);
             }
-            // Refuse apply and set-assignment: --refuse CODE MESSAGE.
+            // Refuse apply, set-assignment and change: --refuse CODE MESSAGE.
             "--refuse" => {
                 let code = args.next().context("--refuse needs a code")?;
                 let code: ErrorCode = serde_json::from_value(Value::String(code))?;
@@ -329,6 +356,18 @@ fn main() -> anyhow::Result<()> {
                     },
                 );
             }
+            "--restart" => {
+                let spec = args.next().context("--restart needs OUTPUT=STATE")?;
+                let (output, state) = spec
+                    .split_once('=')
+                    .context("--restart needs OUTPUT=STATE")?;
+                let state = serde_json::from_value(Value::String(state.to_owned()))?;
+                restarts.insert(output.to_owned(), state);
+            }
+            // A folder whose wallpapers `change` finds by name (repeatable).
+            "--library" => {
+                library.push(args.next().context("--library needs a folder")?.into());
+            }
             "--socket" => socket = Some(args.next().context("--socket needs a path")?.into()),
             // X11 desktop profile of an output: --desktop OUT='{"manager":…,"warnings":[…]}'.
             "--desktop" => {
@@ -344,7 +383,7 @@ fn main() -> anyhow::Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: fake_manager [--socket PATH] [--one-output] [--outputs N] [--divisor] [--fit-mode MODE] [--unplugged] [--disconnected OUT] [--reply-delay-ms N] [--separate] [--pointer-off] [--fps OUT=FPS] [--volume OUT=PERCENT] [--recovery OUT] [--failed OUT] [--rate OUT=RATE] [--refuse CODE MESSAGE] [--analysis active|off|not-needed|unavailable] [--sound degraded|disabled|muted] [--desktop OUT=JSON] [--web-page OUT=JSON] [--rejected OUT] [--rejected-code CODE] [--reconfiguring OUTPUT[:PERIOD_MS]]… [PROJECT…]\n\
+                    "usage: fake_manager [--socket PATH] [--library DIR]… [--one-output] [--outputs N] [--divisor] [--fit-mode MODE] [--unplugged] [--disconnected OUT] [--reply-delay-ms N] [--separate] [--pointer-off] [--fps OUT=FPS] [--volume OUT=PERCENT] [--recovery OUT] [--failed OUT] [--rate OUT=RATE] [--refuse CODE MESSAGE] [--analysis active|off|not-needed|unavailable] [--sound degraded|disabled|muted] [--desktop OUT=JSON] [--web-page OUT=JSON] [--rejected OUT] [--rejected-code CODE] [--reconfiguring OUTPUT[:PERIOD_MS]]… [--restart OUTPUT=STATE]… [PROJECT…]\n\
                      --reply-delay-ms N delays replies to forget-output, remove-assignment, stop and start by N milliseconds.\n\
                      --recovery OUT: OUT waits for recover after its process failed before the first frame (script worker missing); --failed OUT: OUT failed.\n\
                      --reconfiguring OUTPUT[:PERIOD_MS]: Start reconfiguring on OUTPUT. Keep it on, or toggle it every PERIOD_MS milliseconds. Repeat for more outputs.\n\
@@ -380,6 +419,15 @@ fn main() -> anyhow::Result<()> {
         projects = default_projects(output_count);
     }
 
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let folders = Folders {
+        steam: home
+            .as_deref()
+            .map(|home| steam::discover(&steam::steam_roots(home)))
+            .unwrap_or_default(),
+        own: library,
+        home,
+    };
     let outputs: Vec<OutputInfo> = [
         output(
             "eDP-1",
@@ -443,6 +491,9 @@ fn main() -> anyhow::Result<()> {
         owed: BTreeMap::new(),
         wallpapers: BTreeMap::new(),
         sound,
+        folders,
+        saved: Saved::default(),
+        absent: BTreeMap::new(),
         manager: ManagerSettings {
             shared_processes: separate.then_some(false),
             pointer: pointer_off.then_some(false),
@@ -494,6 +545,7 @@ fn main() -> anyhow::Result<()> {
                 generation: Some(generation),
                 failure: None,
                 recovery: None,
+                restart: None,
             },
         );
     }
@@ -538,6 +590,32 @@ fn main() -> anyhow::Result<()> {
             ProblemCode::ActivationFailed,
             "shader effects/blur/main.frag did not compile: 'texSample2D' undeclared identifier at line 42",
         ));
+    }
+    for (name, restart) in restarts {
+        let out = state
+            .assignments
+            .get_mut(&name)
+            .with_context(|| format!("--restart {name}: no such assignment"))?;
+        let message = "display process ended: signal 11 (SIGSEGV)";
+        out.failure = Some(Problem::new(ProblemCode::ProcessExited, message));
+        out.generation = None;
+        out.stage = match restart {
+            RestartState::Restarted => Stage::Preparing,
+            RestartState::Blocked => Stage::Stopped,
+            _ => Stage::Failed,
+        };
+        let given_up = match restart {
+            RestartState::Exhausted => Some(ProblemCode::RestartExhausted),
+            RestartState::Retiring
+            | RestartState::Waiting
+            | RestartState::Restarted
+            | RestartState::Blocked => None,
+        };
+        if let Some(code) = given_up {
+            out.stage = Stage::RecoveryRequired;
+            out.recovery = Some(Problem::new(code, message));
+        }
+        out.restart = Some(restart);
     }
     for name in rejected_outputs {
         let out = state
@@ -754,7 +832,12 @@ fn status(state: &State) -> Status {
                 .unwrap_or_default()
                 .canonical();
             let sound = sound_of(state, &key, &audio);
-            WallpaperStatus { key, audio, sound }
+            WallpaperStatus {
+                name: state.folders.name_of(&Assignment::new("", key.clone())),
+                key,
+                audio,
+                sound,
+            }
         })
         .collect();
     status
@@ -896,8 +979,10 @@ fn bare_status(state: &State) -> Status {
                     ..OutputStatus::default()
                 };
                 let Some(out) = state.assignments.get(name) else {
+                    status.wallpaper = state.absent.get(name).cloned();
                     return status;
                 };
+                status.wallpaper = state.folders.name_of(&out.desired);
                 status.stage = out.stage;
                 status.transition = RECONFIGURING
                     .get()
@@ -932,10 +1017,23 @@ fn bare_status(state: &State) -> Status {
                 status.desktop = state.desktop_profiles.get(name).cloned();
                 status.page = state.pages.get(name).cloned();
                 status.process = process_of(state, name);
+                if let (Some(process), Some(restart)) = (&mut status.process, out.restart) {
+                    process.restart = Some(ProcessRestart {
+                        state: restart,
+                        project: out.desired.project.display().to_string(),
+                        failures: 1,
+                        limit: 5,
+                        window_failures: 1,
+                        window_limit: 10,
+                        retry_delay_ms: (restart == RestartState::Waiting).then_some(4000),
+                        reason: out.failure.clone(),
+                    });
+                }
                 status
             })
             .collect(),
         wallpapers: Vec::new(),
+        config: None,
         installation: Default::default(),
         diagnostics: None,
     }
@@ -1183,7 +1281,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
     let Some(ClientFrame::Hello(hello)) = reader.read::<ClientFrame>()? else {
         bail!("expected hello");
     };
-    // Like the manager: only protocol 3; another version is refused with the
+    // Like the manager: only its own protocol; another version is refused with the
     // supported range and nothing runs.
     let version = wlr_control::protocol::PROTOCOL_VERSION;
     if hello.contract != wlr_control::protocol::Contract::PROTOCOL {
@@ -1283,26 +1381,8 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
             }
             let (revision, moved, response) = {
                 let mut state = shared.lock().expect("state lock");
-                let topology_changed = state.manager.shared_processes_or_default()
-                    != manager.shared_processes_or_default()
-                    || state.manager.pointer_or_default() != manager.pointer_or_default();
-                state.manager = manager;
+                let moved = set_manager(&mut state, manager);
                 state.revision += 1;
-                // A manager switch can move outputs between processes.
-                // Each output whose process id changes owes a terminal
-                // `transaction` (sent once its new process shows).
-                let moved = if topology_changed {
-                    let before = state.process.clone();
-                    let everyone: Vec<String> = state.assignments.keys().cloned().collect();
-                    plan_processes(&mut state, &everyone);
-                    everyone
-                        .into_iter()
-                        .filter(|name| before.get(name) != state.process.get(name))
-                        .filter(|name| state.process.contains_key(name))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
                 let (moved, response) = finish_change(&mut state, moved, |_, snapshot| {
                     reply(&mut writer, Ok(Reply::Status(snapshot)))
                 });
@@ -1468,7 +1548,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
                         ErrorCode::Conflict,
                         "the wallpaper's sound changed since the client read it",
                     );
-                    body.audio = Some(current);
+                    body.audio = Some(Box::new(current));
                     Some(body)
                 } else {
                     None
@@ -1487,16 +1567,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
             save_audio(&mut state, key.clone(), audio.clone());
             state.revision += 1;
             let revision = state.revision;
-            let outputs: Vec<String> = state
-                .assignments
-                .iter()
-                .filter(|(name, out)| {
-                    out.enabled
-                        && key_of(&out.desired.project) == key
-                        && state.outputs.iter().any(|o| &o.name == *name)
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
+            let outputs = sounding(&state, &key);
             broadcast_status(&mut state);
             let applied = if outputs.is_empty() {
                 WallpaperAudioApplied::Stored
@@ -1512,27 +1583,68 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
                     status: status(&state),
                 }),
             )?;
-            // Like the manager: a volume between two nonzero values and mute
-            // change live, anything else rebuilds the sound.
-            let volume = |a: &WallpaperAudio| a.volume.unwrap_or(0);
-            let same_route = before.sink == audio.sink
-                && before.analysis_or_default() == audio.analysis_or_default()
-                && before.source == audio.source;
-            let live = same_route && ((volume(&before) > 0) == (volume(&audio) > 0));
-            for output in outputs {
-                broadcast(&mut state, &|_| Event::Transaction {
-                    output: output.clone(),
-                    phase: TransactionPhase::Committed,
-                    revision,
-                    message: None,
-                    code: None,
-                    applied: Some(if live {
-                        wlr_control::protocol::Applied::Live
-                    } else {
-                        wlr_control::protocol::Applied::FirstFrame
-                    }),
-                });
+            commit_sound(&mut state, &before, &audio, revision, &outputs);
+        }
+        Request::Change(change) => {
+            // Refused before the offer; made again after it, as another client
+            // may have been faster.
+            let planned = {
+                let state = shared.lock().expect("state lock");
+                match &state.refuse {
+                    Some((code, message)) => Err(error(*code, message)),
+                    None => plan_change(&state, &change).map(drop),
+                }
+            };
+            if let Err(refusal) = planned {
+                reply(&mut writer, Err(refusal))?;
+                return Ok(());
             }
+            if !offer_accepted(&mut reader, &mut writer, id)? {
+                return Ok(());
+            }
+            let (revision, started, response) = {
+                let mut state = shared.lock().expect("state lock");
+                let plan = match plan_change(&state, &change) {
+                    Ok(plan) => plan,
+                    Err(refusal) => {
+                        reply(&mut writer, Err(refusal))?;
+                        return Ok(());
+                    }
+                };
+                let (started, response) = accept_change(&mut state, &change, plan, |result| {
+                    reply(&mut writer, Ok(result))
+                });
+                (state.revision, started, response)
+            };
+            if !started.is_empty() {
+                let shared = Arc::clone(shared);
+                thread::spawn(move || advance(&shared, &started, revision));
+            }
+            response?;
+        }
+        Request::PreviewProperties { outputs, values } => {
+            let mut state = shared.lock().expect("state lock");
+            let revision = state.revision;
+            for output in outputs.as_slice() {
+                for (name, value) in &values {
+                    broadcast(&mut state, &|_| Event::PropertyApplied {
+                        target: Target::Output(output.clone()),
+                        revision,
+                        name: name.clone(),
+                        value: Some(value.clone()),
+                        preview: true,
+                        outcome: LiveOutcome::Applied { note: None },
+                    });
+                }
+            }
+            drop(state);
+            reply(
+                &mut writer,
+                Ok(Reply::Property {
+                    outcome: PropertyOutcome::Applied,
+                    revisions: BTreeMap::new(),
+                }),
+            )?;
         }
         Request::RevertPreview { .. } => {
             reply(
@@ -1579,6 +1691,181 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
         }
     }
     Ok(())
+}
+
+/// Takes the service's own settings and returns the outputs that move to
+/// another process: each owes a terminal `transaction`, sent once its new
+/// process shows.
+fn set_manager(state: &mut State, manager: ManagerSettings) -> Vec<String> {
+    let topology_changed = state.manager.shared_processes_or_default()
+        != manager.shared_processes_or_default()
+        || state.manager.pointer_or_default() != manager.pointer_or_default();
+    state.manager = manager;
+    if !topology_changed {
+        return Vec::new();
+    }
+    let before = state.process.clone();
+    let everyone: Vec<String> = state.assignments.keys().cloned().collect();
+    plan_processes(state, &everyone);
+    everyone
+        .into_iter()
+        .filter(|name| before.get(name) != state.process.get(name))
+        .filter(|name| state.process.contains_key(name))
+        .collect()
+}
+
+/// Enabled connected monitors that show the wallpaper `key`.
+fn sounding(state: &State, key: &Path) -> Vec<String> {
+    let shows = |(name, out): &(&String, &OutputState)| {
+        out.enabled
+            && key_of(&out.desired.project) == key
+            && state.outputs.iter().any(|o| &o.name == *name)
+    };
+    let outputs = state.assignments.iter().filter(shows);
+    outputs.map(|(name, _)| name.clone()).collect()
+}
+
+/// The end of a change of sound on `outputs`. Like the manager: a volume
+/// between two nonzero values and mute change live, anything else rebuilds
+/// the sound.
+fn commit_sound(
+    state: &mut State,
+    before: &WallpaperAudio,
+    audio: &WallpaperAudio,
+    revision: u64,
+    outputs: &[String],
+) {
+    let volume = |a: &WallpaperAudio| a.volume.unwrap_or(0);
+    let same_route = before.sink == audio.sink
+        && before.analysis_or_default() == audio.analysis_or_default()
+        && before.source == audio.source;
+    let live = same_route && ((volume(before) > 0) == (volume(audio) > 0));
+    for output in outputs {
+        broadcast(state, &|_| Event::Transaction {
+            output: output.clone(),
+            phase: TransactionPhase::Committed,
+            revision,
+            message: None,
+            code: None,
+            applied: Some(if live {
+                wlr_control::protocol::Applied::Live
+            } else {
+                wlr_control::protocol::Applied::FirstFrame
+            }),
+        });
+    }
+}
+
+/// What the settings decide now.
+fn held(state: &State) -> Held {
+    let assignments = state.assignments.iter();
+    Held {
+        assignments: assignments
+            .map(|(name, out)| (name.clone(), out.desired.clone()))
+            .collect(),
+        sound: state.wallpapers.clone(),
+        manager: state.manager.clone(),
+        desktop: state.desktop,
+    }
+}
+
+fn plan_change(state: &State, change: &SettingsChange) -> Result<Plan, ErrorBody> {
+    change::plan(
+        change,
+        &state.saved,
+        &held(state),
+        &state.folders,
+        &state.seen,
+        &state.outputs,
+    )
+}
+
+/// Whether both assignments show the same: a path may lead there in two ways,
+/// and a page has options or not.
+fn shows_the_same(a: &Assignment, b: &Assignment) -> bool {
+    let plain = |assignment: &Assignment| {
+        let mut plain = assignment.clone().canonical();
+        plain.project = key_of(&plain.project);
+        plain.preset = plain.preset.as_deref().map(key_of);
+        plain.web.get_or_insert_default();
+        plain.dependencies.clear();
+        plain.assets = None;
+        plain
+    };
+    plain(a) == plain(b)
+}
+
+/// Does what `plan` says. Returns the outputs owed a first frame.
+fn accept_change(
+    state: &mut State,
+    change: &SettingsChange,
+    plan: Plan,
+    respond: impl FnOnce(Reply) -> io::Result<()>,
+) -> (Vec<String>, io::Result<()>) {
+    let chosen: Vec<&str> = change.wallpaper_chosen_for().collect();
+    let mut started = Vec::new();
+    for (name, planned) in plan.resolved.monitors {
+        state.absent.remove(&name);
+        let assignment = match planned {
+            Planned::Show { assignment, .. } => *assignment,
+            Planned::Nothing | Planned::Absent { .. } => {
+                if let Planned::Absent { wallpaper, .. } = planned {
+                    state.absent.insert(name.clone(), wallpaper.to_string());
+                }
+                state.assignments.remove(&name);
+                state.process.remove(&name);
+                continue;
+            }
+        };
+        let chosen = chosen.contains(&name.as_str());
+        match state.assignments.get_mut(&name) {
+            Some(out) if !chosen && shows_the_same(&out.desired, &assignment) => {}
+            // Settings alone do not start a stopped monitor.
+            Some(out) if !chosen && !out.enabled => out.desired = assignment,
+            _ => {
+                show(state, assignment);
+                started.push(name);
+            }
+        }
+    }
+    let mut sound = Vec::new();
+    for (key, sounds) in plan.resolved.sound {
+        let audio = sounds.audio.canonical();
+        let before = audio_of(state, &key).canonical();
+        if before != audio {
+            save_audio(state, key.clone(), audio.clone());
+            let mut outputs = sounding(state, &key);
+            outputs.retain(|name| !started.contains(name));
+            sound.push((before, audio, outputs));
+        }
+    }
+    state.desktop = plan.resolved.automatic;
+    settle(state, &started);
+    for name in set_manager(state, plan.resolved.manager) {
+        if !started.contains(&name) {
+            started.push(name);
+        }
+    }
+    state.saved = Saved::new(plan.text, held(state));
+    state.revision += 1;
+    let revision = state.revision;
+    let mut outputs = started.clone();
+    outputs.extend(sound.iter().flat_map(|(_, _, names)| names.clone()));
+    outputs.sort();
+    outputs.dedup();
+    let without_effect = plan.without_effect;
+    let done = finish_change(state, started, |revision, status| {
+        respond(Reply::Changed {
+            revision,
+            outputs,
+            without_effect,
+            status,
+        })
+    });
+    for (before, audio, names) in sound {
+        commit_sound(state, &before, &audio, revision, &names);
+    }
+    done
 }
 
 fn offer_accepted(
@@ -1785,22 +2072,8 @@ fn accept_assignment_change(
 fn mutate(state: &mut State, request: Request) -> Vec<String> {
     let mut started = Vec::new();
     let set = |state: &mut State, assignment: Assignment, started: &mut Vec<String>| {
-        let name = assignment.output.clone();
-        let previous = state.assignments.remove(&name);
-        started.push(name.clone());
-        state.assignments.insert(
-            name,
-            OutputState {
-                confirmed: previous.as_ref().and_then(|p| p.confirmed.clone()),
-                desired: assignment,
-                stage: Stage::PreparingContent,
-                enabled: true,
-                paused: false,
-                generation: previous.and_then(|p| p.generation),
-                failure: None,
-                recovery: None,
-            },
-        );
+        started.push(assignment.output.clone());
+        show(state, assignment);
     };
     match request {
         Request::SetAssignment {
@@ -1855,6 +2128,7 @@ fn mutate(state: &mut State, request: Request) -> Vec<String> {
                     out.stage = Stage::PreparingContent;
                     out.failure = None;
                     out.recovery = None;
+                    out.restart = None;
                     started.push(name);
                 }
             }
@@ -1871,16 +2145,41 @@ fn mutate(state: &mut State, request: Request) -> Vec<String> {
         }
         _ => {}
     }
-    // Nothing runs on a disconnected monitor: it waits for it.
-    for name in &started {
+    settle(state, &started);
+    started
+}
+
+/// Wants `assignment` on its output from now on.
+fn show(state: &mut State, assignment: Assignment) {
+    let name = assignment.output.clone();
+    let previous = state.assignments.remove(&name);
+    state.assignments.insert(
+        name,
+        OutputState {
+            confirmed: previous.as_ref().and_then(|p| p.confirmed.clone()),
+            desired: assignment,
+            stage: Stage::PreparingContent,
+            enabled: true,
+            paused: false,
+            generation: previous.and_then(|p| p.generation),
+            failure: None,
+            recovery: None,
+            restart: None,
+        },
+    );
+}
+
+/// Finds a process for each of the `started` outputs. Nothing runs on a
+/// disconnected monitor: it waits for it.
+fn settle(state: &mut State, started: &[String]) {
+    for name in started {
         if !state.outputs.iter().any(|o| &o.name == name)
             && let Some(out) = state.assignments.get_mut(name)
         {
             out.stage = Stage::WaitingForOutput;
         }
     }
-    plan_processes(state, &started);
-    started
+    plan_processes(state, started);
 }
 
 /// Replaces old debts before any worker advances. Only connected outputs
@@ -2225,7 +2524,7 @@ fn schema(name: &str, body: &Value) -> Option<PropertySchema> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wlr_control::protocol::{Applied, OutputAssignments, OutputSet};
+    use wlr_control::protocol::{Applied, OutputAssignments, OutputSet, PropertyValue};
     use wlr_gui::apply_truth::{Feedback, Kind, Notice, Sent, Transaction};
 
     const OUTPUT: &str = "DP-1";
@@ -2261,6 +2560,7 @@ mod tests {
                     generation: connected.then_some(1),
                     failure: None,
                     recovery: None,
+                    restart: None,
                 },
             )]),
             subscribers: Vec::new(),
@@ -2276,6 +2576,9 @@ mod tests {
             owed: BTreeMap::new(),
             wallpapers: BTreeMap::new(),
             sound: None,
+            folders: Folders::default(),
+            saved: Saved::default(),
+            absent: BTreeMap::new(),
         }
     }
 
@@ -2508,5 +2811,165 @@ mod tests {
             assert!(!feedback.is_waiting(batch));
             assert!(state.owed.is_empty());
         }
+    }
+
+    /// Two monitors and the wallpapers `aurora` (a scene), `clip` (a video) and
+    /// `page` in a library folder; nothing is shown yet.
+    fn library(tag: &str) -> (PathBuf, State) {
+        let root = std::env::temp_dir().join(format!("wlr-fake-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, kind, file) in [
+            ("aurora", "scene", "scene.json"),
+            ("clip", "video", "clip.mp4"),
+            ("page", "web", "index.html"),
+        ] {
+            let project = root.join(name);
+            std::fs::create_dir_all(&project).unwrap();
+            let body = serde_json::json!({"title":name,"type":kind,"file":file,"general":
+                {"properties":{"rays":{"type":"slider","min":0,"max":10,"value":5}}}});
+            std::fs::write(project.join("project.json"), body.to_string()).unwrap();
+        }
+        let mut state = desk(true);
+        state.assignments.clear();
+        let second = OutputInfo {
+            name: "DP-2".into(),
+            ..state.outputs[0].clone()
+        };
+        state.outputs.push(second.clone());
+        state.seen.push(second);
+        state.folders.own = vec![root.clone()];
+        (root, state)
+    }
+
+    /// `change` as `serve` does it, up to the reply.
+    fn change(state: &mut State, change: Value) -> Result<(Vec<String>, Reply), ErrorBody> {
+        let change: SettingsChange = serde_json::from_value(change).unwrap();
+        let plan = plan_change(state, &change)?;
+        let mut reply = None;
+        let (started, sent) = accept_change(state, &change, plan, |sent| {
+            reply = Some(sent);
+            Ok(())
+        });
+        sent.unwrap();
+        Ok((started, reply.unwrap()))
+    }
+
+    fn touched(reply: &Reply) -> &[String] {
+        let Reply::Changed { outputs, .. } = reply else {
+            panic!("expected changed, got {reply:?}");
+        };
+        outputs
+    }
+
+    fn put(wallpaper: &str, outputs: &[&str]) -> Value {
+        serde_json::json!({"monitors":[{"outputs":outputs,"set":{"wallpaper":wallpaper}}]})
+    }
+
+    #[test]
+    fn a_change_shows_a_wallpaper_and_a_wallpaper_keeps_its_settings() {
+        let (root, mut state) = library("keeps");
+        let (started, reply) = change(&mut state, put("aurora", &["DP-1", "DP-2"])).unwrap();
+        assert_eq!(started, ["DP-1", "DP-2"]);
+        assert_eq!(touched(&reply), started);
+        let own = serde_json::json!({"wallpapers":[
+            {"wallpaper":"aurora","set":{"speed":2.0}},
+            {"wallpaper":"aurora","outputs":["DP-2"],"properties":{"rays":7}}]});
+        change(&mut state, own).unwrap();
+        change(&mut state, put("clip", &["DP-2"])).unwrap();
+        assert_eq!(state.assignments["DP-2"].desired.playback_rate, None);
+        let (started, reply) = change(&mut state, put("aurora", &["DP-2"])).unwrap();
+        assert_eq!(started, ["DP-2"], "the other monitor is not touched");
+        let shown = &state.assignments["DP-2"].desired;
+        assert_eq!(shown.project, key_of(&root.join("aurora")));
+        assert_eq!(shown.playback_rate.map(|rate| rate.as_f64()), Some(2.0));
+        assert_eq!(shown.properties["rays"], PropertyValue::Number(7.0));
+        let Reply::Changed { status, .. } = reply else {
+            unreachable!()
+        };
+        let second = status.outputs.iter().find(|o| o.name == "DP-2").unwrap();
+        assert_eq!(second.wallpaper.as_deref(), Some("aurora"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_change_after_an_older_command_starts_from_what_is_shown() {
+        let (root, mut state) = library("older");
+        let mut old = Assignment::new("DP-1", root.join("aurora"));
+        old.fps = Some(75);
+        let request = Request::SetAssignment {
+            assignments: OutputAssignments::new(vec![old]).unwrap(),
+            expected_assignment: None,
+            wallpapers: BTreeMap::new(),
+        };
+        accept(&mut state, request);
+        let key = key_of(&root.join("aurora"));
+        let quiet = WallpaperAudio {
+            volume: Some(40),
+            ..WallpaperAudio::default()
+        };
+        save_audio(&mut state, key.clone(), quiet);
+        let (started, _) = change(&mut state, put("clip", &["DP-2"])).unwrap();
+        assert_eq!(started, ["DP-2"]);
+        assert_eq!(state.assignments["DP-1"].desired.fps, Some(75));
+        assert_eq!(state.wallpapers[&key].volume, Some(40));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_refused_change_names_every_key_and_changes_nothing() {
+        let (root, mut state) = library("refused");
+        let wrong = serde_json::json!({
+            "monitors":[{"outputs":["DP-7"],"set":{"fps":30}}],
+            "power":{"when_idel":"pause"}});
+        let refusal = change(&mut state, wrong).unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::ChangeRefused);
+        let codes: Vec<_> = refusal.refused.iter().map(|key| &*key.code).collect();
+        assert_eq!(codes, ["unknown-monitor", "unknown-key"]);
+        assert_eq!(state.revision, 10);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_wallpaper_that_is_not_there_leaves_its_name() {
+        let (root, mut state) = library("absent");
+        change(&mut state, put("aurora", &["DP-1"])).unwrap();
+        let (started, reply) = change(&mut state, put("nowhere", &["DP-1"])).unwrap();
+        assert!(started.is_empty());
+        let Reply::Changed { status, .. } = reply else {
+            unreachable!()
+        };
+        let first = status.outputs.iter().find(|o| o.name == "DP-1").unwrap();
+        assert_eq!(first.desired, None);
+        assert_eq!(first.wallpaper.as_deref(), Some("nowhere"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sound_alone_ends_at_once_and_a_stopped_monitor_stays_stopped() {
+        let (root, mut state) = library("sound");
+        change(&mut state, put("aurora", &["DP-1", "DP-2"])).unwrap();
+        for out in state.assignments.values_mut() {
+            out.stage = Stage::Active;
+        }
+        let stopped = state.assignments.get_mut("DP-2").unwrap();
+        (stopped.enabled, stopped.stage) = (false, Stage::Stopped);
+        let (_, events) = subscribe(&mut state);
+        let louder = serde_json::json!({
+            "monitors":[{"outputs":["DP-2"],"set":{"fps":75}}],
+            "wallpapers":[{"wallpaper":"aurora","set":{"volume":30}}]});
+        let (started, reply) = change(&mut state, louder).unwrap();
+        assert!(started.is_empty());
+        assert_eq!(touched(&reply), ["DP-1"]);
+        assert!(!state.assignments["DP-2"].enabled);
+        assert_eq!(state.assignments["DP-2"].desired.fps, Some(75));
+        let ended: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Transaction { output, phase, .. } => Some((output, phase)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ended, [("DP-1".into(), TransactionPhase::Committed)]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

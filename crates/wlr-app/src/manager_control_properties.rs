@@ -419,7 +419,12 @@ impl Server {
                 assignments.insert(assignment.output.clone(), (*assignment).clone());
                 enabled.insert(assignment.output.clone());
             }
-            let planned = self.planned(&assignments, &enabled);
+            let planned = self.planned_with(
+                &assignments,
+                &enabled,
+                self.desktop.manager(),
+                &self.renewed_outputs(&assignments),
+            );
             let current = self.desired_edit();
             let mut affected = process_changes(&current, &planned, &enabled);
             affected.extend(apply.iter().map(|assignment| assignment.output.clone()));
@@ -466,6 +471,8 @@ impl Server {
                     config: json!({"version":WIRE_VERSION,"assignments":values}),
                     outputs: Some(outputs),
                     origin: ApplyOrigin::Requested,
+                    removed: BTreeSet::new(),
+                    chosen: BTreeSet::new(),
                 },
                 stop,
             )
@@ -693,6 +700,8 @@ impl Server {
                 config: json!({"version":WIRE_VERSION,"assignments":[assignment.value()?]}),
                 outputs: Some(BTreeSet::from([output.to_owned()])),
                 origin: ApplyOrigin::Requested,
+                removed: BTreeSet::new(),
+                chosen: BTreeSet::new(),
             },
             stop,
         )?;

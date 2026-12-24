@@ -67,12 +67,22 @@ fn live(server: &mut Server, outputs: &[OutputInfo]) {
 fn restart(fixture: &mut Fixture) {
     let state = fixture.root.join("state");
     let spare = fixture.root.join("spare");
-    let placeholder = Server::restore(Store::reopen(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::reopen(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     // Closing the intent directory lets its writer finish; the new server
     // reopens it and reads outputs.json from disk, just as serve does.
     let had_intent = fixture.server.intent.take().is_some();
     drop(std::mem::replace(&mut fixture.server, placeholder));
-    fixture.server = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    fixture.server = Server::restore(
+        Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
     if had_intent {
         fixture.server.intent = Some(IntentStore::open(&fixture.root.join("intent")).unwrap());

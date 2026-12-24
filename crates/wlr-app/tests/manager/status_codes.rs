@@ -339,7 +339,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
     assert_eq!(server.rejections.owed(OUTPUT), Some(changed));
     assert!(
         server
-            .launches
+            .launches()
             .contains(&group_runtime::Launch::Output(OUTPUT.into()))
     );
     assert_eq!(server.candidates[OUTPUT].ticket, old_ticket);
@@ -766,9 +766,19 @@ fn status_code_unconfirmed_previous_manager_is_named_on_each_output() {
     fixture.server.persist(None, true).unwrap();
     let state = fixture.root.join("state");
     let spare = fixture.root.join("spare");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
-    let mut restarted = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut restarted = Server::restore(
+        Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     restarted.memory_roots = memory_roots(&fixture.root);
     let status = wire_status(&restarted);
     assert!(status.previous_owner_unconfirmed);
@@ -795,7 +805,12 @@ fn status_code_survives_a_manager_restart_and_a_saved_text_is_refused() {
     fixture.server.persist(None, false).unwrap();
     let state = fixture.root.join("state");
     let spare = fixture.root.join("spare");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     let old = std::mem::replace(&mut fixture.server, placeholder);
     // The Store keeps the problem as an object.
     let doc: Value = serde_json::from_slice(&old.store.read().unwrap().unwrap()).unwrap();
@@ -804,7 +819,12 @@ fn status_code_survives_a_manager_restart_and_a_saved_text_is_refused() {
         json!({"code":"launch-failed","message":"spawn refused"})
     );
     drop(old);
-    let mut restarted = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut restarted = Server::restore(
+        Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     restarted.memory_roots = memory_roots(&fixture.root);
     assert_eq!(
         output(&wire_status(&restarted), "A").last_failure,

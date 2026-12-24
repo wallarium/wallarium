@@ -62,11 +62,17 @@ fn assignments(list: &[(&str, &str, u8)]) -> BTreeMap<String, Assignment> {
 }
 
 fn plan(list: &[(&str, &str, u8)]) -> TopologyPlan {
-    plan_topology(&assignments(list), &Facts, ON, &|_| false, None)
+    plan_topology(
+        &assignments(list),
+        &Facts,
+        ON,
+        &|_| false,
+        &SharedProcesses::new(),
+    )
 }
 
 fn shared(plan: &TopologyPlan) -> Vec<(String, Vec<String>)> {
-    plan.processes
+    plan.processes()
         .iter()
         .filter_map(|process| match process {
             PlannedProcess::Shared { id, outputs } => Some((id.clone(), outputs.clone())),
@@ -115,12 +121,24 @@ fn every_small_desktop_keeps_the_plan_invariants() {
                 })
                 .collect();
             let assignments = assignments(&list);
-            let first = plan_topology(&assignments, &Facts, ON, &|_| false, None);
+            let first = plan_topology(
+                &assignments,
+                &Facts,
+                ON,
+                &|_| false,
+                &SharedProcesses::new(),
+            );
             check_invariants(&assignments, &first);
             // Deterministic, and stable when planned again over itself.
-            let again = plan_topology(&assignments, &Facts, ON, &|_| false, None);
+            let again = plan_topology(
+                &assignments,
+                &Facts,
+                ON,
+                &|_| false,
+                &SharedProcesses::new(),
+            );
             assert_eq!(first, again, "{list:?}");
-            let stable = plan_topology(&assignments, &Facts, ON, &|_| false, Some(&first));
+            let stable = plan_topology(&assignments, &Facts, ON, &|_| false, first.shared());
             assert_eq!(first, stable, "{list:?}");
             // Nothing to do between a plan and itself.
             assert!(
@@ -143,7 +161,7 @@ fn check_invariants(assignments: &BTreeMap<String, Assignment>, plan: &TopologyP
     // Every output in exactly one process, nothing else.
     let mut seen = BTreeSet::new();
     let mut ids = BTreeSet::new();
-    for process in &plan.processes {
+    for process in &plan.processes() {
         match process {
             PlannedProcess::Shared { id, outputs } => {
                 assert!(GroupLimits::valid_id(id), "{context}");
@@ -234,7 +252,7 @@ fn more_than_four_identical_outputs_split_evenly_in_name_order() {
         ("E", "/w/a", 0),
     ]);
     assert_eq!(
-        five.processes,
+        five.processes(),
         [
             shared_part("auto-1", &["A", "B", "C"]),
             shared_part("auto-2", &["D", "E"])
@@ -254,7 +272,7 @@ fn more_than_four_identical_outputs_split_evenly_in_name_order() {
         ("D", "/w/a", 0),
     ]);
     assert_eq!(
-        four.processes,
+        four.processes(),
         [shared_part("auto-1", &["A", "B", "C", "D"])]
     );
 }
@@ -292,9 +310,9 @@ fn separate_reasons() {
             shared_capability: true,
         },
         &|_| false,
-        None,
+        &SharedProcesses::new(),
     );
-    assert!(off.processes.iter().all(|process| matches!(
+    assert!(off.processes().iter().all(|process| matches!(
         process,
         PlannedProcess::Separate {
             reason: SeparateReason::Disabled,
@@ -310,9 +328,9 @@ fn separate_reasons() {
             shared_capability: false,
         },
         &|_| false,
-        None,
+        &SharedProcesses::new(),
     );
-    assert!(undelegated.processes.iter().all(|process| matches!(
+    assert!(undelegated.processes().iter().all(|process| matches!(
         process,
         PlannedProcess::Separate {
             reason: SeparateReason::NoDelegation,
@@ -322,7 +340,7 @@ fn separate_reasons() {
     // A recipe a Shared process refused after preparing it stays separate
     // (transition 7).
     let refused = |assignment: &Assignment| Facts.same_recipe(assignment, &assignments["A"]);
-    let after = plan_topology(&assignments, &Facts, ON, &refused, None);
+    let after = plan_topology(&assignments, &Facts, ON, &refused, &SharedProcesses::new());
     assert!(shared(&after).is_empty());
     assert_eq!(
         reason(&after, "A"),
@@ -339,12 +357,10 @@ fn separate_reasons() {
 /// retiring process's scope is never reused.
 #[test]
 fn ids_follow_the_previous_plan() {
-    let previous = TopologyPlan {
-        processes: vec![
-            shared_part("desk", &["A", "B"]),
-            shared_part("auto-1", &["X", "Y"]),
-        ],
-    };
+    let previous = TopologyPlan::from_iter(vec![
+        shared_part("desk", &["A", "B"]),
+        shared_part("auto-1", &["X", "Y"]),
+    ]);
     let list = [
         ("A", "/w/a", 0),
         ("B", "/w/a", 0),
@@ -352,7 +368,13 @@ fn ids_follow_the_previous_plan() {
         ("X", "/w/b", 0),
         ("Z", "/w/b", 0),
     ];
-    let next = plan_topology(&assignments(&list), &Facts, ON, &|_| false, Some(&previous));
+    let next = plan_topology(
+        &assignments(&list),
+        &Facts,
+        ON,
+        &|_| false,
+        previous.shared(),
+    );
     assert_eq!(
         shared(&next),
         [
@@ -366,7 +388,7 @@ fn ids_follow_the_previous_plan() {
         &Facts,
         ON,
         &|_| false,
-        Some(&previous),
+        previous.shared(),
     );
     assert_eq!(
         shared(&fresh),
@@ -375,7 +397,7 @@ fn ids_follow_the_previous_plan() {
 }
 
 fn plans(processes: Vec<PlannedProcess>) -> TopologyPlan {
-    TopologyPlan { processes }
+    TopologyPlan::from_iter(processes)
 }
 
 /// Review K1-1: an output moves once. Into another Shared process it moves
@@ -580,7 +602,13 @@ fn real_projects_merge_unless_they_read_the_pointer() {
         json!({"output":"H","project":calm,"fit":"contain"}),
     ]);
     let facts = ProjectFacts::default();
-    let plan = plan_topology(&assignments, &facts, ON, &|_| false, None);
+    let plan = plan_topology(
+        &assignments,
+        &facts,
+        ON,
+        &|_| false,
+        &SharedProcesses::new(),
+    );
     assert_eq!(
         shared(&plan),
         [
@@ -613,7 +641,13 @@ fn web_pair_with_pointer_enabled_is_planned_into_one_group() {
         json!({"output":"C","project":parallax,"pointer":true}),
         json!({"output":"D","project":parallax,"pointer":true}),
     ]);
-    let plan = plan_topology(&assignments, &ProjectFacts::default(), ON, &|_| false, None);
+    let plan = plan_topology(
+        &assignments,
+        &ProjectFacts::default(),
+        ON,
+        &|_| false,
+        &SharedProcesses::new(),
+    );
     assert_eq!(
         shared(&plan),
         [("auto-1".to_owned(), vec!["A".into(), "B".into()])],
@@ -656,7 +690,7 @@ fn pointer_toggle_topology_keeps_video_shared_and_groups_scene_when_disabled() {
             &ProjectFacts::default(),
             environment,
             &|_| false,
-            None,
+            &SharedProcesses::new(),
         )
     };
     let enabled = plan_for(true, true);
@@ -725,15 +759,13 @@ fn an_output_shown_nowhere_is_released() {
 /// needs two.
 #[test]
 fn the_one_output_left_keeps_its_process() {
-    let desk = TopologyPlan {
-        processes: vec![shared_part("desk", &["A", "B"])],
-    };
+    let desk = TopologyPlan::from_iter(vec![shared_part("desk", &["A", "B"])]);
     // B gets another wallpaper.
     let changed = assignments(&[("A", "/w/a", 0), ("B", "/w/b", 0)]);
     let running = Running(BTreeMap::from([("desk".into(), changed["A"].clone())]));
-    let next = plan_topology(&changed, &running, ON, &|_| false, Some(&desk));
+    let next = plan_topology(&changed, &running, ON, &|_| false, desk.shared());
     assert_eq!(
-        next.processes,
+        next.processes(),
         [
             shared_part("desk", &["A"]),
             separate("B", SeparateReason::Alone)
@@ -753,12 +785,12 @@ fn the_one_output_left_keeps_its_process() {
     );
     // Planned again over itself, the process of one stays.
     assert_eq!(
-        plan_topology(&changed, &Facts, ON, &|_| false, Some(&next)),
+        plan_topology(&changed, &Facts, ON, &|_| false, next.shared()),
         next
     );
     // Without a previous process, one output is never a new one.
     assert_eq!(
-        plan_topology(&changed, &Facts, ON, &|_| false, None).processes,
+        plan_topology(&changed, &Facts, ON, &|_| false, &SharedProcesses::new()).processes(),
         [
             separate("A", SeparateReason::Alone),
             separate("B", SeparateReason::Alone)
@@ -766,8 +798,8 @@ fn the_one_output_left_keeps_its_process() {
     );
     // A previous plan whose root never launched has no process to keep.
     assert_eq!(
-        plan_topology(&changed, &Facts, ON, &|_| false, Some(&desk)).processes,
-        plan_topology(&changed, &Facts, ON, &|_| false, None).processes,
+        plan_topology(&changed, &Facts, ON, &|_| false, desk.shared()).processes(),
+        plan_topology(&changed, &Facts, ON, &|_| false, &SharedProcesses::new()).processes(),
     );
     // The setting off: every output separately, the one left included.
     let off = plan_topology(
@@ -779,7 +811,7 @@ fn the_one_output_left_keeps_its_process() {
             shared_capability: true,
         },
         &|_| false,
-        Some(&desk),
+        desk.shared(),
     );
     assert_eq!(
         diff_topology(&desk, &off),
@@ -848,7 +880,13 @@ fn a_pointer_uniform_keeps_a_scene_separate() {
         json!({"output":"C","project":calm}),
         json!({"output":"D","project":calm}),
     ]);
-    let plan = plan_topology(&assignments, &ProjectFacts::default(), ON, &|_| false, None);
+    let plan = plan_topology(
+        &assignments,
+        &ProjectFacts::default(),
+        ON,
+        &|_| false,
+        &SharedProcesses::new(),
+    );
     assert_eq!(
         reason(&plan, "A"),
         Some(SeparateReason::Pointer),
@@ -893,17 +931,15 @@ impl TopologyFacts for Running {
 /// recipe changes and B goes, A detaches too; when B's changes, A keeps it.
 #[test]
 fn a_running_process_keeps_only_its_own_recipe() {
-    let desk = TopologyPlan {
-        processes: vec![shared_part("desk", &["A", "B"])],
-    };
+    let desk = TopologyPlan::from_iter(vec![shared_part("desk", &["A", "B"])]);
     let shows = Running(BTreeMap::from([(
         "desk".to_owned(),
         assignments(&[("A", "/w/a", 0)])["A"].clone(),
     )]));
     let a_changed = assignments(&[("A", "/w/a", 50), ("B", "/w/a", 0)]);
-    let next = plan_topology(&a_changed, &shows, ON, &|_| false, Some(&desk));
+    let next = plan_topology(&a_changed, &shows, ON, &|_| false, desk.shared());
     assert_eq!(
-        next.processes,
+        next.processes(),
         [
             separate("A", SeparateReason::RecipeDiffers),
             shared_part("desk", &["B"])
@@ -923,8 +959,8 @@ fn a_running_process_keeps_only_its_own_recipe() {
     // A changes and B goes: A does not keep the process with a recipe it
     // does not show.
     let a_alone = assignments(&[("A", "/w/a", 50)]);
-    let next = plan_topology(&a_alone, &shows, ON, &|_| false, Some(&desk));
-    assert_eq!(next.processes, [separate("A", SeparateReason::Alone)]);
+    let next = plan_topology(&a_alone, &shows, ON, &|_| false, desk.shared());
+    assert_eq!(next.processes(), [separate("A", SeparateReason::Alone)]);
     assert!(
         diff_topology(&desk, &next).contains(&TopologyAction::Detach {
             process: "desk".into(),
@@ -933,9 +969,9 @@ fn a_running_process_keeps_only_its_own_recipe() {
     );
     // B changes: A keeps desk, exactly one detach.
     let b_changed = assignments(&[("A", "/w/a", 0), ("B", "/w/b", 0)]);
-    let next = plan_topology(&b_changed, &shows, ON, &|_| false, Some(&desk));
+    let next = plan_topology(&b_changed, &shows, ON, &|_| false, desk.shared());
     assert_eq!(
-        next.processes,
+        next.processes(),
         [
             shared_part("desk", &["A"]),
             separate("B", SeparateReason::Alone)
@@ -956,9 +992,7 @@ fn a_running_process_keeps_only_its_own_recipe() {
 /// exactly one of A..D moves.
 #[test]
 fn a_new_output_moves_as_few_kept_members_as_the_split_needs() {
-    let g1 = TopologyPlan {
-        processes: vec![shared_part("g1", &["A", "B", "C", "D"])],
-    };
+    let g1 = TopologyPlan::from_iter(vec![shared_part("g1", &["A", "B", "C", "D"])]);
     let five = assignments(&[
         ("0", "/w/a", 0),
         ("A", "/w/a", 0),
@@ -966,7 +1000,7 @@ fn a_new_output_moves_as_few_kept_members_as_the_split_needs() {
         ("C", "/w/a", 0),
         ("D", "/w/a", 0),
     ]);
-    let next = plan_topology(&five, &Facts, ON, &|_| false, Some(&g1));
+    let next = plan_topology(&five, &Facts, ON, &|_| false, g1.shared());
     assert_eq!(
         shared(&next),
         [
@@ -991,12 +1025,9 @@ fn a_new_output_moves_as_few_kept_members_as_the_split_needs() {
 /// still gets exactly one planned process (decision `shared/output-owners`).
 #[test]
 fn a_showing_process_and_its_queued_replacement_cannot_claim_the_same_outputs() {
-    let previous = TopologyPlan {
-        processes: vec![
-            shared_part("auto-1", &["A", "B", "C"]),
-            shared_part("desk", &["A", "B", "C"]),
-        ],
-    };
+    let outputs: BTreeSet<String> = ["A", "B", "C"].map(String::from).into();
+    let previous =
+        SharedProcesses::from(["auto-1", "desk"].map(|id| (id.to_owned(), outputs.clone())));
     let five = assignments(&[
         ("A", "/w/a", 0),
         ("B", "/w/a", 0),
@@ -1005,9 +1036,9 @@ fn a_showing_process_and_its_queued_replacement_cannot_claim_the_same_outputs() 
         ("E", "/w/a", 0),
     ]);
     let shows = Running(BTreeMap::from([("desk".to_owned(), five["A"].clone())]));
-    let next = plan_topology(&five, &shows, ON, &|_| false, Some(&previous));
+    let next = plan_topology(&five, &shows, ON, &|_| false, &previous);
     assert_eq!(
-        next.processes,
+        next.processes(),
         [
             shared_part("desk", &["A", "B", "C"]),
             shared_part("auto-2", &["D", "E"]),
@@ -1069,7 +1100,13 @@ fn a_pointer_uniform_in_particles_or_includes_keeps_a_scene_separate() {
         json!({"output":"C","project":include}),
         json!({"output":"D","project":include}),
     ]);
-    let plan = plan_topology(&assignments, &ProjectFacts::default(), ON, &|_| false, None);
+    let plan = plan_topology(
+        &assignments,
+        &ProjectFacts::default(),
+        ON,
+        &|_| false,
+        &SharedProcesses::new(),
+    );
     for output in ["A", "B", "C", "D"] {
         assert_eq!(
             reason(&plan, output),
@@ -1077,4 +1114,24 @@ fn a_pointer_uniform_in_particles_or_includes_keeps_a_scene_separate() {
             "{plan:?}"
         );
     }
+}
+
+/// One id is one process and an output has one place, whatever is put in.
+#[test]
+fn a_plan_holds_no_id_and_no_output_twice() {
+    let plan = TopologyPlan::from_iter(vec![
+        shared_part("auto-1", &["A", "B"]),
+        separate("C", SeparateReason::Alone),
+        shared_part("auto-1", &["C"]),
+        shared_part("auto-2", &["B"]),
+        separate("A", SeparateReason::Alone),
+    ]);
+    assert_eq!(
+        plan.processes(),
+        [
+            separate("A", SeparateReason::Alone),
+            shared_part("auto-2", &["B"]),
+            shared_part("auto-1", &["C"]),
+        ]
+    );
 }

@@ -946,6 +946,48 @@ fn property_control() -> (
     })
 }
 
+/// A reset of the card often takes the compositor down with it. The other ends
+/// of the device are no reset, and a run that was only asked to stop has no cause.
+#[test]
+fn only_a_lost_device_is_named_gpu_lost_and_only_for_a_failure() {
+    use wlr_render::DeviceEnd;
+    let compositor = || {
+        Err::<(), _>(anyhow::Error::from(
+            wlr_platform::PlatformError::WaylandCompositorLost {
+                stage: "dispatch",
+                message: "connection closed".into(),
+            },
+        ))
+    };
+    let failed = || Err(anyhow::anyhow!("present failed"));
+    for (end, result, cause) in [
+        (None, failed(), None),
+        (None, compositor(), Some("compositor-lost")),
+        (Some(DeviceEnd::Lost), failed(), Some("gpu-lost")),
+        (Some(DeviceEnd::Lost), compositor(), Some("gpu-lost")),
+        (Some(DeviceEnd::Lost), Ok(()), None),
+        (
+            Some(DeviceEnd::OutOfMemory),
+            failed(),
+            Some("gpu-out-of-memory"),
+        ),
+        (
+            Some(DeviceEnd::OutOfMemory),
+            compositor(),
+            Some("compositor-lost"),
+        ),
+        (Some(DeviceEnd::Driver), failed(), None),
+    ] {
+        let (control, events) = property_control();
+        if let Some(end) = end {
+            control.device_ended(end);
+        }
+        control.finish(&result).expect("terminal receipt");
+        let receipt = events.try_recv().expect("receipt");
+        assert_eq!(receipt["cause"].as_str(), cause, "{end:?} {result:?}");
+    }
+}
+
 fn set_property(
     control: &crate::manager::WorkerControl,
     revision: u64,
@@ -2735,6 +2777,164 @@ void main() {
                 .iter()
                 .any(|pixel| pixel[..3] != [0; 3])
         );
+    }
+
+    /// What a run shows when its device is lost.
+    #[derive(Clone, Copy, Debug)]
+    enum Shown {
+        Scene,
+        Video,
+        Group,
+    }
+
+    /// The receipt of a run whose device is lost once `at` has happened.
+    fn receipt_of_a_lost_device(shown: Shown) -> serde_json::Value {
+        use crate::manager::{Ticket, WorkerControl};
+        use crate::shared_host::{
+            Budget, GroupStart, OutputSpec, VideoStart,
+            group::{Control, Setup},
+            single::{Adapter, ClockPolicy},
+        };
+        use wlr_platform::sim::{SimConfig, SimDisplay};
+
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required"));
+        let ticket = |request| Ticket {
+            request,
+            connection: 3,
+        };
+        let (control, events) = WorkerControl::for_test(ticket(7));
+        let stop = control.stop_token();
+        let scene_dir = dir.path().join("heavy");
+        crate::bench::scene::write_heavy(&scene_dir).expect("moving scene");
+        let resolved = crate::project_selection::resolve(&scene_dir, &Default::default())
+            .expect("fixture project");
+        let mut scene =
+            wlr_content::load_scene_from_resolved(&resolved, None).expect("fixture scene");
+        let mut scripts =
+            crate::scene_script_host::Factory::new(None, 60, None).expect("script factory");
+        let start = if matches!(shown, Shown::Video) {
+            GroupStart::Video(VideoStart {
+                input: std::fs::File::open(super::video_gpu::clip(dir.path())).expect("clip"),
+                output: wlr_video::VideoOutput::RgbaSrgb,
+                sound: None,
+                management: Some(&control),
+                stop: &stop,
+                placement: wlr_render::Placement::default(),
+            })
+        } else {
+            GroupStart::Scene(crate::scene_producer::Start {
+                scene: &mut scene,
+                scripts: &mut scripts,
+                management: Some(&control),
+                stop: &stop,
+                monitor: None,
+                sound: None,
+                placement: wlr_render::Placement::default(),
+                images: None,
+            })
+        };
+        let names: &[&str] = match shown {
+            Shown::Group => &["A", "B"],
+            Shown::Scene | Shown::Video => &["A"],
+        };
+        let group = matches!(shown, Shown::Group).then(|| {
+            control.shared_profile_prepared().expect("prepare group");
+            let members = crate::shared_host::output::tests::group_assignments(names)
+                .into_iter()
+                .zip(11..)
+                .map(|(assignment, request)| (assignment, ticket(request)))
+                .collect();
+            control.install_group(members).expect("group control")
+        });
+        let [width, height] = SIZE;
+        let outputs = names
+            .iter()
+            .map(|name| OutputSpec {
+                mode: wlr_platform::OutputMode::Background {
+                    output: (*name).into(),
+                },
+                max_fps: 60,
+                fps_mode: wlr_platform::FpsMode::Cap,
+                backend: crate::output_sink::Backend::Sim(SimDisplay::new(SimConfig {
+                    refresh_hz: 60.0,
+                    jitter: Duration::ZERO,
+                    acquire_delay: Duration::ZERO,
+                    idle_callback: None,
+                    callback_jitter: Duration::ZERO,
+                    size: wlr_platform::PhysicalSize { width, height },
+                })),
+                stop: None,
+                gate: None,
+            })
+            .collect();
+        let limit = Duration::from_secs(20);
+        let setup = Setup {
+            started: Instant::now(),
+            duration: Some(limit),
+            mode: crate::presentation::Mode::Source,
+            adapter: Adapter(Arc::clone(&gpu)),
+            budget: Arc::new(Mutex::new(Budget::default())),
+            measurement: None,
+            control: group.map_or(Control::Independent, Control::ManagedGroup),
+            properties: None,
+            rate: wlr_control::protocol::PlaybackRate::NORMAL,
+            clock: ClockPolicy::GROUP,
+            surface_pointer: None,
+            last_presented: None,
+        };
+        let driver = control.clone();
+        let service = std::thread::spawn(move || {
+            let deadline = Instant::now() + limit;
+            let mut seen = Vec::new();
+            let mut lost = false;
+            while let Ok(event) =
+                events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                let text = event.to_string();
+                let ready = text.contains("prepared") && text.contains("sequence");
+                if event["event"] == "prepared" {
+                    driver
+                        .command_for_test(&serde_json::json!({
+                            "command":"activate", "sequence":event["sequence"]}))
+                        .expect("activate");
+                }
+                let showing = event["event"] == "first-present-submitted";
+                if !lost && (showing || (matches!(shown, Shown::Group) && ready)) {
+                    report_device_loss(&gpu);
+                    lost = true;
+                }
+                let retired = event["event"] == "retired";
+                seen.push(event);
+                if retired {
+                    break;
+                }
+            }
+            (lost, seen)
+        });
+        let result = crate::shared_host::group::run(start, outputs, setup, None).map(drop);
+        assert!(result.is_err(), "{shown:?} went on without its device");
+        control.finish(&result).expect("terminal receipt");
+        let (lost, seen) = service.join().expect("test service");
+        assert!(lost, "{shown:?} never got ready: {seen:?}");
+        assert!(
+            !seen
+                .iter()
+                .any(|event| event.to_string().contains("member-failed")),
+            "one device ends the group, not a member: {seen:?}"
+        );
+        seen.into_iter().last().expect("a receipt")
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and Vulkan; run with --features bench -- --ignored"]
+    fn a_lost_device_is_the_named_cause_of_every_kind_of_run() {
+        for shown in [Shown::Scene, Shown::Video, Shown::Group] {
+            let receipt = receipt_of_a_lost_device(shown);
+            assert_eq!(receipt["event"], "retired", "{shown:?}");
+            assert_eq!(receipt["ok"], false, "{shown:?}");
+            assert_eq!(receipt["cause"], "gpu-lost", "{shown:?}: {receipt}");
+        }
     }
 
     /// Variant B composes through the source core (production rule, owned

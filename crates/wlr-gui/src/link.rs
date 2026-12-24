@@ -30,8 +30,8 @@ use wlr_control::{
     client::{Client, ClientError, ClientOptions, Exchange, SubscriptionCloser},
     discovery::{DiscoveryError, RUNTIME_DIR_ENV, SOCKET_ENV},
     protocol::{
-        Capability, Dependency, ErrorCode, Event, Inspect, OutputInfo, RejectionCode, Reply,
-        Request, ServerHello, Status, WallpaperAudio,
+        Capability, Dependency, ErrorCode, Event, Inspect, OutputInfo, RefusedKey, RejectionCode,
+        Reply, Request, ServerHello, Status,
     },
     socket_watch::{SocketWatch, Waker},
 };
@@ -46,21 +46,15 @@ const MAX_RECONNECT_PAUSE: Duration = Duration::from_secs(5);
 const MAX_BACKGROUND_JOBS: usize = 4096;
 
 /// Capabilities required by the GUI's protocol 3 contract.
-pub const REQUIRED_CAPABILITIES: [Capability; 15] = [
+pub const REQUIRED_CAPABILITIES: [Capability; 9] = [
     Capability::Status,
     Capability::Subscribe,
     Capability::ListOutputs,
     Capability::Inspect,
-    Capability::SetAssignment,
-    Capability::WallpaperAudio,
-    Capability::RemoveAssignment,
+    Capability::Change,
     Capability::SetProperty,
-    Capability::SelectPreset,
-    Capability::ResetProperties,
-    Capability::Settings,
     Capability::Fit,
     Capability::PlaybackRate,
-    Capability::AssignmentPrecondition,
     Capability::TransactionTerminal,
 ];
 
@@ -220,7 +214,7 @@ pub enum LinkEvent {
     Done {
         /// The command.
         ticket: Ticket,
-        /// The request kind (`set-assignment`, …).
+        /// The request kind (`change`, …).
         kind: &'static str,
         /// Reply, accepted change still in progress, or failure.
         result: Result<Reply, Failure>,
@@ -252,13 +246,8 @@ pub struct Failure {
     pub rejection: Option<RejectionCode>,
     /// Details: the manager's message or the client error text.
     pub message: String,
-    /// With [`ErrorCode::Conflict`]: the target's current assignment
-    /// (`None`: it has none). `None` with every other failure.
-    pub current: Option<Box<wlr_control::protocol::Assignment>>,
-    /// With [`ErrorCode::Conflict`] for `set-wallpaper-audio`: the wallpaper's
-    /// current canonical audio (`{}` on the wire means default audio).
-    /// `None` with every other failure.
-    pub audio: Option<WallpaperAudio>,
+    /// With [`ErrorCode::ChangeRefused`]: every key that does not fit.
+    pub refused: Vec<RefusedKey>,
 }
 
 /// Category of a [`Failure`].
@@ -347,8 +336,7 @@ impl From<ClientError> for Failure {
                     code: Some(body.code),
                     rejection: body.rejection,
                     message: body.message.clone(),
-                    current: body.assignment.clone(),
-                    audio: body.audio.clone(),
+                    refused: body.refused.to_vec(),
                 };
             }
             ClientError::FailedAfterAccept(body) => {
@@ -357,8 +345,7 @@ impl From<ClientError> for Failure {
                     code: Some(body.code),
                     rejection: body.rejection,
                     message: body.message.clone(),
-                    current: None,
-                    audio: None,
+                    refused: Vec::new(),
                 };
             }
             ClientError::AcceptedPending { revision, .. } => (
@@ -383,8 +370,7 @@ impl From<ClientError> for Failure {
             code,
             rejection: None,
             message,
-            current: None,
-            audio: None,
+            refused: Vec::new(),
         }
     }
 }
@@ -792,8 +778,7 @@ fn pin_failure(socket: &Path, reason: &str) -> Failure {
         code: None,
         rejection: None,
         message: tr!("could not pin the wallpaper service socket: {}", reason),
-        current: None,
-        audio: None,
+        refused: Vec::new(),
     }
 }
 
@@ -803,8 +788,7 @@ fn connection_closed() -> Failure {
         code: None,
         rejection: None,
         message: tr!("the wallpaper service closed the connection").into(),
-        current: None,
-        audio: None,
+        refused: Vec::new(),
     }
 }
 
@@ -841,10 +825,16 @@ fn watcher(shared: &Shared) {
         shared.emit(LinkEvent::Offline(failure));
         match watch {
             // Only a new socket ends the absence.
-            Some(watch) if absent => watch.wait(None, &shared.waker),
-            Some(watch) => watch.wait(Some(pause), &shared.waker),
-            None => shared.waker.wait(pause),
-        };
+            Some(watch) if absent => {
+                watch.wait(None, &shared.waker);
+            }
+            Some(watch) => {
+                watch.wait(Some(pause), &shared.waker);
+            }
+            None => {
+                shared.waker.wait(pause);
+            }
+        }
         pause = if absent {
             FIRST_RECONNECT_PAUSE
         } else {
@@ -1096,8 +1086,7 @@ fn inspect(shared: &Shared, job: InspectJob, ticket: Option<Ticket>, generation:
                 code: None,
                 rejection: None,
                 message: "inspect returned another result".into(),
-                current: None,
-                audio: None,
+                refused: Vec::new(),
             }),
         });
     shared.emit(LinkEvent::Inspected {
@@ -1395,10 +1384,10 @@ mod tests {
             let (mut writer, mut reader) = handshake(&listener);
             let Some(ClientFrame::Request {
                 id,
-                request: Request::SetSettings { .. },
+                request: Request::Change(_),
             }) = reader.read().unwrap()
             else {
-                panic!("expected set-settings on the subscribed manager");
+                panic!("expected a change on the subscribed manager");
             };
             write_frame(
                 &mut writer,
@@ -1419,7 +1408,12 @@ mod tests {
                 &mut writer,
                 &ServerFrame::Result {
                     id,
-                    reply: Reply::Status(crate::test_support::empty_status()),
+                    reply: Reply::Changed {
+                        revision: 1,
+                        outputs: Vec::new(),
+                        without_effect: Vec::new(),
+                        status: crate::test_support::empty_status(),
+                    },
                 },
             )
             .unwrap();
@@ -1427,13 +1421,11 @@ mod tests {
         });
         let (link, events) = scripted_link(discovery);
         let generation = next_subscription(&events);
-        let request = || Request::SetSettings {
-            manager: Default::default(),
-        };
+        let request = || Request::Change(Default::default());
         let same = link.send_in_generation(request(), generation);
         assert!(matches!(
-            command_result(&events, same, "set-settings"),
-            Ok(Reply::Status(_))
+            command_result(&events, same, "change"),
+            Ok(Reply::Changed { .. })
         ));
 
         let original = server.join().unwrap();
@@ -1441,7 +1433,7 @@ mod tests {
         let replacement = UnixListener::bind(&socket).unwrap();
         replacement.set_nonblocking(true).unwrap();
         let stale = link.send_in_generation(request(), generation);
-        let failure = command_result(&events, stale, "set-settings").unwrap_err();
+        let failure = command_result(&events, stale, "change").unwrap_err();
         assert_eq!(failure.kind, FailureKind::Unavailable);
         assert_eq!(failure.message, connection_closed().message);
         assert!(
@@ -1570,7 +1562,7 @@ mod tests {
         drop(subscriber);
     }
 
-    /// Sends set-settings in the current subscription. A new manager takes the
+    /// Sends a change in the current subscription. A new manager takes the
     /// pathname after the request arrives and before `answer` replies.
     #[cfg(unix)]
     fn command_while_the_listener_is_replaced(
@@ -1586,10 +1578,10 @@ mod tests {
             let (mut writer, mut reader) = handshake(&listener);
             let Some(ClientFrame::Request {
                 id,
-                request: Request::SetSettings { .. },
+                request: Request::Change(_),
             }) = reader.read().unwrap()
             else {
-                panic!("expected set-settings on the subscribed manager");
+                panic!("expected a change on the subscribed manager");
             };
             std::fs::remove_file(&path).unwrap();
             let replacement = UnixListener::bind(&path).unwrap();
@@ -1598,13 +1590,8 @@ mod tests {
         });
         let (link, events) = scripted_link(socket);
         let generation = next_subscription(&events);
-        let ticket = link.send_in_generation(
-            Request::SetSettings {
-                manager: Default::default(),
-            },
-            generation,
-        );
-        let result = command_result(&events, ticket, "set-settings");
+        let ticket = link.send_in_generation(Request::Change(Default::default()), generation);
+        let result = command_result(&events, ticket, "change");
         drop(link);
         drop(server.join().unwrap());
         result
@@ -1672,37 +1659,24 @@ mod tests {
     }
 
     #[test]
-    fn a_wallpaper_audio_conflict_keeps_the_current_audio() {
-        use serde_json::json;
-        use wlr_control::protocol::ServerFrame;
+    fn a_refused_change_keeps_every_key() {
+        use wlr_control::protocol::ErrorBody;
 
-        for (audio, expected) in [
-            (
-                json!({"volume": 77}),
-                WallpaperAudio {
-                    volume: Some(77),
-                    ..WallpaperAudio::default()
-                },
-            ),
-            (json!({}), WallpaperAudio::default()),
-        ] {
-            let frame = serde_json::from_value::<ServerFrame>(json!({
-                "id": 7,
-                "error": {
-                    "code": "conflict",
-                    "message": "the wallpaper's sound changed",
-                    "audio": audio,
-                },
-            }))
-            .unwrap();
-            let ServerFrame::Error { error, .. } = frame else {
-                panic!("expected a conflict error frame");
-            };
-            let failure = Failure::from(ClientError::Refused(error));
-            assert_eq!(failure.kind, FailureKind::Refused);
-            assert_eq!(failure.code, Some(ErrorCode::Conflict));
-            assert_eq!(failure.audio, Some(expected));
-        }
+        let keys = [
+            ("monitor.DP-1.fps", "wrong-value"),
+            ("power.x", "unknown-key"),
+        ]
+        .map(|(key, code)| RefusedKey {
+            key: key.into(),
+            code: code.into(),
+            similar: None,
+        });
+        let mut body = ErrorBody::new(ErrorCode::ChangeRefused, "no");
+        body.refused = keys.to_vec().into();
+        let failure = Failure::from(ClientError::Refused(body));
+        assert_eq!(failure.kind, FailureKind::Refused);
+        assert_eq!(failure.code, Some(ErrorCode::ChangeRefused));
+        assert_eq!(failure.refused, keys);
     }
 
     #[test]

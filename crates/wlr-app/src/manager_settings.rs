@@ -1,0 +1,1293 @@
+//! The person's settings file in the service (decision
+//! `architecture/one-settings-file`).
+//!
+//! The text of the file is what the user wants. [`resolve`] turns it into an
+//! assignment for every monitor, and [`Server::adopt`] makes the service want
+//! exactly that: at the start, on a `change`, and when the person saves the
+//! file.
+//!
+//! Naming and reading wallpapers may wait for a disk that is away, so the loop
+//! of the manager never does it. The thread of the connection prepares a
+//! change, the thread of the file prepares what the person saved, and the loop
+//! gets the finished answer. One at a time: a change is prepared on the text the
+//! one before it has left ([`Desk::turn`]).
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use wlr_config::{
+    Absent, Change, Machine, Monitor, MonitorName, MonitorSetting, OneMonitor, Planned, ReadError,
+    Resolved, Settings, SettingsFile, Severity, Shown, UpdateError, WallpaperName, edit, overrides,
+    read, read_change, resolve,
+};
+use wlr_control::{
+    path_watch::{PathWatch, Waited, Waker},
+    protocol::{
+        AbsentCode, AbsentWallpaper, ConfigProblem, ConfigState, ConfigStatus, DesktopMode,
+        ErrorBody, ErrorCode, Problem, ProblemCode, RejectedCode, SettingsChange, Status,
+        TransactionPhase, WithoutEffect,
+    },
+};
+use wlr_host_env::steam::{self, SteamLibraries};
+
+use super::{
+    ApplyOrigin, Assignment, ManagerCommand, Server,
+    control::{ControlConn, ReplyWriteFailed},
+    journal,
+};
+use crate::{restart_policy::retry_delay, settings_library::SettingsLibrary};
+
+/// The last good text of the settings file, beside the seen monitors.
+const COPY: &str = "last-good.toml";
+
+/// Between two looks at a file that another program is writing.
+const BUSY_PAUSE: Duration = Duration::from_millis(50);
+
+/// How long a change waits for the one before it.
+const TURN_WAIT: Duration = Duration::from_secs(5);
+
+/// What the service is to want now, ready for the loop.
+pub(super) struct Prepared {
+    /// What is new, for the file; none if it came from there.
+    changes: Vec<Change>,
+    resolved: Resolved,
+    /// Outputs the changes are about. They are accepted together or not at all;
+    /// every other one stands for itself.
+    named: BTreeSet<String>,
+    /// Outputs a wallpaper was chosen for, even the same one.
+    chosen: BTreeSet<String>,
+    without_effect: Vec<WithoutEffect>,
+    /// Nobody else prepares anything until this is adopted or dropped.
+    _turn: Turn,
+}
+
+/// The settings as the threads of the service share them.
+pub(super) struct Desk {
+    file: SettingsFile,
+    /// Where the last text without mistakes is kept for a start with a file that
+    /// gives none.
+    copy: Option<PathBuf>,
+    home: Option<PathBuf>,
+    state: Mutex<State>,
+    freed: Condvar,
+    /// Wakes the thread of the file.
+    waker: Waker,
+}
+
+#[derive(Default)]
+struct State {
+    /// The last text of the file without mistakes.
+    ///
+    /// `None`: there was none yet, and what the service showed before stays.
+    settled: Option<String>,
+    /// Accepted changes that are not in the file yet, oldest first. They act on
+    /// top of `settled`.
+    pending: Vec<Pending>,
+    /// Number of the next one.
+    next: u64,
+    /// The monitors seen so far, and whether each is connected, if that is known.
+    monitors: Vec<(Monitor, Option<bool>)>,
+    resolved: Option<Resolved>,
+    taken: bool,
+    problems: Vec<ConfigProblem>,
+    /// Why the file gives no text.
+    unreadable: Option<String>,
+    /// Why the shown changes are not in the file. They keep acting, and the next
+    /// write takes them along.
+    unwritten: Option<String>,
+    /// The service is just taking a change.
+    adopting: bool,
+    /// Monitors where the wallpaper of the file did not start and nothing else was
+    /// there to go back to. They show what ran there last.
+    fallen: BTreeMap<String, Fallen>,
+    /// The text or the monitors are not what was resolved last.
+    stale: bool,
+    /// How often in a row something did not work that is tried again by itself:
+    /// an output is still busy with an earlier process, or the file cannot be
+    /// written.
+    retries: u8,
+    /// For the loop.
+    offer: Option<Prepared>,
+    ended: bool,
+}
+
+/// An accepted change until it is in the file. It goes there as a whole once
+/// every monitor it touches has shown it, or not at all.
+struct Pending {
+    number: u64,
+    revision: u64,
+    /// Outputs that have not shown it yet.
+    outputs: BTreeSet<String>,
+    /// Outputs that another command took over before they showed it.
+    superseded: BTreeSet<String>,
+    /// One of its monitors has shown it.
+    shown: bool,
+    changes: Vec<Change>,
+}
+
+/// A wallpaper that stands in for the one of the file until the file names another
+/// one, or it is chosen again.
+struct Fallen {
+    /// The wallpaper of the file.
+    named: WallpaperName,
+    /// The one that ran there last.
+    shown: WallpaperName,
+    /// Why the one of the file is not on screen.
+    why: Option<Problem>,
+}
+
+impl Pending {
+    fn waits(&self) -> bool {
+        !self.outputs.is_empty() || !self.superseded.is_empty()
+    }
+}
+
+/// The right to prepare; given back when dropped.
+struct Turn(Arc<Desk>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.state().taken = false;
+        self.0.freed.notify_all();
+    }
+}
+
+impl State {
+    /// The text that acts; `None`: none yet.
+    fn text(&self) -> Option<String> {
+        Some(edited(self.settled.as_ref()?, &changes(&self.pending)))
+    }
+
+    /// The changes to write now. They go into the file in their order: one that
+    /// waits holds up the ones after it.
+    fn shown(&self) -> &[Pending] {
+        let waits = self.pending.iter().position(Pending::waits);
+        &self.pending[..waits.unwrap_or(self.pending.len())]
+    }
+
+    /// The file says `text` now. What the person has changed there since counts
+    /// more than a change of the same that is not in the file yet.
+    fn settle(&mut self, text: String) {
+        if let Some(before) = &self.settled {
+            let monitors: Vec<_> = self.monitors.iter().map(|(one, _)| one.clone()).collect();
+            let known = self.pending.len();
+            self.pending
+                .retain(|change| !overrides(before, &text, &change.changes, &monitors));
+            self.stale |= self.pending.len() != known;
+        }
+        self.settled = Some(text);
+    }
+}
+
+fn changes(pending: &[Pending]) -> Vec<Change> {
+    let changes = pending.iter().flat_map(|change| &change.changes);
+    changes.cloned().collect()
+}
+
+/// The errors of `text`; with one it does not act.
+fn mistakes(text: &[u8]) -> Vec<ConfigProblem> {
+    let problems = read(text).problems.into_iter();
+    problems
+        .filter(|problem| problem.severity() == Severity::Error)
+        .map(|problem| ConfigProblem {
+            line: problem.place.line,
+            column: problem.place.column,
+            code: problem.kind.code().to_owned(),
+            key: problem.key,
+        })
+        .collect()
+}
+
+/// `text`, valid as every text that acts, with `changes`, valid by themselves.
+fn edited(text: &str, changes: &[Change]) -> String {
+    edit(text, changes).expect("a valid change of a valid text")
+}
+
+impl Desk {
+    /// Nothing is read yet: [`Self::keep`] does it.
+    ///
+    /// # Errors
+    ///
+    /// No descriptors are left.
+    pub(super) fn new(path: &Path, copy: Option<PathBuf>) -> Result<Arc<Self>> {
+        let waker = Waker::new().context("preparing the settings file")?;
+        Ok(Arc::new(Self {
+            file: SettingsFile::new(path),
+            copy,
+            home: wlr_host_env::user_dirs::home(wlr_host_env::user_dirs::Os::CURRENT, &|name| {
+                std::env::var_os(name)
+            }),
+            state: Mutex::default(),
+            freed: Condvar::new(),
+            waker,
+        }))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("nobody panics with the settings")
+    }
+
+    /// Reads the file. Its text becomes the acting one if it has no mistakes.
+    fn read_file(&self) {
+        let text = self.file.read(&self.waker);
+        self.take_text(text);
+    }
+
+    fn take_text(&self, text: Result<Vec<u8>, ReadError>) {
+        let mut state = self.state();
+        let start = state.settled.is_none();
+        let text = match text {
+            // Moved aside by an editor: what was known holds.
+            Err(ReadError::Missing) if !start => return,
+            Err(ReadError::Busy(_) | ReadError::Interrupted) => return,
+            // A cut save or a full disk, no wish for the defaults.
+            Ok(text) if text.is_empty() => {
+                state.unreadable = Some("the file is empty".to_owned());
+                None
+            }
+            Ok(text) => {
+                state.unreadable = None;
+                state.problems = mistakes(&text);
+                state.problems.is_empty().then_some(text)
+            }
+            // Nothing is written yet: everything is as by default.
+            Err(ReadError::Missing) => {
+                state.unreadable = None;
+                self.copied().is_none().then(Vec::new)
+            }
+            Err(error) => {
+                state.unreadable = Some(error.to_string());
+                None
+            }
+        };
+        // Only at the start: later the text of before acts.
+        let text = text.or_else(|| start.then(|| self.copied())?);
+        if let Some(text) = text {
+            state.settle(String::from_utf8(text).expect("a valid text is Unicode"));
+        }
+    }
+
+    /// The copy of the last good text, if there is one without mistakes.
+    fn copied(&self) -> Option<Vec<u8>> {
+        let text = std::fs::read(self.copy.as_ref()?).ok()?;
+        (!text.is_empty() && mistakes(&text).is_empty()).then_some(text)
+    }
+
+    /// Keeps the text for the next start.
+    fn copy(&self, text: &str) {
+        let Some(path) = &self.copy else {
+            return;
+        };
+        if std::fs::read(path).is_ok_and(|copied| copied == text.as_bytes()) {
+            return;
+        }
+        let fresh = path.with_extension("new");
+        let written = std::fs::remove_file(&fresh)
+            .or_else(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(error),
+            })
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&fresh)
+            })
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&fresh, path));
+        if let Err(error) = written {
+            journal(&format!("manager: keeping a copy of the settings: {error}"));
+        }
+    }
+
+    /// Waits for the turn; `None`: the others need too long, or the service ends.
+    fn turn(self: &Arc<Self>) -> Option<Turn> {
+        let deadline = Instant::now() + TURN_WAIT;
+        let mut state = self.state();
+        while state.taken {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || state.ended {
+                return None;
+            }
+            (state, _) = self
+                .freed
+                .wait_timeout(state, left)
+                .expect("nobody panics with the settings");
+        }
+        state.taken = true;
+        drop(state);
+        Some(Turn(Arc::clone(self)))
+    }
+
+    /// `text` with the wallpapers that stand in for those of the file.
+    fn with_fallen(&self, text: &str) -> String {
+        let settings = read(text.as_bytes()).settings.unwrap_or_default();
+        let mut state = self.state();
+        let State {
+            monitors, fallen, ..
+        } = &mut *state;
+        fallen.retain(|output, fallen| {
+            let monitor = monitors.iter().find(|(one, _)| one.connector() == output);
+            let named = monitor.map(|(monitor, _)| settings.monitor(monitor).wallpaper.value);
+            named.is_none_or(|named| named == Shown::Wallpaper(fallen.named.clone()))
+        });
+        let stand_in = fallen.iter().filter_map(|(output, fallen)| {
+            let name = MonitorName::Named(OneMonitor::parse(output)?);
+            let shown = Shown::Wallpaper(fallen.shown.clone());
+            Some(Change::Monitor(
+                name,
+                MonitorSetting::Wallpaper(Some(shown)),
+            ))
+        });
+        edited(text, &stand_in.collect::<Vec<_>>())
+    }
+
+    /// The wallpaper of the file does not come up on `output`, and there is nothing
+    /// to go back to: `shown` ran there last.
+    fn fall_back(&self, output: &str, shown: &str, why: Option<Problem>) {
+        let Some(shown) = WallpaperName::parse(shown) else {
+            return;
+        };
+        let mut state = self.state();
+        let planned = state.resolved.as_ref();
+        let planned = planned.and_then(|resolved| resolved.monitors.get(output)?.wallpaper());
+        let Some(named) = planned.filter(|named| **named != shown).cloned() else {
+            return;
+        };
+        if state.fallen.contains_key(output) {
+            return;
+        }
+        state
+            .fallen
+            .insert(output.to_owned(), Fallen { named, shown, why });
+        state.stale = true;
+        drop(state);
+        self.waker.wake();
+    }
+
+    /// The name of the wallpaper `output` shows by its plan `assignment`.
+    fn name_of(&self, output: &str, assignment: &Assignment) -> Option<String> {
+        let state = self.state();
+        match state.resolved.as_ref()?.monitors.get(output)? {
+            Planned::Show {
+                wallpaper,
+                assignment: planned,
+            } if (&planned.project, &planned.preset)
+                == (&assignment.project, &assignment.preset) =>
+            {
+                Some(wallpaper.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads the disk: only for the threads around the loop.
+    fn with_machine<T>(&self, text: &str, ask: impl FnOnce(&Settings, &Machine<'_>) -> T) -> T {
+        let settings = read(text.as_bytes()).settings.unwrap_or_default();
+        let (known, connected) = {
+            let state = self.state();
+            let known: Vec<_> = state.monitors.iter().map(|(one, _)| one.clone()).collect();
+            let connected = state.monitors.iter();
+            let connected = connected.filter(|(_, connected)| *connected == Some(true));
+            let connected: Vec<_> = connected.map(|(one, _)| one.clone()).collect();
+            (known, connected)
+        };
+        let home = self.home.as_deref();
+        let libraries: SteamLibraries =
+            steam::discover(&home.map(steam::steam_roots).unwrap_or_default());
+        let library = SettingsLibrary::new(&settings.library, &libraries, home);
+        let machine = Machine {
+            connected: &connected,
+            known: &known,
+            library: &library,
+        };
+        ask(&settings, &machine)
+    }
+
+    /// Reads a client's request on the text of now.
+    pub(super) fn prepare(
+        self: &Arc<Self>,
+        change: &SettingsChange,
+    ) -> Result<Prepared, ErrorBody> {
+        let turn = self.turn().ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::Busy,
+                "another change of the settings is on its way",
+            )
+        })?;
+        // What the person has saved up to now is older than this change.
+        self.read_file();
+        let text = {
+            let state = self.state();
+            if let Some(problem) = state.problems.first() {
+                let message = format!(
+                    "line {} of {} has a mistake; `wallarium config check` explains it",
+                    problem.line,
+                    self.file.path().display()
+                );
+                return Err(ErrorBody::new(ErrorCode::ConfigInvalid, message));
+            }
+            let Some(text) = state.text() else {
+                let reason = state.unreadable.as_deref().unwrap_or("not read yet");
+                let message = format!("{}: {reason}", self.file.path().display());
+                return Err(ErrorBody::new(ErrorCode::ConfigInvalid, message));
+            };
+            text
+        };
+        if self.file.is_read_only() {
+            let message = format!("{} is read-only", self.file.path().display());
+            return Err(ErrorBody::new(ErrorCode::ConfigReadOnly, message));
+        }
+        let wanted = self
+            .with_machine(&text, |settings, machine| {
+                let wanted = read_change(change, settings, machine)?;
+                let mut changes = wanted.changes.clone();
+                let mut next = edited(&text, &changes);
+                for choice in &wanted.choices {
+                    let now = read(next.as_bytes()).settings.unwrap_or_default();
+                    let placed = choice.placed(&now, machine);
+                    next = edited(&next, &placed);
+                    changes.extend(placed);
+                }
+                Ok((wanted, changes, next))
+            })
+            .map_err(|refusals: Vec<wlr_config::Refusal>| {
+                let refused: Box<[_]> = refusals.iter().map(wlr_config::Refusal::wire).collect();
+                let keys: Vec<_> = refused.iter().map(|refused| refused.key.as_str()).collect();
+                let message = format!("these keys do not fit: {}", keys.join(", "));
+                let mut body = ErrorBody::new(ErrorCode::ChangeRefused, message);
+                body.refused = refused;
+                body
+            })?;
+        let (wanted, changes, next) = wanted;
+        let mut named: BTreeSet<String> =
+            wanted.wallpaper_chosen_for().map(str::to_owned).collect();
+        let before = self.with_machine(&self.with_fallen(&text), resolve);
+        self.state()
+            .fallen
+            .retain(|output, _| !named.contains(output));
+        let resolved = self.with_machine(&self.with_fallen(&next), resolve);
+        let plans = resolved.monitors.iter();
+        named.extend(
+            plans
+                .filter(|(output, planned)| before.monitors.get(*output) != Some(planned))
+                .map(|(output, _)| output.clone()),
+        );
+        Ok(Prepared {
+            resolved,
+            named,
+            changes,
+            chosen: wanted.wallpaper_chosen_for().map(str::to_owned).collect(),
+            without_effect: wanted
+                .without_effect
+                .into_iter()
+                .map(|(key, kind)| WithoutEffect { key, kind })
+                .collect(),
+            _turn: turn,
+        })
+    }
+
+    /// The service wants it since `revision`. It goes into the file once all of
+    /// `outputs` have shown it.
+    fn adopted(&self, prepared: Prepared, revision: u64, outputs: BTreeSet<String>) {
+        let mut state = self.state();
+        state.resolved = Some(prepared.resolved);
+        state.adopting = false;
+        // It takes along what could not be written before.
+        state.unwritten = None;
+        state.retries = 0;
+        if !prepared.changes.is_empty() {
+            let mut changes = Vec::new();
+            // Nobody has seen the choice this one replaces: they are one, also
+            // when the new one fails.
+            state.pending.retain_mut(|older| {
+                let replaced = !older.shown
+                    && older.outputs.is_empty()
+                    && !older.superseded.is_empty()
+                    && older.superseded.is_subset(&outputs);
+                if replaced {
+                    changes.append(&mut older.changes);
+                }
+                !replaced
+            });
+            changes.extend(prepared.changes);
+            let number = state.next;
+            state.next += 1;
+            state.pending.push(Pending {
+                number,
+                revision,
+                outputs,
+                superseded: BTreeSet::new(),
+                shown: false,
+                changes,
+            });
+        }
+        drop(state);
+        self.waker.wake();
+    }
+
+    /// The service is taking `prepared`: the reply already tells of it.
+    fn taking(&self, prepared: &Prepared) {
+        let mut state = self.state();
+        state.adopting = !prepared.changes.is_empty();
+        state.resolved = Some(prepared.resolved.clone());
+    }
+
+    /// The service has refused it, and `before` acts.
+    fn refused(&self, before: Option<Resolved>) {
+        let mut state = self.state();
+        state.adopting = false;
+        state.resolved = before;
+    }
+
+    /// The service could not take all of what the file asks for now.
+    fn try_again(&self) {
+        let mut state = self.state();
+        state.retries = state.retries.saturating_add(1);
+        drop(state);
+        self.waker.wake();
+    }
+
+    /// What acted last; `None`: nothing yet in this run.
+    fn before(&self) -> Option<Resolved> {
+        self.state().resolved.clone()
+    }
+
+    /// The change of `output` accepted at `revision` or before has ended. One
+    /// that did not come to a picture is undone as a whole: the text acts
+    /// without it, also on the other monitors.
+    pub(super) fn ended(
+        &self,
+        output: &str,
+        revision: u64,
+        phase: TransactionPhase,
+        code: Option<RejectedCode>,
+    ) {
+        let mut state = self.state();
+        let Some(index) = state
+            .pending
+            .iter()
+            .position(|change| change.revision <= revision && change.outputs.contains(output))
+        else {
+            return;
+        };
+        let change = &mut state.pending[index];
+        match phase {
+            TransactionPhase::Failed if code == Some(RejectedCode::Superseded) => {
+                change.outputs.remove(output);
+                change.superseded.insert(output.to_owned());
+            }
+            // The change itself did not fail: a wallpaper stopped before it waits
+            // for `recover`, and will show with it.
+            TransactionPhase::Failed if code == Some(RejectedCode::RecoveryRequired) => {
+                change.outputs.remove(output);
+            }
+            TransactionPhase::Failed => {
+                state.pending.remove(index);
+                state.stale = true;
+            }
+            _ => {
+                change.outputs.remove(output);
+                change.shown = true;
+            }
+        }
+        drop(state);
+        self.waker.wake();
+    }
+
+    /// What a finished command took over from a change and did not choose anew
+    /// (a stop, a `recover`) does not hold it up.
+    fn let_superseded_go(&self) {
+        let mut state = self.state();
+        if state
+            .pending
+            .iter()
+            .all(|change| change.superseded.is_empty())
+        {
+            return;
+        }
+        for change in &mut state.pending {
+            change.superseded.clear();
+        }
+        drop(state);
+        self.waker.wake();
+    }
+
+    /// There will be no picture in this session: the accepted changes are
+    /// written as they are.
+    pub(super) fn wait_no_more(&self) {
+        let mut state = self.state();
+        for change in &mut state.pending {
+            change.outputs.clear();
+            change.superseded.clear();
+        }
+        drop(state);
+        self.waker.wake();
+    }
+
+    /// The monitors of now; another set is resolved by the thread of the file. A
+    /// change does not wait for a monitor that has gone.
+    pub(super) fn set_monitors(&self, monitors: Vec<(Monitor, Option<bool>)>) {
+        let mut state = self.state();
+        if state.monitors == monitors {
+            return;
+        }
+        for (monitor, connected) in &monitors {
+            if *connected == Some(false) {
+                for change in &mut state.pending {
+                    change.outputs.remove(monitor.connector());
+                }
+            }
+        }
+        state.monitors = monitors;
+        state.stale = true;
+        drop(state);
+        self.waker.wake();
+    }
+
+    pub(super) fn take_offer(&self) -> Option<Prepared> {
+        self.state().offer.take()
+    }
+
+    /// What `status` tells of the file.
+    pub(super) fn status(&self) -> ConfigStatus {
+        let state = self.state();
+        ConfigStatus {
+            path: self.file.path().to_owned(),
+            state: match state.unwritten.as_ref().or(state.unreadable.as_ref()) {
+                Some(reason) => ConfigState::Failed {
+                    reason: reason.clone(),
+                },
+                None if state.pending.is_empty() && !state.adopting => ConfigState::Saved {},
+                None => ConfigState::Waiting {},
+            },
+            problems: state.problems.clone(),
+        }
+    }
+
+    /// Puts the names of the file into a `status`, and what of them is not here.
+    pub(super) fn name_wallpapers(&self, status: &mut Status) {
+        let state = self.state();
+        let Some(resolved) = &state.resolved else {
+            return;
+        };
+        for output in &mut status.outputs {
+            let planned = resolved.monitors.get(&output.name);
+            let fallen = state.fallen.get(&output.name);
+            let name = fallen
+                .map(|fallen| &fallen.named)
+                .or_else(|| planned.and_then(Planned::wallpaper));
+            output.wallpaper = name.map(ToString::to_string);
+            if output.last_failure.is_none() {
+                output.last_failure = fallen.and_then(|fallen| fallen.why.clone());
+            }
+            output.absent = match planned {
+                Some(Planned::Absent { why, .. }) => Some(absent(why)),
+                _ => None,
+            };
+        }
+        for wallpaper in &mut status.wallpapers {
+            let sound = resolved.sound.get(&wallpaper.key);
+            wallpaper.name = sound.map(|sound| sound.wallpaper.to_string());
+        }
+    }
+
+    /// Reads the file, writes accepted changes into it and brings the loop what
+    /// the person saves, until [`Self::end`]. Requests wait for the first
+    /// reading.
+    ///
+    /// # Errors
+    ///
+    /// The thread does not start.
+    pub(super) fn keep(self: &Arc<Self>, wake: impl Fn() + Send + 'static) -> Result<()> {
+        let first = self.turn();
+        let desk = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("wallarium-settings".into())
+            .spawn(move || desk.run(first, &wake))
+            .context("starting the thread of the settings file")?;
+        Ok(())
+    }
+
+    fn run(self: &Arc<Self>, first: Option<Turn>, wake: &dyn Fn()) {
+        let mut watch = PathWatch::of_contents(self.file.path());
+        // Whether the file has something that is not read yet.
+        let mut saved = true;
+        let mut first = first;
+        loop {
+            // The first change waits until the file is read.
+            if first.is_none() {
+                saved |= self.write(wake);
+            }
+            let stale = {
+                let mut state = self.state();
+                if state.ended {
+                    return;
+                }
+                std::mem::take(&mut state.stale)
+            };
+            if saved || stale {
+                let Some(turn) = first.take().or_else(|| self.turn()) else {
+                    self.state().stale |= stale;
+                    continue;
+                };
+                self.offer_current(turn, saved);
+                saved = false;
+                let text = self.state().settled.clone();
+                if let Some(text) = text {
+                    self.copy(&text);
+                }
+                wake();
+            }
+            let state = self.state();
+            let to_write = state.unwritten.is_none() && !state.shown().is_empty();
+            if state.ended || state.stale || to_write {
+                continue;
+            }
+            let again = (state.retries > 0).then(|| retry_delay(state.retries));
+            drop(state);
+            let until = again.map(|delay| Instant::now() + delay);
+            let changed = watch.wait(again, &self.waker) == Waited::Changed;
+            saved |= changed;
+            if changed {
+                self.state().unwritten = None;
+            }
+            if until.is_some_and(|until| Instant::now() >= until) {
+                let mut state = self.state();
+                state.stale = true;
+                state.unwritten = None;
+            }
+        }
+    }
+
+    /// Puts the shown changes into the file; what cannot be written stays in
+    /// force. Whether the person has saved something meanwhile.
+    fn write(&self, wake: &dyn Fn()) -> bool {
+        let mut saved = false;
+        loop {
+            if self.state().shown().is_empty() || self.state().unwritten.is_some() {
+                return saved;
+            }
+            // The person may have changed the same after the choice.
+            let before = self.state().settled.clone();
+            self.read_file();
+            let (writing, changes, base, ended) = {
+                let state = self.state();
+                saved |= state.settled != before;
+                let shown = state.shown();
+                let writing: BTreeSet<_> = shown.iter().map(|change| change.number).collect();
+                let base = state.settled.clone().unwrap_or_default();
+                (writing, changes(shown), base, state.ended)
+            };
+            if changes.is_empty() {
+                continue;
+            }
+            // It does not wait inside: before each attempt the file is read again.
+            let file = self.file.within(Duration::ZERO);
+            match file.update(&base, &changes, &self.waker) {
+                Ok(text) => {
+                    let mut state = self.state();
+                    state
+                        .pending
+                        .retain(|change| !writing.contains(&change.number));
+                    state.settle(text);
+                    state.retries = 0;
+                }
+                // Woken by the next change, or an editor is at work: the file is
+                // read again first.
+                Err(UpdateError::Read(ReadError::Interrupted)) => continue,
+                Err(UpdateError::Read(ReadError::Busy(_))) if !ended => {
+                    self.waker.wait(BUSY_PAUSE);
+                    continue;
+                }
+                Err(error) => {
+                    journal(&format!("manager: the settings are not saved: {error}"));
+                    let mut state = self.state();
+                    state.unwritten = Some(error.to_string());
+                    state.retries = state.retries.saturating_add(1);
+                }
+            }
+            self.freed.notify_all();
+            wake();
+        }
+    }
+
+    /// Resolves the text, first read again if the person `saved` it, and leaves
+    /// it to the loop if it asks for something else than before.
+    fn offer_current(&self, turn: Turn, saved: bool) {
+        if saved {
+            self.read_file();
+        }
+        let Some(text) = self.state().text() else {
+            return;
+        };
+        let resolved = self.with_machine(&self.with_fallen(&text), resolve);
+        let mut state = self.state();
+        if state.resolved.as_ref() != Some(&resolved) {
+            state.offer = Some(Prepared {
+                changes: Vec::new(),
+                resolved,
+                named: BTreeSet::new(),
+                chosen: BTreeSet::new(),
+                without_effect: Vec::new(),
+                _turn: turn,
+            });
+        }
+    }
+
+    /// Ends the thread once the accepted changes are in the file, or at
+    /// `deadline`.
+    pub(super) fn end(&self, deadline: Instant) {
+        self.wait_no_more();
+        let mut state = self.state();
+        state.ended = true;
+        let offer = state.offer.take();
+        drop(state);
+        // Outside of the lock: it gives the turn back.
+        drop(offer);
+        self.freed.notify_all();
+        self.waker.wake();
+        let mut state = self.state();
+        while !state.shown().is_empty() && state.unwritten.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                journal("manager: the last change of the settings is not in the file");
+                return;
+            }
+            (state, _) = self
+                .freed
+                .wait_timeout(state, left)
+                .expect("nobody panics with the settings");
+        }
+    }
+}
+
+fn absent(why: &Absent) -> AbsentWallpaper {
+    let (code, base, reason) = match why {
+        Absent::NotFound => (AbsentCode::NotFound, None, None),
+        Absent::BaseNotFound(base) => (AbsentCode::BaseNotFound, Some(base.to_string()), None),
+        Absent::Unsupported(reason) => (AbsentCode::Unsupported, None, Some(reason.clone())),
+        Absent::Broken(reason) => (AbsentCode::Broken, None, Some(reason.clone())),
+    };
+    AbsentWallpaper { code, base, reason }
+}
+
+/// The desired document of what `resolved` asks for on `outputs`, with the sound of
+/// the wallpapers in `sounds`.
+fn document(
+    resolved: &Resolved,
+    outputs: &BTreeSet<String>,
+    sounds: &BTreeSet<PathBuf>,
+) -> Result<Value> {
+    let assignments = outputs.iter().filter_map(|output| {
+        let Planned::Show { assignment, .. } = resolved.monitors.get(output)? else {
+            return None;
+        };
+        Some(serde_json::to_value(assignment))
+    });
+    let mut records = serde_json::Map::new();
+    for directory in sounds {
+        let key = directory
+            .to_str()
+            .context("a wallpaper outside of Unicode")?;
+        let audio = &resolved.sound[directory].audio;
+        records.insert(key.to_owned(), json!({ "audio": audio }));
+    }
+    Ok(json!({
+        "version": crate::config::CURRENT_VERSION,
+        "assignments": assignments.collect::<Result<Vec<_>, _>>()?,
+        "wallpapers": records,
+        "manager": resolved.manager,
+    }))
+}
+
+/// What the settings change on the monitors.
+#[derive(Default)]
+struct Plan {
+    /// Outputs with a new assignment.
+    shown: BTreeSet<String>,
+    /// Those of them that are to run; the others stay stopped.
+    started: BTreeSet<String>,
+    /// Those of them that try their wallpaper anew.
+    chosen: BTreeSet<String>,
+    /// Outputs that lose their wallpaper.
+    removed: BTreeSet<String>,
+    /// Outputs that cannot take their plan now, but will.
+    postponed: BTreeSet<String>,
+    /// Outputs that cannot take it at all, and why.
+    refused: BTreeMap<String, String>,
+}
+
+impl Server {
+    /// Reads the settings file from now on, and follows it. `copy` is the directory
+    /// for the copy of its last good text.
+    pub(super) fn follow_settings(&mut self, path: &Path, copy: Option<&Path>) -> Result<()> {
+        let copy = copy.map(|directory| directory.join(COPY));
+        let desk = Desk::new(path, copy)?;
+        desk.set_monitors(self.seen_outputs.monitors());
+        let waker = self.waker.clone();
+        desk.keep(move || waker.wake())?;
+        self.settings = Some(desk);
+        Ok(())
+    }
+
+    /// Takes what the thread of the file has prepared.
+    pub(super) fn poll_settings(&mut self, stop: &wlr_platform::StopToken) -> Result<()> {
+        let Some(desk) = self.settings.clone() else {
+            return Ok(());
+        };
+        desk.let_superseded_go();
+        self.fall_back_to_last_shown(&desk);
+        match desk.take_offer() {
+            Some(prepared) => self
+                .adopt(&mut ControlConn::internal(), prepared, stop)
+                .inspect_err(|_| desk.try_again()),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes the service want what the settings ask for, in one revision.
+    ///
+    /// A monitor is touched when its plan is another one than before, or when a
+    /// wallpaper was chosen for it: what the service made of the last plan (it went
+    /// back from a wallpaper that failed) stays. The monitors a client's change is
+    /// about are accepted together; any other one that cannot take its plan keeps
+    /// what it has, says why, and holds up nobody.
+    ///
+    /// # Errors
+    ///
+    /// The change is refused, and everything is as before; or the client is gone
+    /// ([`ReplyWriteFailed`]), which undoes nothing.
+    pub(super) fn adopt(
+        &mut self,
+        conn: &mut ControlConn<'_>,
+        prepared: Prepared,
+        stop: &wlr_platform::StopToken,
+    ) -> Result<()> {
+        let desk = self.settings.clone().context("no settings file")?;
+        let before = desk.before();
+        desk.taking(&prepared);
+        let result = self.adopt_on(&desk, before.as_ref(), conn, prepared, stop);
+        if let Err(error) = &result
+            && !error.is::<ReplyWriteFailed>()
+        {
+            desk.refused(before);
+        }
+        result
+    }
+
+    fn adopt_on(
+        &mut self,
+        desk: &Desk,
+        before: Option<&Resolved>,
+        conn: &mut ControlConn<'_>,
+        mut prepared: Prepared,
+        stop: &wlr_platform::StopToken,
+    ) -> Result<()> {
+        let plan = self.plan(before, &prepared)?;
+        for (output, why) in &plan.refused {
+            self.refuse_output(output, why)?;
+        }
+        let mut touched = plan.started.clone();
+        let mut sounds = BTreeSet::new();
+        let mut sound_changes = false;
+        for (directory, sound) in &prepared.resolved.sound {
+            let assigned = |output: &String| match prepared.resolved.monitors.get(output) {
+                Some(Planned::Show { assignment, .. }) => assignment.project == *directory,
+                _ => false,
+            };
+            if !plan.shown.iter().any(assigned) && !self.wallpaper_assigned(directory) {
+                continue;
+            }
+            sounds.insert(directory.clone());
+            let next = crate::config::WallpaperAudio::from_wire(&sound.audio)?;
+            if next != self.wallpapers.audio(directory) {
+                sound_changes = true;
+                touched.extend(self.enabled_outputs_of_wallpaper(directory));
+            }
+        }
+        touched.retain(|output| !plan.removed.contains(output));
+        let document = document(&prepared.resolved, &plan.shown, &sounds)?;
+        let service_changes = crate::config::power::ManagerPower::from_document(&document)?
+            .is_some_and(|next| next != self.desktop.manager());
+        let mode = match prepared.resolved.automatic {
+            DesktopMode::Off => super::desktop_policy::Mode::Off,
+            DesktopMode::Auto => super::desktop_policy::Mode::Auto,
+        };
+        conn.set_change(touched.clone(), prepared.without_effect.clone());
+
+        let same =
+            plan.shown.is_empty() && plan.removed.is_empty() && !sound_changes && !service_changes;
+        let live = if plan.removed.is_empty() && !sound_changes && !service_changes {
+            self.live_properties(&prepared.resolved, &plan)?
+        } else {
+            None
+        };
+        let result = if same {
+            conn.finish(self)
+        } else if let Some(values) = live {
+            // The running wallpaper takes them: no transaction to wait for.
+            conn.set_change(BTreeSet::new(), prepared.without_effect.clone());
+            self.offer_next_revision(conn, stop)?;
+            let outputs: Vec<&str> = plan.shown.iter().map(String::as_str).collect();
+            self.commit_in_place_set(&outputs, &values)?;
+            conn.finish(self)
+        } else {
+            let command = ManagerCommand::Apply {
+                config: document,
+                outputs: Some(touched.clone()),
+                origin: ApplyOrigin::Settings,
+                removed: plan.removed,
+                chosen: plan.chosen,
+            };
+            self.request_with(conn, command, stop)
+        };
+        // Accepted all the same if the client is gone.
+        let lost_reply = match result {
+            Err(error) if !error.is::<ReplyWriteFailed>() => return Err(error),
+            result => result,
+        };
+        if service_changes {
+            // The parked processes stay as far as the new settings keep them
+            // (`Server::keep_parked`).
+            self.recovery.close_spare_window("manager settings changed");
+        }
+        if self.desktop.mode != mode {
+            self.configure_desktop(mode)?;
+        }
+        // What waits for an earlier process keeps its old plan, so that the next
+        // attempt finds it changed.
+        for output in &plan.postponed {
+            let old = before.and_then(|before| before.monitors.get(output));
+            match old.cloned() {
+                Some(old) => prepared.resolved.monitors.insert(output.clone(), old),
+                None => prepared.resolved.monitors.remove(output),
+            };
+        }
+        touched.retain(|output| self.rejections.owes(output));
+        desk.adopted(prepared, self.revision, touched);
+        if !plan.postponed.is_empty() {
+            desk.try_again();
+        }
+        lost_reply
+    }
+
+    /// The property values that are all `plan` changes, if the running separate
+    /// processes take them as they are. A Shared process gets them by its own plan.
+    fn live_properties(
+        &self,
+        resolved: &Resolved,
+        plan: &Plan,
+    ) -> Result<Option<BTreeMap<String, wlr_content::PropertyValue>>> {
+        if !plan.chosen.is_empty() || plan.shown != plan.started {
+            return Ok(None);
+        }
+        let mut common = None;
+        for output in &plan.shown {
+            let (Some(now), Some(Planned::Show { assignment, .. })) =
+                (self.desired.get(output), resolved.monitors.get(output))
+            else {
+                return Ok(None);
+            };
+            let next = Assignment::from_wire(assignment)?;
+            let mut rest = next.clone();
+            rest.properties.clone_from(&now.properties);
+            let taken_back = now
+                .properties
+                .keys()
+                .any(|name| !next.properties.contains_key(name));
+            if rest != *now || taken_back || self.desired_group_of(output).is_some() {
+                return Ok(None);
+            }
+            let values: BTreeMap<_, _> = next
+                .properties
+                .into_iter()
+                .filter(|(name, value)| now.properties.get(name) != Some(value))
+                .collect();
+            let in_place = matches!(
+                self.plan_properties(output, &values)?,
+                Ok(super::properties::PropertyPlan::InPlace)
+            );
+            if !in_place || common.as_ref().is_some_and(|common| *common != values) {
+                return Ok(None);
+            }
+            common = Some(values);
+        }
+        Ok(common)
+    }
+
+    /// What `prepared` means for each monitor. Touches nothing.
+    ///
+    /// # Errors
+    ///
+    /// A monitor the change is about cannot take it.
+    fn plan(&self, before: Option<&Resolved>, prepared: &Prepared) -> Result<Plan> {
+        let mut plan = Plan::default();
+        for (output, planned) in &prepared.resolved.monitors {
+            let old = before.and_then(|before| before.monitors.get(output));
+            let asked = prepared.chosen.contains(output);
+            if !asked && old == Some(planned) {
+                continue;
+            }
+            let now = self.desired.get(output);
+            let step = match planned {
+                Planned::Nothing if now.is_some() => {
+                    let names = BTreeSet::from([output.clone()]);
+                    self.check_removal(&names).map(|()| {
+                        plan.removed.extend(names);
+                    })
+                }
+                Planned::Nothing | Planned::Absent { .. } => Ok(()),
+                Planned::Show { assignment, .. } => {
+                    let next = Assignment::from_wire(assignment)?;
+                    let same_wallpaper = now.is_some_and(|now| {
+                        (&now.project, &now.preset) == (&next.project, &next.preset)
+                    });
+                    // By hand it is a choice as well if the file names another
+                    // wallpaper than before; the start of the service is none.
+                    let chosen = asked
+                        || !same_wallpaper
+                            && old.is_some_and(|old| old.wallpaper() != planned.wallpaper());
+                    if !chosen && now == Some(&next) {
+                        continue;
+                    }
+                    let stopped = match now {
+                        Some(_) => !self.enabled.contains(output),
+                        None => self.seen_outputs.stopped.contains(output),
+                    };
+                    self.check_assignment(super::Activation::Apply, &next, true)
+                        .map(|()| {
+                            plan.shown.insert(output.clone());
+                            // Only a choice of a wallpaper starts what the user
+                            // has stopped.
+                            if chosen || !stopped {
+                                plan.started.insert(output.clone());
+                                if chosen || !same_wallpaper {
+                                    plan.chosen.insert(output.clone());
+                                }
+                            }
+                        })
+                }
+            };
+            match step {
+                Ok(()) => {}
+                Err(error) if prepared.named.contains(output) => return Err(error),
+                Err(error) => match super::control::error_code(&error, false) {
+                    ErrorCode::PendingTransaction | ErrorCode::RecoveryRequired => {
+                        plan.postponed.insert(output.clone());
+                    }
+                    _ => {
+                        plan.refused.insert(output.clone(), super::bounded(&error));
+                    }
+                },
+            }
+        }
+        Ok(plan)
+    }
+
+    /// A monitor whose wallpaper did not come up after the start of the service gets
+    /// the one that ran there last. In a running service there is one to go back
+    /// to.
+    fn fall_back_to_last_shown(&self, desk: &Desk) {
+        for (output, shown) in self.seen_outputs.last_shown() {
+            let empty = !self.desired.contains_key(output) && !self.rejections.owes(output);
+            if empty && !self.seen_outputs.stopped.contains(output) {
+                let state = self.state.outputs.get(output);
+                let why = state.and_then(|state| state.last_failure.clone());
+                desk.fall_back(output, shown, why);
+            }
+        }
+    }
+
+    /// Remembers the wallpapers that have run for a minute. A shorter time does not
+    /// count: one that shows and then takes the desktop down is nothing to go back
+    /// to.
+    pub(super) fn note_last_shown(&mut self, now: Instant) {
+        let Some(desk) = self.settings.clone() else {
+            return;
+        };
+        let mut changed = false;
+        for (output, attempts) in &self.attempts {
+            let since = attempts.running_since();
+            let stable = since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= crate::restart_policy::STABLE_RUN
+            });
+            if !stable || !self.output_shows_wanted_assignment(output) {
+                continue;
+            }
+            let assignment = self.desired.get(output);
+            let name = assignment.and_then(|assignment| desk.name_of(output, assignment));
+            if let Some(name) = name {
+                changed |= self.seen_outputs.set_last_shown(output, name);
+            }
+        }
+        if changed && let Err(error) = self.save_output_registry() {
+            eprintln!("manager: saving the wallpapers shown last: {error:#}");
+        }
+    }
+
+    /// Whether the minute of `output` still matters ([`Self::note_last_shown`]).
+    pub(super) fn last_shown_is_open(&self, output: &str) -> bool {
+        let Some(desk) = &self.settings else {
+            return false;
+        };
+        let assignment = self.desired.get(output);
+        let name = assignment.and_then(|assignment| desk.name_of(output, assignment));
+        name.is_some_and(|name| !self.seen_outputs.was_last_shown(output, &name))
+    }
+
+    /// `output` does not get what the file asks for; its status says `why`.
+    fn refuse_output(&mut self, output: &str, why: &str) -> Result<()> {
+        eprintln!("manager output {output}: the settings do not act: {why}");
+        self.state.outputs.entry(output.to_owned()).or_default();
+        self.state.failed(output, ProblemCode::LaunchFailed, why)
+    }
+
+    /// The accepted changes reach the file before the service leaves.
+    pub(super) fn finish_settings(&mut self, deadline: Instant) {
+        if let Some(desk) = self.settings.take() {
+            desk.end(deadline);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Desk {
+    /// The desk of `path` with the plan of its text acting, without its thread.
+    pub(super) fn acting(path: &Path, monitors: &[&str]) -> (Arc<Self>, Vec<Assignment>) {
+        let desk = Self::new(path, None).unwrap();
+        let named = monitors.iter().map(|name| {
+            let name = OneMonitor::parse(name).unwrap();
+            (Monitor::new(name, None), Some(true))
+        });
+        desk.set_monitors(named.collect());
+        desk.read_file();
+        let text = desk.state().text().unwrap();
+        let resolved = desk.with_machine(&text, resolve);
+        let shown = resolved.monitors.values().filter_map(|planned| {
+            let Planned::Show { assignment, .. } = planned else {
+                return None;
+            };
+            Some(Assignment::from_wire(assignment).unwrap())
+        });
+        let shown = shown.collect();
+        desk.state().resolved = Some(resolved);
+        (desk, shown)
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/manager/settings.rs"]
+mod tests;

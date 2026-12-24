@@ -5,6 +5,7 @@
 import { Theme } from "theme.slint";
 import { Backend } from "backend.slint";
 import { Icon, Section } from "widgets.slint";
+import { Refused, RefusedNote } from "refused.slint";
 import { FocusTarget } from "focus.slint";
 
 component FitButton inherits Rectangle {
@@ -89,4 +90,6 @@ export component FitCard inherits Section {
             clicked => { if Backend.edit-fit != 2 { Backend.edit-fit = 2; root.edited(); } }
         }
     }
+    if Refused.at("monitor.fit") != "": RefusedNote { place: "monitor.fit"; }
+    if Refused.at("monitor.position") != "": RefusedNote { place: "monitor.position"; }
 }

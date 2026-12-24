@@ -22,7 +22,7 @@ use wlr_platform::{OutputsSnapshot, WatchedOutputs};
 use crate::config::{OUTPUTS_FILE, Store, VersionedState};
 
 /// Current schema for the saved monitor registry.
-pub(crate) const SCHEMA: u64 = 1;
+pub(crate) const SCHEMA: u64 = 2;
 /// Longest kept make, model or description, in bytes; longer text is cut
 /// on a char boundary.
 const MAX_TEXT_BYTES: usize = 256;
@@ -70,6 +70,62 @@ fn bounded(text: &str) -> String {
 struct File {
     version: u64,
     outputs: BTreeMap<String, SeenOutput>,
+    #[serde(default, skip_serializing_if = "Stopped::is_nothing")]
+    stopped: Stopped,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_shown: BTreeMap<String, String>,
+}
+
+/// What the user has stopped. It survives a reboot, and is no setting: the
+/// settings file still says what the monitor shows when it is started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Stopped {
+    /// Everything, also a monitor that is connected later.
+    All,
+    /// These outputs.
+    Outputs(BTreeSet<String>),
+}
+
+impl Default for Stopped {
+    fn default() -> Self {
+        Self::Outputs(BTreeSet::new())
+    }
+}
+
+impl Stopped {
+    fn is_nothing(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn contains(&self, output: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Outputs(outputs) => outputs.contains(output),
+        }
+    }
+
+    /// The state after a command: of the outputs with a wallpaper (`desired`)
+    /// only those of `enabled` run.
+    fn after<'a>(
+        &self,
+        desired: impl Iterator<Item = &'a String>,
+        enabled: &BTreeSet<String>,
+    ) -> Self {
+        let mut outputs = match self {
+            Self::All if enabled.is_empty() => return Self::All,
+            Self::All => BTreeSet::new(),
+            Self::Outputs(outputs) => outputs.clone(),
+        };
+        for output in desired {
+            if enabled.contains(output) {
+                outputs.remove(output);
+            } else {
+                outputs.insert(output.clone());
+            }
+        }
+        Self::Outputs(outputs)
+    }
 }
 
 /// Seen monitors and which of them are connected now.
@@ -79,6 +135,10 @@ pub(crate) struct OutputRegistry {
     /// The connected outputs as the live source reports them; `None`
     /// without one (no watch, its connection lost, before its first round).
     connected: Option<BTreeSet<String>>,
+    pub(crate) stopped: Stopped,
+    /// The wallpaper, as the settings file names it, that ran on each output last
+    /// for a minute.
+    last_shown: BTreeMap<String, String>,
 }
 
 impl OutputRegistry {
@@ -100,6 +160,8 @@ impl OutputRegistry {
         Ok(Self {
             seen: file.outputs,
             connected: None,
+            stopped: file.stopped,
+            last_shown: file.last_shown,
         })
     }
 
@@ -117,6 +179,8 @@ impl OutputRegistry {
         let file = File {
             version: SCHEMA,
             outputs: self.seen.clone(),
+            stopped: self.stopped.clone(),
+            last_shown: self.last_shown.clone(),
         };
         let mut bytes = serde_json::to_vec_pretty(&file)?;
         bytes.push(b'\n');
@@ -156,6 +220,17 @@ impl OutputRegistry {
         changed
     }
 
+    /// Every seen monitor as the settings name them, and whether it is
+    /// connected now, as far as a live source knows.
+    pub(crate) fn monitors(&self) -> Vec<(wlr_config::Monitor, Option<bool>)> {
+        let seen = self.seen.iter().filter_map(|(name, facts)| {
+            let connector = wlr_config::OneMonitor::parse(name)?;
+            let monitor = wlr_config::Monitor::new(connector, facts.model.as_deref());
+            Some((monitor, self.connected(name)))
+        });
+        seen.collect()
+    }
+
     /// The live source is gone: nothing is known about connections now.
     pub(crate) fn lost(&mut self) {
         self.connected = None;
@@ -183,8 +258,31 @@ impl OutputRegistry {
         self.seen.contains_key(name)
     }
 
+    pub(crate) fn last_shown(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.last_shown.iter()
+    }
+
+    pub(crate) fn was_last_shown(&self, output: &str, wallpaper: &str) -> bool {
+        self.last_shown
+            .get(output)
+            .is_some_and(|shown| shown == wallpaper)
+    }
+
+    /// Returns whether that is new.
+    pub(crate) fn set_last_shown(&mut self, output: &str, wallpaper: String) -> bool {
+        if self.was_last_shown(output, &wallpaper) {
+            return false;
+        }
+        self.last_shown.insert(output.to_owned(), wallpaper);
+        true
+    }
+
     /// Forgets `name`; returns whether it was seen.
     pub(crate) fn forget(&mut self, name: &str) -> bool {
+        if let Stopped::Outputs(outputs) = &mut self.stopped {
+            outputs.remove(name);
+        }
+        self.last_shown.remove(name);
         self.seen.remove(name).is_some()
     }
 }
@@ -380,6 +478,28 @@ impl super::Server {
         Ok(())
     }
 
+    /// Remembers which outputs the last command left stopped. `all`: it was a
+    /// stop of everything.
+    pub(super) fn note_stopped(&mut self, all: bool) {
+        // Before the settings are read, nothing is known about the outputs.
+        if self.settings.is_none() || !self.output_source.registry_loaded {
+            return;
+        }
+        let stopped = if all && self.enabled.is_empty() {
+            Stopped::All
+        } else {
+            let registry = &self.seen_outputs;
+            registry.stopped.after(self.desired.keys(), &self.enabled)
+        };
+        if stopped == self.seen_outputs.stopped {
+            return;
+        }
+        self.seen_outputs.stopped = stopped;
+        if let Err(error) = self.save_output_registry() {
+            eprintln!("manager: saving which outputs are stopped: {error:#}");
+        }
+    }
+
     /// Starts the live output watch; without one (no display named, another
     /// OS) the registry learns from one-shot enumerations instead, the
     /// first one right now on its own thread.
@@ -468,12 +588,18 @@ impl super::Server {
                     self.seen_outputs.lost();
                     // What was shown in time still counts.
                     self.settle_transactions();
+                    if let Some(settings) = &self.settings {
+                        settings.wait_no_more();
+                    }
                     self.fail_waiting_transactions("the desktop session ended");
                 }
             }
         }
         if let Some(outputs) = self.output_source.offered.take() {
             changed |= self.seen_outputs.observe(&outputs, false);
+        }
+        if let Some(settings) = &self.settings {
+            settings.set_monitors(self.seen_outputs.monitors());
         }
         if changed && self.output_source.registry_loaded {
             self.save_output_registry()?;

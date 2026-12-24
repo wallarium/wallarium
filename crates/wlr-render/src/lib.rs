@@ -179,7 +179,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{Index, IndexMut, Range},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -231,7 +231,7 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: GpuQueue,
-    device_lost: Arc<AtomicBool>,
+    ended: Arc<OnceLock<DeviceEnd>>,
     /// Staging bytes written by preparation uploads whose staging copies have
     /// not been submitted yet (see [`Gpu::bound_upload_staging`]).
     staged_upload_bytes: AtomicU64,
@@ -526,31 +526,37 @@ impl Gpu {
                 .map(|(device, queue)| (device, GpuQueue::new(queue)))
                 .map_err(|e| RenderError::Initialization(e.to_string()))?,
         };
-        let device_lost = Arc::new(AtomicBool::new(false));
-        let reported_loss = Arc::clone(&device_lost);
+        let ended = Arc::new(OnceLock::new());
+        let reported = Arc::clone(&ended);
         device.set_device_lost_callback(move |reason, message| {
             use std::io::Write as _;
 
-            reported_loss.store(true, Ordering::Relaxed);
-            let _ = writeln!(std::io::stderr(), "GPU device lost: {reason:?}: {message}");
+            let end = DeviceEnd::of(reason, &message);
+            let _ = reported.set(end);
+            let _ = writeln!(std::io::stderr(), "{end}: {reason:?}: {message}");
         });
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
-            device_lost,
+            ended,
             staged_upload_bytes: AtomicU64::new(0),
             pipelines: None,
         })
     }
 
-    /// Checks for device loss already reported by wgpu.
+    /// Checks that wgpu has not given the device up.
     ///
     /// # Errors
-    /// Returns an initialization error once the device-loss callback has fired.
+    /// Returns an initialization error that names how the device ended.
     pub fn ensure_device_available(&self) -> Result<(), RenderError> {
-        check_device_loss(&self.device_lost)
+        check_device(self.device_end())
+    }
+
+    /// How the device ended; `None` while it can be used.
+    pub fn device_end(&self) -> Option<DeviceEnd> {
+        self.ended.get().copied()
     }
 
     /// Whether the device enabled Vulkan DMA-BUF texture import.
@@ -592,13 +598,44 @@ impl Gpu {
     }
 }
 
-fn check_device_loss(device_lost: &AtomicBool) -> Result<(), RenderError> {
-    if device_lost.load(Ordering::Relaxed) {
-        return Err(RenderError::Initialization(
-            "GPU device lost: see worker log for wgpu reason".into(),
-        ));
+/// Why wgpu gave a device up. It calls the same "device lost" handler for all three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DeviceEnd {
+    /// The device itself is gone: usually the driver reset the card.
+    #[error("GPU device lost")]
+    Lost,
+    /// Video memory ran out where wgpu cannot go on without it.
+    #[error("GPU out of memory")]
+    OutOfMemory,
+    /// The driver answered with an error it must not return.
+    #[error("GPU driver failure")]
+    Driver,
+}
+
+impl DeviceEnd {
+    /// wgpu passes the cause only as the text of its own error.
+    fn of(reason: wgpu::DeviceLostReason, message: &str) -> Self {
+        use wgpu::hal::DeviceError;
+        match reason {
+            wgpu::DeviceLostReason::Destroyed => Self::Lost,
+            wgpu::DeviceLostReason::Unknown if message == DeviceError::Lost.to_string() => {
+                Self::Lost
+            }
+            wgpu::DeviceLostReason::Unknown if message == DeviceError::OutOfMemory.to_string() => {
+                Self::OutOfMemory
+            }
+            wgpu::DeviceLostReason::Unknown => Self::Driver,
+        }
     }
-    Ok(())
+}
+
+fn check_device(end: Option<DeviceEnd>) -> Result<(), RenderError> {
+    match end {
+        Some(end) => Err(RenderError::Initialization(format!(
+            "{end}: see worker log for wgpu reason"
+        ))),
+        None => Ok(()),
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -5784,15 +5821,36 @@ mod tests {
     }
 
     #[test]
-    fn device_loss_flag_blocks_gpu_operations() {
-        let device_lost = AtomicBool::new(false);
-        assert!(check_device_loss(&device_lost).is_ok());
+    fn only_a_device_that_is_gone_counts_as_lost() {
+        use wgpu::{DeviceLostReason as Reason, hal::DeviceError as Error};
+        for (reason, message, end) in [
+            (Reason::Unknown, Error::Lost.to_string(), DeviceEnd::Lost),
+            (Reason::Destroyed, String::new(), DeviceEnd::Lost),
+            (
+                Reason::Unknown,
+                Error::OutOfMemory.to_string(),
+                DeviceEnd::OutOfMemory,
+            ),
+            (
+                Reason::Unknown,
+                Error::Unexpected.to_string(),
+                DeviceEnd::Driver,
+            ),
+            (Reason::Unknown, "a new wgpu text".into(), DeviceEnd::Driver),
+        ] {
+            assert_eq!(DeviceEnd::of(reason, &message), end, "{reason:?} {message}");
+        }
+    }
 
-        device_lost.store(true, Ordering::Relaxed);
-        assert!(matches!(
-            check_device_loss(&device_lost),
-            Err(RenderError::Initialization(message)) if message.starts_with("GPU device lost:")
-        ));
+    #[test]
+    fn every_end_of_the_device_blocks_gpu_operations() {
+        assert!(check_device(None).is_ok());
+        for end in [DeviceEnd::Lost, DeviceEnd::OutOfMemory, DeviceEnd::Driver] {
+            assert!(
+                matches!(check_device(Some(end)), Err(RenderError::Initialization(message))
+                    if message.starts_with(&end.to_string()))
+            );
+        }
     }
 
     /// Linux keeps exactly the Vulkan-only instance it had before backends

@@ -25,6 +25,7 @@
 //! Pending launches are visible in status as `transition: reconfiguring`.
 use super::output_owners::{GroupSlot, IndependentSlot, OutputOwners, Owner};
 use super::*;
+use crate::manager_runtime::attempt::Asked;
 use crate::manager_runtime::group_edit::Desired;
 
 /// Longest wait of a Shared launch behind a retiring root: the members'
@@ -63,6 +64,11 @@ pub(crate) struct Intent {
     pub(crate) again: BTreeSet<String>,
     /// Whether the touched, enabled outputs must run afterwards.
     pub(crate) start: bool,
+    /// What the user asked of them.
+    pub(crate) asked: Asked,
+    /// Outputs of `touched` the user chose a wallpaper for, whatever was asked
+    /// about the others.
+    pub(crate) chosen: BTreeSet<String>,
 }
 
 fn reconciliation_outputs(previous: &Desired, next: &Desired, intent: &Intent) -> BTreeSet<String> {
@@ -288,16 +294,26 @@ fn generation_runs(
         .filter(|member| !member.stop_requested)
         .collect();
     running.len() == specification.members.len()
-        && specification.members.iter().all(|target| {
-            running.iter().any(|member| {
-                member.expected.address.output == target.output
-                    && server.generation_serves(&group.worker, target)
-                    && fit(
-                        &member.expected.assignment,
-                        group.effective_assignment(member),
-                        target,
-                    ) != Fit::Relaunch
-            })
+        && specification
+            .members
+            .iter()
+            .all(|target| member_serves(server, group, target))
+}
+
+/// A member of the running `group` shows `target`, or can without another
+/// process.
+fn member_serves(server: &Server, group: &GroupWorker, target: &Assignment) -> bool {
+    server.generation_serves(&group.worker, target)
+        && group.members.iter().any(|member| {
+            !member.stop_requested
+                && !matches!(member.stage, MemberStage::Detaching | MemberStage::Failed)
+                && !member_detached(member)
+                && member.expected.address.output == target.output
+                && fit(
+                    &member.expected.assignment,
+                    group.effective_assignment(member),
+                    target,
+                ) != Fit::Relaunch
         })
 }
 
@@ -325,6 +341,7 @@ fn selected_candidate_outputs(candidate: &GroupWorker, touched: &BTreeSet<String
 
 /// Why a live candidate retires without a rejection.
 const SUPERSEDED: &str = "superseded by a newer command";
+const REPLACEMENT_FAILED: &str = "the process with the changed files or the sound did not show";
 pub(super) const STOPPED: &str = "stopped";
 const RESOURCE_FALLBACK: &str = "retried break-before-make after a resource failure";
 
@@ -475,6 +492,17 @@ pub(crate) mod seam {
         })
     }
 
+    /// The start of `ticket` on `name` was recorded: it stands for a process.
+    pub(super) fn separate_recorded(name: &str, ticket: crate::manager::Ticket) -> bool {
+        SEPARATE.with(|cell| {
+            cell.borrow().as_ref().is_some_and(|starts| {
+                starts
+                    .iter()
+                    .any(|(output, started)| output == name && *started == ticket)
+            })
+        })
+    }
+
     /// Separate starts recorded so far: output and ticket.
     #[cfg(target_os = "linux")]
     pub(crate) fn separate_starts() -> Vec<(String, crate::manager::Ticket)> {
@@ -530,7 +558,31 @@ pub(crate) mod seam {
         LAUNCH_ASSUMED.with(Cell::get)
     }
 
-    pub(super) fn launched(id: &str) {
+    thread_local! {
+        static STANDS: RefCell<Vec<(String, super::GroupSpecification)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    /// The assumed launch of `id` stands for a process that runs.
+    fn stand_for(id: &str, specification: &super::GroupSpecification) {
+        STANDS.with(|cell| {
+            let mut stands = cell.borrow_mut();
+            stands.retain(|(other, _)| other != id);
+            stands.push((id.to_owned(), specification.clone()));
+        });
+    }
+
+    pub(super) fn stands_for(id: &str, specification: &super::GroupSpecification) -> bool {
+        STANDS.with(|cell| {
+            let stands = cell.borrow();
+            stands
+                .iter()
+                .any(|(other, stood)| other == id && stood == specification)
+        })
+    }
+
+    pub(super) fn launched(id: &str, specification: &super::GroupSpecification) {
+        stand_for(id, specification);
         LAUNCHED.with(|cell| cell.borrow_mut().push(id.to_owned()));
     }
 
@@ -599,6 +651,13 @@ enum GroupPlan<'next> {
     Retire,
 }
 
+/// What a running group that goes on has to do.
+struct LiveUpdates<'next> {
+    detach: Vec<usize>,
+    live: Vec<(String, wlr_content::PropertyValue)>,
+    updates: Vec<(Ticket, &'next Assignment)>,
+}
+
 impl Server {
     /// The desired state in edit form.
     pub(crate) fn desired_edit(&self) -> Desired {
@@ -613,6 +672,7 @@ impl Server {
             RuntimeConfig::Shared(shared) => Some(shared),
             RuntimeConfig::Independent(_) => None,
         };
+        self.planned_around = self.planned_around_now();
         Ok(())
     }
 
@@ -703,19 +763,6 @@ impl Server {
         self.state.cancel_ticket(&address.output, address.ticket);
         self.record_member_failure(&address.output, code, MEMBER_DETACH_TIMEOUT)?;
         self.fail_recovery_blocked_commit(&address.output, MEMBER_DETACH_TIMEOUT);
-        let launch = self
-            .desired_group_of(&address.output)
-            .map_or_else(|| Launch::Output(address.output.clone()), Launch::Group);
-        let waited = self.launches.contains(&launch);
-        // A replacement that shows already finishes with the member's receipt.
-        if self.enabled.contains(&address.output)
-            && (waited || self.owners(&address.output).showing.is_none())
-        {
-            self.stop_waiting_launch(&address.output, MEMBER_DETACH_TIMEOUT);
-        }
-        if waited {
-            self.fail_recovery_blocked_launch(&launch);
-        }
         Ok(())
     }
 
@@ -784,7 +831,7 @@ impl Server {
 
     /// Status overlay: the group is being rebuilt by the manager.
     pub(crate) fn group_transition(&self, id: &str) -> Option<wlr_control::protocol::Transition> {
-        self.launches
+        self.launches()
             .contains(&Launch::Group(id.to_owned()))
             .then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
@@ -796,10 +843,8 @@ impl Server {
         &self,
         name: &str,
     ) -> Option<wlr_control::protocol::Transition> {
-        let pending = self.launches.contains(&Launch::Output(name.to_owned()))
-            || self
-                .desired_group_of(name)
-                .is_some_and(|id| self.launches.contains(&Launch::Group(id)))
+        let pending = self.launch_owed_for(name)
+            || self.waited_peer(name).is_some()
             || (self.accepted_work.is_some() && self.rejections.owes(name));
         pending.then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
@@ -971,7 +1016,6 @@ impl Server {
         {
             return Ok(());
         }
-        self.recovery.change_intent(name)?;
         self.state.cancel(name);
         self.hand_over_or_stop_output_sound(name);
         if let Some(worker) = self.candidates.get(name) {
@@ -1126,7 +1170,10 @@ impl Server {
                 .collect()
         });
         for name in names {
-            if Self::planned_elsewhere(next, &self.enabled, id, &name) {
+            let stays = next
+                .group(id)
+                .is_some_and(|entry| entry.members.contains(&name) && self.enabled.contains(&name));
+            if stays || Self::planned_elsewhere(next, &self.enabled, id, &name) {
                 continue;
             }
             failures.record([&name], self.release_group_member(id, &name).map(drop));
@@ -1163,7 +1210,11 @@ impl Server {
     /// Retires the live candidate of group `id`, if any, without a
     /// rejection. Returns whether retirement started. The armed fallback
     /// is kept because it names what is shown.
-    fn retire_group_candidate(&mut self, id: &str, reason: &str) -> Result<bool> {
+    pub(in crate::manager_runtime) fn retire_group_candidate(
+        &mut self,
+        id: &str,
+        reason: &str,
+    ) -> Result<bool> {
         let Some(candidate) = self
             .group_candidates
             .get(id)
@@ -1200,6 +1251,35 @@ impl Server {
     /// assignment once it is gone; if that fails before its first frame too,
     /// the armed fallback rolls back.
     pub(crate) fn group_candidate_resource_failure(&mut self, id: &str) -> Result<()> {
+        let names = self.desired_outputs_of(id);
+        if names.iter().all(|name| self.replaces_its_own_picture(name)) {
+            // The new process was only to read changed files or to bring the
+            // sound back: the picture is not taken off for that.
+            let result = self
+                .retire_group_candidate(id, REPLACEMENT_FAILED)
+                .map(drop);
+            for name in &names {
+                self.keep_what_shows(name);
+            }
+            let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
+            self.fail_outputs(&names, failed, REPLACEMENT_FAILED);
+            return result;
+        }
+        if names
+            .iter()
+            .all(|name| self.output_shows_its_wallpaper(name))
+        {
+            // Only the processes would change: what shows is not taken off for
+            // that, and the outputs stay apart until their next try.
+            for name in &names {
+                if let Some(attempts) = self.attempts_of(name) {
+                    attempts.part(attempts.number());
+                }
+            }
+            let result = self.retire_group_candidate(id, RESOURCE_FALLBACK).map(drop);
+            self.replan();
+            return result;
+        }
         self.break_before_make_after_candidate(id, RESOURCE_FALLBACK)
     }
 
@@ -1224,11 +1304,8 @@ impl Server {
             // Make-before-break when the running generation shows and two
             // generations fit (rule 1): it keeps showing, each member
             // detaches at the first frame of its output's separate process
-            // (`launch_output`, `separating_member`). Otherwise it retires
-            // first.
-            if self.group_switch(id) == GroupSwitch::MakeBeforeBreak {
-                self.separating.insert(id.to_owned());
-            } else {
+            // (`launch_output`). Otherwise it retires first.
+            if self.group_switch(id) != GroupSwitch::MakeBeforeBreak {
                 result = crate::web::finish(result, self.retire_group(id));
             }
         }
@@ -1247,9 +1324,7 @@ impl Server {
     /// its output while others keep theirs only waits for it (decision
     /// `shared/group-candidate-absent-output`).
     pub(crate) fn group_candidate_waits(&mut self, id: &str, reason: &str) -> Result<()> {
-        let result = self.retire_group_candidate(id, reason).map(drop);
-        self.launches.insert(Launch::Group(id.to_owned()));
-        result
+        self.retire_group_candidate(id, reason).map(drop)
     }
 
     /// The candidate of group `id` retires without a rejection and the same
@@ -1257,7 +1332,6 @@ impl Server {
     /// with the member stop, the owed launch starts it once it is gone.
     fn break_before_make_after_candidate(&mut self, id: &str, reason: &str) -> Result<()> {
         let mut result = self.retire_group_candidate(id, reason).map(drop);
-        self.launches.insert(Launch::Group(id.to_owned()));
         if self
             .groups
             .get(id)
@@ -1323,7 +1397,7 @@ impl Server {
         {
             return true;
         }
-        if !self.launches.contains(&Launch::Group(id.clone())) {
+        if !self.launch_owed_for(output) {
             return false;
         }
         // A promoted candidate can commit before launch_owed clears its launch.
@@ -1379,7 +1453,7 @@ impl Server {
         if wanted.is_empty() {
             return Ok(GroupPlan::Retire);
         }
-        if group_retiring(group) || group.error.is_some() || self.group_muted(id) {
+        if group_retiring(group) || group.error.is_some() || group.worker.to_rebuild() {
             return Ok(GroupPlan::Relaunch);
         }
         // Every wanted member must run in this generation already; the
@@ -1456,6 +1530,18 @@ impl Server {
             .flat_map(|group| &group.members)
             .map(|member| &member.expected.address.output)
             .chain(next.group(id).into_iter().flat_map(|entry| &entry.members))
+    }
+
+    /// The outputs that `assignments` gives another wallpaper.
+    pub(in crate::manager_runtime) fn renewed_outputs(
+        &self,
+        assignments: &BTreeMap<String, Assignment>,
+    ) -> BTreeSet<String> {
+        assignments
+            .iter()
+            .filter(|(name, assignment)| self.desired.get(*name) != Some(*assignment))
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Enabled outputs of a non-retiring Shared generation that the command
@@ -1546,6 +1632,96 @@ impl Server {
         failures
     }
 
+    /// Running group `id` goes on: the members that `updates` name leave, the
+    /// others take the edits live. `true`: what the Store has as shown changed.
+    fn keep_group(
+        &mut self,
+        id: &str,
+        next: &Desired,
+        updates: LiveUpdates<'_>,
+        revisions: &mut BTreeMap<String, u64>,
+        affected: &BTreeSet<String>,
+        failures: &mut ExecutionFailures<'_>,
+    ) -> bool {
+        let mut confirmed_changed = false;
+        let mut applied = true;
+        for index in updates.detach {
+            let step = self.detach_member(id, index);
+            applied &= step.is_ok();
+            let output = &self.groups[id].members[index].expected.address.output;
+            failures.record([output], step);
+        }
+        for (name, value) in super::properties::in_revision_order(updates.live, revisions) {
+            let sent = self.send_group_property(id, &name, value, false, revisions);
+            if sent.is_ok() {
+                confirmed_changed |= self.record_group_property(id, next, &name);
+            }
+            applied &= sent.is_ok();
+            failures.record(affected, sent);
+        }
+        if applied {
+            let group = self
+                .groups
+                .get_mut(id)
+                .expect("a kept group only detaches members and takes commands");
+            for (ticket, target) in updates.updates {
+                // A member that has yet to show persists this ticket at its first frame.
+                self.state.update_pending_assignment(ticket, target);
+                group
+                    .terminal
+                    .effective_assignments
+                    .insert(target.output.clone(), target.clone());
+            }
+        }
+        confirmed_changed
+    }
+
+    /// The Shared processes that show take the edits that came while they were
+    /// taking over: a candidate has no commands, and the edit was accepted.
+    fn follow_live_edits(&mut self) {
+        let next = self.desired_edit();
+        let lagging: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(id, group)| {
+                next.group(id).is_some()
+                    && !group_retiring(group)
+                    && group.worker.stage == Stage::Active
+                    && group.shown_members().any(|(name, shown)| {
+                        next.assignments
+                            .get(name)
+                            .is_some_and(|wanted| wanted != shown)
+                    })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in lagging {
+            let plan = self.plan_group(&self.groups[&id], &next, &self.enabled);
+            let Ok(GroupPlan::Keep { live, updates, .. }) = plan else {
+                continue;
+            };
+            let updates = LiveUpdates {
+                detach: Vec::new(),
+                live,
+                updates,
+            };
+            let affected = updates.updates.iter();
+            let affected = affected.map(|(_, target)| target.output.clone()).collect();
+            let mut failures = OutputFailures::default();
+            self.store_owed |= self.keep_group(
+                &id,
+                &next,
+                updates,
+                &mut BTreeMap::new(),
+                &affected,
+                &mut ExecutionFailures::Outputs(&mut failures),
+            );
+            for (name, error) in failures.failures {
+                eprintln!("manager output {name}: taking an accepted edit: {error}");
+            }
+        }
+    }
+
     fn reconcile_steps(
         &mut self,
         previous: &Desired,
@@ -1577,7 +1753,7 @@ impl Server {
                 // that took over must release the removed outputs by ticket.
                 self.reconcile_candidate_removal(&id, &intent.touched, failures);
             }
-            if self.separating.contains(&id) {
+            if next.group(&id).is_none() && previous.group(&id).is_none() {
                 // The remaining pictures belong to this generation until
                 // the next process takes over (decision `shared/output-owners`).
                 failures.step(|step| self.release_separating(&id, &next, &touched, step));
@@ -1593,10 +1769,6 @@ impl Server {
             let Some(group) = self.groups.get(&id) else {
                 continue;
             };
-            // A generation that runs without sound is restarted for it; the
-            // running one is silent, and a candidate equal to it would
-            // count as already running once the sound is requested below.
-            let muted = self.group_muted(&id);
             let plan = match self.plan_group(group, &next, &self.enabled) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -1610,50 +1782,30 @@ impl Server {
                     live,
                     updates,
                 } => {
-                    // The running generation is what is wanted: a launch owed
-                    // for a superseded candidate is no longer.
-                    self.launches.remove(&Launch::Group(id.clone()));
-                    let mut applied = true;
-                    for index in detach {
-                        let step = self.detach_member(&id, index);
-                        applied &= step.is_ok();
-                        let output = &self.groups[&id].members[index].expected.address.output;
-                        failures.record([output], step);
-                    }
-                    for (name, value) in super::properties::in_revision_order(live, revisions) {
-                        let sent = self.send_group_property(&id, &name, value, false, revisions);
-                        if sent.is_ok() {
-                            confirmed_changed |= self.record_group_property(&id, &next, &name);
-                        }
-                        applied &= sent.is_ok();
-                        failures.record(affected(), sent);
-                    }
-                    if applied {
-                        let group = self.groups.get_mut(&id).expect(
-                            "Keep only detaches members and sends commands to the existing group",
-                        );
-                        for (ticket, target) in updates {
-                            // A member that has yet to show persists this ticket at its first frame.
-                            self.state.update_pending_assignment(ticket, target);
-                            group
-                                .terminal
-                                .effective_assignments
-                                .insert(target.output.clone(), target.clone());
-                        }
-                    }
+                    let affected = affected().cloned().collect();
+                    let updates = LiveUpdates {
+                        detach,
+                        live,
+                        updates,
+                    };
+                    confirmed_changed |=
+                        self.keep_group(&id, &next, updates, revisions, &affected, failures);
+                }
+                // A removal starts nothing: who stays keeps the picture.
+                GroupPlan::Relaunch
+                    if !intent.start
+                        && next.group(&id).is_some()
+                        && !group_retiring(&self.groups[&id]) =>
+                {
+                    self.retire_unplanned_members(&id, &next, failures);
                 }
                 GroupPlan::Relaunch => {
                     // The new generation is owed either way; `launch_group`
                     // starts it as a candidate next to the running generation
                     // (make-before-break) or once the running one is gone.
                     let wanted = next.group(&id).is_some() && intent.start;
-                    if wanted && !self.queue_group_launch(&id) {
-                        return;
-                    }
                     if !(group_retiring(&self.groups[&id])
-                        || (wanted
-                            && !muted
-                            && self.group_switch(&id) == GroupSwitch::MakeBeforeBreak))
+                        || (wanted && self.group_switch(&id) == GroupSwitch::MakeBeforeBreak))
                     {
                         Self::detach_members(
                             self.groups.get_mut(&id),
@@ -1670,39 +1822,17 @@ impl Server {
                 }
             });
         }
-        // A changed or restarted group sounds again (decision `groups/exhausted-sound-failures-start-silent`).
-        for entry in &next.groups {
-            if entry.members.iter().any(|m| touched.contains(m)) && intent.start {
-                self.group_audio.remove(&entry.id);
-            }
-        }
         if intent.start {
-            // A retiring generation holds its resources, but cannot satisfy
-            // a launch for this id (decision `shared/output-owners`).
-            for entry in &next.groups {
-                if self.groups.get(&entry.id).is_none_or(group_retiring)
-                    && entry.members.iter().any(|m| touched.contains(m))
-                    && entry.members.iter().any(|m| self.enabled.contains(m))
-                {
-                    self.queue_group_launch(&entry.id);
-                }
-            }
-            // Independent outputs, including those whose planned owner
-            // changed when a sibling was edited.
             for name in &touched {
-                if !self.enabled.contains(name) {
-                    continue;
-                }
-                if next.group_of(name).is_none() && next.assignments.contains_key(name) {
-                    if self.output_requires_recovery(name) {
-                        // A surviving owner can still finish the change. Only
-                        // end the debt here when a separate launch is required.
-                        if !self.owners(name).has_process() {
-                            self.fail_recovery_blocked_launch(&Launch::Output(name.clone()));
-                        }
-                    } else {
-                        self.launches.insert(Launch::Output(name.clone()));
-                    }
+                // A surviving owner can still finish the change. Only end the
+                // debt here when a launch is required.
+                if self.enabled.contains(name)
+                    && next.group_of(name).is_none()
+                    && next.assignments.contains_key(name)
+                    && self.output_requires_recovery(name)
+                    && !self.owners(name).has_process()
+                {
+                    self.fail_recovery_blocked_launch(&Launch::Output(name.clone()));
                 }
             }
         }
@@ -1732,29 +1862,140 @@ impl Server {
         }
     }
 
-    pub(in crate::manager_runtime) fn queue_output_launch(&mut self, name: &str) {
-        if !self.output_requires_recovery(name) {
-            self.launches.insert(Launch::Output(name.to_owned()));
+    /// The launches that are owed now. Nothing keeps a list of them: a process
+    /// of the plan is owed one while its outputs may start and nothing serves
+    /// them. So none is forgotten, and none outlives its reason.
+    pub(in crate::manager_runtime) fn launches(&self) -> BTreeSet<Launch> {
+        let mut owed = BTreeSet::new();
+        for name in &self.enabled {
+            let Some(assignment) = self.desired.get(name) else {
+                continue;
+            };
+            if !self.may_start(name) {
+                continue;
+            }
+            match self.desired_group_of(name) {
+                Some(id) => {
+                    let launch = Launch::Group(id);
+                    if !owed.contains(&launch)
+                        && let Launch::Group(id) = &launch
+                        && self.group_needs_process(id)
+                    {
+                        owed.insert(launch);
+                    }
+                }
+                None if self.output_needs_process(name, assignment) => {
+                    owed.insert(Launch::Output(name.clone()));
+                }
+                None => {}
+            }
         }
+        owed
     }
 
-    /// Owes a Shared launch if all enabled members can start. A member
-    /// that needs recovery blocks the whole process.
-    pub(in crate::manager_runtime) fn queue_group_launch(&mut self, id: &str) -> bool {
-        let launch = Launch::Group(id.to_owned());
-        let members = self.subject_outputs(&crate::manager_runtime::rejection::Subject::Group(
-            id.to_owned(),
-        ));
-        if members.iter().any(|name| {
-            self.enabled.contains(name)
-                && self.output_requires_recovery(name)
-                && !self.superseded_candidate_holds_output(name)
-        }) {
-            self.fail_recovery_blocked_launch(&launch);
+    /// Some process shows the wanted wallpaper on `name`, whichever it is
+    /// planned for.
+    fn output_shows_its_wallpaper(&self, name: &str) -> bool {
+        self.desired.get(name).is_some_and(|assignment| {
+            self.member_shows_frame(name, assignment)
+                || self.active.get(name).is_some_and(|worker| {
+                    live_independent_worker(worker)
+                        && self.generation_serves(worker, assignment)
+                        && self
+                            .state
+                            .outputs
+                            .get(name)
+                            .and_then(|output| output.confirmed.as_ref())
+                            == Some(assignment)
+                })
+        })
+    }
+
+    /// [`member_serves`] for callers outside this module.
+    pub(in crate::manager_runtime) fn member_serves(
+        &self,
+        group: &GroupWorker,
+        target: &Assignment,
+    ) -> bool {
+        member_serves(self, group, target)
+    }
+
+    /// The running member on `name` has a frame of `assignment`, confirmed or
+    /// about to be.
+    fn member_shows_frame(&self, name: &str, assignment: &Assignment) -> bool {
+        let Some(Owner::Member {
+            id,
+            slot: GroupSlot::Running,
+            ..
+        }) = self.owners(name).showing
+        else {
+            return false;
+        };
+        self.groups
+            .get(id)
+            .is_some_and(|group| member_serves(self, group, assignment))
+            && !self.pointer_needs_separate(assignment)
+            && !self.refused(assignment, &super::topology::ProjectFacts::default())
+    }
+
+    /// No process runs the generation that group `id` wants. A candidate next
+    /// to the running one leaves the launch owed until it takes over.
+    fn group_needs_process(&self, id: &str) -> bool {
+        let Ok(Some(specification)) = self.enabled_specification(id) else {
+            return false;
+        };
+        #[cfg(test)]
+        if seam::stands_for(id, &specification) {
             return false;
         }
-        self.launches.insert(launch);
-        true
+        // They start together: a pause of one holds all of them.
+        specification
+            .members
+            .iter()
+            .all(|member| self.may_start(&member.output))
+            && !self.groups.get(id).is_some_and(|group| {
+                !group_retiring(group)
+                    && specification
+                        .members
+                        .iter()
+                        .all(|member| member_serves(self, group, member))
+            })
+    }
+
+    /// No process shows or prepares `assignment` on `name`, which has none
+    /// planned to share.
+    fn output_needs_process(&self, name: &str, assignment: &Assignment) -> bool {
+        #[cfg(test)]
+        if self.state.outputs.get(name).is_some_and(|output| {
+            let slots = [output.pending.as_ref(), output.candidate.as_ref()];
+            slots.into_iter().flatten().any(|slot| {
+                &slot.assignment == assignment && seam::separate_recorded(name, slot.ticket)
+            })
+        }) {
+            return false;
+        }
+        // One that ended by itself is judged before another starts.
+        let prepares = self.candidates.get(name).is_some_and(|worker| {
+            worker.stop == super::WorkerStop::NotRequested
+                && !worker.superseded()
+                && !worker.refused
+                && self.independent_candidate_wanted(name, worker)
+        });
+        let member_prepares = || {
+            matches!(self.owners(name).preparing, Some(Owner::Member { .. }))
+                && !self.refused(assignment, &super::topology::ProjectFacts::default())
+        };
+        !prepares && !self.output_shows_its_wallpaper(name) && !member_prepares()
+    }
+
+    /// The outputs the plan goes around now, and those it keeps apart.
+    pub(in crate::manager_runtime) fn planned_around_now(&self) -> BTreeSet<String> {
+        self.enabled
+            .iter()
+            .filter(|name| self.launch_blocked(name))
+            .chain(self.alone())
+            .cloned()
+            .collect()
     }
 
     /// Starts every owed launch whose outputs, process, scope and audio are
@@ -1776,21 +2017,19 @@ impl Server {
         if self.launches_wait_for_display() {
             return Ok(());
         }
-        let launches: Vec<Launch> = self.launches.iter().cloned().collect();
-        for launch in launches {
+        let around = self.planned_around_now();
+        if around != self.planned_around {
+            self.replan();
+        }
+        self.follow_live_edits();
+        for launch in self.launches() {
             let launched = match &launch {
                 Launch::Group(id) => self.launch_group(id),
                 Launch::Output(name) => self.launch_output(name),
             };
-            let failure = match launched {
-                Ok(true) => {
-                    self.launches.remove(&launch);
-                    continue;
-                }
-                Ok(false) => continue,
-                Err(error) => error,
+            let Err(failure) = launched else {
+                continue;
             };
-            self.launches.remove(&launch);
             // The owed change never started: it ends `failed` (decision
             // `protocol/transaction-terminal-event`).
             let subject = match &launch {
@@ -1830,18 +2069,11 @@ impl Server {
             };
             let origin = if command { "command" } else { "owed" };
             eprintln!("manager: {origin} launch of {what} failed: {failure:#}");
-            if let Launch::Group(_) = &launch {
-                // Shown on each output of the process, as an independent
-                // launch failure is (`launch_output`).
-                let message = format!("launch of {what} failed: {}", bounded(&failure));
-                for name in self.subject_outputs(&subject) {
-                    if let Err(error) = self.state.failed(
-                        &name,
-                        wlr_control::protocol::ProblemCode::LaunchFailed,
-                        &message,
-                    ) {
-                        eprintln!("manager: recording the failed launch on {name}: {error:#}");
-                    }
+            // Shown on each output of the process.
+            let message = format!("launch of {what} failed: {}", bounded(&failure));
+            for name in self.subject_outputs(&subject) {
+                if let Err(error) = self.launch_failed(&name, &message) {
+                    eprintln!("manager: recording the failed launch on {name}: {error:#}");
                 }
             }
         }
@@ -1873,20 +2105,19 @@ impl Server {
                 .successor_deadline
                 .is_some_and(|deadline| now >= deadline)
         };
-        if self.launches.is_empty()
-            || !self
-                .groups
-                .values()
-                .chain(self.group_candidates.values())
-                .any(expired)
+        if !self
+            .groups
+            .values()
+            .chain(self.group_candidates.values())
+            .any(expired)
         {
             return Ok(());
         }
         let ids: Vec<_> = self
-            .launches
-            .iter()
+            .launches()
+            .into_iter()
             .filter_map(|launch| match launch {
-                Launch::Group(id) => Some(id.clone()),
+                Launch::Group(id) => Some(id),
                 Launch::Output(_) => None,
             })
             .collect();
@@ -1899,6 +2130,12 @@ impl Server {
                 continue;
             };
             let mut first_reason = None;
+            let stopped: BTreeSet<String> = specification
+                .members
+                .iter()
+                .map(|member| member.output.clone())
+                .filter(|name| self.launch_stop(name).is_some())
+                .collect();
             for group in self
                 .groups
                 .values_mut()
@@ -1918,8 +2155,8 @@ impl Server {
                     .filter(|member| !member_detached(member))
                 {
                     let address = &member.expected.address;
-                    if let Some(output) = self.state.outputs.get(&address.output) {
-                        let stopped = output.recovery_required.is_some();
+                    if self.state.outputs.contains_key(&address.output) {
+                        let stopped = stopped.contains(&address.output);
                         self.state.cancel_ticket(&address.output, address.ticket);
                         if !stopped {
                             let recorded = self.state.failed(
@@ -1937,26 +2174,24 @@ impl Server {
                 }
                 // A launch the user asks for later gets a wait of its own.
                 group.successor_deadline = None;
-                self.recovery.block_group(&group.owner.output, &reason);
                 first_reason.get_or_insert(reason);
             }
             if let Some(reason) = first_reason {
-                self.recovery.block_group(&format!("@shared:{id}"), &reason);
-                self.fail_recovery_blocked_launch_with_reason(&Launch::Group(id), &reason);
+                let launch = Launch::Group(id);
+                self.fail_recovery_blocked_launch_with_reason(&launch, &reason);
                 self.store_owed = true;
             }
         }
         outcome
     }
 
-    /// Every output of `specification` was there and went away.
+    /// Every output of `specification` was there and went away. The live watch
+    /// tells of a return that no process is left to report.
     fn outputs_went_away(&self, specification: &GroupSpecification) -> bool {
-        specification.members.iter().all(|member| {
-            self.state
-                .outputs
-                .get(&member.output)
-                .is_some_and(|output| output.connection == crate::manager::Connection::Absent)
-        })
+        specification
+            .members
+            .iter()
+            .all(|member| self.output_absent(&member.output))
     }
 
     /// How the next generation of group `id` replaces what its outputs show.
@@ -1989,27 +2224,33 @@ impl Server {
 
     /// Counts one owed process start for `outputs`, or refuses it: the last
     /// line of defence against a rule that keeps owing the same launch
-    /// (decision `shared/no-candidate-without-output`). Every such start is a
-    /// new restart episode, so the restart limits never see it.
-    pub(crate) fn admit_launch(&mut self, outputs: &[String]) -> Result<()> {
+    /// (decision `shared/no-candidate-without-output`). Such a start follows no
+    /// failure, so the restart limits never see it.
+    pub(crate) fn admit_launch(&mut self, outputs: &[String]) -> Result<bool> {
         let now = Instant::now();
+        let mut admitted = true;
         for name in outputs {
             let shows = self.owners(name).showing.is_some();
-            let budget = self.launch_budgets.entry(name.clone()).or_default();
-            if !budget.admit(now, shows) {
-                let reason = format!(
-                    "launches stopped: output {name} was given {} processes in a row and none settled; apply a wallpaper or run `manager start` to try again",
-                    crate::restart_policy::MAX_OWED_LAUNCHES
-                );
-                self.state.failed(
-                    name,
-                    wlr_control::protocol::ProblemCode::LaunchFailed,
-                    &reason,
-                )?;
-                bail!(reason);
+            let reason = format!(
+                "launches stopped: output {name} was given {} processes in a row and none settled; apply a wallpaper or run `manager start` to try again",
+                crate::restart_policy::MAX_OWED_LAUNCHES
+            );
+            let limit = crate::manager::problem(ProblemCode::LaunchFailed, &reason);
+            let within = self.attempts_of(name).is_none_or(|attempts| {
+                attempts.resume_with_neighbour();
+                attempts.launch(now, shows, limit)
+            });
+            if !within {
+                // Its neighbours have counts of their own: the plan goes around
+                // the output that is stopped.
+                eprintln!("manager: {reason}");
+                self.launch_failed(name, &reason)?;
+                let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
+                self.fail_outputs(std::slice::from_ref(name), failed, &reason);
+                admitted = false;
             }
         }
-        Ok(())
+        Ok(admitted)
     }
 
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.
@@ -2040,7 +2281,7 @@ impl Server {
             if member_recovery_needed(member) {
                 let address = member.expected.address.clone();
                 self.fail_shared_member_handoff(&address)?;
-                return Ok(true);
+                return Ok(false);
             }
             return Ok(false);
         }
@@ -2071,8 +2312,10 @@ impl Server {
                 // proof to deliver. Its cleanup will settle the queued launch.
                 return Ok(false);
             }
-            self.fail_recovery_blocked_launch(&Launch::Group(id.to_owned()));
-            return Ok(true);
+            let launch = Launch::Group(id.to_owned());
+            self.fail_recovery_blocked_launch(&launch);
+            // Without the blocked members it can be owed again.
+            return Ok(false);
         }
         let running = self.groups.get(id);
         if let Some(group) = running
@@ -2194,7 +2437,7 @@ impl Server {
             if !self.group_launch_ready(id, &specification.members) {
                 return Ok(false);
             }
-            seam::launched(id);
+            seam::launched(id, &specification);
             return Ok(true);
         }
         #[cfg(test)]
@@ -2204,16 +2447,13 @@ impl Server {
         if !self.group_launch_ready(id, &specification.members) {
             return Ok(false);
         }
-        self.admit_launch(&names)?;
-        let key = format!("@shared:{id}");
-        // A launch is a fresh user intent: a new restart episode, with sound.
-        self.recovery.change_intent(&key)?;
-        self.group_audio.remove(id);
+        // Runtime marker before any child, as for an accepted Start.
+        if !self.launch_marker_ready()? || !self.admit_launch(&names)? {
+            return Ok(false);
+        }
         for member in &specification.members {
             self.state.recovered(&member.output)?;
         }
-        // Runtime marker before any child, as for an accepted Start.
-        self.ensure_launch_marker()?;
         self.spawn_group(specification)?;
         Ok(true)
     }
@@ -2231,12 +2471,12 @@ impl Server {
         {
             let address = member.expected.address.clone();
             self.fail_shared_member_handoff(&address)?;
-            return Ok(true);
+            return Ok(false);
         }
         self.retire_stale_output_candidate(name);
         if self.superseded_candidate_doubted(name) {
             self.fail_waiting(name, crate::manager::OutputRecoveryRequired::MESSAGE);
-            return Ok(true);
+            return Ok(false);
         }
         if self.superseded_candidate_holds_output(name) {
             // Drop a launch that needs no new process. The live transaction
@@ -2280,6 +2520,7 @@ impl Server {
             }
             if !self.commit_shown_transaction(name) {
                 self.fail_recovery_blocked_launch(&Launch::Output(name.to_owned()));
+                return Ok(false);
             }
             return Ok(true);
         }
@@ -2295,7 +2536,15 @@ impl Server {
             // unless the refusal cache still requires a separate process.
             return Ok(!self.refused(&assignment, &super::topology::ProjectFacts::default()));
         }
-        if !self.candidates.contains_key(name) && self.separating_member(name).is_some() {
+        if !self.candidates.contains_key(name) && self.live_member(name).is_some() {
+            // A Shared process that the plan took the output out of still shows
+            // it: its content was refused there, or it committed after the change
+            // was accepted. Its picture stays until the next process has one.
+            if owners.showing.is_none() {
+                // It has no picture to keep: it only waits for the monitor.
+                self.release_output_member(name)?;
+                return Ok(false);
+            }
             if !self.output_audio_launch_ready(&assignment) {
                 return Ok(false);
             }
@@ -2378,16 +2627,15 @@ impl Server {
         // Topology detach and audio handover can bypass `launch_owed`.
         // Preserve the debt during retirement (decision `manager/sigterm-exit-reflects-cleanup`).
         if self.recovery.shutdown_started() {
-            self.queue_output_launch(name);
             return Ok(());
         }
         ensure!(
             !self.output_requires_recovery(name),
             crate::manager::OutputRecoveryRequired
         );
-        self.admit_launch(&[name.to_owned()])?;
-        self.recovery.change_intent(name)?;
-        self.ensure_launch_marker()?;
+        if !self.launch_marker_ready()? || !self.admit_launch(&[name.to_owned()])? {
+            return Ok(());
+        }
         let ticket = self.state.begin(assignment.clone(), Instant::now())?;
         if let Err(error) = self.spawn_output_candidate(assignment, ticket) {
             self.cancel_controller_candidate(name);
@@ -2416,6 +2664,9 @@ impl Server {
                 worker.ticket = ticket;
                 worker.transaction_revision = self.rejections.owed(name);
                 worker.launched.sound = self.wallpaper_audio_for(assignment);
+                worker.launched.files = Some(
+                    crate::manager_runtime::topology_refusals::FilesVersion::of(assignment),
+                );
                 worker.sequence = 0;
                 worker.stage = Stage::Launched;
                 worker.launched.takes_pointer = self.assignment_pointer_use(assignment).takes();
@@ -2574,9 +2825,8 @@ impl Server {
     fn retire_superseded_worker(&mut self, name: &str, worker: &mut Worker) {
         eprintln!("manager output {name}: a superseded candidate retires");
         worker.mark_superseded();
-        let intent = self.recovery.change_intent(name);
         self.cancel_controller_candidate(name);
-        if let Err(error) = crate::web::finish(intent, stop_worker(worker)) {
+        if let Err(error) = stop_worker(worker) {
             eprintln!("manager output {name}: retiring superseded candidate: {error:#}");
         }
     }
@@ -2584,7 +2834,7 @@ impl Server {
     /// Starts the separate process of `name` next to its running Shared
     /// member (decision `shared/refusal-cache`, make-before-break): its
     /// ticket takes the output's candidate slot, the member keeps the
-    /// running one until this process presents (`separating_member`).
+    /// running one until this process presents.
     fn start_separate(&mut self, name: &str, assignment: Assignment) -> Result<bool> {
         if self.recovery.partial_output(name)
             || self.quarantine.iter().any(|worker| worker.output == name)
@@ -2596,9 +2846,9 @@ impl Server {
             !self.output_requires_recovery(name),
             crate::manager::OutputRecoveryRequired
         );
-        self.admit_launch(&[name.to_owned()])?;
-        self.recovery.change_intent(name)?;
-        self.ensure_launch_marker()?;
+        if !self.launch_marker_ready()? || !self.admit_launch(&[name.to_owned()])? {
+            return Ok(false);
+        }
         let ticket = self
             .state
             .begin_candidate(assignment.clone(), Instant::now())?;
@@ -2733,6 +2983,17 @@ impl Server {
         blocked_sound_outputs: &BTreeSet<String>,
     ) -> Result<bool> {
         let selected = command.outputs();
+        let removed = command.removed().cloned().unwrap_or_default();
+        // One way for whatever the settings ask for, with Shared processes or
+        // without.
+        let from_settings = matches!(
+            command,
+            ManagerCommand::Apply {
+                origin: ApplyOrigin::Settings,
+                ..
+            }
+        );
+        self.check_removal(&removed)?;
         let restore = matches!(
             command,
             ManagerCommand::Apply {
@@ -2769,10 +3030,53 @@ impl Server {
                         .filter_map(|name| current.group_of(name))
                         .flat_map(|group| &group.members)
                         .filter(|name| self.enabled.contains(*name))
+                        // `start` answers no requirement, least of all a peer's.
+                        .filter(|name| {
+                            matches!(command, ManagerCommand::Recover { .. })
+                                || !self.output_requires_recovery(name)
+                        })
                         .cloned(),
                 );
                 affected
             });
+        // A wallpaper chosen again restarts its process, as `recover` does: the
+        // peers it shows on come along.
+        let chosen = self.chosen_again(command)?;
+        let mut again = chosen.clone();
+        if let Some(RuntimeConfig::Independent(config)) = &incoming {
+            again.extend(
+                config
+                    .assignments
+                    .iter()
+                    .filter(|assignment| chosen.contains(&assignment.output))
+                    .filter(|assignment| {
+                        current.assignments.get(&assignment.output) == Some(*assignment)
+                    })
+                    .filter_map(|assignment| current.group_of(&assignment.output))
+                    .flat_map(|group| &group.members)
+                    .filter(|name| {
+                        self.enabled.contains(*name) && self.output_requires_recovery(name)
+                    })
+                    .cloned(),
+            );
+        }
+        // The outputs whose requirement this command answers.
+        let answered: BTreeSet<String> = match (&incoming, command) {
+            (Some(RuntimeConfig::Independent(config)), _) => config
+                .assignments
+                .iter()
+                .filter(|assignment| selects(&assignment.output))
+                .filter(|assignment| {
+                    current.assignments.get(&assignment.output) != Some(*assignment)
+                })
+                .map(|assignment| assignment.output.clone())
+                .chain(again.iter().cloned())
+                .collect(),
+            (_, ManagerCommand::Recover { .. }) => process_outputs
+                .clone()
+                .unwrap_or_else(|| current.assignments.keys().cloned().collect()),
+            _ => BTreeSet::new(),
+        };
         // An `apply` with a `manager` section plans with the setting it
         // brings (review K0-1 of decision `protocol/v2-without-groups`): a
         // change of `shared_processes` or `pointer` is part of the same
@@ -2814,6 +3118,8 @@ impl Server {
             if let Some(subset) = startup_subset {
                 enabled.clone_from(subset);
             }
+            assignments.retain(|name, _| !removed.contains(name));
+            enabled.retain(|name| !removed.contains(name));
             let launchable = (restore || !blocked_sound_outputs.is_empty()).then(|| {
                 enabled
                     .iter()
@@ -2826,7 +3132,7 @@ impl Server {
             if restore && plan_outputs.is_empty() {
                 return Ok(false);
             }
-            let planned = self.planned_with(&assignments, plan_outputs, next_settings);
+            let planned = self.planned_with(&assignments, plan_outputs, next_settings, &answered);
             (planned, enabled, launchable)
         };
         let recovers_handoff = |name: &str| {
@@ -2835,9 +3141,10 @@ impl Server {
         };
         let grouped = self.shared_desired.is_some()
             || !self.groups.is_empty()
-            || !self.launches.is_empty()
+            || !self.launches().is_empty()
             || !planned.groups.is_empty()
             || setting_changes
+            || from_settings
             || self.candidates.keys().any(|name| recovers_handoff(name));
         match &incoming {
             Some(RuntimeConfig::Independent(config)) => {
@@ -2851,9 +3158,9 @@ impl Server {
                     current.group_of(name).is_some()
                         || planned.group_of(name).is_some()
                         || self.output_held_by_group(name)
-                        || self.launches.contains(&Launch::Output(name.clone()))
+                        || self.launch_owed_for(name)
                 });
-                if !concerned && !setting_changes {
+                if !concerned && !setting_changes && !from_settings {
                     return Ok(false);
                 }
             }
@@ -2920,7 +3227,9 @@ impl Server {
                     .cloned()
                     .collect();
                 ensure!(
-                    !touched.is_empty() || self.pending_wallpapers.is_some(),
+                    !touched.is_empty()
+                        || self.pending_wallpapers.is_some()
+                        || command.sets_manager(),
                     control::Refusal::new(
                         ErrorCode::UnknownOutput,
                         "no selected output assignments"
@@ -2972,23 +3281,6 @@ impl Server {
                 return conn.finish(self).map(|()| true);
             }
         }
-        // A wallpaper chosen again restarts its process, as `recover` does: the
-        // peers it shows on come along.
-        let chosen = self.chosen_again(command)?;
-        let mut again = chosen.clone();
-        for name in &chosen {
-            if let Some(group) = planned.group_of(name) {
-                again.extend(
-                    group
-                        .members
-                        .iter()
-                        .filter(|member| {
-                            enabled.contains(*member) && self.output_requires_recovery(member)
-                        })
-                        .cloned(),
-                );
-            }
-        }
         touched.extend(again.iter().cloned());
         // Changes to the desired topology brought by settings can pass the
         // recovery check (review K0-1). Same-id relaunches join the command
@@ -3003,6 +3295,13 @@ impl Server {
             BTreeSet::new()
         };
         touched.extend(settings_outputs.iter().cloned());
+        if activation == Some(Activation::Start) && selected.is_none() {
+            // The others start; one that needs `recover` says so in the status.
+            let blocked = |name: &String| self.output_requires_recovery(name);
+            if !touched.iter().all(blocked) {
+                touched.retain(|name| !blocked(name));
+            }
+        }
         if let Some(activation) = activation {
             self.check_transition(activation, &planned, &touched, &again, &settings_outputs)?;
         }
@@ -3032,7 +3331,7 @@ impl Server {
             // waiting for its absent output keeps its pending transaction,
             // which `recovered` refuses, and an active one stays running.
             for name in &touched {
-                self.answer_recovery(name)?;
+                self.recover_output(name)?;
             }
         }
         if startup_subset.is_some() {
@@ -3045,20 +3344,57 @@ impl Server {
             touched,
             again,
             start: true,
+            asked: match activation {
+                Some(Activation::Start) => Asked::Start,
+                Some(Activation::Recover) => Asked::Recover,
+                _ if command.chooses() => Asked::Choice,
+                _ => Asked::Edit,
+            },
+            chosen: command.chosen().cloned().unwrap_or_default(),
         };
         if activation == Some(Activation::Recover) {
             // Recovery changed the output state after planning.
             let revisions = self.commit_desired(&planned, enabled, &intent)?;
             conn.finish_with_property_revisions(self, revisions)?;
         } else {
-            let work = self.prepare_desired_with_settings(
+            let confirmed = self.take_confirmed(&removed);
+            let prepared = self.prepare_desired_with_settings(
                 CommitTopology::Planned(&planned),
                 enabled,
                 &intent,
                 settings,
                 launchable.as_ref(),
                 blocked_sound_outputs,
-            )?;
+            );
+            let work = match prepared {
+                Ok(work) => work,
+                Err(error) => {
+                    if !self.uncertain {
+                        self.restore_confirmed(confirmed);
+                    }
+                    return Err(error);
+                }
+            };
+            let revision = self.revision;
+            let work = move |server: &mut Server| {
+                if removed.is_empty() {
+                    return work(server);
+                }
+                let mut failures = server.retire_removed(&removed);
+                let revisions = work(server);
+                failures.merge(server.reconcile_removal(
+                    &current,
+                    &Intent {
+                        touched: removed.clone(),
+                        again: BTreeSet::new(),
+                        start: false,
+                        asked: Asked::Edit,
+                        chosen: BTreeSet::new(),
+                    },
+                ));
+                server.track_shared_removal(revision, &removed, failures);
+                revisions
+            };
             if activation == Some(Activation::Apply) {
                 conn.finish_before_worker_io(self, work)?;
             } else {
@@ -3114,6 +3450,13 @@ impl Server {
                 .map_err(|error| refusal(ErrorCode::NotSupported, format!("{error:#}")))?;
         }
         let current = self.desired_edit();
+        if activation == Activation::Apply
+            && settings_outputs.is_empty()
+            && !self.changes_wallpaper_sound()
+        {
+            let applied = touched.iter().filter_map(|name| next.assignments.get(name));
+            self.check_apply_starts_something(applied, again)?;
+        }
         for group in &groups {
             // `recover` of a group that is still retiring after a failure is
             // accepted: `reconcile` owes its launch (`Launch::Group`), which
@@ -3128,13 +3471,11 @@ impl Server {
             // `groups/new-intent-clears-recovery`). The same intent again
             // still needs `recover`. A settings change is accepted and
             // reports a blocked launch at its own revision.
-            for member in &group.members {
+            // One the command does not name does not refuse it: the plan goes
+            // around it (decision `shared/plan-around-blocked-outputs`).
+            for member in group.members.iter().filter(|name| touched.contains(*name)) {
                 ensure!(
-                    activation == Activation::Recover
-                        || current.renews(next, member)
-                        || again.contains(member)
-                        || settings_outputs.contains(member)
-                        || !self.output_requires_recovery(member),
+                    activation != Activation::Start || !self.output_requires_recovery(member),
                     control::Refusal::new(
                         ErrorCode::RecoveryRequired,
                         format!("group member {member} requires recovery: run recover")
@@ -3213,7 +3554,9 @@ impl Server {
         let replanned;
         let next = match topology {
             CommitTopology::Assignments(assignments) => {
-                replanned = self.planned_with(assignments, plan_outputs, settings);
+                let mut answered = intent.again.clone();
+                answered.extend(self.renewed_outputs(assignments));
+                replanned = self.planned_with(assignments, plan_outputs, settings, &answered);
                 &replanned
             }
             CommitTopology::Planned(planned) => planned,
@@ -3239,16 +3582,24 @@ impl Server {
                 pointer_outputs.extend(topology_outputs.iter().cloned());
             }
         }
-        let mut touched = intent.touched.clone();
+        let named = &intent.touched;
+        let mut touched = named.clone();
         touched.extend(topology_outputs.iter().chain(&pointer_outputs).cloned());
         if intent.start {
             let relaunches = self.relaunch_outputs(&previous, next, plan_outputs, &touched);
             touched.extend(relaunches);
         }
+        // A process can still run for an output that was removed before: this
+        // command is no longer about it.
+        touched.retain(|name| {
+            next.assignments.contains_key(name) || previous.assignments.contains_key(name)
+        });
         let intent = Intent {
             touched,
             again: intent.again.clone(),
             start: intent.start,
+            asked: intent.asked,
+            chosen: intent.chosen.clone(),
         };
         if let Err(error) = self.set_desired(next) {
             (self.shared_desired, self.desired, self.enabled) = before;
@@ -3299,6 +3650,13 @@ impl Server {
             // Each touched output owes the new revision after its older
             // change ends (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&intent.touched);
+            self.follow_command(
+                named,
+                &intent.touched,
+                &before.1,
+                intent.asked,
+                &intent.chosen,
+            );
             // A new intent replaces the one whose failure required
             // recovery, as `recover` does (`check_transition` let it in).
             // A requirement next to a pending transaction (the cleanup that
@@ -3445,13 +3803,9 @@ impl Server {
             }
             for name in &stopped {
                 self.enabled.remove(*name);
+                self.end_pause(name);
             }
             let key = format!("@shared:{id}");
-            if names.iter().all(|name| !self.enabled.contains(name)) {
-                // Stop cancels the bounded restart (decision `groups/user-stop-cancels-recovery`) and an owed launch.
-                self.recovery.cancel_restart(&key);
-                self.launches.remove(&Launch::Group(id.clone()));
-            }
             self.stop_group_candidate_members(&id, touched, nonce, &mut failures);
             if let Some(group) = self.groups.get(&id) {
                 for member in &group.members {
@@ -3506,9 +3860,6 @@ impl Server {
                     .filter(|name| !name.starts_with("@shared:"))
                     .cloned(),
             );
-        }
-        for name in &names {
-            self.launches.remove(&Launch::Output(name.clone()));
         }
         let stopped = self.stop_outputs(&names);
         // Command delivery is not cleanup proof: keep every owner and save the

@@ -22,6 +22,7 @@ export global A11y {
 
 // The rows of the "Appearance" settings card.
 export component AppearanceSection inherits VerticalLayout {
+    in property <bool> editable: true;
     spacing: 14px;
     Row {
         label: @tr("Theme");
@@ -31,6 +32,7 @@ export component AppearanceSection inherits VerticalLayout {
             y: (parent.height - self.height) / 2;
             accessible-label: @tr("Theme");
             options: [@tr("Follow system"), @tr("Light"), @tr("Dark")];
+            enabled: root.editable;
             current <=> A11y.theme-choice;
             changed(i) => { A11y.theme-chosen(i); }
         }
@@ -43,6 +45,7 @@ export component AppearanceSection inherits VerticalLayout {
             y: (parent.height - self.height) / 2;
             accessible-label: @tr("Text size");
             options: ["90 %", "100 %", "110 %", "120 %", "130 %"];
+            enabled: root.editable;
             current <=> A11y.scale-index;
             changed(i) => { A11y.scale-chosen(i); }
         }

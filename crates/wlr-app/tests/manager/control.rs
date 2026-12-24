@@ -48,6 +48,7 @@ impl Harness {
             ),
             accept_stop.clone(),
             server.latency.clock.clone(),
+            None,
         ));
         let (accept, receiver) = queue
             .spawn(listener, accept_stop.clone(), front, server.waker.clone())
@@ -140,7 +141,12 @@ fn serve(fixture: &mut Fixture, queue: ControlQueue, lister: Lister) -> Harness 
         "spare-{}",
         NEXT_SPARE.fetch_add(1, Ordering::Relaxed)
     ));
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     let server = std::mem::replace(&mut fixture.server, placeholder);
     Harness::start(server, fixture.root.join("control.sock"), queue, lister)
 }
@@ -214,7 +220,7 @@ fn handshake_announces_only_implemented_capabilities() {
     let mut fixture = Fixture::new();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let hello = harness.client().hello().unwrap();
-    assert_eq!(hello.contract, wlr_control::protocol::Contract::Protocol(3));
+    assert_eq!(hello.contract, wlr_control::protocol::Contract::PROTOCOL);
     assert!(hello.server.starts_with("wallarium/"));
     for capability in [
         Capability::AssignmentPrecondition,
@@ -253,7 +259,7 @@ fn unknown_protocol_version_is_refused_with_the_supported_range() {
     // or tray) and a newer one are refused alike, nothing runs.
     for (version, message) in [
         (2, "protocol 2 is not supported"),
-        (4, "protocol 4 is not supported"),
+        (5, "protocol 5 is not supported"),
     ] {
         let mut raw = Raw::connect(&harness.socket);
         raw.send(&json!({"hello":{"protocol":version,"client":"other"}}));
@@ -261,7 +267,7 @@ fn unknown_protocol_version_is_refused_with_the_supported_range() {
         assert_eq!(
             serde_json::from_str::<Value>(&line).unwrap(),
             json!({"error":{"code":"unsupported-protocol","message":message,
-                "supported":{"min":3,"max":3}}})
+                "supported":{"min":4,"max":4}}})
         );
         assert!(raw.line().is_none(), "connection closes after the refusal");
     }
@@ -1389,9 +1395,18 @@ fn automute_survives_status_edits_and_store_reopen() {
 
     let directory = fixture.server.directory.clone();
     let spare = fixture.root.join("spare");
-    fixture.server = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
-    fixture.server =
-        Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    fixture.server = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
+    fixture.server = Server::restore(
+        Store::reopen(&directory).unwrap(),
+        &directory,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
     assert!(!fixture.server.desktop.manager().automute);
     assert_eq!(
@@ -1451,8 +1466,7 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
     fixture.install(vec![a]);
     fixture
         .server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
             "earlier output failure",

@@ -30,18 +30,14 @@ impl Waker {
         self.changed.notify_all();
     }
 
-    /// Waits until a wake-up or for `limit`.
-    pub fn wait(&self, limit: Duration) -> Waited {
+    /// Waits for nothing but a wake-up, at most for `limit`; whether it came.
+    pub fn wait(&self, limit: Duration) -> bool {
         let woken = self.woken.lock().expect("a flag cannot be half-written");
         let (mut woken, _) = self
             .changed
             .wait_timeout_while(woken, limit, |woken| !*woken)
             .expect("a flag cannot be half-written");
-        if std::mem::take(&mut *woken) {
-            Waited::Woken
-        } else {
-            Waited::Elapsed
-        }
+        std::mem::take(&mut *woken)
     }
 }
 
@@ -68,6 +64,10 @@ impl SocketWatch {
 
     /// Waits for a wake-up or `limit`.
     pub fn wait(self, limit: Option<Duration>, waker: &Waker) -> Waited {
-        waker.wait(limit.unwrap_or(Duration::MAX))
+        if waker.wait(limit.unwrap_or(Duration::MAX)) {
+            Waited::Woken
+        } else {
+            Waited::Elapsed
+        }
     }
 }

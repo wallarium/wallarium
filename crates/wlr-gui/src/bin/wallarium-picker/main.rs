@@ -30,8 +30,7 @@ use wlr_gui::{
     catalog::library,
     headless::{self, Monitors},
     instance::{self, AcquireError, Instance, Launch},
-    paths,
-    prefs::{self, Prefs},
+    paths, settings_keeper,
 };
 
 slint::include_modules!();
@@ -73,12 +72,9 @@ fn run_command(
     socket: Option<PathBuf>,
     monitors: &Monitors,
 ) -> anyhow::Result<()> {
-    let prefs = prefs::file().map_or_else(Prefs::default, |path| Prefs::load(&path));
-    let library = library::read(
-        &prefs,
-        paths::home().as_deref(),
-        paths::cache_dir().as_deref(),
-    );
+    let prefs = settings_keeper::read_prefs();
+    let home = paths::home();
+    let library = library::read(&prefs, home.as_deref(), paths::cache_dir().as_deref());
     match command {
         Command::List => println!("{}", serde_json::to_string(&headless::list(&library))?),
         Command::Put(dir) => {
@@ -88,7 +84,7 @@ fn run_command(
                 Some(socket) => Client::new(socket, options),
                 None => Client::discover(None, options)?,
             };
-            let put = headless::put(&client, &library, &prefs, dir, monitors)?;
+            let put = headless::put(&client, &library, &prefs, home.as_deref(), dir, monitors)?;
             println!("{}", serde_json::to_string(&put)?);
             if !put.is_done() {
                 std::process::exit(1);

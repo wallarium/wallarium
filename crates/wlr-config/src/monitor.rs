@@ -1,13 +1,12 @@
-//! Which values act on a monitor, and where a choice for it is written.
+//! Which values act on a monitor, and what its section is called.
 
 use std::collections::BTreeMap;
 
 use wlr_control::protocol::{Assignment, Fit, OutputPower, Position};
 
 use crate::{
-    edit::Change,
     names::{MonitorName, OneMonitor, Shown, WallpaperName},
-    settings::{MonitorSection, MonitorSetting, Settings},
+    settings::{MonitorSection, Settings},
     value::{Fps, Property, Rule},
 };
 
@@ -62,7 +61,7 @@ impl Monitor {
         }
     }
 
-    fn own_source(&self, name: &OneMonitor) -> Option<Source> {
+    pub(crate) fn own_source(&self, name: &OneMonitor) -> Option<Source> {
         if *name == self.connector {
             Some(Source::Connector)
         } else {
@@ -81,7 +80,7 @@ impl Monitor {
     }
 
     /// Other monitors of `among` with the same model.
-    fn same_model<'a>(&'a self, among: &'a [Self]) -> impl Iterator<Item = &'a Self> {
+    pub(crate) fn same_model<'a>(&'a self, among: &'a [Self]) -> impl Iterator<Item = &'a Self> {
         among.iter().filter(|other| {
             other.connector != self.connector && self.model.is_some() && other.model == self.model
         })
@@ -205,7 +204,10 @@ impl Settings {
     }
 
     /// Sections acting on `monitor`, the strongest first.
-    fn sections_of(&self, monitor: &Monitor) -> Vec<(Source, &MonitorName, &MonitorSection)> {
+    pub(crate) fn sections_of(
+        &self,
+        monitor: &Monitor,
+    ) -> Vec<(Source, &MonitorName, &MonitorSection)> {
         let mut sections: Vec<_> = self
             .monitors
             .iter()
@@ -233,82 +235,4 @@ fn strongest<T: Clone>(
             value: default,
             source: Source::Default,
         })
-}
-
-/// The edits that make `setting` act on the `chosen` monitors.
-///
-/// `connected` are the monitors plugged in now, `known` every monitor this
-/// machine has seen, the connected ones included. The first rule that fits:
-/// 1. several monitors were chosen and they are exactly the connected ones:
-///    `any`, and their own values go;
-/// 2. the monitor has a value of its own: the same section;
-/// 3. the machine knows only this monitor: `any`;
-/// 4. the monitor's section, an existing one or a new one.
-///
-/// Reading is wider than writing: a section named by a model acts on every
-/// monitor of that model, so the program writes there only if all of them
-/// were chosen, and otherwise into the connector's section.
-pub fn place_choice(
-    settings: &Settings,
-    setting: &MonitorSetting,
-    chosen: &[Monitor],
-    connected: &[Monitor],
-    known: &[Monitor],
-) -> Vec<Change> {
-    let is_chosen = |monitor: &Monitor| {
-        chosen
-            .iter()
-            .any(|chosen| chosen.connector == monitor.connector)
-    };
-    let own_sections = |monitor: &Monitor| {
-        let mut sections = settings.sections_of(monitor);
-        sections.retain(|(source, ..)| *source != Source::Any);
-        sections
-    };
-
-    let mut changes: Vec<Change> = Vec::new();
-    let mut add = |name: &MonitorName, setting: MonitorSetting| {
-        let change = Change::Monitor(name.clone(), setting);
-        if !changes.contains(&change) {
-            changes.push(change);
-        }
-    };
-
-    let is_connected = |monitor: &Monitor| {
-        connected
-            .iter()
-            .any(|connected| connected.connector == monitor.connector)
-    };
-    if chosen.len() > 1 && connected.iter().all(is_chosen) && chosen.iter().all(is_connected) {
-        for monitor in chosen {
-            for (_, name, section) in own_sections(monitor) {
-                if section.has(setting) {
-                    add(name, setting.cleared());
-                }
-            }
-        }
-        add(&MonitorName::Any, setting.clone());
-        return changes;
-    }
-
-    for monitor in chosen {
-        let mut own = own_sections(monitor);
-        own.retain(|(source, ..)| {
-            *source == Source::Connector || monitor.same_model(known).all(is_chosen)
-        });
-        let with_value = own.iter().find(|(_, _, section)| section.has(setting));
-        let alone = known
-            .iter()
-            .all(|known| known.connector == monitor.connector);
-        if let Some((_, name, _)) = with_value {
-            add(name, setting.clone());
-        } else if alone {
-            add(&MonitorName::Any, setting.clone());
-        } else if let Some((_, name, _)) = own.first() {
-            add(name, setting.clone());
-        } else {
-            add(&monitor.section_name(known), setting.clone());
-        }
-    }
-    changes
 }

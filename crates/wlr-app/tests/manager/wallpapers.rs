@@ -376,8 +376,12 @@ fn restart_from_saved_store(fixture: &mut Fixture) {
         crate::config::Store::open(&fixture.root.join("other-state")).unwrap(),
     );
     drop(store);
-    fixture.server =
-        Server::restore(crate::config::Store::reopen(&state).unwrap(), &state, false).unwrap();
+    fixture.server = Server::restore(
+        crate::config::Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
     fixture.server.installation = super::super::install::Installation::fixture(&fixture.root);
 }
@@ -860,7 +864,7 @@ fn stale_expected_audio_is_a_conflict_carrying_the_current_sound() {
     assert_eq!(control::error_code(&error, false), ErrorCode::Conflict);
     assert_eq!(
         control::error_body(&error, false).audio,
-        Some(wire_volume(26))
+        Some(Box::new(wire_volume(26)))
     );
     assert_eq!(fixture.server.revision, before, "nothing changes");
     // The default written out equals the omitted one.
@@ -1027,8 +1031,7 @@ fn wallpaper_sound_change_fails_only_the_output_that_requires_recovery() {
     let server = &mut fixture.server;
     server.enabled.insert("A".to_owned());
     server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             ProblemCode::CleanupUnconfirmed,
             "explicit recovery needed",

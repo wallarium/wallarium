@@ -307,7 +307,11 @@ impl MbbFixture {
                 Some(member.expected.address.ticket),
                 "the running member keeps its ticket"
             );
-            assert!(output.recovery_required.is_none());
+            assert!(
+                server
+                    .launch_stop(&member.expected.address.output)
+                    .is_none()
+            );
         }
         assert!(received_commands(&mut self.running_peer).is_empty());
     }
@@ -466,6 +470,8 @@ fn an_unplugged_unchanged_member_does_not_hold_the_next_generation() {
                 touched: ["B".to_owned()].into(),
                 again: BTreeSet::new(),
                 start: true,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             &mut BTreeMap::new(),
         )
@@ -723,7 +729,7 @@ fn a_candidate_refused_before_activate_keeps_the_running_generation() {
     fixture.assert_running_untouched();
     let server = fixture.server();
     assert!(server.last_error.is_none(), "{:?}", server.last_error);
-    assert!(server.launches.is_empty(), "no relaunch: nothing stopped");
+    assert!(server.launches().is_empty(), "no relaunch: nothing stopped");
     assert!(
         server
             .state
@@ -903,7 +909,6 @@ fn a_shared_failure_before_the_first_frame_names_the_action_on_each_output() {
     let mut group = fixture.group.take().unwrap();
     group.worker.stage = Stage::Preparing;
     let server = &mut fixture.base.server;
-    server.recovery.change_intent(RESTART_KEY).unwrap();
     let reason = "assignment 0 (output \"A\"): unknown config field \"properties\"";
     server.fail_group(&mut group, reason.into(), None).unwrap();
     let status = server.wire_status(&mut super::super::control::WireCache::default());

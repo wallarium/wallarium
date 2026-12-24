@@ -259,7 +259,11 @@ fn a_change_parks_the_previous_process() {
     );
     assert!(recovery.parked_deadline().is_some(), "the window is open");
     assert!(
-        fixture.server.recovery.episode("A").is_none(),
+        fixture
+            .server
+            .attempts
+            .get("A")
+            .is_none_or(|attempts| attempts.failures().0 == 0),
         "parking is no failure"
     );
     assert!(!exited(&recovery.parked.parked[0].root), "still alive");
@@ -500,7 +504,6 @@ fn an_accepted_show_that_fails_rolls_the_change_back() {
     }
     let output = &server.state.outputs["A"];
     assert!(output.pending.is_none(), "the change rolled back");
-    assert!(output.last_failure.is_some());
     assert_eq!(server.active["A"].ticket, shown, "the picture stays");
     assert!(server.recovery.parked.parked.is_empty());
 }
@@ -739,7 +742,13 @@ fn a_parked_process_that_dies_leaves_without_an_episode() {
         recovery.parked.parked.is_empty() && settled(recovery)
     });
     let recovery = &fixture.server.recovery;
-    assert!(recovery.episode("A").is_none());
+    assert!(
+        fixture
+            .server
+            .attempts
+            .get("A")
+            .is_none_or(|attempts| attempts.failures().0 == 0)
+    );
     assert!(!recovery.shutdown_unclean());
     assert!(recovery.generations.is_empty());
 }
@@ -820,16 +829,21 @@ fn stop_and_quiesce_evict_before_extinction() {
 fn a_key_serves_what_the_process_fixed_at_launch() {
     let fixture = fixture();
     let first = scene(&fixture, "A", "first");
+    let wants = fixture.server.launch_wants(&first);
+    let files = wants.files.clone();
     let key = ParkKey {
         assignment: first.clone(),
-        launched: Launched::default(),
+        launched: Launched {
+            files: Some(files.clone()),
+            ..Launched::default()
+        },
     };
-    let wants = fixture.server.launch_wants(&first);
     assert!(key.serves(&first, &wants));
     let mut other_output = first.clone();
     other_output.output = "B".into();
     assert!(!key.serves(&other_output, &wants));
     let louder = Wants {
+        files: files.clone(),
         sound: crate::config::WallpaperAudio {
             volume: 0,
             mute: true,
@@ -839,6 +853,7 @@ fn a_key_serves_what_the_process_fixed_at_launch() {
     };
     assert!(key.serves(&first, &louder), "mute changes live");
     let rerouted = Wants {
+        files: files.clone(),
         sound: crate::config::WallpaperAudio {
             sink: Some("other".into()),
             ..crate::config::WallpaperAudio::default()
@@ -858,10 +873,18 @@ fn a_key_serves_what_the_process_fixed_at_launch() {
         },
     };
     let off = Wants {
+        files: files.clone(),
         sound: Default::default(),
         pointer: false,
     };
     assert!(!taking.serves(&first, &off), "pointer policy changed");
+    fs::write(
+        first.project.join("project.json"),
+        br#"{"type":"scene","file":"scene.json","title":"another"}"#,
+    )
+    .unwrap();
+    let reread = fixture.server.launch_wants(&first);
+    assert!(!key.serves(&first, &reread), "it read other files");
 }
 
 /// Changed settings keep the parked processes that still fit: a smaller
@@ -902,6 +925,9 @@ fn settings_keep_the_parked_processes_that_fit() {
         Some(switched + Duration::from_secs(3600))
     );
     drop(take_journal());
+    // The failed launches of this fixture took the capability.
+    let scopes = fixture.root.clone();
+    fixture.server.recovery.test_capability(&scopes);
     let mut set = |keep| {
         fixture.server.recovery.keep_recent(Recent {
             keep,

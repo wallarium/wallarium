@@ -4,9 +4,8 @@
 //! shows it.
 //!
 //! [`Sender`] paces the edits of one wallpaper's sound into
-//! `set-wallpaper-audio` requests: at most one in flight, drags throttled,
-//! later edits folded into one, `expected_audio` the last value the manager
-//! confirmed. It is generic over the sound value, so it holds the protocol's
+//! changes: at most one in flight, drags throttled, later edits folded into
+//! one. It is generic over the sound value, so it holds the protocol's
 //! value whole (with the fields the window does not show). [`card`] tells
 //! what the section shows. Neither knows Slint; the caller owns the timer.
 
@@ -39,14 +38,14 @@ pub enum Edit {
     Commit,
 }
 
-/// One `set-wallpaper-audio` to send.
+/// One change of sound to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Send<A> {
     /// The new sound.
     pub audio: A,
-    /// `expected_audio`: the sound the manager last confirmed (`None` while
-    /// it reported none).
-    pub expected: Option<A>,
+    /// The sound the manager last confirmed (`None` while it reported none):
+    /// only what differs from it is asked for.
+    pub before: Option<A>,
 }
 
 /// What the caller does after a step of the [`Sender`].
@@ -62,20 +61,14 @@ pub enum Step<A> {
 
 /// The manager's answer to a sent request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome<A> {
+pub enum Outcome {
     /// Accepted (`applied` live or first-frame; `stored` when no monitor of
     /// the wallpaper is on, so the sound plays only once one is).
     Applied {
         /// `applied: stored`.
         stored: bool,
     },
-    /// `conflict`: the sound changed elsewhere; the current one when the
-    /// manager sent it.
-    Conflict {
-        /// The manager's current sound.
-        current: Option<A>,
-    },
-    /// Any other failure (shown by the caller as a command failure).
+    /// A failure (shown by the caller as a command failure).
     Failed,
 }
 
@@ -87,8 +80,6 @@ pub enum Note {
     None,
     /// Saved, plays once the wallpaper is shown again (`applied: stored`).
     Stored,
-    /// The sound changed elsewhere; the section shows the current one.
-    Conflict,
 }
 
 impl Note {
@@ -97,7 +88,6 @@ impl Note {
         match self {
             Self::None => String::new(),
             Self::Stored => tr!("Saved. It plays when the wallpaper is shown again.").to_owned(),
-            Self::Conflict => tr!("Changed elsewhere; showing the current value.").to_owned(),
         }
     }
 }
@@ -105,7 +95,7 @@ impl Note {
 /// Edits of one wallpaper's sound on their way to the manager.
 #[derive(Debug, Clone)]
 pub struct Sender<A> {
-    /// The sound the manager last confirmed: `expected_audio` of the next send.
+    /// The sound the manager last confirmed.
     base: Option<A>,
     /// Sent, no reply yet.
     in_flight: Option<A>,
@@ -190,7 +180,7 @@ impl<A: Clone + PartialEq> Sender<A> {
     }
 
     /// The manager answered the request in flight.
-    pub fn reply(&mut self, outcome: Outcome<A>, now: Instant) -> Step<A> {
+    pub fn reply(&mut self, outcome: Outcome, now: Instant) -> Step<A> {
         let Some(sent) = self.in_flight.take() else {
             return Step::Idle;
         };
@@ -203,13 +193,6 @@ impl<A: Clone + PartialEq> Sender<A> {
                 if self.queued.is_some() {
                     return self.send_queued(now);
                 }
-            }
-            Outcome::Conflict { current } => {
-                if current.is_some() {
-                    self.base = current;
-                }
-                self.queued = None;
-                self.note = Note::Conflict;
             }
             Outcome::Failed => {
                 self.queued = None;
@@ -241,7 +224,7 @@ impl<A: Clone + PartialEq> Sender<A> {
         self.last_sent = Some(now);
         Step::Send(Send {
             audio,
-            expected: self.base.clone(),
+            before: self.base.clone(),
         })
     }
 }
@@ -465,8 +448,8 @@ mod tests {
         start + Duration::from_millis(ms)
     }
 
-    fn send(audio: u8, expected: Option<u8>) -> Step<u8> {
-        Step::Send(Send { audio, expected })
+    fn send(audio: u8, before: Option<u8>) -> Step<u8> {
+        Step::Send(Send { audio, before })
     }
 
     #[test]
@@ -523,50 +506,6 @@ mod tests {
         assert_eq!(s.edit(5, Edit::Preview, t), send(5, Some(0)));
         s.reply(Outcome::Applied { stored: false }, at(t, 10));
         assert_eq!(s.edit(7, Edit::Commit, at(t, 20)), send(7, Some(5)));
-    }
-
-    #[test]
-    fn a_conflict_takes_the_current_value_and_drops_the_waiting_edit() {
-        let audio = |volume| WallpaperAudio {
-            volume: Some(volume),
-            ..WallpaperAudio::default()
-        };
-        for current in [audio(77), WallpaperAudio::default()] {
-            let t = Instant::now();
-            let mut s = Sender::new(Some(audio(26)));
-            assert!(matches!(s.edit(audio(40), Edit::Commit, t), Step::Send(_)));
-            assert_eq!(s.edit(audio(60), Edit::Commit, at(t, 5)), Step::Idle);
-            assert_eq!(
-                s.reply(
-                    Outcome::Conflict {
-                        current: Some(current.clone()),
-                    },
-                    at(t, 10),
-                ),
-                Step::Idle
-            );
-            assert_eq!(s.shown(), Some(&current));
-            assert_eq!(s.base(), Some(&current));
-            assert_eq!(s.note(), Note::Conflict);
-            assert!(!s.busy());
-            assert_eq!(
-                s.edit(audio(50), Edit::Commit, at(t, 20)),
-                Step::Send(Send {
-                    audio: audio(50),
-                    expected: Some(current),
-                })
-            );
-            assert_eq!(s.note(), Note::None);
-        }
-    }
-
-    #[test]
-    fn a_conflict_without_the_current_value_keeps_the_base() {
-        let t = Instant::now();
-        let mut s = Sender::new(Some(26));
-        s.edit(40, Edit::Commit, t);
-        s.reply(Outcome::Conflict { current: None }, t);
-        assert_eq!(s.shown(), Some(&26));
     }
 
     #[test]
@@ -632,10 +571,6 @@ mod tests {
         s.edit(50, Edit::Commit, at(t, 1));
         assert_eq!(s.note(), Note::None);
         assert_eq!(Note::None.text(), "");
-        assert_eq!(
-            Note::Conflict.text(),
-            "Changed elsewhere; showing the current value."
-        );
     }
 
     fn inspect(audio_reactive: Support) -> Inspect {
@@ -847,10 +782,6 @@ mod tests {
                 "Saved. It plays when the wallpaper is shown again.",
                 "Сохранено: зазвучит, когда обои снова покажутся.",
             ),
-            (
-                "Changed elsewhere; showing the current value.",
-                "Изменено в другом месте — показано текущее значение.",
-            ),
         ] {
             assert_eq!(translate_in(Language::Russian, english), russian);
         }
@@ -893,6 +824,7 @@ mod tests {
                 output("DP-2", None),
             ],
             wallpapers: vec![WallpaperStatus {
+                name: None,
                 key: "/nowhere/doom".into(),
                 audio: WallpaperAudio {
                     volume: Some(26),

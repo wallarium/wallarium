@@ -155,12 +155,24 @@ pub enum ErrorKey {
     /// A Web wallpaper without the browser package: the manager says only that the
     /// wallpaper failed, its `installation` status says why.
     BrowserPackageMissing,
+    /// `gpu-lost`.
+    GpuLost,
+    /// `gpu-out-of-memory`.
+    GpuOutOfMemory,
+    /// [`ErrorCode::ChangeRefused`].
+    ChangeRefused,
+    /// [`ErrorCode::ConfigInvalid`].
+    ConfigInvalid,
+    /// [`ErrorCode::ConfigReadOnly`].
+    ConfigReadOnly,
+    /// The service did not find the wallpaper the settings name.
+    WallpaperNotFound,
 }
 
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 65] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -220,6 +232,12 @@ impl ErrorKey {
         Self::ResourceExhausted,
         Self::DesktopUnsupported,
         Self::BrowserPackageMissing,
+        Self::GpuLost,
+        Self::GpuOutOfMemory,
+        Self::ChangeRefused,
+        Self::ConfigInvalid,
+        Self::ConfigReadOnly,
+        Self::WallpaperNotFound,
     ];
 
     /// The index the UI table is keyed by.
@@ -252,6 +270,9 @@ pub fn code_key(code: ErrorCode) -> ErrorKey {
         ErrorCode::PendingTransaction => ErrorKey::PendingTransaction,
         ErrorCode::RecoveryRequired => ErrorKey::RecoveryRequired,
         ErrorCode::PreflightFailed => ErrorKey::PreflightFailed,
+        ErrorCode::ChangeRefused => ErrorKey::ChangeRefused,
+        ErrorCode::ConfigInvalid => ErrorKey::ConfigInvalid,
+        ErrorCode::ConfigReadOnly => ErrorKey::ConfigReadOnly,
         ErrorCode::PropertyRejected => ErrorKey::PropertyRejected,
         ErrorCode::NotAccepted => ErrorKey::NotAccepted,
         ErrorCode::DeadlineExceeded => ErrorKey::DeadlineExceeded,
@@ -281,6 +302,13 @@ pub fn failure_key(failure: &Failure) -> ErrorKey {
     if let Some(rejection) = failure.rejection {
         return rejection_key(rejection);
     }
+    if let [refused] = &failure.refused[..] {
+        match refused.code.as_str() {
+            "unknown-property" => return ErrorKey::UnknownProperty,
+            "wrong-property-value" => return ErrorKey::TypeMismatch,
+            _ => {}
+        }
+    }
     if let Some(code) = failure.code {
         return code_key(code);
     }
@@ -300,7 +328,6 @@ pub fn assign_key(error: &AssignError) -> ErrorKey {
     match error {
         AssignError::NoOutputs => ErrorKey::NoOutputs,
         AssignError::NoAssignment(_) => ErrorKey::NoAssignment,
-        AssignError::BadOutput(_) => ErrorKey::Other,
     }
 }
 
@@ -355,6 +382,9 @@ mod tests {
             ErrorCode::PendingTransaction,
             ErrorCode::RecoveryRequired,
             ErrorCode::PreflightFailed,
+            ErrorCode::ChangeRefused,
+            ErrorCode::ConfigInvalid,
+            ErrorCode::ConfigReadOnly,
             ErrorCode::PropertyRejected,
             ErrorCode::NotAccepted,
             ErrorCode::DeadlineExceeded,
@@ -404,7 +434,7 @@ mod tests {
                     .next()?
                     .parse()
                     .ok()?;
-                let text = line.split("@tr(\"").nth(1)?.split("\")").next()?;
+                let text = line.split("@tr(\"").nth(1)?.split('"').next()?;
                 Some((index, text.to_owned()))
             })
             .collect()
@@ -454,7 +484,7 @@ mod tests {
         let what = ui_indices("what");
         let todo = ui_indices("todo");
         assert_eq!(
-            ErrorKey::BrowserPackageMissing.index() + 1,
+            ErrorKey::WallpaperNotFound.index() + 1,
             ErrorKey::ALL.len() as i32,
             "ALL ends with the last variant"
         );
@@ -537,8 +567,7 @@ mod tests {
             code,
             rejection,
             message: "raw".into(),
-            current: None,
-            audio: None,
+            refused: Vec::new(),
         };
         assert_eq!(
             failure_key(&failure(
@@ -574,8 +603,7 @@ mod tests {
             code: Some(ErrorCode::RecoveryRequired),
             rejection: None,
             message: "SceneScript scenes require an explicit --script-worker".into(),
-            current: None,
-            audio: None,
+            refused: Vec::new(),
         };
         assert_eq!(failure_key(&failure), ErrorKey::RecoveryRequired);
     }

@@ -24,6 +24,8 @@ wlr-config = { path = "crates/wlr-config" }
 wlr-shader-worker = { path = "crates/wlr-shader-worker" }
 wlr-host-env = { path = "crates/wlr-host-env" }
 wlr-process = { path = "crates/wlr-process" }
+# On an update, check in wgpu-core's `handle_hal_error` that the device-lost callback still gets the bare
+# `DeviceError` text: wlr-render tells a lost GPU from exhausted video memory by it, and no test sees a change.
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
 # Query DRM modifier and DMA-BUF import capabilities through wgpu-hal's Vulkan instance.
 ash = "=0.38.0"

@@ -12,6 +12,8 @@ pub fn key(code: &ProblemCode) -> ErrorKey {
     match code {
         ProblemCode::ProcessExited => ErrorKey::ProcessExited,
         ProblemCode::ResourceExhausted => ErrorKey::ResourceExhausted,
+        ProblemCode::GpuLost => ErrorKey::GpuLost,
+        ProblemCode::GpuOutOfMemory => ErrorKey::GpuOutOfMemory,
         ProblemCode::LaunchFailed => ErrorKey::LaunchFailed,
         ProblemCode::ActivationFailed => ErrorKey::ActivationFailed,
         ProblemCode::ActivationTimeout => ErrorKey::ActivationTimeout,
@@ -55,6 +57,10 @@ pub fn what(key: ErrorKey) -> &'static str {
         ErrorKey::ResourceExhausted => {
             tr!("The wallpaper was stopped because its browser reached its memory limit.")
         }
+        ErrorKey::GpuLost => tr!(
+            "The graphics card was reset twice while this wallpaper was running. It is stopped so that it does not disturb the desktop. The cause may be another wallpaper, a game or the driver."
+        ),
+        ErrorKey::GpuOutOfMemory => tr!("There was not enough video memory."),
         ErrorKey::LaunchFailed => tr!("The engine could not start the wallpaper process."),
         ErrorKey::ActivationFailed => {
             tr!("The new wallpaper failed before showing its first frame.")
@@ -146,7 +152,7 @@ mod tests {
 
     #[test]
     fn every_known_code_has_its_own_text() {
-        assert_eq!(ProblemCode::KNOWN.len(), 17);
+        assert_eq!(ProblemCode::KNOWN.len(), 19);
         assert_eq!(
             key(&ProblemCode::ResourceExhausted),
             ErrorKey::ResourceExhausted

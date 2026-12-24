@@ -578,7 +578,7 @@ impl Launching {
         assert_eq!(worker.stage, Stage::Active);
         assert!(!worker.audio_hosted && worker.audio_detached.is_some());
         let output = &server.state.outputs["A"];
-        assert!(output.pending.is_none() && output.recovery_required.is_none());
+        assert!(output.pending.is_none() && server.launch_stop("A").is_none());
         assert_eq!(
             server.output_sound_status("A").expect("sound status").state,
             wlr_control::protocol::AudioState::Disabled
@@ -1251,7 +1251,8 @@ impl SoundHandoverFixture {
         old.ticket.request = 101;
         old.visual = crate::manager_runtime::VisualRecord::reported(binding(), true);
         let server = &mut fixture.server;
-        for (assignment, worker) in [(&owner, leaving), (&successor, old)] {
+        for (assignment, mut worker) in [(&owner, leaving), (&successor, old)] {
+            worker.launched.sound = server.wallpaper_audio_for(assignment);
             server
                 .recovery
                 .test_hold_unfenced_generation(&assignment.output, worker.ticket);
@@ -1431,7 +1432,6 @@ fn changing_the_owners_assignment_hands_over_sound_before_preparing_its_replacem
         seam::hand_in_output_candidate(b);
         let server = &mut handover.fixture.server;
         server.desired.insert("A".into(), next.clone());
-        server.launches.insert(Launch::Output("A".into()));
         server.launch_owed(false).unwrap();
         assert!(!server.audio.contains_key("A"), "{change}");
         assert_eq!(server.audio["B"].actor_epoch, 100, "{change}");
@@ -1472,9 +1472,8 @@ fn replacement_waits_for_the_departing_actor_to_join_when_nobody_can_take_it() {
     let old_pid = server.active["A"].owned.id();
     let launch = Launch::Output("A".into());
     server.desired.insert("A".into(), next.clone());
-    server.launches.insert(launch.clone());
     server.launch_owed(false).unwrap();
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert!(!server.candidates.contains_key("A"));
     assert_eq!(server.audio["A"].phase, Phase::Stopping);
     assert_eq!(ledger_audio(server, 100), "Submitted(100)");
@@ -1499,7 +1498,7 @@ fn replacement_waits_for_the_departing_actor_to_join_when_nobody_can_take_it() {
         );
         thread::yield_now();
     }
-    assert!(!server.launches.contains(&launch));
+    assert!(!server.launches().contains(&launch));
     assert!(!server.audio.contains_key("A"));
     assert_eq!(ledger_audio(server, 100), "Retired(100)");
     assert_eq!(server.active["A"].owned.id(), old_pid);
@@ -2003,6 +2002,7 @@ fn a_failed_handover_tries_the_next_output_and_stops_after_the_last_refusal() {
     third.output = "C".into();
     let (mut old_c, mut old_c_peer) = handover.fixture.cpu_worker("C");
     old_c.ticket.request = 102;
+    old_c.launched.sound = handover.fixture.server.wallpaper_audio_for(&third);
     let (candidate_b, mut candidate_b_peer) = handover.fixture.cpu_worker("B");
     let (candidate_c, mut candidate_c_peer) = handover.fixture.cpu_worker("C");
     seam::hand_in_output_candidate(candidate_c);

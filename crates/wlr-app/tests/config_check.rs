@@ -126,6 +126,14 @@ fn what_is_not_a_settings_file_is_refused_at_once() {
     let large = dir.path().join("large.toml");
     std::fs::write(&large, vec![b'#'; (1 << 20) + 1]).expect("write");
     refused(&large, "larger than 1 MiB");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let open = dir.path().join("open.toml");
+        std::fs::write(&open, "").expect("write");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        refused(&open, "every user of this computer may change the file");
+    }
     #[cfg(target_os = "linux")]
     {
         let fifo = dir.path().join("fifo");

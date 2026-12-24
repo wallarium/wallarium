@@ -68,6 +68,9 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
 - **The monitor shows "waiting for monitor".** The assignment is for a monitor name that is not
   connected. Monitor names come from the compositor (`niri msg outputs`, `hyprctl monitors`,
   `swaymsg -t get_outputs`).
+- **The wallpaper crashed.** The service starts it again by itself: wait while the monitor says
+  "Restarting…". After five crashes in a row, or ten within an hour, it stops trying and the monitor
+  says why. Then choose another wallpaper or press **Recover**. A new login also tries once more.
 - **A wallpaper is paused although you are looking at it.** Check the reason in the picker ("Paused:
   idle", "Paused: fullscreen"). A window that fills the monitor counts as fullscreen on niri. Change
   the rule on the Monitors page or in Settings, Performance.
@@ -138,8 +141,8 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
 - **No sound.** Wallpaper sound is off by default: raise the volume in the picker's Sound section.
   While another application plays, wallpaper sound is muted automatically.
 - **"Sound kept failing, so the wallpaper plays without sound".** The PulseAudio or PipeWire server
-  was not reachable several times. Check `pactl info`, then press **Recover** or apply the wallpaper
-  again.
+  was not reachable several times. Check `pactl info`, then change the volume of the wallpaper or
+  apply it again: the sound comes back.
 - **A recording icon appears.** Audio-reactive wallpapers listen to the computer's output (never the
   microphone). Turn off **React to sound** for that wallpaper if you do not want it.
 
@@ -163,6 +166,17 @@ session: `systemctl --user stop wallarium.service`, then `wallarium-session star
 
 Hyprland fades new backgrounds in. Add the layer rule from
 [Start with your session](install.md#start-with-your-session).
+
+## The desktop freezes or the graphics card is reset
+
+A wallpaper is somebody else's program for your graphics card. Wallarium limits how much a scene may
+compute for each pixel, but not how long the card works on it: a wallpaper that is made to be heavy can
+occupy the card, and the driver may then reset it. The desktop can freeze or end with it. **Install
+wallpapers you trust**, above all if a scene has few subscribers or no ratings.
+
+If the card is reset twice while a wallpaper is running, Wallarium stops that wallpaper and says so. The
+cause may still be something else: a reset takes the card away from every program, so another wallpaper,
+a game or the driver can be behind it. **Start** runs the wallpaper again.
 
 ## The wrong GPU is used
 

@@ -170,12 +170,14 @@ export global Labels {
     // Status chip of a monitor. An unplugged monitor whose assignment waits
     // for it is "waiting for the monitor", not a failure; an automatic pause
     // names its reason (power-reason codes as in MonitorData).
-    public pure function monitor-state(m-stage: int, paused-manual: bool, paused-auto: bool, connected: bool, has-wallpaper: bool, power-reason: int) -> string {
+    public pure function monitor-state(m-stage: int, paused-manual: bool, paused-auto: bool, connected: bool, has-wallpaper: bool, power-reason: int, failed: bool) -> string {
         if !connected { return @tr("Not connected"); }
         if m-stage == 6 && paused-manual { return @tr("Paused"); }
         if m-stage == 6 && paused-auto && power-reason > 1 { return @tr("Paused: {}", Labels.power-reason(power-reason)); }
         if m-stage == 6 && paused-auto { return @tr("Auto-pause"); }
         if m-stage == 0 && !has-wallpaper { return @tr("No wallpaper"); }
+        // The service stopped it, nobody asked for that.
+        if m-stage == 0 && failed { return Labels.stage(8); }
         return Labels.stage(m-stage);
     }
 }

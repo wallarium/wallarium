@@ -37,6 +37,7 @@ fn queue_request(
         crate::scene_admission::Launcher::absent(),
         stop.clone(),
         clock.clone(),
+        None,
     ));
     let (sender, receiver) = mpsc::sync_channel(1);
     let queue = ControlSender {

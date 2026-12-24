@@ -38,6 +38,9 @@ pub struct Status {
     /// `manager` section (only non-default keys): power policies,
     /// `shared_processes`, `pointer` and automute.
     pub settings: ManagerSettings,
+    /// The settings file. `None`: the service keeps no settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ConfigStatus>,
     /// Which wallpaper kinds this installation can run, from `install.json`
     /// (decision `packaging/untrusted-path-type-unavailable`).
     pub installation: InstallationStatus,
@@ -47,11 +50,83 @@ pub struct Status {
     pub diagnostics: Option<Value>,
 }
 
+/// The person's settings file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigStatus {
+    /// Where it is.
+    pub path: PathBuf,
+    /// Whether it says what the service holds.
+    pub state: ConfigState,
+    /// Its mistakes; then an earlier text acts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<ConfigProblem>,
+}
+
+/// How the settings file and the service agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum ConfigState {
+    /// Every accepted change is in the file.
+    Saved {},
+    /// A choice is written once it is on screen.
+    Waiting {},
+    /// A change could not be written and is lost at the end of the session.
+    Failed {
+        /// Why (English, free text).
+        reason: String,
+    },
+}
+
+/// A mistake in the settings file. The value is never a part of it: it may be
+/// private.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigProblem {
+    /// Line, from 1.
+    pub line: usize,
+    /// Character of the line, from 1.
+    pub column: usize,
+    /// Full name of the key, unless the line could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Stable name of the kind (`wrong-value`, `unknown-key`).
+    pub code: String,
+}
+
+/// Why a wallpaper of the settings file cannot be shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbsentWallpaper {
+    /// Kind of the reason.
+    pub code: AbsentCode,
+    /// The wallpaper a preset changes, if that one is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// More about it (English, free text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Kind of an [`AbsentWallpaper`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AbsentCode {
+    /// It is not on this machine.
+    NotFound,
+    /// It is a preset, and the wallpaper it changes is not here.
+    BaseNotFound,
+    /// The engine does not run such wallpapers.
+    Unsupported,
+    /// It is damaged.
+    Broken,
+}
+
 /// Audio settings and playback state shared by all assignments of a wallpaper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperStatus {
     /// Absolute path to the canonical base project directory.
     pub key: PathBuf,
+    /// Its name in the settings file, for `change`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Saved audio in canonical form; `{}` represents the defaults.
     pub audio: WallpaperAudio,
     /// Hosted playback state. Absent while the manager hosts no sound for the wallpaper.
@@ -160,6 +235,15 @@ pub struct OutputStatus {
     pub paused: PauseState,
     /// Last confirmed (successfully activated) assignment.
     pub confirmed: Option<Assignment>,
+    /// The wallpaper as the settings file names it (a Workshop number, a
+    /// folder, a path), also when it is not on this machine and `desired` is
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper: Option<String>,
+    /// Why `wallpaper` cannot be shown on this machine. The output keeps what it
+    /// showed before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent: Option<AbsentWallpaper>,
     /// Desired assignment.
     pub desired: Option<Assignment>,
     /// Last failure of the output or of the Shared process it runs in, or
@@ -237,6 +321,21 @@ pub struct OutputStatus {
     /// parked first. Absent while there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked: Vec<ParkedWallpaper>,
+}
+
+impl OutputStatus {
+    /// The manager starts nothing on this output any more until the user asks.
+    pub fn launches_stopped(&self) -> bool {
+        self.process
+            .as_ref()
+            .and_then(|process| process.restart.as_ref())
+            .is_some_and(|restart| {
+                matches!(
+                    restart.state,
+                    RestartState::Blocked | RestartState::Exhausted
+                )
+            })
+    }
 }
 
 /// A wallpaper whose display process is kept after a change of its output.
@@ -583,6 +682,9 @@ pub enum SeparateReason {
     /// the content (decision `shared/post-prepare-refusals-not-static`); it
     /// stays separate until the content or the engine changes.
     RefusedAfterPrepare,
+    /// A Shared process did not show the wallpaper here; it stays separate
+    /// until a wallpaper is chosen again for this output.
+    SharedProcessFailed,
     /// This installation cannot run Shared processes (no delegated scope).
     NoDelegation,
 }
@@ -594,6 +696,7 @@ closed_code_enum!(SeparateReason {
     Pointer => "pointer",
     UnsupportedKind => "unsupported-kind",
     RefusedAfterPrepare => "refused-after-prepare",
+    SharedProcessFailed => "shared-process-failed",
     NoDelegation => "no-delegation",
 });
 
@@ -678,8 +781,10 @@ pub enum RestartState {
     Restarted,
     /// The limit is reached; automatic restart stopped until `recover`.
     Exhausted,
-    /// The failure cannot be fixed by a restart (the new process failed
-    /// before its first frame); `recover` or a new `apply` is needed.
+    /// The manager starts nothing more by itself: the new process failed
+    /// before its first frame, could not be started, or did not prove its end.
+    /// The stage tells which command helps: `recover` or a new `apply` for
+    /// `recovery-required`, also `start` for `stopped`.
     Blocked,
 }
 
