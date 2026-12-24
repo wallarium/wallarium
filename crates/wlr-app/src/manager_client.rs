@@ -379,7 +379,11 @@ fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
         report["audio"] = serde_json::to_value(audio)?;
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
-    bail!("manager request refused ({})", error.code)
+    bail!(
+        "manager request refused ({}): {}",
+        error.code,
+        error.message
+    )
 }
 
 /// The control protocol form of a CLI request already validated by `manager_runtime::cli`;

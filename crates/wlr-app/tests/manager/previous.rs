@@ -335,3 +335,33 @@ fn an_owed_launch_waits_for_the_previous_manager() {
     next.launch_owed(false).unwrap();
     assert!(next.rejections.owes("A") && next.owns_nothing());
 }
+
+/// An old process ends like the manager's own: by itself, or by force after as
+/// long. Its age proves whose it is.
+#[test]
+fn a_hung_process_of_the_previous_manager_is_killed_after_its_time() {
+    let fixture = Fixture::new();
+    let directory = &fixture.server.directory;
+    let mut display = Display::of(directory);
+    let start = Instant::now();
+    let mut previous = Previous::new(directory, None);
+    assert_eq!(previous.check(start), Known::Waits);
+    let force = start + LEAVE;
+    let runs = |display: &Display| process(display.pid).unwrap().is_some();
+
+    // This test runs longer than the process: nothing proves that it is an old one.
+    assert!(!previous.running[0].left_behind && previous.deadline().is_none());
+    previous.check(force);
+    assert!(runs(&display) && !previous.running[0].killed);
+
+    previous.running[0].left_behind = true;
+    assert_eq!(previous.deadline(), Some(force), "its time is limited");
+    assert!(previous.message().contains(&display.pid.to_string()));
+    previous.check(force - Duration::from_millis(1));
+    assert!(runs(&display) && !previous.running[0].killed);
+    previous.check(force);
+    assert!(previous.running[0].killed && previous.deadline().is_none());
+    until("the kill ends it", || !runs(&display));
+    assert_eq!(previous.check(force), Known::Gone { proven: true });
+    display.lifeline = None;
+}

@@ -411,40 +411,54 @@ fn a_start_after_a_killed_manager_needs_no_help() {
 }
 
 /// A display process of the killed manager still holds the screen. The
-/// service runs and says what it waits for; the wait ends with the process.
+/// service runs, says what it waits for and answers a command with it. The
+/// process leaves by itself, or it hangs and is killed; the wait ends with it.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_start_beside_a_living_display_process_waits_for_its_end() {
-    let mut fixture = Fixture::new();
-    unclean_store(&fixture);
-    let (input, lifeline) = std::io::pipe().unwrap();
-    let mut display = Command::new("sh")
-        .args(["-c", "read -r line", "manager", "worker", "--connect"])
-        .arg(fixture.state().join("w-0011.sock"))
-        .stdin(Stdio::from(input))
-        .spawn()
-        .unwrap();
-    fixture.serve();
-    let status = fixture.status();
-    assert_eq!(status["previous_owner_unconfirmed"], true);
-    let recovery = &status["outputs"][0]["recovery"];
-    assert_eq!(recovery["code"], "previous-manager-unconfirmed");
-    assert!(
-        recovery["message"]
-            .as_str()
-            .unwrap()
-            .contains(&display.id().to_string()),
-        "{recovery}"
-    );
-    drop(lifeline);
-    display.wait().unwrap();
-    let deadline = Instant::now() + CHILD_DEADLINE;
-    while fixture.status()["previous_owner_unconfirmed"] != false {
-        assert!(Instant::now() < deadline, "the wait did not end");
-        std::thread::sleep(Duration::from_millis(10));
+fn a_start_beside_a_living_display_process_lasts_until_its_end() {
+    use std::os::unix::process::ExitStatusExt as _;
+    for hangs in [false, true] {
+        let mut fixture = Fixture::new();
+        unclean_store(&fixture);
+        let (input, lifeline) = std::io::pipe().unwrap();
+        let mut display = Command::new("sh")
+            .args(["-c", "read -r line", "manager", "worker", "--connect"])
+            .arg(fixture.state().join("w-0011.sock"))
+            .stdin(Stdio::from(input))
+            .spawn()
+            .unwrap();
+        // Older than the service by the clock of the kernel, 10 ms a tick.
+        std::thread::sleep(Duration::from_millis(50));
+        fixture.serve();
+        let status = fixture.status();
+        assert_eq!(status["previous_owner_unconfirmed"], true);
+        let recovery = &status["outputs"][0]["recovery"];
+        assert_eq!(recovery["code"], "previous-manager-unconfirmed");
+        let reason = recovery["message"].as_str().unwrap();
+        assert!(reason.contains(&display.id().to_string()), "{reason}");
+        let refused = fixture.command("start", &[]);
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(reason),
+            "{refused:?}"
+        );
+        let mut lifeline = Some(lifeline);
+        if !hangs {
+            lifeline = None;
+        }
+        let end = display.wait().unwrap();
+        drop(lifeline);
+        assert_eq!(end.signal(), hangs.then_some(9), "{end}");
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        while fixture.status()["previous_owner_unconfirmed"] != false {
+            assert!(Instant::now() < deadline, "the wait did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            fixture.status()["outputs"][0]["recovery"]["code"] != "previous-manager-unconfirmed"
+        );
+        fixture.stop_controller();
     }
-    assert!(fixture.status()["outputs"][0]["recovery"]["code"] != "previous-manager-unconfirmed");
-    fixture.stop_controller();
 }
 
 /// No file of the state directory keeps the service from starting, whatever

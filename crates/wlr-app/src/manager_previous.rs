@@ -1,5 +1,6 @@
-//! Processes an earlier manager left behind: found among the running ones,
-//! waited for, never signalled (decision `manager/start-waits-only-for-living`).
+//! Processes an earlier manager left behind: found among the running ones and
+//! ended like the manager's own, by time and then by force (decision
+//! `manager/start-waits-only-for-living`).
 //!
 //! What an earlier manager wrote says nothing about whether its processes
 //! still run, so nothing saved is asked. Two facts of the kernel are: who else
@@ -13,6 +14,9 @@ use std::os::{
 };
 use wlr_control::protocol::Problem;
 
+/// They lost their manager and leave by themselves; as long as a stop gives the
+/// manager's own.
+const LEAVE: Duration = super::SHUTDOWN_GRACE;
 /// How long after a failed search the next one follows.
 const SEARCH_AGAIN: Duration = Duration::from_millis(200);
 /// How long an area nobody can read holds the start while no display process
@@ -33,12 +37,18 @@ pub(super) struct Previous {
     unseen: Option<Unseen>,
     /// The area was given up as unreadable.
     unread: bool,
+    /// Whoever is found from then on is killed. Set by the first search.
+    force_at: Option<Instant>,
     problem: Problem,
 }
 
 struct Running {
     process: PinnedProcess,
     name: String,
+    /// It ran before this manager, in the area of its unit or for its Store:
+    /// it belongs to the manager before. Anything else is only waited for.
+    left_behind: bool,
+    killed: bool,
 }
 
 struct Unseen {
@@ -64,6 +74,7 @@ impl Previous {
             running: Vec::new(),
             unseen: None,
             unread: false,
+            force_at: None,
             problem: crate::manager::problem(ProblemCode::PreviousManagerUnconfirmed, ""),
         }
     }
@@ -71,6 +82,33 @@ impl Previous {
     /// Asks the kernel. A process may have started another one before it
     /// ended, so the last end is followed by another search.
     pub(super) fn check(&mut self, now: Instant) -> Known {
+        let force_at = *self.force_at.get_or_insert(now + LEAVE);
+        let known = self.look(now);
+        if now >= force_at {
+            self.kill();
+        }
+        known
+    }
+
+    /// SIGKILL to what was left behind. A process that survives it is stuck in
+    /// the kernel: its end is waited for.
+    fn kill(&mut self) {
+        for running in &mut self.running {
+            if !running.left_behind || std::mem::replace(&mut running.killed, true) {
+                continue;
+            }
+            let pid = running.process.lifetime().pid;
+            let result = running.process.kill();
+            eprintln!(
+                "manager: process {pid} ({}) of the previous manager did not end in time and is killed{}",
+                running.name,
+                result.map_or_else(|error| format!(": {error:#}"), |()| String::new()),
+            );
+        }
+        self.tell();
+    }
+
+    fn look(&mut self, now: Instant) -> Known {
         // A process that cannot be asked counts as running.
         self.running
             .retain(|running| running.process.unchanged().unwrap_or(true));
@@ -142,12 +180,16 @@ impl Previous {
         self.running.iter().map(|running| running.process.exit_fd())
     }
 
-    /// When the search is repeated without an event.
+    /// When [`Self::check`] has something to do without an event.
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.unseen
-            .as_ref()
-            .filter(|_| self.running.is_empty())
-            .map(|last| last.again)
+        if self.running.is_empty() {
+            return self.unseen.as_ref().map(|last| last.again);
+        }
+        self.force_at.filter(|_| {
+            self.running
+                .iter()
+                .any(|running| running.left_behind && !running.killed)
+        })
     }
 
     /// What the manager waits for.
@@ -168,8 +210,12 @@ impl Previous {
             .iter()
             .map(|running| format!("{} ({})", running.process.lifetime().pid, running.name))
             .collect();
+        let forced = match self.deadline() {
+            Some(_) => format!(" and killed {} s after the start", LEAVE.as_secs()),
+            None => String::new(),
+        };
         self.say(format!(
-            "waiting for processes of the previous manager to end: {}; the wallpapers start by themselves then",
+            "processes of the previous manager are waited for{forced}: {}; the wallpapers start by themselves then",
             list.join(", ")
         ));
     }
@@ -196,9 +242,14 @@ fn foreign(pid: u32) -> Result<Option<Running>> {
     else {
         return Ok(None);
     };
+    let own = process(std::process::id())?
+        .context("own process missing")?
+        .1;
     Ok(pinned(id)?.map(|process| Running {
+        left_behind: process.lifetime().starttime < own,
         process,
         name: process_name(pid),
+        killed: false,
     }))
 }
 
@@ -211,6 +262,8 @@ impl Previous {
         previous.running.push(Running {
             process: pinned(id).unwrap().expect("the process runs"),
             name: "fixture".into(),
+            left_behind: false,
+            killed: false,
         });
         previous
     }
