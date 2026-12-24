@@ -66,13 +66,13 @@ mod property;
 mod reply;
 mod request;
 mod status;
+mod strict;
 
 pub use assignment::{
-    Assignment, ComboValue, Dependency, FpsMode, IdlePolicy,
-    MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS, ManagerAudio, ManagerPower, ManagerSettings, OutputPower,
-    PowerMode, PowerPolicy, PresentationMode, PropertyValue,
-    RecentWallpapers, VideoColor,
-    WallpaperAudio, WebRendererPolicy, WebSettings, valid_output_name,
+    Assignment, ComboValue, Dependency, FpsMode, IdlePolicy, MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS,
+    ManagerAudio, ManagerPower, ManagerSettings, OutputPower, PowerMode, PowerPolicy,
+    PresentationMode, PropertyValue, RecentWallpapers, VideoColor, WallpaperAudio,
+    WebRendererPolicy, WebSettings, valid_output_name,
 };
 pub use assignment::{FPS_RANGE, MAX_FPS};
 pub use capability::{Capability, CapabilityParseError};
@@ -95,10 +95,7 @@ pub use property::{
     AppliedNote, ComboOption, LiveOutcome, PropertyKind, PropertySchema, RejectionCode, ValueSource,
 };
 pub use reply::{PropertyOutcome, Reply, WithoutEffect};
-pub use request::{
-    DesktopMode, Execution, OutputSet, OutputSetError, Request,
-    Target,
-};
+pub use request::{DesktopMode, Execution, OutputSet, OutputSetError, Request, Target};
 pub use status::{
     AbsentCode, AbsentWallpaper, AnalysisState, AnalysisUnavailableCode, AudioMuteReason,
     AudioState, AudioStatus, ConfigProblem, ConfigState, ConfigStatus, DesktopManager,
@@ -108,6 +105,7 @@ pub use status::{
     RejectedAssignment, RejectedCode, RestartState, SeparateReason, SoundStatus, StackingRule,
     StackingWarning, Stage, Status, Transition, UnavailableCode, WallpaperStatus,
 };
+pub use strict::parse_assignment;
 
 /// Shape violation of a frame whose JSON was otherwise valid.
 ///

@@ -6,15 +6,11 @@
 //! only the wire shape; the manager validates values against the filesystem
 //! and the supported settings.
 
-use std::{
-    collections::BTreeMap,
-    ops::RangeInclusive,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, ops::RangeInclusive, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Fit, PLAYBACK_RATE_VERSION, PlaybackRate, Position, ShapeError};
+use super::{Fit, PlaybackRate, Position};
 
 /// Highest frame rate a desired state accepts: an assignment's `fps` and the
 /// `fps` of a `reduce` power policy.
@@ -714,10 +710,6 @@ impl WallpaperAudio {
     /// `analysis`, or its default when absent.
     pub fn analysis_or_default(&self) -> bool {
         self.analysis.unwrap_or(Self::DEFAULT_ANALYSIS)
-    }
-
-    fn is_default(&self) -> bool {
-        *self == Self::default()
     }
 }
 

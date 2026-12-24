@@ -34,7 +34,7 @@ use std::{
 };
 
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::Value;
 use wlr_control::{
     framing::{self, FrameError, FrameReader},
     protocol::{
@@ -47,8 +47,8 @@ use wlr_control::{
 
 use super::{
     ApplyOrigin, Assignment, CONTROL_REQUEST_WAIT, ControlSender, MAX_BYTES, ManagerCommand,
-    OutputFailures, Queued, RuntimeConfig, Server, Stage, bounded, desktop_policy, latency,
-    receive_bytes_until, stop_output_worker,
+    OutputFailures, Queued, Server, Stage, bounded, latency, receive_bytes_until,
+    stop_output_worker,
 };
 use crate::{
     config::Durability,
@@ -63,28 +63,20 @@ const SERVER_NAME: &str = concat!("wallarium/", env!("CARGO_PKG_VERSION"));
 /// (decision `protocol/handshake-capabilities`); output events are not.
 /// `fit`: Scene and Video render every mode; which kinds take it is per
 /// wallpaper, in inspect `capabilities.fit` (decision `protocol/fit-capability-announced`).
-const CAPABILITIES: [Capability; 16] = [
+const CAPABILITIES: [Capability; 9] = [
     Capability::Change,
     Capability::Status,
     Capability::Subscribe,
     Capability::ListOutputs,
     Capability::Inspect,
-    Capability::SetAssignment,
-    Capability::RemoveAssignment,
-    Capability::SetProperty,
-    Capability::SelectPreset,
-    Capability::ResetProperties,
-    Capability::Settings,
+    Capability::PreviewProperties,
     Capability::Fit,
     // `playback_rate` is executed: the worker's clock, the actor's stretcher
     // and `applied_playback_rate`.
     Capability::PlaybackRate,
-    Capability::AssignmentPrecondition,
     // Every accepted change ends in one terminal `transaction` event
     // (decision `protocol/transaction-terminal-event`).
     Capability::TransactionTerminal,
-    // Sound belongs to the wallpaper (decision `audio/sound-belongs-to-wallpaper`).
-    Capability::WallpaperAudio,
 ];
 /// What a connection over the core can do beyond `pause` and `resume`.
 const CORE_CAPABILITIES: [Capability; 3] = [
@@ -142,11 +134,6 @@ pub(super) struct Refusal {
     code: ErrorCode,
     message: Cow<'static, str>,
     rejection: Option<protocol::RejectionCode>,
-    /// Current assignment of the target carried by `conflict` (decision `protocol/assignment-precondition`).
-    assignment: Option<Box<protocol::Assignment>>,
-    /// Current sound of the wallpaper carried by the `conflict` of
-    /// `set-wallpaper-audio` (decision `audio/sound-belongs-to-wallpaper`).
-    pub(super) audio: Option<protocol::WallpaperAudio>,
 }
 
 impl Refusal {
@@ -155,8 +142,6 @@ impl Refusal {
             code,
             message: message.into(),
             rejection: None,
-            assignment: None,
-            audio: None,
         }
     }
 }
@@ -205,8 +190,6 @@ fn refusal(error: &anyhow::Error) -> Option<&Refusal> {
 pub(super) fn error_body(error: &anyhow::Error, uncertain: bool) -> ErrorBody {
     let mut body = ErrorBody::new(error_code(error, uncertain), bounded(error));
     body.rejection = refusal(error).and_then(|refusal| refusal.rejection);
-    body.assignment = refusal(error).and_then(|refusal| refusal.assignment.clone());
-    body.audio = refusal(error).and_then(|refusal| refusal.audio.clone().map(Box::new));
     body
 }
 
@@ -224,8 +207,6 @@ pub(super) enum ReplyKind {
     Quiesced,
     /// `property` result; `finish` reports a re-preparation transaction.
     Property,
-    /// `wallpaper-audio` result of `set-wallpaper-audio`.
-    WallpaperAudio,
     /// `changed` result of `change`.
     Changed,
 }
@@ -233,16 +214,9 @@ pub(super) enum ReplyKind {
 impl ReplyKind {
     fn of(request: &Request) -> Self {
         match request {
-            Request::Pause { .. }
-            | Request::Resume { .. }
-            | Request::DesktopPolicy { .. }
-            | Request::SetSettings { .. } => Self::Status,
+            Request::Pause { .. } | Request::Resume { .. } => Self::Status,
             Request::Quiesce {} => Self::Quiesced,
-            Request::SetProperty { .. }
-            | Request::SelectPreset { .. }
-            | Request::ResetProperties { .. }
-            | Request::RevertPreview { .. } => Self::Property,
-            Request::SetWallpaperAudio { .. } => Self::WallpaperAudio,
+            Request::RevertPreview { .. } => Self::Property,
             _ => Self::Accepted,
         }
     }
@@ -291,8 +265,6 @@ struct Exchange {
 pub(super) struct ControlConn<'a> {
     exchange: Option<(Peer<'a>, Exchange)>,
     accepted_offer: Option<u64>,
-    /// Enabled outputs a `set-wallpaper-audio` change applies to.
-    wallpaper_outputs: Vec<String>,
     /// What a `changed` reply lists.
     change: (Vec<String>, Vec<protocol::WithoutEffect>),
     deferred_property_revisions: Option<BTreeMap<String, u64>>,
@@ -304,7 +276,6 @@ impl<'a> ControlConn<'a> {
         Self {
             exchange: Some((peer, Exchange { id, kind })),
             accepted_offer: None,
-            wallpaper_outputs: Vec::new(),
             change: Default::default(),
             deferred_property_revisions: None,
             latency_marks: None,
@@ -322,7 +293,6 @@ impl<'a> ControlConn<'a> {
         Self {
             exchange: None,
             accepted_offer: None,
-            wallpaper_outputs: Vec::new(),
             change: Default::default(),
             deferred_property_revisions: None,
             latency_marks: None,
@@ -334,17 +304,10 @@ impl<'a> ControlConn<'a> {
         Self {
             exchange: self.exchange,
             accepted_offer: None,
-            wallpaper_outputs: Vec::new(),
             change: Default::default(),
             deferred_property_revisions: Some(BTreeMap::new()),
             latency_marks: self.latency_marks,
         }
-    }
-
-    /// The enabled outputs a `set-wallpaper-audio` reply lists: none means
-    /// the change was only stored.
-    pub(super) fn set_wallpaper_outputs(&mut self, outputs: Vec<String>) {
-        self.wallpaper_outputs = outputs;
     }
 
     /// The outputs a `changed` reply lists, and the keys that do nothing.
@@ -506,7 +469,7 @@ impl<'a> ControlConn<'a> {
                 status,
             },
             ReplyKind::Property => Reply::Property {
-                outcome: protocol::PropertyOutcome::Reprepared,
+                outcome: protocol::PropertyOutcome::Applied,
                 revisions,
             },
             ReplyKind::Changed => {
@@ -518,16 +481,6 @@ impl<'a> ControlConn<'a> {
                     status,
                 }
             }
-            ReplyKind::WallpaperAudio => Reply::WallpaperAudio {
-                revision: accepted_revision,
-                applied: if self.wallpaper_outputs.is_empty() {
-                    protocol::WallpaperAudioApplied::Stored
-                } else {
-                    protocol::WallpaperAudioApplied::Transaction
-                },
-                outputs: self.wallpaper_outputs.clone(),
-                status,
-            },
         };
         write_reply(peer, exchange.id, reply)
     }
@@ -806,7 +759,7 @@ impl Server {
             }
             Incoming::Preview { previews, ticket } if configured => {
                 if let Some(pending) = previews.take(ticket) {
-                    self.run_preview(pending, stop);
+                    self.run_preview(pending);
                 }
             }
             Incoming::Preview { .. } => {}
@@ -880,76 +833,7 @@ impl Server {
         request: Request,
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
-        // Checked first: a stale base explains any later refusal too. The
-        // queue runs one command at a time, so nothing commits between this
-        // check and the `accept` (decision `protocol/assignment-precondition`).
-        self.check_expected_assignments(&request)?;
         let command = match request {
-            Request::Apply {
-                mut config,
-                outputs,
-            } => {
-                // A set restricts `config` to its outputs: one revision for
-                // all of them.
-                let restricted = outputs.is_some();
-                if let Some(set) = outputs {
-                    if let Some(name) = set.as_slice().iter().find(|name| {
-                        !config
-                            .assignments
-                            .iter()
-                            .any(|assignment| &assignment.output == *name)
-                    }) {
-                        return Err(Refusal::new(
-                            ErrorCode::UnknownOutput,
-                            format!("no apply assignment for output {name}"),
-                        )
-                        .into());
-                    }
-                    config
-                        .assignments
-                        .retain(|assignment| set.contains(&assignment.output));
-                }
-                ManagerCommand::Apply {
-                    config: serde_json::to_value(config)?,
-                    outputs: None,
-                    origin: ApplyOrigin::Configuration { restricted },
-                    removed: BTreeSet::new(),
-                    chosen: BTreeSet::new(),
-                }
-            }
-            Request::SetAssignment {
-                assignments,
-                wallpapers,
-                ..
-            } => {
-                // The listed outputs change together, in one accepted
-                // revision; the others stay.
-                let values = assignments
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut config = json!({"version":WIRE_VERSION,"assignments":values});
-                if !wallpapers.is_empty() {
-                    config["wallpapers"] = serde_json::to_value(&wallpapers)?;
-                }
-                ManagerCommand::Apply {
-                    config,
-                    outputs: None,
-                    origin: ApplyOrigin::Chosen,
-                    removed: BTreeSet::new(),
-                    chosen: BTreeSet::new(),
-                }
-            }
-            Request::SetWallpaperAudio {
-                wallpaper,
-                audio,
-                expected_audio,
-            } => {
-                return self.set_wallpaper_audio(conn, wallpaper, &audio, expected_audio, stop);
-            }
-            Request::RemoveAssignment { outputs } => ManagerCommand::RemoveAssignment {
-                outputs: output_set(outputs),
-            },
             Request::Start { outputs } => ManagerCommand::Start {
                 outputs: outputs.map(output_set),
             },
@@ -965,19 +849,9 @@ impl Server {
             Request::Resume { outputs } => ManagerCommand::Resume {
                 outputs: outputs.map(output_set),
             },
-            Request::DesktopPolicy { mode } => ManagerCommand::DesktopPolicy {
-                mode: match mode {
-                    protocol::DesktopMode::Off => desktop_policy::Mode::Off,
-                    protocol::DesktopMode::Auto => desktop_policy::Mode::Auto,
-                },
-            },
             Request::Quiesce {} => ManagerCommand::Quiesce,
-            Request::SetSettings { manager } => return self.set_settings(conn, manager, stop),
             Request::ForgetOutput { outputs } => return self.forget_outputs(conn, &outputs, stop),
-            request @ (Request::SetProperty { .. }
-            | Request::SelectPreset { .. }
-            | Request::ResetProperties { .. }
-            | Request::RevertPreview { .. }) => return self.property_command(conn, request, stop),
+            Request::RevertPreview { outputs } => return self.revert_preview(conn, &outputs),
             other => {
                 return Err(Refusal::new(
                     ErrorCode::Internal,
@@ -987,55 +861,6 @@ impl Server {
             }
         };
         self.request_with(conn, command, stop)
-    }
-
-    /// `conflict` when the client based its whole-assignment replacement on
-    /// another assignment of any output of `expected_assignment` than the
-    /// current desired one, compared as validated assignments (decision
-    /// `protocol/assignment-precondition`). Atomic: one stale output refuses
-    /// the whole request.
-    fn check_expected_assignments(&self, request: &Request) -> Result<()> {
-        let Some(expected) = request.expected_assignment() else {
-            return Ok(());
-        };
-        let Request::SetAssignment { assignments, .. } = request else {
-            return Ok(());
-        };
-        if let Some(output) = expected
-            .keys()
-            .find(|output| assignments.get(output).is_none())
-        {
-            return Err(Refusal::new(
-                ErrorCode::InvalidRequest,
-                format!("expected_assignment names output {output}, which assignments does not"),
-            )
-            .into());
-        }
-        for output in expected.keys() {
-            let current = self.desired.get(output);
-            // The expected assignment goes through the same validator as a
-            // request, so defaults written out or omitted and dependencies in
-            // any order compare equal; one the manager cannot store never
-            // equals what it stored.
-            let same = match (&expected[output], current) {
-                (None, None) => true,
-                (Some(expected), Some(current)) => {
-                    Assignment::from_wire(expected).is_ok_and(|expected| expected == *current)
-                }
-                _ => false,
-            };
-            if !same {
-                let mut refusal = Refusal::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "the assignment of output {output} changed since the client read it; reapply the change to the current assignment in this error and send it again"
-                    ),
-                );
-                refusal.assignment = current.map(|current| Box::new(current.to_wire()));
-                return Err(refusal.into());
-            }
-        }
-        Ok(())
     }
 
     /// Offers the next revision and waits for its `accept`; refuses
@@ -1065,25 +890,6 @@ impl Server {
             )
         );
         Ok(())
-    }
-
-    /// `set-settings`: offer/accept, then the same commit as the `manager`
-    /// section of an accepted `apply` (durable write, global sources
-    /// re-synced). Topology and pointer changes can replace affected workers. Works with an
-    /// empty desired state and next to a pending activation.
-    fn set_settings(
-        &mut self,
-        conn: &mut ControlConn<'_>,
-        manager: protocol::ManagerSettings,
-        stop: &wlr_platform::StopToken,
-    ) -> Result<()> {
-        let document = json!({ "manager": manager });
-        self.offer_next_revision(conn, stop)?;
-        // The spare goes first when settings change; the parked processes stay
-        // as far as the new settings keep them (`Server::keep_parked`).
-        self.recovery.close_spare_window("manager settings changed");
-        // Topology settings can replace workers; power policies apply live.
-        self.commit_settings(conn, &document)
     }
 
     /// `forget-output` (decision `protocol/v2-without-groups`): forgets
@@ -1202,7 +1008,7 @@ impl Server {
             }
             // The intent writer saves it after the intent handed over
             // before and journals a failure.
-            Ok(bytes) if let Some(intent) = &self.intent => intent.save_outputs(bytes),
+            Ok(bytes) if let Some(memory) = &self.memory => memory.save_outputs(bytes),
             // In the boot Store, keep the durability outcome for the
             // manager diagnostic.
             Ok(bytes) => match self.store.replace_outputs(&bytes) {
@@ -1346,66 +1152,6 @@ impl Server {
             self.stop_group_candidate_members(&id, names, self.revision, &mut failures);
         }
         failures
-    }
-
-    pub(super) fn remove_assignments(
-        &mut self,
-        conn: &mut ControlConn<'_>,
-        names: &BTreeSet<String>,
-        stop: &wlr_platform::StopToken,
-    ) -> Result<()> {
-        self.check_removal(names)?;
-        self.offer_next_revision(conn, stop)?;
-        // The topology in effect before the outputs go.
-        let topology = self.desired_topology();
-        let previous_edit = self.desired_edit();
-        let previous_shared = self.shared_desired.clone();
-        let previous_enabled = self.enabled.clone();
-        let mut previous = BTreeMap::new();
-        for name in names {
-            self.enabled.remove(name);
-            if let Some(desired) = self.desired.remove(name) {
-                previous.insert(name.clone(), desired);
-            }
-        }
-        let confirmed = self.take_confirmed(names);
-        // Save the reduced intent before dispatching any retirement.
-        let planned = self.planned(&self.desired, &self.enabled);
-        let saved = self
-            .set_desired(&planned)
-            .and_then(|()| self.persist(None, self.runtime_active()));
-        if let Err(error) = saved {
-            if !self.uncertain {
-                self.shared_desired = previous_shared;
-                self.enabled = previous_enabled;
-                self.desired.extend(previous);
-                self.restore_confirmed(confirmed);
-            }
-            return Err(error);
-        }
-        let removal_revision = self.revision;
-        let mut failures = self.retire_removed(names);
-        // Members of Shared processes leave them; the processes that keep
-        // their outputs follow the next state.
-        // Reconcile also detaches separating members outside the old plan.
-        // Only a removed output whose owner failed to stop gets a new
-        // transaction (decision `protocol/v2-without-groups`).
-        let target = self.desired_topology();
-        let actions = super::topology::diff_topology(&topology, &target);
-        failures.merge(self.apply_topology_with_failures(actions));
-        failures.merge(self.reconcile_removal(
-            &previous_edit,
-            &super::group_runtime::Intent {
-                touched: names.clone(),
-                again: BTreeSet::new(),
-                start: false,
-                asked: super::attempt::Asked::Edit,
-                chosen: BTreeSet::new(),
-            },
-        ));
-        failures.failures.retain(|name, _| names.contains(name));
-        self.track_shared_removal(removal_revision, names, failures);
-        conn.finish(self)
     }
 }
 
@@ -2518,11 +2264,7 @@ impl Front {
                     return;
                 }
                 let request = match request {
-                    Request::SetProperty {
-                        outputs,
-                        values,
-                        mode: protocol::ApplyMode::Preview,
-                    } => {
+                    Request::PreviewProperties { outputs, values } => {
                         self.previews.coalesce(stream, id, outputs, values, queue);
                         return;
                     }
@@ -2748,19 +2490,7 @@ fn release_request(bytes: &[u8]) -> Result<(u64, Request), ErrorBody> {
             ErrorCode::NotSupported,
             format!("this manager does not support {capability}"),
         )),
-        _ => Ok((id, one_preview(request))),
-    }
-}
-
-/// A preview under either of its names, until `set-property` goes.
-fn one_preview(request: Request) -> Request {
-    match request {
-        Request::PreviewProperties { outputs, values } => Request::SetProperty {
-            outputs,
-            values,
-            mode: protocol::ApplyMode::Preview,
-        },
-        request => request,
+        _ => Ok((id, request)),
     }
 }
 
@@ -2813,70 +2543,16 @@ fn frame_id(bytes: &[u8]) -> Option<u64> {
         .as_u64()
 }
 
-/// Desired-config version of documents built for `ManagerCommand::Apply`.
-const WIRE_VERSION: u32 = protocol::DESIRED_VERSION;
-
 /// Checks a mutating request before it is queued; failures are `invalid-request`.
-/// Assignments pass the manager's typed validator (decision `protocol/one-assignment-validator-over-wire-type`).
 fn validate(request: &Request) -> Result<(), ErrorBody> {
-    let invalid = |message: String| ErrorBody::new(ErrorCode::InvalidRequest, message);
     // Output names and sets are checked by `OutputSet` while parsing.
     match request {
-        Request::Apply { config, .. } => {
-            let bytes = serde_json::to_vec(config).map_err(|error| invalid(error.to_string()))?;
-            RuntimeConfig::parse(&bytes)
-                .map_err(|error| invalid(format!("invalid config: {error:#}")))?;
+        Request::PreviewProperties { values, .. } if values.is_empty() => {
+            let message = "preview-properties needs at least one value";
+            Err(ErrorBody::new(ErrorCode::InvalidRequest, message))
         }
-        Request::SetAssignment {
-            assignments,
-            wallpapers,
-            ..
-        } => {
-            for (key, settings) in wallpapers {
-                crate::config::WallpaperAudio::from_wire(&settings.audio).map_err(|error| {
-                    invalid(format!(
-                        "invalid sound of wallpaper {}: {error:#}",
-                        key.display()
-                    ))
-                })?;
-            }
-            for assignment in assignments.iter() {
-                Assignment::from_wire(assignment).map_err(|error| {
-                    invalid(format!(
-                        "invalid assignment of output {}: {error:#}",
-                        assignment.output
-                    ))
-                })?;
-            }
-        }
-        Request::SetWallpaperAudio {
-            audio,
-            expected_audio,
-            ..
-        } => {
-            for audio in std::iter::once(audio).chain(expected_audio) {
-                crate::config::WallpaperAudio::from_wire(audio)
-                    .map_err(|error| invalid(format!("invalid wallpaper audio: {error:#}")))?;
-            }
-        }
-        Request::SetSettings { manager } => {
-            crate::config::power::ManagerPower::from_document(&json!({ "manager": manager }))
-                .map_err(|error| invalid(format!("invalid manager settings: {error:#}")))?;
-        }
-        Request::SetProperty { values, .. } if values.is_empty() => {
-            return Err(invalid("set-property needs at least one value".to_owned()));
-        }
-        Request::ResetProperties {
-            names: Some(names), ..
-        } if names.is_empty() => {
-            return Err(invalid(
-                "reset-properties needs at least one name; omit names to reset every value"
-                    .to_owned(),
-            ));
-        }
-        _ => {}
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn output_set(outputs: protocol::OutputSet) -> BTreeSet<String> {

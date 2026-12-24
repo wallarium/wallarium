@@ -4,7 +4,6 @@ use wlr_platform::desktop::Visibility;
 
 use super::*;
 use crate::config::power::{Action, ManagerPower, OutputPower};
-use crate::config::{DESKTOP_POLICY_FILE, DESKTOP_POLICY_MAX_BYTES};
 use wlr_host_env::clock::BootInstant;
 
 /// An output must stay hidden this long before a hidden reason takes effect:
@@ -226,33 +225,6 @@ pub(crate) struct Policy {
     journal: Vec<String>,
 }
 impl Policy {
-    /// The mode in a version-2 desktop policy document.
-    pub(crate) fn parse_mode(value: &Value) -> Result<Mode> {
-        let fields = value
-            .as_object()
-            .context("desktop policy must be an object")?;
-        ensure!(
-            fields.len() == 2 && value["version"].as_u64() == Some(2),
-            "desktop policy requires version 2 and mode"
-        );
-        match value["mode"].as_str() {
-            Some("off") => Ok(Mode::Off),
-            Some("auto") => Ok(Mode::Auto),
-            _ => bail!("unsupported desktop policy mode"),
-        }
-    }
-    /// Loads the saved policy. Missing or set-aside policies use the service default.
-    pub(crate) fn load_saved(store: &crate::config::Store) -> Result<Option<Mode>> {
-        store
-            .read_current_state(DESKTOP_POLICY_FILE, DESKTOP_POLICY_MAX_BYTES, "version", 2)?
-            .as_ref()
-            .map(Self::parse_mode)
-            .transpose()
-    }
-    /// The saved document of a mode (schema version 2).
-    pub(crate) fn saved_value(mode: Mode) -> Value {
-        json!({"version":2,"mode":mode.name()})
-    }
     pub(crate) fn configure(&mut self, mode: Mode) -> Result<()> {
         self.bump()?;
         self.mode = mode;

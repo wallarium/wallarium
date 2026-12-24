@@ -21,8 +21,8 @@ use wlr_control::{
     discovery::{self, Endpoint, SOCKET_ENV, Source},
     framing::FrameError,
     protocol::{
-        AbsentCode, AbsentWallpaper, DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet,
-        RefusedKey, Reply, Request, SettingsChange, Status, WithoutEffect, parse_manager_settings,
+        AbsentCode, AbsentWallpaper, ErrorBody, ErrorCode, OutputSet, RefusedKey, Reply, Request,
+        SettingsChange, Status, WithoutEffect,
     },
 };
 
@@ -44,23 +44,7 @@ const OLDER_SERVICE: &str = "the running wallpaper service does not have this co
 pub(super) fn run(state_dir: Option<&Path>, cli: &Value) -> Result<()> {
     let endpoint = discovery::discover(state_dir)?;
     let client = Client::new(endpoint.path(), ClientOptions::new(CLIENT_NAME));
-    let request = match request_from_cli(cli)? {
-        Some(request) => request,
-        // `set-settings` with single settings: the others as status reports
-        // them, with these changed.
-        None => {
-            let manager = match client.request(Request::Status {}) {
-                Ok(Reply::Status(status)) => status.settings,
-                Ok(other) => bail!("status answered {other:?}"),
-                Err(error) => return answer(Err(error), &endpoint),
-            };
-            let mut section = serde_json::to_value(manager)?;
-            merge(&mut section, &cli["change"]);
-            Request::SetSettings {
-                manager: parse_manager_settings(section).context("invalid settings")?,
-            }
-        }
-    };
+    let request = request_from_cli(cli)?;
     let chosen: Vec<String> = match &request {
         Request::Change(change) => change.wallpaper_chosen_for().map(str::to_owned).collect(),
         _ => Vec::new(),
@@ -126,18 +110,6 @@ fn missing(name: &str, absent: &AbsentWallpaper) -> String {
         ),
         AbsentCode::Unsupported => format!("Wallarium does not run {name}: {reason}"),
         AbsentCode::Broken => format!("{name} is damaged: {reason}"),
-    }
-}
-
-/// Writes the keys of `change` into `section`, section by section.
-fn merge(section: &mut Value, change: &Value) {
-    match change {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                merge(&mut section[key], value);
-            }
-        }
-        value => *section = value.clone(),
     }
 }
 
@@ -438,13 +410,6 @@ fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
         "error": error.message,
         "after_accept": accepted,
     });
-    // A stale precondition shows what to base the next attempt on.
-    if let Some(assignment) = &error.assignment {
-        report["assignment"] = serde_json::to_value(assignment)?;
-    }
-    if let Some(audio) = &error.audio {
-        report["audio"] = serde_json::to_value(audio)?;
-    }
     if !error.refused.is_empty() {
         report["refused"] = serde_json::to_value(&error.refused)?;
     }
@@ -508,10 +473,8 @@ fn correction(refused: &RefusedKey) -> String {
     )
 }
 
-/// The control protocol form of a CLI request already validated by `manager_runtime::cli`;
-/// `None` for `set-settings` with single settings, which needs the current
-/// settings first.
-fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
+/// The control protocol form of a CLI request already validated by `manager_runtime::cli`.
+fn request_from_cli(cli: &Value) -> Result<Request> {
     let outputs = cli["outputs"]
         .as_array()
         .map(|names| {
@@ -526,7 +489,7 @@ fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
             OutputSet::new(names).map_err(|error| anyhow::anyhow!("--output: {error}"))
         })
         .transpose()?;
-    Ok(Some(
+    Ok(
         match cli["command"].as_str().context("manager command missing")? {
             "status" => Request::Status {},
             "start" => Request::Start { outputs },
@@ -543,68 +506,12 @@ fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
                 );
                 Request::Change(change)
             }
-            "apply" => Request::Apply {
-                config: serde_json::from_value::<DesiredConfig>(cli["config"].clone())
-                    .context("apply config does not fit the control protocol")?,
-                outputs,
-            },
-            "desktop-policy" => Request::DesktopPolicy {
-                mode: match cli["config"]["mode"].as_str() {
-                    Some("off") => DesktopMode::Off,
-                    Some("auto") => DesktopMode::Auto,
-                    Some("niri") => bail!("desktop policy mode \"niri\" was renamed to \"auto\""),
-                    _ => bail!("unsupported desktop policy mode"),
-                },
-            },
-            "set-assignment" => {
-                let mut body = cli["config"].clone();
-                let fields = body
-                    .as_object_mut()
-                    .context("set-assignment config must be a JSON object")?;
-                ensure!(
-                    !fields.contains_key("type"),
-                    "set-assignment config takes only assignments, expected_assignment and wallpapers"
-                );
-                fields.insert("type".into(), json!("set-assignment"));
-                let request = serde_json::from_value::<Request>(body)
-                    .context("set-assignment config does not fit the control protocol")?;
-                ensure!(
-                    matches!(request, Request::SetAssignment { .. }),
-                    "set-assignment config is not a set-assignment"
-                );
-                request
-            }
-            "set-wallpaper-audio" => {
-                let mut body = cli["config"].clone();
-                let fields = body
-                    .as_object_mut()
-                    .context("set-wallpaper-audio config must be a JSON object")?;
-                ensure!(
-                    !fields.contains_key("type"),
-                    "set-wallpaper-audio config takes only wallpaper, audio and expected_audio"
-                );
-                fields.insert("type".into(), json!("set-wallpaper-audio"));
-                let request = serde_json::from_value::<Request>(body)
-                    .context("set-wallpaper-audio config does not fit the control protocol")?;
-                ensure!(
-                    matches!(request, Request::SetWallpaperAudio { .. }),
-                    "set-wallpaper-audio config is not a set-wallpaper-audio"
-                );
-                request
-            }
             "forget-output" => Request::ForgetOutput {
                 outputs: outputs.context("forget-output requires --output")?,
             },
-            "set-settings" if cli.get("config").is_none() => return Ok(None),
-            "set-settings" => Request::SetSettings {
-                // The section is complete: a misspelt key would silently
-                // reset that setting to its default.
-                manager: parse_manager_settings(cli["config"].clone())
-                    .context("invalid set-settings config")?,
-            },
             other => bail!("{other} is not a CLI command of the control protocol"),
         },
-    ))
+    )
 }
 
 #[cfg(test)]

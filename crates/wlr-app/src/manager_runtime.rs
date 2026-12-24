@@ -54,32 +54,7 @@ const WORKER_STOP_GRACE: Duration = Duration::from_secs(10);
 const WORKER_KILL_RETRY_DELAY: Duration = Duration::from_secs(1);
 const WORKER_HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 
-/// The options of `set-settings` that change one setting each and keep the others.
-const SETTING_OPTIONS: [&str; 3] = ["--shared-processes", "--keep-recent", "--keep-recent-for"];
-
-/// The part of the `manager` section the [`SETTING_OPTIONS`] in `options` change;
-/// `None` without any. The values are checked with the whole section.
-fn changed_settings(options: &BTreeMap<String, String>) -> Result<Option<Value>> {
-    let mut change = json!({});
-    if let Some(value) = options.get("--shared-processes") {
-        change["shared_processes"] = json!(match value.as_str() {
-            "true" => true,
-            "false" => false,
-            _ => bail!("--shared-processes takes true or false"),
-        });
-    }
-    for (option, key) in [("--keep-recent", "keep"), ("--keep-recent-for", "for_s")] {
-        if let Some(value) = options.get(option) {
-            let value: u32 = value
-                .parse()
-                .with_context(|| format!("{option} takes a whole number"))?;
-            change["recent"][key] = json!(value);
-        }
-    }
-    Ok((change != json!({})).then_some(change))
-}
-
-const HELP: &str = "manager status|start|stop|change|apply|recover|pause|resume|desktop-policy|set-assignment|set-wallpaper-audio|forget-output|set-settings [--state-dir ABSOLUTE_DIR] [--config FILE] [--output OUTPUT]...\nmanager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR] [--settings ABSOLUTE_FILE]\nmanager quiesce --state-dir ABSOLUTE_DIR\nmanager change [--config FILE] [--state-dir ABSOLUTE_DIR]\nmanager watch [--pictures] [--state-dir ABSOLUTE_DIR]\nCommands find the running service themselves: at --state-dir if given, else at the socket path in $WLR_CONTROL_SOCKET, else through the link the service keeps in the runtime directory ($XDG_RUNTIME_DIR, on macOS $TMPDIR). The first of these that is set is used, the others are not tried. Without a running service a command fails with exit code 1 and says how to start the service, or names the address you set. serve and quiesce are the service's own commands and always name its state directory.\nwatch prints what the service reports, one JSON object a line, until its output is closed: {\"type\":\"service\",\"state\":\"running\"|\"stopped\"|\"incompatible\"} when the service comes or goes, and every event the core of the control protocol has (docs/user/control-socket.md), as it is. It waits for a service that does not run yet and reconnects after a restart. --pictures adds wallpaper-shown events with a picture (JPEG) of each wallpaper on screen.\nserve accepts --intent-dir ABSOLUTE_DIR (boot-independent saved assignments and enabled outputs; serve starts what was enabled) and --settings ABSOLUTE_FILE (config.toml: shown at the start, followed when it is saved, and written by change).\nserve is explicit; no OS autostart is installed. apply accepts pending intent; status distinguishes waiting/prepared/active/recovery.\nThe CLI speaks control protocol 4. --output may be repeated to select outputs for start, stop, recover, pause, resume and apply (one command, one accepted revision). Apply can also rebuild other enabled outputs that share the changed wallpaper sound. Implicit recover skips healthy running outputs in the independent path. Which outputs share one display process is the manager's choice (setting shared_processes), never a command.\npause/resume change an output-local manual reason without changing wallpaper intent.\nchange changes the named settings and keeps the others: --config FILE, or standard input without it, is a JSON object with the keys and values of config.toml: {\"monitors\":[{\"outputs\":[\"DP-1\"],\"set\":{\"wallpaper\":3412342109,\"fps\":null}}],\"wallpapers\":[{\"wallpaper\":\"aurora\",\"set\":{\"volume\":30},\"properties\":{\"speed\":2},\"outputs\":[\"DP-1\"]}],\"power\":{...},\"sound\":{...},\"input\":{...},\"performance\":{...}}. Every part is optional and null is the default of a key. A wallpaper is named as in config.toml: a Workshop number, the name of a folder in the library, or a path from / or ~/; \"none\" takes it off a monitor. outputs of a wallpaper limits its properties to these monitors and does not go with set. All of it is accepted or nothing: a refusal lists every key that does not fit under \"refused\" and says what to correct. The answer has the state after the change, the outputs that change now, and under \"without_effect\" the keys that do nothing for this kind of wallpaper.\napply --config takes a desired.json {\"version\":11,\"assignments\":[...],\"wallpapers\":{...},\"manager\":{...}}; apply merges the selected assignments into the saved state. Sound belongs to the wallpaper, not to an output: \"wallpapers\" maps the canonical base project directory of an assigned wallpaper (status.wallpapers[].key) to {\"audio\":{\"volume\":0..100,\"mute\":bool,\"sink\":NAME,\"analysis\":bool,\"source\":MONITOR}} (absent fields use defaults, including volume 0). Apply resets the sound of applied wallpapers when their record is missing or empty. Without --output, apply also replaces records explicitly listed in the file. With --output, records for wallpapers outside the selected assignments are ignored. An applied key without an assignment is refused. Shader/script worker and browser helper/runtime paths come from install.json. Per assignment (output) the frame rate is \"fps_mode\": \"cap\" (default) with \"fps\": integer 1..240 (default 30), the upper bound of the average frame rate with about 1% tolerance for panel clock error (up to about 1.01% above the cap). For example, 100 on a 144 Hz output averages 100 frames per second across one- and two-refresh holds. The other mode is \"refresh-divisor\" with \"divisor\": integer 1..8 and no fps, every divisor-th refresh (144 Hz and 3 give an even 48; 1 is every refresh). Only refresh-divisor gives even frame spacing. Invalid values are refused before the request is sent, naming the assignment.\nset-assignment --config FILE replaces the named assignments in one revision: {\"assignments\":{\"OUTPUT\":ASSIGNMENT,...},\"expected_assignment\":{\"OUTPUT\":ASSIGNMENT|null,...},\"wallpapers\":{...}}; ASSIGNMENT is one desired.json version 11 assignment whose \"output\" is its key. expected_assignment is optional; when given, any mismatch with an output's current assignment (null: none) refuses the whole command as conflict and changes nothing. The optional wallpaper records are saved in the same revision and rebuild all enabled outputs whose wallpaper sound changes.\nset-wallpaper-audio --config FILE replaces the sound of one wallpaper on every output that shows it: {\"wallpaper\":KEY,\"audio\":{...},\"expected_audio\":{...}}; KEY is status.wallpapers[].key, audio is the complete record ({} = defaults), expected_audio is optional and a mismatch refuses the command as conflict.\nforget-output --output OUTPUT... forgets disconnected monitors: their assignment and their entry among the seen outputs, in one revision; a connected one refuses the whole command.\nset-settings replaces the machine-wide manager settings: --config FILE takes the complete section {\"power\":{...},\"shared_processes\":true|false,\"pointer\":true|false,\"audio\":{\"automute\":true|false},\"recent\":{...}} (absent keys = defaults); --shared-processes true|false, --keep-recent COUNT and --keep-recent-for SECONDS change only those settings, keeping the others as status reports them just before (a concurrent settings change in between is overwritten). \"recent\":{\"keep\":0..32 (default 8),\"for_s\":60..86400 (default 600)} is how many recently shown wallpapers stay ready for an instant return, on all outputs together, and how long after the last change; 0 keeps none. The memory limits hold whatever is set: a quarter of RAM and 3 GiB of GPU memory. shared_processes (default true) lets outputs that show the same wallpaper with the same recipe share one process; false gives every output its own process.\nPower policies: a policy is {\"mode\":\"off\"|\"reduce\"|\"pause\",\"fps\":1..240}; fps only with reduce (default 15); reduce caps presented frames (clocks and sound keep going), pause is the ordinary pause. Per assignment \"power\":{\"occluded\":P (default reduce 15),\"fullscreen\":P (default pause)}. Top level \"manager\":{\"power\":{\"idle\":P plus \"after_s\" 30..86400 (default pause after 600),\"locked\":P (default pause),\"battery\":P (default off)},\"shared_processes\":true|false}; apply without \"manager\" keeps the current settings, a present section is complete (absent keys = defaults). The manager and each assignment accept \"pointer\":true|false (default true). Both must be true for independent Web and pointer-reading Scene input. Only non-default keys are written.\ndesktop-policy --config FILE accepts version 2, mode off or auto, e.g. {\"version\":2,\"mode\":\"off\"}; default auto (automatic reasons on; layout without niri, sway, Hyprland or KWin IPC and idle without Wayland are unknown = open, full rate). off removes every automatic power reason (occluded, fullscreen, idle, locked, battery); manual pause stays.\nStatus reports the verified generation fence (owned_recovery) and attested recovery of a bound extinct prior epoch (service_recovery). Independent Scene/Video can be covered without delegation. Covered Web/Shared require the delegated unit policy, and Shared also requires a held generation scope.";
+const HELP: &str = "manager status|start|stop|recover|pause|resume|forget-output [--state-dir ABSOLUTE_DIR] [--output OUTPUT]...\nmanager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR] [--settings ABSOLUTE_FILE]\nmanager quiesce --state-dir ABSOLUTE_DIR\nmanager change [--config FILE] [--state-dir ABSOLUTE_DIR]\nmanager watch [--pictures] [--state-dir ABSOLUTE_DIR]\nCommands find the running service themselves: at --state-dir if given, else at the socket path in $WLR_CONTROL_SOCKET, else through the link the service keeps in the runtime directory ($XDG_RUNTIME_DIR, on macOS $TMPDIR). The first of these that is set is used, the others are not tried. Without a running service a command fails with exit code 1 and says how to start the service, or names the address you set. serve and quiesce are the service's own commands and always name its state directory.\nwatch prints what the service reports, one JSON object a line, until its output is closed: {\"type\":\"service\",\"state\":\"running\"|\"stopped\"|\"incompatible\"} when the service comes or goes, and every event the core of the control protocol has (docs/user/control-socket.md), as it is. It waits for a service that does not run yet and reconnects after a restart. --pictures adds wallpaper-shown events with a picture (JPEG) of each wallpaper on screen.\nserve accepts --intent-dir ABSOLUTE_DIR (boot-independent saved assignments and enabled outputs; serve starts what was enabled) and --settings ABSOLUTE_FILE (config.toml: shown at the start, followed when it is saved, and written by change).\nserve is explicit; no OS autostart is installed. apply accepts pending intent; status distinguishes waiting/prepared/active/recovery.\nThe CLI speaks control protocol 4. --output may be repeated to select outputs for start, stop, recover, pause, resume and apply (one command, one accepted revision). Apply can also rebuild other enabled outputs that share the changed wallpaper sound. Implicit recover skips healthy running outputs in the independent path. Which outputs share one display process is the manager's choice (setting shared_processes), never a command.\npause/resume change an output-local manual reason without changing wallpaper intent.\nchange changes the named settings and keeps the others: --config FILE, or standard input without it, is a JSON object with the keys and values of config.toml: {\"monitors\":[{\"outputs\":[\"DP-1\"],\"set\":{\"wallpaper\":3412342109,\"fps\":null}}],\"wallpapers\":[{\"wallpaper\":\"aurora\",\"set\":{\"volume\":30},\"properties\":{\"speed\":2},\"outputs\":[\"DP-1\"]}],\"power\":{...},\"sound\":{...},\"input\":{...},\"performance\":{...}}. Every part is optional and null is the default of a key. A wallpaper is named as in config.toml: a Workshop number, the name of a folder in the library, or a path from / or ~/; \"none\" takes it off a monitor. outputs of a wallpaper limits its properties to these monitors and does not go with set. All of it is accepted or nothing: a refusal lists every key that does not fit under \"refused\" and says what to correct. The answer has the state after the change, the outputs that change now, and under \"without_effect\" the keys that do nothing for this kind of wallpaper.\napply --config takes a desired.json {\"version\":11,\"assignments\":[...],\"wallpapers\":{...},\"manager\":{...}}; apply merges the selected assignments into the saved state. Sound belongs to the wallpaper, not to an output: \"wallpapers\" maps the canonical base project directory of an assigned wallpaper (status.wallpapers[].key) to {\"audio\":{\"volume\":0..100,\"mute\":bool,\"sink\":NAME,\"analysis\":bool,\"source\":MONITOR}} (absent fields use defaults, including volume 0). Apply resets the sound of applied wallpapers when their record is missing or empty. Without --output, apply also replaces records explicitly listed in the file. With --output, records for wallpapers outside the selected assignments are ignored. An applied key without an assignment is refused. Shader/script worker and browser helper/runtime paths come from install.json. Per assignment (output) the frame rate is \"fps_mode\": \"cap\" (default) with \"fps\": integer 1..240 (default 30), the upper bound of the average frame rate with about 1% tolerance for panel clock error (up to about 1.01% above the cap). For example, 100 on a 144 Hz output averages 100 frames per second across one- and two-refresh holds. The other mode is \"refresh-divisor\" with \"divisor\": integer 1..8 and no fps, every divisor-th refresh (144 Hz and 3 give an even 48; 1 is every refresh). Only refresh-divisor gives even frame spacing. Invalid values are refused before the request is sent, naming the assignment.\nset-assignment --config FILE replaces the named assignments in one revision: {\"assignments\":{\"OUTPUT\":ASSIGNMENT,...},\"expected_assignment\":{\"OUTPUT\":ASSIGNMENT|null,...},\"wallpapers\":{...}}; ASSIGNMENT is one desired.json version 11 assignment whose \"output\" is its key. expected_assignment is optional; when given, any mismatch with an output's current assignment (null: none) refuses the whole command as conflict and changes nothing. The optional wallpaper records are saved in the same revision and rebuild all enabled outputs whose wallpaper sound changes.\nset-wallpaper-audio --config FILE replaces the sound of one wallpaper on every output that shows it: {\"wallpaper\":KEY,\"audio\":{...},\"expected_audio\":{...}}; KEY is status.wallpapers[].key, audio is the complete record ({} = defaults), expected_audio is optional and a mismatch refuses the command as conflict.\nforget-output --output OUTPUT... forgets disconnected monitors: their assignment and their entry among the seen outputs, in one revision; a connected one refuses the whole command.\nset-settings replaces the machine-wide manager settings: --config FILE takes the complete section {\"power\":{...},\"shared_processes\":true|false,\"pointer\":true|false,\"audio\":{\"automute\":true|false},\"recent\":{...}} (absent keys = defaults); --shared-processes true|false, --keep-recent COUNT and --keep-recent-for SECONDS change only those settings, keeping the others as status reports them just before (a concurrent settings change in between is overwritten). \"recent\":{\"keep\":0..32 (default 8),\"for_s\":60..86400 (default 600)} is how many recently shown wallpapers stay ready for an instant return, on all outputs together, and how long after the last change; 0 keeps none. The memory limits hold whatever is set: a quarter of RAM and 3 GiB of GPU memory. shared_processes (default true) lets outputs that show the same wallpaper with the same recipe share one process; false gives every output its own process.\nPower policies: a policy is {\"mode\":\"off\"|\"reduce\"|\"pause\",\"fps\":1..240}; fps only with reduce (default 15); reduce caps presented frames (clocks and sound keep going), pause is the ordinary pause. Per assignment \"power\":{\"occluded\":P (default reduce 15),\"fullscreen\":P (default pause)}. Top level \"manager\":{\"power\":{\"idle\":P plus \"after_s\" 30..86400 (default pause after 600),\"locked\":P (default pause),\"battery\":P (default off)},\"shared_processes\":true|false}; apply without \"manager\" keeps the current settings, a present section is complete (absent keys = defaults). The manager and each assignment accept \"pointer\":true|false (default true). Both must be true for independent Web and pointer-reading Scene input. Only non-default keys are written.\ndesktop-policy --config FILE accepts version 2, mode off or auto, e.g. {\"version\":2,\"mode\":\"off\"}; default auto (automatic reasons on; layout without niri, sway, Hyprland or KWin IPC and idle without Wayland are unknown = open, full rate). off removes every automatic power reason (occluded, fullscreen, idle, locked, battery); manual pause stays.\nStatus reports the verified generation fence (owned_recovery) and attested recovery of a bound extinct prior epoch (service_recovery). Independent Scene/Video can be covered without delegation. Covered Web/Shared require the delegated unit policy, and Shared also requires a held generation scope.";
 
 #[path = "manager_controller_audio.rs"]
 mod controller_audio;
@@ -140,8 +115,8 @@ mod session_lock;
 #[path = "manager_service_recovery.rs"]
 mod service_recovery;
 
-#[path = "manager_intent.rs"]
-mod intent;
+#[path = "manager_memory.rs"]
+mod memory;
 #[path = "manager_settings.rs"]
 mod settings;
 
@@ -173,13 +148,12 @@ mod event_loop;
 mod latency;
 
 /// Commands that address outputs with `--output` (repeatable).
-const OUTPUT_ACTIONS: [&str; 7] = [
+const OUTPUT_ACTIONS: [&str; 6] = [
     "start",
     "stop",
     "recover",
     "pause",
     "resume",
-    "apply",
     "forget-output",
 ];
 
@@ -264,16 +238,11 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             "start",
             "stop",
             "change",
-            "apply",
             "recover",
             "quiesce",
             "pause",
             "resume",
-            "desktop-policy",
-            "set-assignment",
-            "set-wallpaper-audio",
-            "forget-output",
-            "set-settings"
+            "forget-output"
         ]
         .contains(&action.as_str()),
         "{HELP}"
@@ -281,7 +250,6 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     ensure!(
         options.keys().all(
             |key| ["--state-dir", "--config", "--intent-dir", "--settings"].contains(&key.as_str())
-                || SETTING_OPTIONS.contains(&key.as_str())
         ),
         "unknown manager option"
     );
@@ -310,7 +278,10 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             options.len() == 1 + usize::from(intent.is_some()) + usize::from(settings.is_some()),
             "serve only accepts --state-dir, --intent-dir and --settings"
         );
-        return serve(&directory, intent.as_deref(), settings.as_deref());
+        let settings = settings
+            .or_else(|| wlr_host_env::user_dirs::settings_file(&|name| std::env::var_os(name)))
+            .context("the settings directory is unknown: HOME is not set")?;
+        return serve(&directory, intent.as_deref(), &settings);
     }
     for option in ["--intent-dir", "--settings"] {
         ensure!(!options.contains_key(option), "{option} is serve-only");
@@ -324,92 +295,14 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         action != "forget-output" || !outputs.is_empty(),
         "forget-output requires --output"
     );
-    if action != "set-settings"
-        && let Some(option) = SETTING_OPTIONS
-            .iter()
-            .find(|option| options.contains_key(**option))
-    {
-        bail!("{option} is only valid with set-settings");
-    }
     // Internal CLI request form, translated to a control command by manager_client.rs.
     let mut request = json!({"command":action,"outputs":(!outputs.is_empty()).then_some(&outputs)});
-    if action == "set-settings" {
-        match (options.get("--config"), changed_settings(&options)?) {
-            (Some(path), None) => request["config"] = read_config_file(Path::new(path))?,
-            (None, Some(change)) => request["change"] = change,
-            _ => bail!(
-                "set-settings takes either --config FILE or some of --shared-processes true|false, --keep-recent COUNT, --keep-recent-for SECONDS"
-            ),
-        }
-    } else if action == "change" {
+    if action == "change" {
         request["config"] = read_change(options.get("--config").map(Path::new))?;
-    } else if action == "set-assignment" {
-        let path = options
-            .get("--config")
-            .context("set-assignment requires --config")?;
-        let body = read_config_file(Path::new(path))?;
-        if body.get("version").is_some() {
-            crate::config::require_config_version(&body)?;
-        }
-        // Check each assignment before sending and name its output on failure.
-        let assignments = body["assignments"]
-            .as_object()
-            .context("set-assignment config needs an assignments object")?;
-        let expected = body["expected_assignment"].as_object();
-        for (name, assignment) in assignments
-            .iter()
-            .chain(expected.into_iter().flatten())
-            .filter(|(_, assignment)| !assignment.is_null())
-        {
-            Assignment::parse(assignment)
-                .with_context(|| format!("set-assignment config: assignment of {name}"))?;
-        }
-        crate::config::Wallpapers::edits_from_document(&body)
-            .context("set-assignment config: wallpapers")?;
-        request["config"] = body;
-    } else if action == "set-wallpaper-audio" {
-        let path = options
-            .get("--config")
-            .context("set-wallpaper-audio requires --config")?;
-        let body = read_config_file(Path::new(path))?;
-        // The sound passes the same checks as a saved wallpaper record.
-        for key in ["audio", "expected_audio"] {
-            if let Some(audio) = body.get(key) {
-                crate::config::WallpaperAudio::parse(audio)
-                    .with_context(|| format!("set-wallpaper-audio config: {key}"))?;
-            }
-        }
-        request["config"] = body;
-    } else if matches!(action.as_str(), "apply" | "desktop-policy") {
-        let path = options
-            .get("--config")
-            .with_context(|| format!("{action} requires --config"))?;
-        request["config"] = if action == "desktop-policy" {
-            let file = File::from(rustix::fs::open(
-                path,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::NONBLOCK
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )?);
-            ensure!(
-                file.metadata()?.is_file(),
-                "manager config must be a regular file"
-            );
-            let mut bytes = Vec::new();
-            file.take(4097).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() <= 4096, "desktop policy exceeds byte limit");
-            let value: Value = serde_json::from_slice(&bytes)?;
-            desktop_policy::Policy::parse_mode(&value)?;
-            value
-        } else {
-            intent::read_desired_file(Path::new(path))?
-        };
     } else {
         ensure!(
             !options.contains_key("--config"),
-            "--config is only valid with change, apply, desktop-policy, set-assignment, set-wallpaper-audio or set-settings"
+            "--config is only valid with change"
         );
     }
     client::run(state_dir.as_deref(), &request)
@@ -481,9 +374,6 @@ enum ManagerCommand {
         /// Outputs the user chose a wallpaper for, with any origin.
         chosen: BTreeSet<String>,
     },
-    RemoveAssignment {
-        outputs: BTreeSet<String>,
-    },
     Start {
         outputs: Option<BTreeSet<String>>,
     },
@@ -499,22 +389,11 @@ enum ManagerCommand {
     Resume {
         outputs: Option<BTreeSet<String>>,
     },
-    DesktopPolicy {
-        mode: desktop_policy::Mode,
-    },
     Quiesce,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApplyOrigin {
-    Requested,
-    /// The user chose these wallpapers for these outputs (`set-assignment`).
-    Chosen,
-    /// Apply replaces the sound records in the selected document's scope.
-    Configuration {
-        restricted: bool,
-    },
-    WallpaperAudio,
     /// The settings file asks for it. The document is complete for the outputs
     /// that differ; those that are not selected stay stopped.
     Settings,
@@ -532,20 +411,8 @@ impl ManagerCommand {
             | Self::Recover { outputs }
             | Self::Pause { outputs }
             | Self::Resume { outputs } => outputs.as_ref(),
-            Self::RemoveAssignment { outputs } => Some(outputs),
-            Self::DesktopPolicy { .. } | Self::Quiesce => None,
+            Self::Quiesce => None,
         }
-    }
-
-    /// The user chose these wallpapers for these outputs.
-    fn chooses(&self) -> bool {
-        matches!(
-            self,
-            Self::Apply {
-                origin: ApplyOrigin::Chosen,
-                ..
-            }
-        )
     }
 
     /// The desired document carried by an Apply.
@@ -581,13 +448,11 @@ impl ManagerCommand {
     fn name(&self) -> &'static str {
         match self {
             Self::Apply { .. } => "apply",
-            Self::RemoveAssignment { .. } => "remove-assignment",
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
             Self::Recover { .. } => "recover",
             Self::Pause { .. } => "pause",
             Self::Resume { .. } => "resume",
-            Self::DesktopPolicy { .. } => "desktop-policy",
             Self::Quiesce => "quiesce",
         }
     }
@@ -2790,13 +2655,10 @@ struct Server {
     audio: BTreeMap<String, controller_audio::Slot>,
     recovery: owned_scope::Recovery,
     service_epoch: Option<service_recovery::Epoch>,
-    /// Boot-independent user intent (`serve --intent-dir`, decision `manager/intent-stored-outside-boot-store`).
-    intent: Option<intent::IntentStore>,
+    /// What the service remembers across boots (`serve --intent-dir`).
+    memory: Option<memory::Memory>,
     /// The person's settings file (`serve --settings`).
     settings: Option<std::sync::Arc<settings::Desk>>,
-    /// The start-up restore step is over: from now on every committed change
-    /// is also recorded in `intent`.
-    intent_restored: bool,
     /// Trusted helper paths of the installation, located at `serve`
     /// (decision `packaging/worker-paths-install-property`); unconfigured until then.
     installation: install::Installation,
@@ -3002,8 +2864,8 @@ struct Quiesce {
 }
 
 /// The boot-independent intent directory can seed a new boot store.
-fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Result<()> {
-    let intent_directory = intent;
+fn serve(directory: &Path, memory: Option<&Path>, settings: &Path) -> Result<()> {
+    let copy = memory.map(|directory| directory.join(settings::COPY));
     let store = Store::open(directory)?;
     // The lock is held, so a socket here is what a manager left that has ended.
     // At once: to `quiesce` a socket nobody listens on is a service that leaves.
@@ -3020,17 +2882,7 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
         Err(error) => return Err(error.into()),
     }
     store.prepare_boot_store()?;
-    // A new boot starts with an empty boot Store: seed it from the saved
-    // intent before the service epoch binds to it, so it is restored like a
-    // Store of this boot (decision `manager/intent-stored-outside-boot-store`).
-    let intent = match intent {
-        Some(intent_dir) => {
-            let intent = intent::IntentStore::open(intent_dir)?;
-            intent::seed_boot_store(&store, intent.intent())?;
-            Some(intent)
-        }
-        None => None,
-    };
+    let memory = memory.map(memory::Memory::open).transpose()?;
     let recovery = owned_scope::Recovery::probe_fence();
     // Before listener, helper handshakes or any backend admission. The same
     // writer lock remains held through recovery and the entire new manager.
@@ -3072,15 +2924,13 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
     // Everything `status` reports is set before the Hub's first snapshot:
     // `status` is answered from it outside the queue, so state set later would
     // change the status without any request (decision `power/desktop-policy-before-first-snapshot`).
-    // Automatic power reasons are on unless `desktop-policy off` was saved
-    // (decision `power/auto-reasons-on-by-default`). A signal source the desktop does not provide (no
+    // Automatic power reasons are on until the settings say otherwise (decision
+    // `power/auto-reasons-on-by-default`). A signal source the desktop does not provide (no
     // compositor layout adapter, no Wayland idle, no logind) is unavailable,
     // which counts as open at the full rate.
-    let mode = desktop_policy::Policy::load_saved(&server.store)?
-        .unwrap_or(desktop_policy::Mode::SERVICE_DEFAULT);
-    server.configure_desktop(mode)?;
-    server.intent = intent;
-    // Seen monitors live next to the intent; the watch reports from now on
+    server.configure_desktop(desktop_policy::Mode::SERVICE_DEFAULT)?;
+    server.memory = memory;
+    // The watch reports from now on
     // (decision `manager/output-registry`).
     server.load_output_registry()?;
     server.start_output_watch();
@@ -3094,15 +2944,11 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
             &bounded(&error),
         ));
     }
-    server.intent_restored = true;
     // What the restore has started stays where the file asks for the same.
-    if let Some(path) = settings {
-        let copy = intent_directory.map(|directory| directory.join(settings::COPY));
-        let home = wlr_host_env::user_dirs::home(wlr_host_env::user_dirs::Os::CURRENT, &|name| {
-            std::env::var_os(name)
-        });
-        server.follow_settings(settings::Desk::new(path, copy, home)?)?;
-    }
+    let home = wlr_host_env::user_dirs::home(wlr_host_env::user_dirs::Os::CURRENT, &|name| {
+        std::env::var_os(name)
+    });
+    server.follow_settings(settings::Desk::new(settings, copy, home)?)?;
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
     let front = std::sync::Arc::new(control::Front::new(
         std::sync::Arc::clone(&hub),
@@ -3204,7 +3050,7 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
         drained,
     ));
     server.finish_settings(drain_deadline);
-    server.finish_intent(drain_deadline, &urgent);
+    server.finish_memory(drain_deadline, &urgent);
     let endpoint_cleanup = if cleanup.is_ok() {
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -3498,17 +3344,17 @@ impl Server {
     /// (no budget term of its own), or sooner on an urgent stop. A write still
     /// stuck on the disk is only journaled: the boot Store holds the intent,
     /// so it changes neither the quiescence certificate nor the exit status.
-    fn finish_intent(&mut self, deadline: Instant, urgent: &wlr_platform::StopToken) {
-        let Some(intent) = self.intent.take() else {
+    fn finish_memory(&mut self, deadline: Instant, urgent: &wlr_platform::StopToken) {
+        let Some(memory) = self.memory.take() else {
             return;
         };
         let since = Instant::now();
-        let flush = intent.close(deadline, urgent);
+        let flush = memory.close(deadline, urgent);
         self.journal_stop_phase(
-            "intent-flush",
+            "memory-flush",
             format_args!(
                 r#","settled":{},"wait_ms":{}"#,
-                flush == intent::Flush::Settled,
+                flush == memory::Flush::Settled,
                 stop_millis(since.elapsed())
             ),
         );
@@ -3910,9 +3756,8 @@ impl Server {
             pictures: pictures::Pictures::default(),
             recovery: owned_scope::Recovery::default(),
             service_epoch: None,
-            intent: None,
+            memory: None,
             settings: None,
-            intent_restored: false,
             installation: install::Installation::unconfigured(),
             desktop,
             signals: desktop_signals::Signals::new(desktop_signals::Environment::for_manager()),
@@ -4023,7 +3868,6 @@ impl Server {
         // only when they differ from the defaults.
         self.desktop.manager().store_into(&mut desired);
         let (wallpapers, wallpaper_keys) = self.next_wallpapers();
-        let intent_desired = desired.clone();
         let mut doc = json!({"version":crate::config::STORE_VERSION,"revision":revision,
             "confirmed":serde_json::from_slice::<Value>(&confirmed.unwrap_or(&current).encode()?)?,
             "previous_confirmed":serde_json::from_slice::<Value>(&current.encode()?)?,
@@ -4050,25 +3894,6 @@ impl Server {
                     self.store_owed = false;
                 }
                 self.note_stopped(false);
-                // Once startup has restored the enabled set, a committed
-                // Store update can also update the disk-backed intent. Shared
-                // retirement can save failure facts during an accepted quiesce;
-                // keep those saves in the runtime Store before the reply.
-                if self.intent_restored
-                    && self.quiesce.is_none()
-                    && let Some(intent) = &mut self.intent
-                {
-                    // Handed to the intent writer, not written here. Not a
-                    // failure of this transaction: the boot Store already
-                    // holds it and rolling memory back would split the two.
-                    if let Err(error) = intent.record(intent::Intent {
-                        desired: intent_desired,
-                        enabled: self.enabled.clone(),
-                        wallpapers: self.wallpapers.clone(),
-                    }) {
-                        eprintln!("manager: saving boot-independent intent failed: {error:#}");
-                    }
-                }
                 Ok(())
             }
             Durability::VisibleNotSynced(reason) => {
@@ -4337,9 +4162,7 @@ impl Server {
                 origin,
                 removed,
                 ..
-            } if *origin != ApplyOrigin::Restore => {
-                self.stage_wallpaper_apply(config, *origin, removed)?
-            }
+            } if *origin != ApplyOrigin::Restore => self.stage_wallpaper_apply(config, removed)?,
             _ => BTreeSet::new(),
         };
         let stops_all = matches!(command, ManagerCommand::Stop { outputs: None });
@@ -4418,18 +4241,6 @@ impl Server {
         }
         let selected = command.outputs();
         let selects = |name: &str| selected.is_none_or(|set| set.contains(name));
-        if let ManagerCommand::DesktopPolicy { mode } = command {
-            let bytes = serde_json::to_vec(&desktop_policy::Policy::saved_value(mode))?;
-            if let Durability::VisibleNotSynced(reason) =
-                self.store.replace_desktop_policy(&bytes)?
-            {
-                self.uncertain = true;
-                bail!("desktop policy durability uncertain: {reason}");
-            }
-            self.configure_desktop(mode)?;
-            self.poll_desktop_policy()?;
-            return conn.finish(self);
-        }
         if matches!(
             command,
             ManagerCommand::Pause { .. } | ManagerCommand::Resume { .. }
@@ -4467,9 +4278,6 @@ impl Server {
                 .manual(&names, matches!(command, ManagerCommand::Pause { .. }))?;
             self.poll_desktop_policy()?;
             return conn.finish(self);
-        }
-        if let ManagerCommand::RemoveAssignment { outputs } = &command {
-            return self.remove_assignments(conn, outputs, stop);
         }
         // A desktop that cannot show a background refuses before anything is
         // started. Saved assignments are restored without this check: each output
@@ -4598,7 +4406,6 @@ impl Server {
         // `protocol/v2-without-groups`, review H N21). So does the same one
         // chosen again for an output that needs `recover`.
         let chosen_again = self.chosen_again(&command)?;
-        let chosen_by_user = command.chooses();
         let chosen = command.chosen().cloned().unwrap_or_default();
         let renewed: BTreeSet<String> = assignments
             .iter()
@@ -4748,8 +4555,6 @@ impl Server {
                     attempt::Asked::Start
                 } else if activation == Some(Activation::Recover) {
                     attempt::Asked::Recover
-                } else if chosen_by_user {
-                    attempt::Asked::Choice
                 } else {
                     attempt::Asked::Edit
                 },

@@ -265,17 +265,6 @@ impl ManagerPower {
         )?;
         let mut power = Self::default();
         if let Some(value) = fields.get("shared_processes") {
-            // A document without a version is a `set-settings` section: the
-            // current version. Older documents read the key as unknown.
-            let version = document
-                .get("version")
-                .and_then(Value::as_u64)
-                .unwrap_or(super::CURRENT_VERSION);
-            ensure!(
-                version >= super::SHARED_PROCESSES_VERSION,
-                "manager.shared_processes requires config version {}",
-                super::SHARED_PROCESSES_VERSION
-            );
             power.shared_processes = value
                 .as_bool()
                 .context("manager.shared_processes must be a boolean")?;

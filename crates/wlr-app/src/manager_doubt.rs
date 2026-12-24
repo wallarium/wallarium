@@ -267,13 +267,7 @@ impl Server {
     /// the user's choice answers the requirement as `recover` does, also when
     /// it is the same wallpaper (decision `groups/new-intent-clears-recovery`).
     pub(super) fn chosen_again(&self, command: &ManagerCommand) -> Result<BTreeSet<String>> {
-        let ManagerCommand::Apply {
-            config,
-            origin,
-            chosen,
-            ..
-        } = command
-        else {
+        let ManagerCommand::Apply { config, chosen, .. } = command else {
             return Ok(BTreeSet::new());
         };
         Ok(config["assignments"]
@@ -281,7 +275,7 @@ impl Server {
             .context("a chosen assignment is missing")?
             .iter()
             .filter_map(|assignment| assignment["output"].as_str())
-            .filter(|name| *origin == ApplyOrigin::Chosen || chosen.contains(*name))
+            .filter(|name| chosen.contains(*name))
             .filter(|name| {
                 !self.sound_only_outputs.contains(*name) && self.output_requires_recovery(name)
             })

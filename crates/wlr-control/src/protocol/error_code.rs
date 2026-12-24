@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Assignment, RefusedKey, RejectionCode, WallpaperAudio, envelope::ProtocolRange};
+use super::{RefusedKey, RejectionCode, envelope::ProtocolRange};
 
 /// Longest `message` the manager sends, in bytes.
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 2048;

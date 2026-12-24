@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::{
     ErrorBody, ErrorCode, Event, Keys, OutputSet, OutputStatus, ProtocolRange, Reply, Request,
-    ServerFrame, ServerHello, SettingsChange, Stage, Status, WallpaperAudio, WallpaperChange,
+    ServerFrame, ServerHello, SettingsChange, Stage, Status, WallpaperChange,
 };
 
 /// Message of a `conflict` over the core.
@@ -80,7 +80,11 @@ impl CoreRequest {
                     .find_map(|known| known.name.clone())
                     .unwrap_or_else(|| wallpaper.to_string_lossy().into_owned());
                 let mut set = Keys::new();
-                set.extend(audio.volume.map(|volume| ("volume".to_owned(), volume.into())));
+                set.extend(
+                    audio
+                        .volume
+                        .map(|volume| ("volume".to_owned(), volume.into())),
+                );
                 set.extend(audio.mute.map(|mute| ("mute".to_owned(), mute.into())));
                 Request::Change(SettingsChange {
                     wallpapers: vec![WallpaperChange {

@@ -21,9 +21,6 @@ pub(crate) const MAX_BYTES: usize = 1 << 20;
 /// `wallpapers`) and structured failures.
 pub(crate) const STORE_VERSION: u64 = 6;
 pub(crate) const BOOT_STORE_FILE: &str = "manager.json";
-pub(crate) const DESKTOP_POLICY_FILE: &str = "desktop-policy.json";
-pub(crate) const DESKTOP_POLICY_MAX_BYTES: usize = 4096;
-pub(crate) const INTENT_FILE: &str = "intent.json";
 pub(crate) const OUTPUTS_FILE: &str = "outputs.json";
 pub(crate) const SERVICE_EPOCH_FILE: &str = "service-epoch.json";
 pub(crate) const SERVICE_EPOCH_MAX_BYTES: usize = MAX_BYTES * 3;
@@ -41,11 +38,8 @@ pub(crate) fn saved_failure(value: &Value) -> Result<wlr_control::protocol::Prob
     Ok(problem)
 }
 
-/// Config schema with `manager.shared_processes` (decision `shared/auto-topology`).
-pub(crate) const SHARED_PROCESSES_VERSION: u64 =
-    wlr_control::protocol::SHARED_PROCESSES_VERSION as u64;
 /// The only desired schema this release reads and writes.
-pub(crate) const CURRENT_VERSION: u64 = wlr_control::protocol::DESIRED_VERSION as u64;
+pub(crate) const CURRENT_VERSION: u64 = 11;
 /// User property values per assignment; project definitions are bounded at 4096.
 const MAX_USER_PROPERTIES: usize = 4096;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -1271,20 +1265,6 @@ impl Store {
 
     pub fn read(&self) -> Result<Option<Vec<u8>>> {
         self.read_entry(BOOT_STORE_FILE, MAX_BYTES)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_desktop_policy(&self) -> Result<Option<Vec<u8>>> {
-        self.read_entry(DESKTOP_POLICY_FILE, DESKTOP_POLICY_MAX_BYTES)
-    }
-    pub(crate) fn replace_desktop_policy(&self, bytes: &[u8]) -> Result<Durability> {
-        self.replace_entry(DESKTOP_POLICY_FILE, bytes, DESKTOP_POLICY_MAX_BYTES)
-    }
-
-    /// The boot-independent user intent (decision `manager/intent-stored-outside-boot-store`); only in a Store
-    /// opened on the `--intent-dir` directory.
-    pub(crate) fn replace_intent(&self, bytes: &[u8]) -> Result<Durability> {
-        self.replace_entry(INTENT_FILE, bytes, MAX_BYTES)
     }
 
     /// The registry of seen monitors (decision `manager/output-registry`).

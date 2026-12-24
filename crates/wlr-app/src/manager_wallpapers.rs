@@ -16,11 +16,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use wlr_control::protocol::{self, ErrorCode};
+use wlr_control::protocol::ErrorCode;
 
-use super::{
-    ApplyOrigin, ManagerCommand, Server, Stage, Worker, control, group_runtime::GroupWorker,
-};
+use super::{Server, Stage, Worker, control, group_runtime::GroupWorker};
 use crate::config::{
     Assignment, Config, Durability, MAX_BYTES, Store, WallpaperAudio, Wallpapers, wallpaper_key,
 };
@@ -348,37 +346,20 @@ impl Server {
     pub(super) fn stage_wallpaper_apply(
         &mut self,
         config: &mut Value,
-        origin: ApplyOrigin,
         removed: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>> {
         let invalid = |error: anyhow::Error| {
             control::Refusal::new(ErrorCode::InvalidRequest, format!("{error:#}"))
         };
-        let mut edits = Wallpapers::edits_from_document(config).map_err(invalid)?;
-        if edits.is_empty() && !matches!(origin, ApplyOrigin::Configuration { .. }) {
+        let edits = Wallpapers::edits_from_document(config).map_err(invalid)?;
+        if edits.is_empty() {
             return Ok(BTreeSet::new());
         }
         let assignments = Config::parse(&serde_json::to_vec(config)?)
             .map_err(invalid)?
             .assignments;
-        if let ApplyOrigin::Configuration { restricted } = origin {
-            let keys: BTreeSet<_> = assignments
-                .iter()
-                .filter_map(|assignment| wallpaper_key(assignment).ok())
-                .collect();
-            if restricted {
-                edits.retain(|key, _| keys.contains(key));
-            }
-            for key in keys {
-                edits.entry(key).or_default();
-            }
-        }
         self.check_wallpaper_edits(&assignments, &edits)?;
-        let (mut added, mut blocked) = self.wallpaper_sound_outputs(
-            &edits,
-            &assignments,
-            origin == ApplyOrigin::WallpaperAudio,
-        );
+        let (mut added, mut blocked) = self.wallpaper_sound_outputs(&edits, &assignments);
         // What goes takes no new sound.
         added.retain(|name| !removed.contains(name));
         blocked.retain(|name| !removed.contains(name));
@@ -390,9 +371,7 @@ impl Server {
             .as_array_mut()
             .expect("the parsed config has an assignments array")
             .extend(values);
-        if !edits.is_empty() {
-            self.pending_wallpapers = Some(edits);
-        }
+        self.pending_wallpapers = Some(edits);
         self.sound_only_outputs = added.into_iter().collect();
         Ok(blocked)
     }
@@ -490,7 +469,6 @@ impl Server {
         &self,
         edits: &BTreeMap<PathBuf, WallpaperAudio>,
         explicit: &[Assignment],
-        include_unchanged: bool,
     ) -> (Vec<String>, BTreeSet<String>) {
         let named: BTreeSet<_> = explicit
             .iter()
@@ -498,7 +476,7 @@ impl Server {
             .collect();
         let affected = edits
             .iter()
-            .filter(|(key, sound)| include_unchanged || **sound != self.wallpapers.audio(key))
+            .filter(|(key, sound)| **sound != self.wallpapers.audio(key))
             .flat_map(|(key, _)| self.enabled_outputs_of_wallpaper(key))
             .filter(|name| !named.contains(name.as_str()));
         let mut launchable = Vec::new();
@@ -511,81 +489,6 @@ impl Server {
             }
         }
         (launchable, blocked)
-    }
-
-    /// `set-wallpaper-audio` (decision `audio/sound-belongs-to-wallpaper`):
-    /// replaces the sound of an assigned or remembered wallpaper in one revision.
-    /// With no enabled output showing it the record is only stored; else
-    /// every such output is rebuilt with the new sound and ends in its own
-    /// terminal `transaction` (an output in recovery fails alone with
-    /// `recovery-required`).
-    pub(super) fn set_wallpaper_audio(
-        &mut self,
-        conn: &mut control::ControlConn<'_>,
-        key: PathBuf,
-        audio: &protocol::WallpaperAudio,
-        expected: Option<protocol::WallpaperAudio>,
-        stop: &wlr_platform::StopToken,
-    ) -> Result<()> {
-        let invalid = |message: String| {
-            anyhow::Error::new(control::Refusal::new(ErrorCode::InvalidRequest, message))
-        };
-        let sound =
-            WallpaperAudio::from_wire(audio).map_err(|error| invalid(format!("{error:#}")))?;
-        if !self.wallpaper_assigned(&key) && !self.wallpapers.contains(&key) {
-            return Err(invalid(format!(
-                "wallpaper {} has no assignment and no remembered record; its key is status.wallpapers[].key",
-                key.display()
-            )));
-        }
-        let current = self.wallpapers.audio(&key).wire();
-        // Compared in canonical form: a default written out equals the
-        // omitted one, and no record compares as `{}`.
-        if let Some(expected) = expected
-            && expected.canonical() != current
-        {
-            let mut refusal = control::Refusal::new(
-                ErrorCode::Conflict,
-                "the sound of the wallpaper changed since the client read it; reapply the change to the current sound in this error and send it again",
-            );
-            refusal.audio = Some(current);
-            return Err(refusal.into());
-        }
-        let outputs = self.enabled_outputs_of_wallpaper(&key);
-        conn.set_wallpaper_outputs(outputs.clone());
-        if outputs.is_empty() {
-            anyhow::ensure!(
-                !self.uncertain,
-                control::Refusal::new(
-                    ErrorCode::DurabilityUncertain,
-                    "manager durability is uncertain; mutating requests refused",
-                )
-            );
-            self.offer_next_revision(conn, stop)?;
-            self.pending_wallpapers = Some(BTreeMap::from([(key, sound)]));
-            let saved = self.persist(None, self.runtime_active());
-            self.pending_wallpapers = None;
-            saved?;
-            return conn.finish(self);
-        }
-        let text = key
-            .to_str()
-            .context("wallpaper key is not UTF-8")
-            .map_err(|error| invalid(format!("{error:#}")))?
-            .to_owned();
-        let config = json!({"version":protocol::DESIRED_VERSION,"assignments":[],
-            "wallpapers":{text:{"audio":sound.value()}}});
-        self.request_with(
-            conn,
-            ManagerCommand::Apply {
-                config,
-                outputs: None,
-                origin: ApplyOrigin::WallpaperAudio,
-                removed: BTreeSet::new(),
-                chosen: BTreeSet::new(),
-            },
-            stop,
-        )
     }
 
     /// The sound of the wallpaper `assignment` shows, by its saved key when

@@ -372,7 +372,6 @@ impl Server {
         &self,
         key: &str,
         assignment: &Assignment,
-        includes: impl Fn(&str) -> bool,
     ) -> Result<Vec<(String, PropertyValue)>> {
         let names = self
             .live_properties
@@ -380,7 +379,6 @@ impl Server {
             .get(key)
             .into_iter()
             .flatten()
-            .filter(|name| includes(name))
             .cloned()
             .collect();
         effective_values(assignment, names)
@@ -392,8 +390,6 @@ impl Server {
         &mut self,
         key: &str,
         output: &str,
-        includes: impl Fn(&str) -> bool,
-        mode: wlr_control::protocol::ApplyMode,
         revisions: &mut BTreeMap<String, u64>,
     ) -> Result<()> {
         let running = if key.starts_with("@shared:") {
@@ -403,7 +399,7 @@ impl Server {
         };
         if !running {
             if let Some(names) = self.live_properties.previewed.get_mut(key) {
-                names.retain(|name| !includes(name));
+                names.clear();
             }
             return Ok(());
         }
@@ -411,10 +407,9 @@ impl Server {
             .desired
             .get(output)
             .with_context(|| format!("no assignment for output {output:?}"))?;
-        let saved = self.previewed_values(key, assignment, includes)?;
-        let preview = mode == wlr_control::protocol::ApplyMode::Preview;
+        let saved = self.previewed_values(key, assignment)?;
         for (name, value) in in_revision_order(saved, revisions) {
-            self.send_live(key, &name, value, preview, revisions)?;
+            self.send_live(key, &name, value, true, revisions)?;
             self.live_properties.clear_previewed(key, &name);
         }
         Ok(())

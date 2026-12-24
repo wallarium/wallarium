@@ -4,9 +4,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Capability, Dependency, PropertyValue, Reply, SettingsChange, valid_output_name,
-};
+use super::{Capability, Dependency, PropertyValue, Reply, SettingsChange, valid_output_name};
 
 /// The `request` member of a client frame.
 ///
@@ -185,7 +183,7 @@ impl Request {
             Self::Change(_) => Some(Capability::Change),
             Self::PreviewProperties { .. } | Self::RevertPreview { .. } => {
                 Some(Capability::PreviewProperties)
-            },
+            }
             Self::Status {}
             | Self::Start { .. }
             | Self::Stop { .. }
@@ -202,9 +200,7 @@ impl Request {
     /// `subscribe` has no result: it is answered with events.
     pub fn expects(&self, reply: &Reply) -> bool {
         match self {
-            Self::Status {}
-            | Self::Pause { .. }
-            | Self::Resume { .. } => {
+            Self::Status {} | Self::Pause { .. } | Self::Resume { .. } => {
                 matches!(reply, Reply::Status(_))
             }
             Self::ListOutputs {} => matches!(reply, Reply::Outputs { .. }),
@@ -215,7 +211,9 @@ impl Request {
             | Self::Stop { .. }
             | Self::Recover { .. }
             | Self::ForgetOutput { .. } => matches!(reply, Reply::Accepted { .. }),
-            Self::PreviewProperties { .. } | Self::RevertPreview { .. } => matches!(reply, Reply::Property { .. }),
+            Self::PreviewProperties { .. } | Self::RevertPreview { .. } => {
+                matches!(reply, Reply::Property { .. })
+            }
             Self::Quiesce {} => matches!(reply, Reply::Quiesced { .. }),
         }
     }
