@@ -1,35 +1,46 @@
 //! A person's settings (`config.toml`): reading, problems with their place,
-//! edits, and the file they are in.
+//! edits, the file they are in, and what they ask for on each monitor.
 //!
-//! The crate looks for no wallpapers, decides nothing about what is shown and
-//! builds no sentences: a [`Problem`] carries a code and parameters, and the
+//! The crate looks for no wallpapers, does not decide when something is shown
+//! and builds no sentences: a [`Problem`] carries a code and parameters, and the
 //! program that shows it chooses the words (decision `architecture/one-settings-file`).
 //!
 //! - [`read`] returns the valid settings and every problem of the text.
 //! - [`edit`] changes single keys and leaves every other byte as it was.
 //! - `SettingsFile` reads the file and edits it without losing what the person
 //!   saves at the same time (Unix).
-//! - [`Monitor`] answers which values act on a monitor, where a choice for it
-//!   is written, and what its section is called.
+//! - [`Monitor`] answers which values act on a monitor and what its section is
+//!   called.
+//! - [`resolve`] turns settings into assignments for a [`Machine`].
+//! - [`read_change`] reads a request; [`Choice`] knows where a value for certain
+//!   monitors is written.
 
+mod choice;
 mod edit;
 #[cfg(unix)]
 mod file;
+mod machine;
 mod monitor;
 mod names;
 mod problem;
 mod read;
+mod request;
+mod resolve;
 mod settings;
 mod syntax;
 mod value;
 
+pub use choice::{Choice, Chosen};
 pub use edit::{Change, edit};
 #[cfg(unix)]
 pub use file::{ReadError, SettingsFile, UpdateError};
-pub use monitor::{Effective, EffectiveMonitor, Monitor, Source, place_choice, unmatched_hint};
+pub use machine::{Absent, Base, Library, Machine, Project};
+pub use monitor::{Effective, EffectiveMonitor, Monitor, Source, unmatched_hint};
 pub use names::{FolderName, MonitorName, OneMonitor, Shown, UserPath, WallpaperName};
 pub use problem::{Expected, Place, Problem, ProblemKind, Severity};
 pub use read::{MAX_BYTES, Reading, read};
+pub use request::{Refusal, RefusalKind, Wanted, read_change};
+pub use resolve::{Planned, Remark, RemarkKind, Resolved, resolve};
 pub use settings::{
     IdleAfter, InputSection, InputSetting, KeepRecent, KeepRecentFor, LibrarySection,
     LibrarySetting, MonitorSection, MonitorSetting, PerformanceSection, PerformanceSetting,

@@ -1,10 +1,19 @@
 mod edits;
 mod generated;
+mod machine;
 mod monitors;
 mod reading;
 
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use wlr_control::protocol::{Dependency, PlaybackRate, ProjectKind, PropertyValue, RejectionCode};
+
 use crate::{
-    Finite, Monitor, MonitorName, OneMonitor, Property, Reading, Settings, WallpaperName, read,
+    Absent, Base, Finite, Library, Monitor, MonitorName, OneMonitor, Project, Property, Reading,
+    Settings, WallpaperName, read,
 };
 
 /// The short example of the documentation.
@@ -104,5 +113,91 @@ impl Dice {
 
     pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len())]
+    }
+}
+
+/// Wallpapers of an imaginary machine: directories by name, projects by directory.
+#[derive(Default)]
+struct Shelf {
+    names: BTreeMap<String, PathBuf>,
+    projects: BTreeMap<PathBuf, Result<Project, Absent>>,
+}
+
+impl Shelf {
+    fn put(mut self, name: &str, project: Result<Project, Absent>) -> Self {
+        let directory = Path::new("/shelf").join(name);
+        self.names.insert(name.to_owned(), directory.clone());
+        self.projects.insert(directory, project);
+        self
+    }
+
+    fn with(self, name: &str, kind: ProjectKind) -> Self {
+        self.put(name, Ok(project(kind)))
+    }
+
+    fn with_preset(self, name: &str, base: &str, kind: ProjectKind) -> Self {
+        let directory = Path::new("/shelf").join(base);
+        let preset = Project {
+            base: Some(Base {
+                name: wallpaper(base),
+                directory: directory.clone(),
+            }),
+            dependencies: vec![Dependency {
+                id: base.to_owned(),
+                root: directory,
+            }],
+            ..project(kind)
+        };
+        self.put(name, Ok(preset))
+    }
+
+    /// A second name of the wallpaper `of`.
+    fn with_name(mut self, name: &str, of: &str) -> Self {
+        let directory = self.names[of].clone();
+        self.names.insert(name.to_owned(), directory);
+        self
+    }
+}
+
+fn project(kind: ProjectKind) -> Project {
+    let speeds = |highest| {
+        let rate = |hundredths| PlaybackRate::from_hundredths(hundredths).expect("a rate");
+        Some(rate(25)..=rate(highest))
+    };
+    Project {
+        kind,
+        base: None,
+        speeds: match kind {
+            ProjectKind::Scene => speeds(400),
+            ProjectKind::Video => speeds(200),
+            _ => None,
+        },
+        dependencies: Vec::new(),
+        assets: None,
+    }
+}
+
+impl Library for Shelf {
+    fn find(&self, name: &WallpaperName) -> Option<PathBuf> {
+        self.names.get(&name.to_string()).cloned()
+    }
+
+    fn project(&self, directory: &Path) -> Result<Project, Absent> {
+        self.projects[directory].clone()
+    }
+
+    /// Every wallpaper has the properties of the examples.
+    fn property(
+        &self,
+        _: &Path,
+        name: &str,
+        value: &Property,
+    ) -> Result<PropertyValue, RejectionCode> {
+        match (name, value) {
+            ("schemecolor" | "city", Property::Text(text)) => Ok(PropertyValue::Text(text.clone())),
+            ("showclock", Property::Switch(on)) => Ok(PropertyValue::Bool(*on)),
+            ("schemecolor" | "city" | "showclock", _) => Err(RejectionCode::TypeMismatch),
+            _ => Err(RejectionCode::UnknownProperty),
+        }
     }
 }

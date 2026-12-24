@@ -52,6 +52,7 @@ macro_rules! closed_code_enum {
 
 mod assignment;
 mod capability;
+mod change;
 pub mod core;
 mod envelope;
 mod error_code;
@@ -76,6 +77,7 @@ pub use assignment::{
 };
 pub use assignment::{FPS_RANGE, MAX_FPS};
 pub use capability::{Capability, CapabilityParseError};
+pub use change::{Keys, MonitorsChange, SettingsChange, WallpaperChange};
 pub use envelope::{
     CORE_VERSION, ClientFrame, ClientHello, Contract, Offer, PROTOCOL_VERSION, ProtocolRange,
     ServerFrame, ServerHello,
