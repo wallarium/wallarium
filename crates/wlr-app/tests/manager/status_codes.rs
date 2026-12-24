@@ -782,7 +782,7 @@ fn status_code_unconfirmed_previous_manager_is_named_on_each_output() {
     restarted.enter_service(
         service_recovery::synthetic_bootstrap(&restarted.store, &state, 100),
         owned_scope::Recovery::default(),
-        Some(previous::Previous::for_test(&state, std::process::id())),
+        previous::Previous::for_test(&state, std::process::id()),
     );
     restarted.memory_roots = memory_roots(&fixture.root);
     let status = wire_status(&restarted);

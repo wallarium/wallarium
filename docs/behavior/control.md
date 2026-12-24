@@ -1336,8 +1336,9 @@ JSON-объекту в строке, без обёртки `event`. От себ�
 - `revision` — номер последнего сохранённого намерения.
 - `durability_unknown` — устойчивость последней записи не подтверждена:
   мутации, кроме `stop`, отклоняются (`durability-uncertain`) до восстановления.
-- `previous_owner_unconfirmed` — ещё живы процессы прежнего manager. До их конца мутации
-  получают `recovery-required`, обои не запускаются; потом запускаются сами.
+- `previous_owner_unconfirmed` — процессы прежнего manager ещё живы, или это не удалось узнать. До их
+  конца обои не запускаются, потом запускаются сами. `stop`, `pause`, `resume`, `desktop-policy` и
+  `quiesce` принимаются, остальные мутации получают `recovery-required`.
 - Назначения `confirmed` и `desired` — в формате файла назначений.
 - **Проблемы** — `last_error` (manager целиком), `outputs[].last_failure`,
   `outputs[].recovery` и `process.restart.reason` — это `null` или объект
@@ -1359,7 +1360,7 @@ JSON-объекту в строке, без обёртки `event`. От себ�
   | `script-worker-missing` | Обоям нужен SceneScript, а доверенного script worker нет. Самая конкретная причина: если сбой вызван этим, код — он, а не `activation-failed` или `restart-blocked` | `recovery`, `last_failure`, `restart.reason` |
   | `observation-failed` | Manager потерял канал управления работающего процесса показа | `recovery`, `last_failure` |
   | `cleanup-unconfirmed` | Прежний процесс показа не завершился к сроку: его выход, область или поверхности не подтверждены. Обои запустятся сами, когда конец доказан | `recovery`, `restart.reason`, `last_failure` |
-  | `previous-manager-unconfirmed` | Ещё живы процессы прежнего manager (и `previous_owner_unconfirmed`), `message` их называет. Обои запустятся сами, когда они завершатся | `recovery` |
+  | `previous-manager-unconfirmed` | Процессы прежнего manager ещё живы, или это не удалось узнать (и `previous_owner_unconfirmed`); `message` называет их или причину. Обои запустятся сами, когда они завершатся | `recovery` |
   | `restart-exhausted` | Обои падали или теряли compositor пять раз подряд или десять раз за час (`restart.state: exhausted`) | `recovery` |
   | `restart-blocked` | Обои не дошли до первого кадра, и вернуться не к чему: повтор дал бы тот же сбой (`restart.state: blocked`). Сам сбой — в `last_failure` | `recovery`, `restart.reason` |
   | `gpu-lost` | Видеокарта потеряна дважды за час, пока показывались эти обои. Виновник неизвестен. После первой потери код — `process-exited`, и обои запускаются снова. Потеря у процесса, пережившего сон машины, в счёт двух не идёт | `last_failure`, `restart.reason` |

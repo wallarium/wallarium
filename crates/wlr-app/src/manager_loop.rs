@@ -88,17 +88,11 @@ pub(super) fn run(
             ));
             failed = true;
         }
-        if let Err(error) = server.poll_previous(stop) {
-            server.last_error = Some(crate::manager::problem(
-                wlr_control::protocol::ProblemCode::InternalError,
-                &bounded(&error),
-            ));
-            failed = true;
-        }
         if session_over {
             publisher.publish(server);
             break;
         }
+        server.poll_previous(stop);
         let consumed = match inputs.receiver.try_next_control() {
             Ok(Some(dispatch)) => {
                 if let Some(dispatch) = dispatch {
@@ -279,6 +273,12 @@ impl Server {
         due = earliest(due, self.recovery.spare_deadline());
         due = earliest(due, self.recovery.parked_deadline());
         due = earliest(due, self.picture_deadline());
+        due = earliest(
+            due,
+            self.previous
+                .as_ref()
+                .and_then(previous::Previous::deadline),
+        );
         for worker in self.active.values() {
             if !matches!(worker.stage, Stage::Active | Stage::Waiting) {
                 return tick;

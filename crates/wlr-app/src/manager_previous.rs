@@ -11,17 +11,29 @@ use std::os::{
     fd::BorrowedFd,
     unix::{ffi::OsStrExt, fs::MetadataExt},
 };
+use wlr_control::protocol::Problem;
 
-const MAX_GROUPS: usize = 256;
-const MAX_PROCESSES: usize = 512;
+/// How long after a failed search the next one follows.
+const SEARCH_AGAIN: Duration = Duration::from_millis(200);
+/// How long an area nobody can read holds the start while no display process
+/// is known: the kernel may refuse it for good.
+const UNREADABLE_AREA: Duration = Duration::from_secs(10);
+/// Processes watched at once, a descriptor each. The search is repeated when
+/// they have ended, so the others are met then.
+const WATCHED: usize = 32;
 
-/// At least one process of an earlier manager runs. While this value exists
-/// the manager launches nothing.
+/// While this value exists a process of an earlier manager may run, and the
+/// manager launches nothing.
 pub(super) struct Previous {
     directory: PathBuf,
     /// The process area of this service, if the manager runs as one.
     scope: Option<cgroup::Group>,
     running: Vec<Running>,
+    /// The last search found nobody but did not see everything.
+    unseen: Option<Unseen>,
+    /// The area was given up as unreadable.
+    unread: bool,
+    problem: Problem,
 }
 
 struct Running {
@@ -29,36 +41,100 @@ struct Running {
     name: String,
 }
 
+struct Unseen {
+    since: Instant,
+    again: Instant,
+}
+
+/// What is known about the processes of an earlier manager.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Known {
+    /// Some run, or it could not be found out.
+    Waits,
+    /// None is left. `proven`: everything was looked through.
+    Gone { proven: bool },
+}
+
 impl Previous {
-    /// `None`: every process of an earlier manager has ended. Asked before
-    /// this manager starts any process.
-    pub(super) fn find(directory: &Path, scope: Option<cgroup::Group>) -> Result<Option<Self>> {
-        let mut previous = Self {
+    /// Nothing is known before the first [`Self::check`].
+    pub(super) fn new(directory: &Path, scope: Option<cgroup::Group>) -> Self {
+        Self {
             directory: directory.to_owned(),
             scope,
             running: Vec::new(),
-        };
-        previous.look()?;
-        Ok((!previous.running.is_empty()).then_some(previous))
+            unseen: None,
+            unread: false,
+            problem: crate::manager::problem(ProblemCode::PreviousManagerUnconfirmed, ""),
+        }
     }
 
-    /// Whether all have ended. One of them may have started another before it
-    /// ended, so the last end is followed by another look.
-    pub(super) fn ended(&mut self) -> Result<bool> {
-        let mut failed = Ok(());
+    /// Asks the kernel. A process may have started another one before it
+    /// ended, so the last end is followed by another search.
+    pub(super) fn check(&mut self, now: Instant) -> Known {
+        // A process that cannot be asked counts as running.
         self.running
-            .retain(|running| match running.process.unchanged() {
-                Ok(runs) => runs,
-                Err(error) => {
-                    failed = Err(error);
-                    true
-                }
-            });
-        failed?;
-        if self.running.is_empty() {
-            self.look()?;
+            .retain(|running| running.process.unchanged().unwrap_or(true));
+        if !self.running.is_empty() || self.unseen.as_ref().is_some_and(|last| now < last.again) {
+            self.tell();
+            return Known::Waits;
         }
-        Ok(self.running.is_empty())
+        let area = self.scope.as_ref().map_or(Ok(BTreeSet::new()), |scope| {
+            scope
+                .processes(usize::MAX, usize::MAX)
+                .map(BTreeSet::from_iter)
+                .map_err(anyhow::Error::from)
+        });
+        let displays = display_processes(&self.directory);
+        let displays_seen = displays.is_ok();
+        let mut failure = None;
+        let mut found = BTreeSet::new();
+        for part in [displays, area] {
+            match part {
+                Ok(pids) => found.extend(pids),
+                Err(error) => failure = Some(error),
+            }
+        }
+        let mut asked_all = true;
+        for pid in found {
+            if self.running.len() == WATCHED {
+                break;
+            }
+            match foreign(pid) {
+                Ok(Some(running)) => self.running.push(running),
+                Ok(None) => {}
+                Err(error) => {
+                    asked_all = false;
+                    failure = Some(error);
+                }
+            }
+        }
+        if !self.running.is_empty() {
+            self.unseen = None;
+            self.tell();
+            return Known::Waits;
+        }
+        let Some(failure) = failure else {
+            return Known::Gone {
+                proven: !self.unread,
+            };
+        };
+        let since = self.unseen.as_ref().map_or(now, |last| last.since);
+        if displays_seen && asked_all && now.duration_since(since) >= UNREADABLE_AREA {
+            eprintln!(
+                "manager: the process area of the service cannot be read ({failure:#}); no display process of the previous manager runs, starting"
+            );
+            self.scope = None;
+            self.unread = true;
+            return Known::Gone { proven: false };
+        }
+        self.unseen = Some(Unseen {
+            since,
+            again: now + SEARCH_AGAIN,
+        });
+        self.say(format!(
+            "looking for processes of the previous manager failed and is repeated: {failure:#}; the wallpapers start by themselves then"
+        ));
+        Known::Waits
     }
 
     /// Readable once a process has ended.
@@ -66,60 +142,77 @@ impl Previous {
         self.running.iter().map(|running| running.process.exit_fd())
     }
 
-    /// What the manager waits for, for the status and the journal.
-    pub(super) fn message(&self) -> String {
+    /// When the search is repeated without an event.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.unseen
+            .as_ref()
+            .filter(|_| self.running.is_empty())
+            .map(|last| last.again)
+    }
+
+    /// What the manager waits for.
+    pub(super) fn problem(&self) -> &Problem {
+        &self.problem
+    }
+
+    pub(super) fn message(&self) -> &str {
+        self.problem.message.as_deref().unwrap_or_default()
+    }
+
+    fn tell(&mut self) {
+        if self.running.is_empty() {
+            return;
+        }
         let list: Vec<String> = self
             .running
             .iter()
             .map(|running| format!("{} ({})", running.process.lifetime().pid, running.name))
             .collect();
-        format!(
+        self.say(format!(
             "waiting for processes of the previous manager to end: {}; the wallpapers start by themselves then",
             list.join(", ")
-        )
+        ));
     }
 
-    fn look(&mut self) -> Result<()> {
-        let mut found = display_processes(&self.directory)?;
-        if let Some(scope) = &self.scope {
-            match scope.processes(MAX_GROUPS, MAX_PROCESSES) {
-                Ok(members) => found.extend(members),
-                Err(error) => eprintln!(
-                    "manager: listing the processes of the service: {error}; only its display processes are looked for"
-                ),
-            }
+    /// The journal gets each message once.
+    fn say(&mut self, message: String) {
+        if self.message() != message {
+            eprintln!("manager: {message}");
+            self.problem =
+                crate::manager::problem(ProblemCode::PreviousManagerUnconfirmed, &message);
         }
-        for pid in found {
-            if started_by_this_manager(pid)? {
-                continue;
-            }
-            let Some(id) = i32::try_from(pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            else {
-                continue;
-            };
-            if let Some(process) = pinned(id)? {
-                self.running.push(Running {
-                    process,
-                    name: process_name(pid),
-                });
-            }
-        }
-        Ok(())
     }
+}
 
-    #[cfg(test)]
+/// `pid` held by a pidfd; `None` for this manager, what it started, and a
+/// process that has ended meanwhile.
+fn foreign(pid: u32) -> Result<Option<Running>> {
+    if started_by_this_manager(pid)? {
+        return Ok(None);
+    }
+    let Some(id) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return Ok(None);
+    };
+    Ok(pinned(id)?.map(|process| Running {
+        process,
+        name: process_name(pid),
+    }))
+}
+
+#[cfg(test)]
+impl Previous {
+    /// `pid` counts as a process of the previous manager.
     pub(super) fn for_test(directory: &Path, pid: u32) -> Self {
         let id = rustix::process::Pid::from_raw(pid as i32).unwrap();
-        Self {
-            directory: directory.to_owned(),
-            scope: None,
-            running: vec![Running {
-                process: pinned(id).unwrap().expect("the process runs"),
-                name: "fixture".into(),
-            }],
-        }
+        let mut previous = Self::new(directory, None);
+        previous.running.push(Running {
+            process: pinned(id).unwrap().expect("the process runs"),
+            name: "fixture".into(),
+        });
+        previous
     }
 }
 
@@ -177,4 +270,4 @@ fn control_socket(line: &[u8]) -> Option<&Path> {
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/manager/previous.rs"]
-mod tests;
+pub(super) mod tests;

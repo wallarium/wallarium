@@ -1614,6 +1614,7 @@ impl Server {
                 // once it is gone, the restart status describes recovery.
                 let recovery = self
                     .standing_doubt(name)
+                    .filter(|_| self.previous.is_none())
                     .map(|doubt| doubt.problem.clone())
                     .filter(|problem| problem.code == ProblemCode::CleanupUnconfirmed)
                     .or_else(|| self.recovery_requirement(name).cloned());

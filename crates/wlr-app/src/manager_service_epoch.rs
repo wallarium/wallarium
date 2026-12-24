@@ -539,10 +539,6 @@ impl Epoch {
             owner["policy"]["Delegate"] == "yes" && owner["policy"]["DelegateSubgroup"] == "manager"
         })
     }
-    /// The manager runs as a service whose process area it could look through.
-    pub(crate) fn attested(&self) -> bool {
-        self.owner.is_some()
-    }
     pub(crate) fn status(&self) -> Value {
         let (coverage, reason) = match &self.coverage {
             Coverage::Whole => (COVERAGE, None),

@@ -49,7 +49,13 @@ pub(crate) struct Lifetime {
 pub(crate) fn process(pid: u32) -> Result<Option<(u32, u64)>> {
     let text = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // A process that ends between the opening and the reading gives ESRCH.
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error).with_context(|| format!("reading /proc/{pid}/stat")),
     };
     let fields: Vec<_> = text

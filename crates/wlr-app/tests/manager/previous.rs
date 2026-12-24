@@ -59,6 +59,31 @@ fn until(what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
+/// The kernel refuses to list this one's processes, now and later.
+pub(in crate::manager_runtime) fn unreadable_area() -> cgroup::Group {
+    let root = tempfile::Builder::new()
+        .prefix("wlr-area-")
+        .tempdir_in(crate::memory_dir::root())
+        .unwrap();
+    area_in(root.path(), "threaded")
+}
+
+fn area_in(root: &Path, kind: &str) -> cgroup::Group {
+    let area = root.join("area");
+    fs::create_dir_all(&area).unwrap();
+    fs::write(area.join("cgroup.type"), format!("{kind}\n")).unwrap();
+    fs::write(area.join("cgroup.procs"), "").unwrap();
+    cgroup::Group::fixture(File::open(root).unwrap(), "area").unwrap()
+}
+
+fn gone(previous: &mut Previous) -> bool {
+    previous.check(Instant::now()) == Known::Gone { proven: true }
+}
+
+fn next_service(fixture: &mut Fixture) -> Server {
+    crate::manager_runtime::tests::next_service(fixture, None)
+}
+
 #[test]
 fn only_a_display_process_of_this_store_is_waited_for() {
     let fixture = Fixture::new();
@@ -66,25 +91,24 @@ fn only_a_display_process_of_this_store_is_waited_for() {
     let foreign = fixture.root.join("foreign");
     fs::create_dir(&foreign).unwrap();
     let _other_service = Display::of(&foreign);
-    assert!(Previous::find(directory, None).unwrap().is_none());
+    assert!(gone(&mut Previous::new(directory, None)));
 
     let mut first = Display::of(directory);
-    let mut previous = Previous::find(directory, None).unwrap().expect("it runs");
+    let mut previous = Previous::new(directory, None);
+    assert!(!gone(&mut previous));
     assert!(
         previous.message().contains(&format!("{} (", first.pid)),
         "{}",
         previous.message()
     );
-    assert!(!previous.ended().unwrap());
 
     // One that was not there at the first look is found by the last one.
     let mut second = Display::of(directory);
     first.end();
-    assert!(!previous.ended().unwrap());
+    assert!(!gone(&mut previous));
     assert!(previous.message().contains(&second.pid.to_string()));
     second.end();
-    assert!(previous.ended().unwrap());
-    assert!(Previous::find(directory, None).unwrap().is_none());
+    assert!(gone(&mut previous));
 }
 
 /// Processes that are not display processes hold the start too while they are
@@ -95,27 +119,57 @@ fn a_process_left_in_the_area_of_the_service_is_waited_for() {
     let elsewhere = fixture.root.join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     let mut helper = Display::of(&elsewhere);
-    let area = fixture.root.join("area");
-    fs::create_dir(&area).unwrap();
-    let members = |pids: &[u32]| {
-        let text: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
-        fs::write(area.join("cgroup.procs"), text).unwrap();
+    let scope = || area_in(&fixture.root, "domain");
+    let members = |text: String| {
+        fs::write(fixture.root.join("area/cgroup.procs"), text).unwrap();
     };
-    fs::write(area.join("cgroup.type"), "domain\n").unwrap();
-    let scope = || cgroup::Group::fixture(File::open(&fixture.root).unwrap(), "area").unwrap();
     let own = std::process::id();
     let directory = &fixture.server.directory;
 
-    members(&[own]);
-    assert!(Previous::find(directory, Some(scope())).unwrap().is_none());
-    members(&[own, helper.pid]);
-    let mut previous = Previous::find(directory, Some(scope()))
-        .unwrap()
-        .expect("it runs");
-    assert!(!previous.ended().unwrap());
+    let mut previous = Previous::new(directory, Some(scope()));
+    members(format!("{own}\n"));
+    assert!(gone(&mut previous));
+    // However long the list is: one of them lives.
+    let mut previous = Previous::new(directory, Some(scope()));
+    members(format!("{own}\n").repeat(2000) + &format!("{}\n", helper.pid));
+    assert!(!gone(&mut previous));
+    assert!(previous.message().contains(&helper.pid.to_string()));
     helper.end();
-    members(&[own]);
-    assert!(previous.ended().unwrap());
+    members(format!("{own}\n"));
+    assert!(gone(&mut previous));
+}
+
+/// Not to know is not to know that nobody is there: the search is repeated.
+#[test]
+fn a_failed_search_holds_the_start_and_is_repeated() {
+    let fixture = Fixture::new();
+    let directory = &fixture.server.directory;
+    let start = Instant::now();
+    let mut previous = Previous::new(directory, Some(area_in(&fixture.root, "threaded")));
+    assert_eq!(previous.check(start), Known::Waits);
+    assert!(
+        previous.message().contains("failed and is repeated"),
+        "{}",
+        previous.message()
+    );
+    // The area can be read again.
+    let again = previous.deadline().expect("a search is due");
+    fs::write(fixture.root.join("area/cgroup.type"), "domain\n").unwrap();
+    assert_eq!(previous.check(again), Known::Gone { proven: true });
+
+    // An area nobody can ever read does not hold the start for good, and
+    // proves nothing. A display process that is known does hold it.
+    let mut display = Display::of(directory);
+    let mut previous = Previous::new(directory, Some(area_in(&fixture.root, "threaded")));
+    let late = start + UNREADABLE_AREA * 2;
+    assert_eq!(previous.check(start), Known::Waits);
+    assert_eq!(previous.check(late), Known::Waits);
+    display.end();
+    assert_eq!(previous.check(late), Known::Waits, "the limit starts now");
+    assert_eq!(
+        previous.check(late + UNREADABLE_AREA),
+        Known::Gone { proven: false }
+    );
 }
 
 #[test]
@@ -128,7 +182,7 @@ fn a_living_process_of_the_previous_manager_holds_the_start_until_it_ends() {
     fixture.server.persist(None, true).unwrap();
     let mut display = Display::of(&fixture.server.directory.clone());
 
-    let mut next = crate::manager_runtime::tests::next_service(&mut fixture, true);
+    let mut next = next_service(&mut fixture);
     assert_eq!(
         next.recovery_requirement("A")
             .map(|problem| problem.code.clone()),
@@ -144,13 +198,13 @@ fn a_living_process_of_the_previous_manager_holds_the_start_until_it_ends() {
         "{status}"
     );
     let stop = wlr_platform::StopToken::default();
-    next.poll_previous(&stop).unwrap();
+    next.poll_previous(&stop);
     assert!(!next.intent_restored, "nothing starts beside the old one");
 
     // A second one appears before the first has ended.
     let mut second = Display::of(&next.directory.clone());
     display.end();
-    next.poll_previous(&stop).unwrap();
+    next.poll_previous(&stop);
     let recovery = next.recovery_requirement("A").unwrap();
     assert!(
         recovery
@@ -161,7 +215,7 @@ fn a_living_process_of_the_previous_manager_holds_the_start_until_it_ends() {
         "{recovery:?}"
     );
     second.end();
-    next.poll_previous(&stop).unwrap();
+    next.poll_previous(&stop);
     assert!(next.intent_restored);
     assert!(next.recovery_requirement("A").is_none());
     assert_eq!(next.status().unwrap()["waiting_for"], Value::Null);
@@ -170,17 +224,81 @@ fn a_living_process_of_the_previous_manager_holds_the_start_until_it_ends() {
 /// Whatever the previous manager did or did not write, its processes are gone.
 #[test]
 fn an_unclean_store_without_living_processes_starts_at_once() {
-    for attested in [true, false] {
-        let mut fixture = Fixture::new();
-        let assignment = fixture.scene_assignment("A");
-        fixture.install(vec![assignment]);
-        fixture.server.enabled.insert("A".into());
-        fixture.server.persist(None, true).unwrap();
-        let next = crate::manager_runtime::tests::next_service(&mut fixture, attested);
-        assert!(next.previous.is_none(), "attested: {attested}");
-        assert!(next.recovery_requirement("A").is_none());
-        assert!(next.enabled.contains("A"));
-    }
+    let mut fixture = Fixture::new();
+    let assignment = fixture.scene_assignment("A");
+    fixture.install(vec![assignment]);
+    fixture.server.enabled.insert("A".into());
+    fixture.server.persist(None, true).unwrap();
+    let next = next_service(&mut fixture);
+    assert!(next.previous.is_none());
+    assert!(next.recovery_requirement("A").is_none());
+    assert!(next.enabled.contains("A"));
+}
+
+/// The user turns a wallpaper off while the service waits: it stays off when
+/// the wait is over, and in the next session.
+#[test]
+fn a_stop_and_a_pause_are_taken_while_waiting() {
+    let mut fixture = Fixture::new();
+    let assignments = vec![fixture.scene_assignment("A"), fixture.scene_assignment("B")];
+    fixture.install(assignments);
+    fixture.server.enabled = ["A", "B"].map(String::from).into();
+    fixture.server.persist(None, true).unwrap();
+    let mut display = Display::of(&fixture.server.directory.clone());
+    let intent = fixture.root.join("intent");
+    let mut next = next_service(&mut fixture);
+    next.intent = Some(intent::IntentStore::open(&intent).unwrap());
+    let stop = wlr_platform::StopToken::default();
+    let only = |name: &str| Some(BTreeSet::from([name.to_owned()]));
+    let ask = |next: &mut Server, command| {
+        next.request_with(&mut control::ControlConn::internal(), command, &stop)
+    };
+    ask(&mut next, ManagerCommand::Start { outputs: only("A") }).unwrap_err();
+    ask(&mut next, ManagerCommand::Pause { outputs: only("B") }).unwrap();
+    ask(&mut next, ManagerCommand::Stop { outputs: only("A") }).unwrap();
+    ask(&mut next, ManagerCommand::Stop { outputs: only("B") }).unwrap();
+    assert!(next.previous.is_some() && next.enabled.is_empty());
+    assert!(next.owns_nothing());
+
+    display.end();
+    next.poll_previous(&stop);
+    assert!(next.previous.is_none() && next.enabled.is_empty());
+    assert!(next.owns_nothing(), "nothing appears by itself");
+    drop(next);
+    let saved = intent::IntentStore::open(&intent).unwrap();
+    assert!(saved.intent().enabled.is_empty());
+    assert_eq!(
+        saved.intent().desired["assignments"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+}
+
+/// The wait does not touch what the Store says about the outputs.
+#[test]
+fn a_stop_while_waiting_keeps_the_saved_doubts() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.scene_assignment("A");
+    fixture.install(vec![assignment]);
+    fixture.server.enabled.insert("A".into());
+    fixture.server.previous_doubts.insert(
+        "A".into(),
+        doubt::Doubt::new(ProblemCode::CleanupUnconfirmed, "before").needed_by("A"),
+    );
+    fixture.server.persist(None, true).unwrap();
+    let _display = Display::of(&fixture.server.directory.clone());
+    let mut next = next_service(&mut fixture);
+    assert_eq!(
+        next.recovery_requirement("A").unwrap().code,
+        ProblemCode::PreviousManagerUnconfirmed
+    );
+    next.persist(None, true).unwrap();
+    let saved: Value = serde_json::from_slice(&next.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        saved["failures"]["A"]["cleanup_unconfirmed"]["code"],
+        "cleanup-unconfirmed"
+    );
 }
 
 /// A manager that only waits owns nothing: the end of the session is a clean
@@ -193,8 +311,9 @@ fn a_stop_while_waiting_is_clean() {
     fixture.server.enabled.insert("A".into());
     fixture.server.persist(None, true).unwrap();
     let _display = Display::of(&fixture.server.directory.clone());
-    let mut next = crate::manager_runtime::tests::next_service(&mut fixture, true);
+    let mut next = next_service(&mut fixture);
     assert!(next.previous.is_some());
+    assert!(next.quiesce_state().is_ok());
     next.terminate(None, &wlr_platform::StopToken::default())
         .unwrap();
     assert!(next.enabled.contains("A"));

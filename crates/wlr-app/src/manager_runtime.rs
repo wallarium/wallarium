@@ -2707,8 +2707,8 @@ struct Server {
     test_counts: latency::TestCounts,
     #[cfg(test)]
     test_shared_planning: bool,
-    /// Processes of an earlier manager still run: nothing is launched until
-    /// they have ended.
+    /// Processes of an earlier manager may still run: nothing is launched
+    /// until they have ended.
     previous: Option<previous::Previous>,
     /// Doubts about processes of the previous service, by output. They have no
     /// generation here: its census of processes or an accepted command answers
@@ -2976,10 +2976,9 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         None => None,
     };
     let recovery = owned_scope::Recovery::probe_fence();
-    // Before this manager starts any process of its own: whoever is found is
-    // not its. The writer lock says that no other manager runs on this Store.
     let (service_epoch, scope) = service_recovery::bootstrap(&store, directory);
-    let previous = previous::Previous::find(directory, scope)?;
+    // The writer lock says that no other manager runs on this Store.
+    let previous = previous::Previous::new(directory, scope);
     let socket = listener(&path)?;
     let accept_wake = socket.try_clone()?;
     let mut stop = wlr_platform::StopToken::default();
@@ -3612,7 +3611,7 @@ impl Server {
     }
 
     fn keep_unclean_store(&mut self, error: Result<()>) -> Result<()> {
-        if self.quiesce.is_some() || self.uncertain || self.previous.is_some() {
+        if self.quiesce.is_some() || self.uncertain {
             return error;
         }
         // A failed generation without a scope may have gone away without an
@@ -3868,74 +3867,48 @@ impl Server {
         &mut self,
         epoch: service_recovery::Epoch,
         recovery: owned_scope::Recovery,
-        previous: Option<previous::Previous>,
+        previous: previous::Previous,
     ) {
         self.service_epoch = Some(epoch);
         self.recovery = recovery;
-        self.previous = previous;
-        if let Some(previous) = &self.previous {
-            self.wait_for_previous(&previous.message());
-            return;
-        }
-        if self.saved_runtime_active {
+        self.previous = Some(previous);
+        if self.previous_gone(Instant::now()) && self.saved_runtime_active {
             eprintln!(
                 "manager: the previous manager did not stop cleanly; none of its processes is left, starting from the saved state"
             );
-        }
-        self.settle_previous_cleanup();
-    }
-
-    /// Every output says which processes its start waits for.
-    fn wait_for_previous(&mut self, message: &str) {
-        eprintln!("manager: {message}");
-        for name in self.state.outputs.keys() {
-            let doubt =
-                doubt::Doubt::new(ProblemCode::PreviousManagerUnconfirmed, message).needed_by(name);
-            self.previous_doubts.insert(name.clone(), doubt);
         }
     }
 
     /// The processes of the previous manager have ended while this one waited
     /// for them: what the user left enabled starts now.
-    fn poll_previous(&mut self, stop: &wlr_platform::StopToken) -> Result<()> {
-        let Some(previous) = &mut self.previous else {
-            return Ok(());
-        };
-        let before = previous.message();
-        if !previous.ended()? {
-            let message = previous.message();
-            if message != before {
-                self.wait_for_previous(&message);
-            }
-            return Ok(());
+    fn poll_previous(&mut self, stop: &wlr_platform::StopToken) {
+        if self.previous_gone(Instant::now()) {
+            eprintln!("manager: no process of the previous manager is left");
+            self.start_saved(stop);
         }
-        self.previous = None;
-        eprintln!("manager: the processes of the previous manager have ended");
-        self.previous_doubts
-            .retain(|_, doubt| doubt.problem.code != ProblemCode::PreviousManagerUnconfirmed);
-        self.settle_previous_cleanup();
-        self.start_saved(stop);
-        Ok(())
     }
 
-    /// No process of an earlier manager is left. In a service whose process
-    /// area was looked through, that answers every doubt about their end. A
+    /// The wait for the previous manager is over. If everything was looked
+    /// through, that answers every doubt about the end of its processes. A
     /// stop that waits for the user (a restart limit, a wallpaper that failed
     /// before its first frame) stays (decision `manager/quiesce-refuses-by-fact`).
-    fn settle_previous_cleanup(&mut self) {
-        if !self
-            .service_epoch
-            .as_ref()
-            .is_some_and(service_recovery::Epoch::attested)
-        {
-            return;
+    fn previous_gone(&mut self, now: Instant) -> bool {
+        let Some(previous) = &mut self.previous else {
+            return false;
+        };
+        let previous::Known::Gone { proven } = previous.check(now) else {
+            return false;
+        };
+        self.previous = None;
+        if proven {
+            for name in std::mem::take(&mut self.previous_doubts).into_keys() {
+                eprintln!(
+                    "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
+                );
+                self.store_owed = true;
+            }
         }
-        for name in std::mem::take(&mut self.previous_doubts).into_keys() {
-            eprintln!(
-                "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
-            );
-            self.store_owed = true;
-        }
+        true
     }
 
     /// The start-up restore. A refusal stays visible in the status and does
@@ -4030,11 +4003,12 @@ impl Server {
                 if runtime_active == self.runtime_active() {
                     self.store_owed = false;
                 }
-                // Once startup has restored the enabled set, a committed
+                // Once startup has restored the enabled set (or before it began,
+                // while it waits for the previous manager), a committed
                 // Store update can also update the disk-backed intent. Shared
                 // retirement can save failure facts during an accepted quiesce;
                 // keep those saves in the runtime Store before the reply.
-                if self.intent_restored
+                if (self.intent_restored || self.previous.is_some())
                     && self.quiesce.is_none()
                     && let Some(intent) = &mut self.intent
                 {
@@ -4105,7 +4079,7 @@ impl Server {
     /// The doubt the next manager inherits about the last process of `name`.
     /// An unclean marker says the same about every output.
     fn persistable_doubt(&self, name: &str) -> Option<&wlr_control::protocol::Problem> {
-        if self.previous.is_some() || self.restart_pending(name) {
+        if self.restart_pending(name) {
             return None;
         }
         self.previous_doubts
@@ -4207,7 +4181,6 @@ impl Server {
                 .enabled
                 .iter()
                 .any(|name| self.desired_group_of(name).is_none())
-            || self.previous.is_some()
     }
 
     fn status(&self) -> Result<Value> {
@@ -4222,7 +4195,7 @@ impl Server {
         let outputs = names.into_iter().map(|name| -> Result<Value> {
             let state = self.state.outputs.get(&name);
             let worker = self.candidates.get(&name).or_else(|| self.active.get(&name));
-            let stage = if self.previous.is_some() || self.output_requires_recovery(&name) { "recovery-required" }
+            let stage = if self.output_requires_recovery(&name) { "recovery-required" }
                 else if let Some(group_stage)=self.group_output_stage(&name) {group_stage}
                 else { match worker.map(|worker| worker.stage) {
                     None => "stopped", Some(Stage::Launched | Stage::Waiting) => "waiting-for-output", Some(Stage::Content) => "preparing-content", Some(Stage::Preparing) => "preparing",
@@ -4350,16 +4323,24 @@ impl Server {
         if matches!(command, ManagerCommand::Quiesce) {
             return self.accept_quiesce(conn, stop);
         }
-        ensure!(
-            self.previous.is_none(),
-            control::Refusal::new(
-                ErrorCode::RecoveryRequired,
-                self.previous
-                    .as_ref()
-                    .map(previous::Previous::message)
-                    .unwrap_or_default()
+        // What starts nothing is taken while the previous manager's processes
+        // still run; the start that follows them obeys it.
+        if let Some(previous) = &self.previous
+            && !restore
+            && !matches!(
+                command,
+                ManagerCommand::Stop { .. }
+                    | ManagerCommand::Pause { .. }
+                    | ManagerCommand::Resume { .. }
+                    | ManagerCommand::DesktopPolicy { .. }
             )
-        );
+        {
+            return Err(control::Refusal::new(
+                ErrorCode::RecoveryRequired,
+                previous.message().to_owned(),
+            )
+            .into());
+        }
         // An error of the manager is only shown: what holds a launch back is the
         // record of its output, or a named fault of the service itself.
         let owns_nothing = self.owns_nothing();
@@ -5140,7 +5121,7 @@ impl Server {
     fn quiesce_not_ready(&self, error: anyhow::Error) -> anyhow::Error {
         let code = if self.uncertain {
             ErrorCode::DurabilityUncertain
-        } else if self.previous.is_some() || self.recovery.shutdown_unclean() {
+        } else if self.recovery.shutdown_unclean() {
             ErrorCode::RecoveryRequired
         } else {
             ErrorCode::PendingTransaction
@@ -5148,15 +5129,16 @@ impl Server {
         control::refuse_as(code, error)
     }
     /// What the shutdown behind a quiesce cannot make good: the outcome of an
-    /// earlier write, the processes of an earlier manager and a generation
-    /// released without proof of its end. Everything this
+    /// earlier write and a generation released without proof of its end.
+    /// Processes of an earlier manager are not its matter: the next start
+    /// looks for them itself. Everything this
     /// manager owns is stopped by that shutdown, which certifies only proven
     /// cleanup (decision `manager/quiesce-refuses-by-fact`). So neither
     /// `recovery-required`, a restart backoff, an owed launch or `last_error`
     /// refuses a quiesce, nor does an independent process at any stage.
     fn quiesce_can_certify(&self) -> Result<()> {
         ensure!(
-            self.previous.is_none() && !self.uncertain && !self.recovery.shutdown_unclean(),
+            !self.uncertain && !self.recovery.shutdown_unclean(),
             "manager requires recovery before quiesce"
         );
         Ok(())

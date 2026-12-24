@@ -4464,7 +4464,10 @@ fn quiesce_refuses_only_what_a_shutdown_cannot_prove() {
         &fixture.server.directory,
         std::process::id(),
     ));
-    assert!(fixture.server.quiesce_state().is_err());
+    assert!(
+        fixture.server.quiesce_state().is_ok(),
+        "the next start looks for them itself"
+    );
     fixture.server.previous = None;
     fixture.server.recovery.mark_shutdown_unclean();
     assert!(
@@ -4589,7 +4592,7 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
 fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
     use wlr_control::protocol::ProblemCode;
 
-    for attested in [true, false] {
+    {
         let mut fixture = Fixture::new();
         let assignments: Vec<_> = ["A", "B", "C"]
             .map(|name| fixture.scene_assignment(name))
@@ -4615,16 +4618,12 @@ fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
             .terminate(None, &wlr_platform::StopToken::default())
             .unwrap();
 
-        let next = next_service(&mut fixture, attested);
+        let next = next_service(&mut fixture, None);
         let required = |name: &str| {
             next.recovery_requirement(name)
                 .map(|problem| problem.code.clone())
         };
-        assert_eq!(
-            required("A"),
-            (!attested).then_some(ProblemCode::CleanupUnconfirmed),
-            "without the census nobody proved the old process gone"
-        );
+        assert_eq!(required("A"), None, "no process of the old service is left");
         assert_eq!(required("B"), Some(ProblemCode::RestartExhausted));
         assert_eq!(required("C"), None);
         for name in ["A", "B", "C"] {
@@ -4682,10 +4681,10 @@ fn a_saved_stop_holds_only_in_its_session_and_engine() {
     assert!(!holds(&saved, same), "its files are others");
 }
 
-/// The manager of the next service over the stopped `fixture.server`'s Store;
-/// `attested`: the service census answered.
+/// The manager of the next service over the stopped `fixture.server`'s Store.
+/// `area`: the process area of its unit, `None` without an attested one.
 #[cfg(target_os = "linux")]
-pub(super) fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
+pub(super) fn next_service(fixture: &mut Fixture, area: Option<cgroup::Group>) -> Server {
     let directory = fixture.server.directory.clone();
     let spare = fixture.root.join("spare-restore");
     let placeholder = Server::restore(
@@ -4696,12 +4695,12 @@ pub(super) fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
     .unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
     let store = Store::reopen(&directory).unwrap();
-    let epoch = if attested {
+    let epoch = if area.is_some() {
         service_recovery::synthetic_bootstrap(&store, &directory, 100)
     } else {
         service_recovery::bootstrap(&store, &directory).0
     };
-    let previous = previous::Previous::find(&directory, None).unwrap();
+    let previous = previous::Previous::new(&directory, area);
     let mut next =
         Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     next.enter_service(epoch, owned_scope::Recovery::default(), previous);
@@ -4793,7 +4792,7 @@ fn a_crash_before_the_first_frame_is_not_repeated_by_every_new_service() {
             server
                 .terminate(None, &wlr_platform::StopToken::default())
                 .unwrap();
-            let mut next = next_service(&mut fixture, true);
+            let mut next = next_service(&mut fixture, None);
             assert_eq!(next.launch_stop("A").cloned(), Some(required.clone()));
             assert_eq!(
                 next.held_at_restore(&["A".to_owned()].into()).unwrap(),

@@ -1457,8 +1457,8 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
     assert!(fixture.server.quiesce.is_none());
     assert_eq!(fixture.server.store.read().unwrap(), before);
 
-    // An output failure and a manager-wide diagnostic are eligible. The
-    // unconfirmed processes of an earlier manager are recovery-required
+    // An output failure and a manager-wide diagnostic are eligible. A
+    // generation released without proof of its end is recovery-required
     // before the offer.
     let mut fixture = Fixture::new();
     let a = fixture.assignment("A");
@@ -1476,11 +1476,8 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
         "saving the desktop policy failed",
     ));
     assert!(fixture.server.quiesce_ready(false).unwrap().is_some());
-    fixture.server.previous = Some(previous::Previous::for_test(
-        &fixture.server.directory,
-        std::process::id(),
-    ));
-    fixture.server.persist(None, true).unwrap();
+    fixture.server.recovery.mark_shutdown_unclean();
+    fixture.server.persist(None, false).unwrap();
     let before = fixture.server.store.read().unwrap();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     match harness.client().begin(Request::Quiesce {}).unwrap_err() {

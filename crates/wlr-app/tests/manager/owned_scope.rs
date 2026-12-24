@@ -2354,8 +2354,8 @@ fn a_command_waits_for_the_live_root_of_a_process_without_a_scope() {
     assert!(server.output_requires_recovery("A"));
 }
 
-/// The Store keeps a doubt nobody has answered: the next service needs
-/// `recover` for it, or the census of the service's processes answers it.
+/// The Store keeps a doubt nobody has answered: the next service looks
+/// for the process itself, and only where it could not look it needs `recover`.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_saved_doubt_needs_an_answer_in_the_next_service() {
@@ -2370,7 +2370,12 @@ fn a_saved_doubt_needs_an_answer_in_the_next_service() {
         saved["failures"]["A"]["cleanup_unconfirmed"]["code"],
         "cleanup-unconfirmed"
     );
-    let mut next = crate::manager_runtime::tests::next_service(&mut fixture, false);
+    let mut next = crate::manager_runtime::tests::next_service(
+        &mut fixture,
+        Some(crate::manager_runtime::previous::tests::unreadable_area()),
+    );
+    assert!(!next.previous_gone(Instant::now()));
+    assert!(next.previous_gone(Instant::now() + Duration::from_secs(60)));
     assert!(next.output_requires_recovery("A"));
     next.recover_output("A").unwrap();
     assert!(!next.output_requires_recovery("A"));
@@ -2380,7 +2385,7 @@ fn a_saved_doubt_needs_an_answer_in_the_next_service() {
     unproven_end(&mut fixture, UnprovenEnd::Silent);
     fixture.server.attempts.remove("A");
     fixture.server.persist(None, false).unwrap();
-    let next = crate::manager_runtime::tests::next_service(&mut fixture, true);
+    let next = crate::manager_runtime::tests::next_service(&mut fixture, None);
     assert!(!next.output_requires_recovery("A"));
 }
 

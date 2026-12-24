@@ -513,7 +513,7 @@ fn service_epoch_systemctl_unsupported_probe_reason_is_bounded_and_observable() 
     let (epoch, scope) = attested(Err(
         anyhow::anyhow!(long_reason).context("actual current service probe failed")
     ));
-    assert!(scope.is_none() && !epoch.attested());
+    assert!(scope.is_none());
     assert_eq!(epoch.status()["automatic_supported"], false);
     assert_eq!(epoch.status()["coverage"], "unsupported-service");
     let reason = epoch.status()["unsupported_reason"]
