@@ -139,16 +139,16 @@ fn duplicate_viewport_configure_preserves_capture_before_and_after_first_submit(
         publisher.uploaded
     ));
     publisher.presented(true, Some(captured));
-    assert_eq!(publisher.activated(), Some(700));
+    assert_eq!(publisher.activated, Some(700));
     publisher.surface_resized(false);
     assert!(publication_ready(
         publisher.publication(document, capture),
         Some(receipt(identity, 100, None))
     ));
     assert_eq!(publisher.uploaded.unwrap().sequence, 9);
-    assert_eq!(publisher.activated(), Some(700));
+    assert_eq!(publisher.activated, Some(700));
     publisher.surface_resized(true);
-    assert!(publisher.uploaded.is_none() && publisher.activated().is_none());
+    assert!(publisher.uploaded.is_none() && publisher.activated.is_none());
 }
 
 #[test]
@@ -172,13 +172,13 @@ fn rejected_paint_preserves_valid_upload_and_allows_the_next_matching_upload() {
     .unwrap();
     assert_eq!(recycled, 1);
     assert!(
-        publisher.ready(witness, None),
+        publication_ready(witness, publisher.uploaded),
         "the valid upload keeps the source presentable"
     );
     let matching = receipt(a, 101, None);
     assert!(publication_ready(witness, Some(matching)));
     publisher.uploaded(Some(matching));
-    assert!(publisher.ready(witness, None));
+    assert!(publication_ready(witness, publisher.uploaded));
     assert_eq!(publisher.uploaded.unwrap().sequence, 101);
 }
 
@@ -241,17 +241,17 @@ fn qualifying_upload_is_pinned_through_first_submission_then_ordinary_stream_res
     .unwrap();
     assert_eq!(recycled, 1);
     assert_eq!(publisher.uploaded.unwrap().sequence, 9);
-    assert!(publisher.ready(before, None));
+    assert!(publication_ready(before, publisher.uploaded));
     assert_eq!(publisher.uploaded.unwrap().capture, Some(700));
     publisher.presented(true, Some(captured));
     let after = publisher.publication(document, activation);
     assert!(publication_ready(after, ordinary));
     assert!(!publication_ready(
-        current_publication(None, activation, publisher.activated()),
+        current_publication(None, activation, publisher.activated),
         ordinary
     ));
     assert!(!publication_ready(
-        current_publication(Some(([9; 5], 5)), activation, publisher.activated()),
+        current_publication(Some(([9; 5], 5)), activation, publisher.activated),
         ordinary
     ));
 }
@@ -289,22 +289,18 @@ fn activation_is_recorded_only_for_an_accepted_present_of_the_capture_upload() {
     let mut publisher = TestPublisher::default();
     publisher.uploaded(Some(captured));
     publisher.presented(false, Some(captured));
-    assert_eq!(publisher.activated(), None, "the manager did not accept it");
+    assert_eq!(publisher.activated, None, "the manager did not accept it");
     publisher.presented(true, None);
-    assert_eq!(publisher.activated(), None, "no capture to release");
+    assert_eq!(publisher.activated, None, "no capture to release");
     publisher.uploaded(Some(receipt(identity, 100, None)));
     publisher.presented(true, Some(captured));
-    assert_eq!(
-        publisher.activated(),
-        None,
-        "the canvas holds another paint"
-    );
+    assert_eq!(publisher.activated, None, "the canvas holds another paint");
     publisher.uploaded(Some(receipt(identity, 9, Some(701))));
     publisher.presented(true, Some(captured));
-    assert_eq!(publisher.activated(), None, "another capture receipt");
+    assert_eq!(publisher.activated, None, "another capture receipt");
     publisher.uploaded(Some(captured));
     publisher.presented(true, Some(captured));
-    assert_eq!(publisher.activated(), Some(700));
+    assert_eq!(publisher.activated, Some(700));
 }
 
 /// A new source identity and a desktop resume each start a new generation
@@ -326,7 +322,7 @@ fn source_generation_advances_on_identity_change_and_desktop_resume() {
     assert!(publisher.observe(2));
     let navigated = publisher.generation();
     assert_ne!(navigated, first);
-    assert!(publisher.uploaded.is_none() && publisher.activated().is_none());
+    assert!(publisher.uploaded.is_none() && publisher.activated.is_none());
 
     publisher.uploaded(Some(captured));
     publisher.presented(true, Some(captured));
@@ -337,11 +333,7 @@ fn source_generation_advances_on_identity_change_and_desktop_resume() {
         Some(captured),
         "the page's last paint stays"
     );
-    assert_eq!(
-        publisher.activated(),
-        Some(700),
-        "the capture stays released"
-    );
+    assert_eq!(publisher.activated, Some(700), "the capture stays released");
 }
 
 /// A physical-only resize keeps the canvas presentable; a new page viewport
@@ -355,13 +347,49 @@ fn viewport_change_empties_the_canvas_claim_but_physical_resize_keeps_it() {
     };
     let mut publisher = TestPublisher::default();
     publisher.uploaded(Some(receipt(identity, 10, None)));
+    let next = Some(receipt(identity, 11, None));
     publisher.surface_resized(false);
-    assert!(publisher.ready(publication, None));
+    assert_eq!(publisher.showable(publication, next), Showable::Canvas);
     publisher.surface_resized(true);
-    assert!(!publisher.ready(publication, None));
-    assert!(
-        publisher.ready(publication, Some(receipt(identity, 11, None))),
+    assert_eq!(publisher.showable(publication, None), Showable::No);
+    assert_eq!(
+        publisher.showable(publication, next),
+        Showable::Staged,
         "a staged paint of the current publication makes it ready again"
+    );
+}
+
+/// The activation capture is the only paint that shows its publication until it is in the
+/// canvas; another capture, document or paint does not stand in for it.
+#[test]
+fn a_staged_capture_is_all_a_view_can_show_until_it_is_uploaded() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let capture = PagePublication::Capture {
+        identity,
+        sequence: 9,
+        receipt: 700_u64,
+    };
+    let captured = receipt(identity, 9, Some(700));
+    let mut publisher = TestPublisher::default();
+    assert_eq!(
+        publisher.showable(capture, Some(captured)),
+        Showable::Staged
+    );
+    for other in [
+        receipt(identity, 9, Some(701)),
+        receipt([9; 5], 9, Some(700)),
+        receipt(identity, 10, None),
+    ] {
+        assert_eq!(publisher.showable(capture, Some(other)), Showable::No);
+    }
+    assert_eq!(
+        publisher.showable(PagePublication::Pending, Some(captured)),
+        Showable::No
+    );
+    publisher.uploaded(Some(captured));
+    assert_eq!(
+        publisher.showable(capture, Some(receipt(identity, 10, None))),
+        Showable::Canvas
     );
 }
 
@@ -437,11 +465,11 @@ fn a_present_of_a_capture_the_canvas_no_longer_holds_records_nothing() {
         publisher.uploaded(Some(captured));
         empty(&mut publisher);
         publisher.presented(true, Some(captured));
-        assert_eq!(publisher.activated(), None, "stale canvas presented");
+        assert_eq!(publisher.activated, None, "stale canvas presented");
         publisher.uploaded(Some(captured));
         publisher.presented(true, Some(captured));
         assert_eq!(
-            publisher.activated(),
+            publisher.activated,
             Some(700),
             "the capture uploaded again is released by its own present"
         );
@@ -954,6 +982,49 @@ fn web_views_follow_output_viewports_in_one_browser() {
     let completion = source.take_completion().expect("completion");
     assert!(completion.result.is_ok(), "{:?}", completion.result.err());
     assert!(completion.cleanup_clean);
+}
+
+/// A page that paints all the time stays ready from its first paint on: a newer paint does
+/// not take the only one away before an output has drawn it. The frame spans several copy
+/// passes, so a replacement is never there at once. CPU frame path.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a Vulkan adapter"]
+fn an_animated_page_keeps_its_first_paint_until_it_is_drawn() {
+    use views::*;
+    let project = std::env::temp_dir().join(format!("wlr-first-paint-{}", std::process::id()));
+    std::fs::create_dir_all(&project).expect("project directory");
+    std::fs::write(
+        project.join("static.html"),
+        "<!doctype html><style>body{margin:0}</style><script>let n=0;(function f(){\
+         document.documentElement.style.background=`rgb(${n++%256},79,157)`;\
+         requestAnimationFrame(f)})()</script>",
+    )
+    .expect("page");
+    let stop = StopToken::default();
+    let audio = crate::audio::AudioOptions {
+        volume: 0,
+        ..Default::default()
+    };
+    let size = surface([1920, 1080], 120);
+    let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan adapter"));
+    let source = web_source(&gpu, web_start(&project, &audio, &stop), &[size]);
+    until(&source, "the first paint", |core| core.ready(0));
+    let mut away = 0;
+    for _ in 0..400 {
+        let mut core = source.lock();
+        core.service(Instant::now(), None, 0).expect("service");
+        away += u32::from(!core.ready(0));
+        drop(core);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(away, 0, "services without a paint to show, of 400");
+    let shown = output(&gpu, size);
+    assert!(compose(&mut source.lock(), &gpu, 0, &shown).is_some());
+    let [_, green, blue] = centre(&gpu, &shown);
+    assert!(near([0, green, blue], [0, 79, 157]));
+    source.leave(0).expect("the source retires");
+    std::fs::remove_dir_all(project).expect("remove the project");
 }
 
 /// A surface that goes and comes back shows the page's last paint, also when
