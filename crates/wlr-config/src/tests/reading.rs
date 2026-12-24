@@ -447,7 +447,9 @@ fn names_and_sections_of_the_wrong_kind_are_refused() {
     assert_eq!(only("[monitor]\nany = 5"), section);
     assert_eq!(
         only("[[power]]\nautomatic = true"),
-        ProblemKind::DoubleBrackets
+        ProblemKind::DoubleBrackets {
+            section: "power".into()
+        }
     );
     assert_eq!(
         only("[power.when_idle]\nfps = 5"),
@@ -498,7 +500,13 @@ fn broken_lines_are_named_by_the_mistake() {
         ("fps = 060", 7, ProblemKind::LeadingZero),
         ("position = 0.5, 0.5", 12, ProblemKind::NeedsBrackets),
         ("folders = [\"C:\\Users\\me\"]", 11, ProblemKind::Backslash),
-        ("fps = 60 fps = 30", 7, ProblemKind::NeedsQuotes),
+        ("fps = 60 fps = 30", 1, ProblemKind::TwoKeys),
+        ("wallpaper = \"a # b\" fps = 30", 1, ProblemKind::TwoKeys),
+        (
+            "wallpaper = https://a.b/?id=5",
+            13,
+            ProblemKind::NeedsQuotes,
+        ),
         ("wallpaper = \"aurora", 13, ProblemKind::QuoteNotClosed),
         ("wallpaper = \"C:\\Users\\me\"", 13, ProblemKind::Backslash),
         ("position = 0,5", 12, ProblemKind::DecimalComma),
@@ -620,7 +628,9 @@ fn advice_leads_to_the_right_place() {
     );
     assert_eq!(
         only("[[monitor.DP-1]]\nfps = 60"),
-        ProblemKind::DoubleBrackets
+        ProblemKind::DoubleBrackets {
+            section: "monitor.DP-1".into()
+        }
     );
     let own = |text: &str, expected: &str| match only(text) {
         ProblemKind::UnknownWallpaperKey { properties, .. } => assert_eq!(properties, expected),
@@ -758,4 +768,45 @@ fn cut_and_random_text_never_panics() {
     }
     let deep = "[".repeat(100_000);
     read(format!("a = {deep}").as_bytes());
+}
+
+#[test]
+fn a_repeated_section_has_its_whole_name() {
+    let twice = |header: &str| {
+        let text = format!("[monitor.\"LG [4K] #1\"]\nfps = 6\n{header} # ] ещё\n");
+        let found = problems(&text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0].2.clone()
+    };
+    let section = "monitor.\"LG [4K] #1\"".to_owned();
+    assert_eq!(
+        twice("[monitor.\"LG [4K] #1\"]"),
+        ProblemKind::DuplicateSection {
+            section: section.clone()
+        }
+    );
+    assert_eq!(
+        twice("[[monitor.\"LG [4K] #1\"]]"),
+        ProblemKind::DoubleBrackets { section }
+    );
+}
+
+#[test]
+fn braces_that_are_not_closed_are_named_and_not_the_lines_below() {
+    for text in [
+        "[monitor]\nany = { fps = 60\n[power]\nautomatic = true\nfoo = bar\n",
+        "[monitor]\nany = {\n  fps = 60,\n\n[power]\nwhen_idle = \"play\"\n",
+        "[monitor]\nany = { fps = 60",
+    ] {
+        assert_eq!(problems(text), [(2, 7, ProblemKind::BrokenList)], "{text}");
+    }
+    // Closed ones: the mistake is on its own line.
+    let text = "[monitor]\nany = { # {\n  fit = cover,\n  fps = 60 }\n[power]\nautomatic = True\n";
+    assert_eq!(
+        problems(text),
+        [
+            (3, 9, ProblemKind::NeedsQuotes),
+            (6, 13, ProblemKind::Capitals),
+        ]
+    );
 }

@@ -287,7 +287,8 @@ impl Reader<'_> {
     fn table<'t>(&mut self, key: &Key, item: &'t Item) -> Option<&'t dyn TableLike> {
         let table = item.as_table_like();
         if item.is_array_of_tables() {
-            self.report(key.span(), ProblemKind::DoubleBrackets);
+            let section = dotted(&self.path);
+            self.report(key.span(), ProblemKind::DoubleBrackets { section });
         } else if table.is_none() {
             self.wrong_value(key, item, Expected::Section);
         }

@@ -94,7 +94,8 @@ fn classify(text: &str, noticed: usize, message: &str) -> Mistake {
     let line_end = text[noticed..]
         .find('\n')
         .map_or(text.len(), |end| noticed + end);
-    if let Some((start, end)) = long_text(text, line.start).or_else(|| long_text(text, line_end)) {
+    let around = around(text, line.start).or_else(|| around(text, line_end));
+    if let Some(Around::Text { start, end }) = around {
         // An error inside a closed text is an escape it does not know. Past the
         // end, or without one, it is the quotes that are wrong.
         let inside = end.is_some_and(|end| noticed < end);
@@ -109,25 +110,26 @@ fn classify(text: &str, noticed: usize, message: &str) -> Mistake {
         };
     }
     if message.starts_with("duplicate key") {
-        return match line.name.strip_prefix('[') {
-            Some(header) => {
-                let section = header
-                    .split(']')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                of_line(ProblemKind::DuplicateSection { section }, line.start)
+        let kind = if line.name.starts_with("[[") {
+            ProblemKind::DoubleBrackets {
+                section: header_name(line.name),
             }
-            None => of_line(ProblemKind::Duplicate, noticed),
+        } else if line.name.starts_with('[') {
+            ProblemKind::DuplicateSection {
+                section: header_name(line.name),
+            }
+        } else {
+            return of_line(ProblemKind::Duplicate, noticed);
         };
+        return of_line(kind, line.start);
     }
-    if message.contains("array") || message.contains("inline table") {
-        let start = list_start(text, noticed);
+    if let Some(Around::Brackets { start, closed }) = around
+        && (!closed || message.contains("array") || message.contains("inline table"))
+    {
         return Mistake {
             kind: ProblemKind::BrokenList,
             offset: start,
-            swallows: start < noticed && text[start..noticed].contains('\n'),
+            swallows: true,
         };
     }
     if line.name.starts_with('[') {
@@ -148,8 +150,14 @@ fn classify(text: &str, noticed: usize, message: &str) -> Mistake {
         Some(quote @ ('"' | '\'')) if value.matches(quote).count() < 2 => {
             ProblemKind::QuoteNotClosed
         }
+        Some('"' | '\'')
+            if closing(value, &value[..1]).is_some_and(|end| has_key(&value[end..])) =>
+        {
+            return of_line(ProblemKind::TwoKeys, line.start);
+        }
         Some('"' | '\'') => return of_line(ProblemKind::Unreadable, noticed),
         Some('[' | '{') => ProblemKind::BrokenList,
+        Some(_) if has_key(value) => return of_line(ProblemKind::TwoKeys, line.start),
         Some(_) => bare_value(value.split('#').next().unwrap_or_default().trim()),
     };
     of_line(kind, value_start)
@@ -179,29 +187,98 @@ fn bare_value(value: &str) -> ProblemKind {
     }
 }
 
-/// The text in triple quotes around the byte `at`: its start and, if it is
-/// closed, its end.
-fn long_text(text: &str, at: usize) -> Option<(usize, Option<usize>)> {
+/// Whether another `key =` follows a blank in the rest of a line.
+fn has_key(rest: &str) -> bool {
+    let code = rest.split('#').next().unwrap_or_default();
+    code.split_once('=').is_some_and(|(before, _)| {
+        let before = before.trim_end();
+        let name = before
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        name.len() < before.len()
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    })
+}
+
+/// The name in a header as written: up to the bracket that is not in quotes.
+fn header_name(header: &str) -> String {
+    let name = header.trim_start_matches('[');
+    let mut end = 0;
+    while let Some(found) = name[end..].find([']', '"', '\'']) {
+        end += found;
+        if name[end..].starts_with(']') {
+            return name[..end].trim().to_owned();
+        }
+        end += closing(&name[end..], &name[end..=end]).unwrap_or(name.len() - end);
+    }
+    name.trim().to_owned()
+}
+
+/// What spans several lines around a byte of the text.
+#[derive(Clone, Copy)]
+enum Around {
+    /// A text in triple quotes and, if it is closed, its end.
+    Text { start: usize, end: Option<usize> },
+    /// A list or braces; `start` is the outermost bracket.
+    Brackets { start: usize, closed: bool },
+}
+
+/// What is still open at the byte `at`.
+fn around(text: &str, at: usize) -> Option<Around> {
     let mut seen = 0;
-    while seen < at {
-        let start = seen + text[seen..at].find(['#', '"', '\''])?;
+    let mut depth = 0_usize;
+    let mut outermost = 0;
+    let mut open_at = None;
+    while let Some(found) = text[seen..].find(['#', '"', '\'', '[', '{', ']', '}']) {
+        let start = seen + found;
+        if start >= at && open_at.is_none() {
+            if depth == 0 {
+                return None;
+            }
+            open_at = Some(outermost);
+        }
         let rest = &text[start..];
         let line = rest.split('\n').next().unwrap_or_default();
-        let quote = &rest[..1];
-        let long = quote.repeat(3);
-        seen = if quote == "#" {
-            start + line.len()
-        } else if rest.starts_with(&long) {
-            let end = closing(rest, &long).map(|end| start + end);
-            match end {
-                Some(end) if end <= at => end,
-                _ => return Some((start, end)),
+        let sign = &rest[..1];
+        seen = start + 1;
+        match sign {
+            "#" => seen = start + line.len(),
+            "\"" | "'" if rest.starts_with(&sign.repeat(3)) => {
+                let end = closing(rest, &sign.repeat(3)).map(|end| start + end);
+                if open_at.is_none() && end.is_none_or(|end| end > at) {
+                    return Some(Around::Text { start, end });
+                }
+                seen = end.unwrap_or(text.len());
             }
-        } else {
-            start + closing(line, quote).unwrap_or(line.len())
-        };
+            "\"" | "'" => seen = start + closing(line, sign).unwrap_or(line.len()),
+            "[" if depth == 0 && Line::at(text, start).start == start => {
+                seen = start + line.len();
+            }
+            "[" | "{" => {
+                if depth == 0 {
+                    outermost = start;
+                }
+                depth += 1;
+            }
+            _ => {
+                depth = depth.saturating_sub(1);
+                if let (0, Some(start)) = (depth, open_at) {
+                    return Some(Around::Brackets {
+                        start,
+                        closed: true,
+                    });
+                }
+            }
+        }
     }
-    None
+    (depth > 0).then(|| Around::Brackets {
+        start: open_at.unwrap_or(outermost),
+        closed: false,
+    })
 }
 
 /// End of the text that begins with `quotes`.
@@ -270,23 +347,6 @@ impl<'a> Line<'a> {
                 name: content,
                 value: None,
             },
-        }
-    }
-}
-
-/// Where the list or braces around `offset` begin. An unclosed one is noticed
-/// only lines below, and that is not where it has to be corrected.
-fn list_start(text: &str, offset: usize) -> usize {
-    let mut at = offset;
-    loop {
-        if let Some((start, value)) = Line::at(text, at).value
-            && value.starts_with(['[', '{'])
-        {
-            return start;
-        }
-        match text[..at].rfind('\n') {
-            Some(newline) => at = newline,
-            None => return offset,
         }
     }
 }

@@ -258,8 +258,7 @@ fn sentence(problem: &Problem, say: Say) -> String {
                 "раздел [{section}] уже есть выше; перенесите строки туда, а этот заголовок удалите"
             ),
         },
-        ProblemKind::DoubleBrackets => {
-            let section = problem.key.as_deref().unwrap_or_default();
+        ProblemKind::DoubleBrackets { section } => {
             return match say.0 {
                 Language::English => format!("the brackets are single: [{section}]"),
                 Language::Russian => format!("скобки одинарные: [{section}]"),
@@ -318,6 +317,10 @@ fn line_mistake(kind: &ProblemKind, say: Say) -> &'static str {
             "a number is written without a zero in front: 60",
             "число пишется без нуля впереди: 60",
         ),
+        ProblemKind::TwoKeys => say.pick(
+            "one line holds one key; put the second one on the next line",
+            "на одной строке один ключ; перенесите второй на следующую",
+        ),
         ProblemKind::NeedsBrackets => say.pick(
             "two numbers are written in brackets: [0.5, 0.5]",
             "два числа пишутся в скобках: [0.5, 0.5]",
@@ -359,7 +362,7 @@ fn line_mistake(kind: &ProblemKind, say: Say) -> &'static str {
         | ProblemKind::UnknownWallpaperKey { .. }
         | ProblemKind::UnknownSection { .. }
         | ProblemKind::DuplicateSection { .. }
-        | ProblemKind::DoubleBrackets
+        | ProblemKind::DoubleBrackets { .. }
         | ProblemKind::BelongsTo { .. }
         | ProblemKind::WrongValue { .. }
         | ProblemKind::WrongName { .. }
@@ -565,6 +568,7 @@ mod tests {
             "a = [1",
             "a = True",
             "a = 060",
+            "a = 1 b = 2",
             "a = 1, 2",
             "a = #fff",
             "wallpaper = 1",
@@ -598,6 +602,6 @@ mod tests {
         ] {
             assert!(seen.contains(code), "{code}: {seen:?}");
         }
-        assert!(seen.len() >= 23, "{seen:?}");
+        assert!(seen.len() >= 24, "{seen:?}");
     }
 }

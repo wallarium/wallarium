@@ -81,6 +81,8 @@ pub enum ProblemKind {
     LeadingZero,
     /// Several numbers without the brackets of a list.
     NeedsBrackets,
+    /// Two keys on one line.
+    TwoKeys,
     /// A backslash inside double quotes.
     Backslash,
     /// A decimal comma instead of a point.
@@ -95,7 +97,10 @@ pub enum ProblemKind {
         section: String,
     },
     /// The header has double brackets.
-    DoubleBrackets,
+    DoubleBrackets {
+        /// Its name as written in the header.
+        section: String,
+    },
     /// `wallpaper = …` outside a monitor section.
     WallpaperWithoutMonitor,
     /// The address of a Workshop page instead of the number in it.
@@ -157,12 +162,13 @@ impl ProblemKind {
             Self::Capitals => "capitals",
             Self::LeadingZero => "leading-zero",
             Self::NeedsBrackets => "needs-brackets",
+            Self::TwoKeys => "two-keys",
             Self::Backslash => "backslash",
             Self::DecimalComma => "decimal-comma",
             Self::BrokenList => "broken-list",
             Self::Duplicate => "duplicate",
             Self::DuplicateSection { .. } => "duplicate-section",
-            Self::DoubleBrackets => "double-brackets",
+            Self::DoubleBrackets { .. } => "double-brackets",
             Self::WallpaperWithoutMonitor => "wallpaper-without-monitor",
             Self::WorkshopAddress => "workshop-address",
             Self::UnknownWallpaperKey { .. } => "unknown-wallpaper-key",
