@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use wlr_control::protocol::{
     Applied, CORE_VERSION, ClientFrame, Contract, ErrorBody, ErrorCode, Event, Offer, OutputStatus,
     ProtocolRange, Reply, Request, ServerFrame, ServerHello, Status, TransactionPhase,
-    WallpaperAudio, WallpaperAudioApplied, WallpaperStatus,
+    WallpaperAudio, WallpaperStatus,
     core::{CoreClientFrame, CoreFrame},
 };
 
@@ -48,7 +48,7 @@ fn state() -> (Status, Value) {
     ];
     status.wallpapers = vec![
         WallpaperStatus {
-            name: None,
+            name: Some("aurora".into()),
             key: "/w/a".into(),
             audio: WallpaperAudio {
                 volume: Some(40),
@@ -125,15 +125,16 @@ fn every_request_is_understood() {
         // Only what is named changes; what the core does not show stays.
         (
             json!({"type":"set-wallpaper-audio","wallpaper":"/w/a","audio":{"volume":10}}),
-            json!({"type":"set-wallpaper-audio","wallpaper":"/w/a",
-                "audio":{"volume":10,"mute":true,"sink":"speakers"},
-                "expected_audio":{"volume":40,"mute":true,"sink":"speakers"}}),
+            json!({"type":"change","wallpapers":[{"wallpaper":"aurora","set":{"volume":10}}]}),
         ),
         (
             json!({"type":"set-wallpaper-audio","wallpaper":"/w/a","audio":{"mute":false}}),
-            json!({"type":"set-wallpaper-audio","wallpaper":"/w/a",
-                "audio":{"volume":40,"mute":false,"sink":"speakers"},
-                "expected_audio":{"volume":40,"mute":true,"sink":"speakers"}}),
+            json!({"type":"change","wallpapers":[{"wallpaper":"aurora","set":{"muted":false}}]}),
+        ),
+        // One the service has no name for goes by its path.
+        (
+            json!({"type":"set-wallpaper-audio","wallpaper":"/w/b","audio":{"volume":10}}),
+            json!({"type":"change","wallpapers":[{"wallpaper":"/w/b","set":{"volume":10}}]}),
         ),
     ] {
         let got = understood(request.clone()).unwrap();
@@ -180,8 +181,7 @@ fn every_answer_is_told_whole_and_nothing_more() {
         told(&ServerFrame::Offer { id: 1, offer }).unwrap(),
         json!({"id":1,"offer":{"token":7}})
     );
-    let mut error = ErrorBody::new(ErrorCode::Conflict, "take the current sound in this error");
-    error.audio = Some(Box::default());
+    let error = ErrorBody::new(ErrorCode::Conflict, "internal");
     assert_eq!(
         told(&ServerFrame::Error { id: Some(1), error }).unwrap(),
         json!({"id":1,"error":{"code":"conflict",
@@ -197,10 +197,10 @@ fn every_answer_is_told_whole_and_nothing_more() {
     let (status, state) = state();
     for reply in [
         Reply::Status(status.clone()),
-        Reply::WallpaperAudio {
+        Reply::Changed {
             revision: 12,
-            applied: WallpaperAudioApplied::Transaction,
             outputs: vec!["DP-1".into()],
+            without_effect: Vec::new(),
             status,
         },
     ] {

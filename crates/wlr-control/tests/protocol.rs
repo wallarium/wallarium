@@ -863,6 +863,10 @@ fn request_shapes_and_execution() {
         values: BTreeMap::new(),
     };
     assert_eq!(preview.execution(), Execution::Immediate);
+    assert_eq!(
+        preview.required_capability(),
+        Some(Capability::PreviewProperties)
+    );
     assert_eq!(Request::Stop { outputs: None }.required_capability(), None);
 }
 

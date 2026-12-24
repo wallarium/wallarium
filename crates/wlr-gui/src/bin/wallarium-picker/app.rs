@@ -14,7 +14,7 @@ use std::{
 
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use wlr_control::protocol::{
-    ApplyMode, Assignment, DesktopMode, Inspect, Keys, ManagerSettings, OutputInfo, OutputSet,
+    Assignment, DesktopMode, Inspect, Keys, ManagerSettings, OutputInfo, OutputSet,
     PlaybackRateSupport, PropertyValue, RecentWallpapers, Reply, Request, SettingsChange, Status,
     Target, TransactionPhase, WallpaperChange,
 };
@@ -672,6 +672,15 @@ fn chunk_cards(cards: &VecModel<CardData>, columns: usize) -> Vec<Rc<VecModel<Ca
     (0..chunk_count)
         .map(|_| Rc::new(cards.by_ref().take(columns).collect()))
         .collect()
+}
+
+/// Whether a control still moves or has been let go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Touch {
+    /// Only shown.
+    Dragging,
+    /// Saved.
+    Done,
 }
 
 /// The property field with the focus and what is typed there, if anything.
@@ -3176,7 +3185,7 @@ impl App {
         let Some(value) = self.typed_value(name, text) else {
             return;
         };
-        self.property_changed(name, value, ApplyMode::Commit);
+        self.property_changed(name, value, Touch::Done);
         self.focus_grid();
     }
 
@@ -3197,18 +3206,18 @@ impl App {
         self.backend(|b| b.set_grid_focus_request(b.get_grid_focus_request().wrapping_add(1)));
     }
 
-    fn slider_changed(&mut self, name: &str, input: f64, mode: ApplyMode) {
+    fn slider_changed(&mut self, name: &str, input: f64, touch: Touch) {
         let value = self
             .props
             .iter()
             .find(|p| p.name == name)
             .and_then(|p| p.slider_value(input));
         if let Some(value) = value {
-            self.property_changed(name, value, mode);
+            self.property_changed(name, value, touch);
         }
     }
 
-    pub fn property_changed(&mut self, name: &str, value: PropertyValue, mode: ApplyMode) {
+    pub fn property_changed(&mut self, name: &str, value: PropertyValue, touch: Touch) {
         let Some(property) = self.props.iter_mut().find(|p| p.name == name) else {
             return;
         };
@@ -3216,7 +3225,7 @@ impl App {
             return;
         }
         let wire = property.typed_value();
-        if mode == ApplyMode::Commit {
+        if touch == Touch::Done {
             self.typing = None;
         }
         let visible_before: Vec<bool> = {
@@ -3226,7 +3235,7 @@ impl App {
                 .map(|p| properties::is_visible(p, &values))
                 .collect()
         };
-        if mode == ApplyMode::Preview {
+        if touch == Touch::Dragging {
             let now = Instant::now();
             if self
                 .last_preview
@@ -3243,13 +3252,13 @@ impl App {
         if !self.online {
             return;
         }
-        match mode {
-            ApplyMode::Commit => {
+        match touch {
+            Touch::Done => {
                 if let Some(change) = self.properties_change(name, &wire) {
                     self.send(Request::Change(change), Pending::Property);
                 }
             }
-            ApplyMode::Preview => {
+            Touch::Dragging => {
                 if let Some(outputs) = output_set(&targets) {
                     let values = BTreeMap::from([(name.to_owned(), wire)]);
                     let request = Request::PreviewProperties { outputs, values };
@@ -3264,7 +3273,7 @@ impl App {
             .iter()
             .map(|p| properties::is_visible(p, &values))
             .collect();
-        if visible_before != visible_after || mode == ApplyMode::Commit {
+        if visible_before != visible_after || touch == Touch::Done {
             self.refresh_details();
         }
     }
@@ -4407,11 +4416,7 @@ fn wire_callbacks(window: &AppWindow) {
     b.on_open_folder(|dir| with_app(move |app| app.open_folder(&dir)));
 
     b.on_prop_slider(|name, value, final_| {
-        let mode = if final_ {
-            ApplyMode::Commit
-        } else {
-            ApplyMode::Preview
-        };
+        let mode = if final_ { Touch::Done } else { Touch::Dragging };
         with_app(move |app| app.slider_changed(&name, f64::from(value), mode));
     });
     b.on_prop_number(|name, text| with_app(move |app| app.typed_accepted(&name, &text)));
@@ -4420,7 +4425,7 @@ fn wire_callbacks(window: &AppWindow) {
     b.on_prop_edit_end(|name| with_app(move |app| app.typing_ended(&name)));
     b.on_prop_bool(|name, value| {
         with_app(move |app| {
-            app.property_changed(&name, PropertyValue::Bool(value), ApplyMode::Commit);
+            app.property_changed(&name, PropertyValue::Bool(value), Touch::Done);
         })
     });
     b.on_prop_color(|name, color, final_| {
@@ -4430,11 +4435,7 @@ fn wire_callbacks(window: &AppWindow) {
             to_unit(color.green()),
             to_unit(color.blue()),
         ]);
-        let mode = if final_ {
-            ApplyMode::Commit
-        } else {
-            ApplyMode::Preview
-        };
+        let mode = if final_ { Touch::Done } else { Touch::Dragging };
         with_app(move |app| app.property_changed(&name, rgb, mode));
     });
     b.on_prop_combo(|name, index| {
@@ -4451,7 +4452,7 @@ fn wire_callbacks(window: &AppWindow) {
                     _ => None,
                 });
             if let Some(value) = value {
-                app.property_changed(&name, value, ApplyMode::Commit);
+                app.property_changed(&name, value, Touch::Done);
             }
         });
     });

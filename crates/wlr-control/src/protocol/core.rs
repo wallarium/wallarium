@@ -85,7 +85,7 @@ impl CoreRequest {
                         .volume
                         .map(|volume| ("volume".to_owned(), volume.into())),
                 );
-                set.extend(audio.mute.map(|mute| ("mute".to_owned(), mute.into())));
+                set.extend(audio.mute.map(|mute| ("muted".to_owned(), mute.into())));
                 Request::Change(SettingsChange {
                     wallpapers: vec![WallpaperChange {
                         wallpaper: name.into(),
