@@ -840,11 +840,7 @@ fn shared_member_retirement_timeout_fails_the_accepted_removal_once() {
             "expected one failed transaction at revision {revision}, got {events:?}"
         );
         assert_eq!(
-            server.state.outputs["B"]
-                .recovery_required
-                .as_ref()
-                .unwrap()
-                .code,
+            server.recovery_requirement("B").unwrap().code,
             ProblemCode::CleanupUnconfirmed
         );
         assert_eq!(member(server, "A").stage, MemberStage::Active);

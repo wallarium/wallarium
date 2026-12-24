@@ -123,8 +123,8 @@ fn shared_runtime_store_restart_preserves_desire_stopped_and_never_adopts_saved_
         server
             .state
             .outputs
-            .values()
-            .all(|output| output.recovery_required.is_some())
+            .keys()
+            .all(|name| server.output_requires_recovery(name))
     );
     assert_stopped_without_owners(&server);
     server.persist(None, false).unwrap();

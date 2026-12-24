@@ -105,6 +105,7 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
                 deadline: None,
                 applied_interval: None,
                 frame_stats: None,
+                doubt: None,
             }
         })
         .collect();

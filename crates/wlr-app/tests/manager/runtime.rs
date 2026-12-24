@@ -976,10 +976,7 @@ fn panicked_stopping_audio_actor_records_independent_output_failure() {
         thread::yield_now();
     }
 
-    let problem = server.state.outputs["A"]
-        .recovery_required
-        .as_ref()
-        .unwrap();
+    let problem = server.recovery_requirement("A").unwrap();
     assert_eq!(
         problem.code,
         wlr_control::protocol::ProblemCode::AudioFailed
@@ -1810,9 +1807,11 @@ fn superseded_oom_candidate_fails_successor_when_sigkill_keeps_failing() {
         server.poll().unwrap();
         assert_eq!(transaction_events(server), events);
     }
-    let output = &server.state.outputs[OUTPUT];
-    let failure = output.recovery_required.as_ref().unwrap();
-    assert_eq!(output.last_failure.as_ref(), Some(failure));
+    let failure = server.recovery_requirement(OUTPUT).unwrap();
+    assert_eq!(
+        server.state.outputs[OUTPUT].last_failure.as_ref(),
+        Some(failure)
+    );
     assert_eq!(failure.code, ProblemCode::ResourceExhausted);
     assert!(
         failure
@@ -1828,9 +1827,13 @@ fn superseded_oom_candidate_fails_successor_when_sigkill_keeps_failing() {
     server.poll().unwrap();
     assert!(server.quarantine.is_empty());
     assert!(!server.recovery.has_generation(ticket.request));
+    // Its end is proven too late: the cancelled launch does not come back.
     let output = &server.state.outputs[OUTPUT];
     assert!(output.recovery_required.is_some());
-    assert_eq!(output.last_failure, output.recovery_required);
+    assert_eq!(
+        output.last_failure.as_ref().map(|failure| &failure.code),
+        Some(&ProblemCode::ResourceExhausted)
+    );
     assert_eq!(transaction_events(server), events);
     assert!(seam::separate_starts().is_empty());
 }
@@ -1983,9 +1986,8 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
         assert!(held.stop == WorkerStop::Escalated);
         assert!(held.exit.is_none());
         wait_for_cpu_worker_exit(held);
-        let reason = server.state.outputs[OUTPUT]
-            .recovery_required
-            .as_ref()
+        let reason = server
+            .recovery_requirement(OUTPUT)
             .and_then(|problem| problem.message.clone())
             .unwrap();
         // Status names the cause; the event of the refused launch carries
@@ -2628,6 +2630,7 @@ fn owed_launch_does_not_start_during_terminate() {
             &desired,
             &Intent {
                 touched: BTreeSet::new(),
+                again: BTreeSet::new(),
                 start: false,
             },
             &mut BTreeMap::new(),
@@ -2673,7 +2676,7 @@ fn failed_second_recovery_target_preserves_first_guard() {
             "previous A cleanup refusal",
         )
         .unwrap();
-    let before = fixture.server.state.outputs["A"].recovery_required.clone();
+    let before = fixture.server.recovery_requirement("A").cloned();
     let selected = OutputSet::new(vec!["A".into(), "B".into()]).unwrap();
     assert!(
         run_accepted(
@@ -2802,7 +2805,7 @@ fn assert_audio_actor_join_releases_recovery(
     assert_eq!(server.audio["A"].status()["phase"], "Failed");
     assert_eq!(server.audio["A"].status()["failure"], first_failure);
     assert!(server.state.outputs["A"].pending.is_none());
-    let failure = server.state.outputs["A"].recovery_required.clone().unwrap();
+    let failure = server.recovery_requirement("A").cloned().unwrap();
     assert_eq!(failure.code, ProblemCode::AudioFailed);
     assert_eq!(failure.message.as_deref(), Some(first_failure));
 
@@ -2852,10 +2855,7 @@ fn assert_audio_actor_join_releases_recovery(
     assert!(!server.audio.contains_key("A"));
     assert_eq!(server.recovery.status(), retired);
     assert_eq!(server.store_owed, store_owed);
-    assert_eq!(
-        server.state.outputs["A"].recovery_required.as_ref(),
-        Some(&failure)
-    );
+    assert_eq!(server.recovery_requirement("A"), Some(&failure));
     server.poll().unwrap();
     assert_recover_refused(server);
 
@@ -2863,11 +2863,8 @@ fn assert_audio_actor_join_releases_recovery(
     server.poll().unwrap();
     assert!(!server.recovery.has_output("A"));
     assert!(server.quarantine.is_empty());
-    assert_eq!(
-        server.state.outputs["A"].recovery_required.as_ref(),
-        Some(&failure)
-    );
-    assert!(server.state.outputs["B"].recovery_required.is_none());
+    assert_eq!(server.recovery_requirement("A"), Some(&failure));
+    assert!(server.recovery_requirement("B").is_none());
     assert!(server.last_error.is_none());
     assert!(matches!(
         run_accepted(server, recover_a()).unwrap(),
@@ -2907,10 +2904,7 @@ fn independent_audio_fault_first_seen_at_join_stays_local() {
         assert!(Instant::now() < deadline, "the failed actor did not join");
         thread::sleep(Duration::from_millis(1));
     }
-    let failure = server.state.outputs["A"]
-        .recovery_required
-        .as_ref()
-        .unwrap();
+    let failure = server.recovery_requirement("A").unwrap();
     assert_eq!(
         failure.code,
         wlr_control::protocol::ProblemCode::AudioFailed
@@ -2942,7 +2936,7 @@ fn recover_all_skips_healthy_output() {
             ..
         }
     ));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert_eq!(server.candidates.len(), 1);
     let pending = server.state.outputs["A"].pending.as_ref().unwrap();
     assert_eq!(pending.ticket, server.candidates["A"].ticket);
@@ -3105,7 +3099,7 @@ fn pre_rename_recovery_write_failure_preserves_guard_and_previous_settings() {
             "previous A cleanup refusal",
         )
         .unwrap();
-    let before = fixture.server.state.outputs["A"].recovery_required.clone();
+    let before = fixture.server.recovery_requirement("A").cloned();
     let desired = fixture.server.desired.clone();
     let enabled = fixture.server.enabled.clone();
     let state = fixture.root.join("state/manager.json");
@@ -3862,11 +3856,7 @@ fn poll_worker_end(fixture: &mut Fixture, recovery_first: bool, empty_scope: Opt
             assert!(fixture.server.active.is_empty());
             assert!(fixture.server.candidates.is_empty());
             assert!(fixture.server.state.outputs["A"].pending.is_none());
-            assert!(
-                fixture.server.state.outputs["A"]
-                    .recovery_required
-                    .is_some()
-            );
+            assert!(!fixture.server.output_requires_recovery("A"));
         }
         fixture.server.poll().unwrap();
     } else {
@@ -4034,11 +4024,7 @@ fn active_without_clean_receipt_saves_the_same_outcome_in_both_poll_orders() {
             let outcome =
                 poll_worker_end(&mut fixture, recovery_first, scope_empty.then_some(request));
             assert!(fixture.server.active.is_empty());
-            assert!(
-                fixture.server.state.outputs["A"]
-                    .recovery_required
-                    .is_some()
-            );
+            assert_eq!(fixture.server.output_requires_recovery("A"), !scope_empty);
             assert_eq!(outcome["enabled"], json!([]));
             assert_eq!(outcome["failures"]["A"]["code"], "cleanup-unconfirmed");
             // The reason the generation was closed with, once it is retired.
@@ -4620,7 +4606,7 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
         .failed("A", ProblemCode::ProcessExited, "saved failure diagnostic")
         .unwrap();
     let last_failure = server.state.outputs["A"].last_failure.clone().unwrap();
-    let recovery_required = server.state.outputs["A"].recovery_required.clone().unwrap();
+    let recovery_required = server.recovery_requirement("A").cloned().unwrap();
     assert!(server.owns_nothing());
 
     accept_independent_quiesce(server);
@@ -4678,8 +4664,11 @@ fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
         fixture.install(assignments);
         let server = &mut fixture.server;
         server.enabled = ["A", "B", "C"].map(String::from).into();
+        server.previous_doubts.insert(
+            "A".into(),
+            doubt::Doubt::new(ProblemCode::CleanupUnconfirmed, "before the stop").needed_by("A"),
+        );
         for (name, code) in [
-            ("A", ProblemCode::CleanupUnconfirmed),
             ("B", ProblemCode::RestartExhausted),
             ("C", ProblemCode::ProcessExited),
         ] {
@@ -4697,9 +4686,7 @@ fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
 
         let next = next_service(&mut fixture, attested);
         let required = |name: &str| {
-            next.state.outputs[name]
-                .recovery_required
-                .as_ref()
+            next.recovery_requirement(name)
                 .map(|problem| problem.code.clone())
         };
         assert_eq!(
@@ -4727,25 +4714,22 @@ fn the_census_alone_does_not_settle_a_doubt() {
         let assignment = fixture.assignment("A");
         fixture.install(vec![assignment]);
         let server = &mut fixture.server;
-        server
-            .state
-            .cleanup_refused("A", ProblemCode::CleanupUnconfirmed, "before the stop")
-            .unwrap();
+        server.previous_doubts.insert(
+            "A".into(),
+            doubt::Doubt::new(ProblemCode::CleanupUnconfirmed, "before the stop").needed_by("A"),
+        );
         let epoch =
             service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100).unwrap();
         server.unclean_owner = unclean;
         server.enter_service(epoch, owned_scope::Recovery::default());
-        assert_eq!(
-            server.state.outputs["A"].recovery_required.is_some(),
-            unclean
-        );
+        assert_eq!(server.output_requires_recovery("A"), unclean);
     }
 }
 
 /// The manager of the next service over the stopped `fixture.server`'s Store;
 /// `attested`: the service census answered.
 #[cfg(target_os = "linux")]
-fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
+pub(super) fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
     let directory = fixture.server.directory.clone();
     let spare = fixture.root.join("spare-restore");
     let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
@@ -4851,8 +4835,8 @@ fn a_crash_before_the_first_frame_is_not_repeated_by_every_new_service() {
     }
 }
 
-/// The user stopped the output: nothing waits for a decision, the doubt
-/// about the crashed process stays a doubt.
+/// The user stopped the output: nothing waits for a decision, and the doubt
+/// about the crashed process went with the proof of its end.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_crash_of_a_stopped_output_asks_for_no_decision() {
@@ -4869,8 +4853,9 @@ fn a_crash_of_a_stopped_output_asks_for_no_decision() {
         server.poll().unwrap();
         thread::sleep(Duration::from_millis(5));
     }
-    let required = server.state.outputs["A"].recovery_required.as_ref();
-    assert_eq!(required.unwrap().code, ProblemCode::CleanupUnconfirmed);
+    assert_eq!(server.recovery_requirement("A"), None);
+    let failure = server.state.outputs["A"].last_failure.as_ref();
+    assert_eq!(failure.unwrap().code, ProblemCode::CleanupUnconfirmed);
 }
 
 /// A rejected wallpaper that crashed next to a blocked one does not replace
@@ -4912,7 +4897,7 @@ fn a_rejected_crash_keeps_the_requirement_of_the_previous_assignment() {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        let required = server.state.outputs["A"].recovery_required.as_ref();
+        let required = server.recovery_requirement("A");
         assert_eq!(
             required.unwrap().code,
             ProblemCode::RestartExhausted,
@@ -5005,9 +4990,8 @@ fn a_wallpaper_kept_after_a_change_restarts_after_its_crash() {
         assert_eq!(server.desired["A"], shown, "{kept:?}");
         assert_eq!(server.active["A"].stage, Stage::Active, "{kept:?}");
         assert!(
-            server.state.outputs["A"]
-                .recovery_required
-                .as_ref()
+            server
+                .recovery_requirement("A")
                 .is_none_or(|required| required.code != ProblemCode::RestartBlocked),
             "{kept:?}: the showing wallpaper is not blocked"
         );
@@ -5083,13 +5067,9 @@ fn sigterm_saves_a_recovery_requirement_set_after_the_last_store_write() {
     assert!(before["failures"]["A"].is_null(), "{before}");
     server
         .state
-        .cleanup_refused(
-            "A",
-            ProblemCode::CleanupUnconfirmed,
-            "explicit recovery needed",
-        )
+        .cleanup_refused("A", ProblemCode::RestartBlocked, "explicit recovery needed")
         .unwrap();
-    let required = server.state.outputs["A"].recovery_required.clone().unwrap();
+    let required = server.recovery_requirement("A").cloned().unwrap();
     server
         .terminate(None, &wlr_platform::StopToken::default())
         .unwrap();
@@ -5321,7 +5301,7 @@ fn assert_failure_after_stop_does_not_save_recovery_required(quiesce: bool) {
     server.enabled.insert("A".into());
     server.active.insert("A".into(), worker);
     server.persist(None, true).unwrap();
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     if quiesce {
         accept_independent_quiesce(server);
     }
@@ -5342,7 +5322,7 @@ fn assert_failure_after_stop_does_not_save_recovery_required(quiesce: bool) {
     // Exercise the fault path that normally creates the recovery requirement.
     let worker = server.active.remove("A").unwrap();
     assert!(!server.active_exited("A", &worker).unwrap());
-    assert!(server.state.outputs["A"].recovery_required.is_some());
+    assert!(server.output_requires_recovery("A"));
     server.active.insert("A".into(), worker);
 
     server
@@ -5392,7 +5372,7 @@ fn compositor_loss_failure_is_not_recovery() {
     server.active.insert("A".into(), worker);
     server.poll().unwrap();
     assert!(server.active.is_empty());
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert!(server.state.outputs["A"].last_failure.is_some());
 
     server
@@ -5692,9 +5672,8 @@ fn unclean_active_oom_after_reconnect_fails_start() {
         assert_eq!(transaction_events(server), events);
     }
     assert_eq!(
-        server.state.outputs[OUTPUT]
-            .recovery_required
-            .as_ref()
+        server
+            .recovery_requirement(OUTPUT)
             .map(|problem| &problem.code),
         Some(&ProblemCode::ResourceExhausted)
     );
@@ -5971,10 +5950,7 @@ fn independent_audio_failure_stays_scoped_to_its_output_before_quiesce() {
         .unwrap();
 
     server.poll().unwrap();
-    let failure = server.state.outputs["A"]
-        .recovery_required
-        .as_ref()
-        .unwrap();
+    let failure = server.recovery_requirement("A").unwrap();
     assert_eq!(
         failure.code,
         wlr_control::protocol::ProblemCode::AudioFailed
@@ -6323,7 +6299,7 @@ mod audio_withdrawal {
             std::slice::from_ref(&failed)
         );
         assert_eq!(server.rejections.owed("A"), Some(revision));
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
         assert_eq!(server.audio["A"].status()["phase"], "Stopping");
         assert!(server.launch_owed_for("A"));
         assert_eq!(server.candidates["A"].ticket, superseded_ticket);
@@ -6356,7 +6332,7 @@ mod audio_withdrawal {
         // The active worker stays tracked through the poll that reaps the candidate.
         for _ in 0..2 {
             server.poll().unwrap();
-            assert!(server.state.outputs["A"].recovery_required.is_none());
+            assert!(server.recovery_requirement("A").is_none());
         }
         assert!(!server.active.contains_key("A"));
         assert!(!server.candidates.contains_key("A"));
@@ -6368,7 +6344,7 @@ mod audio_withdrawal {
         // The synthetic audio channel has no actor to join.
         server.audio.remove("A").unwrap();
         server.poll().unwrap();
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
         let candidate = &server.candidates["A"];
         assert_ne!(candidate.ticket, superseded_ticket);
         assert!(candidate.launched.takes_pointer && !candidate.launched.pointer_enabled);
@@ -6381,7 +6357,7 @@ mod audio_withdrawal {
         ] {
             send(&mut replacement_peer, &event).unwrap();
             server.poll().unwrap();
-            assert!(server.state.outputs["A"].recovery_required.is_none());
+            assert!(server.recovery_requirement("A").is_none());
         }
         assert_eq!(server.active["A"].ticket.request, request);
         assert_eq!(server.rejections.owed("A"), None);
@@ -6531,7 +6507,7 @@ mod audio_withdrawal {
             "permit-audio"
         );
         assert_eq!(server.active["A"].ticket, ticket);
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
         // The synthetic audio slot has no actor retirement to unblock the launch.
         assert_eq!(server.rejections.owed("A"), Some(revision));
         assert!(server.launch_owed_for("A"));
@@ -6572,7 +6548,7 @@ mod audio_withdrawal {
         let server = &mut handoff.fixture.server;
         server.poll_controller_audio().unwrap();
         assert_eq!(server.audio["A"].status()["phase"], "RetiringOld");
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
         handoff.assert_cut_and_stop(ticket.request);
     }
 
@@ -6584,10 +6560,7 @@ mod audio_withdrawal {
 
         server.poll().unwrap();
         let cause = "owned worker AudioHandoff deadline elapsed";
-        let recovery = server.state.outputs["A"]
-            .recovery_required
-            .as_ref()
-            .unwrap();
+        let recovery = server.recovery_requirement("A").unwrap();
         assert_eq!(recovery.code, ProblemCode::ActivationFailed);
         assert_eq!(recovery.message.as_deref(), Some(cause));
         assert_eq!(server.audio["A"].status()["phase"], "Stopping");
@@ -6616,7 +6589,7 @@ mod audio_withdrawal {
         server.poll_controller_audio().unwrap();
         assert_eq!(server.audio["A"].status()["phase"], "RetiringOld");
         assert!(server.audio["A"].status()["failure"].is_null());
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
         handoff.assert_cut_and_stop(ticket.request);
     }
 
@@ -6642,10 +6615,7 @@ mod audio_withdrawal {
         assert_eq!(audio["failure"], cause);
         assert_eq!(server.active["A"].stage, Stage::Retiring);
         assert_eq!(server.candidates["A"].stage, Stage::Retiring);
-        let recovery = server.state.outputs["A"]
-            .recovery_required
-            .as_ref()
-            .unwrap();
+        let recovery = server.recovery_requirement("A").unwrap();
         assert_eq!(recovery.code, ProblemCode::AudioFailed);
         assert_eq!(recovery.message.as_deref(), Some(cause));
     }
@@ -6708,15 +6678,20 @@ mod audio_withdrawal {
             thread::yield_now();
         }
         // The old worker's nonzero exit exposes both its cleanup receipt and
-        // its first error in the output's recovery diagnostic.
+        // its first error in the output's last failure. The failed cut is what
+        // still needs `recover`.
         assert!(server.quarantine.is_empty());
         let exit = WorkerExit::Code(3).value();
         let diagnostic = format!(
             "owned worker cleanup was not acknowledged; exit={exit}; clean_retirement=Some(true); first_error={cause}"
         );
         let status = server.status().unwrap();
+        assert_eq!(status["outputs"][0]["recovery"].as_str(), Some(cause));
         assert_eq!(
-            status["outputs"][0]["recovery"].as_str(),
+            server.state.outputs["A"]
+                .last_failure
+                .as_ref()
+                .and_then(|failure| failure.message.as_deref()),
             Some(diagnostic.as_str())
         );
         for _ in 0..2 {
@@ -6817,10 +6792,7 @@ mod audio_withdrawal {
         assert_eq!(transaction_events(server), expected);
         assert_eq!(server.rejections.owed("A"), None);
         let recovery = crate::manager::problem(ProblemCode::AudioFailed, reason);
-        assert_eq!(
-            server.state.outputs["A"].recovery_required.as_ref(),
-            Some(&recovery)
-        );
+        assert_eq!(server.recovery_requirement("A"), Some(&recovery));
 
         for (worker, peer) in [
             (&server.active["A"], &mut handoff.old_peer),
@@ -6840,10 +6812,7 @@ mod audio_withdrawal {
             server.settle_transactions();
             assert_eq!(transaction_events(server), expected);
             assert_eq!(server.rejections.owed("A"), None);
-            assert_eq!(
-                server.state.outputs["A"].recovery_required.as_ref(),
-                Some(&recovery)
-            );
+            assert_eq!(server.recovery_requirement("A"), Some(&recovery));
         }
         assert_eq!(server.desired["A"], next);
         assert_eq!(server.rejections.wire("A"), last_rejected);
@@ -6896,7 +6865,7 @@ mod audio_withdrawal {
         assert_eq!(server.active["A"].stage, Stage::Retiring);
         assert_eq!(server.candidates["A"].stage, Stage::Retiring);
         assert_eq!(
-            server.state.outputs["A"].recovery_required.as_ref(),
+            server.recovery_requirement("A"),
             Some(&crate::manager::problem(ProblemCode::AudioFailed, &reason))
         );
 
@@ -7111,7 +7080,7 @@ mod audio_withdrawal {
         assert!(old.visual.withdrawn);
         assert_eq!(old.stage, Stage::Active);
         assert!(old.exit.is_none() && old.error.is_none());
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
 
         send(
             &mut handoff.candidate_peer,
@@ -7165,7 +7134,7 @@ mod audio_withdrawal {
             receive(&mut handoff.candidate_peer, 4096).unwrap()["command"],
             "confirm-active"
         );
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
         let candidate = server
             .candidates
             .get("A")
@@ -7282,7 +7251,7 @@ mod audio_withdrawal {
             receive(&mut handoff.old_peer, 4096).unwrap()["command"],
             "stop"
         );
-        let recovery = server.state.outputs["A"].recovery_required.clone().unwrap();
+        let recovery = server.recovery_requirement("A").cloned().unwrap();
         assert_eq!(recovery.code, ProblemCode::ActivationFailed);
 
         if !receipt_before_disconnect {
@@ -7461,10 +7430,7 @@ mod audio_withdrawal {
         let audio = server.audio["A"].status();
         assert_eq!(audio["phase"], "Failed");
         assert_eq!(audio["failure"], cause);
-        let recovery = server.state.outputs["A"]
-            .recovery_required
-            .as_ref()
-            .unwrap();
+        let recovery = server.recovery_requirement("A").unwrap();
         assert_eq!(recovery.code, ProblemCode::AudioFailed);
         assert_eq!(recovery.message.as_deref(), Some(cause));
         handoff.assert_no_activation();
@@ -7582,7 +7548,7 @@ mod audio_withdrawal {
             Some(Owner::Independent { slot: IndependentSlot::Active, ticket }) if ticket == old_ticket));
         assert_eq!(server.audio["A"].status(), audio_before);
         assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
         assert_eq!(
             take_journal(),
             [
@@ -7611,7 +7577,7 @@ mod audio_withdrawal {
         let candidate = &server.candidates["A"];
         assert_eq!(candidate.stage, Stage::AudioHandoff);
         assert!(candidate.error.is_none());
-        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert!(server.recovery_requirement("A").is_none());
 
         handoff.submit_first_present();
     }
@@ -9344,7 +9310,7 @@ fn a_change_failing_after_the_old_wallpaper_retired_ends_failed() {
     server.events = Default::default();
     let _ = server.poll();
     assert!(
-        server.state.outputs["CPU-1"].recovery_required.is_some(),
+        server.output_requires_recovery("CPU-1"),
         "nothing to roll back to"
     );
     assert_eq!(server.desired["CPU-1"], next, "nothing rolled back");
@@ -9442,11 +9408,7 @@ fn candidate_reconfigure_after_first_present_reports_recovery_required() {
     assert!(line.contains(&format!("pid={pid}")), "{line}");
     assert!(line.contains(&format!("request={request}")), "{line}");
     assert_eq!(
-        server.state.outputs[OUTPUT]
-            .recovery_required
-            .as_ref()
-            .unwrap()
-            .code,
+        server.recovery_requirement(OUTPUT).unwrap().code,
         ProblemCode::ActivationFailed
     );
     let events = transaction_events(server);
@@ -9588,7 +9550,7 @@ fn destructive_candidate_failure_with_confirmed_cleanup_retries_once_and_becomes
         assert_eq!(receive(&mut retry_peer, 4096).unwrap()["command"], command);
     }
     assert_eq!(server.active[OUTPUT].stage, Stage::Active);
-    assert!(server.state.outputs[OUTPUT].recovery_required.is_none());
+    assert!(server.recovery_requirement(OUTPUT).is_none());
     let lines = take_journal();
     assert!(lines.iter().any(|line| line.contains(&format!(
         "manager output {OUTPUT}: automatic retry after destructive retirement succeeded (request={request})"
@@ -9813,7 +9775,7 @@ fn second_destructive_failure_after_automatic_retry_requires_recovery() {
                     .retry_due(OUTPUT, now + Duration::from_secs(3600), true)
             );
             assert!(server.recovery.episode(OUTPUT).unwrap().awaits_recover());
-            assert!(server.state.outputs[OUTPUT].recovery_required.is_some());
+            assert!(server.output_requires_recovery(OUTPUT));
             let lines = take_journal();
             assert!(
                 lines.iter().any(|line| line
@@ -9894,7 +9856,7 @@ fn destructive_candidate_failure_without_confirmed_cleanup_does_not_retry() {
             .retry_due(OUTPUT, now + Duration::from_secs(3600), true)
     );
     assert!(server.recovery.episode(OUTPUT).unwrap().awaits_recover());
-    let required = server.state.outputs[OUTPUT].recovery_required.as_ref();
+    let required = server.recovery_requirement(OUTPUT);
     assert_eq!(
         required.unwrap().code,
         wlr_control::protocol::ProblemCode::RestartBlocked

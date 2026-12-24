@@ -323,7 +323,7 @@ fn another_wallpaper_keeps_a_waiting_member_in_the_group() {
 }
 
 #[test]
-fn unconfirmed_cleanup_of_a_displaced_worker_keeps_the_other_member_showing() {
+fn an_unclean_displaced_worker_delays_only_its_own_output_until_the_scope_proves_it() {
     use std::io::Write;
 
     use crate::manager::Connection;
@@ -420,8 +420,8 @@ fn unconfirmed_cleanup_of_a_displaced_worker_keeps_the_other_member_showing() {
             && !server.recovery.has_generation(old_b.request)
     });
     let server = fixture.server();
-    assert!(server.state.outputs["A"].recovery_required.is_some());
-    assert!(server.state.outputs["B"].recovery_required.is_none());
+    assert!(server.output_requires_recovery("A"));
+    assert!(server.recovery_requirement("B").is_none());
     assert_eq!(
         server.group_candidates["desk"].candidate_phase,
         Some(CandidatePhase::RetiringOld)
@@ -435,7 +435,7 @@ fn unconfirmed_cleanup_of_a_displaced_worker_keeps_the_other_member_showing() {
         })
     ));
 
-    // Scope extinction lets the candidate promote with A's recovery requirement still set.
+    // Scope extinction lets the candidate promote, and proves the end of old A.
     fs::write(a_scope_events, b"populated 0\n").unwrap();
     fixture.poll_until("the merge candidate promoted", |server| {
         !server.group_candidates.contains_key("desk")
@@ -457,7 +457,8 @@ fn unconfirmed_cleanup_of_a_displaced_worker_keeps_the_other_member_showing() {
     assert_eq!(group.worker.ticket.request, generation);
     assert_eq!(group.worker.owned.id(), pid);
     assert!(!group.stopping && !group.crashed && group.worker.exit.is_none());
-    assert_eq!(output("A").stage, WireStage::RecoveryRequired);
+    assert_eq!(output("A").stage, WireStage::Active);
+    assert_eq!(output("A").recovery, None);
 
     let transactions = |name: &str| -> Vec<_> {
         server
@@ -475,11 +476,9 @@ fn unconfirmed_cleanup_of_a_displaced_worker_keeps_the_other_member_showing() {
             })
             .collect()
     };
-    assert_eq!(
-        transactions("A"),
-        [(accepted, Failed, Some(RejectedCode::RecoveryRequired))]
-    );
-    assert_eq!(transactions("B"), [(accepted, Committed, None)]);
+    for name in ["A", "B"] {
+        assert_eq!(transactions(name), [(accepted, Committed, None)], "{name}");
+    }
 }
 
 #[test]

@@ -1547,7 +1547,7 @@ fn start_after_logout_seeds_intent_and_creates_clean_service_epoch() {
             assignment.value().unwrap()
         );
         assert!(server.state.outputs[output].last_failure.is_none());
-        assert!(server.state.outputs[output].recovery_required.is_none());
+        assert!(server.recovery_requirement(output).is_none());
     }
     assert!(!server.saved_runtime_active);
     assert!(!server.unclean_owner);

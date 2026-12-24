@@ -113,6 +113,7 @@ fn candidate_group(
                 deadline: None,
                 applied_interval: None,
                 frame_stats: None,
+                doubt: None,
             }
         })
         .collect();
@@ -462,6 +463,7 @@ fn an_unplugged_unchanged_member_does_not_hold_the_next_generation() {
             &previous,
             &Intent {
                 touched: ["B".to_owned()].into(),
+                again: BTreeSet::new(),
                 start: true,
             },
             &mut BTreeMap::new(),

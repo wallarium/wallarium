@@ -429,12 +429,7 @@ impl World {
         let leaving: Vec<_> = group
             .members
             .iter()
-            .filter(|member| {
-                matches!(
-                    member.stage,
-                    MemberStage::Detaching | MemberStage::DetachUnconfirmed
-                )
-            })
+            .filter(|member| member.stage == MemberStage::Detaching)
             .map(|member| {
                 (
                     member.expected.address.clone(),
@@ -1255,7 +1250,7 @@ fn run_order(seed: u64) {
             continue;
         }
         let output = &server.state.outputs[*name];
-        let explained = output.recovery_required.is_some()
+        let explained = server.output_requires_recovery(name)
             || output.last_failure.is_some()
             || server.recovery.retry_pending(name)
             || server.group_member_fault(name).is_some()

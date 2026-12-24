@@ -37,6 +37,7 @@ fn generation(output: &str, request: u64) -> Generation {
         retirement_observation: None,
         force_at: None,
         compositor_lost: false,
+        doubt: None,
     }
 }
 fn facts() -> ExtinctionFacts {
@@ -640,8 +641,8 @@ fn recovery_contract_one_plan_uses_current_desired_preserves_history_and_barrier
     old_web.close(Some("old unfenced Web has no external-scope proof"), now);
     fixture.server.recovery.generations.insert(99, old_web);
     assert!(
-        fixture.server.validate_recovery(&planned).is_err(),
-        "explicit recover also cannot bypass registered unfenced ownership"
+        fixture.server.validate_recovery(&planned).is_ok(),
+        "only an explicit recover releases an end nothing can prove"
     );
     assert!(
         fixture
@@ -890,40 +891,16 @@ fn a_crash_at_the_restart_limit_requires_recovery_for_the_limit() {
     assert_eq!(saved["A"]["recovery_required"]["code"], "restart-exhausted");
 }
 
-/// A blocked restart replaces only the doubt its own process left: one that
-/// another process owns is cleared or kept by that process.
+/// The process whose end was in doubt is gone and its restart is blocked: the
+/// output waits for the user. An earlier stop of its launches names the reason.
 #[test]
-fn a_blocked_restart_leaves_the_requirement_of_another_owner() {
-    use crate::manager::{Output, PresentationCleanupBlocker, Ticket};
+fn a_blocked_restart_leaves_an_earlier_stop_as_it_is() {
     use wlr_control::protocol::ProblemCode;
 
-    const OTHER: Ticket = Ticket {
-        request: 7,
-        connection: 1,
-    };
-    type Record = fn(&mut Output);
-    let owners: [(&str, Record, ProblemCode); 4] = [
-        ("own process", |_| {}, ProblemCode::RestartBlocked),
-        (
-            "Shared member",
-            |output| output.group_cleanup_ticket = Some(OTHER),
-            ProblemCode::CleanupUnconfirmed,
-        ),
-        (
-            "superseded process",
-            |output| output.stale_cleanup_ticket = Some(OTHER),
-            ProblemCode::CleanupUnconfirmed,
-        ),
-        (
-            "displaced generation",
-            |output| {
-                output.presentation_cleanup =
-                    vec![PresentationCleanupBlocker::GroupRoot(OTHER.request)];
-            },
-            ProblemCode::CleanupUnconfirmed,
-        ),
-    ];
-    for (owner, record, expected) in owners {
+    for (earlier, expected) in [
+        (None, ProblemCode::RestartBlocked),
+        (Some(ProblemCode::AudioFailed), ProblemCode::AudioFailed),
+    ] {
         let mut fixture = Fixture::new();
         let assignment = fixture.assignment("A");
         fixture.install(vec![assignment]);
@@ -933,14 +910,11 @@ fn a_blocked_restart_leaves_the_requirement_of_another_owner() {
         let mut blocked = episode(intent);
         blocked.phase = RetryPhase::Blocked("test".into());
         server.recovery.episodes.insert("A".into(), blocked);
-        server
-            .state
-            .cleanup_refused("A", ProblemCode::CleanupUnconfirmed, "doubt")
-            .unwrap();
-        record(server.state.outputs.get_mut("A").unwrap());
+        if let Some(code) = earlier {
+            server.state.cleanup_refused("A", code, "stopped").unwrap();
+        }
         server.refuse_blocked_restart("A").unwrap();
-        let required = server.state.outputs["A"].recovery_required.as_ref();
-        assert_eq!(required.unwrap().code, expected, "{owner}");
+        assert_eq!(server.recovery_requirement("A").unwrap().code, expected);
     }
 }
 
@@ -1007,54 +981,45 @@ fn web_browser_force_kill_waits_for_reap_and_release_waits_for_empty_scope() {
     assert!(!scope.exists());
 }
 
-/// An unscoped Web crash releases ownership after the grace period while
-/// retaining recovery-required and leaving the restart ledger empty.
+/// An unscoped Web crash stays a doubt past the grace period, without a
+/// restart of its own: only a command releases it.
 #[cfg(target_os = "linux")]
 #[test]
-fn unscoped_web_crash_releases_unconfirmed_after_force_deadline() {
+fn unscoped_web_crash_is_held_until_a_command_answers_it() {
     let mut fixture = Fixture::new();
     let (assignment, ticket, _peer) = showing_web(&mut fixture, false);
     let server = &mut fixture.server;
     server
         .recovery
         .close(ticket, "test retirement", Instant::now());
-    server
-        .recovery
-        .generations
-        .get_mut(&ticket.request)
-        .unwrap()
-        .force_at = Some(Instant::now() + Duration::from_secs(60));
     let worker = server.active.get_mut("A").unwrap();
     worker.owned.request_stop().unwrap();
-    revision_wait_unobserved(worker);
-    server.poll().unwrap();
-    assert!(server.recovery.generations[&ticket.request].root_reaped);
     assert!(
         server
             .validate_recovery(std::slice::from_ref(&assignment))
-            .is_err()
+            .is_err(),
+        "its root was not reaped yet"
     );
-    let failure = server.state.outputs["A"].recovery_required.clone().unwrap();
+    let worker = server.active.get_mut("A").unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+    assert!(server.recovery.generations[&ticket.request].root_reaped);
+    let later = Instant::now() + 2 * FORCE_DELAY;
+    server.poll_owned_recovery_at(later).unwrap();
+    assert!(server.recovery.has_generation(ticket.request));
+    assert!(server.output_requires_recovery("A"));
+    assert!(server.recovery.episodes.is_empty());
+    assert!(server.recovery_assignments(later).is_empty());
+    // A later quiesce cannot certify clean cleanup: the browser was never
+    // proven gone.
+    assert!(!server.recovery.shutdown_started());
+    assert!(server.recovery.shutdown_unclean());
 
-    server
-        .recovery
-        .generations
-        .get_mut(&ticket.request)
-        .unwrap()
-        .force_at = Some(Instant::now());
-    server.poll_owned_recovery().unwrap();
+    assert!(server.validate_recovery(&[assignment]).is_ok());
+    server.answer_recovery("A").unwrap();
+    server.poll_owned_recovery_at(later).unwrap();
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(server.quarantine.is_empty());
-    assert!(server.recovery.episodes.is_empty());
-    assert!(server.recovery_assignments(Instant::now()).is_empty());
-    assert_eq!(
-        server.state.outputs["A"].recovery_required.as_ref(),
-        Some(&failure)
-    );
-    assert!(server.validate_recovery(&[assignment]).is_ok());
-    // No shutdown has started, yet a later quiesce or SIGTERM cannot
-    // certify clean cleanup: the browser was never proven gone.
-    assert!(!server.recovery.shutdown_started());
     assert!(server.recovery.shutdown_unclean());
 }
 
@@ -2342,4 +2307,670 @@ fn admission_refuses_a_scope_name_that_no_longer_names_the_held_group() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Accepts one `set-assignment`: the user picks `assignment` for its output.
+#[cfg(target_os = "linux")]
+fn choose(server: &mut Server, assignment: &Assignment) {
+    run_accepted(
+        server,
+        Request::SetAssignment {
+            assignments: wlr_control::protocol::OutputAssignments::new(vec![assignment.to_wire()])
+                .unwrap(),
+            wallpapers: Default::default(),
+            expected_assignment: None,
+        },
+    )
+    .expect("the user's choice is accepted");
+}
+
+/// A series of crashes stopped the wallpaper. The user picks the same one
+/// again: that is the explicit action, and it starts once more. An unchanged
+/// desired document is not a choice and still leaves it to `recover`.
+#[cfg(target_os = "linux")]
+#[test]
+fn choosing_the_same_wallpaper_after_its_crashes_starts_it_again() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    let mut fixture = Fixture::new();
+    let (assignment, _, _peer) = showing_web(&mut fixture, true);
+    let (again, _again_peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
+    let mut running = episode(intent);
+    running.phase = RetryPhase::Monitoring;
+    running.budget.failures = MAX_FAILURES - 1;
+    server.recovery.episodes.insert("A".into(), running);
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+    assert_eq!(
+        server.state.outputs["A"]
+            .recovery_required
+            .as_ref()
+            .unwrap()
+            .code,
+        ProblemCode::RestartExhausted
+    );
+    run_accepted(
+        server,
+        apply_request(std::slice::from_ref(&assignment), None, None),
+    )
+    .expect_err("an unchanged document still needs recover");
+
+    seam::hand_in_output_candidate(again);
+    choose(server, &assignment);
+    server
+        .poll_owned_recovery_at(Instant::now() + 2 * RETRY_DELAY)
+        .unwrap();
+    assert_eq!(server.state.outputs["A"].recovery_required, None);
+    assert!(server.candidates.contains_key("A"), "it starts once more");
+    assert_eq!(server.desired["A"], assignment);
+}
+
+/// How a process without a scope ended.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum UnprovenEnd {
+    Silent,
+    LostDisplay,
+}
+
+/// `A` shows in a process without a scope, which ends as `end` says and
+/// confirms no cleanup.
+#[cfg(target_os = "linux")]
+fn unproven_end(fixture: &mut Fixture, end: UnprovenEnd) -> (Assignment, Ticket) {
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    fixture.server.enabled.insert("A".into());
+    fixture.server.state.outputs.get_mut("A").unwrap().running = true;
+    let (mut worker, mut peer) = fixture.failing_worker("A");
+    let server = &mut fixture.server;
+    let ticket = server.state.reserve_group_root().unwrap();
+    worker.ticket = ticket;
+    server.recovery.test_hold_unfenced_generation("A", ticket);
+    server.active.insert("A".into(), worker);
+    if matches!(end, UnprovenEnd::LostDisplay) {
+        crate::manager_runtime::send(
+            &mut peer,
+            &json!({"event":"retired","request":ticket.request,"clean":false,"ok":false,
+                "cause":"compositor-lost","error":"Wayland connection lost"}),
+        )
+        .unwrap();
+    }
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    for _ in 0..3 {
+        server.poll().unwrap();
+    }
+    assert!(server.active.is_empty());
+    (assignment, ticket)
+}
+
+/// The stage of `A` in the typed status.
+#[cfg(target_os = "linux")]
+fn stage_of_a(server: &Server) -> wlr_control::protocol::Stage {
+    server
+        .wire_status(&mut crate::manager_runtime::control::WireCache::default())
+        .outputs
+        .iter()
+        .find(|output| output.name == "A")
+        .unwrap()
+        .stage
+}
+
+/// Without a scope the receipt was the only proof. Its absence needs the user
+/// whatever ended the process, also the loss of its display, and `recover` or
+/// another wallpaper then starts the output again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_releases_a_process_whose_end_nothing_can_prove() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    for end in [UnprovenEnd::Silent, UnprovenEnd::LostDisplay] {
+        for recover in [true, false] {
+            let what = format!("{end:?}, recover: {recover}");
+            let mut fixture = Fixture::new();
+            let (assignment, ended) = unproven_end(&mut fixture, end);
+            let (next, _peer) = fixture.cpu_worker("A");
+            let another = Assignment {
+                output: "A".into(),
+                ..fixture.assignment("next")
+            };
+            let server = &mut fixture.server;
+            assert_eq!(
+                stage_of_a(server),
+                wlr_control::protocol::Stage::RecoveryRequired,
+                "{what}"
+            );
+            assert!(server.recovery.has_generation(ended.request), "{what}");
+
+            seam::hand_in_output_candidate(next);
+            if recover {
+                let outputs = outputs(Some("A"));
+                run_accepted(server, Request::Recover { outputs }).expect(&what);
+            } else {
+                choose(server, &another);
+            }
+            server
+                .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
+                .unwrap();
+            assert!(!server.recovery.has_generation(ended.request), "{what}");
+            assert!(server.quarantine.is_empty(), "{what}");
+            assert_ne!(server.candidates["A"].ticket.request, ended.request);
+            let shown = if recover { &assignment } else { &another };
+            assert_eq!(&server.desired["A"], shown, "{what}");
+            // The lost proof is not forgotten: no clean certificate later.
+            assert!(server.recovery.shutdown_unclean(), "{what}");
+        }
+    }
+}
+
+/// While the root of such a process lives, another wallpaper waits for it and
+/// `recover` is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_waits_for_the_live_root_of_a_process_without_a_scope() {
+    let mut fixture = Fixture::new();
+    let old = fixture.assignment("A");
+    fixture.install(vec![old]);
+    fixture.server.enabled.insert("A".into());
+    let (mut held, _peer) = fixture.hung_worker("A");
+    let ticket = held.ticket;
+    held.stage = Stage::CleanupUnconfirmed;
+    let next = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("next")
+    };
+    let server = &mut fixture.server;
+    server.recovery.test_hold_unfenced_generation("A", ticket);
+    server.recovery.close(ticket, "test", Instant::now());
+    server.quarantine.push(held);
+    let doubt = |server: &mut Server| {
+        server.doubt_end(
+            ticket.request,
+            ProblemCode::CleanupUnconfirmed,
+            "cleanup unconfirmed",
+        );
+    };
+    doubt(server);
+    let recover = Request::Recover {
+        outputs: outputs(Some("A")),
+    };
+    run_accepted(server, recover).expect_err("its root still runs");
+    choose(server, &next);
+    server
+        .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
+        .unwrap();
+    assert!(server.recovery.has_generation(ticket.request));
+    assert!(server.candidates.is_empty());
+    assert!(server.launch_owed_for("A"), "the launch waits for the root");
+    assert!(server.rejections.owes("A"));
+    assert!(!server.output_requires_recovery("A"));
+    // The wait has an end: then the doubt needs the user again.
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    assert!(!server.launch_owed_for("A"));
+    assert!(!server.rejections.owes("A"));
+    assert!(server.output_requires_recovery("A"));
+}
+
+/// The Store keeps a doubt nobody has answered: the next service needs
+/// `recover` for it, or the census of the service's processes answers it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_saved_doubt_needs_an_answer_in_the_next_service() {
+    let mut fixture = Fixture::new();
+    unproven_end(&mut fixture, UnprovenEnd::Silent);
+    let server = &mut fixture.server;
+    // The crash itself is a stop with its own key; only the doubt is left.
+    server.state.outputs.get_mut("A").unwrap().recovery_required = None;
+    server.persist(None, false).unwrap();
+    let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        saved["failures"]["A"]["cleanup_unconfirmed"]["code"],
+        "cleanup-unconfirmed"
+    );
+    let mut next = crate::manager_runtime::tests::next_service(&mut fixture, false);
+    assert!(next.output_requires_recovery("A"));
+    next.answer_recovery("A").unwrap();
+    assert!(!next.output_requires_recovery("A"));
+    assert!(next.previous_doubts.is_empty());
+
+    let mut fixture = Fixture::new();
+    unproven_end(&mut fixture, UnprovenEnd::Silent);
+    fixture
+        .server
+        .state
+        .outputs
+        .get_mut("A")
+        .unwrap()
+        .recovery_required = None;
+    fixture.server.persist(None, false).unwrap();
+    let next = crate::manager_runtime::tests::next_service(&mut fixture, true);
+    assert!(!next.output_requires_recovery("A"));
+}
+
+/// `A` is held by a process without a scope whose root still runs: its end is
+/// in doubt and needs `recover`.
+#[cfg(target_os = "linux")]
+fn held_by_a_live_root(fixture: &mut Fixture) -> Ticket {
+    let old = fixture.assignment("A");
+    fixture.install(vec![old]);
+    fixture.server.enabled.insert("A".into());
+    let (mut held, peer) = fixture.hung_worker("A");
+    std::mem::forget(peer);
+    held.stage = Stage::CleanupUnconfirmed;
+    let server = &mut fixture.server;
+    let ticket = server.state.reserve_group_root().unwrap();
+    held.ticket = ticket;
+    server.recovery.test_hold_unfenced_generation("A", ticket);
+    server.recovery.close(ticket, "test", Instant::now());
+    server.quarantine.push(held);
+    server.doubt_end(
+        ticket.request,
+        ProblemCode::CleanupUnconfirmed,
+        "cleanup unconfirmed",
+    );
+    ticket
+}
+
+/// How the change that answered a doubt stopped waiting.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum WaitEnd {
+    Stopped,
+    NoDisplay,
+    LaunchFailed,
+    Superseded,
+    ChosenAgain,
+    SettingsChanged,
+    /// The one end that is about the process itself.
+    RanOut,
+}
+
+/// The user's choice answers the doubt itself. However the change that made it
+/// ends, the process stays answered for and a later command is accepted. Only
+/// a wait for the process that ran out asks again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_answer_to_a_doubt_outlives_the_change_that_gave_it() {
+    use wlr_control::protocol::RejectedCode;
+
+    for end in [
+        WaitEnd::Stopped,
+        WaitEnd::NoDisplay,
+        WaitEnd::LaunchFailed,
+        WaitEnd::Superseded,
+        WaitEnd::ChosenAgain,
+        WaitEnd::SettingsChanged,
+        WaitEnd::RanOut,
+    ] {
+        let mut fixture = Fixture::new();
+        let ticket = held_by_a_live_root(&mut fixture);
+        let [next, other] = ["next", "other"].map(|project| Assignment {
+            output: "A".into(),
+            ..fixture.assignment(project)
+        });
+        let server = &mut fixture.server;
+        assert!(server.output_requires_recovery("A"), "{end:?}");
+        choose(server, &next);
+        assert!(!server.output_requires_recovery("A"), "{end:?}");
+        server.poll().unwrap();
+        assert!(server.launch_owed_for("A"), "{end:?}: it waits");
+
+        match end {
+            WaitEnd::Stopped => {
+                let outputs = outputs(Some("A"));
+                run_accepted(server, Request::Stop { outputs }).unwrap();
+            }
+            WaitEnd::NoDisplay => server.fail_waiting_transactions("no display answers"),
+            WaitEnd::LaunchFailed => {
+                server.launches.clear();
+                let failed = RejectedCode::ActivationFailed;
+                server.fail_outputs(&["A".to_owned()], failed, "test: launch failed");
+            }
+            WaitEnd::Superseded => choose(server, &other),
+            WaitEnd::ChosenAgain => choose(server, &next),
+            WaitEnd::SettingsChanged => {
+                let manager = wlr_control::protocol::ManagerSettings {
+                    pointer: Some(false),
+                    ..Default::default()
+                };
+                run_accepted(server, Request::SetSettings { manager }).unwrap();
+            }
+            WaitEnd::RanOut => {
+                let later = Instant::now() + Duration::from_secs(60);
+                server.poll_owned_recovery_at(later).unwrap();
+                assert!(!server.launch_owed_for("A"));
+            }
+        }
+        server.poll().unwrap();
+        assert!(server.recovery.has_generation(ticket.request), "{end:?}");
+        let ran_out = matches!(end, WaitEnd::RanOut);
+        assert_eq!(server.output_requires_recovery("A"), ran_out, "{end:?}");
+        let start = Request::Start {
+            outputs: outputs(Some("A")),
+        };
+        assert_eq!(run_accepted(server, start).is_err(), ran_out, "{end:?}");
+        if ran_out {
+            // Another choice answers it again, for one more wait.
+            choose(server, &other);
+            assert!(!server.output_requires_recovery("A"));
+        }
+        server.poll().unwrap();
+        assert!(server.launch_owed_for("A"), "{end:?}: it waits again");
+    }
+}
+
+/// `recover` accepted without a display ends `failed`, and still releases the
+/// process: the next session needs no second `recover`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_recover_without_a_display_still_answers() {
+    for end in [UnprovenEnd::Silent, UnprovenEnd::LostDisplay] {
+        let mut fixture = Fixture::new();
+        let (_, ended) = unproven_end(&mut fixture, end);
+        let server = &mut fixture.server;
+        let recover = Request::Recover {
+            outputs: outputs(Some("A")),
+        };
+        run_accepted(server, recover).unwrap();
+        server.fail_waiting_transactions("no display answers");
+        server
+            .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
+            .unwrap();
+        assert!(!server.recovery.has_generation(ended.request), "{end:?}");
+        assert!(!server.output_requires_recovery("A"), "{end:?}");
+    }
+}
+
+/// A superseded candidate without a scope whose root has ended: nothing can
+/// prove more, so the change that gave way to it fails once, and `recover`
+/// starts the output instead of meeting the same doubt again.
+#[cfg(target_os = "linux")]
+#[test]
+fn recover_releases_a_superseded_candidate_nothing_can_prove_ended() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    let mut fixture = Fixture::new();
+    let shown = fixture.assignment("A");
+    fixture.install(vec![shown.clone()]);
+    fixture.server.enabled.insert("A".into());
+    let (mut worker, _peer) = fixture.failing_worker("A");
+    let (again, _again_peer) = fixture.cpu_worker("A");
+    let next = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("next")
+    };
+    let server = &mut fixture.server;
+    worker.ticket = server.state.begin(shown, Instant::now()).unwrap();
+    worker.stage = Stage::Preparing;
+    let ticket = worker.ticket;
+    server.recovery.test_hold_unfenced_generation("A", ticket);
+    server.candidates.insert("A".into(), worker);
+    choose(server, &next);
+    let held = server
+        .candidates
+        .get_mut("A")
+        .filter(|worker| worker.ticket == ticket)
+        .expect("the superseded candidate retires");
+    held.owned.request_stop().unwrap();
+    revision_wait_unobserved(held);
+    for _ in 0..3 {
+        server.poll().unwrap();
+    }
+    // Its stop deadline passes as well: every deadline is behind it.
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    assert!(server.output_requires_recovery("A"));
+    assert!(!server.rejections.owes("A"), "its change has failed");
+
+    seam::hand_in_output_candidate(again);
+    let recover = Request::Recover {
+        outputs: outputs(Some("A")),
+    };
+    run_accepted(server, recover).unwrap();
+    server
+        .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
+        .unwrap();
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert!(!server.output_requires_recovery("A"));
+    assert!(server.candidates.contains_key("A"), "it starts");
+}
+
+/// The process a command answered for ends after it, uncleanly and proven.
+/// That end is no blocked restart of the wallpaper the command chose.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_proven_end_of_an_answered_process_does_not_stop_the_next_wallpaper() {
+    for answered in [true, false] {
+        let mut fixture = Fixture::new();
+        let (_, ticket, _peer) = showing_web(&mut fixture, true);
+        let next = Assignment {
+            output: "A".into(),
+            ..fixture.assignment("next")
+        };
+        let server = &mut fixture.server;
+        let mut held = server.active.remove("A").unwrap();
+        held.stage = Stage::CleanupUnconfirmed;
+        held.owned.request_stop().unwrap();
+        revision_wait_unobserved(&mut held);
+        server.recovery.close(ticket, "test", Instant::now());
+        server.quarantine.push(held);
+        let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
+        let mut blocked = episode(intent);
+        blocked.auto_retry = false;
+        server.recovery.episodes.insert("A".into(), blocked);
+        server.doubt_end(ticket.request, ProblemCode::CleanupUnconfirmed, "doubt");
+        if answered {
+            choose(server, &next);
+        }
+        server.poll_owned_recovery().unwrap();
+        server.poll_owned_recovery().unwrap();
+        assert!(!server.recovery.has_generation(ticket.request));
+        assert_eq!(server.output_requires_recovery("A"), !answered);
+        if answered {
+            assert_eq!(server.state.outputs["A"].recovery_required, None);
+        }
+    }
+}
+
+/// What of `A` still ends when its next launch is accepted.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum Leaving {
+    Shown,
+    Doubted,
+    Preparing,
+}
+
+/// `A` runs in a scope that is not empty yet.
+#[cfg(target_os = "linux")]
+fn in_a_held_scope(fixture: &mut Fixture, leaving: Leaving) -> (Assignment, Ticket, UnixStream) {
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    fixture.server.recovery.test_capability(&fixture.root);
+    fixture.server.enabled.insert("A".into());
+    let (mut worker, peer) = fixture.cpu_worker("A");
+    let root = fixture.root.clone();
+    let server = &mut fixture.server;
+    let preparing = matches!(leaving, Leaving::Preparing);
+    worker.ticket = if preparing {
+        worker.stage = Stage::Preparing;
+        let now = Instant::now();
+        server.state.begin(assignment.clone(), now).unwrap()
+    } else {
+        server.state.outputs.get_mut("A").unwrap().running = true;
+        server.state.reserve_group_root().unwrap()
+    };
+    let ticket = worker.ticket;
+    server
+        .recovery
+        .test_hold_removable_generation("A", ticket, &root);
+    fill_scope(fixture, ticket, true);
+    let workers = if preparing {
+        &mut fixture.server.candidates
+    } else {
+        &mut fixture.server.active
+    };
+    workers.insert("A".into(), worker);
+    (assignment, ticket, peer)
+}
+
+#[cfg(target_os = "linux")]
+fn fill_scope(fixture: &Fixture, ticket: Ticket, populated: bool) {
+    let scope = fixture.root.join(format!("worker-{}", ticket.request));
+    let events = format!("populated {}\n", u8::from(populated));
+    std::fs::write(scope.join("cgroup.events"), events).unwrap();
+}
+
+/// `stop`, then `start` while the old process still ends: the start is a debt
+/// and its launch follows the proof of that end, whatever was ending and
+/// whether the manager had seen it yet.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_right_after_a_stop_launches_once_the_old_process_is_gone() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    for leaving in [Leaving::Shown, Leaving::Doubted, Leaving::Preparing] {
+        for polled in [false, true] {
+            let what = format!("{leaving:?}, polled: {polled}");
+            let mut fixture = Fixture::new();
+            let (assignment, ticket, mut old) = in_a_held_scope(&mut fixture, leaving);
+            let (next, _peer) = fixture.cpu_worker("A");
+            let server = &mut fixture.server;
+            if matches!(leaving, Leaving::Doubted) {
+                let mut held = server.active.remove("A").unwrap();
+                held.stage = Stage::CleanupUnconfirmed;
+                server.recovery.close(ticket, "test", Instant::now());
+                server.quarantine.push(held);
+                server.doubt_end(ticket.request, ProblemCode::CleanupUnconfirmed, "doubt");
+                choose(server, &assignment);
+            } else {
+                let receipt = json!({"event":"retired","request":ticket.request,
+                    "clean":true,"ok":true});
+                crate::manager_runtime::send(&mut old, &receipt).unwrap();
+            }
+            run_accepted(
+                server,
+                Request::Stop {
+                    outputs: outputs(Some("A")),
+                },
+            )
+            .expect(&what);
+            if polled {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while server.active.contains_key("A") || server.candidates.contains_key("A") {
+                    assert!(Instant::now() < deadline, "{what}");
+                    server.poll().unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            run_accepted(
+                server,
+                Request::Start {
+                    outputs: outputs(Some("A")),
+                },
+            )
+            .expect(&what);
+            let started = server.rejections.owed("A").expect(&what);
+            assert!(server.recovery.has_generation(ticket.request), "{what}");
+
+            seam::hand_in_output_candidate(next);
+            fill_scope(&fixture, ticket, false);
+            let server = &mut fixture.server;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !server
+                .candidates
+                .get("A")
+                .is_some_and(|worker| worker.ticket != ticket)
+            {
+                assert!(Instant::now() < deadline, "{what}: it never starts");
+                server.poll().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!server.output_requires_recovery("A"), "{what}");
+            assert_eq!(server.rejections.owed("A"), Some(started), "{what}");
+            seam::drop_handed_in();
+        }
+    }
+}
+
+/// One late pass finds the old process gone and the wait for it overdue: the
+/// process is gone, so the change that waited goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_pass_reads_the_proof_before_the_deadline_of_its_wait() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+
+    let mut fixture = Fixture::new();
+    let (_, ticket, _old) = in_a_held_scope(&mut fixture, Leaving::Shown);
+    let next = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("next")
+    };
+    let (started, _peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    let mut held = server.active.remove("A").unwrap();
+    held.stage = Stage::CleanupUnconfirmed;
+    held.owned.request_stop().unwrap();
+    revision_wait_unobserved(&mut held);
+    server.recovery.close(ticket, "test", Instant::now());
+    server.quarantine.push(held);
+    server.doubt_end(ticket.request, ProblemCode::CleanupUnconfirmed, "doubt");
+    choose(server, &next);
+    server.poll_owned_recovery().unwrap();
+    assert!(server.output_waits("A"));
+    let chosen = server.rejections.owed("A").unwrap();
+
+    fill_scope(&fixture, ticket, false);
+    let server = &mut fixture.server;
+    seam::hand_in_output_candidate(started);
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert_eq!(server.rejections.owed("A"), Some(chosen));
+    assert!(!server.output_requires_recovery("A"));
+}
+
+/// Nobody is left to answer for an output whose wallpaper was removed: the
+/// record of its process goes by itself once the root ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unprovable_end_without_an_assignment_asks_nobody() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment]);
+    fixture.server.enabled.insert("A".into());
+    let (mut worker, _peer) = fixture.failing_worker("A");
+    let server = &mut fixture.server;
+    let ended = server.state.reserve_group_root().unwrap();
+    worker.ticket = ended;
+    server.recovery.test_hold_unfenced_generation("A", ended);
+    server.active.insert("A".into(), worker);
+    run_accepted(
+        server,
+        Request::RemoveAssignment {
+            outputs: wlr_control::protocol::OutputSet::one("A").unwrap(),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.active.contains_key("A") {
+        assert!(Instant::now() < deadline);
+        server.poll().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server
+        .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
+        .unwrap();
+    assert!(!server.recovery.has_generation(ended.request));
+    assert!(server.quarantine.is_empty());
+    assert!(server.recovery.shutdown_unclean(), "no clean certificate");
 }

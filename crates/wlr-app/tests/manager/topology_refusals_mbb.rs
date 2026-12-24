@@ -121,7 +121,7 @@ fn a_refused_candidate_keeps_the_old_picture_until_each_separate_process_present
             (MemberStage::Active, false),
             "{name}: the running member keeps showing"
         );
-        assert!(server.state.outputs[name].recovery_required.is_none());
+        assert!(server.recovery_requirement(name).is_none());
     }
     // Each output's separate process starts next to it.
     let starts = seam::separate_starts();
@@ -415,7 +415,7 @@ fn a_failed_separate_process_leaves_the_old_picture_without_a_new_process() {
     assert_eq!(group.worker.ticket.request, running);
     assert_eq!(group.worker.owned.id(), pid, "the same root shows A");
     assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     std::mem::forget(peer);
 }
 
@@ -512,7 +512,7 @@ fn a_stale_separate_process_retires_when_the_output_goes_back_to_the_shown_assig
     assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
     assert_member_ticket(server, member_ticket);
     assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert_eq!(server.rejections.owed("A"), None);
     assert_eq!(
         transaction_outcomes(server, revision),
@@ -741,7 +741,7 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
     assert!(server.group_candidates.is_empty());
     assert!(!server.launches.contains(&launch));
     assert_eq!(transaction_events(server), failed);
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert_eq!(server.state.outputs["B"].recovery_required, other_recovery);
 
     let (root, _peer) = fixture
@@ -814,11 +814,7 @@ fn shared_launch_waits_out_the_detach_stop_and_kill_of_a_silent_retiring_root() 
     server.poll().unwrap();
     let root = &server.groups["desk"];
     assert!(root.stopping, "the manager stopped the silent root");
-    assert!(
-        root.members
-            .iter()
-            .any(|member| member.stage == MemberStage::DetachUnconfirmed)
-    );
+    assert!(root.members.iter().any(|member| member.detach_overdue()));
     assert_eq!(root.successor_deadline, Some(deadline));
     assert!(server.launches.contains(&launch));
     assert!(transaction_outcomes(server, revision).is_empty());
@@ -839,10 +835,7 @@ fn shared_launch_waits_out_the_detach_stop_and_kill_of_a_silent_retiring_root() 
     assert!(!server.launches.contains(&launch));
     assert!(transaction_outcomes(server, revision).is_empty());
     for name in names {
-        assert!(
-            server.state.outputs[name].recovery_required.is_none(),
-            "{name}"
-        );
+        assert!(server.recovery_requirement(name).is_none(), "{name}");
     }
     let root = server.groups["replacement"].worker.ticket;
     assert_ne!(root.request, running);
@@ -904,7 +897,7 @@ fn shared_launch_expiry_spares_the_output_of_an_already_detached_member() {
     );
     assert!(!server.output_held_by_group("A"));
     assert!(server.output_held_by_group("B"));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert!(
         server
             .launches
@@ -922,11 +915,10 @@ fn shared_launch_expiry_spares_the_output_of_an_already_detached_member() {
     )));
     assert_eq!(server.groups["desk"].worker.ticket.request, running);
     assert!(server.recovery.has_generation(running));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert_eq!(
-        server.state.outputs["B"]
-            .recovery_required
-            .as_ref()
+        server
+            .recovery_requirement("B")
             .map(|problem| &problem.code),
         Some(&ProblemCode::CleanupUnconfirmed)
     );
@@ -1023,7 +1015,7 @@ fn shared_handoff_fails_once_while_the_reaped_root_scope_is_still_held() {
     assert!(!server.recovery.has_generation(old));
     for name in ["A", "B"] {
         assert_eq!(server.rejections.owed(name), None);
-        assert!(server.state.outputs[name].recovery_required.is_none());
+        assert!(server.recovery_requirement(name).is_none());
         assert_eq!(
             server.state.outputs[name]
                 .confirmed
@@ -1256,7 +1248,7 @@ fn stop_and_poll_errors_from_a_stale_separate_process_do_not_fail_the_new_assign
     assert_member_ticket(server, member_ticket);
     assert_eq!(server.desired.get("A"), Some(&shown));
     assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert_eq!(committed_a(server), [revision]);
     assert_superseded(server, &[("A", superseded)]);
 }
@@ -1412,15 +1404,13 @@ fn assert_unclean_stale_cleanup_outcome(observation: StaleScopeObservation) {
                 .any(|worker| worker.ticket == ticket)
         );
         assert!(server.recovery.has_generation(ticket.request));
-        let output = &server.state.outputs["A"];
-        assert!(output.recovery_required.is_some());
+        // Its scope still has until the deadline to prove the end.
         assert_eq!(
-            output.stale_cleanup_ticket,
-            owner_failure.is_none().then_some(ticket)
+            server.recovery_requirement("A"),
+            owner_failure.as_ref(),
+            "only the owner's failure needs recover"
         );
-        if let Some(failure) = &owner_failure {
-            assert_eq!(output.recovery_required.as_ref(), Some(failure));
-        }
+        assert!(server.recovery.doubt(ticket.request).is_some());
         assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
         server.settle_transactions();
         assert!(transaction_outcomes(server, revision).is_empty());
@@ -1452,15 +1442,12 @@ fn assert_unclean_stale_cleanup_outcome(observation: StaleScopeObservation) {
             .iter()
             .all(|worker| worker.ticket != ticket)
     );
-    let output = &server.state.outputs["A"];
-    assert_eq!(output.recovery_required, owner_failure);
-    assert!(output.stale_cleanup_ticket.is_none());
+    assert_eq!(server.recovery_requirement("A"), owner_failure.as_ref());
     assert_eq!(
-        output.group_cleanup_ticket,
-        owner_requires_recovery.then_some(member_ticket)
-    );
-    assert_eq!(
-        output.last_failure.as_ref().map(|problem| &problem.code),
+        server.state.outputs["A"]
+            .last_failure
+            .as_ref()
+            .map(|problem| &problem.code),
         Some(&ProblemCode::CleanupUnconfirmed)
     );
     assert_eq!(server.desired.get("A"), Some(&shown));
@@ -1501,19 +1488,20 @@ fn record_showing_member_cleanup_refusal(
     server: &mut Server,
     ticket: Ticket,
 ) -> wlr_control::protocol::Problem {
-    server
-        .state
-        .group_member_cleanup_refused(
-            "A",
-            ticket,
-            ProblemCode::CleanupUnconfirmed,
-            "showing member cleanup failed",
-        )
-        .unwrap();
-    let output = &server.state.outputs["A"];
-    assert_eq!(output.group_cleanup_ticket, Some(ticket));
-    assert!(output.stale_cleanup_ticket.is_none());
-    output.recovery_required.clone().unwrap()
+    let doubt = crate::manager_runtime::doubt::Doubt::new(
+        ProblemCode::CleanupUnconfirmed,
+        "showing member cleanup failed",
+    )
+    .needed_by("A");
+    let root = server.groups["desk"].worker.ticket.request;
+    *server.member_doubt_slot("A", root).unwrap() = Some(doubt.clone());
+    assert!(
+        server.groups["desk"]
+            .members
+            .iter()
+            .any(|member| member.expected.address.ticket == ticket && member.doubt.is_some())
+    );
+    doubt.problem
 }
 
 fn committed_a(server: &Server) -> Vec<u64> {
@@ -1583,6 +1571,7 @@ fn a_failed_assignment_rolls_back_to_the_picture_reselected_during_preparation()
                 server.enabled.clone(),
                 &Intent {
                     touched: ["A".to_owned()].into(),
+                    again: BTreeSet::new(),
                     start: true,
                 },
             )
@@ -1689,6 +1678,7 @@ fn a_failed_apply_restores_the_saved_assignment_of_a_stopped_output() {
             BTreeSet::new(),
             &Intent {
                 touched: ["A".to_owned()].into(),
+                again: BTreeSet::new(),
                 start: false,
             },
         )
@@ -1788,6 +1778,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
             outputs.clone(),
             &Intent {
                 touched: outputs,
+                again: BTreeSet::new(),
                 start: false,
             },
         )
@@ -1826,7 +1817,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
         panic!("expected an accepted apply, got {reply:?}");
     };
     assert_eq!(server.desired.get("A"), Some(&replacement));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert_eq!(server.rejections.owed("A"), Some(revision));
     let ticket = server.candidates["A"].ticket;
     server
@@ -1929,7 +1920,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
             ..
         }
     ));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert!(!server.rejections.armed("A"));
     let ticket = server.candidates["A"].ticket;
     assert_eq!(
@@ -1969,6 +1960,7 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
             BTreeSet::from(["A".into()]),
             &Intent {
                 touched: BTreeSet::from(["A".into()]),
+                again: BTreeSet::new(),
                 start: false,
             },
         )
@@ -2002,7 +1994,7 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
         }
     ));
     assert_eq!(server.desired.get("A"), Some(&replacement));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert!(server.state.outputs["A"].pending.is_some());
     let group = server.groups.get_mut(&id).expect("Shared Y launched");
     let root = group.worker.ticket.request;
@@ -3197,10 +3189,7 @@ fn assert_audio_handoff_failure(
         assert!(server.owners("A").preparing.is_none());
         assert_eq!(server.desired["A"], handoff.replacement);
         assert_eq!(server.rejections.owed("A"), None);
-        let recovery = server.state.outputs["A"]
-            .recovery_required
-            .as_ref()
-            .unwrap();
+        let recovery = server.recovery_requirement("A").unwrap();
         assert_eq!(recovery.code, recovery_code);
         assert!(recovery.message.is_some());
         assert_eq!(
@@ -3341,7 +3330,7 @@ fn an_audio_handoff_timeout_before_the_first_frame_requires_recovery() {
     server.output_owners_invariant().unwrap();
     assert_eq!(server.candidates["A"].stage, Stage::Failed);
     assert_eq!(server.desired["A"], next);
-    assert!(server.state.outputs["A"].recovery_required.is_some());
+    assert!(server.output_requires_recovery("A"));
     assert_eq!(transactions(server, TransactionPhase::Failed), ["A"]);
 }
 
@@ -3489,7 +3478,7 @@ fn a_member_detach_timeout_keeps_the_showing_separate_replacement() {
     fixture.poll();
     let server = fixture.server();
     assert!(!server.output_held_by_group("A"));
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert_eq!(server.candidates["A"].stage, Stage::Confirming);
 
     let reply = run_accepted(
@@ -3576,9 +3565,8 @@ fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() 
         )));
         assert!(!server.launches.contains(&Launch::Output("A".into())));
         assert_eq!(
-            server.state.outputs["A"]
-                .recovery_required
-                .as_ref()
+            server
+                .recovery_requirement("A")
                 .map(|problem| &problem.code),
             Some(&ProblemCode::CleanupUnconfirmed)
         );
@@ -3593,25 +3581,18 @@ fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() 
         assert!(matches!(server.owners("B").showing,
             Some(Owner::Member { id: "desk", address, .. }) if address == &sibling
         ));
-        assert!(server.state.outputs["B"].recovery_required.is_none());
+        assert!(server.recovery_requirement("B").is_none());
     }
 
     let server = fixture.server();
-    // A changed intent clears the recovery flag before reconciling. The
-    // released ticket and the deadline outcome cannot substitute for proof.
-    server.state.recovered("A").unwrap();
+    // An accepted command answers for the member before reconciling: the
+    // change waits for its receipt, which nothing else can stand in for.
+    server.answer_recovery("A").unwrap();
     let retry = set_assignment_a(server, replacement);
     let server = fixture.server();
     assert!(server.output_held_by_group("A"));
-    assert!(server.state.outputs["A"].recovery_required.is_some());
-    assert_eq!(
-        transaction_outcomes(server, retry),
-        [(
-            "A",
-            TransactionPhase::Failed,
-            Some(RejectedCode::RecoveryRequired)
-        )]
-    );
+    assert!(!server.output_requires_recovery("A"));
+    assert!(transaction_outcomes(server, retry).is_empty());
 
     acknowledge_a_detach(&mut fixture);
     fixture.poll();
@@ -3680,14 +3661,11 @@ fn a_member_detach_timeout_stops_a_replacement_that_does_not_show_yet() {
             assert_ne!(candidate.stop, WorkerStop::NotRequested);
         }
         assert!(server.output_held_by_group("A"));
+        assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
+        assert!(server.groups["desk"].members[0].detach_overdue());
         assert_eq!(
-            running_member(server, "A"),
-            (MemberStage::DetachUnconfirmed, true)
-        );
-        assert_eq!(
-            server.state.outputs["A"]
-                .recovery_required
-                .as_ref()
+            server
+                .recovery_requirement("A")
                 .map(|problem| &problem.code),
             Some(&ProblemCode::CleanupUnconfirmed)
         );
@@ -3695,7 +3673,86 @@ fn a_member_detach_timeout_stops_a_replacement_that_does_not_show_yet() {
         assert!(matches!(server.owners("B").showing,
             Some(Owner::Member { id: "desk", address, .. }) if address == &sibling
         ));
-        assert!(server.state.outputs["B"].recovery_required.is_none());
+        assert!(server.recovery_requirement("B").is_none());
+    }
+}
+
+/// The member of A kept its output past the detach deadline, and the change
+/// that waited for it failed. The user picks another wallpaper for A: that one
+/// waits for the member instead of failing at once, B keeps its picture, and
+/// the detach lets the launch through. A wait that runs out fails it once.
+#[test]
+fn a_new_wallpaper_waits_for_a_member_past_its_detach_deadline() {
+    for acknowledged in [true, false] {
+        let mut fixture = MbbFixture::new();
+        let (ticket, _peer) = prepare_separate_a(&mut fixture);
+        let scopes = fixture.runtime.base.root.join("replaced-scopes");
+        fs::create_dir(&scopes).unwrap();
+        let server = fixture.server();
+        server
+            .recovery
+            .test_hold_removable_generation("A", ticket, &scopes);
+        let first = server.rejections.owed("A").unwrap();
+        let member = &mut server.groups.get_mut("desk").unwrap().members[0];
+        assert_eq!(member.expected.address.output, "A");
+        member.stop_requested = true;
+        member.stage = MemberStage::Detaching;
+        member.deadline = Some(Instant::now() - Duration::from_secs(1));
+        fixture.poll_until("the first change failed", |server| {
+            !transaction_outcomes(server, first).is_empty()
+        });
+        assert!(fixture.server().output_requires_recovery("A"));
+
+        let another = Assignment {
+            output: "A".into(),
+            ..fixture.runtime.base.scene_assignment("another")
+        };
+        let server = fixture.server();
+        run_accepted(server, apply_request(&[another], None, None)).unwrap();
+        let revision = server.rejections.owed("A").expect("the new change waits");
+        assert!(!server.output_requires_recovery("A"));
+        // The replaced process ends without a receipt and its scope proves it:
+        // that end belongs to the first change, not to the new one.
+        fixture.poll_until("the replaced process is gone", |server| {
+            !server.recovery.has_generation(ticket.request)
+        });
+        for _ in 0..3 {
+            fixture.poll();
+            fixture.server().settle_transactions();
+        }
+        let server = fixture.server();
+        assert!(
+            transaction_outcomes(server, revision).is_empty(),
+            "{:?}",
+            server.events.iter().collect::<Vec<_>>()
+        );
+        assert!(server.launch_owed_for("A"));
+        assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+        assert!(server.recovery_requirement("B").is_none());
+
+        if acknowledged {
+            acknowledge_a_detach(&mut fixture);
+            fixture.poll_until("A is free for its launch", |server| {
+                !server.output_held_by_group("A")
+            });
+            let server = fixture.server();
+            assert!(!server.output_requires_recovery("A"));
+            assert!(transaction_outcomes(server, revision).is_empty());
+        } else {
+            let server = fixture.server();
+            let later = Instant::now() + Duration::from_secs(60);
+            server.poll_owned_recovery_at(later).unwrap();
+            assert_eq!(
+                transaction_outcomes(server, revision),
+                [(
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::RecoveryRequired)
+                )]
+            );
+            assert!(server.output_requires_recovery("A"));
+            assert!(server.recovery_requirement("B").is_none());
+        }
     }
 }
 
@@ -4621,12 +4678,17 @@ fn a_quarantined_candidate_fails_a_later_replacement_while_its_scope_is_held() {
     let pid = held.owned.id();
     held.deadline = Some(Instant::now() - Duration::from_secs(1));
 
-    // A changed assignment clears its predecessor's recovery requirement
-    // upon acceptance. The old scope remains under supervision.
-    server.state.recovered("A").unwrap();
+    // A changed assignment answers for its predecessor upon acceptance. The
+    // old scope remains under supervision, and the change waits for it anew.
+    server.answer_recovery("A").unwrap();
     let revision = set_assignment_a(server, wanted.clone());
+    fixture.poll();
+    let server = fixture.server();
     assert!(server.launch_owed_for("A"));
     assert!(transaction_outcomes(server, revision).is_empty());
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
     for _ in 0..3 {
         fixture.poll();
         let server = fixture.server();
@@ -5175,8 +5237,8 @@ fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
         assert_eq!(server.rejections.owed("C"), None);
         assert!(server.rejections.armed("C"));
         // A's cleanup blocks the shared launch, so C's change fails too.
-        assert!(server.state.outputs["A"].recovery_required.is_some());
-        assert!(server.state.outputs["C"].recovery_required.is_none());
+        assert!(server.output_requires_recovery("A"));
+        assert!(server.recovery_requirement("C").is_none());
         let status = server.wire_status(&mut WireCache::default());
         let c = status
             .outputs
@@ -5209,7 +5271,7 @@ fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
 }
 
 #[test]
-fn an_unclean_separate_scope_fails_a_waiting_group_at_proof_or_deadline() {
+fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
     for expire_before_scope_proof in [false, true] {
         let mut fixture = MbbFixture::new();
         let (ticket, _peer) = prepare_regrouping(&mut fixture);
@@ -5257,6 +5319,23 @@ fn an_unclean_separate_scope_fails_a_waiting_group_at_proof_or_deadline() {
             fs::write(&scope_events, b"populated 0\n").unwrap();
         }
 
+        if !expire_before_scope_proof {
+            // The end is proven in time: the waiting launch goes ahead.
+            fixture.poll();
+            let server = fixture.server();
+            assert!(!server.recovery.has_generation(ticket.request));
+            assert!(!server.output_requires_recovery("A"));
+            server.launch_owed(false).unwrap();
+            assert!(transaction_outcomes(server, revision).is_empty());
+            assert!(server.rejections.owes("A") && server.rejections.owes("C"));
+            assert!(
+                seam::launches().iter().any(|launched| launched == id)
+                    || server.launches.contains(&launch)
+            );
+            assert!(server.state.outputs["A"].recovery_required.is_none());
+            continue;
+        }
+
         let expected = [
             (
                 "A",
@@ -5269,12 +5348,8 @@ fn an_unclean_separate_scope_fails_a_waiting_group_at_proof_or_deadline() {
                 Some(RejectedCode::RecoveryRequired),
             ),
         ];
-        if expire_before_scope_proof {
-            // Scope supervision runs even when another poll path stops early.
-            fixture.server().poll_owned_recovery_saved().unwrap();
-        } else {
-            fixture.poll();
-        }
+        // Scope supervision runs even when another poll path stops early.
+        fixture.server().poll_owned_recovery_saved().unwrap();
         let server = fixture.server();
         server.output_owners_invariant().unwrap();
         assert!(!server.launches.contains(&launch));
@@ -5282,14 +5357,9 @@ fn an_unclean_separate_scope_fails_a_waiting_group_at_proof_or_deadline() {
         assert!(server.rejections.armed("A"));
         assert!(server.rejections.armed("C"));
         assert!(server.output_requires_recovery("A"));
-        assert_eq!(
-            server.recovery.has_generation(ticket.request),
-            expire_before_scope_proof
-        );
-        if expire_before_scope_proof {
-            assert_eq!(server.quarantine[0].ticket, ticket);
-            fs::write(&scope_events, b"populated 0\n").unwrap();
-        }
+        assert!(server.recovery.has_generation(ticket.request));
+        assert_eq!(server.quarantine[0].ticket, ticket);
+        fs::write(&scope_events, b"populated 0\n").unwrap();
 
         fixture.poll();
         let server = fixture.server();
@@ -5596,6 +5666,7 @@ fn regroup_with_c(fixture: &mut MbbFixture, id: &str) {
             &previous,
             &Intent {
                 touched: ["C".to_owned()].into(),
+                again: BTreeSet::new(),
                 start: true,
             },
             &mut BTreeMap::new(),
@@ -5800,6 +5871,7 @@ fn set_assignment_a(server: &mut Server, assignment: Assignment) -> u64 {
             &previous,
             &crate::manager_runtime::group_runtime::Intent {
                 touched,
+                again: BTreeSet::new(),
                 start: true,
             },
             &mut BTreeMap::new(),

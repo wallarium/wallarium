@@ -140,7 +140,7 @@ fn output_returns_once_the_compositor_is_back() {
     );
     // Nothing to do until the watch reports: no timer runs meanwhile.
     assert_eq!(server.restart_deadline(due), None);
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
 
     compositor_back(server);
     assert_eq!(starts(server, due), ["A"]);

@@ -190,9 +190,9 @@ fn joined_fault_after_silent_eos_releases_slot_and_requires_recovery() {
         !server.audio.contains_key("A"),
         "the joined audio actor still owns A's slot"
     );
-    let failure = server.state.outputs["A"]
-        .recovery_required
-        .clone()
+    let failure = server
+        .recovery_requirement("A")
+        .cloned()
         .expect("EOS followed by a joined fault still requires recovery");
     assert!(
         failure
@@ -206,7 +206,7 @@ fn joined_fault_after_silent_eos_releases_slot_and_requires_recovery() {
         .expect("poll succeeds again after the failed actor is released");
     assert!(!server.audio.contains_key("A"), "poll recreated A's slot");
     assert_eq!(
-        server.state.outputs["A"].recovery_required.as_ref(),
+        server.recovery_requirement("A"),
         Some(&failure),
         "poll changed A's recovery record"
     );
@@ -675,7 +675,7 @@ fn a_late_empty_recipe_is_no_sound_failure() {
     assert_eq!(worker.stage, Stage::Active);
     assert!(!worker.audio_hosted && worker.audio_detached.is_none());
     assert!(server.output_sound_status("A").is_none());
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
 }
 
 /// A sound that fails while it starts leaves the picture alone, whenever in
@@ -814,7 +814,7 @@ fn an_unsaved_rollback_after_a_sound_failure_keeps_the_old_wallpaper() {
         .poll_controller_audio()
         .expect("not the slot's failure");
     assert_eq!(server.audio["A"].phase, Phase::Cancelling);
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert!(
         server.active["A"].stage != Stage::Retiring,
         "the old wallpaper is not stopped"
@@ -892,21 +892,13 @@ fn reversible_candidate_failure_preserves_a_and_expired_visual_window_requires_r
         commands.try_recv().is_err(),
         "reversible failure must not send A Stop"
     );
-    assert!(
-        fixture.server.state.outputs["A"]
-            .recovery_required
-            .is_none()
-    );
+    assert!(fixture.server.recovery_requirement("A").is_none());
     let slot = fixture.server.audio.get_mut("A").unwrap();
     slot.phase = Phase::AwaitCut;
     slot.critical_deadline = Some(Instant::now() - Duration::from_nanos(1));
     assert!(fixture.server.poll_controller_audio().is_err());
     assert_eq!(fixture.server.audio["A"].phase, Phase::Failed);
-    assert!(
-        fixture.server.state.outputs["A"]
-            .recovery_required
-            .is_some()
-    );
+    assert!(fixture.server.output_requires_recovery("A"));
     // Sticky failure does not starve further process-retirement polling.
     fixture.server.poll_controller_audio().unwrap();
 }
@@ -933,11 +925,7 @@ fn external_cancel_discards_only_its_inflight_readiness_until_actual_worker_ack(
         .unwrap();
     fixture.server.poll_controller_audio().unwrap();
     assert_eq!(fixture.server.audio["A"].phase, Phase::Cancelling);
-    assert!(
-        fixture.server.state.outputs["A"]
-            .recovery_required
-            .is_none()
-    );
+    assert!(fixture.server.recovery_requirement("A").is_none());
     events
         .send(AudioEvent::CandidateCancelled {
             request: nonzero(9).unwrap(),
@@ -1999,7 +1987,7 @@ fn a_failed_handover_candidate_leaves_the_successors_old_worker_showing_silently
     assert_eq!(server.active["B"].stage, Stage::Active);
     assert!(!server.active["B"].audio_hosted);
     assert!(server.state.outputs["B"].pending.is_none());
-    assert!(server.state.outputs["B"].recovery_required.is_none());
+    assert!(server.recovery_requirement("B").is_none());
     assert_eq!(server.desired["B"], handover.successor);
     assert_eq!(
         server.state.outputs["B"].confirmed.as_ref(),
@@ -2158,11 +2146,7 @@ fn cut_past_its_budget_is_never_forwarded_and_changes_nothing_after_failure() {
     let failed = &fixture.server.audio["A"];
     assert_eq!(failed.phase, Phase::Failed);
     assert!(failed.cut.is_none(), "no cut was accepted");
-    assert!(
-        fixture.server.state.outputs["A"]
-            .recovery_required
-            .is_some()
-    );
+    assert!(fixture.server.output_requires_recovery("A"));
     let first = sent_commands(&mut candidate_peer);
     assert!(
         !first.iter().any(|command| command == "audio-cut"),
@@ -2238,11 +2222,7 @@ fn sound_fault_of_a_running_independent_output_detaches_and_keeps_the_worker() {
         ["audio-detach"],
         "the worker drops the hosted clock and keeps presenting"
     );
-    assert!(
-        fixture.server.state.outputs["A"]
-            .recovery_required
-            .is_none()
-    );
+    assert!(fixture.server.recovery_requirement("A").is_none());
     let audio = fixture
         .server
         .output_sound_status("A")
@@ -2308,7 +2288,7 @@ fn desktop_mute_send_failure_leaves_the_other_actor_and_manager_available() {
     assert_eq!(server.audio["A"].phase, Phase::Stopping);
     assert_eq!(server.active["A"].stage, Stage::Active);
     assert!(server.active["A"].audio_detached.is_some());
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.recovery_requirement("A").is_none());
     assert!(
         sent_commands(&mut peer_a)
             .iter()

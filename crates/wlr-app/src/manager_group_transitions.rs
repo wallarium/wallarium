@@ -58,6 +58,9 @@ pub(crate) enum Launch {
 pub(crate) struct Intent {
     /// Outputs whose intent the command (re)asserts or changes.
     pub(crate) touched: BTreeSet<String>,
+    /// Those that need `recover` and are chosen again with the assignment they
+    /// have (`Server::chosen_again`).
+    pub(crate) again: BTreeSet<String>,
     /// Whether the touched, enabled outputs must run afterwards.
     pub(crate) start: bool,
 }
@@ -639,13 +642,8 @@ impl Server {
             .filter(|group| !group_retiring(group))
             .flat_map(|group| &group.members)
             .filter(|member| member.expected.address.output == name)
-            .filter(|member| {
-                matches!(
-                    member.stage,
-                    MemberStage::Detaching | MemberStage::DetachUnconfirmed
-                )
-            })
-            .max_by_key(|member| member.stage == MemberStage::DetachUnconfirmed)
+            .filter(|member| member.stage == MemberStage::Detaching)
+            .max_by_key(|member| member_recovery_needed(member))
     }
 
     pub(in crate::manager_runtime) fn shared_member_retirement_timed_out(
@@ -653,21 +651,27 @@ impl Server {
         name: &str,
     ) -> bool {
         self.member_retirement_on(name)
-            .is_some_and(|member| member.stage == MemberStage::DetachUnconfirmed)
+            .is_some_and(member_recovery_needed)
     }
 
+    /// The member `address` kept its output past the detach deadline, and what
+    /// waited for it gives up.
     pub(super) fn fail_shared_member_handoff(&mut self, address: &MemberAddress) -> Result<()> {
-        self.state.group_member_cleanup_refused(
-            &address.output,
-            address.ticket,
-            wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
-            MEMBER_DETACH_TIMEOUT,
-        )?;
+        let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
+        self.state.cancel_ticket(&address.output, address.ticket);
+        self.record_member_failure(&address.output, code, MEMBER_DETACH_TIMEOUT)?;
         self.fail_recovery_blocked_commit(&address.output, MEMBER_DETACH_TIMEOUT);
         let launch = self
             .desired_group_of(&address.output)
             .map_or_else(|| Launch::Output(address.output.clone()), Launch::Group);
-        if self.launches.contains(&launch) {
+        let waited = self.launches.contains(&launch);
+        // A replacement that shows already finishes with the member's receipt.
+        if self.enabled.contains(&address.output)
+            && (waited || self.owners(&address.output).showing.is_none())
+        {
+            self.stop_waiting_launch(&address.output, MEMBER_DETACH_TIMEOUT);
+        }
+        if waited {
             self.fail_recovery_blocked_launch(&launch);
         }
         Ok(())
@@ -1855,8 +1859,8 @@ impl Server {
             let mut first_reason = None;
             for group in self
                 .groups
-                .values()
-                .chain(self.group_candidates.values())
+                .values_mut()
+                .chain(self.group_candidates.values_mut())
                 .filter(|group| expired(group))
                 .filter(|group| group.blocks_group_successor(&id, &specification.members))
             {
@@ -1868,20 +1872,29 @@ impl Server {
                 // the retiring root cannot decide that output's fate.
                 for member in group
                     .members
-                    .iter()
+                    .iter_mut()
                     .filter(|member| !member_detached(member))
                 {
                     let address = &member.expected.address;
-                    if self.state.outputs.contains_key(&address.output) {
-                        let recorded = self.state.group_member_cleanup_refused(
-                            &address.output,
-                            address.ticket,
-                            ProblemCode::CleanupUnconfirmed,
-                            &reason,
-                        );
-                        outcome = crate::web::finish(outcome, recorded);
+                    if let Some(output) = self.state.outputs.get(&address.output) {
+                        let stopped = output.recovery_required.is_some();
+                        self.state.cancel_ticket(&address.output, address.ticket);
+                        if !stopped {
+                            let recorded = self.state.failed(
+                                &address.output,
+                                ProblemCode::CleanupUnconfirmed,
+                                &reason,
+                            );
+                            outcome = crate::web::finish(outcome, recorded);
+                        }
+                        let doubt = Doubt::new(ProblemCode::CleanupUnconfirmed, &reason);
+                        Doubt::raise(&mut member.doubt, doubt);
+                        let output = &member.expected.address.output;
+                        member.doubt.as_mut().expect("just raised").need(output);
                     }
                 }
+                // A launch the user asks for later gets a wait of its own.
+                group.successor_deadline = None;
                 self.recovery.block_group(&group.owner.output, &reason);
                 first_reason.get_or_insert(reason);
             }
@@ -1979,9 +1992,10 @@ impl Server {
             .members
             .iter()
             .filter_map(|member| self.member_retirement_on(&member.output))
-            .max_by_key(|member| member.stage == MemberStage::DetachUnconfirmed);
+            .max_by_key(|member| member_recovery_needed(member));
         if let Some(member) = retiring_member {
-            if member.stage == MemberStage::DetachUnconfirmed {
+            // One the user has answered for is only waited for.
+            if member_recovery_needed(member) {
                 let address = member.expected.address.clone();
                 self.fail_shared_member_handoff(&address)?;
                 return Ok(true);
@@ -2005,7 +2019,12 @@ impl Server {
             .iter()
             .any(|member| self.output_requires_recovery(&member.output))
         {
-            if waiting_for_superseded_candidate {
+            if waiting_for_superseded_candidate
+                && !specification
+                    .members
+                    .iter()
+                    .any(|member| self.superseded_candidate_doubted(&member.output))
+            {
                 // The retiring candidate still has a deadline or a scope
                 // proof to deliver. Its cleanup will settle the queued launch.
                 return Ok(false);
@@ -2166,13 +2185,17 @@ impl Server {
             return Ok(true);
         }
         if let Some(member) = self.member_retirement_on(name)
-            && member.stage == MemberStage::DetachUnconfirmed
+            && member_recovery_needed(member)
         {
             let address = member.expected.address.clone();
             self.fail_shared_member_handoff(&address)?;
             return Ok(true);
         }
         self.retire_stale_output_candidate(name);
+        if self.superseded_candidate_doubted(name) {
+            self.fail_waiting(name, crate::manager::OutputRecoveryRequired::MESSAGE);
+            return Ok(true);
+        }
         if self.superseded_candidate_holds_output(name) {
             // Drop a launch that needs no new process. The live transaction
             // still waits for retirement in settle_transactions.
@@ -2452,11 +2475,7 @@ impl Server {
     /// An already-retiring candidate has lost its role but can hold an output
     /// that a later accepted change needs. Reuse its original stop window.
     pub(in crate::manager_runtime) fn bound_retiring_candidate_wait(&mut self, name: &str) {
-        if self.recovery.shutdown_started()
-            || !(self.rejections.owes(name)
-                || self.launch_owed_for(name)
-                || self.recovery.apply_queued(name))
-        {
+        if self.recovery.shutdown_started() || !self.output_waits(name) {
             return;
         }
         if let Some(worker) = self.candidates.get_mut(name)
@@ -2470,6 +2489,10 @@ impl Server {
             worker.output == name && worker.candidate_retirement == CandidateRetirement::Quarantined
         }) {
             worker.mark_superseded();
+            // Its own deadline is behind it: the doubt bounds this new wait.
+            if self.recovery.doubt(worker.ticket.request).is_some() {
+                worker.deadline = None;
+            }
         }
     }
 
@@ -2637,6 +2660,15 @@ impl Server {
             }
         }
     }
+}
+
+/// The member kept its output past the detach deadline, and nobody has
+/// answered that yet.
+fn member_recovery_needed(member: &GroupMember) -> bool {
+    member
+        .doubt
+        .as_ref()
+        .is_some_and(|doubt| doubt.stands_for(&member.expected.address.output))
 }
 
 fn refusal(code: ErrorCode, message: impl Into<String>) -> anyhow::Error {
@@ -2898,6 +2930,24 @@ impl Server {
                 return conn.finish(self).map(|()| true);
             }
         }
+        // A wallpaper chosen again restarts its process, as `recover` does: the
+        // peers it shows on come along.
+        let chosen = self.chosen_again(command)?;
+        let mut again = chosen.clone();
+        for name in &chosen {
+            if let Some(group) = planned.group_of(name) {
+                again.extend(
+                    group
+                        .members
+                        .iter()
+                        .filter(|member| {
+                            enabled.contains(*member) && self.output_requires_recovery(member)
+                        })
+                        .cloned(),
+                );
+            }
+        }
+        touched.extend(again.iter().cloned());
         // Changes to the desired topology brought by settings can pass the
         // recovery check (review K0-1). Same-id relaunches join the command
         // at commit without granting this recovery exception.
@@ -2912,7 +2962,7 @@ impl Server {
         };
         touched.extend(settings_outputs.iter().cloned());
         if let Some(activation) = activation {
-            self.check_transition(activation, &planned, &touched, &settings_outputs)?;
+            self.check_transition(activation, &planned, &touched, &again, &settings_outputs)?;
         }
         let offer = self
             .revision
@@ -2940,14 +2990,7 @@ impl Server {
             // waiting for its absent output keeps its pending transaction,
             // which `recovered` refuses, and an active one stays running.
             for name in &touched {
-                if self
-                    .state
-                    .outputs
-                    .get(name)
-                    .is_some_and(|output| output.recovery_required.is_some())
-                {
-                    self.state.recovered(name)?;
-                }
+                self.answer_recovery(name)?;
             }
         }
         if startup_subset.is_some() {
@@ -2958,6 +3001,7 @@ impl Server {
         }
         let intent = Intent {
             touched,
+            again,
             start: true,
         };
         if activation == Some(Activation::Recover) {
@@ -2991,6 +3035,7 @@ impl Server {
         activation: Activation,
         next: &Desired,
         touched: &BTreeSet<String>,
+        again: &BTreeSet<String>,
         settings_outputs: &BTreeSet<String>,
     ) -> Result<()> {
         let runtime = next.to_runtime().map_err(|error| {
@@ -3045,6 +3090,7 @@ impl Server {
                 ensure!(
                     activation == Activation::Recover
                         || current.renews(next, member)
+                        || again.contains(member)
                         || settings_outputs.contains(member)
                         || !self.output_requires_recovery(member),
                     control::Refusal::new(
@@ -3070,7 +3116,8 @@ impl Server {
                 // can finish on the worker already confirming its display.
                 continue;
             }
-            self.check_assignment(activation, assignment, current.renews(next, name))?;
+            let renewed = current.renews(next, name) || again.contains(name);
+            self.check_assignment(activation, assignment, renewed)?;
             if activation == Activation::Recover {
                 self.validate_recovery(std::slice::from_ref(assignment))?;
             }
@@ -3158,6 +3205,7 @@ impl Server {
         }
         let intent = Intent {
             touched,
+            again: intent.again.clone(),
             start: intent.start,
         };
         if let Err(error) = self.set_desired(next) {
@@ -3216,12 +3264,13 @@ impl Server {
             // failed took it) is left to `recover`. `recovered` refuses only
             // an unknown output or a pending one, both excluded here.
             for name in &intent.touched {
-                if previous.renews(next, name)
-                    && self.state.outputs.get(name).is_some_and(|output| {
-                        output.recovery_required.is_some() && output.pending.is_none()
-                    })
-                    && let Err(error) = self.state.recovered(name)
-                {
+                if !previous.renews(next, name) && !intent.again.contains(name) {
+                    continue;
+                }
+                let pending = self.state.outputs.get(name);
+                if pending.is_none_or(|output| output.pending.is_some()) {
+                    self.answer_doubts(name);
+                } else if let Err(error) = self.answer_recovery(name) {
                     self.fail_stranded(
                         &[name.clone()].into(),
                         "clearing the recovery requirement",
