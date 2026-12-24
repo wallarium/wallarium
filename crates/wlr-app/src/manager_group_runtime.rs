@@ -4148,6 +4148,11 @@ impl Server {
                 continue;
             };
             let signal_shutdown = self.recovery.signal_shutdown();
+            // A root on its way out has been replaced or stopped: how it ends is
+            // its own history and no error of the manager, which would refuse
+            // commands about the outputs others show (decision
+            // `shared/one-judge-of-a-withdrawal`).
+            let leaving = transitions::group_retiring(&group);
             let mut polled = if signal_shutdown {
                 self.observe_group_shutdown(&mut group)
             } else {
@@ -4167,6 +4172,11 @@ impl Server {
                 && !signal_shutdown
             {
                 let reason = bounded(error);
+                if leaving && group.error.is_none() {
+                    eprintln!(
+                        "manager shared group {id}: the leaving process ended badly: {reason}"
+                    );
+                }
                 // Collected, not returned here: the group goes back to its
                 // map below (or retires) and stays supervised.
                 result = crate::web::finish(result, self.fail_group(&mut group, reason, None));
@@ -4247,7 +4257,7 @@ impl Server {
                     self.persist(None, true)?;
                 }
             }
-            if !crashed {
+            if !crashed && !leaving {
                 result = crate::web::finish(result, polled);
             }
         }

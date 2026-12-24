@@ -1377,7 +1377,8 @@ fn shared_runtime_owned_root_exit_and_clean_ack_do_not_replace_missing_source_re
     group.worker.clean = Some(true);
     group.stopping = true;
     fixture.base.server.groups.insert("desk".into(), group);
-    assert!(fixture.base.server.poll_groups().is_err());
+    // The outputs and the process say so; the manager itself goes on.
+    fixture.base.server.poll_groups().unwrap();
     let retained = &fixture.base.server.groups["desk"];
     assert_eq!(retained.source_clean, None);
     assert_eq!(retained.worker.clean, Some(true));
