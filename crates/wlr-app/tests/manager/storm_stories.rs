@@ -1600,7 +1600,6 @@ fn a_wallpaper_taken_back_is_the_one_that_shows() {
 /// The memory holds one process. A has its first frame when the same wallpaper
 /// is chosen for A and B: that B joins is no reason to darken A.
 #[test]
-#[should_panic(expected = "went dark")]
 fn a_neighbour_that_joins_without_memory_takes_no_first_frame() {
     let newest = Victim::Newest;
     let again = choose_and(Wallpaper::First, &["A"], newest, Death::LeavesOne, 2);
