@@ -1,7 +1,7 @@
-use super::{accepted, monitor, named};
+use super::{accepted, monitor, named, number, one, wallpaper};
 use crate::{
-    Change, Fps, Monitor, MonitorName, MonitorSetting, Property, Shown, Source, WallpaperName,
-    edit, place_choice, read, unmatched_hint,
+    Change, Fps, Monitor, MonitorName, MonitorSetting, Shown, Source, edit, place_choice, read,
+    unmatched_hint,
 };
 
 const DELL: &str = "DELL U2720Q";
@@ -37,7 +37,7 @@ fn a_missing_model_is_not_a_name() {
     ] {
         assert_eq!(monitor("DP-1", reported).model(), None, "{reported:?}");
     }
-    assert_eq!(Monitor::new("DP-1", None).model(), None);
+    assert_eq!(Monitor::new(one("DP-1"), None).model(), None);
 }
 
 #[test]
@@ -62,10 +62,7 @@ fn the_connector_is_stronger_than_the_model_and_the_model_than_any() {
         (both.fps.value, both.fps.source),
         (Fps::cap(10).unwrap(), Source::Connector)
     );
-    assert_eq!(
-        both.wallpaper.value,
-        Shown::Wallpaper(WallpaperName::Workshop(2))
-    );
+    assert_eq!(both.wallpaper.value, Shown::Wallpaper(wallpaper("2")));
     assert_eq!(both.wallpaper.source, Source::Model);
     assert_eq!(both.fit.source, Source::Any);
     assert_eq!(both.position.source, Source::Default);
@@ -104,8 +101,7 @@ fn properties_of_one_monitor_lie_over_the_common_ones() {
          [wallpaper.1.on.DP-1.properties]\nc = 3\n\
          [wallpaper.1.on.\"DELL U2720Q\".properties]\nb = 2\nc = 2\n",
     );
-    let wallpaper = WallpaperName::Workshop(1);
-    let values = settings.properties(&wallpaper, &monitor("DP-1", DELL));
+    let values = settings.properties(&wallpaper("1"), &monitor("DP-1", DELL));
     let shown: Vec<_> = values
         .iter()
         .map(|(name, value)| (*name, value.value.clone(), value.source))
@@ -113,14 +109,14 @@ fn properties_of_one_monitor_lie_over_the_common_ones() {
     assert_eq!(
         shown,
         [
-            ("a", Property::Number(1.0), Source::Any),
-            ("b", Property::Number(2.0), Source::Model),
-            ("c", Property::Number(3.0), Source::Connector),
+            ("a", number(1.0), Source::Any),
+            ("b", number(2.0), Source::Model),
+            ("c", number(3.0), Source::Connector),
         ]
     );
     assert!(
         settings
-            .properties(&WallpaperName::Workshop(2), &monitor("DP-1", DELL))
+            .properties(&wallpaper("2"), &monitor("DP-1", DELL))
             .is_empty()
     );
 }
@@ -162,7 +158,7 @@ fn places(text: &str, chosen: &[Monitor], connected: &[Monitor], known: &[Monito
         );
         if is_chosen {
             assert_eq!(now.value, Fps::cap(99).unwrap(), "{monitor:?}\n{after}");
-        } else if connected.contains(monitor) {
+        } else if connected.contains(monitor) || !chosen.iter().all(|one| connected.contains(one)) {
             assert_eq!(
                 now.value, before.value,
                 "an unchosen monitor changed\n{after}"
@@ -186,6 +182,21 @@ fn all_connected_monitors_share_any_and_lose_their_own_values() {
     let text =
         "[monitor.any]\nfps = 1\n[monitor.DP-1]\nfps = 2\nfit = \"cover\"\n[monitor.LG]\nfps = 3\n";
     assert_eq!(places(text, &all, &all, &all), ["-DP-1", "-LG", "any"]);
+}
+
+#[test]
+fn unplugged_monitors_are_not_all_the_connected_ones() {
+    let (left, right) = (monitor("DP-1", "A"), monitor("DP-2", "B"));
+    let tv = monitor("HDMI-A-1", "TV");
+    let known = [left.clone(), right.clone(), tv.clone()];
+    let chosen = [left, right];
+    let text = "[monitor.any]\nfps = 1\n";
+    // Nothing is plugged in, or only a monitor that was not chosen.
+    for connected in [&[][..], &[tv.clone()][..]] {
+        assert_eq!(places(text, &chosen, connected, &known), ["A", "B"]);
+    }
+    // One of the chosen ones is unplugged.
+    assert_eq!(places(text, &chosen, &chosen[..1], &known), ["A", "B"]);
 }
 
 #[test]

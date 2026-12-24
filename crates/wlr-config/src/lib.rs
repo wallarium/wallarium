@@ -21,17 +21,17 @@ mod value;
 
 pub use edit::{Change, edit};
 pub use monitor::{Effective, EffectiveMonitor, Monitor, Source, place_choice, unmatched_hint};
-pub use names::{MonitorName, Shown, WallpaperName};
+pub use names::{FolderName, MonitorName, OneMonitor, Shown, UserPath, WallpaperName};
 pub use problem::{Expected, Place, Problem, ProblemKind, Severity};
 pub use read::{MAX_BYTES, Reading, read};
 pub use settings::{
-    InputSection, InputSetting, LibrarySection, LibrarySetting, MonitorSection, MonitorSetting,
-    PerformanceSection, PerformanceSetting, PowerSection, PowerSetting, SectionKind, Settings,
-    SoundSection, SoundSetting, Wallpaper, WallpaperSection, WallpaperSetting, WindowSection,
-    WindowSetting,
+    IdleAfter, InputSection, InputSetting, KeepRecent, KeepRecentFor, LibrarySection,
+    LibrarySetting, MonitorSection, MonitorSetting, PerformanceSection, PerformanceSetting,
+    PowerSection, PowerSetting, SectionKind, Settings, SoundSection, SoundSetting, Wallpaper,
+    WallpaperSection, WallpaperSetting, WindowSection, WindowSetting,
 };
 pub use value::{
-    Fps, Language, Name, Property, Rule, Seconds, Theme, UserPath, UserPaths, Whole, duration_text,
+    Finite, Fps, Language, Name, Property, Rule, Seconds, Theme, UserPaths, Whole, duration_text,
 };
 
 #[cfg(test)]

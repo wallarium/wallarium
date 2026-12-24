@@ -1,13 +1,18 @@
 //! Values of the keys: what each type accepts and how it is written.
 
+use std::num::NonZeroU64;
+
 use toml_edit::{Array, Value};
-use wlr_control::protocol::{
-    FPS_RANGE, Fit, PlaybackRate, Position, PowerMode, PowerPolicy, PresentationMode, VideoColor,
-    WebRendererPolicy,
+use wlr_control::{
+    fps::RefreshDivisor,
+    protocol::{
+        FPS_RANGE, Fit, PlaybackRate, Position, PowerMode, PowerPolicy, PresentationMode,
+        VideoColor, WebRendererPolicy,
+    },
 };
 
 use crate::{
-    names::{Shown, WallpaperName, is_user_path},
+    names::{Shown, UserPath, WallpaperName},
     problem::Expected,
 };
 
@@ -114,23 +119,20 @@ pub struct Fps(Rate);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rate {
     Cap(u32),
-    Refresh(u8),
+    Refresh(RefreshDivisor),
 }
 
 impl Fps {
     const REFRESH: &str = "refresh";
-    const MAX_DIVISOR: u8 = 8;
 
     /// At most `fps` frames per second.
     pub fn cap(fps: u32) -> Option<Self> {
         FPS_RANGE.contains(&fps).then_some(Self(Rate::Cap(fps)))
     }
 
-    /// Every `divisor`-th refresh of the screen, 1 to 8.
-    pub fn refresh(divisor: u8) -> Option<Self> {
-        (1..=Self::MAX_DIVISOR)
-            .contains(&divisor)
-            .then_some(Self(Rate::Refresh(divisor)))
+    /// Every `divisor`-th refresh of the screen.
+    pub fn refresh(divisor: RefreshDivisor) -> Self {
+        Self(Rate::Refresh(divisor))
     }
 
     /// The cap, unless the rate follows the screen.
@@ -142,7 +144,7 @@ impl Fps {
     }
 
     /// The divisor, if the rate follows the screen.
-    pub fn as_divisor(self) -> Option<u8> {
+    pub fn as_divisor(self) -> Option<RefreshDivisor> {
         match self.0 {
             Rate::Cap(_) => None,
             Rate::Refresh(divisor) => Some(divisor),
@@ -156,20 +158,22 @@ impl Setting for Fps {
         if let Some(fps) = value.as_integer() {
             return Self::cap(u32::try_from(fps).ok()?);
         }
-        match value.as_str()?.strip_prefix(Self::REFRESH)? {
-            "" => Self::refresh(1),
-            // One digit from 2: `refresh/1` and `refresh/02` are not second spellings.
-            rest => match rest.strip_prefix('/')?.as_bytes() {
-                [digit @ b'2'..=b'8'] => Self::refresh(digit - b'0'),
-                _ => None,
-            },
-        }
+        let rest = value.as_str()?.strip_prefix(Self::REFRESH)?;
+        let divisor = if rest.is_empty() {
+            1
+        } else {
+            // `refresh/1` and `refresh/02` are not second spellings.
+            let digits = rest.strip_prefix('/')?;
+            let divisor = digits.parse::<u32>().ok()?;
+            (divisor > 1 && divisor.to_string() == digits).then_some(divisor)?
+        };
+        RefreshDivisor::new(divisor).map(Self::refresh)
     }
     fn write(&self) -> Value {
         match self.0 {
             Rate::Cap(fps) => i64::from(fps).into(),
-            Rate::Refresh(1) => Self::REFRESH.into(),
-            Rate::Refresh(divisor) => format!("{}/{divisor}", Self::REFRESH).into(),
+            Rate::Refresh(divisor) if divisor.get() == 1 => Self::REFRESH.into(),
+            Rate::Refresh(divisor) => format!("{}/{}", Self::REFRESH, divisor.get()).into(),
         }
     }
 }
@@ -347,30 +351,13 @@ impl Setting for Name {
     }
 }
 
-/// A path from `~/` or `/`, as written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserPath(String);
-
-impl UserPath {
-    /// `path`, if it starts with `~/` or `/`.
-    pub fn new(path: impl Into<String>) -> Option<Self> {
-        let path = path.into();
-        is_user_path(&path).then_some(Self(path))
-    }
-
-    /// The path as written.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 impl Setting for UserPath {
     const EXPECTED: Expected = Expected::Path;
     fn read(value: &Value) -> Option<Self> {
         Self::new(value.as_str()?)
     }
     fn write(&self) -> Value {
-        self.0.as_str().into()
+        self.as_str().into()
     }
 }
 
@@ -413,23 +400,39 @@ impl Setting for Shown {
     const EXPECTED: Expected = Expected::Wallpaper;
     fn read(value: &Value) -> Option<Self> {
         if let Some(id) = value.as_integer() {
-            let id = u64::try_from(id).ok().filter(|id| *id > 0)?;
+            let id = NonZeroU64::new(u64::try_from(id).ok()?)?;
             return Some(Self::Wallpaper(WallpaperName::Workshop(id)));
         }
         match value.as_str()? {
-            "none" => Some(Self::Nothing),
+            WallpaperName::NONE => Some(Self::Nothing),
             name => WallpaperName::parse(name).map(Self::Wallpaper),
         }
     }
     fn write(&self) -> Value {
         match self {
-            Self::Nothing => "none".into(),
-            Self::Wallpaper(WallpaperName::Workshop(id)) => match i64::try_from(*id) {
+            Self::Nothing => WallpaperName::NONE.into(),
+            Self::Wallpaper(WallpaperName::Workshop(id)) => match i64::try_from(id.get()) {
                 Ok(id) => id.into(),
                 Err(_) => id.to_string().into(),
             },
             Self::Wallpaper(name) => name.to_string().into(),
         }
+    }
+}
+
+/// A number that is neither infinite nor NaN.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Finite(f64);
+
+impl Finite {
+    /// `number`, if it is finite.
+    pub fn new(number: f64) -> Option<Self> {
+        number.is_finite().then_some(Self(number))
+    }
+
+    /// The number.
+    pub fn get(self) -> f64 {
+        self.0
     }
 }
 
@@ -439,8 +442,8 @@ impl Setting for Shown {
 pub enum Property {
     /// `true` or `false`.
     Switch(bool),
-    /// A finite number.
-    Number(f64),
+    /// A number.
+    Number(Finite),
     /// Text, a colour, an option or a path.
     Text(String),
 }
@@ -451,13 +454,13 @@ impl Setting for Property {
         value
             .as_bool()
             .map(Self::Switch)
-            .or_else(|| number(value).map(Self::Number))
+            .or_else(|| number(value).and_then(Finite::new).map(Self::Number))
             .or_else(|| value.as_str().map(|text| Self::Text(text.to_owned())))
     }
     fn write(&self) -> Value {
         match self {
             Self::Switch(on) => (*on).into(),
-            Self::Number(number) => number_value(*number),
+            Self::Number(number) => number_value(number.get()),
             Self::Text(text) => text.as_str().into(),
         }
     }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use toml_edit::{Document, Item, Key, TableLike};
 
 use crate::{
-    names::{MonitorName, WallpaperName},
+    names::{MonitorName, OneMonitor, WallpaperName},
     problem::{Expected, Place, Problem, ProblemKind, Severity, similar},
     settings::{ON, PROPERTIES, SectionKind, Settings, Wallpaper, read_item},
     syntax,
@@ -119,6 +119,9 @@ impl Reader<'_> {
             let Some(kind) = SectionKind::of_name(key.get()) else {
                 return reader.unknown_at_top(key, item);
             };
+            if kind == SectionKind::Wallpaper && item.is_value() && !item.is_table_like() {
+                return reader.report(key.span(), ProblemKind::WallpaperWithoutMonitor);
+            }
             let Some(table) = reader.table(key, item) else {
                 return;
             };
@@ -132,7 +135,14 @@ impl Reader<'_> {
                 }),
                 SectionKind::Wallpaper => reader.each(table, |reader, key, item| {
                     let Some(name) = WallpaperName::parse(key.get()) else {
-                        return reader.wrong_name(key, Expected::WallpaperName);
+                        let kind = if is_address(key.get()) {
+                            ProblemKind::WorkshopAddress
+                        } else {
+                            ProblemKind::WrongName {
+                                expected: Expected::WallpaperName,
+                            }
+                        };
+                        return reader.report(key.span(), kind);
                     };
                     let wallpaper = settings.wallpapers.entry(name).or_default();
                     reader.wallpaper(key, item, wallpaper);
@@ -177,9 +187,8 @@ impl Reader<'_> {
                     return;
                 };
                 reader.each(monitors, |reader, key, item| {
-                    let name = match MonitorName::parse(key.get()) {
-                        Some(name @ MonitorName::Named(_)) => name,
-                        _ => return reader.wrong_name(key, Expected::OneMonitor),
+                    let Some(name) = OneMonitor::parse(key.get()) else {
+                        return reader.wrong_name(key, Expected::OneMonitor);
                     };
                     let Some(table) = reader.table(key, item) else {
                         return;
@@ -277,7 +286,9 @@ impl Reader<'_> {
 
     fn table<'t>(&mut self, key: &Key, item: &'t Item) -> Option<&'t dyn TableLike> {
         let table = item.as_table_like();
-        if table.is_none() {
+        if item.is_array_of_tables() {
+            self.report(key.span(), ProblemKind::DoubleBrackets);
+        } else if table.is_none() {
             self.wrong_value(key, item, Expected::Section);
         }
         table
@@ -285,17 +296,16 @@ impl Reader<'_> {
 
     fn unknown_at_top(&mut self, key: &Key, item: &Item) {
         let name = key.get();
-        let kind = if let Some(section) = owner(name) {
-            ProblemKind::BelongsTo { section }
+        let sections = owners(name);
+        let similar = similar(name, &SectionKind::TOP_NAMES);
+        let kind = if !sections.is_empty() {
+            ProblemKind::BelongsTo { sections }
+        } else if item.is_table_like() || item.is_array_of_tables() {
+            ProblemKind::UnknownSection { similar }
         } else {
-            let similar = similar(name, &SectionKind::TOP_NAMES);
-            if item.is_table_like() || item.is_array_of_tables() {
-                ProblemKind::UnknownSection { similar }
-            } else {
-                ProblemKind::UnknownKey {
-                    section: None,
-                    similar,
-                }
+            ProblemKind::UnknownKey {
+                section: None,
+                similar,
             }
         };
         self.report(key.span(), kind);
@@ -303,12 +313,21 @@ impl Reader<'_> {
 
     /// A key that `kind` does not take.
     fn unfit_key(&mut self, kind: SectionKind, key: &Key) {
-        let problem = match owner(key.get()) {
-            Some(section) => ProblemKind::BelongsTo { section },
-            None => ProblemKind::UnknownKey {
+        let sections = owners(key.get());
+        let similar = similar(key.get(), kind.keys());
+        let problem = if !sections.is_empty() {
+            ProblemKind::BelongsTo { sections }
+        } else if matches!(kind, SectionKind::Wallpaper | SectionKind::WallpaperOn) {
+            let (_, section) = self.path.split_last().expect("the key is on the path");
+            ProblemKind::UnknownWallpaperKey {
+                properties: format!("{}.{PROPERTIES}", dotted(section)),
+                similar,
+            }
+        } else {
+            ProblemKind::UnknownKey {
                 section: Some(kind),
-                similar: similar(key.get(), kind.keys()),
-            },
+                similar,
+            }
         };
         self.report(key.span(), problem);
     }
@@ -318,10 +337,11 @@ impl Reader<'_> {
     }
 
     fn wrong_value(&mut self, key: &Key, item: &Item, expected: Expected) {
-        self.report(
-            item.span().or_else(|| key.span()),
-            ProblemKind::WrongValue { expected },
-        );
+        let kind = match (expected, item.as_str()) {
+            (Expected::Wallpaper, Some(text)) if is_address(text) => ProblemKind::WorkshopAddress,
+            _ => ProblemKind::WrongValue { expected },
+        };
+        self.report(item.span().or_else(|| key.span()), kind);
     }
 
     fn report(&mut self, span: Option<std::ops::Range<usize>>, kind: ProblemKind) {
@@ -337,11 +357,17 @@ impl Reader<'_> {
 
 type Take<'a> = dyn FnMut(&str, &Item) -> Result<(), Expected> + 'a;
 
-/// The first section that takes `key`.
-fn owner(key: &str) -> Option<SectionKind> {
+/// The sections that take `key`.
+fn owners(key: &str) -> Vec<SectionKind> {
     SectionKind::TOP
         .into_iter()
-        .find(|kind| kind.keys().contains(&key))
+        .filter(|kind| kind.keys().contains(&key))
+        .collect()
+}
+
+/// Whether `text` is the address of a page rather than a name.
+fn is_address(text: &str) -> bool {
+    text.contains("://") || text.contains("steamcommunity.com/")
 }
 
 /// `monitor."DELL U2720Q".fps`.

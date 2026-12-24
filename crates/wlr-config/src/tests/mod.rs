@@ -1,8 +1,11 @@
 mod edits;
+mod generated;
 mod monitors;
 mod reading;
 
-use crate::{Monitor, MonitorName, Reading, Settings, read};
+use crate::{
+    Finite, Monitor, MonitorName, OneMonitor, Property, Reading, Settings, WallpaperName, read,
+};
 
 /// The short example of the documentation.
 const SMALL: &str = r#"# Настройки Wallarium. Сохраните файл — обои изменятся сразу.
@@ -72,8 +75,20 @@ fn named(name: &str) -> MonitorName {
     MonitorName::parse(name).expect("a valid name")
 }
 
+fn one(name: &str) -> OneMonitor {
+    OneMonitor::parse(name).expect("a valid name")
+}
+
 fn monitor(connector: &str, model: &str) -> Monitor {
-    Monitor::new(connector, Some(model))
+    Monitor::new(one(connector), Some(model))
+}
+
+fn wallpaper(name: &str) -> WallpaperName {
+    WallpaperName::parse(name).expect("a valid name")
+}
+
+fn number(value: f64) -> Property {
+    Property::Number(Finite::new(value).expect("finite"))
 }
 
 /// Deterministic pseudo-random numbers (xorshift).

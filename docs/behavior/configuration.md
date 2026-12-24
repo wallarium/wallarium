@@ -499,13 +499,13 @@ folders = ["~/Wallpapers", "/mnt/media/wallpapers"]
 | Раздел | Ключи |
 | --- | --- |
 | `[monitor.X]` | `wallpaper`, `fps`, `when_covered`, `when_fullscreen`, `fit`, `position` |
-| `[wallpaper.X]` | `volume`, `muted`, `speaker`, `react_to_sound`, `listen_to`, `speed`, `mouse`, `timezone`, `renderer`, `video_color`, `presentation`; подразделы `properties` и `on.<монитор>.properties` |
+| `[wallpaper.X]` | `volume`, `muted`, `speaker`, `react_to_sound`, `listen_to`, `speed`, `mouse`, `timezone`, `renderer`, `video_color`, `frame_pacing`; подразделы `properties` и `on.<монитор>.properties` |
 | `[power]` | `automatic`, `when_idle`, `idle_after`, `when_locked`, `on_battery` |
 | `[sound]` | `mute_when_other_apps_play` |
 | `[input]` | `mouse` |
 | `[performance]` | `share_identical`, `keep_recent`, `keep_recent_for` |
-| `[library]` | `folders`, `skip`, `assets` |
-| `[window]` | `theme`, `language`, `text_size`, `check_wallpapers` |
+| `[library]` | `folders`, `skip_folders`, `engine_assets` |
+| `[window]` | `theme`, `language`, `text_size`, `check_in_background` |
 
 - **Обои** — номер Мастерской (строкой тоже можно), имя папки, путь от `~/` или `/`, `"none"`.
 - **Частота** — число 1…240, `"refresh"` или его часть от `"refresh/2"` до `"refresh/8"`.
@@ -528,7 +528,7 @@ folders = ["~/Wallpapers", "/mnt/media/wallpapers"]
 
 Программа пишет выбор для монитора в первое подходящее место:
 
-1. отмечены несколько мониторов, и это все подключённые, — `any`, их собственные значения убираются;
+1. отмечены несколько мониторов, и это ровно все подключённые, — `any`, их собственные значения убираются;
 2. у монитора есть своё значение этого ключа — туда же;
 3. машина знает только этот монитор — `any`;
 4. иначе — раздел монитора: существующий, а если его нет, новый. Новый называется моделью,

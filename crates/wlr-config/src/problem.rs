@@ -69,22 +69,48 @@ pub enum ProblemKind {
     MissingEquals,
     /// Nothing after `=`.
     MissingValue,
+    /// `#` right after `=`: a colour without quotes is a comment.
+    ValueIsComment,
     /// Text, or a value with a unit, without straight quotes.
     NeedsQuotes,
     /// The closing quote is missing.
     QuoteNotClosed,
+    /// `True` instead of `true`.
+    Capitals,
+    /// A number with a zero in front.
+    LeadingZero,
+    /// Several numbers without the brackets of a list.
+    NeedsBrackets,
     /// A backslash inside double quotes.
     Backslash,
     /// A decimal comma instead of a point.
     DecimalComma,
     /// Values of a list are not separated by commas, or its bracket is not closed.
     BrokenList,
-    /// The key or section is already in the file above.
+    /// The key is already in the file above.
     Duplicate,
+    /// The section is already in the file above.
+    DuplicateSection {
+        /// Its name as written in the header.
+        section: String,
+    },
+    /// The header has double brackets.
+    DoubleBrackets,
+    /// `wallpaper = …` outside a monitor section.
+    WallpaperWithoutMonitor,
+    /// The address of a Workshop page instead of the number in it.
+    WorkshopAddress,
     /// No such key here.
     UnknownKey {
         /// The section it is in; `None` at the top of the file.
         section: Option<SectionKind>,
+        /// The known key it resembles.
+        similar: Option<&'static str>,
+    },
+    /// No such key of a wallpaper; it may be a property the wallpaper has.
+    UnknownWallpaperKey {
+        /// The section of such properties (`wallpaper.1.properties`).
+        properties: String,
         /// The known key it resembles.
         similar: Option<&'static str>,
     },
@@ -93,10 +119,10 @@ pub enum ProblemKind {
         /// The known section it resembles.
         similar: Option<&'static str>,
     },
-    /// The key exists, but in another section.
+    /// The key exists, but in other sections.
     BelongsTo {
-        /// That section.
-        section: SectionKind,
+        /// Those sections; at least one.
+        sections: Vec<SectionKind>,
     },
     /// The value does not fit the key.
     WrongValue {
@@ -127,10 +153,19 @@ impl ProblemKind {
             Self::MissingValue => "missing-value",
             Self::NeedsQuotes => "needs-quotes",
             Self::QuoteNotClosed => "quote-not-closed",
+            Self::ValueIsComment => "value-is-comment",
+            Self::Capitals => "capitals",
+            Self::LeadingZero => "leading-zero",
+            Self::NeedsBrackets => "needs-brackets",
             Self::Backslash => "backslash",
             Self::DecimalComma => "decimal-comma",
             Self::BrokenList => "broken-list",
             Self::Duplicate => "duplicate",
+            Self::DuplicateSection { .. } => "duplicate-section",
+            Self::DoubleBrackets => "double-brackets",
+            Self::WallpaperWithoutMonitor => "wallpaper-without-monitor",
+            Self::WorkshopAddress => "workshop-address",
+            Self::UnknownWallpaperKey { .. } => "unknown-wallpaper-key",
             Self::UnknownKey { .. } => "unknown-key",
             Self::UnknownSection { .. } => "unknown-section",
             Self::BelongsTo { .. } => "belongs-to",

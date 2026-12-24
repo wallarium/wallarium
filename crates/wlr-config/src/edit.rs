@@ -10,7 +10,7 @@ use std::ops::Range;
 use toml_edit::{Document, Item, Key, TableLike, Value};
 
 use crate::{
-    names::{MonitorName, WallpaperName},
+    names::{MonitorName, OneMonitor, WallpaperName},
     problem::Problem,
     read::{RETIRED, Retired, dotted, read_with},
     settings::{
@@ -32,8 +32,8 @@ pub enum Change {
     Property {
         /// The wallpaper.
         wallpaper: WallpaperName,
-        /// The section name of the one monitor it is for.
-        on: Option<String>,
+        /// The one monitor it is for.
+        on: Option<OneMonitor>,
         /// The property.
         name: String,
         /// Its value.
@@ -72,7 +72,7 @@ impl Change {
             } => {
                 let mut sections = vec!["wallpaper".to_owned(), wallpaper.to_string()];
                 if let Some(monitor) = on {
-                    sections.extend([ON.to_owned(), monitor.clone()]);
+                    sections.extend([ON.to_owned(), monitor.as_str().to_owned()]);
                 }
                 sections.push(PROPERTIES.to_owned());
                 (sections, name.as_str())
@@ -271,7 +271,7 @@ impl<'a> Slot<'a> {
                 let blank = self.text[gap..].len() - self.text[gap..].trim_start().len();
                 (gap, self.line_start(gap + blank))
             });
-        let commented_above = self.text[..start]
+        let commented_above = self.text[self.first_line_start()..start]
             .lines()
             .next_back()
             .is_some_and(|line| line.trim_start().starts_with('#'));
@@ -408,11 +408,15 @@ impl<'a> Slot<'a> {
     /// Start of the blank lines above a header and the comment lines attached
     /// to it.
     fn gap_above(&self, header: usize) -> usize {
+        let first = self.first_line_start();
         let mut at = self.line_start(header);
         let mut line_above = |fits: &dyn Fn(&str) -> bool| {
-            let start = self.line_start(at.checked_sub(1)?);
+            if at <= first {
+                return None;
+            }
+            let start = self.line_start(at - 1);
             let line = self.text[start..at].trim();
-            (start < at && fits(line)).then(|| at = start)
+            fits(line).then(|| at = start)
         };
         while line_above(&|line| line.starts_with('#')).is_some() {}
         while line_above(&str::is_empty).is_some() {}
@@ -494,9 +498,13 @@ impl<'a> Slot<'a> {
     fn line_start(&self, at: usize) -> usize {
         match self.text[..at].rfind('\n') {
             Some(newline) => newline + 1,
-            None if self.text.starts_with('\u{feff}') => '\u{feff}'.len_utf8().min(at),
-            None => 0,
+            None => self.first_line_start().min(at),
         }
+    }
+
+    /// Start of the first line: after the byte order mark, if there is one.
+    fn first_line_start(&self) -> usize {
+        self.text.len() - self.text.trim_start_matches('\u{feff}').len()
     }
 
     /// End of the line with the byte `at`, without its line break.

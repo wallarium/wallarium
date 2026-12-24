@@ -5,16 +5,25 @@ use std::collections::BTreeMap;
 
 use toml_edit::{Item, Value};
 use wlr_control::protocol::{
-    Fit, PlaybackRate, Position, PresentationMode, VideoColor, WebRendererPolicy,
+    Fit, IdlePolicy, PlaybackRate, Position, PresentationMode, RecentWallpapers, VideoColor,
+    WebRendererPolicy,
 };
 
 use crate::{
-    names::{MonitorName, Shown, WallpaperName},
+    names::{MonitorName, OneMonitor, Shown, UserPath, WallpaperName},
     problem::Expected,
-    value::{
-        Fps, Language, Name, Property, Rule, Seconds, Setting, Theme, UserPath, UserPaths, Whole,
-    },
+    value::{Fps, Language, Name, Property, Rule, Seconds, Setting, Theme, UserPaths, Whole},
 };
+
+/// Time without input before the idle rule acts, within the service's limits.
+pub type IdleAfter =
+    Seconds<{ *IdlePolicy::AFTER_S_RANGE.start() }, { *IdlePolicy::AFTER_S_RANGE.end() }>;
+/// Number of recent wallpapers kept ready, within the service's limits.
+pub type KeepRecent =
+    Whole<{ *RecentWallpapers::KEEP_RANGE.start() }, { *RecentWallpapers::KEEP_RANGE.end() }>;
+/// How long they are kept, within the service's limits.
+pub type KeepRecentFor =
+    Seconds<{ *RecentWallpapers::FOR_S_RANGE.start() }, { *RecentWallpapers::FOR_S_RANGE.end() }>;
 
 macro_rules! section {
     ($(#[$meta:meta])* $section:ident, $setting:ident {
@@ -133,7 +142,7 @@ section! {
         /// Where video colours are converted.
         video_color VideoColor: VideoColor,
         /// Frame pacing.
-        presentation Presentation: PresentationMode,
+        frame_pacing FramePacing: PresentationMode,
     }
 }
 
@@ -145,7 +154,7 @@ section! {
         /// While nobody uses the computer.
         when_idle WhenIdle: Rule,
         /// How long until that.
-        idle_after IdleAfter: Seconds<30, 86_400>,
+        idle_after IdleAfter: IdleAfter,
         /// While the session is locked.
         when_locked WhenLocked: Rule,
         /// On battery.
@@ -175,9 +184,9 @@ section! {
         /// One process for identical wallpapers.
         share_identical ShareIdentical: bool,
         /// Recent wallpapers kept ready.
-        keep_recent KeepRecent: Whole<0, 32>,
+        keep_recent KeepRecent: KeepRecent,
         /// How long they are kept.
-        keep_recent_for KeepRecentFor: Seconds<60, 86_400>,
+        keep_recent_for KeepRecentFor: KeepRecentFor,
     }
 }
 
@@ -187,9 +196,9 @@ section! {
         /// Folders with wallpapers.
         folders Folders: UserPaths,
         /// Folders left out of the catalogue.
-        skip Skip: UserPaths,
+        skip_folders SkipFolders: UserPaths,
         /// Wallpaper Engine assets.
-        assets Assets: UserPath,
+        engine_assets EngineAssets: UserPath,
     }
 }
 
@@ -203,7 +212,7 @@ section! {
         /// Text size in percent.
         text_size TextSize: Whole<90, 130>,
         /// Check in the background which wallpapers are supported.
-        check_wallpapers CheckWallpapers: bool,
+        check_in_background CheckInBackground: bool,
     }
 }
 
@@ -215,7 +224,7 @@ pub struct Wallpaper {
     /// `[wallpaper.….properties]`.
     pub properties: BTreeMap<String, Property>,
     /// `[wallpaper.….on.….properties]`: differences on one monitor.
-    pub on: BTreeMap<MonitorName, BTreeMap<String, Property>>,
+    pub on: BTreeMap<OneMonitor, BTreeMap<String, Property>>,
 }
 
 /// Everything the file says. Values that did not fit are absent.

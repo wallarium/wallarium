@@ -6,7 +6,7 @@ use wlr_control::protocol::{Assignment, Fit, OutputPower, Position};
 
 use crate::{
     edit::Change,
-    names::{MonitorName, Shown, WallpaperName},
+    names::{MonitorName, OneMonitor, Shown, WallpaperName},
     settings::{MonitorSection, MonitorSetting, Settings},
     value::{Fps, Property, Rule},
 };
@@ -14,8 +14,8 @@ use crate::{
 /// A monitor of this machine, as the file can name it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Monitor {
-    connector: String,
-    model: Option<String>,
+    connector: OneMonitor,
+    model: Option<OneMonitor>,
 }
 
 impl Monitor {
@@ -28,11 +28,10 @@ impl Monitor {
     /// (`0x4242`), `unknown` and the bare connector stand for a missing name.
     /// The manufacturer is no part of the name: GNOME reports a three-letter
     /// code (`DEL`) where the others report a company (`Dell Inc.`).
-    pub fn new(connector: impl Into<String>, reported_model: Option<&str>) -> Self {
-        let connector = connector.into();
+    pub fn new(connector: OneMonitor, reported_model: Option<&str>) -> Self {
         let model = reported_model
             .map(str::trim)
-            .filter(|model| *model != connector)
+            .filter(|model| *model != connector.as_str())
             .map(|model| {
                 model
                     .strip_prefix(connector.as_str())
@@ -40,47 +39,45 @@ impl Monitor {
                     .unwrap_or(model)
                     .trim()
             })
-            .filter(|model| {
-                !model.is_empty()
-                    && !model.eq_ignore_ascii_case("unknown")
-                    && !model.eq_ignore_ascii_case("any")
-                    && !model.starts_with("0x")
-                    && MonitorName::parse(model).is_some()
-            })
-            .map(str::to_owned);
+            .filter(|model| !model.eq_ignore_ascii_case("unknown") && !model.starts_with("0x"))
+            .and_then(OneMonitor::parse);
         Self { connector, model }
     }
 
     /// Connector (`DP-1`).
     pub fn connector(&self) -> &str {
-        &self.connector
+        self.connector.as_str()
     }
 
     /// Model, if the monitor has a usable one.
     pub fn model(&self) -> Option<&str> {
-        self.model.as_deref()
+        self.model.as_ref().map(OneMonitor::as_str)
     }
 
     /// How strongly a section called `name` acts on this monitor; `None`: not at all.
     fn source(&self, name: &MonitorName) -> Option<Source> {
         match name {
             MonitorName::Any => Some(Source::Any),
-            MonitorName::Named(name) if *name == self.connector => Some(Source::Connector),
-            MonitorName::Named(name) if Some(name) == self.model.as_ref() => Some(Source::Model),
-            MonitorName::Named(_) => None,
+            MonitorName::Named(name) => self.own_source(name),
+        }
+    }
+
+    fn own_source(&self, name: &OneMonitor) -> Option<Source> {
+        if *name == self.connector {
+            Some(Source::Connector)
+        } else {
+            (Some(name) == self.model.as_ref()).then_some(Source::Model)
         }
     }
 
     /// The name of a new section for this monitor: its model when it is the
     /// only one of that model among `known`, otherwise its connector.
     pub fn section_name(&self, known: &[Self]) -> MonitorName {
-        MonitorName::Named(
-            self.model
-                .as_ref()
-                .filter(|_| self.same_model(known).next().is_none())
-                .unwrap_or(&self.connector)
-                .clone(),
-        )
+        let model = self
+            .model
+            .as_ref()
+            .filter(|_| self.same_model(known).next().is_none());
+        MonitorName::Named(model.unwrap_or(&self.connector).clone())
     }
 
     /// Other monitors of `among` with the same model.
@@ -196,7 +193,7 @@ impl Settings {
             wallpaper
                 .on
                 .iter()
-                .filter_map(|(name, own)| Some((monitor.source(name)?, own))),
+                .filter_map(|(name, own)| Some((monitor.own_source(name)?, own))),
         );
         layers.sort_by_key(|(source, _)| std::cmp::Reverse(*source));
         for (source, properties) in layers {
@@ -242,8 +239,8 @@ fn strongest<T: Clone>(
 ///
 /// `connected` are the monitors plugged in now, `known` every monitor this
 /// machine has seen, the connected ones included. The first rule that fits:
-/// 1. several monitors were chosen and they are all the connected ones: `any`,
-///    and their own values go;
+/// 1. several monitors were chosen and they are exactly the connected ones:
+///    `any`, and their own values go;
 /// 2. the monitor has a value of its own: the same section;
 /// 3. the machine knows only this monitor: `any`;
 /// 4. the monitor's section, an existing one or a new one.
@@ -277,7 +274,12 @@ pub fn place_choice(
         }
     };
 
-    if chosen.len() > 1 && connected.iter().all(is_chosen) {
+    let is_connected = |monitor: &Monitor| {
+        connected
+            .iter()
+            .any(|connected| connected.connector == monitor.connector)
+    };
+    if chosen.len() > 1 && connected.iter().all(is_chosen) && chosen.iter().all(is_connected) {
         for monitor in chosen {
             for (_, name, section) in own_sections(monitor) {
                 if section.has(setting) {

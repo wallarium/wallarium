@@ -88,6 +88,16 @@ fn without_a_name_it_is_the_file_of_the_user() {
         ".config"
     };
     let dir = home.path().join(base).join("wallarium");
+    std::fs::create_dir_all(dir.parent().expect("a parent")).expect("create");
+    // A link from dotfiles that are not there is no first run.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(home.path().join("dotfiles"), &dir).expect("link");
+        let output = check(&[], "C", home.path());
+        assert_eq!(output.status.code(), Some(1));
+        assert!(text(&output.stderr).contains("the link leads nowhere"));
+        std::fs::remove_file(&dir).expect("unlink");
+    }
     std::fs::create_dir_all(&dir).expect("create");
     std::fs::write(dir.join("config.toml"), "fps = 60\n").expect("write");
     let output = check(&[], "C", home.path());

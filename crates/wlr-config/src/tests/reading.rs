@@ -1,6 +1,7 @@
+use wlr_control::fps::RefreshDivisor;
 use wlr_control::protocol::{Fit, PlaybackRate, Position, PowerPolicy};
 
-use super::{Dice, LARGE, SMALL, accepted, named};
+use super::{Dice, LARGE, SMALL, accepted, named, number, one, wallpaper};
 use crate::{
     Expected, Fps, Place, Problem, ProblemKind, Property, Rule, SectionKind, Severity, Shown,
     WallpaperName, read,
@@ -28,7 +29,7 @@ fn the_small_example_reads_as_documented() {
     let any = &settings.monitors[&named("any")];
     assert_eq!(
         any.wallpaper,
-        Some(Shown::Wallpaper(WallpaperName::Workshop(3_412_342_109)))
+        Some(Shown::Wallpaper(wallpaper("3412342109")))
     );
     assert_eq!(any.fps, Fps::cap(180));
     assert_eq!(any.when_covered, Rule::new(PowerPolicy::OFF));
@@ -38,20 +39,17 @@ fn the_small_example_reads_as_documented() {
 fn the_large_example_reads_as_documented() {
     let settings = accepted(LARGE);
     let dell = &settings.monitors[&named("DELL U2720Q")];
-    assert_eq!(
-        dell.wallpaper,
-        Some(Shown::Wallpaper(WallpaperName::Folder("aurora".into())))
-    );
-    assert_eq!(dell.fps, Fps::refresh(2));
+    assert_eq!(dell.wallpaper, Some(Shown::Wallpaper(wallpaper("aurora"))));
+    assert_eq!(dell.fps, RefreshDivisor::new(2).map(Fps::refresh));
     assert_eq!(dell.fit, Some(Fit::Contain));
     let laptop = &settings.monitors[&named("eDP-1")];
     assert_eq!(laptop.when_fullscreen, Rule::new(PowerPolicy::reduce(5)));
-    let scene = &settings.wallpapers[&WallpaperName::Workshop(2_282_120_494)];
+    let scene = &settings.wallpapers[&wallpaper("2282120494")];
     assert_eq!(scene.common.volume.map(|volume| volume.get()), Some(30));
     assert_eq!(scene.common.speed, PlaybackRate::from_hundredths(125));
     assert_eq!(scene.properties["city"], Property::Text("Казань".into()));
     assert_eq!(
-        scene.on[&named("DP-2")]["schemecolor"],
+        scene.on[&one("DP-2")]["schemecolor"],
         Property::Text("#cc3366".into())
     );
     assert_eq!(settings.power.idle_after.map(|time| time.get()), Some(900));
@@ -187,7 +185,7 @@ fn every_key_takes_its_values_and_refuses_the_rest() {
         ),
         (
             "wallpaper.1",
-            "presentation",
+            "frame_pacing",
             &["\"source\"", "\"fixed\""],
             &["\"vsync\""],
         ),
@@ -231,10 +229,10 @@ fn every_key_takes_its_values_and_refuses_the_rest() {
             &["[]", "[\"~/a\", \"/b\"]"],
             &["\"~/a\"", "[\"a\"]", "[1]"],
         ),
-        ("library", "skip", &["[\"/b\"]"], &["[\"../b\"]"]),
+        ("library", "skip_folders", &["[\"/b\"]"], &["[\"../b\"]"]),
         (
             "library",
-            "assets",
+            "engine_assets",
             &["\"~/assets\""],
             &["\"assets\"", "[\"/a\"]"],
         ),
@@ -251,7 +249,7 @@ fn every_key_takes_its_values_and_refuses_the_rest() {
             &["\"de\""],
         ),
         ("window", "text_size", &["90", "130"], &["89", "131"]),
-        ("window", "check_wallpapers", &["true"], &["\"always\""]),
+        ("window", "check_in_background", &["true"], &["\"always\""]),
     ];
     for kind in SectionKind::TOP_NAMES {
         let kind = SectionKind::of_name(kind).expect("a known name");
@@ -288,10 +286,7 @@ fn a_wallpaper_number_may_be_text() {
         accepted("[monitor.any]\nwallpaper = 3412342109"),
         accepted("[monitor.any]\nwallpaper = \"3412342109\"")
     );
-    assert_eq!(
-        WallpaperName::parse("007"),
-        Some(WallpaperName::Folder("007".into()))
-    );
+    assert!(matches!(wallpaper("007"), WallpaperName::Folder(_)));
     assert_eq!(WallpaperName::parse("none"), None);
 }
 
@@ -331,7 +326,7 @@ theme = \"тьма\"
                 4,
                 1,
                 ProblemKind::BelongsTo {
-                    section: SectionKind::Wallpaper
+                    sections: vec![SectionKind::Wallpaper]
                 }
             ),
             (
@@ -408,16 +403,22 @@ fn a_key_in_the_wrong_section_names_the_right_one() {
             SectionKind::Wallpaper,
         ),
     ] {
-        assert_eq!(only(text), ProblemKind::BelongsTo { section }, "{text}");
+        assert_eq!(
+            only(text),
+            ProblemKind::BelongsTo {
+                sections: vec![section]
+            },
+            "{text}"
+        );
     }
 }
 
 #[test]
 fn volume_lives_beside_differences_of_one_monitor() {
     let settings = accepted("[wallpaper.1]\nvolume = 5\n[wallpaper.1.on.DP-2.properties]\na = 1\n");
-    let wallpaper = &settings.wallpapers[&WallpaperName::Workshop(1)];
+    let wallpaper = &settings.wallpapers[&wallpaper("1")];
     assert_eq!(wallpaper.common.volume.map(|volume| volume.get()), Some(5));
-    assert_eq!(wallpaper.on[&named("DP-2")]["a"], Property::Number(1.0));
+    assert_eq!(wallpaper.on[&one("DP-2")]["a"], number(1.0));
 }
 
 #[test]
@@ -444,7 +445,10 @@ fn names_and_sections_of_the_wrong_kind_are_refused() {
     };
     assert_eq!(only("monitor = 5"), section);
     assert_eq!(only("[monitor]\nany = 5"), section);
-    assert_eq!(only("[[power]]\nautomatic = true"), section);
+    assert_eq!(
+        only("[[power]]\nautomatic = true"),
+        ProblemKind::DoubleBrackets
+    );
     assert_eq!(
         only("[power.when_idle]\nfps = 5"),
         ProblemKind::WrongValue {
@@ -490,14 +494,18 @@ fn broken_lines_are_named_by_the_mistake() {
         ("wallpaper = “aurora”", 13, ProblemKind::NeedsQuotes),
         ("wallpaper = ~/Wallpapers/a", 13, ProblemKind::NeedsQuotes),
         ("when_covered = 15 fps", 16, ProblemKind::NeedsQuotes),
-        ("fit = True", 7, ProblemKind::NeedsQuotes),
+        ("fit = True", 7, ProblemKind::Capitals),
+        ("fps = 060", 7, ProblemKind::LeadingZero),
+        ("position = 0.5, 0.5", 12, ProblemKind::NeedsBrackets),
+        ("folders = [\"C:\\Users\\me\"]", 11, ProblemKind::Backslash),
+        ("fps = 60 fps = 30", 7, ProblemKind::NeedsQuotes),
         ("wallpaper = \"aurora", 13, ProblemKind::QuoteNotClosed),
         ("wallpaper = \"C:\\Users\\me\"", 13, ProblemKind::Backslash),
         ("position = 0,5", 12, ProblemKind::DecimalComma),
         ("position = [0, 0", 12, ProblemKind::BrokenList),
         ("position = [0 0]", 12, ProblemKind::BrokenList),
         ("fps =", 5, ProblemKind::MissingValue),
-        ("color = #3366cc", 7, ProblemKind::MissingValue),
+        ("color = #3366cc", 7, ProblemKind::ValueIsComment),
         ("обои = 1", 1, ProblemKind::NameNeedsQuotes),
         ("fps 60", 1, ProblemKind::MissingEquals),
         ("fps", 1, ProblemKind::MissingEquals),
@@ -548,9 +556,91 @@ fn an_unclosed_list_is_reported_where_it_begins_and_alone() {
 
 #[test]
 fn a_repeated_section_is_a_duplicate() {
-    let found = problems("[power]\nautomatic = true\n[power]\nwhen_idle = \"play\"\n");
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!((found[0].0, &found[0].2), (3, &ProblemKind::Duplicate));
+    assert_eq!(
+        problems("[monitor.any]\nfps = 6\n[monitor.any] # ещё\nfit = \"cover\"\n"),
+        [(
+            3,
+            1,
+            ProblemKind::DuplicateSection {
+                section: "monitor.any".into()
+            }
+        )]
+    );
+}
+
+#[test]
+fn quotes_that_are_not_closed_are_named_and_not_the_lines_below() {
+    for text in [
+        "[wallpaper.1.properties]\nt = \"\"\"abc\n[power]\nautomatic = true\n",
+        "[wallpaper.1.properties]\nt = \"\"\"abc",
+        "[wallpaper.1.properties]\nt = '''abc\n# it's\n[power]\n",
+        // The next text closes this one, and its own words are left over.
+        "[wallpaper.1.properties]\nt = \"\"\"abc\nu = \"\"\"def\"\"\"\n",
+    ] {
+        assert_eq!(
+            problems(text),
+            [(2, 5, ProblemKind::QuoteNotClosed)],
+            "{text}"
+        );
+    }
+    // Closed, but with an escape there is none of.
+    let text = "[wallpaper.1.properties]\nt = \"\"\"a\nb\\w\n\"\"\"\n";
+    assert_eq!(problems(text), [(2, 5, ProblemKind::Backslash)]);
+    accepted("[wallpaper.1.properties]\nt = \"\"\"a # \"b\"\n[x] \"\"\"\"\"\nu = '\"\"\"'\n");
+}
+
+#[test]
+fn a_large_broken_text_is_not_read_a_hundred_times() {
+    let started = "a b\n".repeat(1 << 18);
+    let found = problems(&started).len();
+    assert!((1..10).contains(&found), "{found}");
+    assert_eq!(problems(&"a b\n".repeat(200)).len(), 100);
+}
+
+#[test]
+fn advice_leads_to_the_right_place() {
+    assert_eq!(
+        problems("wallpaper = 5\nfps = 60\n"),
+        [
+            (1, 1, ProblemKind::WallpaperWithoutMonitor),
+            (
+                2,
+                1,
+                ProblemKind::BelongsTo {
+                    sections: vec![SectionKind::Monitor]
+                }
+            ),
+        ]
+    );
+    assert_eq!(
+        only("[monitor.any]\nmouse = true"),
+        ProblemKind::BelongsTo {
+            sections: vec![SectionKind::Wallpaper, SectionKind::Input]
+        }
+    );
+    assert_eq!(
+        only("[[monitor.DP-1]]\nfps = 60"),
+        ProblemKind::DoubleBrackets
+    );
+    let own = |text: &str, expected: &str| match only(text) {
+        ProblemKind::UnknownWallpaperKey { properties, .. } => assert_eq!(properties, expected),
+        other => panic!("{other:?}"),
+    };
+    own(
+        "[wallpaper.1]\nschemecolor = \"#fff\"",
+        "wallpaper.1.properties",
+    );
+    own(
+        "[wallpaper.\"a b\".on.DP-2]\nx = 1",
+        "wallpaper.\"a b\".on.DP-2.properties",
+    );
+    let address = "https://steamcommunity.com/sharedfiles/filedetails/?id=3412342109";
+    for text in [
+        format!("[monitor.any]\nwallpaper = \"{address}\""),
+        format!("[wallpaper.\"{address}\"]\nvolume = 1"),
+    ] {
+        assert_eq!(only(&text), ProblemKind::WorkshopAddress);
+    }
 }
 
 #[test]

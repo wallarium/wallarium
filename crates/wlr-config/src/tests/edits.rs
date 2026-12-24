@@ -1,7 +1,9 @@
-use super::{Dice, LARGE, SMALL, accepted, named, reading::RETIRED};
+use wlr_control::fps::RefreshDivisor;
+
+use super::{Dice, LARGE, SMALL, accepted, named, number as number_of, one, reading::RETIRED};
 use crate::{
     Change, Fps, LibrarySetting, MonitorSetting, PowerSetting, Property, Reading, Settings, Shown,
-    UserPath, UserPaths, WallpaperName, WallpaperSetting, Whole, edit, edit::edit_with, read,
+    UserPath, UserPaths, WallpaperSetting, Whole, edit, edit::edit_with, read,
 };
 
 fn fps(monitor: &str, fps: impl Into<Option<u32>>) -> Change {
@@ -11,8 +13,8 @@ fn fps(monitor: &str, fps: impl Into<Option<u32>>) -> Change {
 
 fn property(wallpaper: u64, on: Option<&str>, name: &str, value: Option<Property>) -> Change {
     Change::Property {
-        wallpaper: WallpaperName::Workshop(wallpaper),
-        on: on.map(str::to_owned),
+        wallpaper: super::wallpaper(&wallpaper.to_string()),
+        on: on.map(one),
         name: name.into(),
         value,
     }
@@ -54,7 +56,7 @@ fn a_value_is_replaced_in_place() {
 #[test]
 fn a_value_that_means_the_same_keeps_its_spelling() {
     let text = "[monitor.any]\nwallpaper = \"5\"\nwhen_covered = '15fps'\n";
-    let wallpaper = Shown::Wallpaper(WallpaperName::Workshop(5));
+    let wallpaper = Shown::Wallpaper(super::wallpaper("5"));
     let same = Change::Monitor(named("any"), MonitorSetting::Wallpaper(Some(wallpaper)));
     edited(text, &[same], text);
 }
@@ -109,6 +111,30 @@ fn an_emptied_section_goes_unless_a_comment_belongs_to_it() {
 }
 
 #[test]
+fn a_byte_order_mark_stays_first() {
+    for (before, after) in [
+        ("[monitor.DP-1]\nfps = 1\n", ""),
+        ("\n[monitor.DP-1]\nfps = 1\n", "\n"),
+        ("# a\n[monitor.DP-1]\nfps = 1\n", "# a\n[monitor.DP-1]\n"),
+        ("monitor.DP-1.fps = 1\n", ""),
+        (
+            "[monitor.DP-1]\nfps = 1\n[power]\nautomatic = true\n",
+            "[power]\nautomatic = true\n",
+        ),
+        (
+            "[power]\nautomatic = true\n[monitor.DP-1]\nfps = 1\n",
+            "[power]\nautomatic = true\n",
+        ),
+    ] {
+        edited(
+            &format!("\u{feff}{before}"),
+            &[fps("DP-1", None)],
+            &format!("\u{feff}{after}"),
+        );
+    }
+}
+
+#[test]
 fn a_new_key_goes_after_the_last_one_of_its_section() {
     edited(
         "[monitor.any]\nwallpaper = 1 # обои\n\n# батарея\n[power]\nautomatic = true\n",
@@ -144,7 +170,7 @@ fn a_new_section_stands_with_its_kin() {
     edited(
         "[wallpaper.1.properties]\na = 1\n\n[power]\n",
         &[Change::Wallpaper(
-            WallpaperName::Workshop(1),
+            super::wallpaper("1"),
             WallpaperSetting::Volume(Whole::new(30)),
         )],
         "[wallpaper.1.properties]\na = 1\n\n[wallpaper.1]\nvolume = 30\n\n[power]\n",
@@ -227,10 +253,13 @@ fn a_key_leaves_braces_with_its_comma() {
 fn values_are_written_the_way_people_write_them() {
     let folders = ["~/Wallpapers", "/mnt/a"].map(|path| UserPath::new(path).expect("a path"));
     let changes = [
-        Change::Monitor(named("any"), MonitorSetting::Fps(Fps::refresh(2))),
+        Change::Monitor(
+            named("any"),
+            MonitorSetting::Fps(RefreshDivisor::new(2).map(Fps::refresh)),
+        ),
         Change::Library(LibrarySetting::Folders(UserPaths::new(folders.to_vec()))),
         Change::Power(PowerSetting::IdleAfter(crate::Seconds::new(900))),
-        property(1, None, "size", Some(Property::Number(2.0))),
+        property(1, None, "size", Some(number_of(2.0))),
         property(1, None, "city", Some(Property::Text("Нижний \"Н\"".into()))),
     ];
     edited(
@@ -288,7 +317,7 @@ fn apply(settings: &mut Settings, change: &Change) {
         } => {
             let wallpaper = settings.wallpapers.entry(wallpaper.clone()).or_default();
             let properties = match on {
-                Some(monitor) => wallpaper.on.entry(named(monitor)).or_default(),
+                Some(monitor) => wallpaper.on.entry(monitor.clone()).or_default(),
                 None => &mut wallpaper.properties,
             };
             match value {
@@ -340,14 +369,14 @@ fn an_edit_changes_its_key_and_nothing_else() {
                     (!remove).then_some(number),
                 ),
                 1 => Change::Wallpaper(
-                    WallpaperName::Workshop(1),
+                    super::wallpaper("1"),
                     WallpaperSetting::Volume(Whole::new(number).filter(|_| !remove)),
                 ),
                 2 => property(
                     1,
                     *dice.pick(&[None, Some("DP-1"), Some("DP-2")]),
                     dice.pick(&["a", "b", "имя с пробелом"]),
-                    (!remove).then_some(Property::Number(f64::from(number))),
+                    (!remove).then_some(number_of(f64::from(number))),
                 ),
                 _ => Change::Power(PowerSetting::Automatic((!remove).then_some(number > 50))),
             };

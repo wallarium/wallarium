@@ -10,8 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use wlr_config::{Expected, MAX_BYTES, Problem, ProblemKind, SectionKind, Severity, duration_text};
+use wlr_control::{fps::RefreshDivisor, protocol::FPS_RANGE};
 use wlr_host_env::{
     locale::{Language, system_language},
     untrusted_file::open_regular,
@@ -43,10 +44,19 @@ fn check(file: Option<&Path>, language: Language) -> Result<()> {
     let say = Say(language);
     let path = match file {
         Some(file) => file.to_owned(),
-        None => default_file().context(say.pick(
-            "the settings directory is unknown: HOME is not set",
-            "каталог настроек неизвестен: не задана переменная HOME",
-        ))?,
+        None => match default_file() {
+            Some(file) => file,
+            None => {
+                eprintln!(
+                    "{}",
+                    say.pick(
+                        "error: the settings directory is unknown: HOME is not set",
+                        "ошибка: каталог настроек неизвестен: не задана переменная HOME",
+                    )
+                );
+                std::process::exit(1);
+            }
+        },
     };
     let bytes = match read_file(&path) {
         Ok(bytes) => bytes,
@@ -62,7 +72,16 @@ fn check(file: Option<&Path>, language: Language) -> Result<()> {
             );
             return Ok(());
         }
-        Err(error) => bail!("{}: {}", path.display(), error.sentence(say)),
+        Err(error) => {
+            // Said in the language of the problems, not by `main` in English.
+            eprintln!(
+                "{}: {}: {}",
+                path.display(),
+                say.pick("error", "ошибка"),
+                error.sentence(say)
+            );
+            std::process::exit(1);
+        }
     };
 
     let reading = wlr_config::read(&bytes);
@@ -90,6 +109,17 @@ fn check(file: Option<&Path>, language: Language) -> Result<()> {
         )?;
         return Ok(());
     }
+    if reading.settings.is_none() {
+        writeln!(
+            out,
+            "{}: {}",
+            path.display(),
+            say.pick(
+                "the rest is checked once these lines are corrected",
+                "остальное проверится, когда эти строки будут исправлены"
+            )
+        )?;
+    }
     // Every problem is printed; `main` would add an error line of its own.
     out.flush()?;
     std::process::exit(1);
@@ -103,6 +133,8 @@ fn default_file() -> Option<PathBuf> {
 
 enum ReadError {
     Missing,
+    /// A link on the way leads nowhere: the file was there, or is to be.
+    BrokenLink,
     NotAFile,
     TooLarge,
     Io(std::io::Error),
@@ -112,6 +144,12 @@ impl ReadError {
     fn sentence(&self, say: Say) -> Cow<'static, str> {
         match self {
             Self::Missing => say.pick("there is no such file", "такого файла нет").into(),
+            Self::BrokenLink => say
+                .pick(
+                    "the link leads nowhere: the file or the disk it is on is not there",
+                    "ссылка ведёт в никуда: нет файла или диска, на котором он лежит",
+                )
+                .into(),
             Self::NotAFile => say
                 .pick("this is not a regular file", "это не обычный файл")
                 .into(),
@@ -133,6 +171,9 @@ impl ReadError {
 /// The file without waiting on a FIFO, and no more of it than [`MAX_BYTES`].
 fn read_file(path: &Path) -> Result<Vec<u8>, ReadError> {
     let file = open_regular(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound if path.ancestors().any(is_broken_link) => {
+            ReadError::BrokenLink
+        }
         std::io::ErrorKind::NotFound => ReadError::Missing,
         std::io::ErrorKind::InvalidInput => ReadError::NotAFile,
         _ => ReadError::Io(error),
@@ -145,6 +186,11 @@ fn read_file(path: &Path) -> Result<Vec<u8>, ReadError> {
         return Err(ReadError::TooLarge);
     }
     Ok(bytes)
+}
+
+/// Whether `path` itself is a link to something that is not there.
+fn is_broken_link(path: &Path) -> bool {
+    path.is_symlink() && !path.exists()
 }
 
 /// Chooses between the two languages of the product.
@@ -182,12 +228,42 @@ fn sentence(problem: &Problem, say: Say) -> String {
                 }
             }
         },
-        ProblemKind::BelongsTo { section } => {
-            let section = header(*section, say);
+        ProblemKind::BelongsTo { sections } => {
+            let sections: Vec<_> = sections.iter().map(|kind| header(*kind, say)).collect();
+            let sections = sections.join(say.pick(" or ", " или "));
             match say.0 {
-                Language::English => format!("this key belongs in the section {section}"),
-                Language::Russian => format!("этот ключ пишется в разделе {section}"),
+                Language::English => format!("this key belongs in the section {sections}"),
+                Language::Russian => format!("этот ключ пишется в разделе {sections}"),
             }
+        }
+        ProblemKind::UnknownWallpaperKey {
+            properties,
+            similar,
+        } => {
+            let unknown = unknown(Some(SectionKind::Wallpaper), *similar, say);
+            match say.0 {
+                Language::English => format!(
+                    "{unknown}; if it is a property of the wallpaper itself, it belongs in [{properties}]"
+                ),
+                Language::Russian => {
+                    format!("{unknown}; если это свойство самих обоев, его место в [{properties}]")
+                }
+            }
+        }
+        ProblemKind::DuplicateSection { section } => match say.0 {
+            Language::English => format!(
+                "the section [{section}] is already above; move the lines there and delete this header"
+            ),
+            Language::Russian => format!(
+                "раздел [{section}] уже есть выше; перенесите строки туда, а этот заголовок удалите"
+            ),
+        },
+        ProblemKind::DoubleBrackets => {
+            let section = problem.key.as_deref().unwrap_or_default();
+            return match say.0 {
+                Language::English => format!("the brackets are single: [{section}]"),
+                Language::Russian => format!("скобки одинарные: [{section}]"),
+            };
         }
         ProblemKind::Retired { replacement } => match (replacement, say.0) {
             (Some(new), Language::English) => {
@@ -227,8 +303,32 @@ fn line_mistake(kind: &ProblemKind, say: Say) -> &'static str {
             "между ключом и значением нет знака =: fps = 60",
         ),
         ProblemKind::MissingValue => say.pick(
-            "there is no value after =; a colour is written in quotes, otherwise # starts a comment: \"#3366cc\"",
-            "после = нет значения; цвет пишется в кавычках, иначе # начинает комментарий: \"#3366cc\"",
+            "there is no value after =; write one or delete the line",
+            "после = нет значения; напишите его или удалите строку",
+        ),
+        ProblemKind::ValueIsComment => say.pick(
+            "# starts a comment here, so there is no value; a colour is written in quotes: \"#3366cc\"",
+            "# здесь начинает комментарий, и значения нет; цвет пишется в кавычках: \"#3366cc\"",
+        ),
+        ProblemKind::Capitals => say.pick(
+            "it is written in small letters: true, false",
+            "пишется маленькими буквами: true, false",
+        ),
+        ProblemKind::LeadingZero => say.pick(
+            "a number is written without a zero in front: 60",
+            "число пишется без нуля впереди: 60",
+        ),
+        ProblemKind::NeedsBrackets => say.pick(
+            "two numbers are written in brackets: [0.5, 0.5]",
+            "два числа пишутся в скобках: [0.5, 0.5]",
+        ),
+        ProblemKind::WallpaperWithoutMonitor => say.pick(
+            "a wallpaper is set for a monitor; put [monitor.any] on the line above",
+            "обои задаются монитору; поставьте строкой выше [monitor.any]",
+        ),
+        ProblemKind::WorkshopAddress => say.pick(
+            "write only the number from the address, the one after id=",
+            "напишите только номер из адреса, после id=",
         ),
         ProblemKind::NeedsQuotes => say.pick(
             "text and values with a unit are written in straight quotes: \"dark\", \"15 fps\"; without quotes only numbers and true or false",
@@ -256,7 +356,10 @@ fn line_mistake(kind: &ProblemKind, say: Say) -> &'static str {
         ),
         ProblemKind::Unreadable
         | ProblemKind::UnknownKey { .. }
+        | ProblemKind::UnknownWallpaperKey { .. }
         | ProblemKind::UnknownSection { .. }
+        | ProblemKind::DuplicateSection { .. }
+        | ProblemKind::DoubleBrackets
         | ProblemKind::BelongsTo { .. }
         | ProblemKind::WrongValue { .. }
         | ProblemKind::WrongName { .. }
@@ -345,14 +448,29 @@ fn accepts(expected: Expected, say: Say) -> String {
                 Language::Russian => format!("напишите одно из этих значений, в кавычках: {words}"),
             };
         }
-        Expected::Fps => say.pick(
-            "write a whole number from 1 to 240 without quotes, or \"refresh\" for the refresh rate of the screen, or a part of it from \"refresh/2\" to \"refresh/8\"",
-            "напишите целое число от 1 до 240 без кавычек, или \"refresh\" — частота экрана, или её часть от \"refresh/2\" до \"refresh/8\"",
-        ),
-        Expected::Rule => say.pick(
-            "write \"play\", \"pause\" or a frame rate from \"1 fps\" to \"240 fps\", with quotes",
-            "напишите \"play\", \"pause\" или частоту от \"1 fps\" до \"240 fps\", в кавычках",
-        ),
+        Expected::Fps => {
+            let (min, max) = (FPS_RANGE.start(), FPS_RANGE.end());
+            let divisor = RefreshDivisor::MAX;
+            return match say.0 {
+                Language::English => format!(
+                    "write a whole number from {min} to {max} without quotes, or \"refresh\" for the refresh rate of the screen, or a part of it from \"refresh/2\" to \"refresh/{divisor}\""
+                ),
+                Language::Russian => format!(
+                    "напишите целое число от {min} до {max} без кавычек, или \"refresh\" — частота экрана, или её часть от \"refresh/2\" до \"refresh/{divisor}\""
+                ),
+            };
+        }
+        Expected::Rule => {
+            let (min, max) = (FPS_RANGE.start(), FPS_RANGE.end());
+            return match say.0 {
+                Language::English => format!(
+                    "write \"play\", \"pause\" or a frame rate from \"{min} fps\" to \"{max} fps\", with quotes"
+                ),
+                Language::Russian => format!(
+                    "напишите \"play\", \"pause\" или частоту от \"{min} fps\" до \"{max} fps\", в кавычках"
+                ),
+            };
+        }
         Expected::Duration { min_s, max_s } => {
             let (min, max) = (duration_text(min_s), duration_text(max_s));
             return match say.0 {
@@ -445,6 +563,15 @@ mod tests {
             "a = \"\\w\"",
             "a = 1,5",
             "a = [1",
+            "a = True",
+            "a = 060",
+            "a = 1, 2",
+            "a = #fff",
+            "wallpaper = 1",
+            "[monitor.any]\nwallpaper = \"https://steamcommunity.com/?id=1\"",
+            "[monitor.any]\nmouse = true",
+            "[wallpaper.1]\nschemecolor = 1",
+            "[[power]]",
             "[power]\n[power]",
         ];
         let mut seen = std::collections::BTreeSet::new();
@@ -471,6 +598,6 @@ mod tests {
         ] {
             assert!(seen.contains(code), "{code}: {seen:?}");
         }
-        assert!(seen.len() >= 14, "{seen:?}");
+        assert!(seen.len() >= 23, "{seen:?}");
     }
 }
