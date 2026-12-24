@@ -824,7 +824,11 @@ fn an_edit_of_a_wallpaper_that_could_not_start_is_answered() {
         ..assignment
     };
     server.events = Default::default();
-    run_accepted(server, apply_request(&[edited.clone()], None, None)).unwrap();
+    run_accepted(
+        server,
+        apply_request(std::slice::from_ref(&edited), None, None),
+    )
+    .unwrap();
     server.run_accepted_work();
     server.poll().unwrap();
     assert!(!server.rejections.owes("A"));
