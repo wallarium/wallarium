@@ -57,7 +57,11 @@ impl OutputWatch {
     /// Returns [`OutputsError::AppKit`] if registration fails on the main
     /// thread during this call. A queued registration failure is logged and
     /// leaves the snapshot unknown.
-    pub fn start(wake: Option<Waker>) -> Result<Self, OutputsError> {
+    pub fn start(
+        wake: Option<Waker>,
+        // launchd ends the service with the session.
+        _over: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, OutputsError> {
         let watch = Self {
             shared: Arc::new(Shared {
                 latest: Mutex::new(OutputsSnapshot::default()),

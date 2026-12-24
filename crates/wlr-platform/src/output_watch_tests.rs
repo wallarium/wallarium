@@ -56,7 +56,7 @@ fn wait_lost(watch: &OutputWatch) {
 #[test]
 fn output_watch_connects_again_to_a_compositor_started_again() {
     let display = Display::new("output-watch-restart");
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let watch = OutputWatch::watch(display.session(), None, || {}).expect("watch");
     let mut compositor = display.accept();
     announce(&mut compositor, "DP-1");
     wait_for(&watch, "DP-1");
@@ -76,7 +76,7 @@ fn output_watch_connects_again_to_a_compositor_started_again() {
 #[test]
 fn output_watch_pauses_between_short_connections() {
     let display = Display::new("output-watch-pause");
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let watch = OutputWatch::watch(display.session(), None, || {}).expect("watch");
     drop(display.accept());
     let mut next = display.accept();
     next.0
@@ -128,7 +128,7 @@ fn output_watch_wakes_for_a_loss_that_was_asked_about_first() {
     let display = Display::new("output-watch-asked");
     let wakes = std::sync::Arc::new(Wakes(0.into()));
     let waker = std::task::Waker::from(std::sync::Arc::clone(&wakes));
-    let watch = OutputWatch::watch(display.session(), Some(waker)).expect("watch");
+    let watch = OutputWatch::watch(display.session(), Some(waker), || {}).expect("watch");
     let mut compositor = display.accept();
     announce(&mut compositor, "DP-1");
     wait_for(&watch, "DP-1");
@@ -152,12 +152,18 @@ fn output_watch_wakes_for_a_loss_that_was_asked_about_first() {
 #[test]
 fn output_watch_ends_with_the_session() {
     let mut display = Display::new("output-watch-end");
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let (over, ended) = std::sync::mpsc::channel();
+    let watch = OutputWatch::watch(display.session(), None, move || {
+        let _ = over.send(());
+    });
+    let watch = watch.expect("watch");
     let mut compositor = display.accept();
     announce(&mut compositor, "DP-1");
     wait_for(&watch, "DP-1");
     display.end_session();
+    assert!(ended.try_recv().is_err());
     drop(compositor);
+    ended.recv_timeout(WAIT).expect("the end is told");
     eventually("the end is published", || {
         (watch.snapshot().outputs == WatchedOutputs::SessionOver).then_some(())
     });
@@ -170,7 +176,7 @@ fn output_watch_ends_with_the_session() {
 #[test]
 fn output_watch_sees_the_end_of_a_short_session_at_once() {
     let mut display = Display::new("output-watch-short");
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let watch = OutputWatch::watch(display.session(), None, || {}).expect("watch");
     drop(display.accept());
     let queued = display.accept();
     std::thread::sleep(Duration::from_millis(50));
@@ -188,7 +194,7 @@ fn output_watch_sees_the_end_of_a_short_session_at_once() {
 #[test]
 fn output_watch_sees_the_session_end_after_a_refusal() {
     let mut display = Display::new("output-watch-refused");
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let watch = OutputWatch::watch(display.session(), None, || {}).expect("watch");
     let mut compositor = display.accept();
     announce(&mut compositor, "DP-1");
     wait_for(&watch, "DP-1");
@@ -215,7 +221,7 @@ fn output_watch_sees_the_session_end_after_a_refusal() {
 #[test]
 fn output_watch_asks_the_next_compositor_after_a_refusal() {
     let display = Display::new("output-watch-refused-once");
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let watch = OutputWatch::watch(display.session(), None, || {}).expect("watch");
     let mut compositor = display.accept();
     announce(&mut compositor, "DP-1");
     wait_for(&watch, "DP-1");
@@ -231,7 +237,7 @@ fn output_watch_asks_the_next_compositor_after_a_refusal() {
 #[test]
 fn output_watch_that_is_stopped_does_not_end_the_session() {
     let display = Display::new("output-watch-stopped");
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let watch = OutputWatch::watch(display.session(), None, || {}).expect("watch");
     let mut compositor = display.accept();
     announce(&mut compositor, "DP-1");
     wait_for(&watch, "DP-1");
@@ -258,7 +264,7 @@ fn output_watch_of_a_dead_display_says_the_session_is_over() {
 #[test]
 fn output_watch_stops_while_the_compositor_starts() {
     let display = Display::new("output-watch-stop");
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    let watch = OutputWatch::watch(display.session(), None, || {}).expect("watch");
     drop(display.accept());
     let _silent = display.accept();
     let (stopped, seen) = std::sync::mpsc::channel();
@@ -277,7 +283,7 @@ const X11: Protocol = Protocol::X11 {
 #[test]
 fn output_watch_follows_the_outputs_of_an_x_server() {
     let mut display = Display::new("output-watch-x11");
-    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let watch = OutputWatch::watch(display.session_of(X11), None, || {}).expect("watch");
     let server = XServer::serve(display.accept_stream(), Answer::Accept, &["eDP-1"]);
     wait_for(&watch, "eDP-1");
     server.replug(&["HDMI-1"]);
@@ -302,7 +308,7 @@ fn output_watch_follows_the_outputs_of_an_x_server() {
 #[test]
 fn output_watch_refused_by_an_x_server_is_not_the_end_of_the_session() {
     let mut display = Display::new("output-watch-x11-refused");
-    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let watch = OutputWatch::watch(display.session_of(X11), None, || {}).expect("watch");
     drop(XServer::serve(display.accept_stream(), Answer::Refuse, &[]));
     let silent = display.accept_stream();
     std::thread::sleep(Duration::from_millis(100));
@@ -318,7 +324,7 @@ fn output_watch_refused_by_an_x_server_is_not_the_end_of_the_session() {
 #[test]
 fn output_watch_survives_the_deleted_socket_file_of_an_x_server() {
     let mut display = Display::new("output-watch-x11-file");
-    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let watch = OutputWatch::watch(display.session_of(X11), None, || {}).expect("watch");
     let server = XServer::serve(display.accept_stream(), Answer::Accept, &["DP-1"]);
     wait_for(&watch, "DP-1");
     display.only_abstract();
@@ -337,7 +343,7 @@ fn output_watch_survives_the_deleted_socket_file_of_an_x_server() {
 #[test]
 fn output_watch_ends_when_the_x_server_is_reset_for_another_session() {
     let display = Display::new("output-watch-x11-reset");
-    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let watch = OutputWatch::watch(display.session_of(X11), None, || {}).expect("watch");
     let server = XServer::serve(display.accept_stream(), Answer::Accept, &["DP-1"]);
     wait_for(&watch, "DP-1");
     drop(server);
@@ -352,7 +358,7 @@ fn output_watch_ends_when_the_x_server_is_reset_for_another_session() {
 #[test]
 fn output_watch_asks_an_x_server_again_that_had_no_room() {
     let display = Display::new("output-watch-x11-room");
-    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let watch = OutputWatch::watch(display.session_of(X11), None, || {}).expect("watch");
     let server = XServer::serve(display.accept_stream(), Answer::Accept, &["DP-1"]);
     wait_for(&watch, "DP-1");
     drop(server);
@@ -368,8 +374,8 @@ fn output_watch_asks_an_x_server_again_that_had_no_room() {
 fn output_watch_waits_for_room_in_the_queue_of_the_display() {
     let display = Display::with_little_room("output-watch-queue");
     let waiting = display.session();
-    let watch = OutputWatch::watch(display.session(), None).expect("watch");
-    drop(OutputWatch::watch(display.session(), None).expect("another watch"));
+    let watch = OutputWatch::watch(display.session(), None, || {}).expect("watch");
+    drop(OutputWatch::watch(display.session(), None, || {}).expect("another watch"));
     assert_eq!(watch.snapshot().outputs, WatchedOutputs::Unknown);
     drop(display.accept());
     let mut compositor = display.accept();
@@ -382,7 +388,7 @@ fn output_watch_waits_for_room_in_the_queue_of_the_display() {
 #[test]
 fn output_watch_stops_while_the_x_server_is_silent() {
     let display = Display::new("output-watch-x11-silent");
-    let watch = OutputWatch::watch(display.session_of(X11), None).expect("watch");
+    let watch = OutputWatch::watch(display.session_of(X11), None, || {}).expect("watch");
     let _silent = display.accept_stream();
     std::thread::sleep(Duration::from_millis(50));
     let (stopped, seen) = std::sync::mpsc::channel();

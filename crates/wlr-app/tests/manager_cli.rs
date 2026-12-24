@@ -83,6 +83,8 @@ struct Fixture {
     boot: &'static str,
     /// Extra `serve` arguments (`--intent-dir`).
     serve_args: Vec<std::ffi::OsString>,
+    /// The environment of `serve` on top of the isolated one.
+    serve_env: Vec<(&'static str, PathBuf)>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -97,6 +99,7 @@ impl Fixture {
             child: None,
             boot: "state",
             serve_args: Vec::new(),
+            serve_env: Vec::new(),
         }
     }
     fn state(&self) -> PathBuf {
@@ -166,6 +169,8 @@ impl Fixture {
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
             .env_remove("WLR_CONTROL_SOCKET")
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("MAINPID")
     }
     /// The controller's stderr goes to `serve.log` in the fixture root, shown
     /// when the controller ends during startup.
@@ -186,6 +191,7 @@ impl Fixture {
             .args(["manager", "serve", "--state-dir"])
             .arg(self.state())
             .args(&self.serve_args)
+            .envs(self.serve_env.iter().map(|(name, value)| (name, value)))
             .env_remove("MANAGERPID")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1517,4 +1523,169 @@ fn watch_reports_an_absent_service_and_ends_with_its_reader() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     assert!(status.success(), "{status}");
+}
+
+/// The desktop session of a service: a display that accepts clients and
+/// answers nothing, and the socket on which systemd hears the service.
+#[cfg(target_os = "linux")]
+mod session {
+    use super::*;
+    use std::{
+        os::unix::net::{UnixDatagram, UnixListener, UnixStream},
+        sync::{Arc, Mutex, atomic::AtomicBool},
+        thread::JoinHandle,
+    };
+
+    struct Session {
+        clients: Arc<Mutex<Vec<UnixStream>>>,
+        over: Arc<AtomicBool>,
+        display: Option<JoinHandle<()>>,
+        systemd: UnixDatagram,
+    }
+
+    impl Session {
+        /// Begins one for the service of `fixture`.
+        fn begin(fixture: &mut Fixture) -> Self {
+            let socket = fixture.root.join("wayland-0");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let notify = fixture.root.join("notify");
+            let systemd = UnixDatagram::bind(&notify).unwrap();
+            fixture.serve_env = vec![("WAYLAND_DISPLAY", socket), ("NOTIFY_SOCKET", notify)];
+            let clients = Arc::new(Mutex::new(Vec::new()));
+            let over = Arc::new(AtomicBool::new(false));
+            let (accepted, ended) = (Arc::clone(&clients), Arc::clone(&over));
+            let display = std::thread::spawn(move || {
+                while !ended.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => accepted.lock().unwrap().push(client),
+                        Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            });
+            Self {
+                clients,
+                over,
+                display: Some(display),
+                systemd,
+            }
+        }
+
+        /// The compositor crashes; its socket stays with the wrapper.
+        fn crash(&self) {
+            self.clients.lock().unwrap().clear();
+        }
+
+        fn end(&mut self) {
+            self.over.store(true, Ordering::SeqCst);
+            self.display.take().unwrap().join().unwrap();
+            self.crash();
+        }
+
+        /// What the service has told systemd within `wait`.
+        fn told(&self, wait: Duration) -> Option<String> {
+            self.systemd.set_read_timeout(Some(wait)).unwrap();
+            let mut message = [0; 64];
+            let length = self.systemd.recv(&mut message).ok()?;
+            Some(String::from_utf8_lossy(&message[..length]).into_owned())
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if self.display.is_some() {
+                self.end();
+            }
+        }
+    }
+
+    impl Fixture {
+        /// The service ends without being asked to.
+        fn wait_until_it_leaves(&mut self) -> std::process::ExitStatus {
+            let watch = ExitWatch::new(self.child.as_ref().unwrap()).unwrap();
+            self.wait_for_controller_exit(watch)
+        }
+
+        fn saved(&self) -> serde_json::Value {
+            serde_json::from_slice(&fs::read(self.state().join("manager.json")).unwrap()).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_service_leaves_with_its_session_and_says_so() {
+        let mut fixture = Fixture::new();
+        let mut session = Session::begin(&mut fixture);
+        fixture.serve();
+        session.crash();
+        assert_eq!(session.told(Duration::from_millis(1500)), None);
+        assert!(fixture.command("status", &[]).status.success(), "it stays");
+
+        session.end();
+        assert_eq!(session.told(CHILD_DEADLINE).as_deref(), Some("STOPPING=1"));
+        let status = fixture.wait_until_it_leaves();
+        assert!(status.success(), "{status}");
+        assert!(!fixture.state().join("manager.sock").exists());
+
+        // ExecStop comes too late: the Store answers.
+        let stopped = fixture.command("quiesce", &[]);
+        assert!(stopped.status.success(), "{stopped:?}");
+        let certificate: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
+        assert_eq!(certificate["quiescent"], true);
+    }
+
+    /// Started again by systemd after a crash, when the session is over.
+    #[test]
+    fn a_service_started_after_its_session_leaves_at_once() {
+        let mut fixture = Fixture::new();
+        let mut session = Session::begin(&mut fixture);
+        session.end();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+        let child = fixture
+            .isolate(&mut command)
+            .args(["manager", "serve", "--state-dir"])
+            .arg(fixture.state())
+            .envs(fixture.serve_env.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        fixture.child = Some(child);
+        assert_eq!(session.told(CHILD_DEADLINE).as_deref(), Some("STOPPING=1"));
+        let status = fixture.wait_until_it_leaves();
+        assert!(status.success(), "{status}");
+    }
+
+    #[test]
+    fn quiesce_without_a_manager_only_reads_its_store() {
+        let mut fixture = Fixture::new();
+        let absent = fixture.command("quiesce", &[]);
+        assert!(absent.status.success(), "{absent:?}");
+        assert!(!fixture.state().exists(), "nothing is created");
+
+        fixture.serve();
+        let policy = fixture.root.join("settings.json");
+        fs::write(&policy, br#"{"pointer":false}"#).unwrap();
+        let changed = fixture.command("set-settings", &[&policy]);
+        assert!(changed.status.success(), "{changed:?}");
+        fixture.stop_controller();
+        let mut saved = fixture.saved();
+        assert_eq!(saved["runtime_active"], false);
+        assert!(fixture.command("quiesce", &[]).status.success());
+
+        // The last manager did not prove its end.
+        saved["runtime_active"] = true.into();
+        let store = fixture.state().join("manager.json");
+        let unclean = serde_json::to_vec(&saved).unwrap();
+        fs::write(&store, &unclean).unwrap();
+        let refused = fixture.command("quiesce", &[]);
+        assert!(!refused.status.success(), "{refused:?}");
+
+        // Another release: nothing can be said, and nothing is set aside.
+        saved["version"] = 1.into();
+        let foreign = serde_json::to_vec(&saved).unwrap();
+        fs::write(&store, &foreign).unwrap();
+        assert!(!fixture.command("quiesce", &[]).status.success());
+        assert_eq!(fs::read(&store).unwrap(), foreign);
+    }
 }

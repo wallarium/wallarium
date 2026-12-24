@@ -1032,12 +1032,10 @@ fn a_refused_merge_of_two_showing_outputs_settles() {
 /// The display goes at every moment of a change. The accepted wallpaper is
 /// not to blame, whichever process carries it, whether or not that process
 /// says how it ended and whether or not the manager has read the watch: it is
-/// never rolled back, and the next display shows it.
+/// never rolled back, and the display that comes back shows it.
 fn a_lost_display_refuses_nothing(outputs: &[&str]) {
-    use crate::manager_runtime::output_registry::server_tests::played::{
-        display_answers, report, report_later,
-    };
-    use wlr_platform::{OutputsSnapshot, WatchedOutputs};
+    use crate::manager_runtime::output_registry::server_tests::played::{report, report_later};
+    use wlr_platform::WatchedOutputs;
 
     let mut unfinished = 0;
     for case in 0..8 {
@@ -1080,11 +1078,10 @@ fn a_lost_display_refuses_nothing(outputs: &[&str]) {
                 assert!(server.enabled.contains(*name), "{what}: {name}");
             }
             if over {
-                display_answers(world.server(), OutputsSnapshot::default());
-                world.start().unwrap();
-            } else {
-                report(world.server(), WatchedOutputs::Connected(Vec::new()));
+                // The service leaves with its session.
+                continue;
             }
+            report(world.server(), WatchedOutputs::Connected(Vec::new()));
             world.settle_past_backoff(&what);
             for name in outputs {
                 let shows = world.shows(name);

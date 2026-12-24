@@ -1,27 +1,33 @@
 //! The manager CLI speaks the control protocol through `wlr_control::client`.
 //! A successful hello is required before any command. `quiesce` pins the
-//! manager before hello and succeeds only after that process exits.
+//! manager before hello and succeeds only after that process exits; for one that
+//! leaves by itself its Store answers.
 //!
 //! Commands find the manager through [`wlr_control::discovery`], like every
 //! other client; only `quiesce`, which the service calls on itself, is always
 //! given its state directory.
 
 use std::{
+    io::ErrorKind,
     path::Path,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::process::Pid;
 use serde_json::{Value, json};
 use wlr_control::{
     client::{Client, ClientError, ClientOptions},
     discovery::{self, Endpoint, SOCKET_ENV, Source},
+    framing::FrameError,
     protocol::{
-        DesiredConfig, DesktopMode, ErrorBody, OutputSet, Reply, Request, parse_manager_settings,
+        DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet, Reply, Request,
+        parse_manager_settings,
     },
 };
 
 use wlr_host_env::ServiceStart;
+use wlr_process::exit_watch::ExitWatch;
 
 use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET};
 
@@ -201,7 +207,20 @@ pub(super) fn quiesce(directory: &Path) -> Result<()> {
         directory,
         Instant::now() + QUIESCE_CLIENT_BUDGET,
         QUIESCE_HELLO_WAIT,
+        service_process()?,
     )
+}
+
+/// The service's process, which systemd names to ExecStop in `$MAINPID` while
+/// it lives, pinned before anything is asked of it.
+fn service_process() -> Result<Option<ExitWatch>> {
+    let Ok(pid) = std::env::var("MAINPID") else {
+        return Ok(None);
+    };
+    let pid = pid.parse().ok().and_then(Pid::from_raw);
+    let pid = pid.context("$MAINPID is not a process id")?;
+    let watch = ExitWatch::of_pid(pid).context("pinning the service's process")?;
+    Ok(Some(watch))
 }
 
 /// [`quiesce`] with an explicit deadline and hello wait. The offer, result
@@ -210,31 +229,113 @@ pub(super) fn quiesce(directory: &Path) -> Result<()> {
 /// "from_revision","revision"}` (the form installers read) only after the
 /// pinned manager exited. A refusal is printed as `{"ok":false,"code",
 /// "error","after_accept"}` and fails the command.
+///
+/// `service` may be leaving by itself: the session ended while systemd stops
+/// the unit. It then refuses, drops the connection or is gone already, and
+/// what it left in its Store is the answer ([`left_quiescent`]).
 pub(super) fn quiesce_with_deadline(
     directory: &Path,
     deadline: Instant,
     hello_wait: Duration,
+    mut service: Option<ExitWatch>,
 ) -> Result<()> {
     let mut options = ClientOptions::new(CLIENT_NAME);
     options.retry_budget = CLIENT_RETRY_BUDGET;
     options.reply_wait = hello_wait;
     let client = Client::discover(Some(directory), options)?;
-    match client.quiesce(deadline) {
+    let error = match client.quiesce(deadline) {
         Ok(done) => {
-            println!(
-                "{}",
-                json!({"ok":true,"quiescent":true,"state_present":done.state_present,
-                    "from_revision":done.from_revision,"revision":done.revision})
-            );
-            Ok(())
+            certify(done.state_present, done.from_revision, done.revision);
+            return Ok(());
         }
-        Err(ClientError::Refused(error)) => refused_quiesce(&error, false),
-        Err(ClientError::FailedAfterAccept(error)) => refused_quiesce(&error, true),
-        Err(error) => {
+        Err(error) => error,
+    };
+    let left = match (leaving(&error), &mut service) {
+        (None, _) => false,
+        (Some(wait), Some(service)) => exited(service, deadline.min(Instant::now() + wait))?,
+        // Not an ExecStop, or the service had ended before it.
+        (Some(_), None) => matches!(error, ClientError::NotRunning { .. }),
+    };
+    if left {
+        return left_quiescent(directory);
+    }
+    match error {
+        ClientError::Refused(error) => refused_quiesce(&error, false),
+        ClientError::FailedAfterAccept(error) => refused_quiesce(&error, true),
+        error => {
             let context = request_error_context(&error, "manager quiesce failed");
             Err(error).context(context)
         }
     }
+}
+
+/// How long the service is worth waiting for after `error`; `None` when the
+/// error says that it lives and does not leave by itself: it refused for another
+/// reason, speaks another protocol (a release before an update) or is silent.
+fn leaving(error: &ClientError) -> Option<Duration> {
+    match error {
+        ClientError::Refused(refusal) if refusal.code == ErrorCode::Terminating => {
+            Some(QUIESCE_CLIENT_BUDGET)
+        }
+        // A service that leaves stops listening before its last save and removes
+        // the socket after it. Without a socket it is about to end, or it only
+        // starts and stays.
+        ClientError::NotRunning { source, .. } if source.kind() == ErrorKind::NotFound => {
+            Some(CLIENT_RETRY_BUDGET)
+        }
+        ClientError::NotRunning { .. } => Some(QUIESCE_CLIENT_BUDGET),
+        // It has ended between the connection and the answer.
+        ClientError::ClosedBeforeReply
+        | ClientError::NotQuiesced(_)
+        | ClientError::Frame(FrameError::Incomplete { .. }) => Some(QUIESCE_CLIENT_BUDGET),
+        ClientError::Frame(FrameError::Io(error)) => {
+            let closed = matches!(
+                error.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+            );
+            closed.then_some(QUIESCE_CLIENT_BUDGET)
+        }
+        ClientError::ResultLost { cause } => leaving(cause),
+        ClientError::Unavailable { last, .. } => leaving(last),
+        _ => None,
+    }
+}
+
+fn exited(process: &mut ExitWatch, deadline: Instant) -> Result<bool> {
+    // `wait` reports EINTR as "not yet".
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if process
+            .wait(left)
+            .context("waiting for the service's process")?
+        {
+            return Ok(true);
+        }
+        if left.is_zero() {
+            return Ok(false);
+        }
+    }
+}
+
+/// The manager has ended without an answer. A clean end is the last thing it
+/// saves.
+fn left_quiescent(directory: &Path) -> Result<()> {
+    let state = crate::config::read_boot_state(directory)?;
+    ensure!(
+        !state.as_ref().is_some_and(|state| state.runtime_active),
+        "the manager ended without proving the end of its wallpapers"
+    );
+    let revision = state.as_ref().map_or(0, |state| state.revision);
+    certify(state.is_some(), revision, revision);
+    Ok(())
+}
+
+fn certify(state_present: bool, from_revision: u64, revision: u64) {
+    println!(
+        "{}",
+        json!({"ok":true,"quiescent":true,"state_present":state_present,
+            "from_revision":from_revision,"revision":revision})
+    );
 }
 
 fn request_error_context(error: &ClientError, otherwise: &'static str) -> &'static str {
@@ -375,7 +476,7 @@ fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
 mod tests {
     use std::{
         fs::{self, DirBuilder},
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         os::unix::{
             fs::DirBuilderExt,
             net::{UnixListener, UnixStream},
@@ -602,6 +703,7 @@ mod tests {
             &directory,
             Instant::now() + Duration::from_secs(5),
             QUIESCE_HELLO_WAIT_TEST,
+            None,
         );
         if result.is_err() {
             let _ = child.kill();
@@ -613,6 +715,73 @@ mod tests {
             "the late offer should be accepted: {result:?}"
         );
         assert!(status.success(), "fake manager failed: {status}");
+    }
+
+    /// `answer` of a manager to `quiesce`, whose process as systemd names it
+    /// goes on for `service` seconds.
+    fn quiesce_answered(
+        name: &str,
+        service: &str,
+        answer: impl FnOnce(UnixListener) + Send + 'static,
+    ) -> Result<()> {
+        let directory = directory(name);
+        let listener = UnixListener::bind(directory.join("manager.sock")).unwrap();
+        let manager = thread::spawn(move || answer(listener));
+        let mut service = Command::new("sleep").arg(service).spawn().unwrap();
+        let pinned = ExitWatch::of_pid(Pid::from_child(&service)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let hello = Duration::from_millis(500);
+        let result = quiesce_with_deadline(&directory, deadline, hello, Some(pinned));
+        let _ = service.kill();
+        service.wait().unwrap();
+        manager.join().unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        result
+    }
+
+    fn refuse(listener: &UnixListener, code: ErrorCode) {
+        let (mut peer, id) = quiesce_request(listener);
+        let error = ErrorBody::new(code, "refused");
+        let id = Some(id);
+        write_frame(peer.get_mut(), &ServerFrame::Error { id, error }).unwrap();
+    }
+
+    /// The session ended while systemd stops the unit.
+    #[test]
+    fn quiesce_waits_for_a_manager_that_leaves() {
+        quiesce_answered("terminating", "1", |listener| {
+            refuse(&listener, ErrorCode::Terminating);
+        })
+        .expect("it left a clean Store");
+        quiesce_answered("dropped", "1", |listener| {
+            drop(quiesce_request(&listener));
+        })
+        .expect("it left a clean Store");
+        quiesce_answered("deaf", "3", drop).expect("it left a clean Store");
+    }
+
+    /// Whatever else it answers, it stays: systemd has to end it, now.
+    #[test]
+    fn quiesce_does_not_wait_for_a_manager_that_stays() {
+        fn at_once(name: &str, answer: impl FnOnce(UnixListener) + Send + 'static) {
+            let started = Instant::now();
+            quiesce_answered(name, "60", answer).expect_err("it is still there");
+            assert!(started.elapsed() < Duration::from_secs(4), "{name}");
+        }
+        at_once("older-release", |listener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let refusal = json!({"error":{"code":"unsupported-protocol",
+                "message":"protocol 2 is supported","supported":{"min":2,"max":2}}});
+            writeln!(stream, "{refusal}").unwrap();
+            let _ = stream.read(&mut [0; 512]);
+        });
+        at_once("recovery", |listener| {
+            refuse(&listener, ErrorCode::RecoveryRequired);
+        });
+        at_once("silent", |listener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read_to_end(&mut Vec::new());
+        });
     }
 
     #[test]
@@ -637,7 +806,7 @@ mod tests {
             }
             peer.read::<ClientFrame>().unwrap()
         });
-        let result = quiesce_with_deadline(&directory, deadline, QUIESCE_HELLO_WAIT_TEST);
+        let result = quiesce_with_deadline(&directory, deadline, QUIESCE_HELLO_WAIT_TEST, None);
         let finished = Instant::now();
         let after_offer = manager.join().unwrap();
         fs::remove_dir_all(&directory).unwrap();

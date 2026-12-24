@@ -483,13 +483,6 @@ impl Signals {
         result
     }
 
-    /// Starts the wanted idle source anew: the display it followed is gone
-    /// for good and another answers under the same name.
-    pub(crate) fn restart_idle(&mut self, waker: &crate::wake::Waker) -> Result<()> {
-        self.idle
-            .restart(self.environment.idle.as_ref(), self.wants.idle, waker)
-    }
-
     /// Forwards every changed source to `apply`, in a fixed order. `outputs`
     /// (the watched outputs and their logical sizes) is built only while a
     /// layout source runs.

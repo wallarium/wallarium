@@ -54,8 +54,8 @@ pub(super) struct LoopInputs<'a> {
     pub(super) endpoint: Option<&'a mut EndpointWatch>,
 }
 
-/// Runs dispatch iterations until `stop`, an accepted quiesce, or the end of
-/// the listener. Every iteration publishes the snapshot if it changed.
+/// Runs dispatch iterations until `stop`, an accepted quiesce, the end of the
+/// session, or the end of the listener. Every iteration publishes the snapshot if it changed.
 pub(super) fn run(
     server: &mut Server,
     inputs: &mut LoopInputs<'_>,
@@ -73,6 +73,9 @@ pub(super) fn run(
         server.clear_pointer_analyses();
         iterations.fetch_add(1, Ordering::Relaxed);
         let mut failed = false;
+        // Asked before the event is taken below: once it is seen here, the
+        // changes that waited have been told by the end of the pass.
+        let session_over = server.session_over();
         // Only for its events: monitors for the registry, and the end of the
         // changes that waited when the session ended. Whether a display can be
         // used is asked of the watch itself, so no step below depends on this
@@ -83,6 +86,10 @@ pub(super) fn run(
                 &bounded(&error),
             ));
             failed = true;
+        }
+        if session_over {
+            publisher.publish(server);
+            break;
         }
         let consumed = match inputs.receiver.try_next_control() {
             Ok(Some(dispatch)) => {

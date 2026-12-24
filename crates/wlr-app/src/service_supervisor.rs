@@ -2,7 +2,8 @@
 //! (`systemd --user`) and the kernel (`/proc`, cgroup2) report about the
 //! manager's own service (decision `platform/service-supervisor-adapter`).
 //!
-//! Observation only: loaded unit properties (`systemctl show`), the
+//! Apart from the notice of its own stop ([`notify_stopping`]), observation
+//! only: loaded unit properties (`systemctl show`), the
 //! authenticated user-systemd parent, process lifetimes, the invocation
 //! identity, the ExecStop peer's executable and command line. The
 //! service cgroup and its census go through the cgroup seam
@@ -15,11 +16,12 @@ use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{Mode, OFlags};
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::{self, File},
     io::{ErrorKind, Read},
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::fs::MetadataExt,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::Path,
     process::{Command, Stdio},
@@ -86,6 +88,33 @@ pub(crate) fn supervisor_pid() -> Option<u32> {
         return value.to_str().and_then(|value| value.parse().ok());
     }
     rustix::process::getppid().map(|pid| pid.as_raw_nonzero().get().unsigned_abs())
+}
+
+/// Tells the service manager that this service is stopping by itself
+/// (`sd_notify(3)`). The unit is `deactivating` from then on: a start waits
+/// until this process has ended, and gets a new one with the environment of
+/// then. Outside a unit with `NotifyAccess=` there is nobody to tell.
+pub(crate) fn notify_stopping() {
+    let Some(address) = std::env::var_os("NOTIFY_SOCKET").filter(|address| !address.is_empty())
+    else {
+        return;
+    };
+    if let Err(error) = send_notification(address.as_bytes(), b"STOPPING=1") {
+        eprintln!("manager: telling the service manager about the stop: {error}");
+    }
+}
+
+fn send_notification(address: &[u8], state: &[u8]) -> std::io::Result<()> {
+    use std::os::{
+        linux::net::SocketAddrExt as _,
+        unix::net::{SocketAddr, UnixDatagram},
+    };
+    let address = match address.strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(OsStr::from_bytes(address))?,
+    };
+    UnixDatagram::unbound()?.send_to_addr(state, &address)?;
+    Ok(())
 }
 
 /// Best-effort name of a process for the journal; it may already have exited.

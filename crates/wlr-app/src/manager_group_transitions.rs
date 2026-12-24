@@ -3257,7 +3257,6 @@ impl Server {
             // Each touched output owes the new revision after its older
             // change ends (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&intent.touched);
-            self.reach_display();
             // A new intent replaces the one whose failure required
             // recovery, as `recover` does (`check_transition` let it in).
             // A requirement next to a pending transaction (the cleanup that

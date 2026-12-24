@@ -36,6 +36,30 @@ pub(super) fn accept_offer(peer: &mut UnixStream) {
     write_frame(peer, &accept).unwrap();
 }
 
+/// Runs the manager loop, which has a reason of its own to end in the first pass.
+#[cfg(target_os = "linux")]
+pub(super) fn run_until_the_loop_ends(server: &mut Server) {
+    let (_queue, requests) = std::sync::mpsc::sync_channel(1);
+    let receiver = ControlReceiver {
+        receiver: requests,
+        max_wait: ControlQueue::MANAGER.max_wait,
+        waker: server.waker.clone(),
+        clock: server.latency.clock.clone(),
+    };
+    let mut inputs = event_loop::LoopInputs {
+        receiver: &receiver,
+        signals: None,
+        accept: None,
+        endpoint: None,
+    };
+    let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(server)));
+    let mut publisher = control::Publisher::new(hub);
+    let stop = wlr_platform::StopToken::default();
+    let passes = std::sync::atomic::AtomicU64::new(0);
+    event_loop::run(server, &mut inputs, &mut publisher, &stop, &passes).unwrap();
+    assert_eq!(passes.into_inner(), 1);
+}
+
 /// Runs a mutating request on a negotiated connection and accepts its offer.
 pub(super) fn run_accepted(server: &mut Server, request: Request) -> Result<ServerFrame> {
     let reply = reply_before_poll(server, request);

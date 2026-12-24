@@ -1004,6 +1004,54 @@ pub(crate) fn parse_boot_state(bytes: &[u8]) -> Result<(Value, BootState)> {
     ))
 }
 
+/// The boot Store in `path` as the last manager left it; `None` when it saved
+/// nothing. Only reads: it takes no lock, creates nothing and sets nothing
+/// aside, so it is for a manager that has ended.
+///
+/// # Errors
+/// The Store cannot be read or belongs to another release.
+pub(crate) fn read_boot_state(path: &Path) -> Result<Option<BootState>> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(directory) => File::from(directory),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error).context("opening manager store"),
+    };
+    check_private(&directory, true)?;
+    let bytes = read_private(&directory, BOOT_STORE_FILE, MAX_BYTES)?;
+    bytes
+        .map(|bytes| parse_boot_state(&bytes).map(|(_, state)| state))
+        .transpose()
+}
+
+/// Reads an entry of a private directory; `None` without one.
+fn read_private(directory: &File, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+    let mut file = match rustix::fs::openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => File::from(file),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error).context("opening manager state"),
+    };
+    check_private_limit(&file, false, limit)?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(limit as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() == limit {
+        // The file may have grown since its metadata was checked.
+        match file.read_exact(&mut [0]) {
+            Ok(()) => bail!(EntryTooLarge),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error).context("checking manager state size"),
+        }
+    }
+    Ok(Some(bytes))
+}
+
 /// A pinned private directory plus an exclusive, kernel-released writer lock.
 pub(crate) struct Store {
     directory: File,
@@ -1276,30 +1324,7 @@ impl Store {
     }
 
     fn read_entry(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
-        let mut file = match rustix::fs::openat(
-            &self.directory,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(file) => File::from(file),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(error).context("opening manager state"),
-        };
-        check_private_limit(&file, false, limit)?;
-        let mut bytes = Vec::new();
-        Read::by_ref(&mut file)
-            .take(limit as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() == limit {
-            // The file may have grown since its metadata was checked.
-            match file.read_exact(&mut [0]) {
-                Ok(()) => bail!(EntryTooLarge),
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
-                Err(error) => return Err(error).context("checking manager state size"),
-            }
-        }
-        Ok(Some(bytes))
+        read_private(&self.directory, name, limit)
     }
 
     #[cfg(test)]

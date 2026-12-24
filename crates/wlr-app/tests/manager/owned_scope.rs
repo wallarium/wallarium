@@ -5,6 +5,7 @@ use crate::manager_runtime::tests::Fixture;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::{
     accept_offer, apply_request, dispatch_request, outputs, revision_wait_unobserved, run_accepted,
+    run_until_the_loop_ends,
 };
 #[cfg(target_os = "linux")]
 use wlr_control::protocol::Request;
@@ -2898,6 +2899,53 @@ fn a_start_right_after_a_stop_launches_once_the_old_process_is_gone() {
             assert_eq!(server.rejections.owed("A"), Some(started), "{what}");
             seam::drop_handed_in();
         }
+    }
+}
+
+/// The session ends while a start waits for the previous process: the change
+/// gets its event and is never launched, not even once that process is gone.
+/// The next service shows it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_that_waits_when_the_session_ends_is_left_to_the_next_service() {
+    use crate::manager_runtime::group_runtime::transitions::seam;
+    use crate::manager_runtime::output_registry::server_tests::played::report_later;
+
+    for leaving in [Leaving::Shown, Leaving::Preparing] {
+        let what = format!("{leaving:?}");
+        let mut fixture = Fixture::new();
+        let (_, ticket, mut old) = in_a_held_scope(&mut fixture, leaving);
+        let server = &mut fixture.server;
+        let receipt = json!({"event":"retired","request":ticket.request,"clean":true,"ok":true});
+        crate::manager_runtime::send(&mut old, &receipt).unwrap();
+        for request in [
+            Request::Stop {
+                outputs: outputs(Some("A")),
+            },
+            Request::Start {
+                outputs: outputs(Some("A")),
+            },
+        ] {
+            run_accepted(server, request).expect(&what);
+        }
+        assert!(server.launch_owed_for("A"), "{what}");
+        assert!(server.rejections.owes("A"), "{what}");
+
+        report_later(server, wlr_platform::WatchedOutputs::SessionOver);
+        run_until_the_loop_ends(server);
+        assert!(!server.rejections.owes("A"), "{what}: it has got its event");
+
+        fill_scope(&fixture, ticket, false);
+        let server = &mut fixture.server;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let urgent = wlr_platform::StopToken::default();
+        let cleanup = server.retire_until(None, &urgent, deadline);
+        server.finish_stop(cleanup).expect(&what);
+        assert!(seam::separate_starts().is_empty(), "{what}");
+        let saved = server.store.read().unwrap().unwrap();
+        let saved: Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved["runtime_active"], false, "{what}");
+        assert_eq!(saved["enabled"], json!(["A"]), "{what}");
     }
 }
 

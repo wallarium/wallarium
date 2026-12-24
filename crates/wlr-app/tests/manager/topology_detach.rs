@@ -266,18 +266,6 @@ fn an_output_leaving_the_shared_process_waits_for_a_display() {
     });
 }
 
-/// After the end of the session the launch waits for the next command.
-#[test]
-fn an_output_leaving_the_shared_process_after_the_session_waits_for_a_command() {
-    use crate::manager_runtime::output_registry::server_tests::played::display_answers;
-    use wlr_platform::{OutputsSnapshot, WatchedOutputs};
-    leaves_without_a_display(WatchedOutputs::SessionOver, |server| {
-        display_answers(server, OutputsSnapshot::default());
-        server.owe_transactions(&["B".to_owned()].into());
-        server.reach_display();
-    });
-}
-
 /// B leaves "desk" while the display is `gone`; `back` brings one.
 fn leaves_without_a_display(gone: wlr_platform::WatchedOutputs, back: impl FnOnce(&mut Server)) {
     let report = crate::manager_runtime::output_registry::server_tests::played::report;
