@@ -40,7 +40,7 @@ use wlr_host_env::steam::{self, SteamLibraries};
 
 use super::{
     ApplyOrigin, Assignment, ManagerCommand, Server,
-    control::{ControlConn, ReplyWriteFailed},
+    control::{ControlConn, Dispatch, Incoming, ReplyWriteFailed},
     journal,
 };
 use crate::{restart_policy::retry_delay, settings_library::SettingsLibrary};
@@ -50,6 +50,9 @@ pub(super) const COPY: &str = "last-good.toml";
 
 /// Between two looks at a file that another program is writing.
 const BUSY_PAUSE: Duration = Duration::from_millis(50);
+
+/// How long a change waits for an output that is busy with an earlier process.
+const OUTPUT_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a change waits for the one before it.
 const TURN_WAIT: Duration = Duration::from_secs(5);
@@ -69,6 +72,12 @@ pub(super) struct Prepared {
     without_effect: Vec<WithoutEffect>,
     /// Nobody else prepares anything until this is adopted or dropped.
     _turn: Turn,
+}
+
+/// A change held back until an output is free of its earlier process.
+pub(super) struct HeldChange {
+    dispatch: Dispatch,
+    until: Instant,
 }
 
 /// The settings as the threads of the service share them.
@@ -1038,6 +1047,34 @@ impl Server {
         }
     }
 
+    /// Keeps back a change that would be refused only because an earlier process
+    /// still leaves one of its outputs: the person has done nothing wrong, and in a
+    /// moment it fits. Everything else is returned.
+    pub(super) fn hold_change(&mut self, dispatch: Dispatch) -> Option<Dispatch> {
+        self.hold_until(dispatch, Instant::now() + OUTPUT_WAIT)
+    }
+
+    /// The change that was kept back, once it fits or has waited long enough.
+    pub(super) fn take_held_change(&mut self) -> Option<Dispatch> {
+        let held = self.held_change.take()?;
+        self.hold_until(held.dispatch, held.until)
+    }
+
+    fn hold_until(&mut self, dispatch: Dispatch, until: Instant) -> Option<Dispatch> {
+        let Incoming::Change { prepared, .. } = &dispatch.incoming else {
+            return Some(dispatch);
+        };
+        let before = self.settings.as_ref().and_then(|desk| desk.before());
+        let busy = self.plan(before.as_ref(), prepared).is_err_and(|error| {
+            super::control::error_code(&error, false) == ErrorCode::PendingTransaction
+        });
+        if !busy || Instant::now() >= until {
+            return Some(dispatch);
+        }
+        self.held_change = Some(HeldChange { dispatch, until });
+        None
+    }
+
     /// Makes the service want what the settings ask for, in one revision.
     ///
     /// A monitor is touched when its plan is another one than before, or when a
@@ -1337,6 +1374,8 @@ impl Server {
 
     /// The accepted changes reach the file before the service leaves.
     pub(super) fn finish_settings(&mut self, deadline: Instant) {
+        // Its connection closes: the client knows that nothing was changed.
+        self.held_change = None;
         if let Some(desk) = self.settings.take() {
             desk.end(deadline);
         }

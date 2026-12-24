@@ -2794,6 +2794,8 @@ struct Server {
     intent: Option<intent::IntentStore>,
     /// The person's settings file (`serve --settings`).
     settings: Option<std::sync::Arc<settings::Desk>>,
+    /// A change that waits for an output to be free of its earlier process.
+    held_change: Option<settings::HeldChange>,
     /// The start-up restore step is over: from now on every committed change
     /// is also recorded in `intent`.
     intent_restored: bool,
@@ -3912,6 +3914,7 @@ impl Server {
             service_epoch: None,
             intent: None,
             settings: None,
+            held_change: None,
             intent_restored: false,
             installation: install::Installation::unconfigured(),
             desktop,
