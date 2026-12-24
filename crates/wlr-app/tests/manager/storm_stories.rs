@@ -920,7 +920,7 @@ fn shorten(mut story: Story) -> (Story, String) {
 const KNOWN: &[(&str, &[u64])] = &[
     (
         "nobody tells how a change ended whose shared process never got ready",
-        &[11, 32, 72, 74, 128, 131, 155, 199, 202, 204, 233, 243],
+        &[32, 72, 74, 128, 131, 155, 199, 202, 204, 233, 243],
     ),
     (
         "a monitor stays dark: its launch or restart is lost when the plan of its process changes",
@@ -1092,11 +1092,7 @@ fn monitors_without_a_process_come_back_to_their_change() {
 
 /// While the monitors are away the plan takes A out of the process it shared
 /// with B. The next process of B takes nothing from A.
-///
-/// A known defect: it ends the process that A still counted on, and nobody
-/// launches another for A.
 #[test]
-#[should_panic(expected = "is dark and waits for what never comes")]
 fn a_monitor_that_left_its_neighbour_while_away_comes_back() {
     let both = ["A", "B"];
     let mut told = story(

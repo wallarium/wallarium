@@ -1626,21 +1626,15 @@ impl Server {
                         "scope":scope.identity(),"clean_receipt":generation.clean,"root_exit":generation.exit})
                 };
                 let removed = scope.remove();
-                let observation = (
-                    generation.output.clone(),
-                    receipt,
-                    generation.role != Role::Ordinary,
-                );
+                let observation = (generation.output.clone(), receipt);
                 self.complete_removal_scope(request, removed)?;
                 Some(observation)
             } else {
                 self.complete_removal_worker(request, None);
                 None
             };
-            if let Some((output, receipt, detached)) = scope_receipt {
-                if detached {
-                    self.recovery.remember(request, receipt.clone());
-                }
+            if let Some((output, receipt)) = scope_receipt {
+                self.recovery.remember(request, receipt.clone());
                 self.observe_group_scope(&output, request, receipt);
             }
             let exited = self.release_independent_worker(request);

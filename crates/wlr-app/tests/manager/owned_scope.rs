@@ -734,7 +734,7 @@ fn a_crash_at_the_restart_limit_requires_recovery_for_the_limit() {
             .message
             .as_deref()
             .unwrap()
-            .contains("failed again")
+            .contains("times in a row")
     );
     let failure = output.last_failure.as_ref().unwrap();
     assert_ne!(failure.code, ProblemCode::RestartExhausted);

@@ -811,6 +811,10 @@ impl Server {
             self.owners(name).preparing,
             Some(Owner::Independent { .. } | Owner::Member { .. })
         );
+        let Some(wanted) = self.desired.get(name) else {
+            return;
+        };
+        let project = wanted.project.display().to_string();
         let Some(attempts) = self.attempts_of(name) else {
             return;
         };
@@ -827,7 +831,7 @@ impl Server {
                 "failed"
             };
             format!(
-                "automatic restart stopped: the wallpaper process {what} {failures} times in a row ({window} within an hour); run `manager recover` to start it again"
+                "automatic restart stopped: the process of project {project} {what} {failures} times in a row ({window} within an hour); run `manager recover` to start it again"
             )
         };
         let (failures, window) = attempts.failures();

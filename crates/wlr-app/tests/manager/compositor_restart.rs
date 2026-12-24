@@ -293,7 +293,7 @@ fn compositor_that_keeps_crashing_ends_the_restarts() {
     assert_eq!(recovery.code, ProblemCode::RestartExhausted);
     let message = recovery.message.as_deref().unwrap();
     assert!(message.contains("compositor"), "{message}");
-    assert!(message.contains("5 failures in a row"), "{message}");
+    assert!(message.contains("5 times in a row"), "{message}");
 
     // `recover` begins anew.
     run_accepted(

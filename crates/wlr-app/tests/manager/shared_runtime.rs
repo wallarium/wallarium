@@ -3742,19 +3742,15 @@ fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
         process_restart(&status, "A").unwrap().state,
         RestartState::Blocked
     );
-    assert!(
-        output_of(&status, "A")
-            .recovery
-            .as_ref()
-            .and_then(|problem| problem.message.as_deref())
-            .unwrap()
-            .contains("manager recover")
-    );
-    assert!(
-        members_of(&status)
-            .iter()
-            .all(|member| member.stage == WireStage::RecoveryRequired)
-    );
+    // It could not be started: `start` is enough, nothing waits for `recover`.
+    for member in members_of(&status) {
+        assert!(member.recovery.is_none());
+        assert_eq!(member.stage, WireStage::Stopped);
+        assert_eq!(
+            member.last_failure.as_ref().unwrap().code,
+            wlr_control::protocol::ProblemCode::LaunchFailed
+        );
+    }
     assert!(!server.test_restart_due(RESTART_KEY, proved + Duration::from_secs(60)));
 }
 

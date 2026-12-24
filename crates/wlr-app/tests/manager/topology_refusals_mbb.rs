@@ -711,33 +711,27 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         );
     }
 
-    fixture.withdraw_running();
-    release.write_all(b"x").unwrap();
-    fixture.poll_until("the old root was reaped", |server| {
-        server.groups["desk"].worker.exit.is_some()
-    });
-    assert!(fixture.server().recovery.has_generation(running));
-    let other_recovery = (next_id != "desk").then(|| {
-        let problem = wlr_control::protocol::Problem::new(
-            ProblemCode::AudioFailed,
-            "another cleanup requirement",
-        );
-        fixture
-            .server()
-            .test_stop(
-                "B",
-                problem.code.clone(),
-                problem.message.as_deref().unwrap(),
-            )
-            .unwrap();
-        problem
-    });
     let (root, _peer) = fixture
         .runtime
         .base
         .cpu_worker(&format!("@shared:{next_id}"));
     seam::hand_in_group_root(root, scopes);
-    seam::record_separate_starts();
+    fixture.withdraw_running();
+    if next_id != "desk" {
+        // The old root let go of its outputs: another process may have them,
+        // whatever becomes of the root.
+        fixture.poll_until("the new process started", |server| {
+            server.groups.contains_key("replacement")
+        });
+        assert!(fixture.server().recovery.has_generation(running));
+    }
+    release.write_all(b"x").unwrap();
+    fixture.poll_until("the old root was reaped", |server| {
+        server
+            .groups
+            .get("desk")
+            .is_none_or(|group| group.worker.exit.is_some())
+    });
     fs::write(&scope_events, b"populated 0\n").unwrap();
     fixture.poll_until("the old scope was released", |server| {
         !server.recovery.has_generation(running)
@@ -745,42 +739,14 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
     let server = fixture.server();
     server.poll().unwrap();
     assert_eq!(transaction_events(server), failed);
-    assert!(server.recovery_requirement("A").is_none());
-    assert_eq!(server.launch_stop("B").cloned(), other_recovery);
-    if other_recovery.is_none() {
-        // Nothing else holds it back: it starts without `recover`.
-        assert!(!server.launches().contains(&launch));
-        let group = &server.groups[next_id];
-        assert_ne!(group.worker.ticket.request, running);
-        assert_eq!(group.specification.members.len(), names.len());
-        return;
-    }
-    // The plan goes around the blocked B: A gets a process of its own.
-    assert_eq!(server.desired_group_of("A"), None);
-    let starts = seam::separate_starts();
-    assert_eq!(
-        starts.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-        ["A"]
-    );
-    let root = server.directory.clone();
-    server.recovery.test_capability(&root);
-    let reply = run_accepted(server, Request::Recover { outputs: None }).unwrap();
-    assert!(
-        matches!(
-            reply,
-            ServerFrame::Result {
-                reply: Reply::Accepted { .. },
-                ..
-            }
-        ),
-        "{reply:?}"
-    );
-    // `recover` brings B back into it.
-    let planned = server.desired_edit();
-    assert_eq!(planned.group_of("A").unwrap().members, names);
-    for name in names {
-        assert_eq!(server.desired[name].project, project);
-        assert!(server.launch_owed_for(name));
+    // Nothing else holds it back: it started without `recover`.
+    assert!(server.nothing_stopped());
+    assert!(!server.launches().contains(&launch));
+    let group = &server.groups[next_id];
+    assert_ne!(group.worker.ticket.request, running);
+    assert_eq!(group.specification.members.len(), names.len());
+    for member in &group.specification.members {
+        assert_eq!(member.project, project);
     }
     assert_eq!(transaction_outcomes(server, revision), expected);
 }

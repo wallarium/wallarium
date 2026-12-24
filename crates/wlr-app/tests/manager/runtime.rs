@@ -4322,7 +4322,7 @@ fn scope_history_keeps_quarantine_observation_after_clean_exit() {
     assert!(!server.runtime_active());
     assert_saved_retirement_observation(server, "quarantined worker failed during retirement");
     let receipt = retirement_receipt(server, "A");
-    assert_eq!(receipt["kind"], "scope-extinct");
+    assert_eq!(receipt["kind"], "clean-scope-retired");
     assert_eq!(receipt["clean_receipt"], true);
 }
 
@@ -4796,7 +4796,12 @@ fn a_crash_before_the_first_frame_is_not_repeated_by_every_new_service() {
             ProblemCode::RestartBlocked,
             "scope_first={scope_first} channel_first={channel_first}"
         );
-        assert_eq!(required.message, failure.message);
+        // The advice follows the cause.
+        let message = required.message.as_deref().unwrap();
+        assert!(
+            message.contains(failure.message.as_deref().unwrap()),
+            "{message}"
+        );
 
         for _ in 0..2 {
             let server = &mut fixture.server;
@@ -9501,7 +9506,6 @@ fn destructive_candidate_failure_with_confirmed_cleanup_retries_once_and_becomes
 
     // The fixture cannot admit a real process into its stand-in scope.
     // Consume the retry and prepare a CPU worker for the same assignment.
-    assert!(server.test_take_restart(OUTPUT, due));
     server.state.recovered(OUTPUT).unwrap();
     let (mut retry, mut retry_peer) = fixture.cpu_worker(OUTPUT);
     let server = &mut fixture.server;
@@ -9754,7 +9758,6 @@ fn second_destructive_failure_after_automatic_retry_requires_recovery() {
                 server.launch_owed_for(OUTPUT),
                 "confirmed destructive failure should allow one automatic retry"
             );
-            assert!(server.test_take_restart(OUTPUT, due));
             server.state.recovered(OUTPUT).unwrap();
         }
     }

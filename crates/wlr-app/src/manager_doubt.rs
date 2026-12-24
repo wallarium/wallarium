@@ -177,7 +177,11 @@ impl Server {
     /// `name` shows nothing and the manager starts its wallpaper again by
     /// itself. A doubt about the process that ended is the user's to answer.
     pub(super) fn waits_for_restart(&self, name: &str) -> bool {
-        self.restart_pending(name)
+        let restarts = self
+            .attempts
+            .get(name)
+            .is_some_and(|attempts| attempts.failures().0 > 0 || attempts.retry_armed());
+        (self.restart_pending(name) || (restarts && self.launch_owed_for(name)))
             && self.owners(name).showing.is_none()
             && self.standing_doubt(name).is_none()
     }
