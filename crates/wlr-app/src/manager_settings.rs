@@ -366,6 +366,8 @@ impl State {
         let change = self.pending.remove(index);
         let mut concerned = change.chosen;
         concerned.extend(change.waits.into_keys());
+        let later = self.pending[index..].iter();
+        let later: BTreeSet<_> = later.flat_map(|one| one.chosen.iter().cloned()).collect();
         for (at, other) in self.pending.iter_mut().enumerate() {
             if at >= index {
                 // From here on the wallpaper is that of a later choice, which ends by
@@ -374,7 +376,12 @@ impl State {
             }
             for (output, wait) in &mut other.waits {
                 if concerned.contains(output) {
-                    *wait = Wait::Again;
+                    // Where a later choice stands nothing else is asked for.
+                    *wait = if later.contains(output) {
+                        Wait::TakenOver
+                    } else {
+                        Wait::Again
+                    };
                 }
             }
         }
@@ -1754,8 +1761,8 @@ impl Server {
             Err(error) if !error.is::<ReplyWriteFailed>() => return Err(error),
             result => result,
         };
-        for output in prepared.again.difference(&prepared.chosen) {
-            self.rejection_stays(output);
+        for output in &prepared.chosen {
+            self.answer_rejection(output);
         }
         if service_changes {
             // The parked processes stay as far as the new settings keep them

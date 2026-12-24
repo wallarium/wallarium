@@ -1037,3 +1037,24 @@ fn the_person_writes_a_wallpaper_over_two_choices() {
         assert_eq!(story.in_file("B").0, first, "{passes} passes");
     }
 }
+
+/// A rate waits, then come a bad wallpaper for both monitors and a good one for its own.
+/// The other monitor undoes the bad one, and nothing waits for ever.
+#[test]
+fn a_rate_before_an_undone_choice_is_written() {
+    for passes in [0, 3, 10] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        let (good, broken) = (place(&story.world.good[1]), place(&story.world.broken));
+        story.world.start_up.set(40);
+        story.change(rate(&["A"], 44));
+        story.run(passes);
+        story.change(choice(&["A", "B"], &broken));
+        story.run(passes);
+        story.change(choice(&["A"], &good));
+        story.run(1200);
+        assert_eq!(story.state(), ConfigState::Saved {}, "{passes} passes");
+        assert_eq!(story.in_file("A"), (good.clone(), 44), "{passes} passes");
+        assert_eq!(story.in_file("B").0, good, "{passes} passes");
+        assert!(story.shows("A", &good) && story.shows("B", &good));
+    }
+}

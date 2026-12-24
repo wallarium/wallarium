@@ -29,7 +29,6 @@
 //! moves a debt to the output's next process without an intermediate
 //! `failed`. A Shared process ([`Subject::Group`]) is only the
 //! internal key of the runtime: each member settles its own output's debt.
-use super::attempt::AttemptNumber;
 use super::doubt::Holder;
 use super::*;
 use crate::manager_runtime::group_edit::Desired;
@@ -135,9 +134,10 @@ pub(crate) struct Rejected {
     message: String,
     revision: u64,
     at: Instant,
-    /// The try that the output went back to. A frame of it, for a neighbour or
-    /// after a crash, is not the next successful assignment.
-    back_to: Option<AttemptNumber>,
+    /// The person has chosen again since. Only a frame of that is the next successful
+    /// assignment: what the output went back to can show anew for a neighbour, after a
+    /// crash, or because of `start`.
+    answered: bool,
 }
 
 /// Armed fallbacks, recorded rejections and owed terminal events, per output.
@@ -837,11 +837,10 @@ impl Server {
             return;
         };
         let fallback = self.rejections.fallbacks.remove(&name);
+        self.rejections
+            .rejected
+            .retain(|output, rejected| *output != name || !rejected.answered);
         if applied == protocol::Applied::FirstFrame {
-            let number = self.attempts.get(&name).map(|attempts| attempts.number());
-            self.rejections
-                .rejected
-                .retain(|output, rejected| *output != name || rejected.back_to == number);
             if fallback.is_some() {
                 // Cleanup delayed settlement past the frame's Store write.
                 // The next write can prune sound kept only for this fallback.
@@ -884,18 +883,16 @@ impl Server {
             message: bounded_message(message),
             revision,
             at: Instant::now(),
-            back_to: self.attempts.get(output).map(|attempts| attempts.number()),
+            answered: false,
         };
         self.rejections.rejected.insert(output.to_owned(), rejected);
         self.state.outputs.entry(output.to_owned()).or_default();
     }
 
-    /// The service tries again what `output` showed before a rejected choice: that is
-    /// not the next choice.
-    pub(super) fn rejection_stays(&mut self, output: &str) {
-        let number = self.attempts.get(output).map(|attempts| attempts.number());
+    /// The person has chosen a wallpaper for `output`: its frame ends the rejection.
+    pub(super) fn answer_rejection(&mut self, output: &str) {
         if let Some(rejected) = self.rejections.rejected.get_mut(output) {
-            rejected.back_to = number;
+            rejected.answered = true;
         }
     }
 
@@ -1496,7 +1493,6 @@ impl Server {
             eprintln!("manager: topology of the rollback of {outputs:?}: {error:#}");
         }
         for (name, fallback) in restore {
-            let back_to = self.attempts.get(&name).map(|attempts| attempts.number());
             self.rejections.rejected.insert(
                 name,
                 Rejected {
@@ -1506,7 +1502,7 @@ impl Server {
                     message: message.clone(),
                     revision: self.revision,
                     at: Instant::now(),
-                    back_to,
+                    answered: false,
                 },
             );
         }
