@@ -80,6 +80,24 @@ fn woken_since(before: &BTreeMap<u32, (String, u64)>) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Waits for what the pause edge started, such as one write of the image cache:
+/// a slow disk or a busy machine only makes it longer. What never ends fails.
+fn settle() {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let before = thread_switches();
+        std::thread::sleep(Duration::from_millis(300));
+        let woken = woken_since(&before);
+        if woken.is_empty() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "threads never settled after parking: {woken:?}"
+        );
+    }
+}
+
 /// A managed worker control of request 7 that a show may bring back.
 pub(super) fn control() -> (WorkerControl, Receiver<Value>) {
     let (control, events) = WorkerControl::for_test(Ticket {
@@ -280,8 +298,7 @@ fn park_and_show(
             );
             let gpu_bytes = parked["report"]["gpu_bytes"].as_u64();
             assert_eq!(gpu_bytes.map(|bytes| bytes > 0), Some(scene), "{parked}");
-            // Settled: what the pause edge started has finished.
-            std::thread::sleep(Duration::from_millis(300));
+            settle();
             let (before, stats) = (thread_switches(), display.stats());
             std::thread::sleep(Duration::from_millis(1000));
             let woken = woken_since(&before);
