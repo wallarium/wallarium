@@ -45,18 +45,22 @@ fn an_infinite_axis_measures_the_distance_from_the_axis() {
 }
 
 #[test]
-fn an_attraction_acts_within_its_radius_and_not_at_its_very_centre() {
+fn an_attraction_fades_to_its_radius_and_does_not_act_at_its_very_centre() {
     let pull = Attraction {
         center: [3., 4., 0.],
         radius: 10.,
         scale: 5.,
     };
     let push = |position| pull.push(position);
-    near(push([0.; 3]), [3., 4., 0.], 1e-5);
+    // Halfway to the edge half of the strength is left, along (3, 4) / 5.
+    near(push([0.; 3]), [1.5, 2., 0.], 1e-5);
+    // Close by, and close to the edge.
+    near(push([4., 4., 0.]), [-4.5, 0., 0.], 1e-5);
+    near(push([12., 4., 0.]), [-0.5, 0., 0.], 1e-5);
     assert_eq!(push([3., 4., 0.]), [0.; 3]);
     assert_eq!(push([13., 4., 0.]), [0.; 3]);
     let away = Attraction { scale: -5., ..pull };
-    near(away.push([0.; 3]), [-3., -4., 0.], 1e-5);
+    near(away.push([0.; 3]), [-1.5, -2., 0.], 1e-5);
 }
 
 /// The curl in f64 from the values of noise-rs at the ends of short steps.
@@ -178,11 +182,11 @@ fn resting() -> ParticleSystem {
     system
 }
 
-/// A push of one unit per step along X.
+/// A push of one unit per step along X, even all around.
 fn pull() -> Attraction {
     Attraction {
         center: [100., 0., 0.],
-        radius: 1000.,
+        radius: 1e9,
         scale: 120.,
     }
 }
@@ -231,7 +235,8 @@ fn a_force_acts_where_the_swing_takes_the_particle() {
         before: vec![Attraction {
             center: [25., 0., 0.],
             radius: 5.,
-            scale: 120.,
+            // One unit from the centre a fifth of it is gone.
+            scale: 150.,
         }],
         ..Forces::default()
     };

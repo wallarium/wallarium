@@ -6,8 +6,8 @@ use super::*;
 const SCENE: [u32; 2] = [1000, 2000];
 /// The blade stands upright at this column, all along the scene.
 const BLADE: f32 = 500.;
-/// Half of the authored threshold.
-const RADIUS: f32 = 64.;
+/// The authored threshold.
+const RADIUS: f32 = 128.;
 
 struct Fixture(std::path::PathBuf);
 impl Fixture {

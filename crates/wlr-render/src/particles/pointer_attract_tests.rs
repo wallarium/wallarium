@@ -48,7 +48,8 @@ fn distance(instance: &Instance, center: [f64; 3]) -> f64 {
 
 #[test]
 fn particle_pointer_attract_pulls_toward_the_local_point() {
-    let mut system = system(120., 64.);
+    // So wide that the force is the same all the way.
+    let mut system = system(120., 1_000_000.);
     system.control_points.attractions[0].origin = [1., -2., 1.];
     let time = Duration::from_millis(1_250);
     let mut without_pointer = Simulation::new(&system, SEED).unwrap();
@@ -65,7 +66,7 @@ fn particle_pointer_attract_pulls_toward_the_local_point() {
     let approach = distance(&baseline[0], expected_center) - distance(&moved[0], expected_center);
     // 30 fixed steps, with position integrated before the kick. At speed 2,
     // 120 units/s² gives 2 * 120 * (0 + ... + 29) / (120 * 120) = 7.25 units.
-    assert!((approach - 7.25).abs() < 1e-5, "approach was {approach}");
+    assert!((approach - 7.25).abs() < 1e-3, "approach was {approach}");
 }
 
 #[test]
@@ -145,8 +146,8 @@ fn particle_pointer_attract_repels_with_negative_scale() {
 }
 
 #[test]
-fn particle_pointer_attract_has_no_force_outside_half_threshold() {
-    let mut simulation = Simulation::new(&system(120., 24.), SEED).unwrap();
+fn particle_pointer_attract_has_no_force_outside_the_threshold() {
+    let mut simulation = Simulation::new(&system(120., 12.), SEED).unwrap();
     let time = Duration::from_millis(1_250);
     let baseline = simulation.snapshot(time).unwrap();
     simulation.set_pointer_position(Some([POINTER[0], 0.125]), SCENE_SIZE);
