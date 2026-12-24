@@ -238,14 +238,23 @@ impl CloseWatch {
         Ok(Self(watch))
     }
 
-    /// Waits for the next close or a wake-up; whether it was the close.
-    pub fn wait(&self, waker: &Waker) -> bool {
+    /// Waits for the next close ([`Waited::Changed`]), a wake-up, or `limit`.
+    ///
+    /// The kernel reports a close a moment before the file stops counting as
+    /// open for writing. Whoever asks for the latter has to ask again after a
+    /// while even without another report.
+    pub fn wait(&self, limit: Duration, waker: &Waker) -> Waited {
+        let deadline = Instant::now() + limit;
         loop {
-            if waker.poll([PollFd::new(&self.0, PollFlags::IN)], None) {
-                return false;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if waker.poll([PollFd::new(&self.0, PollFlags::IN)], Some(left)) {
+                return Waited::Woken;
             }
             if self.0.drain().changed {
-                return true;
+                return Waited::Changed;
+            }
+            if left.is_zero() {
+                return Waited::Elapsed;
             }
         }
     }

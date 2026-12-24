@@ -23,13 +23,14 @@ use std::{
         unix::{ffi::OsStrExt, fs::DirBuilderExt},
     },
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use rustix::{
     fs::{AtFlags, FlockOperation, Mode, OFlags, Stat},
     io::Errno,
 };
-use wlr_control::path_watch::{CloseWatch, Waker};
+use wlr_control::path_watch::{CloseWatch, Waited, Waker};
 
 use crate::{Change, Problem, edit, read};
 
@@ -134,6 +135,9 @@ impl SettingsFile {
     /// See [`ReadError`].
     pub fn read(&self, waker: &Waker) -> Result<Vec<u8>, ReadError> {
         let place = Place::find(&self.path)?;
+        // Not in the middle of an update: for two system calls our text can be
+        // in place without the person's last save.
+        place.lock(FlockOperation::LockShared);
         let file = place.open()?.ok_or(ReadError::Missing)?;
         finished_text(&file, waker)
     }
@@ -207,7 +211,7 @@ impl Place {
     ) -> Result<Option<String>, UpdateError> {
         // The service and the window take turns. A file system without locks
         // leaves them to the swap below, which loses nothing either.
-        let _turn = self.lock();
+        self.lock(FlockOperation::LockExclusive);
         self.recover()?;
 
         at(Step::Read);
@@ -302,15 +306,11 @@ impl Place {
         }
     }
 
-    fn lock(&self) -> Option<OwnedFd> {
-        let lock = self.directory.try_clone().ok()?;
-        loop {
-            match rustix::fs::flock(&lock, FlockOperation::LockExclusive) {
-                Ok(()) => return Some(lock),
-                Err(Errno::INTR) => {}
-                Err(_) => return None,
-            }
-        }
+    /// Takes the turn of this program until `self` is dropped. The directory
+    /// carries the lock, so that no file of ours stays beside the person's.
+    fn lock(&self, kind: FlockOperation) {
+        // Any other refusal: a file system without locks.
+        while rustix::fs::flock(&self.directory, kind) == Err(Errno::INTR) {}
     }
 
     /// The file for reading; `None` when there is none.
@@ -602,8 +602,15 @@ fn open_regular(directory: &OwnedFd, name: &OsStr) -> Result<Option<File>, ReadE
     }
 }
 
+/// How soon to ask for the lease again without a report of a close: the report
+/// comes a moment before the file is free, so it can pass between two looks.
+/// Doubles up to [`LAST_PAUSE`]; only while an editor has the file open.
+const FIRST_PAUSE: Duration = Duration::from_millis(1);
+const LAST_PAUSE: Duration = Duration::from_secs(1);
+
 /// The whole text, once nobody writes into the file.
 fn finished_text(file: &File, waker: &Waker) -> Result<Vec<u8>, ReadError> {
+    let mut pause = FIRST_PAUSE;
     loop {
         // Before the lease is asked for: a close in between is not missed.
         let closed = CloseWatch::new(file);
@@ -611,9 +618,10 @@ fn finished_text(file: &File, waker: &Waker) -> Result<Vec<u8>, ReadError> {
             // Nobody writes, and nobody can begin to while the lease is held.
             (Lease::Taken(_lease), _) => return text(file),
             (Lease::Writing, Ok(closed)) => {
-                if !closed.wait(waker) {
+                if closed.wait(pause, waker) == Waited::Woken {
                     return Err(ReadError::Interrupted);
                 }
+                pause = (pause * 2).min(LAST_PAUSE);
             }
             // No leases here, or nothing to wait with: a text that did not
             // change while it was read is the best to be had.

@@ -9,7 +9,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
 };
 
 use super::*;
@@ -485,17 +484,19 @@ fn what_is_not_ours_to_change_is_read_only() {
 #[test]
 fn nothing_of_the_person_is_lost_in_a_race() {
     for seed in 1..=8 {
-        let home = Arc::new(Home::with(&format!("{TEXT}# человек 0\n# конец\n")));
+        let first = format!("{TEXT}# человек 0\n# конец\n");
+        let home = Arc::new(Home::with(&first));
         let stop = Arc::new(AtomicBool::new(false));
         let program = |change: fn(u32) -> Change| {
             let (home, stop) = (Arc::clone(&home), Arc::clone(&stop));
+            let mut last = first.clone();
             thread::spawn(move || {
                 let waker = Waker::new().unwrap();
                 let mut round = 0;
                 while !stop.load(Ordering::Relaxed) {
                     round = round % 200 + 1;
-                    let text = home.file.update("", &[change(round)], &waker).unwrap();
-                    assert!(text.ends_with("# конец\n"), "{text}");
+                    last = home.file.update(&last, &[change(round)], &waker).unwrap();
+                    assert!(last.ends_with("# конец\n"), "{last}");
                 }
                 round
             })
@@ -526,7 +527,7 @@ fn nothing_of_the_person_is_lost_in_a_race() {
             })
         };
         let mut dice = Dice(seed * 0x9e37_79b9);
-        let mut buffer = home.text();
+        let mut buffer = first.clone();
         for round in 1..=150 {
             // An editor works on its own copy or loads the file anew.
             if dice.below(2) == 0
@@ -561,6 +562,31 @@ fn nothing_of_the_person_is_lost_in_a_race() {
         assert!(text.contains("fps = 240"), "seed {seed}\n{text}");
         assert_eq!(home.left_over(), [""; 0], "seed {seed}");
     }
+}
+
+/// A close is reported a moment before the file is free for a lease. A reader
+/// that falls between the two must not wait for a second close.
+#[test]
+fn a_reader_does_not_miss_the_moment_of_the_close() {
+    let home = Home::with(TEXT);
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                drop(
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(home.path())
+                        .unwrap(),
+                );
+                thread::yield_now();
+            }
+        });
+        for _ in 0..1_000 {
+            assert_eq!(home.file.read(&home.waker).unwrap(), TEXT.as_bytes());
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
 }
 
 /// `O_NONBLOCK` in an editor that would meet our lease is refused, not waited.
