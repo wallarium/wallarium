@@ -18,7 +18,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result};
@@ -32,15 +32,15 @@ use wlr_control::{
     path_watch::{PathWatch, Waited, Waker},
     protocol::{
         AbsentCode, AbsentWallpaper, ConfigProblem, ConfigState, ConfigStatus, DesktopMode,
-        ErrorBody, ErrorCode, Problem, ProblemCode, RejectedCode, SettingsChange, Status,
-        TransactionPhase, WithoutEffect,
+        EarlierText, EarlierTextCause, ErrorBody, ErrorCode, Problem, ProblemCode, RejectedCode,
+        SettingsChange, Status, TransactionPhase, WithoutEffect,
     },
 };
 use wlr_host_env::steam::{self, SteamLibraries};
 
 use super::{
     ApplyOrigin, Assignment, ManagerCommand, Server,
-    control::{ControlConn, Dispatch, Incoming, ReplyWriteFailed},
+    control::{ControlConn, ReplyWriteFailed},
     journal,
 };
 use crate::{restart_policy::retry_delay, settings_library::SettingsLibrary};
@@ -54,9 +54,6 @@ const BUSY_PAUSE: Duration = Duration::from_millis(50);
 /// How long the start waits for the first reading. A disk that is away does not
 /// keep the service from answering.
 const FIRST_READING: Duration = Duration::from_secs(5);
-
-/// How long a change waits for an output that is busy with an earlier process.
-const OUTPUT_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a change waits for the one before it.
 const TURN_WAIT: Duration = Duration::from_secs(5);
@@ -80,12 +77,6 @@ pub(super) struct Prepared {
     _turn: Turn,
 }
 
-/// A change held back until an output is free of its earlier process.
-pub(super) struct HeldChange {
-    dispatch: Dispatch,
-    until: Instant,
-}
-
 /// The settings as the threads of the service share them.
 pub(super) struct Desk {
     file: SettingsFile,
@@ -105,6 +96,8 @@ struct State {
     ///
     /// `None`: there was none yet, and what the service showed before stays.
     settled: Option<String>,
+    /// When `settled` was saved.
+    settled_at: Option<SystemTime>,
     /// Accepted changes that are not in the file yet, oldest first. They act on
     /// top of `settled`.
     pending: Vec<Pending>,
@@ -115,8 +108,8 @@ struct State {
     resolved: Option<Resolved>,
     taken: bool,
     problems: Vec<ConfigProblem>,
-    /// Why the file gives no text.
-    unreadable: Option<String>,
+    /// Why the file gives no text, with more about it.
+    unusable: Option<(EarlierTextCause, Option<String>)>,
     /// Why the shown changes are not in the file. They keep acting, and the next
     /// write takes them along.
     unwritten: Option<String>,
@@ -207,7 +200,7 @@ impl State {
 
     /// The file says `text` now. What the person has changed there since counts
     /// more than a change of the same that is not in the file yet.
-    fn settle(&mut self, text: String) {
+    fn settle(&mut self, text: String, at: Option<SystemTime>) {
         if let Some(before) = &self.settled {
             let monitors: Vec<_> = self.monitors.iter().map(|(one, _)| one.clone()).collect();
             let known = self.pending.len();
@@ -216,6 +209,7 @@ impl State {
             self.stale |= self.pending.len() != known;
         }
         self.settled = Some(text);
+        self.settled_at = at;
     }
 }
 
@@ -252,6 +246,10 @@ fn with_shown<'a>(
         ))
     });
     edited(text, &changes.collect::<Vec<_>>())
+}
+
+fn saved_at(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
 }
 
 /// The errors of `text`; with one it does not act.
@@ -309,33 +307,35 @@ impl Desk {
         let mut state = self.state();
         let start = state.settled.is_none();
         let text = match text {
-            // Moved aside by an editor: what was known holds.
-            Err(ReadError::Missing) if !start => return,
             Err(ReadError::Busy(_) | ReadError::Interrupted) => return,
-            // A cut save or a full disk, no wish for the defaults.
-            Ok(text) if text.is_empty() => {
-                state.unreadable = Some("the file is empty".to_owned());
-                None
+            // Without a copy nothing was ever written: everything is as by default.
+            Err(ReadError::Missing) if start && self.copied().is_none() => {
+                state.unusable = None;
+                Some(Vec::new())
             }
-            Ok(text) => {
-                state.unreadable = None;
+            Ok(text) if !text.is_empty() => {
                 state.problems = mistakes(&text);
-                state.problems.is_empty().then_some(text)
+                let valid = state.problems.is_empty();
+                state.unusable = (!valid).then_some((EarlierTextCause::Mistakes, None));
+                valid.then_some(text)
             }
-            // Nothing is written yet: everything is as by default.
-            Err(ReadError::Missing) => {
-                state.unreadable = None;
-                self.copied().is_none().then(Vec::new)
-            }
-            Err(error) => {
-                state.unreadable = Some(error.to_string());
+            unusable => {
+                state.problems.clear();
+                state.unusable = Some(match unusable {
+                    // A cut save or a full disk, no wish for the defaults.
+                    Ok(_) => (EarlierTextCause::Empty, None),
+                    Err(ReadError::Missing) => (EarlierTextCause::Missing, None),
+                    Err(error) => (EarlierTextCause::Unreadable, Some(error.to_string())),
+                });
                 None
             }
         };
-        // Only at the start: later the text of before acts.
-        let text = text.or_else(|| start.then(|| self.copied())?);
+        let settled = |text| String::from_utf8(text).expect("a valid text is Unicode");
         if let Some(text) = text {
-            state.settle(String::from_utf8(text).expect("a valid text is Unicode"));
+            state.settle(settled(text), saved_at(self.file.path()));
+        } else if start && let Some(text) = self.copied() {
+            // Only at the start: later the text of before acts.
+            state.settle(settled(text), self.copy.as_deref().and_then(saved_at));
         }
     }
 
@@ -544,7 +544,12 @@ impl Desk {
                 return Err(ErrorBody::new(ErrorCode::ConfigInvalid, message));
             }
             let Some(text) = state.text() else {
-                let reason = state.unreadable.as_deref().unwrap_or("not read yet");
+                let reason = match &state.unusable {
+                    Some((EarlierTextCause::Empty, _)) => "it is empty",
+                    Some((EarlierTextCause::Missing, _)) => "it is gone",
+                    Some((_, Some(reason))) => reason,
+                    _ => "not read yet",
+                };
                 let message = format!("{}: {reason}", self.file.path().display());
                 return Err(ErrorBody::new(ErrorCode::ConfigInvalid, message));
             };
@@ -773,7 +778,7 @@ impl Desk {
         let state = self.state();
         ConfigStatus {
             path: self.file.path().to_owned(),
-            state: match state.unwritten.as_ref().or(state.unreadable.as_ref()) {
+            state: match &state.unwritten {
                 Some(reason) => ConfigState::Failed {
                     reason: reason.clone(),
                 },
@@ -781,6 +786,14 @@ impl Desk {
                 None => ConfigState::Waiting {},
             },
             problems: state.problems.clone(),
+            earlier_text: state.unusable.clone().map(|(because, reason)| EarlierText {
+                because,
+                saved_at: state
+                    .settled_at
+                    .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|at| at.as_secs()),
+                reason,
+            }),
         }
     }
 
@@ -929,7 +942,7 @@ impl Desk {
                     state
                         .pending
                         .retain(|change| !writing.contains(&change.number));
-                    state.settle(text);
+                    state.settle(text, saved_at(self.file.path()));
                     state.retries = 0;
                 }
                 // Woken by the next change, or an editor is at work: the file is
@@ -1099,34 +1112,6 @@ impl Server {
         }
     }
 
-    /// Keeps back a change that would be refused only because an earlier process
-    /// still leaves one of its outputs: the person has done nothing wrong, and in a
-    /// moment it fits. Everything else is returned.
-    pub(super) fn hold_change(&mut self, dispatch: Dispatch) -> Option<Dispatch> {
-        self.hold_until(dispatch, Instant::now() + OUTPUT_WAIT)
-    }
-
-    /// The change that was kept back, once it fits or has waited long enough.
-    pub(super) fn take_held_change(&mut self) -> Option<Dispatch> {
-        let held = self.held_change.take()?;
-        self.hold_until(held.dispatch, held.until)
-    }
-
-    fn hold_until(&mut self, dispatch: Dispatch, until: Instant) -> Option<Dispatch> {
-        let Incoming::Change { prepared, .. } = &dispatch.incoming else {
-            return Some(dispatch);
-        };
-        let before = self.settings.as_ref().and_then(|desk| desk.before());
-        let busy = self.plan(before.as_ref(), prepared).is_err_and(|error| {
-            super::control::error_code(&error, false) == ErrorCode::PendingTransaction
-        });
-        if !busy || Instant::now() >= until {
-            return Some(dispatch);
-        }
-        self.held_change = Some(HeldChange { dispatch, until });
-        None
-    }
-
     /// Makes the service want what the settings ask for, in one revision.
     ///
     /// A monitor is touched when its plan is another one than before, or when a
@@ -1213,6 +1198,8 @@ impl Server {
             self.commit_live(changes)?;
             conn.finish(self)
         } else {
+            let by_file = plan.started.difference(&prepared.named);
+            self.named_by_file = by_file.cloned().collect();
             let command = ManagerCommand::Apply {
                 config: document,
                 outputs: Some(touched.clone()),
@@ -1342,25 +1329,24 @@ impl Server {
                         Some(_) => !self.enabled.contains(output),
                         None => self.seen_outputs.stopped.contains(output),
                     };
-                    self.check_assignment(super::Activation::Apply, &next, true)
-                        .map(|()| {
-                            plan.shown.insert(output.clone());
-                            // Only a choice of a wallpaper starts what the user
-                            // has stopped.
-                            if chosen || !stopped {
-                                plan.started.insert(output.clone());
-                                if chosen || !same_wallpaper {
-                                    plan.chosen.insert(output.clone());
-                                }
+                    self.check_content(&next).map(|_| {
+                        plan.shown.insert(output.clone());
+                        // Only a choice of a wallpaper starts what the user
+                        // has stopped.
+                        if chosen || !stopped {
+                            plan.started.insert(output.clone());
+                            if chosen || !same_wallpaper {
+                                plan.chosen.insert(output.clone());
                             }
-                        })
+                        }
+                    })
                 }
             };
             match step {
                 Ok(()) => {}
                 Err(error) if prepared.named.contains(output) => return Err(error),
                 Err(error) => match super::control::error_code(&error, false) {
-                    ErrorCode::PendingTransaction | ErrorCode::RecoveryRequired => {
+                    ErrorCode::RecoveryRequired => {
                         plan.postponed.insert(output.clone());
                     }
                     _ => {
@@ -1377,9 +1363,17 @@ impl Server {
     /// to.
     fn fall_back_to_last_shown(&self, desk: &Desk) {
         for (output, shown) in self.seen_outputs.last_shown() {
-            let empty = !self.desired.contains_key(output) && !self.rejections.owes(output);
-            if empty && !self.seen_outputs.stopped.contains(output) {
-                let state = self.state.outputs.get(output);
+            let state = self.state.outputs.get(output);
+            // It was tried and never came up, or could not even be tried.
+            let failed = self.launch_stop(output).is_some()
+                && !self.owners(output).has_process()
+                && state.is_some_and(|state| state.confirmed.is_none());
+            let empty = failed || !self.desired.contains_key(output);
+            let stopped = match self.desired.get(output) {
+                Some(_) => !self.enabled.contains(output),
+                None => self.seen_outputs.stopped.contains(output),
+            };
+            if empty && !stopped && !self.rejections.owes(output) {
                 let why = state.and_then(|state| state.last_failure.clone());
                 desk.fall_back(output, shown, why);
             }
@@ -1432,8 +1426,6 @@ impl Server {
 
     /// The accepted changes reach the file before the service leaves.
     pub(super) fn finish_settings(&mut self, deadline: Instant) {
-        // Its connection closes: the client knows that nothing was changed.
-        self.held_change = None;
         if let Some(desk) = self.settings.take() {
             desk.end(deadline);
         }

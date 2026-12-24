@@ -85,7 +85,10 @@ fn only_a_text_without_mistakes_replaces_the_acting_one() {
         fixture.desk.take_text(text);
         assert_eq!(fixture.text(), GOOD);
     }
-    let problems = fixture.desk.status().problems;
+    let status = fixture.desk.status();
+    let because = status.earlier_text.map(|earlier| earlier.because);
+    assert_eq!(because, Some(EarlierTextCause::Mistakes));
+    let problems = status.problems;
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(problems[0].line, 2);
 }
@@ -119,15 +122,35 @@ fn the_copy_acts_when_the_file_gives_no_text_at_the_start() {
     let desk = start();
     desk.read_file();
     desk.copy(GOOD);
-    for (text, problems) in [("", 0), ("[monitor.DP-1]\nfps = 0\n", 1)] {
-        std::fs::write(&path, text).unwrap();
+    assert_eq!(desk.status().earlier_text, None);
+    // Long ago, so that it is not the time of this test.
+    let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let kept = std::fs::File::options().write(true).open(&copy).unwrap();
+    kept.set_modified(at).unwrap();
+    let saved = Some(1_700_000_000);
+    let check = |because| {
         let desk = start();
         desk.read_file();
-        assert_eq!(desk.state().text().as_deref(), Some(GOOD), "{text:?}");
+        assert_eq!(desk.state().text().as_deref(), Some(GOOD), "{because:?}");
         let status = desk.status();
-        assert_eq!(status.problems.len(), problems);
-        assert!(problems > 0 || matches!(status.state, ConfigState::Failed { .. }));
-    }
+        let earlier = status.earlier_text.expect("the status says so");
+        assert_eq!((earlier.because, earlier.saved_at), (because, saved));
+        assert_eq!(earlier.reason, None);
+        let mistakes = because == EarlierTextCause::Mistakes;
+        assert_eq!(status.problems.len(), usize::from(mistakes));
+        desk
+    };
+    std::fs::write(&path, "").unwrap();
+    check(EarlierTextCause::Empty);
+    std::fs::write(&path, "[monitor.DP-1]\nfps = 0\n").unwrap();
+    check(EarlierTextCause::Mistakes);
+    std::fs::remove_file(&path).unwrap();
+    let desk = check(EarlierTextCause::Missing);
+
+    // The file is good again: its own text acts.
+    std::fs::write(&path, GOOD).unwrap();
+    desk.read_file();
+    assert_eq!(desk.status().earlier_text, None);
 }
 
 /// The person changes the same after the choice of a client: the later one counts,

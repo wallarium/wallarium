@@ -1,12 +1,14 @@
-"""Pure parts of the probe unit: desired document, unit arguments, install record and the
+"""Pure parts of the probe unit: requested changes, unit arguments, install record and the
 readers of a wire status. No systemd, no binaries."""
 import json
 from pathlib import Path
 import sys
+import tomllib
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import headless_kwin  # noqa: E402
+import manager_execstop_probe as execstop  # noqa: E402
 import manager_shared_restart_probe as shared_restart  # noqa: E402
 import manager_unit  # noqa: E402
 import swap_latency_probe as swap_latency  # noqa: E402
@@ -26,15 +28,34 @@ def properties(args):
 
 
 class ProbeUnit(unittest.TestCase):
-    def test_the_probes_apply_the_documents_the_manager_is_tested_with(self):
-        """`the_probes_and_the_protocol_agree` (wlr-control) decodes the same file: a probe that
-        sends something else, or a new version of the format, fails here until both agree."""
+    def test_the_probes_ask_for_the_changes_the_manager_is_tested_with(self):
+        """`the_probes_and_the_protocol_agree` (wlr-control) and `the_probes_ask_for_what_the_file_takes`
+        (wlr-config) read the same file: a probe that sends something else fails here until all agree."""
         project = "/wallpapers/clock"
-        self.assertEqual(json.loads((FIXTURES / "probe-desired.json").read_text()), [
-            manager_unit.desired(project, OUTPUTS, fps=24),
-            swap_latency.document(project, "/assets", 30),
-            shared_restart.document(project, web=True),
-            shared_restart.document(project, independent=True)])
+        self.assertEqual(json.loads((FIXTURES / "probe-changes.json").read_text()), [
+            manager_unit.showing(project, OUTPUTS, fps=24),
+            shared_restart.wanted(project),
+            shared_restart.wanted(project, independent=True)])
+
+    def test_the_assets_are_named_in_the_settings_file(self):
+        text = swap_latency.settings_text('/as "sets"')
+        self.assertEqual(tomllib.loads(text), {"library": {"engine_assets": '/as "sets"'}})
+
+    def test_a_change_waits_for_its_monitors(self):
+        change = manager_unit.showing("/w", OUTPUTS)
+        status = {"outputs": [{"name": "Virtual-0", "stage": "stopped"}]}
+        self.assertFalse(manager_unit.knows(None, change))
+        self.assertFalse(manager_unit.knows(status, change))
+        status["outputs"].append({"name": "Virtual-1", "stage": "stopped"})
+        self.assertTrue(manager_unit.knows(status, change))
+
+    def test_the_rates_of_the_execstop_probe(self):
+        status = {"outputs": [{"name": "Virtual-1", "desired": {"fps": 24}, "confirmed": None}]}
+        self.assertEqual(execstop.fps_of(status, "Virtual-1", "desired"), 24)
+        self.assertIsNone(execstop.fps_of(status, "Virtual-1", "confirmed"))
+        text = '[monitor.any]\nwallpaper = "/w"\nfps = 30\n[monitor.Virtual-1]\nfps = 24\n'
+        self.assertEqual(execstop.written_rates(text), {30, 24})
+        self.assertEqual(execstop.written_rates(""), set())
 
     def test_unit_environment_clears_every_live_endpoint(self):
         xdg = {name: f"/tmp/t/xdg/{name.lower()}" for name in headless_kwin.XDG_DIRS}

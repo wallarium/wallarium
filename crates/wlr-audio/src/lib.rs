@@ -9,17 +9,15 @@ mod output;
 mod playback;
 #[cfg(target_os = "linux")]
 mod pulse;
+mod recent_loudness;
 pub mod reopen;
-mod scene_spectrum;
 #[cfg(feature = "sim")]
 mod sim;
 mod spectrum;
 pub mod tempo;
 #[cfg(feature = "test-support")]
 pub mod test_support;
-pub use monitor::{
-    MonitorCapture, MonitorFailure, MonitorFailureKind, MonitorTarget, SceneMonitorCapture,
-};
+pub use monitor::{MonitorCapture, MonitorFailure, MonitorFailureKind, MonitorTarget};
 pub use monitor_trace::{
     MONITOR_RAW_MAX_EVENTS, MONITOR_RAW_MAX_FRAMES, MONITOR_RAW_METADATA_BYTES, MonitorRawEvent,
     MonitorRawEventKind, MonitorRawFault, MonitorRawIdentity, MonitorRawLimits,
@@ -31,13 +29,13 @@ pub use playback::{
     BufferRequest, Playback, PlaybackFinishReport, PlaybackOptions, PlaybackRecoveryReason,
     PlaybackRetirement, PlaybackSnapshot, PlaybackState, SubmitStatus, UnderrunPolicy,
 };
-pub use scene_spectrum::{SceneSpectrumAnalyzer, SceneSpectrumSnapshot};
+pub use recent_loudness::{RecentLoudness, SceneLevels, Stereo};
 #[cfg(feature = "sim")]
 pub use sim::SimulatedOutput;
 
 pub use spectrum::{SpectrumAnalyzer, SpectrumSnapshot, SpectrumState, band_of};
 
-/// Shared PCM sample rate for video decode, browser PCM and Web monitor analysis.
+/// Shared PCM sample rate for video decode, browser PCM and monitor analysis.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Shared PCM layout is stereo, interleaved left then right.
 pub const CHANNELS: usize = 2;

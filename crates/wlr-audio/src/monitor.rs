@@ -8,10 +8,8 @@
     allow(dead_code, reason = "capture policy has no native backend on this OS")
 )]
 use crate::{
-    AudioError, SAMPLE_RATE, SceneSpectrumAnalyzer, SceneSpectrumSnapshot, SpectrumAnalyzer,
-    SpectrumSnapshot, SpectrumState,
+    AudioError, SAMPLE_RATE, SpectrumSnapshot, SpectrumState,
     monitor_trace::{MonitorRawLimits, MonitorRawRecording, MonitorRawStatus, Recorder},
-    scene_spectrum::SCENE_RATE,
 };
 use std::{
     convert::Infallible,
@@ -33,7 +31,7 @@ use pulse as native;
 /// No native capture backend on this OS: constructors fail closed.
 #[cfg(not(target_os = "linux"))]
 mod native {
-    use super::{AudioError, CaptureEnd, CaptureProfile, MonitorTarget, Recorder, Shared};
+    use super::{AudioError, CaptureEnd, MonitorTarget, Recorder, Shared};
     const UNSUPPORTED: &str = "output monitor capture has no native backend on this OS";
     pub(super) fn ensure_available() -> Result<(), AudioError> {
         Err(AudioError::Unsupported(UNSUPPORTED))
@@ -42,7 +40,6 @@ mod native {
         _: &Shared,
         _: &MonitorTarget,
         _: u64,
-        _: CaptureProfile,
         _: &mut Option<Recorder>,
     ) -> Result<CaptureEnd, AudioError> {
         Err(AudioError::Unsupported(UNSUPPORTED))
@@ -95,7 +92,6 @@ pub struct MonitorFailure {
 
 struct Shared {
     snapshot: Mutex<SpectrumSnapshot>,
-    scene_snapshot: Mutex<SceneSpectrumSnapshot>,
     last_error: Mutex<Option<MonitorFailure>>,
     /// What an error now means: the step the capture attempt has reached
     /// (a [`MonitorFailureKind`] as `u8`), set by the native backend.
@@ -113,7 +109,6 @@ impl Shared {
     fn new() -> Self {
         Self {
             snapshot: Mutex::new(SpectrumSnapshot::zero(SpectrumState::Unavailable, 0)),
-            scene_snapshot: Mutex::new(SceneSpectrumSnapshot::zero(SpectrumState::Unavailable, 0)),
             last_error: Mutex::new(None),
             step: AtomicU8::new(MonitorFailureKind::MonitorOpenFailed as u8),
             cancelled: AtomicBool::new(false),
@@ -245,28 +240,22 @@ impl MonitorCapture {
     /// # Errors
     /// Rejects malformed names or failure to spawn the worker.
     pub fn new(target: MonitorTarget) -> Result<Self, AudioError> {
-        Self::with_profile(target, CaptureProfile::Web)
-    }
-    fn with_profile(target: MonitorTarget, profile: CaptureProfile) -> Result<Self, AudioError> {
         if let MonitorTarget::MonitorSource(name) | MonitorTarget::Sink(name) = &target
             && (name.is_empty() || name.len() > 256 || name.contains('\0'))
         {
             return Err(AudioError::Input("invalid monitor target"));
         }
         native::ensure_available()?;
-        Self::spawn_plain(profile, move |shared, generation| {
-            native::capture::<false>(shared, &target, generation, profile, &mut None)
+        Self::spawn_plain(move |shared, generation| {
+            native::capture::<false>(shared, &target, generation, &mut None)
         })
     }
     fn spawn_plain(
-        profile: CaptureProfile,
         mut attempt: impl FnMut(&Shared, u64) -> Result<CaptureEnd, AudioError> + Send + 'static,
     ) -> Result<Self, AudioError> {
         let shared = Arc::new(Shared::new());
         let work = Arc::clone(&shared);
-        let worker = Worker::spawn(WorkerThread::Plain, move || {
-            run_plain(&work, profile, &mut attempt)
-        })?;
+        let worker = Worker::spawn(WorkerThread::Plain, move || run_plain(&work, &mut attempt))?;
         Ok(Self {
             shared,
             worker: Some(worker),
@@ -311,13 +300,7 @@ impl MonitorCapture {
                     &work,
                     SpectrumSnapshot::zero(SpectrumState::Unavailable, generation),
                 );
-                let end = native::capture::<true>(
-                    &work,
-                    &target,
-                    generation,
-                    CaptureProfile::Web,
-                    &mut raw,
-                );
+                let end = native::capture::<true>(&work, &target, generation, &mut raw);
                 record_raw_capture_end(&work, raw.as_mut().expect("raw recorder"), end);
                 if raw.as_mut().expect("raw recorder").expired() {
                     break;
@@ -464,113 +447,23 @@ impl Drop for MonitorCapture {
         let _ = self.stop();
     }
 }
-/// Owns one Scene-profile stream; Web/raw capture remains a separate typed API.
-#[derive(Debug)]
-pub struct SceneMonitorCapture {
-    capture: MonitorCapture,
-}
-impl SceneMonitorCapture {
-    /// Request44100Hz stereo float capture of a verified output monitor.
-    /// # Errors
-    /// Rejects malformed targets or worker creation failure.
-    pub fn new(target: MonitorTarget) -> Result<Self, AudioError> {
-        Ok(Self {
-            capture: MonitorCapture::with_profile(target, CaptureProfile::Scene)?,
-        })
-    }
-    /// Latest Scene16 destination snapshot, with backend freshness suppression.
-    pub fn snapshot(&self, now: Instant) -> SceneSpectrumSnapshot {
-        self.capture
-            .shared
-            .scene_snapshot
-            .lock()
-            .expect("Scene monitor lock poisoned")
-            .at(now)
-    }
-    /// Most recent connection failure; cleared after a completed fresh window.
-    pub fn failure_reason(&self) -> Option<Arc<str>> {
-        self.capture.failure_reason()
-    }
-    /// [`Self::failure_reason`] with the step that failed.
-    pub fn failure(&self) -> Option<MonitorFailure> {
-        self.capture.failure()
-    }
-    /// Release or reacquire the capture; see [`MonitorCapture::set_paused`].
-    pub fn set_paused(&self, paused: bool) {
-        self.capture.set_paused(paused);
-    }
-    /// Cancel and join the single owned capture worker.
-    /// # Errors
-    /// Reports bounded cleanup failures exactly as the shared capture owner does.
-    pub fn stop(&mut self) -> Result<(), AudioError> {
-        self.capture.stop()
-    }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaptureProfile {
-    Web,
-    Scene,
-}
-impl CaptureProfile {
-    const FRAME_BYTES: usize = 8;
-    fn rate(self) -> u32 {
-        match self {
-            Self::Web => SAMPLE_RATE,
-            Self::Scene => SCENE_RATE,
-        }
-    }
-    fn fragment_bytes(self) -> usize {
-        (self.rate() / 100) as usize * Self::FRAME_BYTES
-    }
-    fn maximum_bytes(self) -> usize {
-        (self.rate() / 4) as usize * Self::FRAME_BYTES
-    }
-}
-// Both analyzers own preallocated bounded workspaces. No profile dispatch allocates per chunk.
-enum Analyzer {
-    Web(SpectrumAnalyzer),
-    Scene(SceneSpectrumAnalyzer),
-}
-impl Analyzer {
-    fn new(profile: CaptureProfile, generation: u64) -> Self {
-        match profile {
-            CaptureProfile::Web => Self::Web(SpectrumAnalyzer::new(generation)),
-            CaptureProfile::Scene => Self::Scene(SceneSpectrumAnalyzer::new(generation)),
-        }
-    }
-    fn reset(&mut self, shared: &Shared) {
-        match self {
-            Self::Web(a) => publish(shared, a.reset_history()),
-            Self::Scene(a) => publish_scene(shared, a.reset_history()),
-        }
-    }
-    fn push(&mut self, shared: &Shared, pcm: &[f32], at: Instant) -> Result<(), AudioError> {
-        match self {
-            Self::Web(a) => {
-                if let Some(s) = a.push(pcm, at)? {
-                    publish(shared, s)
-                }
-            }
-            Self::Scene(a) => {
-                if let Some(s) = a.push(pcm, at)? {
-                    publish_scene(shared, s)
-                }
-            }
-        }
-        Ok(())
-    }
-}
+/// Interleaved stereo f32.
+const FRAME_BYTES: usize = 8;
+/// Ten milliseconds.
+const FRAGMENT_BYTES: usize = SAMPLE_RATE as usize / 100 * FRAME_BYTES;
+/// A quarter of a second.
+const MAXIMUM_BYTES: usize = SAMPLE_RATE as usize / 4 * FRAME_BYTES;
+
 /// Plain worker body: one capture attempt per generation, parked while paused.
 fn run_plain(
     work: &Shared,
-    profile: CaptureProfile,
     attempt: &mut impl FnMut(&Shared, u64) -> Result<CaptureEnd, AudioError>,
 ) {
     let mut generation = 0;
     while !work.park_while_paused() {
         generation += 1;
-        publish_state(work, profile, SpectrumState::Unavailable, generation);
+        publish_state(work, SpectrumState::Unavailable, generation);
         // An attempt aborted by stop or pause is not a monitor failure.
         if let Err(error) = attempt(work, generation)
             && !work.halted(true)
@@ -578,30 +471,13 @@ fn run_plain(
             let failure = work.failure(&error);
             *work.last_error.lock().expect("monitor error lock poisoned") = Some(failure);
         }
-        publish_state(work, profile, SpectrumState::Unavailable, generation);
+        publish_state(work, SpectrumState::Unavailable, generation);
         work.delay(RETRY_DELAY, true);
     }
-    publish_state(work, profile, SpectrumState::Stopped, generation);
+    publish_state(work, SpectrumState::Stopped, generation);
 }
-fn publish_state(shared: &Shared, profile: CaptureProfile, state: SpectrumState, generation: u64) {
-    match profile {
-        CaptureProfile::Web => publish(shared, SpectrumSnapshot::zero(state, generation)),
-        CaptureProfile::Scene => {
-            publish_scene(shared, SceneSpectrumSnapshot::zero(state, generation))
-        }
-    }
-}
-fn publish_scene(shared: &Shared, snapshot: SceneSpectrumSnapshot) {
-    if snapshot.state == SpectrumState::Fresh {
-        *shared
-            .last_error
-            .lock()
-            .expect("monitor error lock poisoned") = None;
-    }
-    *shared
-        .scene_snapshot
-        .lock()
-        .expect("Scene monitor lock poisoned") = snapshot;
+fn publish_state(shared: &Shared, state: SpectrumState, generation: u64) {
+    publish(shared, SpectrumSnapshot::zero(state, generation));
 }
 fn publish(shared: &Shared, snapshot: SpectrumSnapshot) {
     if snapshot.state == SpectrumState::Fresh {
@@ -671,7 +547,6 @@ fn record_raw_capture_end(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_spectrum::frame_duration;
 
     #[test]
     fn monitor_stop_joins_without_polling() {
@@ -683,7 +558,7 @@ mod tests {
         }
 
         let (started, ready) = mpsc::channel();
-        let mut capture = MonitorCapture::spawn_plain(CaptureProfile::Web, move |shared, _| {
+        let mut capture = MonitorCapture::spawn_plain(move |shared, _| {
             started.send(()).unwrap();
             shared.delay(Duration::from_secs(10), false);
             Err(AudioError::Input("monitor cancelled"))
@@ -696,38 +571,6 @@ mod tests {
         assert!(capture.worker.is_none());
     }
 
-    #[test]
-    fn capture_profiles_have_ten_millisecond_fragments_and_bounded_maximum() {
-        for (profile, rate, fragment, maximum) in [
-            (CaptureProfile::Web, 48000, 3840, 96000),
-            (CaptureProfile::Scene, 44100, 3528, 88200),
-        ] {
-            assert_eq!(profile.rate(), rate);
-            assert_eq!(profile.fragment_bytes(), fragment);
-            assert_eq!(profile.maximum_bytes(), maximum);
-            assert_eq!(
-                fragment / CaptureProfile::FRAME_BYTES,
-                (rate / 100) as usize
-            );
-            assert_eq!(maximum / CaptureProfile::FRAME_BYTES, (rate / 4) as usize);
-            assert_eq!(
-                frame_duration(fragment / 8, rate).unwrap(),
-                Duration::from_millis(10)
-            );
-            assert_eq!(
-                frame_duration(maximum / 8, rate).unwrap(),
-                Duration::from_millis(250)
-            );
-        }
-        assert_eq!(
-            frame_duration(44101, 44100).unwrap(),
-            Duration::new(1, 22675)
-        );
-        assert_eq!(
-            frame_duration(48001, 48000).unwrap(),
-            Duration::new(1, 20833)
-        );
-    }
     #[test]
     fn owned_query_policy_bounds_pending_and_rejects_error_receipts() {
         assert!(!query_progress(false, None, false).unwrap());
@@ -752,7 +595,6 @@ mod tests {
     fn rejects_invalid_explicit_targets_before_spawning() {
         for name in [String::new(), "x".repeat(257), "sink\0suffix".into()] {
             assert!(MonitorCapture::new(MonitorTarget::Sink(name.clone())).is_err());
-            assert!(SceneMonitorCapture::new(MonitorTarget::MonitorSource(name.clone())).is_err());
             assert!(MonitorCapture::new(MonitorTarget::MonitorSource(name)).is_err());
         }
     }
@@ -818,8 +660,7 @@ mod pause_tests {
     #[test]
     fn stop_ends_running_capture_within_bound_without_failure() {
         let probe = Probe::default();
-        let mut capture =
-            MonitorCapture::spawn_plain(CaptureProfile::Web, probe.attempt(true)).unwrap();
+        let mut capture = MonitorCapture::spawn_plain(probe.attempt(true)).unwrap();
         until("capture start", || probe.active());
         let started = Instant::now();
         capture.stop().unwrap();
@@ -865,7 +706,7 @@ mod pause_tests {
         ] {
             let reason = error.to_string();
             let mut error = Some(error);
-            let mut capture = MonitorCapture::spawn_plain(CaptureProfile::Web, move |shared, _| {
+            let mut capture = MonitorCapture::spawn_plain(move |shared, _| {
                 shared.step(step);
                 Err(error.take().unwrap_or(AudioError::Input("retry")))
             })
@@ -880,8 +721,7 @@ mod pause_tests {
     #[test]
     fn stop_interrupts_retry_delay() {
         let probe = Probe::default();
-        let mut capture =
-            MonitorCapture::spawn_plain(CaptureProfile::Scene, probe.attempt(false)).unwrap();
+        let mut capture = MonitorCapture::spawn_plain(probe.attempt(false)).unwrap();
         until("first failed attempt", || probe.attempts() == 1);
         until("failure report", || capture.failure_reason().is_some());
         let started = Instant::now();
@@ -897,8 +737,7 @@ mod pause_tests {
     #[test]
     fn pause_releases_capture_and_resume_starts_fresh_generation() {
         let probe = Probe::default();
-        let mut capture =
-            MonitorCapture::spawn_plain(CaptureProfile::Web, probe.attempt(true)).unwrap();
+        let mut capture = MonitorCapture::spawn_plain(probe.attempt(true)).unwrap();
         until("fresh generation 1", || {
             let snapshot = capture.snapshot(Instant::now());
             snapshot.state == SpectrumState::Fresh && snapshot.generation == 1
@@ -940,11 +779,11 @@ mod pause_tests {
         shared.paused.store(true, Ordering::Release);
         let work = Arc::clone(&shared);
         let mut attempt = probe.attempt(true);
-        let worker = thread::spawn(move || run_plain(&work, CaptureProfile::Scene, &mut attempt));
+        let worker = thread::spawn(move || run_plain(&work, &mut attempt));
         thread::sleep(Duration::from_millis(150));
         assert_eq!(probe.attempts(), 0);
         assert_eq!(
-            shared.scene_snapshot.lock().unwrap().state,
+            shared.snapshot.lock().unwrap().state,
             SpectrumState::Unavailable
         );
         shared.cancelled.store(true, Ordering::Release);
@@ -952,7 +791,7 @@ mod pause_tests {
         until("worker exit", || worker.is_finished());
         worker.join().unwrap();
         assert_eq!(probe.attempts(), 0);
-        let snapshot = *shared.scene_snapshot.lock().unwrap();
+        let snapshot = *shared.snapshot.lock().unwrap();
         assert_eq!(
             (snapshot.state, snapshot.generation),
             (SpectrumState::Stopped, 0)

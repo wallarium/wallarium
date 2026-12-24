@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Analysis window covers 42.67 ms at the fixed 48 kHz sample rate.
-const WINDOW: usize = 2048;
+pub(crate) const WINDOW: usize = 2048;
 /// Maximum age before a published spectrum is replaced with stale zeros.
 const FRESH_FOR: Duration = Duration::from_millis(500);
 
@@ -37,9 +37,9 @@ pub struct SpectrumSnapshot {
     pub sequence: u64,
     /// Monotonic capture timestamp of the final sample in the analysis window.
     pub captured_at: Option<Instant>,
-    /// Sixty-four low-to-high-frequency bands for the left channel, each 0–1.
+    /// Sixty-four low-to-high-frequency bands for the left channel: linear, from 0, near 1 at full scale.
     pub left: [f32; 64],
-    /// Sixty-four low-to-high-frequency bands for the right channel, each 0–1.
+    /// Sixty-four low-to-high-frequency bands for the right channel, as `left`.
     pub right: [f32; 64],
     /// Linear RMS amplitude of each channel, before spectral windowing.
     pub rms: [f32; 2],
@@ -60,12 +60,13 @@ impl SpectrumSnapshot {
             peak: [0.; 2],
         }
     }
-    /// Flatten as 64 left then 64 right bands for the WE web audio-listener shape.
+    /// Flatten as 64 left then 64 right bands, each at most 1, for the WE web
+    /// audio-listener shape.
     pub fn stereo_bands(&self) -> [f32; 128] {
         let mut bins = [0.; 128];
         bins[..64].copy_from_slice(&self.left);
         bins[64..].copy_from_slice(&self.right);
-        bins
+        bins.map(|level| level.min(1.))
     }
     /// Preserve state metadata but suppress old values after the explicit freshness budget.
     pub fn at(mut self, now: Instant) -> Self {
@@ -223,7 +224,7 @@ impl SpectrumAnalyzer {
             // Hann coherent gain=1/2; a bin-centered unit sine therefore has amplitude1.
             let amplitude = |bin: usize| self.transform[bin].norm_sqr().sqrt() * 4. / WINDOW as f32;
             for (band, edges) in bands.iter_mut().zip(BAND_EDGES.array_windows()) {
-                *band = band_level(*edges, amplitude).min(1.);
+                *band = band_level(*edges, amplitude);
             }
         }
         result
@@ -349,8 +350,9 @@ mod tests {
         }
         // As loud as samples go: a full-scale square wave.
         let loud = window(|i| [if i % 64 < 32 { 1. } else { -1. }; 2]);
-        assert!(loud.left.iter().all(|level| (0. ..=1.).contains(level)));
-        assert_eq!(loud.left[band_of(750.).unwrap()], 1.);
+        let loudest = band_of(750.).unwrap();
+        assert!(loud.left[loudest] > 1., "{}", loud.left[loudest]);
+        assert_eq!(loud.stereo_bands()[loudest], 1., "the web gets no more");
     }
     #[test]
     fn channels_are_separate_and_mono_fills_both() {

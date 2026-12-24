@@ -111,11 +111,10 @@ def main():
             require(recovery.get("automatic_supported") is True,
                     f"{name}: service recovery unsupported: {recovery.get('unsupported_reason')}")
 
-        # The first start gets the intent through apply; every later start,
-        # restarts included, serves the saved intent.
+        # The first start is asked for the wallpaper; every later start,
+        # restarts included, reads it from the settings file.
         unit.start(properties)
-        wait(unit.status, 30, "manager status")
-        unit.apply(manager_unit.desired(options.project, outputs))
+        unit.change(manager_unit.showing(options.project, outputs))
         first = wait(active, options.active_timeout, "first start with the group Active")
         recovery = first.pop("service_recovery")
         unit.record("scenarios", {

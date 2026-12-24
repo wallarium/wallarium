@@ -58,7 +58,7 @@ fn show(fixture: &mut Fixture) -> UnixStream {
     let (mut worker, peer) = fixture.failing_worker("A");
     let server = &mut fixture.server;
     let assignment = server.desired["A"].clone();
-    server.state.recovered("A").unwrap();
+    server.state.recovered("A");
     worker.ticket = server.state.begin(assignment, Instant::now()).unwrap();
     server.state.cancel("A");
     server

@@ -757,13 +757,6 @@ pub(super) struct Dispatch {
 impl Server {
     /// Executes one dequeued command or coalesced property preview.
     pub(super) fn dispatch(&mut self, dispatch: Dispatch, stop: &wlr_platform::StopToken) {
-        if let Some(dispatch) = self.hold_change(dispatch) {
-            self.answer_dispatch(dispatch, stop);
-        }
-    }
-
-    /// [`Self::dispatch`] of what does not wait any more.
-    pub(super) fn answer_dispatch(&mut self, dispatch: Dispatch, stop: &wlr_platform::StopToken) {
         self.clear_pointer_analyses();
         // A reply can observe on-disk content changes since the last snapshot.
         *self.status_reasons.get_mut() = StatusReasons::default();
@@ -1290,7 +1283,9 @@ impl Server {
                 )
                 .into());
             }
-            if self.output_requires_recovery(name)
+            // A wallpaper that only failed can go; a process whose end is not proven
+            // still holds the output.
+            if self.standing_doubt(name).is_some()
                 || self.quarantine.iter().any(|worker| worker.output == *name)
             {
                 return Err(Refusal::new(

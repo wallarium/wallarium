@@ -13,15 +13,15 @@ fn spinning_system() -> ParticleSystem {
 }
 
 #[test]
-fn angular_dynamics_use_radians_constant_acceleration_and_one_speed_factor() {
+fn speed_scales_the_turning_once_and_never_the_angle_of_birth() {
     let mut system = spinning_system();
     system.rotation_min = [0.25, -0.5, 1.];
     system.rotation_max = system.rotation_min;
-    // Independent polynomial values at age 1.5s, before any full revolution.
+    // At age 1.5 s the operators alone have turned it by 0.975, 0.075 and -0.4875.
     for (speed, expected) in [
-        (0., [0., 0., 0.]),
-        (0.5, [0.6125, -0.2125, 0.25625]),
-        (2., [2.45, -0.85, 1.025]),
+        (0., [0.25, -0.5, 1.]),
+        (0.5, [0.7375, -0.4625, 0.75625]),
+        (2., [2.2, -0.35, 0.025]),
     ] {
         system.speed = speed;
         let simulation = Simulation::new(&system, SEED).unwrap();

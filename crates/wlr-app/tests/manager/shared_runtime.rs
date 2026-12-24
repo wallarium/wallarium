@@ -5776,7 +5776,7 @@ fn sound_returns_on_start() {
     server.quarantine.push(group.worker);
     for output in ["A", "B"] {
         let _ = server.state.cancel(output);
-        server.state.recovered(output).unwrap();
+        server.state.recovered(output);
     }
     server
         .test_extinguish(RESTART_KEY, request, Instant::now())

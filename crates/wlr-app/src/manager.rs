@@ -427,14 +427,13 @@ impl Manager {
     }
 
     /// Only the concrete owner can attest that all failed owned scopes retired.
-    pub fn recovered(&mut self, name: &str) -> Result<()> {
-        let output = self.outputs.get_mut(name).context("unknown output")?;
-        ensure!(
-            output.pending.is_none(),
-            "candidate still requires retirement"
-        );
-        output.running = false;
-        Ok(())
+    /// Nothing runs on `name` any more, unless a process prepares for it.
+    pub fn recovered(&mut self, name: &str) {
+        if let Some(output) = self.outputs.get_mut(name)
+            && output.pending.is_none()
+        {
+            output.running = false;
+        }
     }
 
     pub(crate) fn group_member_bound(

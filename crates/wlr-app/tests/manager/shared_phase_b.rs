@@ -2005,7 +2005,7 @@ fn a_failed_owed_group_launch_ends_its_change_failed() {
     group_failed_without_a_fallback(&mut fixture, true);
     let server = &mut fixture.base.server;
     for name in ["A", "B"] {
-        server.recover_output(name).unwrap();
+        server.recover_output(name);
     }
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let accepted = server.revision;

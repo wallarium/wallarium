@@ -1162,34 +1162,6 @@ fn second_output_of_owned_audio_group_is_not_hosted_and_cannot_stall_confirmatio
     );
 }
 
-/// A failed output's recovery waits only for its own audio owner, not for the
-/// live actor of another output.
-#[test]
-fn recovery_waits_only_for_audio_owner_of_recovered_output() {
-    let mut fixture = Fixture::new();
-    let a = fixture.assignment("A");
-    fixture.server.set_test_volume(&a, 30, false);
-    let b = fixture.assignment("B");
-    fixture.install(vec![a.clone(), b.clone()]);
-    let (output, _events, _commands) = audio::Output::cpu_channel();
-    let mut live = slot(output, &a, 100);
-    live.phase = Phase::Live;
-    fixture.server.audio.insert("A".into(), live);
-    assert!(
-        !fixture
-            .server
-            .recovery_audio_retired(std::slice::from_ref(&a)),
-        "the output's own audio actor must retire first"
-    );
-    assert!(
-        fixture
-            .server
-            .recovery_audio_retired(std::slice::from_ref(&b)),
-        "a sibling's live audio does not block recovery"
-    );
-    fixture.server.audio.clear();
-}
-
 /// Every command frame the peer of a worker has received so far.
 fn sent_commands(peer: &mut UnixStream) -> Vec<String> {
     use std::io::Read;
@@ -1545,7 +1517,7 @@ fn a_crashed_owner_hands_over_sound_and_its_restart_is_silent() {
     let successor = server.candidates["B"].ticket;
     let _clock = handover.prepare(successor);
     let server = &mut handover.fixture.server;
-    assert!(server.recovery_audio_retired(std::slice::from_ref(&owner)));
+    assert!(!server.audio.contains_key(&owner.output));
     let restart = Ticket {
         request: 200,
         connection: 0,

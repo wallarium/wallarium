@@ -4,14 +4,13 @@
 //! the capture worker; native objects never leave this module.
 
 use super::{
-    Analyzer, CaptureEnd, CaptureProfile, Halt, MonitorFailureKind, MonitorTarget, Shared,
-    query_progress,
+    CaptureEnd, FRAGMENT_BYTES, FRAME_BYTES, Halt, MAXIMUM_BYTES, MonitorFailureKind,
+    MonitorTarget, Shared, publish, query_progress,
 };
 use crate::{
-    AudioError,
+    AudioError, SAMPLE_RATE, SpectrumAnalyzer,
     monitor_trace::{MonitorRawIdentity, MonitorRawTiming, Recorder},
     pulse::{self, Pulse},
-    scene_spectrum::frame_duration,
 };
 use libpulse_binding::{
     channelmap::{Map, Position},
@@ -35,26 +34,18 @@ const CAPTURE_POLL: Duration = Duration::from_millis(50);
 pub(super) fn ensure_available() -> Result<(), AudioError> {
     Ok(())
 }
-impl CaptureProfile {
-    fn spec(self) -> Spec {
-        Spec {
-            format: Format::F32le,
-            channels: 2,
-            rate: self.rate(),
-        }
+const SPEC: Spec = Spec {
+    format: Format::F32le,
+    channels: 2,
+    rate: SAMPLE_RATE,
+};
+fn verify(spec: Option<Spec>, positions: &[Position]) -> Result<(), AudioError> {
+    if spec != Some(SPEC) || positions != [Position::FrontLeft, Position::FrontRight] {
+        return Err(AudioError::Input(
+            "negotiated monitor spec or stereo map mismatch",
+        ));
     }
-    fn verify(self, spec: Option<Spec>, positions: &[Position]) -> Result<(), AudioError> {
-        let expected = self.spec();
-        if spec.is_none_or(|actual| {
-            actual.format != expected.format || actual.rate != expected.rate || actual.channels != 2
-        }) || positions != [Position::FrontLeft, Position::FrontRight]
-        {
-            return Err(AudioError::Input(
-                "negotiated monitor spec or stereo map mismatch",
-            ));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 // Rc/RefCell share item data; the operation separately records End/Error.
 fn wait<T, F>(
@@ -221,7 +212,6 @@ pub(super) fn capture<const RAW: bool>(
     shared: &Shared,
     target: &MonitorTarget,
     generation: u64,
-    profile: CaptureProfile,
     raw: &mut Option<Recorder>,
 ) -> Result<CaptureEnd, AudioError> {
     let halt = Halt {
@@ -232,22 +222,21 @@ pub(super) fn capture<const RAW: bool>(
     let mut pulse = Pulse::connect_until(|| halt.now())?;
     shared.step(MonitorFailureKind::MonitorOpenFailed);
     let selected = resolve(&mut pulse, halt, target)?;
-    let spec = profile.spec();
     let mut map = Map::default();
     map.init_stereo();
     let mut stream = Stream::new(
         &mut pulse.context,
         "wallpaper output monitor",
-        &spec,
+        &SPEC,
         Some(&map),
     )
     .ok_or_else(|| AudioError::Backend("allocating monitor stream".into()))?;
     let attr = BufferAttr {
-        maxlength: profile.maximum_bytes() as u32,
+        maxlength: MAXIMUM_BYTES as u32,
         tlength: u32::MAX,
         prebuf: u32::MAX,
         minreq: u32::MAX,
-        fragsize: profile.fragment_bytes() as u32,
+        fragsize: FRAGMENT_BYTES as u32,
     };
     stream
         .connect_record(
@@ -273,7 +262,7 @@ pub(super) fn capture<const RAW: bool>(
     let actual_map = stream
         .get_channel_map()
         .ok_or(AudioError::Input("monitor channel map unavailable"))?;
-    profile.verify(actual, actual_map.get())?;
+    verify(actual, actual_map.get())?;
     if RAW {
         let identity = stream.get_sample_spec().copied().and_then(|actual| {
             let map = stream.get_channel_map()?;
@@ -294,7 +283,7 @@ pub(super) fn capture<const RAW: bool>(
         });
         raw.as_mut().expect("raw recorder").ready(identity);
     }
-    let mut analyzer = Analyzer::new(profile, generation);
+    let mut analyzer = SpectrumAnalyzer::new(generation);
     let mut pcm = [0_f32; 960];
     let mut checked = Instant::now();
     let end = loop {
@@ -350,26 +339,23 @@ pub(super) fn capture<const RAW: bool>(
                             .expect("raw recorder")
                             .hole(bytes, now, advisory);
                     }
-                    analyzer.reset(shared);
+                    publish(shared, analyzer.reset_history());
                     stream.discard().map_err(pulse::error)?;
                 }
                 PeekResult::Data(bytes) => {
-                    if bytes.len() > profile.maximum_bytes()
-                        || !bytes.len().is_multiple_of(CaptureProfile::FRAME_BYTES)
-                    {
+                    if bytes.len() > MAXIMUM_BYTES || !bytes.len().is_multiple_of(FRAME_BYTES) {
                         if RAW {
                             let recorder = raw.as_mut().expect("raw recorder");
                             recorder.bad_frame(0);
-                            let bounded = bytes.len().min(profile.maximum_bytes());
-                            for chunk in bytes[..bounded].chunks(profile.fragment_bytes()) {
+                            let bounded = bytes.len().min(MAXIMUM_BYTES);
+                            for chunk in bytes[..bounded].chunks(FRAGMENT_BYTES) {
                                 recorder.data(chunk, now, advisory);
                             }
                             recorder.bad_frame(bytes.len() - bounded);
                         }
                         return Err(AudioError::Input("unaligned monitor PCM"));
                     }
-                    let mut consumed = 0;
-                    for chunk in bytes.chunks(profile.fragment_bytes()) {
+                    for chunk in bytes.chunks(FRAGMENT_BYTES) {
                         if RAW {
                             raw.as_mut()
                                 .expect("raw recorder")
@@ -378,21 +364,9 @@ pub(super) fn capture<const RAW: bool>(
                         for (sample, raw) in pcm.iter_mut().zip(chunk.as_chunks::<4>().0) {
                             *sample = f32::from_le_bytes(*raw);
                         }
-                        consumed += chunk.len();
-                        // Scene timestamps refer to this chunk's last frame, not the end
-                        // of a larger server peek. Raw/Web metadata/schema stays unchanged.
-                        let at = if profile == CaptureProfile::Scene {
-                            let trailing = frame_duration(
-                                (bytes.len() - consumed) / CaptureProfile::FRAME_BYTES,
-                                profile.rate(),
-                            )?;
-                            captured
-                                .checked_sub(trailing)
-                                .ok_or(AudioError::Input("monitor timestamp underflow"))?
-                        } else {
-                            captured
-                        };
-                        analyzer.push(shared, &pcm[..chunk.len() / 4], at)?;
+                        if let Some(window) = analyzer.push(&pcm[..chunk.len() / 4], captured)? {
+                            publish(shared, window);
+                        }
                     }
                     stream.discard().map_err(pulse::error)?;
                 }
@@ -407,33 +381,27 @@ pub(super) fn capture<const RAW: bool>(
 mod tests {
     use super::*;
     #[test]
-    fn capture_profiles_verify_actual_spec_and_stereo_order() {
-        for profile in [CaptureProfile::Web, CaptureProfile::Scene] {
-            let stereo = [Position::FrontLeft, Position::FrontRight];
-            assert!(profile.verify(Some(profile.spec()), &stereo).is_ok());
-            assert!(profile.verify(None, &stereo).is_err());
-            assert!(
-                profile
-                    .verify(
-                        Some(profile.spec()),
-                        &[Position::FrontRight, Position::FrontLeft]
-                    )
-                    .is_err()
-            );
-            assert!(
-                profile
-                    .verify(Some(profile.spec()), &[Position::Mono])
-                    .is_err()
-            );
-            let mut wrong = profile.spec();
-            wrong.rate = 32000;
-            assert!(profile.verify(Some(wrong), &stereo).is_err());
-            let mut wrong = profile.spec();
-            wrong.format = Format::S16le;
-            assert!(profile.verify(Some(wrong), &stereo).is_err());
-            let mut wrong = profile.spec();
-            wrong.channels = 1;
-            assert!(profile.verify(Some(wrong), &stereo).is_err());
+    fn only_the_requested_format_and_stereo_order_are_taken() {
+        let stereo = [Position::FrontLeft, Position::FrontRight];
+        assert!(verify(Some(SPEC), &stereo).is_ok());
+        assert!(verify(None, &stereo).is_err());
+        assert!(verify(Some(SPEC), &[stereo[1], stereo[0]]).is_err());
+        assert!(verify(Some(SPEC), &[Position::Mono]).is_err());
+        for wrong in [
+            Spec {
+                rate: 32000,
+                ..SPEC
+            },
+            Spec {
+                format: Format::S16le,
+                ..SPEC
+            },
+            Spec {
+                channels: 1,
+                ..SPEC
+            },
+        ] {
+            assert!(verify(Some(wrong), &stereo).is_err());
         }
     }
     #[test]
