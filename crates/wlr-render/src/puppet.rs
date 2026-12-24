@@ -285,6 +285,7 @@ pub(crate) fn pipelines(
             let position = attributes(0);
             let uv = attributes(1);
             gpu.create_pipeline(&Pipeline {
+                topology: wgpu::PrimitiveTopology::TriangleList,
                 label: "scene-puppet-composite",
                 layout: &layout,
                 vertex: EntryPoint {

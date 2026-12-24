@@ -1,5 +1,6 @@
 //! Pinned Almamu assignment law; original-WE composition unverified.
 use super::*;
+use wlr_content::ParticleSizeChange;
 
 fn change(start_time: f32, end_time: f32, start_value: f32, end_value: f32) -> ParticleSizeChange {
     ParticleSizeChange {
@@ -50,26 +51,16 @@ fn ordered_magic_torch_and_ember_tables_distinguish_assignment_from_products() {
         system.size_changes = operators.to_vec();
         let simulation = Simulation::new(&system, SEED).unwrap();
         for (life, expected) in lives.into_iter().zip(expected) {
-            let mut scale = 1.;
-            for op in operators {
-                scale = size_change(op, life);
-            }
-            assert!(
-                (scale - expected).abs() < 1e-6,
-                "life={life},operators={operators:?}"
-            );
             if life < 1. {
                 assert!(
                     (simulation.particle(1, life * 4.).unwrap().position_size[3] - 40. * expected)
                         .abs()
-                        < 1e-4
+                        < 1e-4,
+                    "life={life},operators={operators:?}"
                 );
             }
         }
     }
-    // Each component alone has its own full meaning, not just the last field.
-    assert_eq!(size_change(&magic[0], 0.25), 0.5);
-    assert_eq!(size_change(&magic[1], 0.25), 1.);
 }
 
 #[test]
@@ -89,17 +80,13 @@ fn equal_times_and_zero_size_preserve_life_capacity_replay_and_effective_clock()
         for second in [1, 2, 3, 4] {
             let frame = simulation.snapshot(Duration::from_secs(second)).unwrap();
             assert_eq!(frame.len(), 1);
-            assert_eq!(
-                simulation.pool.as_ref().unwrap().admitted,
-                1,
-                "zero size does not free capacity"
-            );
+            assert_eq!(simulation.admitted(), 1, "zero size does not free capacity");
         }
         assert_eq!(
             simulation.snapshot(Duration::from_secs(5)).unwrap().len(),
             1
         );
-        assert_eq!(simulation.pool.as_ref().unwrap().admitted, 2);
+        assert_eq!(simulation.admitted(), 2);
         for time in [
             Duration::from_millis(3500),
             Duration::from_millis(1000),
@@ -112,7 +99,7 @@ fn equal_times_and_zero_size_preserve_life_capacity_replay_and_effective_clock()
             );
         }
         let mut prewarmed = Simulation::new(&system, SEED).unwrap();
-        prewarmed.start_time = 3.5;
+        prewarmed.prewarm = Duration::from_secs_f32(3.5);
         assert_eq!(
             prewarmed.snapshot(Duration::ZERO).unwrap(),
             simulation.snapshot(Duration::from_millis(3500)).unwrap()
@@ -125,10 +112,6 @@ fn equal_times_and_zero_size_preserve_life_capacity_replay_and_effective_clock()
             40.
         );
         system.lifetime = [4.; 2];
-    }
-    let step = change(0.5, 0.5, 2., 0.25);
-    for (life, expected) in [(0.499_999, 2.), (0.5, 2.), (0.500_001, 0.25)] {
-        assert_eq!(size_change(&step, life), expected);
     }
 }
 

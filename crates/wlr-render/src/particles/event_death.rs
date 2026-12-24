@@ -52,17 +52,17 @@ struct Spawn {
 }
 #[derive(Debug, Clone, Copy)]
 struct Followed {
-    birth: u64,
-    born: Duration,
+    life: Lifespan,
     /// Parent clock origin (its own spawn time) and absolute natural death.
     origin: Duration,
     death: Duration,
+    /// Where the parent particle died. Nothing keeps its path after that.
+    ended: Option<[f32; 3]>,
 }
 #[derive(Debug, Clone, Copy)]
 struct Event {
     at: Duration,
-    birth: u64,
-    born: Duration,
+    life: Lifespan,
     trigger_birth: bool,
 }
 
@@ -273,20 +273,7 @@ impl Runtime {
             slot.active = None;
         }
         for draw in draws {
-            if draw.simulation.pool.is_some() {
-                draw.simulation.pool = Some(EmissionPool::default());
-            }
-            draw.simulation.pending_deaths.clear();
-            draw.simulation.pending_births.clear();
-            draw.simulation.event_clock = None;
-            draw.simulation.continuous_time = None;
-            if let Some(state) = &mut draw.simulation.worldspace {
-                state.reset();
-            }
-            if let Some(field) = &mut draw.simulation.turbulence {
-                field.reset();
-            }
-            draw.simulation.burst_finished = false;
+            draw.simulation.reset();
             draw.params.model = draw.base_model;
         }
         self.frames.clear();
@@ -314,7 +301,7 @@ impl Runtime {
                 let target = draws[node]
                     .simulation
                     .clock(time)
-                    .checked_add(Duration::from_secs_f32(draws[node].simulation.start_time))
+                    .checked_add(draws[node].simulation.prewarm)
                     .ok_or_else(|| input("event prewarm clock overflow"))?;
                 self.advance_node(node, target, draws, atlases)?;
             }
@@ -372,17 +359,28 @@ impl Runtime {
             return Ok(spawn.offset);
         };
         let parent = self.slots[owner].parent;
-        let age = target
-            .min(follow.death)
-            .checked_sub(follow.origin)
-            .and_then(|local| local.checked_sub(follow.born))
-            .ok_or_else(|| input("event follow clock before parent birth"))?;
-        self.charge(1)?;
-        let state = draws[parent]
-            .simulation
-            .sample_state(follow.birth, follow.born, age, false, &mut self.work)?
-            .ok_or_else(|| input("invalid followed parent particle state"))?;
-        particle_offset(draws[parent], self.offsets[parent], &state)
+        let position = if let Some(ended) = follow.ended {
+            ended
+        } else {
+            let age = target
+                .min(follow.death)
+                .checked_sub(follow.origin)
+                .and_then(|local| local.checked_sub(follow.life.born))
+                .ok_or_else(|| input("event follow clock before parent birth"))?;
+            self.charge(1)?;
+            let position =
+                draws[parent]
+                    .simulation
+                    .position_at(follow.life, age, &mut self.work)?;
+            if target >= follow.death
+                && let Some(spawn) = &mut self.slots[owner].active
+                && let Some(follow) = &mut spawn.follow
+            {
+                follow.ended = Some(position);
+            }
+            position
+        };
+        particle_offset(draws[parent], self.offsets[parent], position)
     }
     fn place(
         &mut self,
@@ -421,61 +419,50 @@ impl Runtime {
             .ok_or_else(|| input("event child clock before spawn"))?;
         let time = if spawn.is_none() {
             local
-                .checked_sub(Duration::from_secs_f32(draws[node].simulation.start_time))
+                .checked_sub(draws[node].simulation.prewarm)
                 .ok_or_else(|| input("event root before prewarm"))?
         } else {
-            // A prewarmed continuous spawn child (decision `particles/eventspawn-continuous-child`) started its
-            // clock before the admission; every other child has none.
+            // A prewarmed continuous spawn child runs since before its admission
+            // (decision `particles/eventspawn-continuous-child`); its simulation adds that time.
             local
-                .checked_add(Duration::from_secs_f32(draws[node].simulation.start_time))
-                .ok_or_else(|| input("event child prewarm overflow"))?
         };
         if let Some(spawn) = spawn
             && spawn.follow.is_some()
-            && draws[node].simulation.emission_burst.is_none()
+            && !draws[node].simulation.schedule.emitter.is_burst()
         {
-            self.place_follow_births(node, spawn, time, draws, atlases)?;
+            self.place_follow_births(node, spawn, time, draws)?;
         }
         let current = self.current_offset(owner, spawn, target, draws)?;
         self.place(node, current, draws)?;
         let draw = &mut draws[node];
         draw.simulation.set_model(draw.params.model)?;
         let playback = draw.atlas.map(|index| &atlases[index].playback);
-        // Event graph slots retain the established uncached solve/storage path.
-        draw.simulation.allow_birth_cache = false;
-        self.frames[node] =
-            draw.simulation
-                .snapshot_with_atlas_budget(time, playback, &mut self.work)?;
-        let mut deaths = std::mem::take(&mut draw.simulation.pending_deaths);
-        let mut births = std::mem::take(&mut draw.simulation.pending_births);
-        let mut events: Vec<Event> = deaths
-            .iter()
-            .map(|death| (death, false))
-            .chain(births.iter().map(|birth| (birth, true)))
-            .map(|(event, trigger_birth)| Event {
-                at: event.at,
-                birth: event.birth,
-                born: event.born,
-                trigger_birth,
-            })
-            .collect();
-        events.sort_unstable_by_key(|event| (event.at, event.birth, event.trigger_birth));
+        self.frames[node] = draw.simulation.frame(time, playback, &mut self.work)?;
+        let mut happened = std::mem::take(&mut draw.simulation.events);
+        let deaths = happened.deaths.drain(..).map(|life| Event {
+            at: life.dies,
+            life,
+            trigger_birth: false,
+        });
+        let births = happened.births.drain(..).map(|life| Event {
+            at: life.born,
+            life,
+            trigger_birth: true,
+        });
+        let mut events: Vec<Event> = deaths.chain(births).collect();
+        draw.simulation.events = happened;
+        events.sort_unstable_by_key(|event| (event.at, event.life.birth, event.trigger_birth));
         for event in &events {
             self.charge(1)?;
             let at = start
                 .checked_add(event.at)
                 .ok_or_else(|| input("event particle timestamp overflow"))?;
-            let endpoint = draws[node]
-                .simulation
-                .sample_state(
-                    event.birth,
-                    event.born,
-                    event.at - event.born,
-                    false,
-                    &mut self.work,
-                )?
-                .ok_or_else(|| input("invalid exact particle event endpoint"))?;
-            let offset = particle_offset(draws[node], current, &endpoint)?;
+            let endpoint = draws[node].simulation.position_at(
+                event.life,
+                event.at - event.life.born,
+                &mut self.work,
+            )?;
+            let offset = particle_offset(draws[node], current, endpoint)?;
             for ordinal in 0..self.nodes[node].records.len() {
                 let record = self.nodes[node].records[ordinal];
                 let trigger = self.records[record].trigger;
@@ -484,14 +471,14 @@ impl Runtime {
                 }
                 self.advance_record(record, at, draws, atlases, false)?;
                 // Separate event RNG domain; no parent/child initialization draw is consumed.
-                let seed = draws[node].simulation.seed
+                let seed = draws[node].simulation.schedule.seed
                     ^ EVENT_DOMAIN
                     ^ if event.trigger_birth {
                         BIRTH_EVENT_DOMAIN
                     } else {
                         0
                     }
-                    ^ event.birth.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ event.life.birth.wrapping_mul(0x9e37_79b9_7f4a_7c15)
                     ^ (ordinal as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                 if Random(seed).unit() >= self.records[record].probability {
                     continue;
@@ -506,42 +493,23 @@ impl Runtime {
                     .sequence
                     .checked_add(1)
                     .ok_or_else(|| input("event admission sequence overflow"))?;
-                let follow = if trigger == ParticleEventTrigger::Follow {
-                    let simulation = &draws[node].simulation;
-                    let life = simulation
-                        .lifetime_law()
-                        .draw(&mut random_for_birth(simulation.seed, event.birth));
-                    Some(Followed {
-                        birth: event.birth,
-                        born: event.born,
-                        origin: start,
-                        death: start
-                            .checked_add(event.born)
-                            .and_then(|born| born.checked_add(Duration::from_secs_f32(life)))
-                            .ok_or_else(|| input("event follow death overflow"))?,
+                // A continuous child emits only while its parent lives (decisions
+                // `particles/eventfollow-continuous-child`, `particles/eventspawn-continuous-child`).
+                let parent_death = (trigger != ParticleEventTrigger::Death)
+                    .then(|| {
+                        start
+                            .checked_add(event.life.dies)
+                            .ok_or_else(|| input("event parent death overflow"))
                     })
-                } else {
-                    None
-                };
-                // A continuous child emits only while its parent lives: the
-                // follow record knows that death; a spawn record draws it the
-                // same way (decision `particles/eventspawn-continuous-child`).
-                let parent_death = match (follow, trigger) {
-                    (Some(follow), _) => Some(follow.death),
-                    (None, ParticleEventTrigger::Spawn) => {
-                        let simulation = &draws[node].simulation;
-                        let life = simulation
-                            .lifetime_law()
-                            .draw(&mut random_for_birth(simulation.seed, event.birth));
-                        Some(
-                            start
-                                .checked_add(event.born)
-                                .and_then(|born| born.checked_add(Duration::from_secs_f32(life)))
-                                .ok_or_else(|| input("event spawn death overflow"))?,
-                        )
-                    }
-                    (None, _) => None,
-                };
+                    .transpose()?;
+                let follow = parent_death
+                    .filter(|_| trigger == ParticleEventTrigger::Follow)
+                    .map(|death| Followed {
+                        life: event.life,
+                        origin: start,
+                        death,
+                        ended: None,
+                    });
                 let window = parent_death
                     .map(|death| {
                         death
@@ -551,37 +519,17 @@ impl Runtime {
                     .transpose()?;
                 let first = self.slots[slot].nodes.start;
                 for index in self.slots[slot].nodes.clone() {
-                    let draw = &mut draws[index];
-                    draw.simulation.seed = seed.wrapping_add((index - first) as u64);
-                    draw.simulation.source_origin = at;
-                    draw.simulation.continuous_time = None;
-                    if let Some(state) = &mut draw.simulation.worldspace {
-                        state.reset();
-                    }
-                    if let Some(field) = &mut draw.simulation.turbulence {
-                        field.reseed(draw.simulation.seed);
-                    }
-                    draw.simulation.event_clock = None;
-                    draw.simulation.burst_finished = false;
-                    draw.simulation.pending_deaths.clear();
-                    draw.simulation.pending_births.clear();
-                    if draw.simulation.emission_burst.is_none() {
-                        // Windowed emission needs the stateful pool path; the
-                        // window is in the child's (prewarmed) clock.
-                        let prewarm = Duration::from_secs_f32(draw.simulation.start_time);
-                        draw.simulation.pool = Some(EmissionPool {
-                            end: window
-                                .map(|window| {
-                                    window
-                                        .checked_add(prewarm)
-                                        .ok_or_else(|| input("event child window overflow"))
-                                })
-                                .transpose()?,
-                            ..EmissionPool::default()
-                        });
-                    } else if draw.simulation.pool.is_some() {
-                        draw.simulation.pool = Some(EmissionPool::default());
-                    }
+                    let simulation = &mut draws[index].simulation;
+                    // The window is in the child's (prewarmed) clock.
+                    let end = window
+                        .filter(|_| !simulation.schedule.emitter.is_burst())
+                        .map(|window| {
+                            window
+                                .checked_add(simulation.prewarm)
+                                .ok_or_else(|| input("event child window overflow"))
+                        })
+                        .transpose()?;
+                    simulation.start_run(seed.wrapping_add((index - first) as u64), at, end);
                     self.follow_ticks[index] = 1;
                 }
                 let free_at = if self.slots[slot].leaf {
@@ -599,10 +547,6 @@ impl Runtime {
                 self.advance_slot(slot, at, draws, atlases)?;
             }
         }
-        deaths.clear();
-        births.clear();
-        draws[node].simulation.pending_deaths = deaths;
-        draws[node].simulation.pending_births = births;
         for ordinal in 0..self.nodes[node].records.len() {
             let record = self.nodes[node].records[ordinal];
             self.advance_record(record, target, draws, atlases, true)?;
@@ -620,16 +564,14 @@ impl Runtime {
         let mut last = Duration::ZERO;
         for index in self.slots[slot].nodes.clone() {
             let simulation = &draws[index].simulation;
-            let count = simulation
-                .emission_burst
-                .expect("leaf slots hold only bursts")
-                .min(simulation.max_count);
+            let schedule = &simulation.schedule;
+            let count = schedule
+                .emitter
+                .burst()
+                .expect("leaf slots hold only bursts");
             self.charge(count as usize)?;
             for birth in 1..=u64::from(count) {
-                let life = simulation
-                    .lifetime_law()
-                    .draw(&mut random_for_birth(simulation.seed, birth));
-                last = last.max(Duration::from_secs_f32(life));
+                last = last.max(schedule.emitter.life(schedule.seed, birth));
             }
         }
         at.checked_add(last)
@@ -672,7 +614,7 @@ impl Runtime {
         }
     }
     /// Places a continuous `eventfollow` node at its parent's position of each
-    /// emission tick up to `time` (local) and solves that instant, so a
+    /// emission tick up to `time` (local) and admits its birth there, so a
     /// worldspace birth keeps the parent position of its own birth instant
     /// whatever the frame cadence (decision `particles/eventfollow-continuous-child`).
     fn place_follow_births(
@@ -681,18 +623,12 @@ impl Runtime {
         spawn: Spawn,
         time: Duration,
         draws: &mut [&mut EventState],
-        atlases: &[atlas::Draw],
     ) -> Result<(), RenderError> {
         let owner = self.nodes[node].owner;
-        let rate = f64::from(draws[node].simulation.rate);
-        let end = draws[node]
-            .simulation
-            .pool
-            .as_ref()
-            .and_then(|pool| pool.end);
+        let end = draws[node].simulation.schedule.end;
         loop {
             let tick = self.follow_ticks[node];
-            let born = EmissionPool::tick_time(tick, rate)?;
+            let born = draws[node].simulation.schedule.emitter.tick_time(tick)?;
             if born > time || end.is_none_or(|end| born >= end) {
                 return Ok(());
             }
@@ -705,11 +641,7 @@ impl Runtime {
             self.place(node, offset, draws)?;
             let draw = &mut draws[node];
             draw.simulation.set_model(draw.params.model)?;
-            let playback = draw.atlas.map(|index| &atlases[index].playback);
-            let frame =
-                draw.simulation
-                    .snapshot_with_atlas_budget(born, playback, &mut self.work)?;
-            draw.simulation.recycle(frame);
+            draw.simulation.admit(born, &mut self.work)?;
             self.follow_ticks[node] = tick + 1;
         }
     }
@@ -727,7 +659,7 @@ impl Runtime {
         let empty = self.slots[slot]
             .direct
             .iter()
-            .all(|node| draws[*node].simulation.burst_finished)
+            .all(|node| draws[*node].simulation.is_over())
             && self.slots[slot]
                 .descendants
                 .clone()
@@ -743,17 +675,15 @@ impl Runtime {
 fn particle_offset(
     draw: &EventState,
     current: [f32; 3],
-    endpoint: &Instance,
+    endpoint: [f32; 3],
 ) -> Result<[f32; 3], RenderError> {
     let offset: [f64; 3] = std::array::from_fn(|row| {
-        if draw.simulation.worldspace.is_some() {
-            return f64::from(endpoint.position_size[row]) - f64::from(draw.base_model[3][row]);
+        if draw.simulation.is_worldspace() {
+            return f64::from(endpoint[row]) - f64::from(draw.base_model[3][row]);
         }
         f64::from(current[row])
             + (0..3)
-                .map(|axis| {
-                    f64::from(draw.base_model[axis][row]) * f64::from(endpoint.position_size[axis])
-                })
+                .map(|axis| f64::from(draw.base_model[axis][row]) * f64::from(endpoint[axis]))
                 .sum::<f64>()
     });
     if offset

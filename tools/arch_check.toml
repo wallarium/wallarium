@@ -566,27 +566,6 @@ count = 2
 
 [[exception]]
 check = "cfg-test"
-path = "crates/wlr-render/src/particles.rs"
-reason = "Particles expose test counters and switches for reference births, batching and caching."
-debt = "architecture-test-seams-in-production-types"
-count = 8
-
-[[exception]]
-check = "cfg-test"
-path = "crates/wlr-render/src/particles/continuous.rs"
-reason = "Continuous particle emission counts parallel requests for tests."
-debt = "architecture-test-seams-in-production-types"
-count = 2
-
-[[exception]]
-check = "cfg-test"
-path = "crates/wlr-render/src/particles/worldspace.rs"
-reason = "World-space particles count basis calculations for tests."
-debt = "architecture-test-seams-in-production-types"
-count = 2
-
-[[exception]]
-check = "cfg-test"
 path = "crates/wlr-render/src/preparation.rs"
 reason = "GPU preparation accepts a test hook to inject an out-of-memory error."
 debt = "architecture-test-seams-in-production-types"

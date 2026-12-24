@@ -98,7 +98,7 @@ fn effective_lifetime_controls_capacity_drop_death_replay_and_prewarm() {
         let system = &mut scene.particles[0];
         let mut incremental = Simulation::new(system, SEED).unwrap();
         assert!(
-            incremental.pool.is_some(),
+            incremental.schedule.emitter.remembers(),
             "effective lifetime must select saturation path"
         );
         for second in 1..expiry {
@@ -109,20 +109,15 @@ fn effective_lifetime_controls_capacity_drop_death_replay_and_prewarm() {
                     .len(),
                 1
             );
-            assert_eq!(
-                incremental.pool.as_ref().unwrap().admitted,
-                1,
-                "full-pool births are dropped"
-            );
+            assert_eq!(incremental.admitted(), 1, "full-pool births are dropped");
         }
         let just_before = Duration::from_secs(expiry) - Duration::from_micros(1);
         assert_eq!(incremental.snapshot(just_before).unwrap().len(), 1);
-        assert_eq!(incremental.pool.as_ref().unwrap().admitted, 1);
+        assert_eq!(incremental.admitted(), 1);
         let at_expiry = incremental.snapshot(Duration::from_secs(expiry)).unwrap();
-        let pool = incremental.pool.as_ref().unwrap();
-        assert_eq!(pool.admitted, 2);
-        assert_eq!(pool.living.get(&2), Some(&Duration::from_secs(expiry)));
-        assert!(!pool.living.contains_key(&1));
+        assert_eq!(incremental.admitted(), 2);
+        assert_eq!(incremental.born(2), Some(Duration::from_secs(expiry)));
+        assert_eq!(incremental.born(1), None);
         assert_eq!(at_expiry, vec![incremental.particle(2, 0.).unwrap()]);
         let after = Duration::from_secs(expiry) + Duration::from_micros(1);
         let after_frame = incremental.snapshot(after).unwrap();
@@ -132,11 +127,7 @@ fn effective_lifetime_controls_capacity_drop_death_replay_and_prewarm() {
             seek.snapshot(just_before).unwrap(),
             incremental.snapshot(just_before).unwrap()
         );
-        assert_eq!(
-            seek.pool.as_ref().unwrap().admitted,
-            1,
-            "backward replay restores dropped ticks"
-        );
+        assert_eq!(seek.admitted(), 1, "backward replay restores dropped ticks");
         system.start_time = after.as_secs_f32();
         let mut prewarmed = Simulation::new(system, SEED).unwrap();
         // Use the rounded public f32 prewarm timestamp for the comparison too.
@@ -150,10 +141,20 @@ fn effective_lifetime_controls_capacity_drop_death_replay_and_prewarm() {
     system.rate = 1.;
     system.max_count = 3;
     system.lifetime = [2.; 2];
-    assert!(Simulation::new(&system, SEED).unwrap().pool.is_none());
+    assert!(
+        !Simulation::new(&system, SEED)
+            .unwrap()
+            .schedule
+            .emitter
+            .remembers()
+    );
     system.lifetime = [4.; 2];
     assert!(
-        Simulation::new(&system, SEED).unwrap().pool.is_some(),
+        Simulation::new(&system, SEED)
+            .unwrap()
+            .schedule
+            .emitter
+            .remembers(),
         "effective endpoint selects pool path"
     );
 }
