@@ -319,9 +319,12 @@ mod tests {
         let socket = dir.join(instance::SOCKET_FILE);
         let listener = std::os::unix::net::UnixListener::bind(socket).expect("a socket");
         std::thread::spawn(move || listener.incoming().for_each(drop));
-        let error = instance::close(&dir, Some(rustix::process::getpid().as_raw_nonzero().get()))
-            .expect_err("it is open");
-        assert_eq!(error.to_string(), "the window is still open");
+        // It drops some connections before the word is written, and some after.
+        for _ in 0..200 {
+            let process = rustix::process::getpid().as_raw_nonzero().get();
+            let error = instance::close(&dir, Some(process)).expect_err("it is open");
+            assert_eq!(error.to_string(), "the window is still open");
+        }
     }
 
     #[test]
