@@ -87,7 +87,8 @@ fn a_preset_is_shown_over_its_base_with_the_sound_of_the_base() {
     let Planned::Show(shown) = &resolved.monitors["DP-1"] else {
         panic!("{resolved:?}");
     };
-    assert_eq!(shown.project, preset);
+    assert_eq!(shown.preset.as_ref(), Some(&preset));
+    assert_eq!(shown.project, base);
     assert_eq!(shown.dependencies[0].root, base);
     assert!(
         shown
@@ -103,7 +104,9 @@ fn a_preset_is_shown_over_its_base_with_the_sound_of_the_base() {
     assert_eq!(remark.key, "wallpaper.11.properties.size");
     assert_eq!(remark.kind, RemarkKind::Property(RejectionCode::OutOfRange));
     // The service takes what comes out.
-    crate::config::Assignment::from_wire(shown).expect("a valid assignment");
+    let taken = crate::config::Assignment::from_wire(shown).expect("a valid assignment");
+    let resolved = crate::project_selection::resolve_assignment(&taken).expect("it resolves");
+    assert_eq!(resolved.base_root(), base);
 }
 
 #[test]

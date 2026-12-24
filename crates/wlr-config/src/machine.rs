@@ -61,7 +61,8 @@ pub struct Project {
     pub base: Option<Base>,
     /// Speeds it can play at; `None`: only its own.
     pub speeds: Option<RangeInclusive<PlaybackRate>>,
-    /// Projects it is made of.
+    /// The projects a preset is laid over: its own base first, the wallpaper
+    /// last.
     pub dependencies: Vec<Dependency>,
     /// Wallpaper Engine assets, if it needs them.
     pub assets: Option<PathBuf>,

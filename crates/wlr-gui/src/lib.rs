@@ -18,6 +18,7 @@ pub mod apply_truth;
 pub mod assign;
 pub mod capability;
 pub mod catalog;
+pub mod change;
 pub mod desktop_warning;
 pub mod errors;
 pub mod fit;

@@ -146,9 +146,10 @@ fn the_long_example_gives_each_monitor_its_own() {
     assert_eq!(lg.properties["city"], text("Казань"));
 
     let laptop = shown(&resolved, "eDP-1");
-    assert_eq!(laptop.project, Path::new("/shelf/3301122334"));
+    let preset = laptop.preset.as_deref();
+    assert_eq!(preset, Some(Path::new("/shelf/3301122334")));
+    assert_eq!(laptop.project, Path::new("/shelf/2282120494"));
     assert_eq!(laptop.dependencies.len(), 1);
-    assert_eq!(laptop.preset, None);
     assert_eq!(
         laptop.playback_rate, None,
         "the speed is of another section"
