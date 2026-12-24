@@ -2023,13 +2023,6 @@ impl Server {
             .get(name)
             .is_none_or(|slot| slot.phase == Phase::Live)
     }
-    /// Recovery waits only for the audio owners of the outputs it recovers.
-    /// Another output's live actor is not a leftover of this failure.
-    pub(super) fn recovery_audio_retired(&self, assignments: &[Assignment]) -> bool {
-        assignments
-            .iter()
-            .all(|assignment| !self.audio.contains_key(&assignment.output))
-    }
     /// Hands the hosted sound of Shared group `key` (`@shared:<id>`) from its
     /// running generation `from` to its make-before-break candidate `to`
     /// once the running one reached `RetiringOld` (decision `shared/group-make-before-break`). Until then

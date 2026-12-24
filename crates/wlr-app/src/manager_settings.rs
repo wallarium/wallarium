@@ -1213,6 +1213,8 @@ impl Server {
             self.commit_live(changes)?;
             conn.finish(self)
         } else {
+            let by_file = plan.started.difference(&prepared.named);
+            self.named_by_file = by_file.cloned().collect();
             let command = ManagerCommand::Apply {
                 config: document,
                 outputs: Some(touched.clone()),
@@ -1376,9 +1378,17 @@ impl Server {
     /// to.
     fn fall_back_to_last_shown(&self, desk: &Desk) {
         for (output, shown) in self.seen_outputs.last_shown() {
-            let empty = !self.desired.contains_key(output) && !self.rejections.owes(output);
-            if empty && !self.seen_outputs.stopped.contains(output) {
-                let state = self.state.outputs.get(output);
+            let state = self.state.outputs.get(output);
+            // It was tried and never came up, or could not even be tried.
+            let failed = self.launch_stop(output).is_some()
+                && !self.owners(output).has_process()
+                && state.is_some_and(|state| state.confirmed.is_none());
+            let empty = failed || !self.desired.contains_key(output);
+            let stopped = match self.desired.get(output) {
+                Some(_) => !self.enabled.contains(output),
+                None => self.seen_outputs.stopped.contains(output),
+            };
+            if empty && !stopped && !self.rejections.owes(output) {
                 let why = state.and_then(|state| state.last_failure.clone());
                 desk.fall_back(output, shown, why);
             }

@@ -685,7 +685,7 @@ fn web_crash_with_empty_browser_scope_enters_restart_backoff() {
 
     // Take the planned retry and stand in for its successful presentation.
     server.attempts.get_mut("A").unwrap().resume(due);
-    server.state.recovered("A").unwrap();
+    server.state.recovered("A");
     server.state.outputs.get_mut("A").unwrap().running = true;
     let (mut fresh, _fresh_peer) = fixture.cpu_worker("A");
     fresh.ticket.request += 1;
@@ -990,20 +990,13 @@ fn web_browser_force_kill_waits_for_reap_and_release_waits_for_empty_scope() {
 #[test]
 fn unscoped_web_crash_is_held_until_a_command_answers_it() {
     let mut fixture = Fixture::new();
-    let (assignment, ticket, _peer) = showing_web(&mut fixture, false);
+    let (_, ticket, _peer) = showing_web(&mut fixture, false);
     let server = &mut fixture.server;
     server
         .recovery
         .close(ticket, "test retirement", Instant::now());
     let worker = server.active.get_mut("A").unwrap();
     worker.owned.request_stop().unwrap();
-    assert!(
-        server
-            .validate_recovery(std::slice::from_ref(&assignment))
-            .is_err(),
-        "its root was not reaped yet"
-    );
-    let worker = server.active.get_mut("A").unwrap();
     revision_wait_unobserved(worker);
     server.poll().unwrap();
     assert!(server.recovery.generations[&ticket.request].root_reaped);
@@ -1017,8 +1010,7 @@ fn unscoped_web_crash_is_held_until_a_command_answers_it() {
     assert!(!server.recovery.shutdown_started());
     assert!(server.recovery.shutdown_unclean());
 
-    assert!(server.validate_recovery(&[assignment]).is_ok());
-    server.recover_output("A").unwrap();
+    server.recover_output("A");
     // This test has no process to start next.
     server.enabled.remove("A");
     server.poll_owned_recovery_at(later).unwrap();
@@ -2305,7 +2297,7 @@ fn a_command_releases_a_process_whose_end_nothing_can_prove() {
 }
 
 /// While the root of such a process lives, another wallpaper waits for it and
-/// `recover` is refused.
+/// so does `recover`.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_waits_for_the_live_root_of_a_process_without_a_scope() {
@@ -2335,7 +2327,9 @@ fn a_command_waits_for_the_live_root_of_a_process_without_a_scope() {
     let recover = Request::Recover {
         outputs: outputs(Some("A")),
     };
-    run_accepted(server, recover).expect_err("its root still runs");
+    run_accepted(server, recover).unwrap();
+    assert!(server.candidates.is_empty(), "its root still runs");
+    assert!(server.launch_owed_for("A"));
     choose(server, &next);
     server
         .poll_owned_recovery_at(Instant::now() + 2 * FORCE_DELAY)
@@ -2372,7 +2366,7 @@ fn a_saved_doubt_needs_an_answer_in_the_next_service() {
     );
     let mut next = crate::manager_runtime::tests::next_service(&mut fixture, false);
     assert!(next.output_requires_recovery("A"));
-    next.recover_output("A").unwrap();
+    next.recover_output("A");
     assert!(!next.output_requires_recovery("A"));
     assert!(next.previous_doubts.is_empty());
 
@@ -2423,8 +2417,8 @@ enum WaitEnd {
 }
 
 /// The user's choice answers the doubt itself. However the change that made it
-/// ends, the process stays answered for and a later command is accepted. Only
-/// a wait for the process that ran out asks again.
+/// ends, the process stays answered for. Only a wait for the process that ran
+/// out asks again, and `start` answers that too.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_answer_to_a_doubt_outlives_the_change_that_gave_it() {
@@ -2484,12 +2478,9 @@ fn the_answer_to_a_doubt_outlives_the_change_that_gave_it() {
         let start = Request::Start {
             outputs: outputs(Some("A")),
         };
-        assert_eq!(run_accepted(server, start).is_err(), ran_out, "{end:?}");
-        if ran_out {
-            // Another choice answers it again, for one more wait.
-            choose(server, &other);
-            assert!(!server.output_requires_recovery("A"));
-        }
+        // It answers the doubt again, for one more wait.
+        run_accepted(server, start).unwrap();
+        assert!(!server.output_requires_recovery("A"), "{end:?}");
         server.poll().unwrap();
         assert!(server.launch_owed_for("A"), "{end:?}: it waits again");
     }

@@ -621,6 +621,10 @@ impl Server {
         let now = Instant::now();
         for name in named {
             self.restore_sound(name);
+            if asked == Asked::Start {
+                // Whoever starts a wallpaper gives the process before it time.
+                self.answer_doubts(name);
+            }
             if asked == Asked::Choice {
                 self.reread_files(name);
             }
@@ -645,7 +649,8 @@ impl Server {
                 _ if !named.contains(name) => attempts.resume_with_neighbour(),
                 Asked::Choice | Asked::Recover => attempts.choose(refusal_key(wanted)),
                 Asked::Start => {
-                    // One that waits for `recover` was refused before.
+                    // One that waits for `recover` keeps its stop: the change
+                    // ends with that reason.
                     let _ = attempts.start();
                 }
                 Asked::Edit if changed => attempts.edit(refusal_key(wanted), now),
@@ -1257,7 +1262,14 @@ impl Server {
     pub(super) fn restart_status(&self, name: &str) -> Option<ProcessRestart> {
         if let Some(peer) = self.waited_peer(name) {
             // They start together: what holds the peer back holds this one.
-            return self.restart_status(&peer);
+            let mut restart = self.restart_status(&peer)?;
+            let (code, why) = match restart.reason.take() {
+                Some(problem) => (problem.code, problem.message.unwrap_or_default()),
+                None => (ProblemCode::ProcessExited, String::new()),
+            };
+            let reason = format!("waits for output {peer}, which shares its process: {why}");
+            restart.reason = Some(crate::manager::problem(code, &reason));
+            return Some(restart);
         }
         let wanted = self.desired.get(name)?;
         let attempts = self.attempts.get(name);
