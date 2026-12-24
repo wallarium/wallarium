@@ -12,11 +12,12 @@
 # Size warnings have no exceptions.
 [deps]
 wlr-app = [
-    "wlr-audio", "wlr-content", "wlr-control", "wlr-host-env", "wlr-platform",
-    "wlr-process", "wlr-render", "wlr-script", "wlr-shader-worker", "wlr-video",
-    "wlr-web",
+    "wlr-audio", "wlr-config", "wlr-content", "wlr-control", "wlr-host-env",
+    "wlr-platform", "wlr-process", "wlr-render", "wlr-script", "wlr-shader-worker",
+    "wlr-video", "wlr-web",
 ]
 wlr-audio = []
+wlr-config = ["wlr-control"]
 wlr-content = ["wlr-cpu", "wlr-script-protocol"]
 wlr-control = ["wlr-process"]
 wlr-cpu = []

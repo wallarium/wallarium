@@ -58,7 +58,6 @@ pub mod thumbs;
 pub mod toasts;
 pub mod tray;
 pub mod tray_host;
-pub mod untrusted_file;
 pub mod wallpaper_audio;
 
 #[cfg(test)]

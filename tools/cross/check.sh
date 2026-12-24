@@ -13,7 +13,7 @@
 # and through (fds, AF_UNIX, rlimits), Windows needs the stage-2 manager split.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-crates="-p wlr-content -p wlr-cpu -p wlr-render -p wlr-script -p wlr-script-protocol -p wlr-control -p wlr-shader-worker -p wlr-host-env -p wlr-audio -p wlr-platform -p wlr-video -p wlr-web"
+crates="-p wlr-content -p wlr-cpu -p wlr-render -p wlr-script -p wlr-script-protocol -p wlr-control -p wlr-config -p wlr-shader-worker -p wlr-host-env -p wlr-audio -p wlr-platform -p wlr-video -p wlr-web"
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-${CARGO_TARGET_DIR:-$here/../../target}/zig-cache}"
 # Warnings fail the gate, like clippy -D warnings. RUSTFLAGS replaces
 # .cargo/config.toml rustflags, so frame pointers are repeated here.

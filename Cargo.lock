@@ -5856,6 +5856,7 @@ dependencies = [
  "tempfile",
  "wgpu",
  "wlr-audio",
+ "wlr-config",
  "wlr-content",
  "wlr-control",
  "wlr-host-env",
@@ -5877,6 +5878,14 @@ dependencies = [
  "rustfft",
  "thiserror 2.0.18",
  "wlr-audio",
+]
+
+[[package]]
+name = "wlr-config"
+version = "0.1.0"
+dependencies = [
+ "toml_edit",
+ "wlr-control",
 ]
 
 [[package]]
@@ -5939,7 +5948,6 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
- "sys-locale",
  "thiserror 2.0.18",
  "wayland-backend",
  "wayland-client",
@@ -5959,6 +5967,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sys-locale",
  "tempfile",
  "thiserror 2.0.18",
 ]
