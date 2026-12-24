@@ -207,3 +207,28 @@ fn a_property_takes_the_type_the_wallpaper_gives_it() {
         assert_eq!(ask(property, value), Err(refused), "{property}");
     }
 }
+
+/// The window calls a wallpaper by the folders of the file, and the service looks
+/// for that name in the folders of the same file. The window reads this text in
+/// `prefs::tests::folders_come_from_the_settings_file`.
+#[test]
+fn a_name_from_the_folders_of_the_file_leads_back_to_the_wallpaper() {
+    let home = Home::new();
+    let scene = json!({"type": "scene", "file": "scene.json"});
+    let mine = home.put("Wallpapers/aurora", &scene);
+    let steam = home.workshop(123, &scene);
+    let outside = home.put("Downloads/лес", &scene);
+    let settings = read(b"[library]\nfolders = [\"~/Wallpapers\"]\n");
+    let settings = settings.settings.expect("TOML");
+    let library = home.library(&settings);
+    for (directory, name) in [
+        (&mine, "aurora"),
+        (&steam, "123"),
+        (&outside, "~/Downloads/лес"),
+    ] {
+        let called = library.places().name_of(directory);
+        assert_eq!(called.as_deref(), Some(name));
+        let name = WallpaperName::parse(name).expect("a name for the file");
+        assert_eq!(library.find(&name).as_ref(), Some(directory));
+    }
+}

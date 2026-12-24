@@ -63,6 +63,12 @@ pub fn app_dir(kind: Kind, var: &dyn Fn(&str) -> Option<OsString>) -> Option<Pat
     base_dir(Os::CURRENT, kind, var).map(|base| base.join(APP_DIR))
 }
 
+/// The settings file of the person, which the application, the service and the
+/// commands share; `None` as [`app_dir`].
+pub fn settings_file(var: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    app_dir(Kind::Config, var).map(|dir| dir.join("config.toml"))
+}
+
 /// The per-user base directory of `kind` under the conventions of `os`, with
 /// environment variables read through `var` (see the table in the module
 /// documentation). `None` when the needed variable is unset or relative.

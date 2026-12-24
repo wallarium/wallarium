@@ -786,7 +786,7 @@ impl App {
     /// Creates the controller, wires callbacks and starts background work.
     pub fn install(window: &AppWindow, options: Options) -> anyhow::Result<()> {
         let cache_dir = wlr_gui::paths::cache_dir();
-        let settings_path = settings_keeper::file();
+        let settings_path = wlr_gui::paths::settings_file();
         let seen = settings_path.as_deref().map(Seen::now);
         let home = wlr_gui::paths::home();
         let prefs = seen
@@ -5464,6 +5464,7 @@ mod tests {
                 size: 0,
             },
             base: None,
+            missing: None,
             name: None,
         }
     }

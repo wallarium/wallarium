@@ -85,11 +85,11 @@ pub fn static_verdict(entry: &CatalogEntry) -> Compat {
         ProjectType::Unknown => Compat::Unsupported {
             reason: UnsupportedReason::UnknownType,
         },
-        ProjectType::Preset => match &entry.meta.dependency {
-            Some(id) if entry.base.is_none() => Compat::Unsupported {
+        ProjectType::Preset => match &entry.missing {
+            Some(id) => Compat::Unsupported {
                 reason: UnsupportedReason::MissingDependency { id: id.clone() },
             },
-            _ => Compat::Unknown,
+            None => Compat::Unknown,
         },
         ProjectType::Scene | ProjectType::Video | ProjectType::Web => Compat::Unknown,
     }
@@ -148,6 +148,7 @@ mod tests {
                 size: 0,
             },
             base: None,
+            missing: None,
             name: None,
         }
     }
@@ -173,7 +174,10 @@ mod tests {
         let app = entry("11", r#"{"type":"application"}"#);
         let odd = entry("12", r#"{"type":"gizmo"}"#);
         let preset_ok = preset_over("13", &base);
-        let preset_missing = entry("14", r#"{"dependency":"99"}"#);
+        let preset_missing = CatalogEntry {
+            missing: Some("99".into()),
+            ..entry("14", r#"{"dependency":"99"}"#)
+        };
         assert_eq!(static_verdict(&base), Compat::Unknown);
         assert!(!static_verdict(&app).is_usable());
         assert!(matches!(

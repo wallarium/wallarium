@@ -31,9 +31,9 @@ pub fn cache_dir() -> Option<PathBuf> {
     app_dir(Kind::Cache).map(|dir| dir.join("gui"))
 }
 
-/// Config root of the GUI: `<config>/wallarium`.
-pub fn config_dir() -> Option<PathBuf> {
-    app_dir(Kind::Config)
+/// The settings file, `<config>/wallarium/config.toml`.
+pub fn settings_file() -> Option<PathBuf> {
+    wlr_host_env::user_dirs::settings_file(&env)
 }
 
 /// What the programs remember on this machine: `<state>/wallarium`. The service

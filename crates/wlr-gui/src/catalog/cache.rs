@@ -278,6 +278,7 @@ mod tests {
             added: 1,
             stamp: Stamp { mtime_ns: 5, size },
             base: None,
+            missing: None,
             name: None,
         }
     }

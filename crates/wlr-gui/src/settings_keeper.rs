@@ -6,7 +6,7 @@
 
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     thread::JoinHandle,
     time::Duration,
@@ -16,11 +16,6 @@ use wlr_config::{Busy, Change, ReadError, Settings, SettingsFile, UpdateError};
 use wlr_control::socket_watch::Waker;
 
 use crate::{prefs::Prefs, tr};
-
-/// `config.toml` in the configuration directory ([`crate::paths::config_dir`]).
-pub fn file() -> Option<PathBuf> {
-    crate::paths::config_dir().map(|dir| dir.join("config.toml"))
-}
 
 /// Why the application cannot change its settings now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +132,7 @@ fn unreadable(error: &ReadError) -> String {
 /// The settings for a program that only reads them: the tray, the commands
 /// without a window. What cannot be read is the default.
 pub fn read_prefs() -> Prefs {
-    let Some(path) = file() else {
+    let Some(path) = crate::paths::settings_file() else {
         return Prefs::default();
     };
     let seen = Seen::now(&path);

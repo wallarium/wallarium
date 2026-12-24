@@ -7,7 +7,7 @@
 use std::{
     borrow::Cow,
     io::Write as _,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use anyhow::{Result, bail};
@@ -45,7 +45,7 @@ fn check(file: Option<&Path>, language: Language) -> Result<()> {
     let say = Say(language);
     let path = match file {
         Some(file) => file.to_owned(),
-        None => match default_file() {
+        None => match user_dirs::settings_file(&|name| std::env::var_os(name)) {
             Some(file) => file,
             None => {
                 eprintln!(
@@ -124,12 +124,6 @@ fn check(file: Option<&Path>, language: Language) -> Result<()> {
     // Every problem is printed; `main` would add an error line of its own.
     out.flush()?;
     std::process::exit(1);
-}
-
-/// `config.toml` in the settings directory of the user.
-fn default_file() -> Option<PathBuf> {
-    user_dirs::app_dir(user_dirs::Kind::Config, &|name| std::env::var_os(name))
-        .map(|dir| dir.join("config.toml"))
 }
 
 /// Why the file cannot be read and what to do about it.
