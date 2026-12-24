@@ -156,7 +156,7 @@ FPS: average and, in brackets, the worst second. Higher is smoother; the limit i
 
 | | Silence | Bfg Division | Rip & Tear |
 |---|---:|---:|---:|
-| **Wallarium NEXT_VERSION** | **60** (60) | **56–57** (49) | **55** (52) |
+| **Wallarium 0.2.0** | **60** (60) | **56–57** (49) | **55** (52) |
 | Waywallen 0.7.2 | 17 (17) | 16 (16) | 16 (16) |
 | linux-wallpaperengine a0ddce5: no fire or sparks ² | 59 (60) | 59 (60) | 59 (59) |
 | linux-wallpaperengine a0ddce5, earlier particle shader ² | 5 (5) | 5 (5) | 5 (5) |

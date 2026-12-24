@@ -28,13 +28,13 @@
 FFmpeg 6, 7, 8 и 9, они ставятся вместе с пакетом `ffmpeg`. С другими версиями FFmpeg видео
 декодируется на процессоре.
 
-Скачайте `wallarium-NEXT_VERSION-x86_64-linux.tar.zst` и файл `.sha256` со
+Скачайте `wallarium-0.2.0-x86_64-linux.tar.zst` и файл `.sha256` со
 [страницы выпусков](https://github.com/wallarium/wallarium/releases/latest). Затем:
 
 ```sh
-sha256sum -c wallarium-NEXT_VERSION-x86_64-linux.tar.zst.sha256
-tar --zstd -xf wallarium-NEXT_VERSION-x86_64-linux.tar.zst
-cd wallarium-NEXT_VERSION-x86_64-linux
+sha256sum -c wallarium-0.2.0-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.2.0-x86_64-linux.tar.zst
+cd wallarium-0.2.0-x86_64-linux
 ./install.sh
 ```
 

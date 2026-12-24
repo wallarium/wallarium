@@ -28,13 +28,13 @@ Hardware video decoding uses the FFmpeg libraries of your distribution: FFmpeg 6
 supported, and the `ffmpeg` package brings them. With another FFmpeg version videos still play,
 decoded on the CPU.
 
-Download `wallarium-NEXT_VERSION-x86_64-linux.tar.zst` and the `.sha256` file next to it from the
+Download `wallarium-0.2.0-x86_64-linux.tar.zst` and the `.sha256` file next to it from the
 [releases page](https://github.com/wallarium/wallarium/releases/latest). Then:
 
 ```sh
-sha256sum -c wallarium-NEXT_VERSION-x86_64-linux.tar.zst.sha256
-tar --zstd -xf wallarium-NEXT_VERSION-x86_64-linux.tar.zst
-cd wallarium-NEXT_VERSION-x86_64-linux
+sha256sum -c wallarium-0.2.0-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.2.0-x86_64-linux.tar.zst
+cd wallarium-0.2.0-x86_64-linux
 ./install.sh
 ```
 

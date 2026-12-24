@@ -1,6 +1,6 @@
 # Benchmarks, 2026-12-23 and 2026-12-24
 
-Wallarium NEXT_VERSION, [Waywallen](https://github.com/waywallen/waywallen) 0.7.2 and
+Wallarium 0.2.0, [Waywallen](https://github.com/waywallen/waywallen) 0.7.2 and
 [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) a0ddce5 on one computer: five wallpapers, one monitor and two, and a heavy scene,
 DOOM Visualizer.
 
@@ -527,7 +527,7 @@ Measured with build c85e06e. The window has been reworked since (catalog and wal
 - **Control:** Waywallen ran Abstract Landscape on DP-1 again before and after the second series. CPU rose from 16.7 to 17.5 % of a core, board power
   fell from 18.7 to 17.8 W; memory, frames and start were the same. GPU load × clock rose from 17.5 to 21.5 and the p99 interval from 18.2 to
   20.7 ms, so do not compare the players by these two. The virtual outputs had no such control.
-- **Versions:** Wallarium c5393f25, a build on the way from 0.1.0 to the next version, with CEF 158.0.7; Waywallen 0.7.2 with open-wallpaper-engine 0.4.3, official release files;
+- **Versions:** Wallarium c5393f25, a build on the way from 0.1.0 to 0.2.0, with CEF 158.0.7; Waywallen 0.7.2 with open-wallpaper-engine 0.4.3, official release files;
   linux-wallpaperengine a0ddce5, a Release build as its README advises, packaged for Arch.
 - **Settings:** 60 fps limit (the default is 30 in all three), sound off, audio analysis off except in the stress test, transitions off in Waywallen, an empty
   profile for each player. linux-wallpaperengine runs both monitors from one process.

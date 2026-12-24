@@ -27,7 +27,7 @@ Both sides send one JSON object a line, in UTF-8. A line is shorter than 1 MiB. 
 ```
 
 ```json
-{"hello":{"core":1,"server":"wallarium/NEXT_VERSION","capabilities":["subscribe","pictures","wallpaper-audio"]}}
+{"hello":{"core":1,"server":"wallarium/0.2.0","capabilities":["subscribe","pictures","wallpaper-audio"]}}
 ```
 
 Check `capabilities` for what you need. A version the service does not speak is refused, and `supported` names the

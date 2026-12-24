@@ -1,6 +1,6 @@
 # Замеры, 23 и 24.12.2026
 
-Wallarium NEXT_VERSION, [Waywallen](https://github.com/waywallen/waywallen) 0.7.2 и
+Wallarium 0.2.0, [Waywallen](https://github.com/waywallen/waywallen) 0.7.2 и
 [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) a0ddce5 на одном компьютере: пять обоев, один монитор и два, и тяжёлая сцена —
 DOOM Visualizer.
 
@@ -526,7 +526,7 @@ Wallarium: сборка c5393f25, 24.12.2026. Две другие програм
 - **Контроль:** Waywallen ещё раз прошёл Abstract Landscape на DP-1 до и после второй серии. CPU вырос с 16,7 до 17,5 % ядра, мощность платы упала
   с 18,7 до 17,8 Вт; память, кадры и запуск те же. Загрузка GPU × частота выросла с 17,5 до 21,5, а интервал p99 — с 18,2 до 20,7 мс, поэтому по
   этим двум показателям программы не сравнивайте. Для виртуальных выходов такого контроля нет.
-- **Версии:** Wallarium c5393f25, сборка между 0.1.0 и следующей версией, с CEF 158.0.7; Waywallen 0.7.2 с open-wallpaper-engine 0.4.3, официальные файлы выпусков;
+- **Версии:** Wallarium c5393f25, сборка между 0.1.0 и 0.2.0, с CEF 158.0.7; Waywallen 0.7.2 с open-wallpaper-engine 0.4.3, официальные файлы выпусков;
   linux-wallpaperengine a0ddce5, сборка Release, как советует его README, в виде пакета Arch.
 - **Настройки:** предел 60 к/с (по умолчанию у всех 30), звук и его анализ выключены (в испытании нагрузкой анализ включён), у Waywallen выключены переходы, у каждой программы
   пустой профиль. linux-wallpaperengine ведёт оба монитора одним процессом.

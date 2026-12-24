@@ -28,7 +28,7 @@
 ```
 
 ```json
-{"hello":{"core":1,"server":"wallarium/NEXT_VERSION","capabilities":["subscribe","pictures","wallpaper-audio"]}}
+{"hello":{"core":1,"server":"wallarium/0.2.0","capabilities":["subscribe","pictures","wallpaper-audio"]}}
 ```
 
 Проверьте, что нужные возможности есть в `capabilities`. Если версия не поддерживается, служба отвечает ошибкой, а в `supported` указаны
