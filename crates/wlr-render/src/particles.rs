@@ -41,10 +41,15 @@ mod fireworks_tests;
 #[path = "particles/frame_blend_tests.rs"]
 mod frame_blend_tests;
 #[cfg(test)]
+#[path = "particles/late_frame_tests.rs"]
+mod late_frame_tests;
+#[cfg(test)]
 #[path = "particles/orientation_tests.rs"]
 mod orientation_tests;
 #[path = "particles/rope.rs"]
 mod rope;
+#[path = "particles/scene_clock.rs"]
+mod scene_clock;
 #[path = "particles/turbulence.rs"]
 mod turbulence;
 #[path = "particles/worldspace.rs"]
@@ -66,6 +71,10 @@ const PARALLEL_MIN_PARTICLES: usize = 512;
 /// long prewarm) replays history. A seek whose history exceeds the budget
 /// fails explicitly instead of stalling proportional to uptime.
 const MAX_FRAME_WORK: usize = 4_194_304;
+
+/// Part of [`MAX_FRAME_WORK`] the steps of a live frame may take with every
+/// particle alive; the rest is for births and followers.
+const MAX_STEP_WORK: usize = MAX_FRAME_WORK / 4 * 3;
 
 /// Charges `amount` units of [`MAX_FRAME_WORK`] to one frame's counter.
 fn charge(work: &mut usize, amount: usize) -> Result<(), RenderError> {
@@ -2426,6 +2435,22 @@ struct RangeTiming<'a> {
     range: (usize, usize),
 }
 
+/// Scene time whose steps fit into [`MAX_STEP_WORK`] with every particle alive,
+/// at least one step.
+fn longest_step(systems: &[ParticleDraw]) -> Duration {
+    let work: f64 = systems
+        .iter()
+        .map(|draw| &draw.state.simulation)
+        .filter_map(|simulation| {
+            let step = simulation.turbulence.as_ref()?.full_step_work();
+            Some(f64::from(simulation.max_count) * step as f64 * simulation.playback_rate)
+        })
+        .sum();
+    // The end of a frame falls between two steps and takes one of its own.
+    let steps = (MAX_STEP_WORK as f64 / work.max(1.) - 1.).clamp(1., 1e6);
+    Duration::from_secs_f64(steps / continuous::STEPS_PER_SECOND as f64)
+}
+
 impl ParticleDraw {
     /// Uploads one snapshot, copies its atlas pages into the prepared frame
     /// (one exact-size allocation, none without an atlas) and returns every
@@ -2460,6 +2485,9 @@ pub(crate) struct ParticleRenderer {
     has_parallax: bool,
     event_runtime: Option<event_death::Runtime>,
     frame_interval: Option<Duration>,
+    clock: scene_clock::SceneClock,
+    /// Longest step of a live frame that keeps within [`MAX_STEP_WORK`].
+    longest_step: Duration,
     pool_mode: FrameBudget,
     /// Allocation of the per-frame `&mut EventState` list handed to the event
     /// runtime; empty between frames (see [`recycle_borrows`]).
@@ -2916,9 +2944,11 @@ impl ParticleRenderer {
             .any(|system| !system.event_children.is_empty())
             .then(|| plan.finish());
         Ok(Self {
+            longest_step: longest_step(&systems),
             systems,
             event_runtime,
             frame_interval: None,
+            clock: scene_clock::SceneClock::default(),
             pool_mode: FrameBudget::default(),
             state_spare: Vec::new(),
             frame_spare: Vec::new(),
@@ -2964,6 +2994,15 @@ impl ParticleRenderer {
         self.frame_interval = interval;
     }
 
+    /// Keeps the particles of a live display from making up for its delays: one
+    /// frame advances them by at most two planned intervals of scene time.
+    pub(crate) fn set_planned_interval(&mut self, interval: Duration) {
+        self.clock.set_limits(scene_clock::Limits {
+            planned: interval.saturating_mul(2),
+            work: self.longest_step,
+        });
+    }
+
     fn solve_cost(systems: &[ParticleDraw], started: Instant) -> Duration {
         let elapsed = started.elapsed();
         let mut pool_timing = PoolTiming::default();
@@ -2986,6 +3025,19 @@ impl ParticleRenderer {
         gpu: &Gpu,
         time: Duration,
     ) -> Result<PreparedParticles, RenderError> {
+        let time = self.clock.advance(time);
+        if let Some((kept, cause)) = self.clock.overload() {
+            let cause = match cause {
+                scene_clock::Cause::LateFrames => "this computer shows frames later than planned",
+                scene_clock::Cause::WorkLimit => {
+                    "the wallpaper has more particles than one frame may move"
+                }
+            };
+            eprintln!(
+                "particles run at {:.0} % of the scene's speed: {cause}",
+                kept * 100.
+            );
+        }
         let budget = self.frame_interval;
         let pool_allowed = self.pool_mode.pool_allowed(budget);
         for draw in &mut self.systems {

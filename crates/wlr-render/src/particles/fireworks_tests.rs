@@ -60,7 +60,7 @@ fn refractive(raw: [u8; 4]) -> ParticleSystem {
     });
     system
 }
-fn scene(particles: Vec<ParticleSystem>, extent: [u32; 2]) -> Scene {
+pub(super) fn scene(particles: Vec<ParticleSystem>, extent: [u32; 2]) -> Scene {
     Scene {
         draw_order: Some(vec![SceneDraw::Particles {
             start: 0,

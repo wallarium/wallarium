@@ -748,6 +748,17 @@ impl SourceCore {
             .min()
     }
 
+    /// Longest applied interval of the outputs that show the source: a frame
+    /// comes at least this often even if the fastest one stalls.
+    fn planned_interval(&self) -> Option<Duration> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.attached && (slot.active || slot.bootstrap_candidate))
+            .map(|(index, slot)| self.applied_member_interval(index, slot))
+            .max()
+    }
+
     /// A recent successful present keeps a surface in the particles' budget.
     /// Use the applied spacing so a stalled acquire cannot stretch its window.
     fn particle_frame_interval(&self, now: Instant) -> Option<Duration> {
@@ -1322,13 +1333,20 @@ impl SourceCore {
         )
         .map_err(|_| invalid("scene epoch overflows milliseconds"))?;
         let frame_interval = self.particle_frame_interval(produced_at);
+        let planned = self
+            .planned_interval()
+            .map(|wall| crate::playback_rate::media_span(self.clock.rate(), wall));
         let producer = self
             .producer
             .as_mut()
             .expect("checked above: production needs a producer");
         // Script service keeps its cadence even if the fastest surface stalls.
         if let GroupProducer::Scene(scene) = producer {
-            scene.renderer_mut().set_frame_interval(frame_interval);
+            let renderer = scene.renderer_mut();
+            renderer.set_frame_interval(frame_interval);
+            if let Some(planned) = planned {
+                renderer.set_planned_interval(planned);
+            }
         }
         let timing = self
             .measurement
