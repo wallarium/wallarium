@@ -12,6 +12,7 @@
 //! - [`Monitor`] answers which values act on a monitor and what its section is
 //!   called.
 //! - [`resolve`] turns settings into assignments for a [`Machine`].
+//! - [`monitor_keys`] and its like spell what a program holds as keys of the file.
 //! - [`read_change`] reads a request; [`Choice`] knows where a value for certain
 //!   monitors is written.
 
@@ -23,6 +24,7 @@ mod file;
 #[path = "file_unsupported.rs"]
 mod file;
 mod file_error;
+mod keys;
 mod machine;
 mod monitor;
 mod names;
@@ -38,6 +40,7 @@ pub use choice::{Choice, Chosen};
 pub use edit::{Change, edit};
 pub use file::SettingsFile;
 pub use file_error::{Busy, ReadError, UpdateError};
+pub use keys::{monitor_keys, property_key, service_keys, sound_keys, wallpaper_keys};
 pub use machine::{Absent, Base, Library, Machine, Project};
 pub use monitor::{Effective, EffectiveMonitor, Monitor, Source, unmatched_hint};
 pub use names::{FolderName, MonitorName, OneMonitor, Shown, UserPath, WallpaperName};

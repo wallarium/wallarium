@@ -4,14 +4,15 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use wlr_control::protocol::{
-    Assignment, DesktopMode, Fit, FpsMode, PowerMode, ProjectKind, PropertyValue, RejectionCode,
-    SettingsChange,
+    Assignment, DesktopMode, Fit, FpsMode, MonitorsChange, PowerMode, ProjectKind, PropertyValue,
+    RejectionCode, SettingsChange, WallpaperChange,
 };
 
 use super::{Dice, LARGE, SMALL, Shelf, accepted, monitor, wallpaper};
 use crate::{
     Absent, Choice, Expected, Machine, Monitor, Planned, ProblemKind, Refusal, RefusalKind,
-    RemarkKind, Resolved, SectionKind, Wanted, edit, read_change, resolve,
+    RemarkKind, Resolved, SectionKind, Wanted, edit, monitor_keys, property_key, read_change,
+    resolve, service_keys, sound_keys, wallpaper_keys,
 };
 
 const DELL: &str = "DELL U2720Q";
@@ -639,4 +640,64 @@ fn a_choice_acts_on_its_monitors_only_in_any_file() {
             );
         }
     }
+}
+
+/// What a program holds, asked for key by key in an empty file, comes back.
+#[test]
+fn keys_of_an_assignment_ask_for_that_assignment() {
+    let desk = Desk::new();
+    let text = format!(
+        "{LARGE}\n[monitor.\"LG\"]\nposition = [0.25, 1]\nwallpaper = \"page\"\n\
+         [wallpaper.page]\nmouse = false\ntimezone = \"UTC\"\nrenderer = \"software\"\n\
+         frame_pacing = \"fixed\"\n[wallpaper.aurora]\nvideo_color = \"cpu\"\nspeed = 1.5\n\
+         [input]\nmouse = false\n"
+    );
+    let text = text.replace(
+        "[power]\n",
+        "[power]\nautomatic = false\nwhen_locked = \"play\"\n",
+    );
+    let before = desk.resolve(&text);
+    let mut change = service_keys(&before.manager, before.automatic);
+    for (output, name) in [
+        ("DP-1", "aurora"),
+        ("DP-2", "page"),
+        ("eDP-1", "3301122334"),
+    ] {
+        let assignment = shown(&before, output);
+        let mut set = monitor_keys(assignment);
+        set.insert("wallpaper".to_owned(), name.into());
+        change.monitors.push(MonitorsChange {
+            outputs: vec![output.to_owned()],
+            set,
+        });
+        let properties = assignment.properties.iter();
+        change.wallpapers.push(WallpaperChange {
+            wallpaper: name.into(),
+            set: wallpaper_keys(assignment),
+            properties: properties
+                .filter_map(|(name, value)| Some((name.clone(), property_key(value)?)))
+                .collect(),
+            outputs: None,
+        });
+    }
+    let sound = &before.sound[Path::new("/shelf/2282120494")];
+    change.wallpapers.push(WallpaperChange {
+        wallpaper: "2282120494".into(),
+        set: sound_keys(sound),
+        properties: Default::default(),
+        outputs: None,
+    });
+    let after = desk.after("", serde_json::to_value(&change).expect("JSON"));
+    let after = desk.resolve(&after);
+    assert_eq!(after.monitors, before.monitors);
+    assert_eq!(after.manager, before.manager);
+    assert_eq!(after.automatic, before.automatic);
+    assert_eq!(after.sound, before.sound);
+}
+
+#[test]
+fn a_colour_is_spelled_as_people_do() {
+    let spelled = |color| property_key(&PropertyValue::Color(color)).expect("a colour");
+    assert_eq!(spelled([0.2, 0.4, 0.8]), "#3366cc");
+    assert_eq!(spelled([0.1234, 0.0, 1.0]), "0.1234 0 1");
 }

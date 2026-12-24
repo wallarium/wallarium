@@ -1548,7 +1548,7 @@ fn frames_round_trip_with_exact_envelopes() {
     );
     // A stale `expected_audio` answers with the wallpaper's current sound.
     let mut conflict = ErrorBody::new(ErrorCode::Conflict, "changed");
-    conflict.audio = Some(WallpaperAudio::default());
+    conflict.audio = Some(Box::default());
     exact(
         &ServerFrame::Error {
             id: Some(4),
@@ -1556,10 +1556,10 @@ fn frames_round_trip_with_exact_envelopes() {
         },
         json!({"id":4,"error":{"code":"conflict","message":"changed","audio":{}}}),
     );
-    conflict.audio = Some(WallpaperAudio {
+    conflict.audio = Some(Box::new(WallpaperAudio {
         volume: Some(26),
         ..WallpaperAudio::default()
-    });
+    }));
     exact(
         &ServerFrame::Error {
             id: Some(4),

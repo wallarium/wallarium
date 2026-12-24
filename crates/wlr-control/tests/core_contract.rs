@@ -181,7 +181,7 @@ fn every_answer_is_told_whole_and_nothing_more() {
         json!({"id":1,"offer":{"token":7}})
     );
     let mut error = ErrorBody::new(ErrorCode::Conflict, "take the current sound in this error");
-    error.audio = Some(WallpaperAudio::default());
+    error.audio = Some(Box::default());
     assert_eq!(
         told(&ServerFrame::Error { id: Some(1), error }).unwrap(),
         json!({"id":1,"error":{"code":"conflict",

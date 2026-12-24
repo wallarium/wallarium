@@ -134,7 +134,7 @@ pub struct ErrorBody {
     /// of `set-wallpaper-audio`, `{}` when the wallpaper has no record
     /// (decision `audio/sound-belongs-to-wallpaper`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<WallpaperAudio>,
+    pub audio: Option<Box<WallpaperAudio>>,
 }
 
 impl ErrorBody {

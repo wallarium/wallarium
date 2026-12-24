@@ -795,7 +795,12 @@ fn status(state: &State) -> Status {
                 .unwrap_or_default()
                 .canonical();
             let sound = sound_of(state, &key, &audio);
-            WallpaperStatus { key, audio, sound }
+            WallpaperStatus {
+                name: None,
+                key,
+                audio,
+                sound,
+            }
         })
         .collect();
     status
@@ -1522,7 +1527,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
                         ErrorCode::Conflict,
                         "the wallpaper's sound changed since the client read it",
                     );
-                    body.audio = Some(current);
+                    body.audio = Some(Box::new(current));
                     Some(body)
                 } else {
                     None

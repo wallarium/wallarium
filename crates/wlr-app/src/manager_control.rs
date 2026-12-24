@@ -205,7 +205,7 @@ pub(super) fn error_body(error: &anyhow::Error, uncertain: bool) -> ErrorBody {
     let mut body = ErrorBody::new(error_code(error, uncertain), bounded(error));
     body.rejection = refusal(error).and_then(|refusal| refusal.rejection);
     body.assignment = refusal(error).and_then(|refusal| refusal.assignment.clone());
-    body.audio = refusal(error).and_then(|refusal| refusal.audio.clone());
+    body.audio = refusal(error).and_then(|refusal| refusal.audio.clone().map(Box::new));
     body
 }
 

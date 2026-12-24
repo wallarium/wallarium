@@ -348,7 +348,7 @@ impl From<ClientError> for Failure {
                     rejection: body.rejection,
                     message: body.message.clone(),
                     current: body.assignment.clone(),
-                    audio: body.audio.clone(),
+                    audio: body.audio.as_deref().cloned(),
                 };
             }
             ClientError::FailedAfterAccept(body) => {
