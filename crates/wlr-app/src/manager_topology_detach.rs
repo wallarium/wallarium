@@ -64,9 +64,6 @@ impl Server {
             // Nothing to show, or no running member to replace: the member
             // (if any) leaves, an owed launch waits for the output.
             self.release_group_member(process, output)?;
-            if wanted && self.desired.contains_key(output) {
-                self.queue_output_launch(output);
-            }
             return Ok(());
         };
         if self.launches_wait_for_display() || !self.output_free_beside_member(output) {
@@ -74,7 +71,6 @@ impl Server {
             // display or for the output's other owner. It is owed first: the
             // Shared process may be gone with the display already, and then
             // its end frees the output instead of the detach.
-            self.queue_output_launch(output);
             self.release_group_member(process, output)?;
             return Ok(());
         }

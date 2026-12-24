@@ -1087,8 +1087,6 @@ impl Server {
             registry_changed |= self.seen_outputs.forget(name);
             self.supersede_transaction(name);
             self.forget_attempts(name);
-            self.launches
-                .remove(&super::group_runtime::Launch::Output(name.clone()));
             self.rejections.forget(name);
             self.forgetting.insert(name.clone());
             for worker in self
@@ -1271,8 +1269,6 @@ impl Server {
         for name in names {
             self.supersede_transaction(name);
             self.forget_attempts(name);
-            self.launches
-                .remove(&super::group_runtime::Launch::Output(name.clone()));
             self.state.cancel(name);
             if let Some(worker) = self.candidates.get(name) {
                 self.state.cancel_candidate(name, worker.ticket);

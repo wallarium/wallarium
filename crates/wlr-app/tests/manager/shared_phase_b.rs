@@ -77,7 +77,7 @@ fn unchanged_apply_of_a_running_group_changes_nothing() {
     let group = &server.groups["desk"];
     assert_eq!(group.worker.ticket.request, before);
     assert!(!group.stopping && group.members.iter().all(|m| !m.stop_requested));
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert!(
         status(server)
             .outputs
@@ -100,7 +100,7 @@ fn power_and_a_lower_cap_fps_go_live_without_a_new_generation() {
     .expect("live change needs no launch");
     assert_eq!(generation(server), before, "no new generation");
     assert!(!server.groups["desk"].stopping);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert_eq!(server.desired["A"].fps, 10, "saved");
     // The lower fps reaches member A as its presentation cap.
     let (members, _) = server.groups["desk"]
@@ -168,7 +168,7 @@ fn lowering_cap_fps_ends_in_one_live_commit_per_group_output() {
     assert_eq!(generation(server), before, "the generation stays");
     let group = &server.groups["desk"];
     assert_eq!(group.worker.owned.id(), pid, "the root stays");
-    assert!(server.launches.is_empty(), "{:?}", server.launches);
+    assert!(server.launches().is_empty(), "{:?}", server.launches());
     assert!(server.group_candidates.is_empty());
     for member in &group.members {
         let launched = &member.expected.assignment;
@@ -316,7 +316,7 @@ fn raising_one_members_cap_owes_both_outputs_a_new_generation() {
         let accepted = set_fps(server, "A", 60);
         assert!(accepted > before);
         assert_eq!(planned_group(server, &["A", "B"]), "desk");
-        assert!(server.launches.contains(&Launch::Group("desk".into())));
+        assert!(server.launches().contains(&Launch::Group("desk".into())));
         assert_eq!(server.desired["B"].fps, 30);
         server.settle_transactions();
         assert_eq!(server.rejections.owed("A"), Some(accepted));
@@ -335,7 +335,7 @@ fn raising_one_members_cap_owes_both_outputs_a_new_generation() {
                 .unwrap();
         }
         server.launch_owed(false).unwrap();
-        assert!(server.launches.is_empty());
+        assert!(server.launches().is_empty());
         assert!(server.last_error.is_none());
         assert!(server.groups.is_empty() && server.group_candidates.is_empty());
         server.settle_transactions();
@@ -385,7 +385,7 @@ fn an_old_members_first_frame_does_not_settle_the_replacement() {
 
     let accepted = set_fps(server, "A", 60);
     assert_eq!(server.rejections.owed("B"), Some(accepted));
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(server.group_candidates.is_empty(), "the launch waits for B");
 
     let first = std::mem::replace(
@@ -500,7 +500,7 @@ fn a_merge_whose_monitors_all_went_away_does_not_refuse_quiesce() {
     }
     server.poll().unwrap();
     assert!(server.groups.is_empty());
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(server.shared_quiesce());
     assert!(server.shared_quiesce_state().unwrap().is_some());
 }
@@ -568,7 +568,7 @@ fn replacing_a_merge_candidate_owes_the_unchanged_member() {
     assert!(transactions(server).is_empty());
     let accepted = set_fps(server, "A", 60);
     assert!(server.group_candidates["desk"].stopping);
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert_eq!(server.rejections.owed("B"), Some(accepted));
     assert!(prior < accepted);
     assert_eq!(
@@ -636,7 +636,7 @@ fn lowering_one_members_cap_commits_only_that_output_live() {
     let accepted = set_fps(server, "A", 10);
     assert!(accepted > revision_before);
     assert_eq!(generation(server), before);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert_eq!(server.desired["A"].fps, 10);
     assert_eq!(server.desired["B"].fps, 30);
     assert_eq!(server.rejections.owed("A"), None, "settled live");
@@ -678,7 +678,7 @@ fn another_wallpaper_rebuilds_the_running_group_inside_the_manager() {
     let group = &server.groups["desk"];
     assert_eq!(group.worker.ticket.request, before);
     assert!(group.members.iter().all(|m| m.stop_requested));
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     let status = status(server);
     assert!(
         members_of(&status)
@@ -689,7 +689,7 @@ fn another_wallpaper_rebuilds_the_running_group_inside_the_manager() {
     );
     // Still held: nothing launches.
     server.launch_owed(false).unwrap();
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert!(server.last_error.is_none());
     // The old generation is gone: the owed launch starts (and here stops at
     // the CPU kernel admission, recorded like any failed launch).
@@ -713,7 +713,7 @@ fn another_wallpaper_rebuilds_the_running_group_inside_the_manager() {
             .unwrap();
     }
     server.launch_owed(false).unwrap();
-    assert!(server.launches.is_empty(), "the launch was attempted");
+    assert!(server.launches().is_empty(), "the launch was attempted");
     assert!(
         server.groups.contains_key(&id)
             || server.state.outputs["A"]
@@ -770,7 +770,7 @@ fn an_unchanged_apply_of_one_member_keeps_the_shared_process() {
     );
     let group = &server.groups["desk"];
     assert!(!group.stopping && group.members.iter().all(|m| !m.stop_requested));
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
 }
 
 #[test]
@@ -798,7 +798,7 @@ fn dissolving_a_running_group_keeps_its_members_as_independent_outputs() {
     .expect("turning off Shared is accepted");
     assert!(server.shared_desired.is_none());
     assert_eq!(server.candidates.len(), 2);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     for name in ["A", "B"] {
         assert!(server.candidates.contains_key(name));
         assert_eq!(member(server, name).stage, MemberStage::Active);
@@ -863,9 +863,9 @@ fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
             member.expected.address.output
         );
     }
-    assert!(!server.launches.contains(&Launch::Group("desk".into())));
+    assert!(!server.launches().contains(&Launch::Group("desk".into())));
     assert!(
-        server.launches.contains(&Launch::Output("B".into())),
+        server.launches().contains(&Launch::Output("B".into())),
         "B continues as an independent output once it detached"
     );
     // Adding a member cannot extend a running process: a rebuild.
@@ -876,7 +876,7 @@ fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
     c.output = "C".into();
     run_accepted(server, apply_request(&[c], Some("C"), None)).expect("C joins the recipe");
     assert_eq!(planned_group(server, &["A", "B", "C"]), "desk");
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(
         server.groups["desk"]
             .members
@@ -918,7 +918,7 @@ fn an_in_place_property_of_a_running_group_goes_to_its_root() {
     })
     .expect("an in-place value needs no launch");
     assert_eq!(generation(server), before, "no new generation");
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert!(
         server.groups["desk"]
             .members
@@ -952,7 +952,7 @@ fn unchanged_apply_of_a_muted_running_group_brings_the_sound_back() {
         "a user rebuild is no fault"
     );
     assert!(group.members.iter().all(|m| m.stop_requested));
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
 }
 
 /// A user stop of a group with sound: the controller's last write may meet
@@ -1035,7 +1035,7 @@ fn a_rebuild_with_a_waiting_member_launches_after_the_root_retired_itself() {
         assignment["fps"] = json!(60);
     })
     .expect("the new generation waits for the old one");
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     // The root's side: A detached, B's unbound session cancelled, clean
     // source and cleanup receipts, exit 0 and its channel closed.
     let group = server.groups.get_mut("desk").unwrap();
@@ -1086,7 +1086,7 @@ fn a_rebuild_with_a_waiting_member_launches_after_the_root_retired_itself() {
             .unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while server.launches.contains(&Launch::Group("desk".into())) {
+    while server.launches().contains(&Launch::Group("desk".into())) {
         assert!(
             Instant::now() < deadline,
             "the owed launch never ran: {:?}",
@@ -1143,7 +1143,7 @@ fn an_owed_launch_runs_despite_an_unrelated_manager_error() {
         "an unrelated poll fault",
     ));
     server.poll_owned_recovery().unwrap();
-    assert!(server.launches.is_empty(), "the launch was attempted");
+    assert!(server.launches().is_empty(), "the launch was attempted");
 }
 
 /// A stop to a root that already hung up is its own retirement, not an
@@ -1186,7 +1186,7 @@ fn recover_of_a_healthy_group_with_a_waiting_member_changes_nothing() {
     let group = &server.groups["desk"];
     assert!(!group.stopping && group.members.iter().all(|m| !m.stop_requested));
     assert_eq!(group.members[1].stage, MemberStage::Waiting);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert!(server.state.outputs["A"].running, "A keeps presenting");
     assert!(
         server.state.outputs["B"].pending.is_some(),
@@ -1332,7 +1332,7 @@ fn group_failing_before_its_first_frame(
     }
     // The owed launch ran: a new generation of the new wallpaper, still
     // preparing, whose root dies before its first frame.
-    assert!(server.launches.remove(&Launch::Group(id.clone())));
+    assert!(server.launches().contains(&Launch::Group(id.clone())));
     let specification = server
         .shared_desired
         .as_ref()
@@ -1392,7 +1392,7 @@ fn a_group_wallpaper_failing_before_its_first_frame_relaunches_the_previous_one(
     );
     // Its launch is owed; nothing needs recover.
     let restored = planned_group(server, &["A", "B"]);
-    assert!(server.launches.contains(&Launch::Group(restored)));
+    assert!(server.launches().contains(&Launch::Group(restored)));
     let wire = status(server);
     assert!(server.nothing_stopped());
     assert!(
@@ -1449,7 +1449,7 @@ fn a_group_wallpaper_failing_before_its_first_frame_relaunches_the_previous_one(
     );
     server.launch_owed(false).unwrap();
     assert!(
-        server.launches.is_empty(),
+        server.launches().is_empty(),
         "the previous assignment was launched"
     );
     // Its fallback was consumed: a second failure is the ordinary one.
@@ -1579,7 +1579,7 @@ fn a_new_assignment_of_the_members_replaces_a_wallpaper_that_requires_recovery()
     // (the CPU fixture stops it at the kernel admission, recorded like any
     // failed launch).
     let id = planned_group(server, &["A", "B"]);
-    assert!(server.launches.contains(&Launch::Group(id.clone())));
+    assert!(server.launches().contains(&Launch::Group(id.clone())));
     server
         .test_extinguish(RESTART_KEY, failed, Instant::now())
         .unwrap();
@@ -1589,7 +1589,7 @@ fn a_new_assignment_of_the_members_replaces_a_wallpaper_that_requires_recovery()
         "the failed one retired"
     );
     server.launch_owed(false).unwrap();
-    assert!(server.launches.is_empty(), "the launch was attempted");
+    assert!(server.launches().is_empty(), "the launch was attempted");
     assert!(
         server.groups.contains_key(&id)
             || server.state.outputs["A"]
@@ -1657,7 +1657,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
     assert!(server.shared_desired.is_none());
     assert_eq!(server.desired, desired);
     for name in members {
-        assert!(!server.launches.contains(&Launch::Output(name.into())));
+        assert!(!server.launches().contains(&Launch::Output(name.into())));
     }
     let events = transactions(server);
     let mut failed_outputs = event_outputs(&events);
@@ -1690,7 +1690,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
     assert!(seam::separate_starts().is_empty());
     assert_eq!(transactions(server), events);
     for (name, problem) in members.into_iter().zip(&recovery) {
-        assert!(!server.launches.contains(&Launch::Output(name.into())));
+        assert!(!server.launches().contains(&Launch::Output(name.into())));
         assert_eq!(
             server.recovery_requirement(name),
             Some(problem),
@@ -1707,7 +1707,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
     assert_eq!(transactions(server), events);
     for (name, problem) in members.into_iter().zip(&recovery) {
         assert_eq!(server.recovery_requirement(name), Some(problem));
-        assert!(!server.launches.contains(&Launch::Output(name.into())));
+        assert!(!server.launches().contains(&Launch::Output(name.into())));
     }
     let previous = server.revision;
     let reply = run_accepted(
@@ -1741,7 +1741,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
         server.group_candidates.is_empty()
             && server.groups.is_empty()
             && !server
-                .launches
+                .launches()
                 .iter()
                 .any(|launch| matches!(launch, Launch::Group(_)))
     );
@@ -1814,6 +1814,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
         assert!(server.shared_desired.is_none());
         let recovery = members.map(|name| server.recovery_requirement(name).cloned());
         let launched = seam::launches().len();
+        seam::record_separate_starts();
         let previous = server.revision;
         server.events = Default::default();
 
@@ -1839,7 +1840,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
         assert_eq!(server.revision, accepted);
         assert!(server.desktop.manager().shared_processes);
         let id = planned_group(server, &members);
-        assert!(server.launches.is_empty());
+        assert!(server.launches().is_empty());
         let events = transactions(server);
         assert_eq!(event_outputs(&events), members, "{events:?}");
         assert!(
@@ -1861,7 +1862,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
             server.launch_owed(false).unwrap();
             server.settle_transactions();
         }
-        assert!(server.launches.is_empty());
+        assert!(server.launches().is_empty());
         assert!(server.candidates.is_empty());
         assert!(server.group_candidates.is_empty() && server.groups.is_empty());
         assert!(seam::starts().is_empty() && seam::separate_starts().is_empty());
@@ -1946,7 +1947,7 @@ fn choosing_the_same_wallpaper_of_one_member_restarts_its_process() {
         assert_eq!(server.rejections.owed(name), Some(accepted), "{name}");
     }
     let id = planned_group(server, &["A", "B"]);
-    assert!(server.launches.contains(&Launch::Group(id)));
+    assert!(server.launches().contains(&Launch::Group(id)));
     assert!(
         server.recovery.has_generation(failed),
         "it waits for the end"
@@ -2037,15 +2038,14 @@ fn a_failed_owed_group_launch_ends_its_change_failed() {
     group_failed_without_a_fallback(&mut fixture, true);
     let server = &mut fixture.base.server;
     for name in ["A", "B"] {
-        server.answer_recovery(name).unwrap();
+        server.recover_output(name).unwrap();
     }
-    server.launches.insert(Launch::Group("desk".into()));
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let accepted = server.revision;
     server.events = Default::default();
     server.uncertain = true;
     server.launch_owed(false).unwrap();
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert!(
         server.state.outputs["A"]
             .last_failure

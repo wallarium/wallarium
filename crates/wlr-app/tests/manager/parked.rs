@@ -898,6 +898,9 @@ fn settings_keep_the_parked_processes_that_fit() {
         Some(switched + Duration::from_secs(3600))
     );
     drop(take_journal());
+    // The failed launches of this fixture took the capability.
+    let scopes = fixture.root.clone();
+    fixture.server.recovery.test_capability(&scopes);
     let mut set = |keep| {
         fixture.server.recovery.keep_recent(Recent {
             keep,

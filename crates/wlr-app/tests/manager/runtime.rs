@@ -1526,6 +1526,8 @@ fn unscoped_closed_candidate_reports_refusal_after_sigkill_retry() {
     let (stream, mut peer) = UnixStream::pair().unwrap();
     let mut fixture = waiting_candidate("hung", false, Stdio::null(), stream);
     let server = &mut fixture.server;
+    // Its stop is the subject here, not what starts next.
+    server.enabled.remove("A");
     let revision = server.revision;
     let worker = server.candidates.get_mut("A").unwrap();
     stop_worker(worker).unwrap();
@@ -1566,6 +1568,8 @@ fn unscoped_closed_candidate_reports_protocol_error_after_escalation() {
     let (stream, mut peer) = UnixStream::pair().unwrap();
     let mut fixture = waiting_candidate("hung", false, Stdio::null(), stream);
     let server = &mut fixture.server;
+    // Its stop is the subject here, not what starts next.
+    server.enabled.remove("A");
     let revision = server.revision;
     let worker = server.candidates.get_mut("A").unwrap();
     let request = worker.ticket.request;
@@ -2052,7 +2056,7 @@ fn owed_launch_fails_when_old_single_enters_quarantine() {
         panic!("expected replacement Apply to be accepted, got {reply:?}");
     };
     let launch = Launch::Output("A".into());
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert_eq!(server.rejections.owed("A"), Some(revision));
     assert!(!server.output_requires_recovery("A"));
     assert!(transaction_events(server).is_empty());
@@ -2088,7 +2092,7 @@ fn owed_launch_fails_when_old_single_enters_quarantine() {
         ),
         "{events:?}"
     );
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert_eq!(server.rejections.owed("A"), None);
     for _ in 0..2 {
         server.poll().unwrap();
@@ -2609,7 +2613,7 @@ fn owed_launch_does_not_start_during_terminate() {
     let owed = Launch::Output("A".into());
     server.launch_owed(false).unwrap();
     assert!(
-        server.launches.contains(&owed),
+        server.launches().contains(&owed),
         "the old worker still holds A"
     );
 
@@ -2642,7 +2646,7 @@ fn owed_launch_does_not_start_during_terminate() {
     server.settle_transactions();
 
     assert!(server.owns_nothing(), "no new worker or generation");
-    assert!(server.launches.contains(&owed));
+    assert!(server.launches().contains(&owed));
     // Shutdown ends the accepted change: its debt becomes one superseded
     // failure held for subscribers until the hub closes.
     assert_eq!(server.rejections.owed("A"), None);
@@ -5453,7 +5457,9 @@ fn web_stop_reports_clean_memory_exhaustion_to_manager() {
         assert!(!worker.exit.unwrap().success());
         send(&mut peer, &receipt).unwrap();
         let server = &mut fixture.server;
-        server.enabled.insert("A".into());
+        if stage == Stage::Active {
+            server.enabled.insert("A".into());
+        }
         server.active.insert("A".into(), worker);
         server.poll().unwrap();
 
@@ -6710,6 +6716,8 @@ mod audio_withdrawal {
         old.ticket = old_ticket;
         old.visual = VisualRecord::reported(binding, true);
         old.audio_hosted = true;
+        // Its sound cannot change live: the louder one is another process.
+        old.sound_rebuild = true;
         server.active.insert("A".into(), old);
 
         group_runtime::transitions::seam::hand_in_output_candidate(candidate);
@@ -6723,7 +6731,12 @@ mod audio_withdrawal {
         else {
             panic!("expected apply to be accepted, got {reply:?}");
         };
-        assert_eq!(server.rejections.owed("A"), Some(revision));
+        assert_eq!(
+            server.rejections.owed("A"),
+            Some(revision),
+            "{:?}",
+            server.events
+        );
 
         // The launch seam skips audio bootstrap. Give the candidate a CPU audio actor.
         let candidate = server.candidates.get_mut("A").unwrap();
@@ -8028,9 +8041,6 @@ fn quiesce_certifies_workers_whose_monitor_is_unplugged() {
         let before = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
 
         // As when B replaces a Shared member there: owed until it shows.
-        server
-            .launches
-            .insert(group_runtime::Launch::Output("B".into()));
 
         // A's monitor goes away under its running wallpaper.
         send(

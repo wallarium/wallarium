@@ -1163,10 +1163,7 @@ fn a_monitor_that_changes_its_process_is_told_to_show() {
 }
 
 /// A shared process that shows nothing in time ends the change.
-///
-/// A known defect: no event tells so, and the window that asked waits.
 #[test]
-#[should_panic(expected = "nobody tells how change")]
 fn a_change_that_was_too_late_is_answered() {
     live_through(&story(
         2,

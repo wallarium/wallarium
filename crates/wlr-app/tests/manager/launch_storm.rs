@@ -681,7 +681,8 @@ impl World {
             members: vec!["A".into(), "B".into()],
         }];
         server.set_desired(&desired).unwrap();
-        server.launches.insert(Launch::Group("auto-1".into()));
+        // Planned as if nothing were blocked.
+        server.planned_around.clear();
     }
 
     fn remove(&mut self, outputs: &[&str]) -> Result<()> {
@@ -1082,7 +1083,7 @@ fn a_refused_merge_with_a_stopped_output_starts_nothing_more() {
     let server = world.server();
     assert_eq!(server.desired["A"].project, first.project);
     assert!(!server.enabled.contains("B"));
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert!(server.desired_group_of("A").is_none(), "A runs separately");
     let status = server.wire_status(&mut Default::default());
     let a = status
@@ -1152,7 +1153,7 @@ fn a_merge_without_a_monitor_waits_for_one() {
         world.note_launches();
     }
     assert_eq!(world.launches, before, "no candidate without a monitor");
-    assert_eq!(world.server().launches.len(), 1, "the launch stays owed");
+    assert_eq!(world.server().launches().len(), 1, "the launch stays owed");
 
     for name in ["A", "B"] {
         world.server().state.shown_connection(name, true);
@@ -1175,13 +1176,13 @@ fn a_merge_that_fails_on_its_own_is_not_launched_again() {
     world.owe_merge(&first);
     world.sick_groups = true;
     let before = world.launches;
-    world.settle("the failed merge");
+    world.settle_past_backoff("the failed merge");
     assert_eq!(
         world.launches - before,
         2,
         "the merge once, then B alone with the wallpaper it wants"
     );
-    assert!(world.server().launches.is_empty());
+    assert!(world.server().launches().is_empty());
     for name in ["A", "B"] {
         assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
         assert!(!world.server().output_requires_recovery(name), "{name}");
@@ -1289,7 +1290,6 @@ fn a_removal_keeps_the_neighbours_of_a_change_that_never_showed() {
     }
     let server = world.server();
     server.retire_group_candidate(&id, "test").unwrap();
-    server.launches.clear();
     for name in ["A", "C"] {
         assert_eq!(world.shows(name), Some(first.project.as_path()), "{name}");
     }
@@ -1481,7 +1481,7 @@ fn an_output_left_alone_by_a_change_still_gets_its_wallpaper() {
     world.settle("C changed its mind");
     let shown = [&first, &second, &third].map(|wallpaper| Some(wallpaper.project.as_path()));
     assert_eq!(OUTPUTS.map(|name| world.shows(name)), shown);
-    assert!(world.server().launches.is_empty());
+    assert!(world.server().launches().is_empty());
 }
 
 /// A, B and C share a process. A gets a third wallpaper and, before that shows,
@@ -1607,10 +1607,10 @@ fn leaf_through(outputs: &[&str]) {
 fn a_launch_owed_again_and_again_ends_with_a_reason() {
     let mut world = World::new();
     let [first, second] = world.good.clone();
-    world.assign(&first, &["A"]).unwrap();
-    world.settle("A shows");
     let limit = usize::from(crate::restart_policy::MAX_OWED_LAUNCHES);
     let before = world.launches;
+    world.assign(&first, &["A"]).unwrap();
+    world.settle("A shows");
     for _ in 0..2 * limit {
         // The faulty rule: what A shows is never what is wanted.
         let server = world.server();
@@ -1620,14 +1620,13 @@ fn a_launch_owed_again_and_again_ends_with_a_reason() {
             &first
         };
         server.desired.insert("A".into(), on(other, "A"));
-        server.queue_output_launch("A");
         for _ in 0..25 {
             world.step();
         }
     }
     let launched = world.launches - before;
     assert_eq!(launched, limit);
-    assert!(world.server().launches.is_empty());
+    assert!(world.server().launches().is_empty());
     let shown = world.shows("A").expect("the last picture stays").to_owned();
     let failure = world.server().state.outputs["A"].last_failure.clone();
     let message = failure.and_then(|failure| failure.message).unwrap();

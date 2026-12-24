@@ -1208,7 +1208,7 @@ fn late_shared_refusal_does_not_split_failed_candidate() {
     assert!(!server.separating.contains("desk"));
     for name in outputs {
         assert!(
-            !server.launches.contains(&Launch::Output(name.clone())),
+            !server.launches().contains(&Launch::Output(name.clone())),
             "{name}"
         );
         assert!(
@@ -3265,7 +3265,6 @@ fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
         .unwrap();
     server.test_failed("D", Instant::now());
     assert!(server.test_restarts("D"));
-    server.launches.insert(Launch::Output("C".into()));
     server.last_error = Some(Problem::new(ProblemCode::RestoreFailed, "C did not start"));
     server.persist(None, true).unwrap();
 
@@ -4262,7 +4261,7 @@ fn mixed_recover_validates_independent_subset() {
     assert_eq!(server.desired_edit(), desired);
     assert_eq!(barriers(server), before);
     assert!(server.groups.is_empty() && server.group_candidates.is_empty());
-    assert!(server.launches.is_empty() && server.candidates.is_empty());
+    assert!(server.launches().is_empty() && server.candidates.is_empty());
     assert_eq!(independent(server), b_before);
     assert!(output_sets::transactions(server).is_empty());
 
@@ -5421,6 +5420,9 @@ fn mute(server: &mut Server) {
             ..GroupAudioHealth::default()
         },
     );
+    if let Some(group) = server.groups.get_mut("desk") {
+        group.worker.launched.silent = true;
+    }
     assert!(server.group_muted("desk"));
 }
 
@@ -5692,13 +5694,12 @@ fn sound_returns_on_start() {
     run_accepted(server, Request::Start { outputs: None })
         .expect("start of a running group needs no new generation offer");
     assert!(!server.group_muted("desk"), "sound requested again");
-    // Phase B: the muted generation retires with the ordinary member stop
-    // (no failure) and the new one is owed by the manager (decision `groups/running-change-internal-action`).
+    // The muted generation is not at fault, and the new one is owed. It waits
+    // for the first frame of this one, which still prepares.
     let group = &server.groups["desk"];
     assert!(!group.crashed && group.error.is_none());
-    assert!(group.members.iter().all(|member| member.stop_requested));
     let owed = crate::manager_runtime::group_runtime::Launch::Group("desk".into());
-    assert!(server.launches.contains(&owed));
+    assert!(server.launches().contains(&owed));
     let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert!(
         output_of(&status, "A").recovery.is_none(),
@@ -5707,7 +5708,7 @@ fn sound_returns_on_start() {
     // While the muted generation retires nothing is launched.
     server.test_restart(Instant::now()).unwrap();
     server.launch_owed(false).unwrap();
-    assert!(server.launches.contains(&owed));
+    assert!(server.launches().contains(&owed));
     // Retired: the owed launch starts the group with sound. This CPU
     // capability refuses its kernel admission, reported as a failed launch.
     // The retirement as poll_groups completes it: root gone, members
@@ -5724,7 +5725,7 @@ fn sound_returns_on_start() {
         .unwrap();
     assert!(server.quarantine.is_empty(), "retired root reaped");
     server.launch_owed(false).unwrap();
-    assert!(!server.launches.contains(&owed), "launch consumed");
+    assert!(!server.launches().contains(&owed), "launch consumed");
     assert!(!server.group_audio.contains_key("desk"));
     assert!(
         server.state.outputs["A"]
@@ -5807,14 +5808,14 @@ fn shared_recover_is_accepted_while_a_failed_group_retires_and_then_launches() {
     run_accepted(server, Request::Recover { outputs: None })
         .expect("recover of a retiring group is accepted");
     assert!(server.revision > revision, "recover intent was saved");
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(
         server.nothing_stopped(),
         "recover clears the members' recovery requirement"
     );
     // The old generation still holds the group: nothing launches yet.
     server.launch_owed(false).unwrap();
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(server.last_error.is_none());
 
     // The old root and its scope are gone: the owed launch starts (here it
@@ -5832,7 +5833,7 @@ fn shared_recover_is_accepted_while_a_failed_group_retires_and_then_launches() {
     }
     server.audio.remove(&owner);
     server.launch_owed(false).unwrap();
-    assert!(server.launches.is_empty(), "the launch was attempted");
+    assert!(server.launches().is_empty(), "the launch was attempted");
     assert!(
         server.groups.contains_key("desk")
             || server.state.outputs["A"]

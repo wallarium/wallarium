@@ -344,7 +344,7 @@ fn a_superseded_candidate_ends_each_older_debt() {
     for name in ["A", "B"] {
         assert_eq!(server.rejections.owed(name), Some(accepted));
     }
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     // The newer wallpaper's generation shows: one committed per output.
     let mut shown = server.groups.remove("desk").unwrap();
     for member in &mut shown.members {
@@ -425,7 +425,6 @@ fn a_failed_group_launch_inside_a_command_is_failed_events_not_an_error() {
     for name in ["A", "B"] {
         server.state.cancel(name);
     }
-    server.launches.insert(Launch::Group("desk".into()));
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let accepted = server.revision;
     server.events = Default::default();
@@ -569,7 +568,7 @@ fn a_failed_reconcile_leaves_no_output_without_its_terminal_event() {
     for name in ["C", "D"] {
         let ended = events.iter().filter(|(output, ..)| output == name).count();
         let pending = server.rejections.owed(name).is_some();
-        let launch = server.launches.contains(&Launch::Group("cd".into()));
+        let launch = server.launches().contains(&Launch::Group("cd".into()));
         assert!(
             (ended == 1 && !pending) || (ended == 0 && pending && launch),
             "{name}: events {events:?}, owed {pending}, launch {launch}"
@@ -882,7 +881,6 @@ fn a_failed_launch_of_one_output_does_not_block_another() {
     server.engine = File::open(&path).unwrap();
     server.active.insert("B".into(), worker);
     server.enabled.extend(["A".to_owned(), "B".to_owned()]);
-    server.launches.insert(Launch::Output("A".into()));
     server.owe_transactions(&["A".to_owned()].into());
     let accepted = server.revision;
     server.events = Default::default();
@@ -1026,7 +1024,7 @@ fn a_new_assignment_waits_for_an_unconfirmed_previous_worker() {
     assert!(server.revision > revision, "accepted: {result:?}");
     let accepted = server.revision;
     assert!(!server.candidates.contains_key("A"), "no second owner");
-    assert!(server.launches.contains(&Launch::Output("A".into())));
+    assert!(server.launches().contains(&Launch::Output("A".into())));
     assert!(terminals(server).is_empty(), "{:?}", terminals(server));
     assert_eq!(server.rejections.owed("A"), Some(accepted));
     // The previous worker's retirement is confirmed: the launch runs (and
@@ -1119,7 +1117,7 @@ fn a_failed_reconcile_fails_each_output_without_a_launch() {
         .expect("accepted: the failure is per output, not the answer");
     assert_eq!(server.revision, accepted);
     assert_eq!(planned_group(server, &["A", "B"]), "desk");
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     let mut events = terminals(server);
     events.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
@@ -1214,7 +1212,6 @@ fn a_group_launch_without_the_capability_ends_failed() {
     let server = &mut fixture.base.server;
     server.groups.insert("desk".into(), previous);
     let launch = Launch::Group("desk".into());
-    server.launches.insert(launch.clone());
     server.owe_transactions(&["A", "B"].map(String::from).into());
     let accepted = server.revision;
     lose_group_capability(&mut fixture);
@@ -1223,7 +1220,7 @@ fn a_group_launch_without_the_capability_ends_failed() {
 
     server.poll_owned_recovery().unwrap();
     assert!(terminals(server).is_empty(), "the old root is still held");
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
 
     let mut gone = server.groups.remove("desk").unwrap();
     kill_root(&mut gone);
@@ -1245,7 +1242,7 @@ fn a_group_launch_without_the_capability_ends_failed() {
             ("B".to_owned(), TransactionPhase::Failed, accepted),
         ]
     );
-    assert!(!server.launches.contains(&launch));
+    assert!(!server.launches().contains(&launch));
     for name in ["A", "B"] {
         assert_eq!(server.rejections.owed(name), None);
         assert_eq!(

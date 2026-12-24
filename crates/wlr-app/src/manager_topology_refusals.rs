@@ -30,7 +30,7 @@ use wlr_content::ResolvedProject;
 use wlr_control::protocol::SeparateReason;
 
 use super::topology::{RefusalCache, RefusalKey};
-use super::{Server, Store, bounded, group_runtime::Launch};
+use super::{Server, Store, bounded};
 use crate::config::{Assignment, MAX_BYTES, SetAsideError, TOPOLOGY_REFUSALS_FILE};
 
 /// Version of the post-prepare Shared checks (`PreparedSource::new`). Raise
@@ -338,7 +338,6 @@ impl Server {
         let mut next = self.desired_edit();
         next.groups.retain(|group| group.id != id);
         self.set_desired(&next)?;
-        self.launches.remove(&Launch::Group(id.to_owned()));
         let mut result = Ok(());
         for name in members {
             // A merge can leave the output showing beside the refused
@@ -347,8 +346,6 @@ impl Server {
                 && self.desired_group_of(name).is_none()
             {
                 result = crate::web::finish(result, self.apply_detach(&process, name));
-            } else {
-                self.queue_output_launch(name);
             }
         }
         result

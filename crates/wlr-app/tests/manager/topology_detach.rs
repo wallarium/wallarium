@@ -464,7 +464,7 @@ fn a_switched_off_output_goes_dark_and_the_others_are_not_restarted() {
     assert_eq!(member(server, "C").stage, MemberStage::CancelledUnbound);
     assert!(!server.output_held_by_group("C"), "C is dark");
     assert!(!server.state.outputs["C"].running);
-    assert!(server.candidates.is_empty() && server.launches.is_empty());
+    assert!(server.candidates.is_empty() && server.launches().is_empty());
     assert_eq!(root(server), before, "A and B were restarted");
     assert!(!server.groups["desk"].stopping);
     for output in ["A", "B"] {

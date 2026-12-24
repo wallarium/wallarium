@@ -568,7 +568,7 @@ fn a_second_loss_of_the_graphics_device_within_the_hour_stops_the_wallpaper() {
         let mut attempts = Attempts::new(key("x"));
         let number = attempts.begin();
         attempts.show(number);
-        attempts.lose_gpu(number, start, problem("lost"), problem("twice"));
+        attempts.lose_gpu(number, start, false, problem("lost"), problem("twice"));
         assert!(
             matches!(attempts.state(), State::Paused { .. }),
             "one retry"
@@ -582,12 +582,12 @@ fn a_second_loss_of_the_graphics_device_within_the_hour_stops_the_wallpaper() {
     let minute = start + 2 * STABLE_RUN;
     attempts.observe(number, true, start + Duration::from_secs(1));
     attempts.observe(number, true, minute);
-    attempts.lose_gpu(number, minute, problem("lost"), problem("twice"));
+    attempts.lose_gpu(number, minute, false, problem("lost"), problem("twice"));
     assert!(stops(&attempts), "a good minute does not forgive it");
 
     let (mut attempts, number) = lost();
     let later = start + FAILURE_WINDOW + Duration::from_secs(1);
-    attempts.lose_gpu(number, later, problem("lost"), problem("twice"));
+    attempts.lose_gpu(number, later, false, problem("lost"), problem("twice"));
     assert!(!stops(&attempts), "an hour does");
 
     let next: [(fn(&mut Attempts, Instant), bool); 3] = [
@@ -599,15 +599,68 @@ fn a_second_loss_of_the_graphics_device_within_the_hour_stops_the_wallpaper() {
         let (mut attempts, _) = lost();
         next(&mut attempts, minute);
         let number = attempts.begin();
-        attempts.lose_gpu(number, minute, problem("lost"), problem("twice"));
+        attempts.lose_gpu(number, minute, false, problem("lost"), problem("twice"));
         assert_eq!(stops(&attempts), stopped, "only a choice forgets it");
         if stopped {
             // The button works each time, and each time gives one try.
             assert!(attempts.start().is_ok());
             assert_eq!(*attempts.state(), State::Ready);
             let number = attempts.begin();
-            attempts.lose_gpu(number, minute, problem("lost"), problem("twice"));
+            attempts.lose_gpu(number, minute, false, problem("lost"), problem("twice"));
             assert!(stops(&attempts), "the next loss stops it again");
         }
     }
+}
+
+/// Some drivers lose the device at each wake-up: that is not the wallpaper.
+#[test]
+fn losing_the_graphics_device_to_a_sleep_does_not_count() {
+    let start = Instant::now();
+    let mut attempts = Attempts::new(key("x"));
+    let number = attempts.begin();
+    attempts.show(number);
+    for (minute, through_sleep, stops) in [
+        (0, true, false),
+        (10, true, false),
+        (20, false, false),
+        (30, true, false),
+        (40, false, true),
+    ] {
+        let now = start + Duration::from_secs(60 * minute);
+        attempts.observe(number, true, now);
+        attempts.observe(number, true, now + STABLE_RUN);
+        let now = now + STABLE_RUN;
+        attempts.lose_gpu(
+            number,
+            now,
+            through_sleep,
+            problem("lost"),
+            problem("twice"),
+        );
+        assert_eq!(
+            matches!(attempts.state(), State::Stopped(_)),
+            stops,
+            "minute {minute}"
+        );
+        attempts.resume(now + Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn a_process_knows_that_the_machine_slept_while_it_ran() {
+    let boot = |seconds| BootInstant::from_offset(Duration::from_secs(seconds));
+    let started = Started {
+        awake: Instant::now(),
+        boot: boot(100),
+    };
+    let after = |awake, asleep| Started {
+        awake: started.awake + Duration::from_secs(awake),
+        boot: boot(100 + awake + asleep),
+    };
+    assert!(!started.slept_until(after(3600, 0)));
+    assert!(started.slept_until(after(3600, 30)));
+    assert!(
+        !after(1, 30).slept_until(after(3600, 30)),
+        "slept before it"
+    );
 }

@@ -751,15 +751,7 @@ impl Server {
                         worker.output
                     );
                     worker.sound_rebuild = true;
-                    // A replacement with the new sound (make-before-break).
-                    match generation {
-                        Generation::Active(name) | Generation::Candidate(name) => {
-                            self.queue_output_launch(&name);
-                        }
-                        Generation::Group(id) | Generation::GroupCandidate(id) => {
-                            self.queue_group_launch(&id);
-                        }
-                    }
+                    // That makes it owed a replacement with the new sound.
                 }
             }
         }

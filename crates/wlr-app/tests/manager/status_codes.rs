@@ -339,7 +339,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
     assert_eq!(server.rejections.owed(OUTPUT), Some(changed));
     assert!(
         server
-            .launches
+            .launches()
             .contains(&group_runtime::Launch::Output(OUTPUT.into()))
     );
     assert_eq!(server.candidates[OUTPUT].ticket, old_ticket);

@@ -291,16 +291,26 @@ fn generation_runs(
         .filter(|member| !member.stop_requested)
         .collect();
     running.len() == specification.members.len()
-        && specification.members.iter().all(|target| {
-            running.iter().any(|member| {
-                member.expected.address.output == target.output
-                    && server.generation_serves(&group.worker, target)
-                    && fit(
-                        &member.expected.assignment,
-                        group.effective_assignment(member),
-                        target,
-                    ) != Fit::Relaunch
-            })
+        && specification
+            .members
+            .iter()
+            .all(|target| member_serves(server, group, target))
+}
+
+/// A member of the running `group` shows `target`, or can without another
+/// process.
+fn member_serves(server: &Server, group: &GroupWorker, target: &Assignment) -> bool {
+    server.generation_serves(&group.worker, target)
+        && group.members.iter().any(|member| {
+            !member.stop_requested
+                && !matches!(member.stage, MemberStage::Detaching | MemberStage::Failed)
+                && !member_detached(member)
+                && member.expected.address.output == target.output
+                && fit(
+                    &member.expected.assignment,
+                    group.effective_assignment(member),
+                    target,
+                ) != Fit::Relaunch
         })
 }
 
@@ -478,6 +488,17 @@ pub(crate) mod seam {
         })
     }
 
+    /// The start of `ticket` on `name` was recorded: it stands for a process.
+    pub(super) fn separate_recorded(name: &str, ticket: crate::manager::Ticket) -> bool {
+        SEPARATE.with(|cell| {
+            cell.borrow().as_ref().is_some_and(|starts| {
+                starts
+                    .iter()
+                    .any(|(output, started)| output == name && *started == ticket)
+            })
+        })
+    }
+
     /// Separate starts recorded so far: output and ticket.
     #[cfg(target_os = "linux")]
     pub(crate) fn separate_starts() -> Vec<(String, crate::manager::Ticket)> {
@@ -533,7 +554,31 @@ pub(crate) mod seam {
         LAUNCH_ASSUMED.with(Cell::get)
     }
 
-    pub(super) fn launched(id: &str) {
+    thread_local! {
+        static STANDS: RefCell<Vec<(String, super::GroupSpecification)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    /// The assumed launch of `id` stands for a process that runs.
+    fn stand_for(id: &str, specification: &super::GroupSpecification) {
+        STANDS.with(|cell| {
+            let mut stands = cell.borrow_mut();
+            stands.retain(|(other, _)| other != id);
+            stands.push((id.to_owned(), specification.clone()));
+        });
+    }
+
+    pub(super) fn stands_for(id: &str, specification: &super::GroupSpecification) -> bool {
+        STANDS.with(|cell| {
+            let stands = cell.borrow();
+            stands
+                .iter()
+                .any(|(other, stood)| other == id && stood == specification)
+        })
+    }
+
+    pub(super) fn launched(id: &str, specification: &super::GroupSpecification) {
+        stand_for(id, specification);
         LAUNCHED.with(|cell| cell.borrow_mut().push(id.to_owned()));
     }
 
@@ -616,6 +661,7 @@ impl Server {
             RuntimeConfig::Shared(shared) => Some(shared),
             RuntimeConfig::Independent(_) => None,
         };
+        self.planned_around = self.planned_around_now();
         Ok(())
     }
 
@@ -706,15 +752,6 @@ impl Server {
         self.state.cancel_ticket(&address.output, address.ticket);
         self.record_member_failure(&address.output, code, MEMBER_DETACH_TIMEOUT)?;
         self.fail_recovery_blocked_commit(&address.output, MEMBER_DETACH_TIMEOUT);
-        let launch = self
-            .desired_group_of(&address.output)
-            .map_or_else(|| Launch::Output(address.output.clone()), Launch::Group);
-        let waited = self.launches.contains(&launch);
-        // Called while its group is out of the map, the doubt is not seen yet:
-        // the launch asks again on the next pass.
-        if waited && self.standing_doubt(&address.output).is_some() {
-            self.fail_recovery_blocked_launch(&launch);
-        }
         Ok(())
     }
 
@@ -783,7 +820,7 @@ impl Server {
 
     /// Status overlay: the group is being rebuilt by the manager.
     pub(crate) fn group_transition(&self, id: &str) -> Option<wlr_control::protocol::Transition> {
-        self.launches
+        self.launches()
             .contains(&Launch::Group(id.to_owned()))
             .then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
@@ -795,10 +832,7 @@ impl Server {
         &self,
         name: &str,
     ) -> Option<wlr_control::protocol::Transition> {
-        let pending = self.launches.contains(&Launch::Output(name.to_owned()))
-            || self
-                .desired_group_of(name)
-                .is_some_and(|id| self.launches.contains(&Launch::Group(id)))
+        let pending = self.launch_owed_for(name)
             || (self.accepted_work.is_some() && self.rejections.owes(name));
         pending.then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
@@ -1205,6 +1239,22 @@ impl Server {
     /// assignment once it is gone; if that fails before its first frame too,
     /// the armed fallback rolls back.
     pub(crate) fn group_candidate_resource_failure(&mut self, id: &str) -> Result<()> {
+        let names = self.desired_outputs_of(id);
+        if names
+            .iter()
+            .all(|name| self.output_shows_its_wallpaper(name))
+        {
+            // Only the processes would change: what shows is not taken off for
+            // that, and the outputs stay apart until their next try.
+            for name in &names {
+                if let Some(attempts) = self.attempts_of(name) {
+                    attempts.part(attempts.number());
+                }
+            }
+            let result = self.retire_group_candidate(id, RESOURCE_FALLBACK).map(drop);
+            self.replan();
+            return result;
+        }
         self.break_before_make_after_candidate(id, RESOURCE_FALLBACK)
     }
 
@@ -1252,9 +1302,7 @@ impl Server {
     /// its output while others keep theirs only waits for it (decision
     /// `shared/group-candidate-absent-output`).
     pub(crate) fn group_candidate_waits(&mut self, id: &str, reason: &str) -> Result<()> {
-        let result = self.retire_group_candidate(id, reason).map(drop);
-        self.launches.insert(Launch::Group(id.to_owned()));
-        result
+        self.retire_group_candidate(id, reason).map(drop)
     }
 
     /// The candidate of group `id` retires without a rejection and the same
@@ -1262,7 +1310,6 @@ impl Server {
     /// with the member stop, the owed launch starts it once it is gone.
     fn break_before_make_after_candidate(&mut self, id: &str, reason: &str) -> Result<()> {
         let mut result = self.retire_group_candidate(id, reason).map(drop);
-        self.launches.insert(Launch::Group(id.to_owned()));
         if self
             .groups
             .get(id)
@@ -1328,7 +1375,7 @@ impl Server {
         {
             return true;
         }
-        if !self.launches.contains(&Launch::Group(id.clone())) {
+        if !self.launch_owed_for(output) {
             return false;
         }
         // A promoted candidate can commit before launch_owed clears its launch.
@@ -1627,9 +1674,6 @@ impl Server {
                     live,
                     updates,
                 } => {
-                    // The running generation is what is wanted: a launch owed
-                    // for a superseded candidate is no longer.
-                    self.launches.remove(&Launch::Group(id.clone()));
                     let mut applied = true;
                     for index in detach {
                         let step = self.detach_member(&id, index);
@@ -1672,9 +1716,6 @@ impl Server {
                     // starts it as a candidate next to the running generation
                     // (make-before-break) or once the running one is gone.
                     let wanted = next.group(&id).is_some() && intent.start;
-                    if wanted && !self.queue_group_launch(&id) {
-                        return;
-                    }
                     if !(group_retiring(&self.groups[&id])
                         || (wanted
                             && !muted
@@ -1702,32 +1743,16 @@ impl Server {
             }
         }
         if intent.start {
-            // A retiring generation holds its resources, but cannot satisfy
-            // a launch for this id (decision `shared/output-owners`).
-            for entry in &next.groups {
-                if self.groups.get(&entry.id).is_none_or(group_retiring)
-                    && entry.members.iter().any(|m| touched.contains(m))
-                    && entry.members.iter().any(|m| self.enabled.contains(m))
-                {
-                    self.queue_group_launch(&entry.id);
-                }
-            }
-            // Independent outputs, including those whose planned owner
-            // changed when a sibling was edited.
             for name in &touched {
-                if !self.enabled.contains(name) {
-                    continue;
-                }
-                if next.group_of(name).is_none() && next.assignments.contains_key(name) {
-                    if self.output_requires_recovery(name) {
-                        // A surviving owner can still finish the change. Only
-                        // end the debt here when a separate launch is required.
-                        if !self.owners(name).has_process() {
-                            self.fail_recovery_blocked_launch(&Launch::Output(name.clone()));
-                        }
-                    } else {
-                        self.launches.insert(Launch::Output(name.clone()));
-                    }
+                // A surviving owner can still finish the change. Only end the
+                // debt here when a launch is required.
+                if self.enabled.contains(name)
+                    && next.group_of(name).is_none()
+                    && next.assignments.contains_key(name)
+                    && self.output_requires_recovery(name)
+                    && !self.owners(name).has_process()
+                {
+                    self.fail_recovery_blocked_launch(&Launch::Output(name.clone()));
                 }
             }
         }
@@ -1757,29 +1782,140 @@ impl Server {
         }
     }
 
-    pub(in crate::manager_runtime) fn queue_output_launch(&mut self, name: &str) {
-        if !self.output_requires_recovery(name) {
-            self.launches.insert(Launch::Output(name.to_owned()));
+    /// The launches that are owed now. Nothing keeps a list of them: a process
+    /// of the plan is owed one while its outputs may start and nothing serves
+    /// them. So none is forgotten, and none outlives its reason.
+    pub(in crate::manager_runtime) fn launches(&self) -> BTreeSet<Launch> {
+        let mut owed = BTreeSet::new();
+        for name in &self.enabled {
+            let Some(assignment) = self.desired.get(name) else {
+                continue;
+            };
+            if !self.launch_due(name) {
+                continue;
+            }
+            match self.desired_group_of(name) {
+                Some(id) => {
+                    let launch = Launch::Group(id);
+                    if !owed.contains(&launch)
+                        && let Launch::Group(id) = &launch
+                        && self.group_needs_process(id)
+                    {
+                        owed.insert(launch);
+                    }
+                }
+                None if self.output_needs_process(name, assignment) => {
+                    owed.insert(Launch::Output(name.clone()));
+                }
+                None => {}
+            }
         }
+        owed
     }
 
-    /// Owes a Shared launch if all enabled members can start. Returns whether
-    /// it is owed: one that needs recovery takes the others to another plan.
-    pub(in crate::manager_runtime) fn queue_group_launch(&mut self, id: &str) -> bool {
-        let launch = Launch::Group(id.to_owned());
-        let members = self.subject_outputs(&crate::manager_runtime::rejection::Subject::Group(
-            id.to_owned(),
-        ));
-        if members.iter().any(|name| {
-            self.enabled.contains(name)
-                && self.output_requires_recovery(name)
-                && !self.superseded_candidate_holds_output(name)
-        }) {
-            self.fail_recovery_blocked_launch(&launch);
-            return self.launches.contains(&launch);
+    /// Some process shows the wanted wallpaper on `name`, whichever it is
+    /// planned for.
+    fn output_shows_its_wallpaper(&self, name: &str) -> bool {
+        self.desired.get(name).is_some_and(|assignment| {
+            self.member_shows_frame(name, assignment)
+                || self.active.get(name).is_some_and(|worker| {
+                    live_independent_worker(worker)
+                        && self.generation_serves(worker, assignment)
+                        && self
+                            .state
+                            .outputs
+                            .get(name)
+                            .and_then(|output| output.confirmed.as_ref())
+                            == Some(assignment)
+                })
+        })
+    }
+
+    /// [`member_serves`] for callers outside this module.
+    pub(in crate::manager_runtime) fn member_serves(
+        &self,
+        group: &GroupWorker,
+        target: &Assignment,
+    ) -> bool {
+        member_serves(self, group, target)
+    }
+
+    /// The running member on `name` has a frame of `assignment`, confirmed or
+    /// about to be.
+    fn member_shows_frame(&self, name: &str, assignment: &Assignment) -> bool {
+        let Some(Owner::Member {
+            id,
+            slot: GroupSlot::Running,
+            ..
+        }) = self.owners(name).showing
+        else {
+            return false;
+        };
+        self.groups
+            .get(id)
+            .is_some_and(|group| member_serves(self, group, assignment))
+            && !self.pointer_needs_separate(assignment)
+            && !self.refused(assignment, &super::topology::ProjectFacts::default())
+    }
+
+    /// No process runs the generation that group `id` wants. A candidate next
+    /// to the running one leaves the launch owed until it takes over.
+    fn group_needs_process(&self, id: &str) -> bool {
+        let Ok(Some(specification)) = self.enabled_specification(id) else {
+            return false;
+        };
+        #[cfg(test)]
+        if seam::stands_for(id, &specification) {
+            return false;
         }
-        self.launches.insert(launch);
-        true
+        // They start together: a pause of one holds all of them.
+        specification
+            .members
+            .iter()
+            .all(|member| self.launch_due(&member.output))
+            && !self.groups.get(id).is_some_and(|group| {
+                !group_retiring(group)
+                    && specification
+                        .members
+                        .iter()
+                        .all(|member| member_serves(self, group, member))
+            })
+    }
+
+    /// No process shows or prepares `assignment` on `name`, which has none
+    /// planned to share.
+    fn output_needs_process(&self, name: &str, assignment: &Assignment) -> bool {
+        #[cfg(test)]
+        if self.state.outputs.get(name).is_some_and(|output| {
+            let slots = [output.pending.as_ref(), output.candidate.as_ref()];
+            slots.into_iter().flatten().any(|slot| {
+                &slot.assignment == assignment && seam::separate_recorded(name, slot.ticket)
+            })
+        }) {
+            return false;
+        }
+        // One that ended by itself is judged before another starts.
+        let prepares = self.candidates.get(name).is_some_and(|worker| {
+            worker.stop == super::WorkerStop::NotRequested
+                && !worker.superseded()
+                && !worker.refused
+                && self.independent_candidate_wanted(name, worker)
+        });
+        let member_prepares = || {
+            matches!(self.owners(name).preparing, Some(Owner::Member { .. }))
+                && !self.refused(assignment, &super::topology::ProjectFacts::default())
+        };
+        !prepares && !self.output_shows_its_wallpaper(name) && !member_prepares()
+    }
+
+    /// The outputs the plan goes around now, and those it keeps apart.
+    pub(in crate::manager_runtime) fn planned_around_now(&self) -> BTreeSet<String> {
+        self.enabled
+            .iter()
+            .filter(|name| self.launch_blocked(name))
+            .chain(self.alone())
+            .cloned()
+            .collect()
     }
 
     /// Starts every owed launch whose outputs, process, scope and audio are
@@ -1801,21 +1937,18 @@ impl Server {
         if self.launches_wait_for_display() {
             return Ok(());
         }
-        let launches: Vec<Launch> = self.launches.iter().cloned().collect();
-        for launch in launches {
+        let around = self.planned_around_now();
+        if around != self.planned_around {
+            self.replan();
+        }
+        for launch in self.launches() {
             let launched = match &launch {
                 Launch::Group(id) => self.launch_group(id),
                 Launch::Output(name) => self.launch_output(name),
             };
-            let failure = match launched {
-                Ok(true) => {
-                    self.launches.remove(&launch);
-                    continue;
-                }
-                Ok(false) => continue,
-                Err(error) => error,
+            let Err(failure) = launched else {
+                continue;
             };
-            self.launches.remove(&launch);
             // The owed change never started: it ends `failed` (decision
             // `protocol/transaction-terminal-event`).
             let subject = match &launch {
@@ -1891,20 +2024,19 @@ impl Server {
                 .successor_deadline
                 .is_some_and(|deadline| now >= deadline)
         };
-        if self.launches.is_empty()
-            || !self
-                .groups
-                .values()
-                .chain(self.group_candidates.values())
-                .any(expired)
+        if !self
+            .groups
+            .values()
+            .chain(self.group_candidates.values())
+            .any(expired)
         {
             return Ok(());
         }
         let ids: Vec<_> = self
-            .launches
-            .iter()
+            .launches()
+            .into_iter()
             .filter_map(|launch| match launch {
-                Launch::Group(id) => Some(id.clone()),
+                Launch::Group(id) => Some(id),
                 Launch::Output(_) => None,
             })
             .collect();
@@ -2066,7 +2198,7 @@ impl Server {
             if member_recovery_needed(member) {
                 let address = member.expected.address.clone();
                 self.fail_shared_member_handoff(&address)?;
-                return Ok(!self.launches.contains(&Launch::Group(id.to_owned())));
+                return Ok(false);
             }
             return Ok(false);
         }
@@ -2100,7 +2232,7 @@ impl Server {
             let launch = Launch::Group(id.to_owned());
             self.fail_recovery_blocked_launch(&launch);
             // Without the blocked members it can be owed again.
-            return Ok(!self.launches.contains(&launch));
+            return Ok(false);
         }
         let running = self.groups.get(id);
         if let Some(group) = running
@@ -2222,7 +2354,7 @@ impl Server {
             if !self.group_launch_ready(id, &specification.members) {
                 return Ok(false);
             }
-            seam::launched(id);
+            seam::launched(id, &specification);
             return Ok(true);
         }
         #[cfg(test)]
@@ -2259,12 +2391,12 @@ impl Server {
         {
             let address = member.expected.address.clone();
             self.fail_shared_member_handoff(&address)?;
-            return Ok(!self.launches.contains(&Launch::Output(name.to_owned())));
+            return Ok(false);
         }
         self.retire_stale_output_candidate(name);
         if self.superseded_candidate_doubted(name) {
             self.fail_waiting(name, crate::manager::OutputRecoveryRequired::MESSAGE);
-            return Ok(!self.launches.contains(&Launch::Output(name.to_owned())));
+            return Ok(false);
         }
         if self.superseded_candidate_holds_output(name) {
             // Drop a launch that needs no new process. The live transaction
@@ -2308,7 +2440,7 @@ impl Server {
             }
             if !self.commit_shown_transaction(name) {
                 self.fail_recovery_blocked_launch(&Launch::Output(name.to_owned()));
-                return Ok(!self.launches.contains(&Launch::Output(name.to_owned())));
+                return Ok(false);
             }
             return Ok(true);
         }
@@ -2407,7 +2539,6 @@ impl Server {
         // Topology detach and audio handover can bypass `launch_owed`.
         // Preserve the debt during retirement (decision `manager/sigterm-exit-reflects-cleanup`).
         if self.recovery.shutdown_started() {
-            self.queue_output_launch(name);
             return Ok(());
         }
         ensure!(
@@ -2904,7 +3035,7 @@ impl Server {
         };
         let grouped = self.shared_desired.is_some()
             || !self.groups.is_empty()
-            || !self.launches.is_empty()
+            || !self.launches().is_empty()
             || !planned.groups.is_empty()
             || setting_changes
             || self.candidates.keys().any(|name| recovers_handoff(name));
@@ -2920,7 +3051,7 @@ impl Server {
                     current.group_of(name).is_some()
                         || planned.group_of(name).is_some()
                         || self.output_held_by_group(name)
-                        || self.launches.contains(&Launch::Output(name.clone()))
+                        || self.launch_owed_for(name)
                 });
                 if !concerned && !setting_changes {
                     return Ok(false);
@@ -3091,7 +3222,7 @@ impl Server {
             // waiting for its absent output keeps its pending transaction,
             // which `recovered` refuses, and an active one stays running.
             for name in &touched {
-                self.answer_recovery(name)?;
+                self.recover_output(name)?;
             }
         }
         if startup_subset.is_some() {
@@ -3523,11 +3654,6 @@ impl Server {
                 self.end_pause(name);
             }
             let key = format!("@shared:{id}");
-            if names.iter().all(|name| !self.enabled.contains(name)) {
-                // Stop cancels an owed launch as it does the restart (decision
-                // `groups/user-stop-cancels-recovery`).
-                self.launches.remove(&Launch::Group(id.clone()));
-            }
             self.stop_group_candidate_members(&id, touched, nonce, &mut failures);
             if let Some(group) = self.groups.get(&id) {
                 for member in &group.members {
@@ -3582,9 +3708,6 @@ impl Server {
                     .filter(|name| !name.starts_with("@shared:"))
                     .cloned(),
             );
-        }
-        for name in &names {
-            self.launches.remove(&Launch::Output(name.clone()));
         }
         let stopped = self.stop_outputs(&names);
         // Command delivery is not cleanup proof: keep every owner and save the

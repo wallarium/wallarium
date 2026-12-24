@@ -10,14 +10,14 @@
 //! no other: the end of one that was replaced says nothing about the wallpaper
 //! that shows.
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use wlr_control::protocol::{Problem, ProblemCode, ProcessRestart, RejectedCode, RestartState};
+use wlr_host_env::clock::BootInstant;
 
 #[cfg(test)]
 use super::controller_audio::group_id;
-use super::group_runtime::Launch;
 use super::group_runtime::output_owners::Owner;
 use super::rejection::Subject;
 use super::topology::RefusalKey;
@@ -105,6 +105,31 @@ pub(super) enum StopKind {
     /// The graphics device was lost twice while it ran, by its fault or not.
     /// The user's `start` tries again; the next loss stops it again.
     GpuLost,
+}
+
+/// When a process was started, by the clock that stops while the machine sleeps
+/// and by the one that does not.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Started {
+    awake: Instant,
+    boot: BootInstant,
+}
+
+impl Started {
+    pub(super) fn now() -> Self {
+        Self {
+            awake: Instant::now(),
+            boot: BootInstant::now(),
+        }
+    }
+
+    /// The machine slept between `self` and `now`.
+    pub(super) fn slept_until(self, now: Self) -> bool {
+        // The clocks are read one after the other and drift apart by no more.
+        const READING: Duration = Duration::from_secs(1);
+        let awake = now.awake.saturating_duration_since(self.awake);
+        now.boot.saturating_duration_since(self.boot) > awake + READING
+    }
 }
 
 /// The sound within one series of failures.
@@ -497,22 +522,26 @@ impl Attempts {
 
     /// The process of try `number` lost the graphics device, which every process
     /// on that device then loses. One more try; a second loss within the hour
-    /// stops the wallpaper: a minute of picture does not forgive it. `failed`
-    /// tells of one loss, `stopped` of the stop.
+    /// stops the wallpaper: a minute of picture does not forgive it. A driver can
+    /// lose the device at every wake-up: a loss of a process that lived `through`
+    /// a `sleep` is an ordinary failure and not one of the two. `failed` tells of
+    /// one loss, `stopped` of the stop.
     pub(super) fn lose_gpu(
         &mut self,
         number: AttemptNumber,
         now: Instant,
+        through_sleep: bool,
         failed: Problem,
         stopped: Problem,
     ) {
         let Some(attempt) = self.of_number(number) else {
             return;
         };
-        let again = attempt
-            .gpu_lost
-            .replace(now)
-            .is_some_and(|at| now.saturating_duration_since(at) <= FAILURE_WINDOW);
+        let again = !through_sleep
+            && attempt
+                .gpu_lost
+                .replace(now)
+                .is_some_and(|at| now.saturating_duration_since(at) <= FAILURE_WINDOW);
         if again {
             attempt.stop(StopKind::GpuLost, stopped);
         } else {
@@ -623,7 +652,12 @@ impl Server {
         previous: &BTreeMap<String, Assignment>,
         asked: Asked,
     ) {
+        #[cfg(test)]
+        self.test_bind_tries();
         let now = Instant::now();
+        for name in named {
+            self.restore_sound(name);
+        }
         for name in touched {
             let Some(wanted) = self.desired.get(name) else {
                 self.forget_attempts(name);
@@ -646,6 +680,8 @@ impl Server {
                 Asked::Edit => attempts.resume_with_neighbour(),
             }
         }
+        // What shows already answers for this command.
+        self.adopt_showing_processes();
     }
 
     /// The record of `name`; an output without a wallpaper has none.
@@ -686,6 +722,27 @@ impl Server {
     pub(super) fn test_stop(&mut self, name: &str, code: ProblemCode, reason: &str) -> Result<()> {
         self.state.cancel(name);
         self.stop_launches(name, StopKind::Repeats, code, reason)
+    }
+
+    /// The processes a test put there without tries run for the present ones.
+    #[cfg(test)]
+    pub(super) fn test_bind_tries(&mut self) {
+        let names: Vec<String> = self.desired.keys().cloned().collect();
+        for name in names {
+            let _ = self.attempts_of(&name);
+        }
+        let planned = self
+            .desired_edit()
+            .groups
+            .into_iter()
+            .map(|group| (format!("@shared:{}", group.id), group.members))
+            .collect();
+        self.recovery.test_bind_tries(
+            &self.attempts,
+            &self.groups,
+            &self.group_candidates,
+            &planned,
+        );
     }
 
     /// No output waits for `recover` or a choice because of its wallpaper.
@@ -817,8 +874,17 @@ impl Server {
             .map_or(Some(AttemptNumber(1)), |attempts| Some(attempts.number()));
         self.recovery.failing().any(|request| {
             let number = self.try_of(request, name);
-            number.is_some() && number == wanted
+            number.is_some() && number == wanted && !self.left_output(request, name)
         })
+    }
+
+    /// The Shared process `request` gave `name` up before it ended.
+    fn left_output(&self, request: u64, name: &str) -> bool {
+        self.groups
+            .values()
+            .chain(self.group_candidates.values())
+            .filter(|group| group.worker.ticket.request == request)
+            .any(|group| group.gave_up(name))
     }
 
     /// The try of `name` that process `request` runs for.
@@ -848,14 +914,15 @@ impl Server {
     pub(super) fn adopt_showing_processes(&mut self) {
         let names: Vec<String> = self.enabled.iter().cloned().collect();
         for name in names {
-            let Some(request) = self.showing_request(&name) else {
-                continue;
-            };
             let Some(number) = self.attempts_of(&name).map(|attempts| attempts.number()) else {
                 continue;
             };
-            if self.recovery.adopt_try(request, &name, number) {
-                self.wallpaper_shown(&name);
+            if let Some(request) = self.showing_request(&name) {
+                if self.recovery.adopt_try(request, &name, number) {
+                    self.wallpaper_shown(&name);
+                }
+            } else if let Some(request) = self.serving_request(&name) {
+                self.recovery.adopt_try(request, &name, number);
             }
         }
     }
@@ -930,7 +997,7 @@ impl Server {
         self.store_owed = true;
     }
 
-    /// Owes the launches whose pause is over. The outputs of a Shared process
+    /// Lets the wallpapers start whose pause is over. The outputs of a Shared process
     /// start together, at the last of their times.
     pub(super) fn resume_restarts(&mut self, now: Instant) {
         if self.launches_wait_for_display() {
@@ -947,17 +1014,13 @@ impl Server {
             .cloned()
             .collect();
         for name in due {
-            let launch = match self.desired_group_of(&name) {
-                Some(id) => {
-                    let peers = self.subject_outputs(&Subject::Group(id.clone()));
-                    let waits = |peer: &String| paused(self, peer).is_some_and(|until| now < until);
-                    if peers.iter().any(waits) {
-                        continue;
-                    }
-                    Launch::Group(id)
+            if let Some(id) = self.desired_group_of(&name) {
+                let peers = self.subject_outputs(&Subject::Group(id));
+                let waits = |peer: &String| paused(self, peer).is_some_and(|until| now < until);
+                if peers.iter().any(waits) {
+                    continue;
                 }
-                None => Launch::Output(name.clone()),
-            };
+            }
             if let Some(attempts) = self.attempts.get_mut(&name) {
                 attempts.resume(now);
             }
@@ -971,9 +1034,7 @@ impl Server {
                 self.fail_outputs(&[name], RejectedCode::ActivationFailed, &reason);
                 continue;
             }
-            if self.launches.insert(launch) {
-                eprintln!("manager output {name}: automatic restart");
-            }
+            eprintln!("manager output {name}: automatic restart");
         }
     }
 
@@ -985,6 +1046,52 @@ impl Server {
                 .active
                 .get(name)
                 .is_some_and(|worker| worker.stage == Stage::Active),
+        }
+    }
+
+    /// Whether the record of `name` lets a process start now.
+    pub(super) fn may_start(&self, name: &str) -> bool {
+        let ready = self
+            .attempts
+            .get(name)
+            .is_none_or(|attempts| *attempts.state() == State::Ready);
+        ready && !self.ending(name)
+    }
+
+    /// A launch for `name` is due: it may start, or an accepted change waits for
+    /// a launch that only `recover` allows, and has to be told.
+    pub(super) fn launch_due(&self, name: &str) -> bool {
+        self.may_start(name) || (self.rejections.owes(name) && self.output_requires_recovery(name))
+    }
+
+    /// Nothing starts for `name` until a command: its launches are stopped, or
+    /// the end of its last process is in doubt.
+    pub(super) fn launch_blocked(&self, name: &str) -> bool {
+        self.output_requires_recovery(name)
+            || self
+                .attempts
+                .get(name)
+                .is_some_and(|attempts| matches!(attempts.state(), State::Stopped(_)))
+    }
+
+    /// The sound of what shows on `name` failed and was taken off. A command
+    /// about the output brings it back with another process.
+    fn restore_sound(&mut self, name: &str) {
+        if let Some(worker) = self
+            .active
+            .get_mut(name)
+            .filter(|worker| worker.wallpaper_sound_disabled())
+        {
+            worker.sound_rebuild = true;
+        }
+        let group = self.live_member(name).map(|(id, _)| id);
+        if let Some(id) = group {
+            self.group_audio.remove(&id);
+            if let Some(group) = self.groups.get_mut(&id)
+                && group.worker.launched.silent
+            {
+                group.worker.sound_rebuild = true;
+            }
         }
     }
 

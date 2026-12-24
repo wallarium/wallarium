@@ -18,6 +18,7 @@ fn generation(output: &str, request: u64) -> Generation {
             request,
             connection: 0,
         },
+        started: Started::now(),
         tries: BTreeMap::new(),
         role: Role::Ordinary,
         web: false,
@@ -504,20 +505,19 @@ fn a_restart_is_owed_once_at_the_end_of_its_pause_and_waits_for_the_output() {
     server
         .test_restart(now + Duration::from_millis(999))
         .unwrap();
-    assert!(!server.launches.contains(&launch), "the pause runs");
+    assert!(!server.launches().contains(&launch), "the pause runs");
     server.enabled.remove("A");
     server.test_restart(now + Duration::from_secs(1)).unwrap();
-    assert!(!server.launches.contains(&launch), "nobody wants it");
+    assert!(!server.launches().contains(&launch), "nobody wants it");
     server.enabled.insert("A".into());
     server.test_restart(now + Duration::from_secs(1)).unwrap();
     assert!(
-        server.launches.contains(&launch),
+        server.launches().contains(&launch),
         "the previous process still holds the output"
     );
-    server.launches.clear();
     server.test_restart(now + Duration::from_secs(60)).unwrap();
     assert!(
-        !server.launches.contains(&launch),
+        !server.launches().contains(&launch),
         "one failure, one restart"
     );
 
@@ -832,7 +832,9 @@ fn unscoped_web_crash_is_held_until_a_command_answers_it() {
     assert!(server.recovery.shutdown_unclean());
 
     assert!(server.validate_recovery(&[assignment]).is_ok());
-    server.answer_recovery("A").unwrap();
+    server.recover_output("A").unwrap();
+    // This test has no process to start next.
+    server.enabled.remove("A");
     server.poll_owned_recovery_at(later).unwrap();
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(server.quarantine.is_empty());
@@ -1054,7 +1056,6 @@ fn deferred_apply_after_compositor_loss_is_launched() {
     generation.root_reaped = true;
     server.enabled.insert("A".into());
     server.recovery.close_all("A");
-    server.queue_output_launch("A");
     server.launch_owed(true).unwrap();
     assert!(server.candidates.is_empty(), "it waits for the proof");
     server.poll_owned_recovery().unwrap();
@@ -1328,6 +1329,7 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
             .generations
             .insert(worker.ticket.request, owner);
         fixture.server.active.insert("A".into(), worker);
+        fixture.server.state.outputs.get_mut("A").unwrap().running = true;
         let before_revision = fixture.server.revision;
         let before_desired = fixture.server.desired.clone();
         let state_path = fixture.root.join("state/manager.json");
@@ -2184,7 +2186,7 @@ fn a_saved_doubt_needs_an_answer_in_the_next_service() {
     );
     let mut next = crate::manager_runtime::tests::next_service(&mut fixture, false);
     assert!(next.output_requires_recovery("A"));
-    next.answer_recovery("A").unwrap();
+    next.recover_output("A").unwrap();
     assert!(!next.output_requires_recovery("A"));
     assert!(next.previous_doubts.is_empty());
 
@@ -2271,7 +2273,6 @@ fn the_answer_to_a_doubt_outlives_the_change_that_gave_it() {
             }
             WaitEnd::NoDisplay => server.fail_waiting_transactions("no display answers"),
             WaitEnd::LaunchFailed => {
-                server.launches.clear();
                 let failed = RejectedCode::ActivationFailed;
                 server.fail_outputs(&["A".to_owned()], failed, "test: launch failed");
             }

@@ -447,7 +447,6 @@ impl Server {
                             .find_map(|(output, assignment)| (output == name).then_some(assignment))
                     })
             }
-            Some(Owner::Launch) => None,
             Some(Owner::Independent {
                 slot: IndependentSlot::Active,
                 ..
@@ -644,10 +643,10 @@ impl Server {
 
     /// A launch for output `name` is owed: its own, or its Shared process's.
     pub(super) fn launch_owed_for(&self, name: &str) -> bool {
-        self.launches.contains(&Launch::Output(name.to_owned()))
-            || self
-                .desired_group_of(name)
-                .is_some_and(|id| self.launches.contains(&Launch::Group(id)))
+        let launch = self
+            .desired_group_of(name)
+            .map_or_else(|| Launch::Output(name.to_owned()), Launch::Group);
+        self.enabled.contains(name) && self.launches().contains(&launch)
     }
 
     /// Ends the debt of a launch that needs explicit recovery to start,
@@ -666,7 +665,6 @@ impl Server {
         launch: &Launch,
         reason: &str,
     ) {
-        self.launches.remove(launch);
         let outputs = match launch {
             Launch::Output(name) => vec![name.clone()],
             Launch::Group(id) => {
@@ -678,39 +676,9 @@ impl Server {
         let (blocked, healthy): (Vec<_>, Vec<_>) = outputs
             .into_iter()
             .partition(|name| self.output_requires_recovery(name));
-        // What waits for the end of a process starts when that is proven.
-        let waiting: Vec<_> = blocked
-            .iter()
-            .filter(|name| self.launch_stop(name).is_none())
-            .cloned()
-            .collect();
-        let mut failed = blocked;
-        if failed.is_empty() {
-            failed = healthy;
-        } else if !healthy.is_empty() {
-            self.replan();
-            for name in healthy {
-                match self.desired_group_of(&name) {
-                    // It shows next to one that needs `recover`.
-                    Some(id) if self.group_needs_recovery(&id) => failed.push(name),
-                    Some(id) => drop(self.launches.insert(Launch::Group(id))),
-                    None => self.queue_output_launch(&name),
-                }
-            }
-        }
-        for name in waiting {
-            self.launches.insert(
-                self.desired_group_of(&name)
-                    .map_or_else(|| Launch::Output(name), Launch::Group),
-            );
-        }
+        // The healthy ones get another process: the plan goes around the others.
+        let failed = if blocked.is_empty() { healthy } else { blocked };
         self.fail_outputs(&failed, protocol::RejectedCode::RecoveryRequired, reason);
-    }
-
-    fn group_needs_recovery(&self, id: &str) -> bool {
-        self.subject_outputs(&Subject::Group(id.to_owned()))
-            .iter()
-            .any(|name| self.enabled.contains(name) && self.output_requires_recovery(name))
     }
 
     /// Moves the outputs to the processes the plan gives them now.
@@ -756,7 +724,7 @@ impl Server {
             && !self.active.contains_key(name)
             && !self.candidates.contains_key(name)
             && !self.output_held_by_group(name)
-            && !self.launch_owed_for(name)
+            && (self.output_requires_recovery(name) || !self.launch_owed_for(name))
             && !self.restart_pending(name)
         {
             self.fail_output(name, protocol::RejectedCode::ActivationFailed, reason);
@@ -963,19 +931,6 @@ impl Server {
             && self.showing_transaction_process(name).is_some()
     }
 
-    /// The independent worker of `ticket` shows the accepted assignment, and
-    /// no other process prepares the output.
-    pub(super) fn independent_shows_wanted_assignment(
-        &self,
-        name: &str,
-        ticket: crate::manager::Ticket,
-    ) -> bool {
-        matches!(
-            self.showing_transaction_process(name),
-            Some(PresentationProcess::Independent(request)) if request == ticket.request
-        )
-    }
-
     /// The process that shows the accepted assignment of `name`.
     pub(super) fn showing_request(&self, name: &str) -> Option<u64> {
         Some(match self.showing_transaction_process(name)? {
@@ -983,6 +938,38 @@ impl Server {
                 request
             }
         })
+    }
+
+    /// The process that has the wanted wallpaper of `name` and prepares it, for
+    /// the first time or again.
+    pub(super) fn serving_request(&self, name: &str) -> Option<u64> {
+        let wanted = self.desired.get(name)?;
+        let owners = self.owners(name);
+        match owners.preparing.or(owners.showing)? {
+            Owner::Member { id, slot, .. } => {
+                let group = match slot {
+                    GroupSlot::Running => self.groups.get(id)?,
+                    GroupSlot::Candidate => self.group_candidates.get(id)?,
+                };
+                self.member_serves(group, wanted)
+                    .then_some(group.worker.ticket.request)
+            }
+            Owner::Independent { slot, ticket } => {
+                let serves = match slot {
+                    IndependentSlot::Active => {
+                        self.active
+                            .get(name)
+                            .is_some_and(|worker| self.output_worker_matches(worker, wanted))
+                            && self.state.outputs.get(name)?.confirmed.as_ref() == Some(wanted)
+                    }
+                    IndependentSlot::Candidate => self
+                        .candidates
+                        .get(name)
+                        .is_some_and(|worker| self.independent_candidate_wanted(name, worker)),
+                };
+                serves.then_some(ticket.request)
+            }
+        }
     }
 
     fn showing_transaction_process(&self, name: &str) -> Option<PresentationProcess> {
@@ -1100,7 +1087,7 @@ impl Server {
             ),
             // Nothing of ours shows (a queued launch is only ever a preparing
             // owner): the showing process's own failure path ends the debt.
-            None | Some(Owner::Launch) => return Vec::new(),
+            None => return Vec::new(),
         };
         self.independent_resource_generations(name)
             .filter(|&request| Some(request) != independent)
@@ -1222,12 +1209,6 @@ impl Server {
                 self.fail_output(name, protocol::RejectedCode::ActivationFailed, reason);
             } else {
                 self.fail_recovery_blocked_commit(name, reason);
-                let launch = self
-                    .desired_group_of(name)
-                    .map_or_else(|| Launch::Output(name.to_owned()), Launch::Group);
-                if self.launches.contains(&launch) {
-                    self.fail_recovery_blocked_launch(&launch);
-                }
             }
         }
     }
@@ -1354,6 +1335,8 @@ impl Server {
         code: protocol::RejectedCode,
         reason: &str,
     ) -> Result<bool> {
+        #[cfg(test)]
+        self.test_bind_tries();
         let outputs = self.subject_outputs(subject);
         self.reject_outputs(&outputs, code, reason)
     }
@@ -1407,15 +1390,9 @@ impl Server {
             self.shared_desired.clone(),
             self.desired.clone(),
             self.enabled.clone(),
-            self.launches.clone(),
             self.attempts.clone(),
         );
         let topology_before = self.desired_topology();
-        let shown_shared: BTreeSet<String> = self
-            .groups
-            .values()
-            .flat_map(|group| group.shown_members().map(|(name, _)| name.to_owned()))
-            .collect();
         let mut next = current;
         let mut enabled = self.enabled.clone();
         for (name, fallback) in &mut restore {
@@ -1477,11 +1454,6 @@ impl Server {
         // `shared/auto-topology`, transition 5): a failed merge leaves its
         // outputs separate again, each launched on its own; the processes
         // that keep their outputs follow the owed launches.
-        for (name, fallback) in &restore {
-            if fallback.recovery.is_some() {
-                self.launches.remove(&Launch::Output(name.clone()));
-            }
-        }
         // The plan still sees the refused topology whole: its new process with
         // a stopped member would pass for an old process of one output, which
         // keeps its id (decision `shared/no-candidate-without-output`).
@@ -1495,7 +1467,6 @@ impl Server {
                     self.shared_desired,
                     self.desired,
                     self.enabled,
-                    self.launches,
                     self.attempts,
                 ) = before;
                 let _ = self.desktop.set_manager(previous_manager);
@@ -1561,42 +1532,6 @@ impl Server {
             self.apply_topology(super::topology::diff_topology(&topology_before, &target))
         {
             eprintln!("manager: topology of the rollback of {outputs:?}: {error:#}");
-        }
-        // A topology Keep cannot tell whether an unchanged process actually
-        // shows the restored assignment. In particular, a Shared member can
-        // still show an output planned Separate while a candidate is pending.
-        let pointer_outputs = self
-            .enabled
-            .iter()
-            .filter(|name| {
-                pointer.is_some()
-                    && self.desired.get(*name).is_some_and(|assignment| {
-                        assignment.pointer && self.assignment_pointer_use(assignment).takes()
-                    })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in restore
-            .iter()
-            .map(|(name, _)| name)
-            .chain(&shown_shared)
-            .chain(&pointer_outputs)
-        {
-            match (topology_before.process_of(name), target.process_of(name)) {
-                (
-                    Some(super::topology::PlannedProcess::Separate { .. }),
-                    Some(super::topology::PlannedProcess::Separate { .. }),
-                ) => {
-                    self.queue_output_launch(name);
-                }
-                (
-                    Some(super::topology::PlannedProcess::Shared { id: before, .. }),
-                    Some(super::topology::PlannedProcess::Shared { id, .. }),
-                ) if before == id && !self.output_shown(name) => {
-                    self.launches.insert(Launch::Group(id.clone()));
-                }
-                _ => {}
-            }
         }
         for (name, fallback) in restore {
             self.rejections.rejected.insert(

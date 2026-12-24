@@ -1370,7 +1370,7 @@ pub(super) struct GroupAudioHealth {
     detached_at: Option<Instant>,
 }
 pub(super) struct GroupWorker {
-    specification: GroupSpecification,
+    pub(super) specification: GroupSpecification,
     owner: Assignment,
     pub(super) worker: Worker,
     members: Vec<GroupMember>,
@@ -2212,25 +2212,15 @@ impl Server {
             candidate.worker.ticket.request
         ));
         let mut result = released;
-        let mut left = Vec::new();
         for index in 0..running.members.len() {
             if running.members[index].stop_requested {
                 continue;
-            }
-            let output = &running.members[index].expected.address.output;
-            if !joined.contains(output) {
-                left.push(output.clone());
             }
             let nonce = self
                 .revision
                 .checked_add(1)
                 .context("member stop nonce exhausted")?;
             result = crate::web::finish(result, running.stop_member(index, nonce));
-        }
-        // An output the plan already took out of this group was still shown by
-        // it, so its own launch had nothing to do; now it has.
-        for output in left {
-            self.owe_separated_output(&output);
         }
         result
     }
@@ -2417,7 +2407,6 @@ impl Server {
                 // would fail again (decision
                 // `shared/no-candidate-without-output`). What shows stays; until
                 // the next choice these outputs run separately.
-                self.launches.remove(&Launch::Group(id.clone()));
                 if refused {
                     let failure = crate::manager::problem(ProblemCode::ActivationFailed, reason);
                     for name in &outputs {
@@ -2737,6 +2726,15 @@ fn released_to_independent(
     member_detached(member) && (active.contains_key(name) || candidates.contains_key(name))
 }
 
+impl GroupWorker {
+    /// The member on `name` is off its output.
+    pub(super) fn gave_up(&self, name: &str) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.expected.address.output == name && member_detached(member))
+    }
+}
+
 fn member_detached(member: &GroupMember) -> bool {
     matches!(
         member.stage,
@@ -2760,38 +2758,6 @@ fn live_independent_worker(worker: &Worker) -> bool {
 }
 
 impl Server {
-    /// The separating member stopped supplying this output. An obsolete
-    /// process may still hold it while retiring, so let the normal launch
-    /// queue wait for its cleanup.
-    fn owe_separated_output(&mut self, name: &str) {
-        let Some(desired) = self.desired.get(name) else {
-            return;
-        };
-        if self.quiesce.is_some()
-            || !self.enabled.contains(name)
-            || self.desired_group_of(name).is_some()
-        {
-            return;
-        }
-        let independently_covered = self.state.outputs.get(name).is_some_and(|output| {
-            (output.confirmed.as_ref() == Some(desired)
-                && self.active.get(name).is_some_and(live_independent_worker))
-                || self
-                    .candidates
-                    .get(name)
-                    .filter(|worker| live_independent_worker(worker))
-                    .is_some_and(|worker| {
-                        [output.pending.as_ref(), output.candidate.as_ref()]
-                            .into_iter()
-                            .flatten()
-                            .any(|slot| slot.ticket == worker.ticket && &slot.assignment == desired)
-                    })
-        });
-        if !independently_covered {
-            self.queue_output_launch(name);
-        }
-    }
-
     /// The running member on `name` of a group that is being separated
     /// after its candidate refused its content (decision
     /// `shared/refusal-cache`): group id and member index. It shows until
@@ -2917,7 +2883,6 @@ impl Server {
     /// awaited and proven like the others'.
     pub(super) fn abort_candidates_for_quiesce(&mut self) {
         for (id, _) in self.quiesce_abortable_candidates() {
-            self.launches.remove(&Launch::Group(id.clone()));
             let Some(mut candidate) = self.group_candidates.remove(&id) else {
                 continue;
             };
@@ -3432,10 +3397,6 @@ impl Server {
                 // crashed one and the owed launch starts what is saved.
                 rolled_back = true;
                 self.recovery.failed_active(&group.worker);
-                if self.desired_edit().group(&group.specification.id).is_some() {
-                    self.launches
-                        .insert(Launch::Group(group.specification.id.clone()));
-                }
             } else if let Some(refusal) = group.terminal.refused.clone() {
                 // Content unfit for a Shared process: not a failure of the
                 // assignment. The generation retires like a crashed one, the
@@ -3470,8 +3431,6 @@ impl Server {
                         // assignment. Nothing needs `recover`.
                         rolled_back = true;
                         self.recovery.failed_active(&group.worker);
-                        self.launches
-                            .insert(Launch::Group(group.specification.id.clone()));
                     }
                     Ok(false) => {
                         // Failed before its first frame (as an independent
@@ -3503,9 +3462,6 @@ impl Server {
         }
         for member in &mut group.members {
             let name = &member.expected.address.output;
-            if separated {
-                self.owe_separated_output(name);
-            }
             if member_detached(member) {
                 continue;
             }
@@ -4139,9 +4095,6 @@ impl Server {
                 let separated = self.separating.remove(&id);
                 for member in &group.members {
                     let name = &member.expected.address.output;
-                    if separated {
-                        self.owe_separated_output(name);
-                    }
                     if member_detached(member) {
                         continue;
                     }
@@ -4232,6 +4185,7 @@ impl Server {
             .any(|name| self.restart_pending(name))
     }
     /// Root `root` has not released its member on `output`.
+    #[cfg(test)]
     pub(super) fn root_holds(&self, root: u64, output: &str) -> bool {
         self.groups
             .values()
@@ -4892,9 +4846,7 @@ impl Server {
                 member.frame_stats = None;
                 let output = member.expected.address.output.clone();
                 self.release_member_binding(preparing_candidate, &member.expected.address)?;
-                if !preparing_candidate && self.separating.contains(&group.specification.id) {
-                    self.owe_separated_output(&output);
-                }
+                if !preparing_candidate && self.separating.contains(&group.specification.id) {}
                 group
                     .worker
                     .trace_handoff(&format!("member-unbound-cancelled:{output}"));
@@ -5048,23 +5000,6 @@ impl Server {
                 group.send(message)?;
             }
         }
-        // Promotion fulfills a matching launch even while audio is pending.
-        // Leaving it queued would fail the healthy siblings as a blocked launch.
-        if self.quiesce.is_none()
-            && !self.launches.is_empty()
-            && !group.stopping
-            && group.members.iter().any(|member| {
-                let name = &member.expected.address.output;
-                !member.stop_requested
-                    && !member.committed
-                    && self.output_requires_recovery(name)
-                    && self.desired_group_of(name).as_deref() == Some(group.process_id())
-                    && !self.group_replacement_pending(group, name)
-            })
-        {
-            self.launches
-                .remove(&Launch::Group(group.specification.id.clone()));
-        }
         let confirmed = group.members.iter().any(GroupMember::first_frame_confirmed);
         if self.quiesce.is_none() && confirmed && !group.audio_permitted {
             if group.audio_started && !group.terminal.audio_detached {
@@ -5097,8 +5032,7 @@ impl Server {
                             }
                             None => {
                                 // The running member can be retained after a rollback.
-                                !self.launch_owed_for(name)
-                                    && !self.pointer_needs_separate(shown)
+                                !self.pointer_needs_separate(shown)
                                     && !self
                                         .refused(shown, &super::topology::ProjectFacts::default())
                                     && !self.candidates.get(name).is_some_and(|worker| {
@@ -5230,14 +5164,16 @@ impl Server {
                     .cancel_ticket(&name, member.expected.address.ticket);
                 self.record_member_failure(&name, code, reason)?;
             } else if group.candidate_phase.is_none() {
+                let reason = format!(
+                    "member presentation gate timed out, retiring only this member: {}",
+                    member.stuck(Instant::now(), &group.worker.page)
+                );
                 self.state.failed(
                     &name,
                     wlr_control::protocol::ProblemCode::ActivationTimeout,
-                    &format!(
-                        "member presentation gate timed out, retiring only this member: {}",
-                        member.stuck(Instant::now(), &group.worker.page)
-                    ),
+                    &reason,
                 )?;
+                self.refuse_late_member(group.worker.ticket.request, &name, &reason)?;
                 let nonce = self
                     .revision
                     .checked_add(1)
@@ -5257,6 +5193,24 @@ impl Server {
                 self.release_group_audio(&group.owner.output, group.worker.ticket.request);
             }
             group.stop()?;
+        }
+        Ok(())
+    }
+
+    /// Nothing of process `request` was on `name` in time. The output goes back
+    /// to what it had, or its wallpaper stops, and the change that waited is told.
+    fn refuse_late_member(&mut self, request: u64, name: &str, reason: &str) -> Result<()> {
+        use wlr_control::protocol::{ProblemCode, RejectedCode};
+        let number = self.attempts_of(name).map(|attempts| attempts.number());
+        if number.is_none() || self.try_of(request, name) != number {
+            return Ok(());
+        }
+        let code = RejectedCode::ActivationTimeout;
+        let output = [name.to_owned()];
+        if !self.reject_outputs(&output, code, reason)? {
+            let problem = crate::manager::problem(ProblemCode::ActivationTimeout, reason);
+            self.refuse_try(name, true, StopKind::of_refusal(code), problem);
+            self.fail_outputs(&output, code, reason);
         }
         Ok(())
     }
@@ -5483,9 +5437,7 @@ impl Server {
                 member.applied_interval = None;
                 member.frame_stats = None;
                 self.release_member_binding(preparing_candidate, address)?;
-                if !preparing_candidate && self.separating.contains(&group.specification.id) {
-                    self.owe_separated_output(&address.output);
-                }
+                if !preparing_candidate && self.separating.contains(&group.specification.id) {}
             }
             MemberEvent::MemberFailed(reason) => {
                 member.deadline = None;
@@ -5502,9 +5454,7 @@ impl Server {
                     member.expected.withdrawal = None;
                     member.doubt = None;
                     self.release_member_binding(preparing_candidate, address)?;
-                    if !preparing_candidate && self.separating.contains(&group.specification.id) {
-                        self.owe_separated_output(&address.output);
-                    }
+                    if !preparing_candidate && self.separating.contains(&group.specification.id) {}
                     return Ok(());
                 }
                 member.stage = MemberStage::Failed;

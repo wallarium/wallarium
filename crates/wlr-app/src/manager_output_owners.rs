@@ -1,7 +1,7 @@
 //! Output ownership derived from runtime state (decision `shared/output-owners`).
 
 use super::{
-    CandidatePhase, GroupMember, GroupWorker, Launch, MemberAddress, MemberStage, Stage, Worker,
+    CandidatePhase, GroupMember, GroupWorker, MemberAddress, MemberStage, Stage, Worker,
     live_independent_worker, member_detached,
 };
 use crate::config::Assignment;
@@ -35,8 +35,6 @@ pub(in crate::manager_runtime) enum Owner<'a> {
         /// The address contains both the generation and the member ticket.
         address: &'a MemberAddress,
     },
-    /// The queued launch for this output in the current topology.
-    Launch,
 }
 
 #[derive(Debug)]
@@ -210,10 +208,7 @@ impl Server {
     ) {
         let assignment = self.desired.get(output);
         let desired = assignment.filter(|_| self.enabled.contains(output));
-        let mut preparing = false;
         let mut taking_over = false;
-        let mut independent_shows_desired = false;
-        let mut group_shows_desired = None;
         let mut candidate_member_owns_output = false;
         if let Some(worker) = self.candidates.get(output).filter(|worker| {
             live_independent_worker(worker) && !self.recovery.closed(worker.ticket)
@@ -241,10 +236,8 @@ impl Server {
             };
             if shows {
                 taking_over = true;
-                independent_shows_desired = wanted && sound_matches();
                 visit(Role::Showing, owner);
             } else if wanted && (worker.stage == Stage::AudioHandoff || sound_matches()) {
-                preparing = true;
                 visit(Role::Preparing, owner);
             }
         }
@@ -296,9 +289,6 @@ impl Server {
                         }
                         if slot == GroupSlot::Candidate {
                             taking_over = true;
-                            if wanted() {
-                                group_shows_desired = Some(id);
-                            }
                         }
                         Role::Showing
                     } else if slot == GroupSlot::Running
@@ -309,7 +299,6 @@ impl Server {
                         // is refused. Until then, its ticket has no authority.
                         continue;
                     } else if wanted() {
-                        preparing = true;
                         Role::Preparing
                     } else {
                         continue;
@@ -343,25 +332,6 @@ impl Server {
                     ticket: worker.ticket,
                 },
             );
-        }
-        // During a handoff the queue can still contain the launch that
-        // supplied the showing candidate. Only a new target is preparing.
-        if !preparing && desired.is_some() && !self.launches.is_empty() {
-            let desired_group = self.desired_group_of(output);
-            for launch in &self.launches {
-                let wanted = match launch {
-                    Launch::Output(name) => {
-                        name == output && desired_group.is_none() && !independent_shows_desired
-                    }
-                    Launch::Group(id) => {
-                        desired_group.as_ref() == Some(id)
-                            && group_shows_desired != Some(id.as_str())
-                    }
-                };
-                if wanted {
-                    visit(Role::Preparing, Owner::Launch);
-                }
-            }
         }
     }
 
@@ -397,10 +367,6 @@ impl Server {
             .chain(self.candidates.keys())
             .map(String::as_str)
             .chain(self.quarantine.iter().map(|worker| worker.output.as_str()))
-            .chain(self.launches.iter().filter_map(|launch| match launch {
-                Launch::Output(output) => Some(output.as_str()),
-                Launch::Group(_) => None,
-            }))
             .chain(
                 self.groups
                     .values()

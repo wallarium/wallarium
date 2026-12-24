@@ -295,7 +295,7 @@ fn a_refused_merge_releases_only_its_member_of_another_group() {
 
     assert!(server.candidates.contains_key("A"), "A starts separately");
     assert!(!detach::member(server, "A").stop_requested);
-    assert!(server.launches.contains(&Launch::Output("C".into())));
+    assert!(server.launches().contains(&Launch::Output("C".into())));
     server.settle_transactions();
     assert_eq!(server.rejections.owed("A"), Some(revision));
     assert_eq!(server.rejections.owed("C"), Some(revision));
@@ -328,7 +328,7 @@ fn a_refusal_also_replaces_members_showing_the_refused_recipe() {
     server.settle_transactions();
 
     for name in &names {
-        assert!(server.launches.contains(&Launch::Output(name.clone())));
+        assert!(server.launches().contains(&Launch::Output(name.clone())));
         assert_eq!(server.rejections.owed(name), Some(revision));
         assert!(!server.group_member_shows(name, &server.desired[name]));
     }
@@ -399,7 +399,6 @@ fn a_failed_separate_process_leaves_the_old_picture_without_a_new_process() {
     assert_eq!(server.rejections.owed("B"), Some(accepted));
 
     // A launch of A owed later (a start, a recover) starts nothing new.
-    server.launches.insert(Launch::Output("A".into()));
     fixture.poll();
     fixture.poll();
     let server = fixture.server();
@@ -410,7 +409,7 @@ fn a_failed_separate_process_leaves_the_old_picture_without_a_new_process() {
         seam::separate_starts()
     );
     assert!(!server.candidates.contains_key("A") && !server.active.contains_key("A"));
-    assert!(!server.launches.contains(&Launch::Output("A".into())));
+    assert!(!server.launches().contains(&Launch::Output("A".into())));
     let group = &server.groups["desk"];
     assert_eq!(group.worker.ticket.request, running);
     assert_eq!(group.worker.owned.id(), pid, "the same root shows A");
@@ -638,7 +637,7 @@ fn accept_launch_behind_retiring_root(next_id: &str) -> RetiringRootLaunch {
     else {
         panic!("expected accepted apply, got {reply:?}");
     };
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert_eq!(server.groups["desk"].worker.ticket.request, running);
     assert!(server.group_candidates.is_empty());
     assert!(
@@ -691,7 +690,10 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         )
     });
     assert_eq!(transaction_outcomes(server, revision), expected);
-    assert!(server.launches.contains(&launch), "it waits for the proof");
+    assert!(
+        server.launches().contains(&launch),
+        "it waits for the proof"
+    );
     assert_eq!(server.groups["desk"].worker.ticket.request, running);
     assert!(server.groups["desk"].worker.exit.is_none());
     assert!(server.recovery.has_generation(running));
@@ -746,7 +748,7 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
     assert_eq!(server.launch_stop("B").cloned(), other_recovery);
     if other_recovery.is_none() {
         // Nothing else holds it back: it starts without `recover`.
-        assert!(!server.launches.contains(&launch));
+        assert!(!server.launches().contains(&launch));
         let group = &server.groups[next_id];
         assert_ne!(group.worker.ticket.request, running);
         assert_eq!(group.specification.members.len(), names.len());
@@ -820,7 +822,7 @@ fn shared_launch_waits_out_the_detach_stop_and_kill_of_a_silent_retiring_root() 
     assert!(root.stopping, "the manager stopped the silent root");
     assert!(root.members.iter().any(|member| member.detach_overdue()));
     assert_eq!(root.successor_deadline, Some(deadline));
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert!(transaction_outcomes(server, revision).is_empty());
 
     // SIGKILL takes the root and its scope empties before the deadline.
@@ -836,7 +838,7 @@ fn shared_launch_waits_out_the_detach_stop_and_kill_of_a_silent_retiring_root() 
     });
     let server = fixture.server();
     assert!(Instant::now() < deadline);
-    assert!(!server.launches.contains(&launch));
+    assert!(!server.launches().contains(&launch));
     assert!(transaction_outcomes(server, revision).is_empty());
     for name in names {
         assert!(server.recovery_requirement(name).is_none(), "{name}");
@@ -904,7 +906,7 @@ fn shared_launch_expiry_spares_the_output_of_an_already_detached_member() {
     assert!(server.recovery_requirement("A").is_none());
     assert!(
         server
-            .launches
+            .launches()
             .contains(&Launch::Group("replacement".into()))
     );
 
@@ -1935,6 +1937,57 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     );
 }
 
+/// An edit is another recipe, not a new choice: a wallpaper that spent its tries
+/// of the hour stays stopped, whatever else the accepted edit clears.
+#[test]
+fn an_edit_does_not_restart_a_wallpaper_that_spent_its_hour() {
+    use crate::manager_runtime::attempt::Asked;
+
+    for (asked, stays) in [(Asked::Edit, true), (Asked::Choice, false)] {
+        let mut fixture = Fixture::new();
+        let crashing = fixture.assignment("A");
+        let edited = Assignment {
+            fps: crashing.fps / 2,
+            project: fixture.assignment("B").project,
+            ..crashing.clone()
+        };
+        fixture.install(vec![crashing]);
+        let scopes = fixture.root.join("scopes");
+        fs::create_dir(&scopes).unwrap();
+        seam::record_separate_starts();
+        let server = &mut fixture.server;
+        server.recovery.test_capability(&scopes);
+        server.enabled.insert("A".into());
+        let start = Instant::now();
+        let minute = 2 * crate::restart_policy::STABLE_RUN;
+        for failure in 1..=crate::restart_policy::MAX_WINDOW_FAILURES {
+            let at = start + minute * u32::try_from(failure).unwrap();
+            let attempts = server.attempts_of("A").unwrap();
+            let number = attempts.number();
+            attempts.observe(number, true, at - crate::restart_policy::STABLE_RUN);
+            attempts.observe(number, true, at);
+            server.test_failed("A", at);
+            server
+                .test_restart(at + crate::restart_policy::RETRY_DELAY)
+                .unwrap();
+        }
+        server
+            .test_stop("A", ProblemCode::RestartExhausted, "failed again")
+            .unwrap();
+        let mut next = server.desired_edit();
+        next.assignments.insert("A".into(), edited);
+        let touched = BTreeSet::from(["A".to_owned()]);
+        let intent = Intent {
+            touched: touched.clone(),
+            again: BTreeSet::new(),
+            start: true,
+            asked,
+        };
+        server.commit_desired(&next, touched, &intent).unwrap();
+        assert_eq!(server.launch_stop("A").is_some(), stays, "{asked:?}");
+    }
+}
+
 #[test]
 fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignment() {
     use wlr_control::protocol::{Problem, ProblemCode, Stage as WireStage};
@@ -1960,6 +2013,8 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
     server.recovery.test_capability(&scopes);
     let mut blocked = server.desired_edit();
     blocked.assignments.insert("A".into(), saved.clone());
+    // Its process is no matter here: the start is only recorded.
+    seam::record_separate_starts();
     server
         .commit_desired(
             &blocked,
@@ -2303,7 +2358,7 @@ fn assert_shared_root_hello_after_reply(timed_out: bool, settings_change: bool) 
     if timed_out {
         server.poll().unwrap();
         assert!(server.groups.is_empty() && server.group_candidates.is_empty());
-        assert!(!server.launches.contains(&Launch::Group(id.clone())));
+        assert!(!server.launches().contains(&Launch::Group(id.clone())));
         assert!(server.desired_group_of("B").is_none());
         assert_eq!(server.desired["A"], a);
         assert_eq!(server.active["A"].owned.id(), a_pid);
@@ -2416,7 +2471,8 @@ fn assert_superseded_independent_candidate(accept: impl FnOnce(&mut Server, Assi
     let revision = accept(server, third.clone());
     server.output_owners_invariant().unwrap();
     assert!(revision > second_revision);
-    assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+    assert!(server.owners("A").preparing.is_none());
+    assert!(server.launch_owed_for("A"));
     assert_superseded(server, &[("A", second_revision)]);
 
     send(
@@ -2546,7 +2602,12 @@ impl AudioHandoffFixture {
             let scopes = fixture.root.join("scopes");
             std::fs::create_dir(&scopes).unwrap();
             server.recovery.test_capability(&scopes);
+            let (mut shows, peer) = fixture.cpu_worker("B");
+            std::mem::forget(peer); // An open control channel, like a live worker.
+            shows.ticket = fixture.server.state.reserve_group_root().unwrap();
+            fixture.server.active.insert("B".into(), shows);
         }
+        let server = &mut fixture.server;
         let old_ticket = server.state.reserve_group_root().unwrap();
         old.ticket = old_ticket;
         old.visual = VisualRecord::reported(binding(7), true);
@@ -2698,7 +2759,8 @@ impl AudioHandoffFixture {
         assert_eq!(server.candidates["A"].stop, WorkerStop::NotRequested);
         assert!(!server.candidates["A"].superseded());
         assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
-        assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+        assert!(server.owners("A").preparing.is_none());
+        assert!(server.launch_owed_for("A"));
         assert!(server.group_candidates.is_empty());
         assert_eq!(server.rejections.owed("A"), Some(revision));
         assert!(transaction_outcomes(server, revision).is_empty());
@@ -2951,7 +3013,7 @@ fn a_new_shared_assignment_waits_for_the_withdrawn_audio_handoff() {
         handoff
             .mbb
             .server()
-            .launches
+            .launches()
             .contains(&Launch::Group(group_id.clone()))
     );
     handoff.mbb.poll();
@@ -3359,7 +3421,8 @@ fn a_showing_independent_candidate_finishes_its_handoff_before_the_next_launch()
     server.output_owners_invariant().unwrap();
     assert_independent_candidate_shows(server, ticket);
     assert!(server.shown_outside("desk", "A"));
-    assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+    assert!(server.owners("A").preparing.is_none());
+    assert!(server.launch_owed_for("A"));
     assert_eq!(server.candidates["A"].stage, Stage::RetiringOld);
 
     acknowledge_a_detach(&mut fixture);
@@ -3546,7 +3609,7 @@ fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() 
     assert_eq!(root.members[0].stage, MemberStage::Detaching);
     root.members[0].deadline = Some(Instant::now() - Duration::from_secs(1));
     let candidate_pid = server.candidates["A"].owned.id();
-    assert!(server.launches.contains(&Launch::Output("A".into())));
+    assert!(server.launches().contains(&Launch::Output("A".into())));
     assert_eq!(server.rejections.owed("A"), Some(revision));
 
     for _ in 0..3 {
@@ -3568,7 +3631,7 @@ fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() 
             TransactionPhase::Failed,
             Some(RejectedCode::Superseded)
         )));
-        assert!(server.launches.contains(&Launch::Output("A".into())));
+        assert!(server.launches().contains(&Launch::Output("A".into())));
         assert_eq!(
             server
                 .recovery_requirement("A")
@@ -3592,7 +3655,7 @@ fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() 
     let server = fixture.server();
     // An accepted command answers for the member before reconciling: the
     // change waits for its receipt, which nothing else can stand in for.
-    server.answer_recovery("A").unwrap();
+    server.recover_output("A").unwrap();
     let retry = set_assignment_a(server, replacement);
     let server = fixture.server();
     assert!(server.output_held_by_group("A"));
@@ -3776,7 +3839,6 @@ fn the_group_candidate_owns_showing_after_its_first_frames() {
     let previous = fixture.server().desired_edit();
     fixture.arm();
     let server = fixture.server();
-    server.launches.insert(Launch::Group("desk".into()));
     server.output_owners_invariant().unwrap();
     assert!(matches!(
         server.owners("A").showing,
@@ -3817,7 +3879,8 @@ fn the_group_candidate_owns_showing_after_its_first_frames() {
             ..
         })
     ));
-    assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+    assert!(server.owners("A").preparing.is_none());
+    assert!(server.launch_owed_for("A"));
 }
 
 fn reconfigure_running_a(fixture: &mut MbbFixture) -> (MemberAddress, wlr_platform::VisualBinding) {
@@ -3884,7 +3947,7 @@ fn a_live_property_change_keeps_a_reconfiguring_member_on_its_ticket() {
     assert_ne!(launched, &server.desired["A"]);
     assert_eq!(fit(launched, launched, &server.desired["A"]), Fit::Live);
     assert_eq!(server.groups["desk"].worker.ticket, root);
-    assert!(server.group_candidates.is_empty() && server.launches.is_empty());
+    assert!(server.group_candidates.is_empty() && server.launches().is_empty());
     assert!(
         received_commands(&mut fixture.peer)
             .iter()
@@ -4456,7 +4519,7 @@ fn unreaped_unscoped_candidate_fails_the_waiting_revision_without_a_receipt() {
         let superseded = server.rejections.owed("A").unwrap();
         let revision = set_assignment_a(server, wanted.clone());
         assert_eq!(
-            server.launches.contains(&Launch::Output("A".into())),
+            server.launches().contains(&Launch::Output("A".into())),
             !desired_already_showing
         );
         server.settle_transactions();
@@ -4690,7 +4753,7 @@ fn a_quarantined_candidate_fails_a_later_replacement_while_its_scope_is_held() {
 
     // A changed assignment answers for its predecessor upon acceptance. The
     // old scope remains under supervision, and the change waits for it anew.
-    server.answer_recovery("A").unwrap();
+    server.recover_output("A").unwrap();
     let revision = set_assignment_a(server, wanted.clone());
     fixture.poll();
     let server = fixture.server();
@@ -4743,7 +4806,7 @@ fn losing_the_shared_root_requeues_the_assignment_waiting_for_stale_retirement()
     let server = fixture.server();
     let launch = Launch::Output("A".into());
     assert!(
-        !server.launches.contains(&launch),
+        !server.launches().contains(&launch),
         "the member still shows A"
     );
     assert_eq!(server.candidates["A"].stage, Stage::Retiring);
@@ -4766,13 +4829,13 @@ fn losing_the_shared_root_requeues_the_assignment_waiting_for_stale_retirement()
     );
     server.launch_owed(false).unwrap();
     server.settle_transactions();
-    assert!(
-        server.launches.contains(&launch),
-        "A waits for the stale process"
-    );
+    assert!(server.restart_pending("A"), "A waits for the stale process");
     assert!(committed_a(server).is_empty());
     assert_eq!(seam::separate_starts().len(), 2);
 
+    // The pause after the crash is over.
+    let later = Instant::now() + 2 * crate::restart_policy::RETRY_DELAY;
+    fixture.server().test_restart(later).unwrap();
     let stale = fixture.server().candidates.get_mut("A").unwrap();
     stale.owned.force_stop_for_test();
     finish_stale_retirement(&mut fixture, stale_ticket, &mut stale_peer);
@@ -4782,7 +4845,7 @@ fn losing_the_shared_root_requeues_the_assignment_waiting_for_stale_retirement()
     assert_eq!(name, "A");
     assert_ne!(ticket.request, stale_ticket.request);
     let server = fixture.server();
-    assert!(!server.launches.contains(&launch));
+    assert!(!server.launches().contains(&launch));
     assert_eq!(
         server.state.outputs["A"]
             .pending
@@ -4974,7 +5037,7 @@ fn finish_enabling_shared(reject_group: bool) {
     let accepted = status.revision;
     server.output_owners_invariant().unwrap();
     assert_eq!(server.desired_group_of("A").as_deref(), Some("desk"));
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(server.group_candidates.is_empty());
     assert!(
         matches!(server.owners("A").preparing, Some(Owner::Independent {
@@ -5135,7 +5198,7 @@ fn regrouping_the_reselected_assignment_releases_its_old_member() {
     assert!(
         fixture
             .server()
-            .launches
+            .launches()
             .contains(&Launch::Group(id.into()))
     );
     assert_showing_old_a(&mut fixture, old_pid);
@@ -5207,7 +5270,7 @@ fn regrouping_the_reselected_assignment_releases_its_old_member() {
 
 /// The next process of `name` is a separate one, owed or started already.
 fn starts_on_its_own(server: &Server, name: &str) -> bool {
-    server.launches.contains(&Launch::Output(name.into()))
+    server.launches().contains(&Launch::Output(name.into()))
         || seam::separate_starts()
             .iter()
             .any(|(started, _)| started == name)
@@ -5236,7 +5299,7 @@ fn regrouping_fails_only_the_change_whose_departing_member_times_out() {
     server.arm_rejections(&previous, &previously_enabled, &["C".into()].into());
     assert!(server.rejections.armed("C"));
     let launch = Launch::Group(id.into());
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert!(transaction_outcomes(server, revision).is_empty());
     let member = &mut server.groups.get_mut("desk").unwrap().members[0];
     assert_eq!(member.stage, MemberStage::Detaching);
@@ -5247,7 +5310,7 @@ fn regrouping_fails_only_the_change_whose_departing_member_times_out() {
         let server = fixture.server();
         server.output_owners_invariant().unwrap();
         assert!(server.output_held_by_group("A"));
-        assert!(!server.launches.contains(&launch));
+        assert!(!server.launches().contains(&launch));
         assert!(!server.groups.contains_key(id));
         assert!(!server.group_candidates.contains_key(id));
         assert!(seam::launches().iter().all(|launched| launched != id));
@@ -5317,7 +5380,7 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
         assert!(server.rejections.armed("C"));
         server.settle_transactions();
         server.output_owners_invariant().unwrap();
-        assert!(server.launches.contains(&launch));
+        assert!(server.launches().contains(&launch));
         assert!(transaction_outcomes(server, revision).is_empty());
         assert_eq!(server.quarantine[0].ticket, ticket);
         assert!(server.recovery.has_generation(ticket.request));
@@ -5342,7 +5405,7 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
             assert!(server.rejections.owes("A") && server.rejections.owes("C"));
             assert!(
                 seam::launches().iter().any(|launched| launched == id)
-                    || server.launches.contains(&launch)
+                    || server.launches().contains(&launch)
             );
             assert!(server.launch_stop("A").cloned().is_none());
             continue;
@@ -5358,7 +5421,7 @@ fn a_waiting_group_launches_at_the_scope_proof_and_fails_at_the_deadline() {
         fixture.server().poll_owned_recovery_at(late).unwrap();
         let server = fixture.server();
         server.output_owners_invariant().unwrap();
-        assert!(!server.launches.contains(&launch));
+        assert!(!server.launches().contains(&launch));
         assert_eq!(transaction_outcomes(server, revision), expected);
         assert!(server.rejections.armed("A"));
         assert!(server.rejections.armed("C"));
@@ -5555,31 +5618,32 @@ fn regrouping_with_a_reused_id_waits_for_the_retiring_root() {
     let launch = Launch::Group("desk".into());
     let server = fixture.server();
     assert!(
-        server.launches.contains(&launch),
+        server.launches().contains(&launch),
         "the new generation is owed"
     );
     assert_eq!(server.groups["desk"].worker.ticket.request, old_root);
     assert!(!server.group_candidates.contains_key("desk"));
     assert!(server.owners("A").showing.is_none());
-    assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+    assert!(server.owners("A").preparing.is_none());
+    assert!(server.launch_owed_for("A"));
 
     kill_root(server.groups.get_mut("desk").unwrap());
     server.poll_groups().unwrap();
     server.output_owners_invariant().unwrap();
     assert!(server.groups["desk"].crashed);
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert!(server.recovery.has_output(RESTART_KEY));
     server
         .test_extinguish(RESTART_KEY, old_root, Instant::now())
         .unwrap();
     server.output_owners_invariant().unwrap();
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
 
     fixture.poll();
     let server = fixture.server();
     server.output_owners_invariant().unwrap();
     assert!(
-        !server.launches.contains(&launch),
+        !server.launches().contains(&launch),
         "the normal poll launches it"
     );
     let root = server.groups["desk"].worker.ticket;
@@ -5603,7 +5667,7 @@ fn regrouping_when_generations_do_not_fit_detaches_before_preparation() {
     assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
     assert!(server.owners("A").showing.is_none());
     assert!(!server.group_candidates.contains_key("desk"));
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
 
     finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
     fixture.server().output_owners_invariant().unwrap();
@@ -5800,7 +5864,7 @@ fn present_group_frames(
 fn assert_regrouped_active(fixture: &mut MbbFixture, id: &str, root: Ticket) {
     let server = fixture.server();
     server.output_owners_invariant().unwrap();
-    assert!(!server.launches.contains(&Launch::Group(id.into())));
+    assert!(!server.launches().contains(&Launch::Group(id.into())));
     let group = &server.groups[id];
     assert_eq!(group.worker.ticket, root);
     assert_eq!(group.worker.stage, Stage::Active);

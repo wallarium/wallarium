@@ -1,5 +1,5 @@
 //! Current-manager generation domains. A saved name is never scope authority.
-use super::attempt::AttemptNumber;
+use super::attempt::{AttemptNumber, Started};
 use super::controller_audio::group_id;
 use super::doubt::Doubt;
 use super::*;
@@ -266,6 +266,7 @@ struct Generation {
     ticket: Ticket,
     /// For which try of which output it was started, or taken over since.
     tries: BTreeMap<String, AttemptNumber>,
+    started: Started,
     role: Role,
     web: bool,
     scope: Option<Scope>,
@@ -519,6 +520,7 @@ impl Recovery {
             Generation {
                 output: assignment.output.clone(),
                 ticket,
+                started: Started::now(),
                 tries: BTreeMap::new(),
                 role,
                 web,
@@ -639,6 +641,41 @@ impl Recovery {
             .tries
             .is_empty()
             .then_some(generation.output.as_str())
+    }
+    /// The processes a test put there without tries run for the present ones.
+    #[cfg(test)]
+    pub(super) fn test_bind_tries(
+        &mut self,
+        attempts: &BTreeMap<String, super::attempt::Attempts>,
+        groups: &BTreeMap<String, super::group_runtime::GroupWorker>,
+        candidates: &BTreeMap<String, super::group_runtime::GroupWorker>,
+        planned: &BTreeMap<String, Vec<String>>,
+    ) {
+        for (request, generation) in &mut self.generations {
+            if !generation.tries.is_empty() {
+                continue;
+            }
+            let members = groups
+                .values()
+                .chain(candidates.values())
+                .filter(|group| group.worker.ticket.request == *request)
+                .flat_map(|group| group.specification.members.iter())
+                .map(|member| member.output.clone());
+            // A process is out of both maps while it is polled.
+            let planned = planned
+                .get(&generation.output)
+                .into_iter()
+                .flatten()
+                .cloned();
+            generation.tries = std::iter::once(generation.output.clone())
+                .chain(members)
+                .chain(planned)
+                .filter_map(|name| {
+                    let number = attempts.get(&name)?.number();
+                    Some((name, number))
+                })
+                .collect();
+        }
     }
     /// Generation `request` runs for these tries of its outputs.
     pub(super) fn begin_tries(&mut self, request: u64, tries: BTreeMap<String, AttemptNumber>) {
@@ -1999,6 +2036,7 @@ impl Recovery {
             Generation {
                 output: output.to_owned(),
                 ticket,
+                started: Started::now(),
                 tries: BTreeMap::new(),
                 role: Role::Ordinary,
                 web,

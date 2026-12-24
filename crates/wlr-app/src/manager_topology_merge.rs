@@ -217,7 +217,7 @@ impl Server {
             blocked: self
                 .enabled
                 .iter()
-                .filter(|name| self.output_requires_recovery(name))
+                .filter(|name| self.launch_blocked(name))
                 .map(|name| (name.clone(), self.home_as_planned(name, &self.desired)))
                 .collect(),
         }
@@ -270,7 +270,7 @@ impl Server {
     ) -> TopologyPlan {
         let blocked: BTreeMap<&String, Option<Home>> = enabled
             .iter()
-            .filter(|name| !answered.contains(*name) && self.output_requires_recovery(name))
+            .filter(|name| !answered.contains(*name) && self.launch_blocked(name))
             .map(|name| (name, self.home_as_planned(name, assignments)))
             .collect();
         let alone: BTreeSet<String> = self
@@ -323,7 +323,6 @@ impl Server {
                     .then(|| Home::Shared(id.to_owned()))
             }
             Owner::Independent { .. } => Some(Home::Separate(name.to_owned())),
-            Owner::Launch => None,
         }
     }
 
@@ -657,9 +656,6 @@ impl Server {
                 .get(name)
                 .is_some_and(|assignment| self.group_member_shows(name, assignment))
         }) {
-            return Ok(());
-        }
-        if !self.queue_group_launch(into) {
             return Ok(());
         }
         // The owed launch will choose its switch once the withdrawn output

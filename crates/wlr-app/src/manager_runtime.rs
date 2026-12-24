@@ -2645,7 +2645,8 @@ struct Server {
     group_audio: BTreeMap<String, group_runtime::GroupAudioHealth>,
     /// Launches owed after accepted changes, started once their outputs are
     /// free (decision `groups/running-change-internal-action`).
-    launches: BTreeSet<group_runtime::Launch>,
+    /// The outputs the plan in effect goes around or keeps apart.
+    planned_around: BTreeSet<String>,
     enabled: BTreeSet<String>,
     active: BTreeMap<String, Worker>,
     candidates: BTreeMap<String, Worker>,
@@ -3759,7 +3760,7 @@ impl Server {
             memory_roots: wlr_host_env::memory::Roots::system(),
             group_terminal: std::collections::VecDeque::new(),
             group_audio: BTreeMap::new(),
-            launches: BTreeSet::new(),
+            planned_around: BTreeSet::new(),
             active: BTreeMap::new(),
             candidates: BTreeMap::new(),
             quarantine: Vec::new(),
@@ -4065,7 +4066,7 @@ impl Server {
             || !self.active.is_empty()
             || !self.candidates.is_empty()
             || !self.quarantine.is_empty()
-            || !self.launches.is_empty()
+            || !self.launches().is_empty()
             // An enabled independent output (a group is active only while
             // its process runs: the restart path owns a failed group).
             || self
@@ -4576,7 +4577,6 @@ impl Server {
             if activation == Some(Activation::Apply) {
                 for name in touched {
                     if let Some(ticket) = self.revoke_stale_output_candidate(&name) {
-                        self.queue_output_launch(&name);
                         revoked.push((name, ticket));
                     }
                 }
@@ -4645,7 +4645,7 @@ impl Server {
             }
             if activation == Some(Activation::Recover) {
                 for assignment in &assignments {
-                    self.answer_recovery(&assignment.output)?;
+                    self.recover_output(&assignment.output)?;
                     self.state.recovered(&assignment.output)?;
                 }
             }
@@ -4666,7 +4666,6 @@ impl Server {
                         let _ = stop_worker(worker); // Exact held scope remains responsible for terminal proof.
                     }
                     // The launch follows that proof, whichever command asked for it.
-                    self.queue_output_launch(&assignment.output);
                     continue;
                 }
                 if activation == Some(Activation::Start)
@@ -4696,39 +4695,8 @@ impl Server {
                     self.fail_recovery_blocked_launch(&group_runtime::Launch::Output(name.clone()));
                     continue;
                 }
-                if self.candidates.contains_key(name)
-                    || self.active.get(name).is_some_and(|worker| {
-                        worker.stage == Stage::Retiring || activation == Some(Activation::Start)
-                    })
-                    || self.quarantine.iter().any(|worker| worker.output == *name)
-                    || self.recovery.partial_output(name)
-                    || (!self.active.contains_key(name) && self.recovery.has_output(name))
-                    || !self.output_audio_launch_ready(&assignment)
-                    || self.launches_wait_for_display()
-                {
-                    self.launches
-                        .insert(group_runtime::Launch::Output(name.clone()));
-                    continue;
-                }
-                let ticket = self.state.begin(assignment.clone(), Instant::now())?;
-                if let Err(error) = self.spawn_output_candidate(&assignment, ticket) {
-                    // Accepted: the launch failure ends the output's
-                    // change `failed` and is shown in its status; the
-                    // command is not answered with it on top (decision
-                    // `protocol/v2-without-groups`, review H N1).
-                    self.cancel_controller_candidate(name);
-                    self.state.cancel(name);
-                    let reason = bounded(&error);
-                    eprintln!("manager: launch of output {name} failed: {error:#}");
-                    self.fail_transaction(
-                        &rejection::Subject::Output(name.clone()),
-                        wlr_control::protocol::RejectedCode::ActivationFailed,
-                        &reason,
-                    );
-                    self.launch_failed(name, &reason)?;
-                }
             }
-            Ok(())
+            self.launch_owed(true)
         })();
         if let Err(error) = started {
             eprintln!(
@@ -4818,9 +4786,12 @@ impl Server {
                 };
                 let reason = bounded(&error);
                 eprintln!("manager output {name}: not started: {reason}");
-                self.state
-                    .failed(name, ProblemCode::RestoreFailed, &reason)?;
-                self.store_owed = true;
+                self.stop_launches(
+                    name,
+                    attempt::StopKind::Launch,
+                    ProblemCode::RestoreFailed,
+                    &reason,
+                )?;
             }
             held.insert(name.clone());
         }
@@ -5472,8 +5443,7 @@ impl Server {
     /// Whether an independent worker can serve the desired sound and pointer
     /// policy. A queued replacement still needs to restore disabled sound.
     fn output_worker_matches(&self, worker: &Worker, assignment: &Assignment) -> bool {
-        !(worker.wallpaper_sound_disabled() && self.launch_owed_for(&assignment.output))
-            && self.generation_serves(worker, assignment)
+        self.generation_serves(worker, assignment)
     }
 
     /// Whether the running process `worker` (an independent worker or a
@@ -6138,8 +6108,15 @@ impl Server {
             if (observation_failed || worker.exit.is_some())
                 && !matches!(worker.stage, Stage::Retiring | Stage::Failed)
             {
-                if !worker.confirmed_resource_exhaustion() {
+                if worker.confirmed_resource_exhaustion() {
+                    self.end_without_restart(&name, &worker);
+                } else {
                     self.recovery.failed_active(&worker);
+                    if !self.recovery.proves_extinction(worker.ticket) {
+                        // Nothing will prove the end of this process, so
+                        // nothing counts its failure either.
+                        self.end_without_restart(&name, &worker);
+                    }
                 }
                 self.controller_audio_owner_failed(&name, worker.ticket.request);
             }
@@ -6187,7 +6164,6 @@ impl Server {
                     && !worker.removal_requested
                     && !self.candidates.contains_key(&name)
                     && !self.output_held_by_group(&name)
-                    && !self.launch_owed_for(&name)
                     && !self.restart_pending(&name)
                 {
                     self.fail_recovery_blocked_commit(
@@ -6370,8 +6346,16 @@ impl Server {
                         if let Some(old) = self.active.remove(&name) {
                             self.recovery.note(&old);
                         }
+                        let wanted = self.independent_candidate_wanted(&name, &worker);
                         // The clean receipt can arrive before the child is reaped.
                         self.state.cancel_ticket(&name, worker.ticket);
+                        // No rollback is left, and another try needs the same
+                        // memory: a command asks for it.
+                        let problem =
+                            crate::manager::problem(failure_code.clone(), &failure_diagnostic);
+                        if wanted && let Some(attempts) = self.attempts_of(&name) {
+                            attempts.halt(attempt::StopKind::Launch, problem);
+                        }
                         if carries_sound && !self.launch_owed_for(&name) {
                             self.fail_transaction(&subject, code, &failure_diagnostic);
                         }
@@ -6604,7 +6588,7 @@ impl Server {
             let diagnostic = worker.retirement_diagnostic(unexpected);
             let (code, diagnostic) = worker.failure(ProblemCode::ProcessExited, &diagnostic);
             self.state.cancel(name);
-            if self.restart_pending(name) {
+            if self.shows_an_earlier_try(name, worker) || self.restart_pending(name) {
                 self.state.failed(name, code, &diagnostic)?;
             } else {
                 self.stop_launches(name, attempt::StopKind::Repeats, code, &diagnostic)?;
@@ -6642,6 +6626,28 @@ impl Server {
         worker.stop_failures.mark_recorded();
         self.store_owed = true;
         Ok(unconfirmed)
+    }
+
+    /// `worker` of `name` ended by itself and no restart follows: only a command
+    /// starts its wallpaper again.
+    fn end_without_restart(&mut self, name: &str, worker: &Worker) {
+        if self.shows_an_earlier_try(name, worker) || self.launch_blocked(name) {
+            return;
+        }
+        let reason = worker.retirement_diagnostic("active worker ended unexpectedly");
+        let (code, reason) = worker.failure(ProblemCode::ProcessExited, &reason);
+        let problem = crate::manager::problem(code, &reason);
+        if let Some(attempts) = self.attempts_of(name) {
+            attempts.halt(attempt::StopKind::Launch, problem);
+        }
+    }
+
+    /// `worker` was started for a wallpaper that `name` no longer wants: its end
+    /// says nothing about the wanted one.
+    fn shows_an_earlier_try(&self, name: &str, worker: &Worker) -> bool {
+        let number = self.try_of(worker.ticket.request, name);
+        let wanted = self.attempts.get(name).map(attempt::Attempts::number);
+        number.is_some() && wanted.is_some() && number != wanted
     }
 
     /// The candidate of `name` failed before the old wallpaper retired: the saved
@@ -6882,17 +6888,10 @@ impl Server {
             || group_runtime::Launch::Output(name.to_owned()),
             group_runtime::Launch::Group,
         );
-        if self.launches.contains(&launch) {
-            self.fail_recovery_blocked_launch(&launch);
+        if self.launch_owed_for(name) {
             // The change is over, the wallpaper is still wanted: it starts once
             // the end is proven.
-            if self.launch_stop(name).is_none() && !self.launch_owed_for(name) {
-                let launch = self.desired_group_of(name).map_or_else(
-                    || group_runtime::Launch::Output(name.to_owned()),
-                    group_runtime::Launch::Group,
-                );
-                self.launches.insert(launch);
-            }
+            self.fail_recovery_blocked_launch(&launch);
         } else if self.rejections.owes(name) {
             self.fail_recovery_blocked_commit(name, reason);
         }

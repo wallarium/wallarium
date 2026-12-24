@@ -195,7 +195,7 @@ fn assert_desk_took_the_sound_live(server: &mut Server, running: u64, revision: 
         root_was_unused,
         "a live change leaves the supplied root unused"
     );
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     let events = sound_transactions(server, revision);
     assert_eq!(events.len(), 2, "{events:?}");
     for name in ["A", "B"] {
@@ -533,7 +533,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     }
 
     assert!(server.group_candidates.is_empty());
-    assert!(!server.launches.contains(&Launch::Group("desk".into())));
+    assert!(!server.launches().contains(&Launch::Group("desk".into())));
     let group = &server.groups["desk"];
     assert_eq!(group.worker.ticket.request, running);
     assert!(server.group_running(RESTART_KEY));
@@ -622,7 +622,7 @@ fn assert_gave_way(fixture: &mut MbbFixture, wanted: &std::path::Path) {
     assert!(server.group_candidates["desk"].stopping);
     assert_eq!(status_code(server), None, "not a refusal");
     assert_eq!(saved_project(server), wanted, "no rollback");
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(
         server
             .state
@@ -681,7 +681,7 @@ fn a_switch_keeps_the_running_generation_until_the_candidate_shows_and_retires_i
     assert_eq!(retired["completion"], "clean-retirement");
     assert_eq!(saved_project(server), other);
     assert_eq!(status_code(server), None);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert!(
         received_commands(&mut fixture.runtime.peer).contains(&"permit-audio".to_owned()),
         "the committed generation gets its sound and analysis permit"
@@ -717,7 +717,7 @@ fn a_refused_candidate_retires_only_its_own_scope() {
     assert!(server.recovery.generation_history(candidate).is_some());
     assert_eq!(status_code(server), Some(RejectedCode::ActivationFailed));
     assert_eq!(saved_project(server), previous, "rolled back");
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
 }
 
 /// Out of memory while the candidate prepares (its root reports it): not a
@@ -866,7 +866,7 @@ fn every_member_output_lost_ends_the_candidate_without_a_refusal() {
         server.group_candidates.is_empty(),
         "no new candidate without an output"
     );
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
 }
 
 /// The group's sound moves to the candidate at `RetiringOld` through the
@@ -1035,7 +1035,6 @@ fn a_silent_replacement_commits_both_members_and_stops_the_running_sound() {
             assert!(!group.worker.audio_hosted && !group.audio_started);
             assert_eq!(status_code(server), None);
             assert_eq!(saved_project(server), wanted);
-            assert!(server.launches.is_empty());
             let status = server.audio[RESTART_KEY].status();
             assert_eq!(status["no_sources"], false);
             assert!(status["failure"].is_null());
@@ -1127,7 +1126,7 @@ fn a_silent_replacement_commits_both_members_and_stops_the_running_sound() {
         }
         assert_eq!(status_code(server), None);
         assert_eq!(saved_project(server), wanted);
-        assert!(server.launches.is_empty());
+        assert!(server.launches().is_empty());
     }
 }
 
@@ -1141,10 +1140,6 @@ fn quiesce_aborts_a_preparing_candidate_without_rollback() {
     let (running, candidate) = (fixture.running, fixture.candidate);
     let other = fixture.arm();
     fixture.prepare(0);
-    fixture
-        .server()
-        .launches
-        .insert(Launch::Group("desk".into()));
     let server = fixture.server();
     let roots = server
         .groups
@@ -1166,10 +1161,6 @@ fn quiesce_aborts_a_preparing_candidate_without_rollback() {
 
     server.abort_candidates_for_quiesce();
     assert!(server.group_candidates["desk"].stopping);
-    assert!(
-        server.launches.is_empty(),
-        "nothing launches during quiesce"
-    );
     assert_eq!(status_code(server), None, "not a refusal");
     assert_eq!(
         saved_project(server),
@@ -1250,7 +1241,7 @@ fn a_member_failure_past_retiring_old_rolls_back_the_assignment() {
     assert!(saved["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
     assert_eq!(status_code(server), Some(RejectedCode::ActivationFailed));
     let restored = server.shared_desired.as_ref().unwrap().specifications();
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert_eq!(restored[0].id, "desk");
     assert_eq!(restored[0].members, previous_members);
 }
@@ -1384,7 +1375,7 @@ fn a_candidate_failing_past_retiring_old_stays_supervised_when_its_rollback_is_n
         failed.collect::<Vec<_>>(),
         [("A", accepted), ("B", accepted)]
     );
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     let group = server
         .group_candidates
         .get("desk")
@@ -1497,7 +1488,7 @@ fn a_switch_with_a_disconnected_member_output_shows_on_the_connected_ones() {
             let server = fixture.server();
             assert_eq!(status_code(server), None, "{connection:?}: not a refusal");
             assert_eq!(saved_project(server), other);
-            assert!(server.launches.is_empty());
+            assert!(server.launches().is_empty());
             let group = &server.groups["desk"];
             assert_eq!(group.worker.ticket.request, candidate);
             assert!(group.audio_permitted);

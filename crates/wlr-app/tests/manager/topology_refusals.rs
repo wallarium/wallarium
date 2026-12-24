@@ -111,7 +111,7 @@ fn shared_refusal_after_prepare_is_cached_and_separates_the_outputs_without_fail
     );
     server.settle_transactions();
     for name in ["A", "B"] {
-        assert!(server.launches.contains(&Launch::Output(name.into())));
+        assert!(server.launches().contains(&Launch::Output(name.into())));
         let output = &server.state.outputs[name];
         assert!(
             server.launch_stop(name).is_none() && output.last_failure.is_none(),
@@ -120,7 +120,7 @@ fn shared_refusal_after_prepare_is_cached_and_separates_the_outputs_without_fail
         // The change still owes its one terminal event, now per output.
         assert_eq!(server.rejections.owed(name), Some(revision));
     }
-    assert!(!server.launches.contains(&Launch::Group("desk".into())));
+    assert!(!server.launches().contains(&Launch::Group("desk".into())));
     assert!(failed_events(server).is_empty(), "no intermediate failed");
     assert!(server.last_error.is_none());
     server.launch_owed(false).unwrap();
@@ -149,7 +149,7 @@ fn shared_refusal_after_prepare_is_cached_and_separates_the_outputs_without_fail
         .map(|(name, _)| name)
         .collect();
     assert_eq!(starts, ["A", "B"]);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     for name in ["A", "B"] {
         assert_eq!(server.rejections.owed(name), Some(revision));
     }

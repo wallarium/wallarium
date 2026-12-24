@@ -728,7 +728,7 @@ fn a_candidate_refused_before_activate_keeps_the_running_generation() {
     fixture.assert_running_untouched();
     let server = fixture.server();
     assert!(server.last_error.is_none(), "{:?}", server.last_error);
-    assert!(server.launches.is_empty(), "no relaunch: nothing stopped");
+    assert!(server.launches().is_empty(), "no relaunch: nothing stopped");
     assert!(
         server
             .state

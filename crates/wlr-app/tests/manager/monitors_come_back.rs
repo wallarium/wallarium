@@ -66,7 +66,8 @@ fn all_go_and_come_back(watched: bool) {
                     let server = world.server();
                     dark.push(format!(
                         "{what} {name}: {:?} launches {:?}",
-                        server.state.outputs[name].connection, server.launches
+                        server.state.outputs[name].connection,
+                        server.launches()
                     ));
                 }
             }
@@ -111,7 +112,7 @@ fn monitors_that_came_back_while_stopped_show_after_a_start() {
         world.settle_past_backoff(&what);
         for name in OUTPUTS {
             let shown = world.shows(name) == Some(first.project.as_path());
-            let launches = &world.fixture.server.launches;
+            let launches = world.fixture.server.launches();
             assert!(shown, "{what}: {name} is dark, launches {launches:?}");
         }
     }
