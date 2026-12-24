@@ -602,10 +602,18 @@ fn the_failure_of_the_process_before_is_over_after_a_good_minute() {
         let end = server.restart_deadline(now);
         let within = end.is_some_and(|end| end > now && end <= now + Duration::from_secs(60));
         assert!(within, "{what}: it wakes for that");
+        server.store_owed = false;
         server.observe_running_outputs(now + Duration::from_secs(61));
         for name in names {
             let told = &server.state.outputs[*name].last_failure;
             assert!(told.is_none(), "{what}: {name}, {told:?}");
         }
+        assert!(
+            server.store_owed,
+            "{what}: the next service is not told of it"
+        );
+        server.store_owed = false;
+        server.observe_running_outputs(now + Duration::from_secs(62));
+        assert!(!server.store_owed, "{what}: written once");
     }
 }

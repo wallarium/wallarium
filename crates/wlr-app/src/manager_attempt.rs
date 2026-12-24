@@ -1303,8 +1303,9 @@ impl Server {
                 && well
                 && let Some(output) = self.state.outputs.get_mut(name)
             {
-                // It has run well since, whichever process failed: that is over.
-                output.last_failure = None;
+                // It has run well since, whichever process failed: that is over,
+                // for the next service too.
+                self.store_owed |= output.last_failure.take().is_some();
             }
         }
         self.note_last_shown(now);
