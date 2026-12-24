@@ -548,3 +548,24 @@ fn a_refused_neighbour_takes_no_wallpaper_away() {
         }
     }
 }
+
+/// C, beside the shared process of A and B, is refused a wallpaper. The next
+/// service has the one that C shows.
+#[test]
+fn the_next_service_shows_what_a_refusal_left() {
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    world.assign(&first, &["A", "B"]).unwrap();
+    world.assign(&second, &["C"]).unwrap();
+    world.settle("all show");
+    let broken = world.broken.clone();
+    world.assign(&broken, &["C"]).unwrap();
+    world.settle_past_backoff("refused");
+    assert_eq!(world.shows("C"), Some(second.project.as_path()));
+    let server = world.server();
+    server.persist(None, true).unwrap();
+    let next = crate::manager_runtime::tests::next_service(&mut world.fixture, None);
+    assert_eq!(next.desired["C"].project, second.project);
+    assert!(next.enabled.contains("C"));
+    assert!(!next.output_requires_recovery("C"), "it starts by itself");
+}
