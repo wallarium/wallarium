@@ -231,3 +231,35 @@ fn a_refusal_stays_told_when_a_neighbour_joins() {
     world.settle("another one");
     assert!(!told(&mut world));
 }
+
+/// A and B share a process, B is unplugged, and shared processes are switched
+/// off. Each of the two gets a process of its own, one after the other's leave.
+#[test]
+fn sharing_ends_while_one_monitor_is_away() {
+    use wlr_control::protocol::ManagerSettings;
+
+    for returns in [false, true] {
+        let mut world = World::new();
+        let [first, _] = world.good.clone();
+        world.assign(&first, &["A", "B"]).unwrap();
+        world.settle("both show");
+        world.unplug("B");
+        for _ in 0..5 {
+            world.step();
+        }
+        let manager = ManagerSettings {
+            shared_processes: Some(false),
+            ..ManagerSettings::default()
+        };
+        world.command(Request::SetSettings { manager }).unwrap();
+        world.settle_past_backoff("sharing is off");
+        world.all_show(&["A"], &first, "A alone");
+        if returns {
+            world.plug("B");
+            world.server().state.shown_connection("B", true);
+            world.settle_past_backoff("B is back");
+            world.all_show(&["A", "B"], &first, "both alone");
+            assert_ne!(world.pids_of("A").0, world.pids_of("B").0);
+        }
+    }
+}
