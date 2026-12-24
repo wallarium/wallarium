@@ -12,9 +12,7 @@ use crate::manager_runtime::group_fit::FitMonitor;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::transitions::seam;
 use std::num::NonZeroU64;
-use wlr_control::protocol::{
-    Applied, Event, Reply, ServerFrame, TransactionPhase, WallpaperAudioApplied,
-};
+use wlr_control::protocol::{Applied, Event, Reply, ServerFrame, TransactionPhase};
 
 fn status_code(server: &mut Server) -> Option<RejectedCode> {
     let wire = server.wire_status(&mut super::super::super::control::WireCache::default());
@@ -44,43 +42,29 @@ fn change_wallpaper_sound(server: &mut Server) -> u64 {
             volume: 40,
             ..Default::default()
         },
-        WallpaperAudio::default(),
     )
 }
 
-fn set_wallpaper_sound(
-    server: &mut Server,
-    audio: WallpaperAudio,
-    expected: WallpaperAudio,
-) -> u64 {
+fn set_wallpaper_sound(server: &mut Server, audio: WallpaperAudio) -> u64 {
     let key = server.wallpaper_key_of("A").unwrap().to_owned();
     let audio = audio.wire();
-    let reply = run_accepted(
-        server,
-        Request::SetWallpaperAudio {
-            wallpaper: key.clone(),
-            audio: audio.clone(),
-            expected_audio: Some(expected.wire()),
-        },
-    )
-    .unwrap_or_else(|error| {
+    let reply = run_accepted(server, changes::sound(&key, &audio)).unwrap_or_else(|error| {
         let code = crate::manager_runtime::control::error_code(&error, false);
         panic!("the wallpaper sound command must be accepted, got {code:?}: {error:#}");
     });
     let ServerFrame::Result {
         reply:
-            Reply::WallpaperAudio {
+            Reply::Changed {
                 revision,
-                applied,
                 outputs,
                 status,
+                ..
             },
         ..
     } = reply
     else {
-        panic!("expected a wallpaper-audio reply, got {reply:?}");
+        panic!("expected an accepted change, got {reply:?}");
     };
-    assert_eq!(applied, WallpaperAudioApplied::Transaction);
     assert_eq!(outputs, ["A", "B"]);
     assert!(
         status
@@ -219,16 +203,16 @@ fn assert_desk_took_the_sound_live(server: &mut Server, running: u64, revision: 
 }
 
 fn assert_shared_wallpaper_sound_is_live(audio: WallpaperAudio) {
-    let (mut runtime, _running_peer, running, initial) = running_sound_desk(false, 40);
+    let (mut runtime, _running_peer, running, _) = running_sound_desk(false, 40);
     let server = &mut runtime.base.server;
-    let revision = set_wallpaper_sound(server, audio, initial);
+    let revision = set_wallpaper_sound(server, audio);
     server.settle_transactions();
     assert_desk_took_the_sound_live(server, running, revision);
 }
 
 #[test]
 fn live_wallpaper_sound_reaches_a_shared_process_playing_its_own_sound() {
-    let (mut runtime, mut running_peer, running, initial) = running_sound_desk(true, 40);
+    let (mut runtime, mut running_peer, running, _) = running_sound_desk(true, 40);
     let server = &mut runtime.base.server;
     received_messages(&mut running_peer);
     let wanted = WallpaperAudio {
@@ -236,7 +220,7 @@ fn live_wallpaper_sound_reaches_a_shared_process_playing_its_own_sound() {
         mute: true,
         ..Default::default()
     };
-    let revision = set_wallpaper_sound(server, wanted.clone(), initial);
+    let revision = set_wallpaper_sound(server, wanted.clone());
     server.settle_transactions();
     let sent: Vec<_> = received_messages(&mut running_peer)
         .into_iter()
@@ -260,7 +244,6 @@ fn failed_live_wallpaper_sound_rebuilds_the_sound_and_keeps_the_picture() {
             volume: 60,
             ..Default::default()
         },
-        initial.clone(),
     );
     server.settle_transactions();
     let early = sound_transactions(server, revision);
@@ -504,14 +487,14 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     }
 
     // An unrelated first frame is still owed when the sound request settles.
-    run_accepted(server, apply_request(&[other], Some("C"), None)).unwrap();
+    run_accepted(server, changes::choose(&[other])).unwrap();
     assert!(server.rejections.owed("C").is_some());
     received_commands(&mut running_peer);
     let wanted = WallpaperAudio {
         volume: 40,
         ..Default::default()
     };
-    let revision = set_wallpaper_sound(server, wanted.clone(), initial.clone());
+    let revision = set_wallpaper_sound(server, wanted.clone());
     let key = server.wallpaper_key_of("A").unwrap();
     let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(

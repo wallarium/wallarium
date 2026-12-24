@@ -5,7 +5,7 @@
 //! sources are fed by hand.
 use super::super::{
     Server,
-    intent::{Flush, IntentFile, IntentStore, tests::probed},
+    intent::{Flush, IntentStore},
     tests::{Fixture, memory_roots, run_accepted},
 };
 use super::{MAX_FILE_BYTES, OutputRegistry, SCHEMA};
@@ -241,36 +241,6 @@ fn a_forgotten_monitor_does_not_return_from_the_boot_registry() {
             "registry after restart {attempt}"
         );
     }
-}
-
-/// `forget-output` hands the reduced intent to the writer before the
-/// reduced registry: a registry entry is removed only after the intent
-/// without its assignment is saved.
-#[test]
-fn forget_writes_the_registry_after_the_intent() {
-    let mut fixture = Fixture::new();
-    let (intent, probes) = probed(&fixture.root.join("intent"), false, None);
-    fixture.server.intent = Some(intent);
-    fixture.server.load_output_registry().unwrap();
-    fixture.server.intent_restored = true;
-    let assignment = fixture.assignment("DP-1");
-    fixture.install(vec![assignment]);
-    live(&mut fixture.server, &[info("DP-1", "U2720Q", 59_997)]);
-    probes.writes(fixture.server.intent.as_ref().unwrap());
-
-    forget(&mut fixture.server, "DP-1");
-    let writes = probes.writes(fixture.server.intent.as_ref().unwrap());
-    let forgotten_intent = writes
-        .iter()
-        .position(|(file, bytes)| {
-            *file == IntentFile::Intent && super::super::intent::tests::project_of(bytes).is_null()
-        })
-        .expect("the intent without DP-1 is written");
-    let (last, bytes) = writes.last().unwrap();
-    assert_eq!(*last, IntentFile::Outputs, "{writes:?}");
-    assert!(writes.len() - 1 > forgotten_intent);
-    let registry = OutputRegistry::decode(serde_json::from_slice(bytes).unwrap()).unwrap();
-    assert!(!registry.contains("DP-1"));
 }
 
 #[test]

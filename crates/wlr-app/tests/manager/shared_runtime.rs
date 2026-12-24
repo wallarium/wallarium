@@ -1,11 +1,11 @@
 //! Owned CPU process + synthetic wire controls. No frame below proves a native present.
 use super::*;
 use crate::manager::WorkerEvents;
-use crate::manager_runtime::tests::{apply_request, outputs, run_accepted};
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::{
     assert_escalated_stop_within_its_limits, memory_roots, take_stop_phases,
 };
+use crate::manager_runtime::tests::{changes, outputs, run_accepted};
 use wlr_content::ProjectKind;
 use wlr_control::protocol::Request;
 
@@ -4353,12 +4353,9 @@ fn an_error_of_the_manager_refuses_no_apply() {
     let mut fixture = super::super::tests::Fixture::new();
     let assignment = fixture.assignment("CPU-1");
     fixture.install(vec![assignment.clone()]);
-    fs::write(
-        assignment.project.join("project.json"),
-        br#"{"type":"application","file":"unused"}"#,
-    )
-    .unwrap();
-    let apply = apply_request(&[assignment], None, None);
+    // Nothing here can show a Scene.
+    fixture.server.installation = super::super::install::Installation::unconfigured();
+    let apply = changes::choose(&[assignment]);
     fixture.server.last_error = Some(wlr_control::protocol::Problem::new(
         wlr_control::protocol::ProblemCode::InternalError,
         "earlier failure",
@@ -5294,7 +5291,7 @@ fn apply_after_shared_audio_fault_is_not_refused_as_recovery_required() {
         .unwrap()
         .assignments()
         .to_vec();
-    let result = run_accepted(server, apply_request(&assignments, None, None));
+    let result = run_accepted(server, changes::choose(&assignments));
     if let Err(error) = &result {
         assert_ne!(
             code(server, error),
@@ -5512,7 +5509,7 @@ fn change_members(server: &mut Server, change: impl Fn(&mut Value)) -> Result<()
             json!({"version": crate::config::document_version(), "assignments": [value]});
         assignments.extend(Config::parse(&serde_json::to_vec(&document)?)?.assignments);
     }
-    run_accepted(server, apply_request(&assignments, None, None)).map(drop)
+    run_accepted(server, changes::choose(&assignments)).map(drop)
 }
 
 #[cfg(target_os = "linux")]
@@ -5714,14 +5711,13 @@ fn sound_returns_on_a_volume_change() {
         .to_owned();
     run_accepted(
         server,
-        Request::SetWallpaperAudio {
-            wallpaper: key,
-            audio: wlr_control::protocol::WallpaperAudio {
+        changes::sound(
+            &key,
+            &wlr_control::protocol::WallpaperAudio {
                 volume: Some(40),
                 ..Default::default()
             },
-            expected_audio: None,
-        },
+        ),
     )
     .expect("the volume change is accepted");
     let id = planned_group(server, &["A", "B"]);
@@ -6715,7 +6711,7 @@ fn a_start_right_after_a_stop_launches_the_group_once_its_scope_is_empty() {
     use super::super::doubt::Holder;
     use super::super::tests::run_accepted;
     use super::transitions::seam;
-    use wlr_control::protocol::{OutputAssignments, Request};
+    use wlr_control::protocol::Request;
 
     for doubted in [false, true] {
         for polled in [false, true] {
@@ -6730,16 +6726,8 @@ fn a_start_right_after_a_stop_launches_the_group_once_its_scope_is_empty() {
             let launched = seam::launches().len();
             if doubted {
                 server.doubt_holders("A", vec![Holder::Process(request)], "doubt");
-                let chosen = OutputAssignments::new(vec![server.desired["A"].to_wire()]).unwrap();
-                run_accepted(
-                    server,
-                    Request::SetAssignment {
-                        assignments: chosen,
-                        wallpapers: Default::default(),
-                        expected_assignment: None,
-                    },
-                )
-                .expect(&what);
+                let request = changes::choose([&server.desired["A"]]);
+                run_accepted(server, request).expect(&what);
             }
             run_accepted(server, Request::Stop { outputs: None }).expect(&what);
             if !doubted {

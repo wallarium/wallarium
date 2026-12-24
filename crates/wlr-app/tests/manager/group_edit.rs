@@ -116,7 +116,7 @@ fn committed_group_values_survive_the_store_and_the_group_attach_wire() {
         assignment.output = member.to_owned();
         next.assignments.insert(member.to_owned(), assignment);
     }
-    // What intent.json keeps as desired and what a restart reads back: the
+    // What the Store keeps as desired and what a restart reads back: the
     // members' assignments without groups; the plan puts them together again.
     let saved = Config {
         assignments: next.assignments.values().cloned().collect(),

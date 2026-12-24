@@ -648,58 +648,6 @@ fn desktop_policy_locked_pauses_by_default_and_unlock_resumes_at_once() {
     assert_eq!(effect(&policy, "A"), Effect::Run);
 }
 
-/// A version-1 policy is set aside and service startup uses the default (не запускался)
-#[test]
-fn saved_desktop_policy_sets_aside_v1_and_uses_the_service_default() {
-    use crate::manager_runtime::tests::Fixture;
-    let fixture = Fixture::new();
-    let store = &fixture.server.store;
-    let bytes = br#"{"version":1,"mode":"off"}"#;
-    store.replace_desktop_policy(bytes).unwrap();
-
-    let saved = Policy::load_saved(store).unwrap();
-    assert_eq!(saved, None);
-    assert_eq!(saved.unwrap_or(Mode::SERVICE_DEFAULT), Mode::Auto);
-    assert!(store.read_desktop_policy().unwrap().is_none());
-    assert_eq!(
-        std::fs::read(fixture.root.join("state/desktop-policy.json.old-v1")).unwrap(),
-        bytes
-    );
-}
-
-#[test]
-fn oversized_foreign_desktop_policy_is_set_aside_and_uses_the_service_default() {
-    use crate::manager_runtime::tests::Fixture;
-    use std::fs::{self, OpenOptions};
-    use std::io::Write as _;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let fixture = Fixture::new();
-    let directory = fixture.root.join("state");
-    let path = directory.join("desktop-policy.json");
-    let mut bytes = br#"{"version":3,"mode":"off"}"#.to_vec();
-    bytes.resize(4096 + 1, b' ');
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .unwrap();
-    file.write_all(&bytes).unwrap();
-    let original = file.metadata().unwrap();
-    drop(file);
-
-    let saved = Policy::load_saved(&fixture.server.store).unwrap();
-    assert_eq!(saved, None);
-    assert_eq!(saved.unwrap_or(Mode::SERVICE_DEFAULT), Mode::Auto);
-    assert!(!path.exists());
-    let backup_path = directory.join("desktop-policy.json.old-vunknown");
-    let backup = fs::metadata(&backup_path).unwrap();
-    assert_eq!(backup.ino(), original.ino());
-    assert_eq!(backup.len(), original.len());
-    assert_eq!(fs::read(backup_path).unwrap(), bytes);
-}
-
 fn machine(reason: Global, value: bool) -> SignalUpdate {
     SignalUpdate::Global {
         reason,

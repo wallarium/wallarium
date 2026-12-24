@@ -7,7 +7,7 @@
 //! the processes are idle CPU children whose wire the test speaks.
 use super::*;
 use crate::manager_runtime::group_runtime::transitions::seam;
-use crate::manager_runtime::tests::{Fixture, child_worker, children::Children};
+use crate::manager_runtime::tests::{Fixture, changes, child_worker, children::Children};
 use crate::manager_runtime::{Stage, WorkerStop};
 use std::{
     cell::{Cell, RefCell},
@@ -15,9 +15,7 @@ use std::{
     process::Stdio,
     rc::Rc,
 };
-use wlr_control::protocol::{
-    Event, OutputAssignments, OutputSet, ProblemCode, Reply, ServerFrame, TransactionPhase,
-};
+use wlr_control::protocol::{Event, OutputSet, ProblemCode, Reply, ServerFrame, TransactionPhase};
 
 const OUTPUTS: [&str; 3] = ["A", "B", "C"];
 
@@ -681,9 +679,22 @@ impl World {
     /// The user's command; a refusal is an answer too.
     fn command(&mut self, request: Request) -> Result<()> {
         let what = format!("{request:?}");
-        let result = run_accepted(self.server(), request).map(|reply| {
+        let mut result = run_accepted(self.server(), request.clone());
+        // As the loop does: a change waits for an output that is still busy.
+        for _ in 0..500 {
+            let busy = result.as_ref().is_err_and(|error| {
+                let code = crate::manager_runtime::control::error_code(error, false);
+                code == wlr_control::protocol::ErrorCode::PendingTransaction
+            });
+            if !busy || !matches!(request, Request::Change(_)) {
+                break;
+            }
+            self.step();
+            result = run_accepted(self.server(), request.clone());
+        }
+        let result = result.map(|reply| {
             if let ServerFrame::Result {
-                reply: Reply::Accepted { revision, .. },
+                reply: Reply::Accepted { revision, .. } | Reply::Changed { revision, .. },
                 ..
             } = reply
             {
@@ -702,35 +713,20 @@ impl World {
 
     fn assign(&mut self, assignment: &Assignment, outputs: &[&str]) -> Result<()> {
         let assignments: Vec<_> = outputs.iter().map(|name| on(assignment, name)).collect();
-        self.command(Request::SetAssignment {
-            assignments: OutputAssignments::new(
-                assignments.iter().map(Assignment::to_wire).collect(),
-            )
-            .unwrap(),
-            expected_assignment: None,
-            wallpapers: Default::default(),
-        })
+        self.command(changes::choose(&assignments))
     }
 
-    /// The document the manager has now with `change` made to `outputs`: an
-    /// edit, not a choice.
+    /// `change` made to what `outputs` do now: an edit, not a choice.
     fn edit(&mut self, outputs: &[&str], change: impl Fn(&mut Assignment)) -> Result<()> {
         let desired = &self.fixture.server.desired;
         let edited = outputs.iter().map(|name| {
             let mut assignment = desired[*name].clone();
             change(&mut assignment);
-            assignment.to_wire()
+            (&desired[*name], assignment)
         });
-        let config = wlr_control::protocol::DesiredConfig {
-            assignments: edited.collect(),
-            wallpapers: Default::default(),
-            manager: None,
-        };
-        let names = outputs.iter().map(|name| (*name).to_owned()).collect();
-        self.command(Request::Apply {
-            config,
-            outputs: Some(OutputSet::new(names).unwrap()),
-        })
+        let edited: Vec<_> = edited.collect();
+        let request = changes::edit(edited.iter().map(|(before, now)| (*before, now)));
+        self.command(request)
     }
 
     fn stop(&mut self, outputs: &[&str]) -> Result<()> {
@@ -761,10 +757,7 @@ impl World {
     }
 
     fn remove(&mut self, outputs: &[&str]) -> Result<()> {
-        let outputs = OutputSet::new(outputs.iter().map(|name| (*name).to_owned()).collect());
-        self.command(Request::RemoveAssignment {
-            outputs: outputs.unwrap(),
-        })
+        self.command(changes::show_nothing(outputs))
     }
 
     fn start(&mut self) -> Result<()> {
@@ -774,15 +767,11 @@ impl World {
     /// A change of the sound of what `output` shows: no new process.
     fn volume(&mut self, output: &str, volume: u8) -> Result<()> {
         let wallpaper = self.server().desired[output].project.clone();
-        self.command(Request::SetWallpaperAudio {
-            wallpaper,
-            audio: crate::config::WallpaperAudio {
-                volume,
-                ..Default::default()
-            }
-            .wire(),
-            expected_audio: None,
-        })
+        let audio = crate::config::WallpaperAudio {
+            volume,
+            ..Default::default()
+        };
+        self.command(changes::sound(&wallpaper, &audio.wire()))
     }
 
     fn recover(&mut self) -> Result<()> {

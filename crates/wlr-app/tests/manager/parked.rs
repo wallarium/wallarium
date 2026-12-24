@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::manager::RenderReceipt;
-use crate::manager_runtime::tests::Fixture;
+use crate::manager_runtime::tests::{Fixture, changes};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -891,7 +891,7 @@ fn a_key_serves_what_the_process_fixed_at_launch() {
 /// number evicts the ones shown longest ago, 0 all and parks no more.
 #[test]
 fn settings_keep_the_parked_processes_that_fit() {
-    use wlr_control::protocol::{ManagerSettings, RecentWallpapers, Request};
+    use wlr_control::protocol::{ManagerSettings, RecentWallpapers};
     let mut fixture = fixture();
     let mut pids = Vec::new();
     for output in ["A", "B", "C"] {
@@ -904,13 +904,11 @@ fn settings_keep_the_parked_processes_that_fit() {
     let mut set = |keep: Option<u32>, for_s: Option<u32>| {
         crate::manager_runtime::tests::run_accepted(
             &mut fixture.server,
-            Request::SetSettings {
-                manager: ManagerSettings {
-                    pointer: Some(false),
-                    recent: Some(RecentWallpapers { keep, for_s }),
-                    ..ManagerSettings::default()
-                },
-            },
+            changes::service(&ManagerSettings {
+                pointer: Some(false),
+                recent: Some(RecentWallpapers { keep, for_s }),
+                ..ManagerSettings::default()
+            }),
         )
         .unwrap();
         fixture.server.keep_parked();

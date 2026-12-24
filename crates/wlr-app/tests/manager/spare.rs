@@ -434,15 +434,15 @@ fn spare_memory_is_what_its_scope_holds() {
 /// A settings change retires the spare.
 #[cfg(target_os = "linux")]
 #[test]
-fn set_settings_retires_the_spare() {
+fn a_change_of_the_service_retires_the_spare() {
     let mut fixture = Fixture::new();
     start_spare(&mut fixture);
     poll_until(&mut fixture, connected);
     crate::manager_runtime::tests::run_accepted(
         &mut fixture.server,
-        wlr_control::protocol::Request::SetSettings {
-            manager: wlr_control::protocol::ManagerSettings::default(),
-        },
+        crate::manager_runtime::tests::changes::service(
+            &wlr_control::protocol::ManagerSettings::default(),
+        ),
     )
     .unwrap();
     assert!(fixture.server.recovery.spares.spare().is_none());

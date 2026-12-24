@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use wlr_control::protocol::{Event, RejectedCode, Request, SeparateReason, TransactionPhase};
+use wlr_control::protocol::{Event, RejectedCode, SeparateReason, TransactionPhase};
 
 use super::seam;
 use crate::config::Assignment;
@@ -16,7 +16,7 @@ use crate::manager_runtime::group_edit::GroupEntry;
 use crate::manager_runtime::group_runtime::transitions::seam as runtime;
 use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
 use crate::manager_runtime::rejection::Subject;
-use crate::manager_runtime::tests::{Fixture, apply_request, memory_roots, write_memory};
+use crate::manager_runtime::tests::{Fixture, changes, memory_roots, run_accepted, write_memory};
 use crate::manager_runtime::topology::{Environment, PlannedProcess, TopologyPlan};
 use crate::manager_runtime::{Server, Stage};
 
@@ -98,7 +98,7 @@ fn running(fixture: &mut Fixture, assignments: &[Assignment]) {
     }
 }
 
-/// Apply assignments through the versioned command core and accept the offer.
+/// Chooses `assignments`, of them only that of `output` if one is named.
 fn apply(
     server: &mut Server,
     output: Option<&str>,
@@ -107,19 +107,22 @@ fn apply(
     apply_with_manager(server, output, assignments, None)
 }
 
-/// [`apply`] with a `manager` section.
+/// [`apply`] with settings of the service.
 fn apply_with_manager(
     server: &mut Server,
     output: Option<&str>,
     assignments: &[Assignment],
     manager: Option<Value>,
 ) -> anyhow::Result<()> {
-    let manager = manager.map(|value| serde_json::from_value(value).unwrap());
-    server.handle_request(
-        &mut ControlConn::internal(),
-        apply_request(assignments, output, manager),
-        &wlr_platform::StopToken::default(),
-    )
+    let chosen = assignments.iter().cloned();
+    let chosen: Vec<_> = chosen
+        .filter(|assignment| output.is_none_or(|output| assignment.output == output))
+        .collect();
+    let request = match manager {
+        Some(manager) => changes::choose_with(&chosen, &serde_json::from_value(manager).unwrap()),
+        None => changes::choose(&chosen),
+    };
+    run_accepted(server, request).map(drop)
 }
 
 fn groups(server: &Server) -> Vec<GroupEntry> {
@@ -1028,14 +1031,13 @@ fn pointer_toggle_assignment_merge_owes_one_terminal_per_output() {
     runtime::assume_candidate_starts(true);
     let mut fixture = Fixture::new();
     fixture.server.recovery.test_capability(&fixture.root);
-    let mut a = fixture.scene_assignment("A");
+    let a = fixture.scene_assignment("A");
     std::fs::write(
         a.project.join("scene.json"),
         br#"{"general":{"cameraparallax":true},"objects":[]}"#,
     )
     .unwrap();
-    let mut b = on(&a, "B");
-    b.pointer = false;
+    let b = on(&a, "B");
     running(&mut fixture, &[a.clone(), b]);
     let server = &mut fixture.server;
     assert!(
@@ -1045,16 +1047,11 @@ fn pointer_toggle_assignment_merge_owes_one_terminal_per_output() {
             .is_empty()
     );
 
-    a.pointer = false;
-    let wire = a.to_wire();
+    let mut still = a.clone();
+    still.pointer = false;
+    let request = changes::edit([(&a, &still)]);
     let revision = server.revision + 1;
-    server
-        .handle_request(
-            &mut ControlConn::internal(),
-            Request::set_assignment(wire).unwrap(),
-            &wlr_platform::StopToken::default(),
-        )
-        .expect("the assignment change is accepted");
+    run_accepted(server, request).expect("the change is accepted");
     assert_eq!(server.revision, revision);
     let groups = groups(server);
     assert_eq!(groups.len(), 1);
