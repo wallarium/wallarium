@@ -13,6 +13,7 @@
 pub const APP_ID: &str = "wallarium-picker";
 
 pub mod a11y;
+pub mod absent;
 pub mod activation;
 pub mod apply_truth;
 pub mod assign;

@@ -35,7 +35,8 @@ use std::{
 };
 
 use wlr_control::protocol::{
-    Assignment, OutputStatus, RejectedAssignment, RejectedCode, Stage, Status, TransactionPhase,
+    AbsentWallpaper, Assignment, OutputStatus, RejectedAssignment, RejectedCode, Stage, Status,
+    TransactionPhase,
 };
 
 use crate::rejected::{self, Rejection};
@@ -176,12 +177,14 @@ pub enum Notice {
         /// `transaction.code`.
         code: Option<RejectedCode>,
     },
-    /// The change is saved, and the service did not find the wallpaper.
+    /// The service cannot show the chosen wallpaper; the one before stays.
     NotFound {
         /// The monitor.
         output: String,
         /// The wallpaper as the settings file names it.
         wallpaper: Option<String>,
+        /// Why it cannot be shown.
+        why: Option<AbsentWallpaper>,
     },
     /// A change failed without a rollback. The event and status describe the cause.
     NotStarted {
@@ -332,7 +335,18 @@ impl Feedback {
         revision: u64,
         status: &Status,
     ) -> Vec<Notice> {
-        let held = Sent::held(status, wanted.outputs().cloned());
+        // A monitor whose wallpaper is not found keeps the one before, so its
+        // assignment is not what was asked for.
+        let choice = self
+            .watches
+            .iter()
+            .any(|watch| watch.batch == batch && watch.kind != Kind::Settings);
+        let absent = |output: &String| {
+            let output = output_status(Some(status), output).filter(|_| choice);
+            output.and_then(|output| output.absent.clone())
+        };
+        let found = wanted.outputs().filter(|output| absent(output).is_none());
+        let held = Sent::held(status, found.cloned());
         let holds = |output: &String| {
             let held = held.as_ref();
             held.is_some_and(|held| held.assignments.contains_key(output))
@@ -344,6 +358,7 @@ impl Feedback {
                 output: output.clone(),
                 wallpaper: output_status(Some(status), output)
                     .and_then(|output| output.wallpaper.clone()),
+                why: absent(output),
             })
             .collect();
         let watch = self.watches.iter_mut().find(|watch| watch.batch == batch);

@@ -212,12 +212,18 @@ fn told(notice: &Notice, monitor: &str) -> Option<Outcome> {
                 message: message.clone(),
             },
         ),
-        Notice::NotFound { output, wallpaper } => {
+        Notice::NotFound {
+            output,
+            wallpaper,
+            why,
+        } => {
             let name = wallpaper.as_deref().unwrap_or("chosen");
             let message = format!(
                 "the service did not find wallpaper {name}: check that its folder is still there and \
                  that the folder it lies in is one of the library folders in the settings"
             );
+            let reason = why.as_ref().and_then(|why| why.reason.clone());
+            let message = reason.unwrap_or(message);
             (output, Outcome::Failed { message })
         }
     };
@@ -227,7 +233,8 @@ fn told(notice: &Notice, monitor: &str) -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use wlr_control::protocol::{
-        Applied, Problem, ProblemCode, RejectedAssignment, RejectedCode, Target, TransactionPhase,
+        AbsentCode, AbsentWallpaper, Applied, RejectedAssignment, RejectedCode, Target,
+        TransactionPhase,
     };
 
     use super::*;
@@ -475,24 +482,32 @@ mod tests {
         assert!(!again.is_finished(), "a new try ends by itself");
     }
 
-    /// The settings name it, the machine does not have it. An old failure is not
-    /// the reason.
+    /// The settings name it, the machine does not have it: what was there stays,
+    /// and that is not the wallpaper asked for.
     #[test]
     fn a_wallpaper_the_service_does_not_find_fails_by_its_name() {
-        let lost = OutputStatus {
-            desired: None,
-            wallpaper: Some("123".into()),
-            last_failure: Some(Problem::new(ProblemCode::ActivationFailed, "broken shader")),
-            ..monitor("A", "/w/new", Stage::Stopped)
+        let absent = |code, reason: Option<&str>| AbsentWallpaper {
+            code,
+            base: None,
+            reason: reason.map(str::to_owned),
         };
-        let after = state(REVISION, vec![lost]);
-        let outcomes = Outcomes::new(&wanted(&["A"]), &names(&["A"]), REVISION, after);
-        assert!(outcomes.is_finished());
-        let Outcome::Failed { message } = &outcomes.finish()["A"] else {
-            panic!("nothing is shown");
-        };
-        assert!(message.contains("wallpaper 123"), "{message}");
-        assert!(!message.contains("shader"), "{message}");
+        for (absent, said) in [
+            (absent(AbsentCode::NotFound, None), "wallpaper 123"),
+            (absent(AbsentCode::Broken, Some("no scene")), "no scene"),
+        ] {
+            let kept = OutputStatus {
+                wallpaper: Some("123".into()),
+                absent: Some(absent),
+                ..monitor("A", "/w/old", Stage::Active)
+            };
+            let after = state(REVISION, vec![kept]);
+            let outcomes = Outcomes::new(&wanted(&["A"]), &[], REVISION, after);
+            assert!(outcomes.is_finished());
+            let Outcome::Failed { message } = &outcomes.finish()["A"] else {
+                panic!("the old wallpaper is not the new one");
+            };
+            assert!(message.contains(said), "{message}");
+        }
     }
 
     /// Events lost on the way: the state after them tells.

@@ -4046,9 +4046,21 @@ impl App {
                 kind: Kind::Settings,
                 label,
             } => self.toast(1, 28, &label, ""),
-            Notice::NotFound { output, wallpaper } => {
-                let wallpaper = wallpaper.unwrap_or_default();
-                self.push_toast(2, 27, ErrorKey::WallpaperNotFound, &output, &wallpaper);
+            Notice::NotFound {
+                output,
+                wallpaper,
+                why,
+            } => {
+                use wlr_control::protocol::AbsentCode;
+                let (error, detail) = match why {
+                    Some(why)
+                        if matches!(why.code, AbsentCode::Unsupported | AbsentCode::Broken) =>
+                    {
+                        (ErrorKey::PreflightFailed, why.reason)
+                    }
+                    _ => (ErrorKey::WallpaperNotFound, wallpaper),
+                };
+                self.push_toast(2, 27, error, &output, &detail.unwrap_or_default());
             }
             Notice::NotStarted {
                 output,

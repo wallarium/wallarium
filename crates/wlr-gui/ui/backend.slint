@@ -79,6 +79,8 @@ export struct MonitorData {
     paused-manual: bool,
     paused-auto: bool,
     has-wallpaper: bool,
+    // The wallpaper of the settings file that cannot be shown; empty: none.
+    absent: string,
     wallpaper-title: string,
     wallpaper-thumb: image,
     resolution: string,
