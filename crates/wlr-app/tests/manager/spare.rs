@@ -308,7 +308,7 @@ fn a_spare_that_dies_waiting_is_retired_without_an_episode() {
         assert_eq!(recovery.spares.unused_deaths, death);
         assert!(!recovery.spare_wanted(), "not restarted before a change");
         assert_eq!(recovery.spare_deadline(), None, "the window closed");
-        assert!(recovery.generations.is_empty() && recovery.episodes.is_empty());
+        assert!(recovery.generations.is_empty() && recovery.failing().next().is_none());
         assert!(!recovery.shutdown_unclean());
         assert!(!scopes(&fixture).join(format!("spare-{death}")).exists());
     }
@@ -434,15 +434,16 @@ fn spare_memory_is_what_its_scope_holds() {
 /// A settings change retires the spare.
 #[cfg(target_os = "linux")]
 #[test]
-fn set_settings_retires_the_spare() {
+fn a_change_of_the_service_retires_the_spare() {
     let mut fixture = Fixture::new();
     start_spare(&mut fixture);
     poll_until(&mut fixture, connected);
     crate::manager_runtime::tests::run_accepted(
         &mut fixture.server,
-        wlr_control::protocol::Request::SetSettings {
-            manager: wlr_control::protocol::ManagerSettings::default(),
-        },
+        crate::manager_runtime::tests::changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(false),
+            ..Default::default()
+        }),
     )
     .unwrap();
     assert!(fixture.server.recovery.spares.spare().is_none());

@@ -294,7 +294,9 @@ fn control() -> (Arc<GroupControl>, Receiver<Value>) {
     control_of(&["A"])
 }
 
-fn group_assignments(outputs: &[&str]) -> Vec<crate::config::Assignment> {
+pub(in crate::shared_host) fn group_assignments(
+    outputs: &[&str],
+) -> Vec<crate::config::Assignment> {
     let assignments: Vec<_> = outputs
         .iter()
         .map(|output| serde_json::json!({"output": output, "project": "/variant-b-fixture"}))

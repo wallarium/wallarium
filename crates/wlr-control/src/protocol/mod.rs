@@ -52,6 +52,7 @@ macro_rules! closed_code_enum {
 
 mod assignment;
 mod capability;
+mod change;
 pub mod core;
 mod envelope;
 mod error_code;
@@ -68,14 +69,14 @@ mod status;
 mod strict;
 
 pub use assignment::{
-    Assignment, ComboValue, DESIRED_VERSION, Dependency, DesiredConfig, FpsMode, IdlePolicy,
-    MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS, ManagerAudio, ManagerPower, ManagerSettings, OutputPower,
-    POINTER_TOGGLE_VERSION, PowerMode, PowerPolicy, PresentationMode, PropertyValue,
-    RecentWallpapers, SHARED_PROCESSES_VERSION, VideoColor, WALLPAPER_AUDIO_VERSION,
-    WallpaperAudio, WallpaperSettings, WebRendererPolicy, WebSettings, valid_output_name,
+    Assignment, ComboValue, Dependency, FpsMode, IdlePolicy, MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS,
+    ManagerAudio, ManagerPower, ManagerSettings, OutputPower, PowerMode, PowerPolicy,
+    PresentationMode, PropertyValue, RecentWallpapers, VideoColor, WallpaperAudio,
+    WebRendererPolicy, WebSettings, valid_output_name,
 };
 pub use assignment::{FPS_RANGE, MAX_FPS};
 pub use capability::{Capability, CapabilityParseError};
+pub use change::{Keys, MonitorsChange, RefusedKey, SettingsChange, WallpaperChange};
 pub use envelope::{
     CORE_VERSION, ClientFrame, ClientHello, Contract, Offer, PROTOCOL_VERSION, ProtocolRange,
     ServerFrame, ServerHello,
@@ -88,25 +89,23 @@ pub use inspect::{
 };
 pub use outputs::{LogicalGeometry, OutputInfo, PhysicalSize, Transform};
 pub use placement::{Fit, FitSupport, Position, PositionError};
-pub use playback_rate::{PLAYBACK_RATE_VERSION, PlaybackRate, PlaybackRateError};
+pub use playback_rate::{PlaybackRate, PlaybackRateError};
 pub use problem::{MAX_PROBLEM_MESSAGE_BYTES, Problem, ProblemCode};
 pub use property::{
     AppliedNote, ComboOption, LiveOutcome, PropertyKind, PropertySchema, RejectionCode, ValueSource,
 };
-pub use reply::{PropertyOutcome, Reply, WallpaperAudioApplied};
-pub use request::{
-    ApplyMode, DesktopMode, Execution, OutputAssignments, OutputSet, OutputSetError, Request,
-    Target,
-};
+pub use reply::{PropertyOutcome, Reply, WithoutEffect};
+pub use request::{DesktopMode, Execution, OutputSet, OutputSetError, Request, Target};
 pub use status::{
-    AnalysisState, AnalysisUnavailableCode, AudioMuteReason, AudioState, AudioStatus,
-    DesktopManager, DesktopPolicyStatus, DesktopStacking, FrameSource, FrameStats,
+    AbsentCode, AbsentWallpaper, AnalysisState, AnalysisUnavailableCode, AudioMuteReason,
+    AudioState, AudioStatus, ConfigProblem, ConfigState, ConfigStatus, DesktopManager,
+    DesktopPolicyStatus, DesktopStacking, EarlierText, EarlierTextCause, FrameSource, FrameStats,
     InstallationStatus, KindStatus, OutputStatus, PageProblem, PageProblemCode, PageStatus,
     ParkedWallpaper, PauseState, PowerEffect, PowerState, ProcessId, ProcessKind, ProcessRestart,
     ProcessStatus, RejectedAssignment, RejectedCode, RestartState, SeparateReason, SoundStatus,
     StackingRule, StackingWarning, Stage, Status, Transition, UnavailableCode, WallpaperStatus,
 };
-pub use strict::{parse_assignment, parse_manager_settings};
+pub use strict::parse_assignment;
 
 /// Shape violation of a frame whose JSON was otherwise valid.
 ///

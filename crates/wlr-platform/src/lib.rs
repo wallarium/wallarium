@@ -25,6 +25,8 @@ mod compositor;
 #[cfg(unix)]
 pub mod dbus;
 pub mod desktop;
+#[cfg(target_os = "linux")]
+mod desktop_end;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_stacking;
 mod display_hold;
@@ -85,8 +87,12 @@ pub use compositor::{
     CompositorDetection, CompositorProfile, ProbeError, ProfileSource, check_background,
     detect_compositor, probe_compositor,
 };
+#[cfg(target_os = "linux")]
+pub use desktop_end::DesktopEnd;
 pub use desktop_stacking::{DesktopManager, DesktopStacking, StackingRule, StackingWarning};
 pub use display_hold::{DisplayHoldError, hold_display};
+#[cfg(target_os = "linux")]
+pub use display_session::{DisplayQuestion, DisplayWitness, display_server};
 pub use frame_stats::{FrameSource, FrameStats};
 #[cfg(target_os = "linux")]
 pub use gnome::GnomeRefusal;

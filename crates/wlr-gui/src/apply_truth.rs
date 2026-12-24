@@ -35,7 +35,7 @@ use std::{
 };
 
 use wlr_control::protocol::{
-    Assignment, OutputStatus, RejectedAssignment, RejectedCode, Request, Stage, Status,
+    AbsentWallpaper, Assignment, OutputStatus, RejectedAssignment, RejectedCode, Stage, Status,
     TransactionPhase,
 };
 
@@ -48,15 +48,26 @@ pub struct Sent {
 }
 
 impl Sent {
-    /// What `request` assigns, for the requests "Apply" and the settings
-    /// send with `set-assignment`; `None` for any other request.
-    pub fn of(request: &Request) -> Option<Self> {
-        if !matches!(request, Request::SetAssignment { .. }) {
-            return None;
+    /// What the user wants, before the service answers: enough to know the
+    /// monitors and the wallpapers. The settings of a wallpaper may be others.
+    pub fn wanted<'a>(assignments: impl IntoIterator<Item = &'a Assignment>) -> Self {
+        let assignments = assignments.into_iter();
+        Self {
+            assignments: assignments
+                .map(|a| (a.output.clone(), a.clone().canonical()))
+                .collect(),
         }
-        let assignments: BTreeMap<_, _> = crate::assign::assignments_of(request)
+    }
+
+    /// What a change asks for on `outputs`, as the service holds it in the
+    /// `status` of its reply. `None`: a wallpaper on none of them.
+    pub fn held(status: &Status, outputs: impl IntoIterator<Item = String>) -> Option<Self> {
+        let assignments: BTreeMap<_, _> = outputs
             .into_iter()
-            .map(|a| (a.output.clone(), a.clone().canonical()))
+            .filter_map(|name| {
+                let desired = output_status(Some(status), &name)?.desired.clone()?;
+                Some((name, desired.canonical()))
+            })
             .collect();
         (!assignments.is_empty()).then_some(Self { assignments })
     }
@@ -165,6 +176,15 @@ pub enum Notice {
         message: String,
         /// `transaction.code`.
         code: Option<RejectedCode>,
+    },
+    /// The service cannot show the chosen wallpaper; the one before stays.
+    NotFound {
+        /// The monitor.
+        output: String,
+        /// The wallpaper as the settings file names it.
+        wallpaper: Option<String>,
+        /// Why it cannot be shown.
+        why: Option<AbsentWallpaper>,
     },
     /// A change failed without a rollback. The event and status describe the cause.
     NotStarted {
@@ -302,6 +322,61 @@ impl Feedback {
     /// shown as a whole, its wait ends (the error says why).
     pub fn refused(&mut self, batch: Batch) {
         self.watches.retain(|w| w.batch != batch);
+    }
+
+    /// Records the `changed` reply to what was `wanted`. Each of the `touched`
+    /// monitors ends in a `transaction`; the others have it already. What was
+    /// asked for is in the `status` of the reply.
+    pub fn changed_in(
+        &mut self,
+        batch: Batch,
+        wanted: &Sent,
+        touched: &[String],
+        revision: u64,
+        status: &Status,
+    ) -> Vec<Notice> {
+        // A monitor whose wallpaper is not found keeps the one before, so its
+        // assignment is not what was asked for.
+        let choice = self
+            .watches
+            .iter()
+            .any(|watch| watch.batch == batch && watch.kind != Kind::Settings);
+        let absent = |output: &String| {
+            let output = output_status(Some(status), output).filter(|_| choice);
+            output.and_then(|output| output.absent.clone())
+        };
+        let found = wanted.outputs().filter(|output| absent(output).is_none());
+        let held = Sent::held(status, found.cloned());
+        let holds = |output: &String| {
+            let held = held.as_ref();
+            held.is_some_and(|held| held.assignments.contains_key(output))
+        };
+        let mut notices: Vec<_> = wanted
+            .outputs()
+            .filter(|output| !holds(output))
+            .map(|output| Notice::NotFound {
+                output: output.clone(),
+                wallpaper: output_status(Some(status), output)
+                    .and_then(|output| output.wallpaper.clone()),
+                why: absent(output),
+            })
+            .collect();
+        let watch = self.watches.iter_mut().find(|watch| watch.batch == batch);
+        let (Some(held), Some(watch)) = (&held, watch) else {
+            self.refused(batch);
+            return notices;
+        };
+        let waited = !watch.waiting.is_empty();
+        watch
+            .waiting
+            .retain(|output, _| touched.contains(output) && holds(output));
+        if waited && watch.waiting.is_empty() {
+            notices.push(watch.applied());
+            self.refused(batch);
+            return notices;
+        }
+        notices.extend(self.accepted_in(batch, held, revision));
+        notices
     }
 
     /// Records the `accepted` reply for `sent` at `revision`.
@@ -481,6 +556,27 @@ impl Feedback {
         }
     }
 
+    /// Without a reply, the first status that has the change says with which
+    /// settings the wallpaper was asked for.
+    fn learn_what_was_asked(&mut self, status: &Status) {
+        for watch in &mut self.watches {
+            let WatchMode::AcceptedPending { revision, .. } = watch.mode else {
+                continue;
+            };
+            if status.revision < revision {
+                continue;
+            }
+            for (output, wanted) in &mut watch.sent {
+                let desired = output_status(Some(status), output).and_then(|o| o.desired.as_ref());
+                if let Some(desired) = desired
+                    && (&desired.project, &desired.preset) == (&wanted.project, &wanted.preset)
+                {
+                    *wanted = desired.clone().canonical();
+                }
+            }
+        }
+    }
+
     /// Matches previously reported failures to their rollback records.
     /// Also reconciles outcomes after `lagged` or a missing command result.
     /// For connected monitors, matching active assignments confirm success at
@@ -489,6 +585,7 @@ impl Feedback {
     /// For a disconnected-only pending save, every desired assignment must match
     /// at or after the accepted revision. Superseded watches end quietly.
     pub fn snapshot(&mut self, status: &Status) -> Vec<Notice> {
+        self.learn_what_was_asked(status);
         // Rollback records can carry a new revision and only name the project
         // and preset. Prefer the closest accepted revision, including an exact
         // match, when two requests could both account for one record.
@@ -604,9 +701,11 @@ impl Feedback {
                             ambiguous = true;
                         }
                     }
-                    Stage::Failed | Stage::RecoveryRequired
-                        if confirms(o.desired.as_ref(), sent) =>
-                    {
+                    // The outcome is still open: it shows, or the manager gives up.
+                    Stage::Failed
+                        if crate::model::restarts_itself(o)
+                            && confirms(o.desired.as_ref(), sent) => {}
+                    _ if crate::model::failed(o) && confirms(o.desired.as_ref(), sent) => {
                         self.snapshot_failures.insert(output.clone(), revision);
                         notices.push(Notice::NotStarted {
                             output: output.clone(),
@@ -852,23 +951,17 @@ mod tests {
         }
     }
 
-    fn to(output: &str, project: &str) -> Request {
+    fn to(output: &str, project: &str) -> Sent {
         to_all(&[output], project)
     }
 
-    /// One `set-assignment` of `project` to every one of `outputs`.
-    fn to_all(outputs: &[&str], project: &str) -> Request {
-        Request::SetAssignment {
-            assignments: wlr_control::protocol::OutputAssignments::new(
-                outputs
-                    .iter()
-                    .map(|output| Assignment::new(*output, project))
-                    .collect(),
-            )
-            .expect("valid outputs"),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        }
+    /// `project` for every one of `outputs`.
+    fn to_all(outputs: &[&str], project: &str) -> Sent {
+        let assignments: Vec<_> = outputs
+            .iter()
+            .map(|output| Assignment::new(*output, project))
+            .collect();
+        Sent::wanted(&assignments)
     }
 
     fn event<'a>(
@@ -917,22 +1010,14 @@ mod tests {
                 outputs.iter().map(|o| (*o).to_owned()),
             )
         }
-        fn accepted_in(&mut self, batch: Batch, request: &Request, revision: u64) {
-            let sent = Sent::of(request).expect("an assignment request");
-            let notices = self.feedback.accepted_in(batch, &sent, revision);
+        fn accepted_in(&mut self, batch: Batch, sent: &Sent, revision: u64) {
+            let notices = self.feedback.accepted_in(batch, sent, revision);
             self.notices.extend(notices);
         }
-        fn accepted_pending(
-            &mut self,
-            batch: Batch,
-            request: &Request,
-            revision: u64,
-            now: Instant,
-        ) {
-            let sent = Sent::of(request).expect("an assignment request");
+        fn accepted_pending(&mut self, batch: Batch, sent: &Sent, revision: u64, now: Instant) {
             let notices = self
                 .feedback
-                .accepted_pending_in(batch, &sent, revision, now);
+                .accepted_pending_in(batch, sent, revision, now);
             self.notices.extend(notices);
         }
         fn transaction(&mut self, status: &Status, event: Transaction<'_>) {
@@ -1425,7 +1510,7 @@ mod tests {
         assert!(window.notices.is_empty());
     }
 
-    /// One "Apply" to two monitors is one `set-assignment` (one revision R)
+    /// One "Apply" to two monitors is one change (one revision R)
     /// with a `transaction` per output: one "applied", only after both
     /// monitors committed with a revision ≥ R, whatever the manager made of
     /// them.
@@ -1798,7 +1883,7 @@ mod tests {
     #[test]
     fn a_settings_change_on_two_monitors_says_applied_after_both() {
         let mut window = terminal();
-        let sent = Sent::of(&to_all(&["eDP-1", "HDMI-A-1"], "/w/old")).expect("request");
+        let sent = to_all(&["eDP-1", "HDMI-A-1"], "/w/old");
         let notices = window
             .feedback
             .accepted("eDP-1, HDMI-A-1".into(), Kind::Settings, &sent, 11);
@@ -1926,6 +2011,45 @@ mod tests {
         );
         assert!(!window.feedback.is_waiting(batch));
         assert!(window.feedback.snapshot(&st).is_empty());
+    }
+
+    #[test]
+    fn a_failed_start_that_is_repeated_keeps_the_wait_open() {
+        use wlr_control::protocol::RestartState;
+        let mut window = terminal();
+        let batch = window.apply(&["eDP-1"], "/w/new", 11);
+        window.feedback.lagged();
+        let mut st = desk();
+        st.revision = 11;
+        st.outputs[0].connected = true;
+        st.outputs[0].stage = Stage::Failed;
+        st.outputs[0].desired = Some(Assignment::new("eDP-1", "/w/new"));
+        for state in [RestartState::Retiring, RestartState::Waiting] {
+            st.outputs[0].process = Some(crate::test_support::restarting(state));
+            assert_eq!(window.feedback.snapshot(&st), []);
+            assert!(window.feedback.is_waiting(batch), "{state:?}");
+        }
+        // The manager gives up: the limit, or a process it cannot be sure of.
+        for (stage, state) in [
+            (Stage::RecoveryRequired, RestartState::Exhausted),
+            (Stage::RecoveryRequired, RestartState::Blocked),
+            (Stage::Failed, RestartState::Blocked),
+            (Stage::Stopped, RestartState::Blocked),
+        ] {
+            let mut window = terminal();
+            let batch = window.apply(&["eDP-1"], "/w/new", 11);
+            window.feedback.lagged();
+            st.outputs[0].stage = Stage::Failed;
+            st.outputs[0].process = Some(crate::test_support::restarting(RestartState::Retiring));
+            assert_eq!(window.feedback.snapshot(&st), []);
+            st.outputs[0].stage = stage;
+            st.outputs[0].process = Some(crate::test_support::restarting(state));
+            assert!(matches!(
+                window.feedback.snapshot(&st)[..],
+                [Notice::NotStarted { .. }]
+            ));
+            assert!(!window.feedback.is_waiting(batch), "{stage:?} {state:?}");
+        }
     }
 
     #[test]
@@ -2085,11 +2209,7 @@ mod tests {
             preset: Some("/w/old-preset".into()),
             ..sent.clone()
         });
-        let request = Request::SetAssignment {
-            assignments: wlr_control::protocol::OutputAssignments::new(vec![sent.clone()]).unwrap(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        };
+        let request = Sent::wanted([&sent]);
         let batch = window.begin(&["eDP-1"]);
         window.feedback.lagged(); // the snapshot may arrive before the command reply
         st.revision = 11;
@@ -2129,5 +2249,24 @@ mod tests {
             event("eDP-1", TransactionPhase::Committed, 12, None),
         );
         assert_eq!(window.notices, [applied()], "one notice, for the second");
+    }
+
+    /// The reply was lost after the save. The wallpaper has a speed of its own in
+    /// the settings file, which the window did not ask for: it is ours all the same.
+    #[test]
+    fn a_lost_reply_is_made_up_with_the_settings_of_the_wallpaper() {
+        let mut window = Window::default();
+        let batch = window.begin(&["eDP-1"]);
+        window.accepted_pending(batch, &to("eDP-1", "/w/new"), 11, Instant::now());
+        let mut st = desk();
+        st.revision = 11;
+        let own = Assignment {
+            playback_rate: crate::playback::field_of(150),
+            ..Assignment::new("eDP-1", "/w/new")
+        };
+        st.outputs[0].desired = Some(own.clone());
+        st.outputs[0].confirmed = Some(own);
+        assert_eq!(window.feedback.snapshot(&st), [applied()]);
+        assert!(!window.feedback.is_waiting(batch));
     }
 }

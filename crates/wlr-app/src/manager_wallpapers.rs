@@ -16,11 +16,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use wlr_control::protocol::{self, ErrorCode};
+use wlr_control::protocol::ErrorCode;
 
-use super::{
-    ApplyOrigin, ManagerCommand, Server, Stage, Worker, control, group_runtime::GroupWorker,
-};
+use super::{Server, Stage, Worker, control, group_runtime::GroupWorker};
 use crate::config::{
     Assignment, Config, Durability, MAX_BYTES, Store, WallpaperAudio, Wallpapers, wallpaper_key,
 };
@@ -29,7 +27,7 @@ use crate::config::{
 const LIVE_SOUND_SEND: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One running generation, by where the manager keeps it.
-enum Generation {
+pub(super) enum Generation {
     Active(String),
     Candidate(String),
     Group(String),
@@ -39,6 +37,12 @@ enum Generation {
 impl Worker {
     pub(super) fn wallpaper_sound_disabled(&self) -> bool {
         self.launched.silent || self.audio_detached.is_some()
+    }
+
+    /// A command asked for what this process cannot give: its sound back, or the
+    /// files as they are now.
+    pub(super) fn to_rebuild(&self) -> bool {
+        self.sound_rebuild || self.files_changed
     }
 }
 
@@ -256,14 +260,12 @@ pub(super) struct BootStoreWrite {
 /// the serialization that is written. Records of a wallpaper the document
 /// assigns or can roll back to (`desired`, `confirmed`,
 /// `previous_confirmed`; `keys` caches their resolution) and the `edits` of
-/// the current command are never evicted. `before` sees the document exactly
-/// as it is written (a Shared service epoch reserves it).
+/// the current command are never evicted.
 pub(super) fn write_boot_store(
     store: &Store,
     document: &mut Value,
     keys: &WallpaperKeys,
     edits: Option<&BTreeMap<PathBuf, WallpaperAudio>>,
-    before: impl FnOnce(&Store, &Value) -> Result<()>,
 ) -> Result<BootStoreWrite> {
     let mut wallpapers = Wallpapers::from_saved(document)?;
     let mut bytes = serde_json::to_vec_pretty(document)?;
@@ -305,7 +307,7 @@ pub(super) fn write_boot_store(
         (wallpapers, bytes) = without(fits)?;
         evicted.extend(candidates.into_iter().take(fits));
     }
-    before(store, document)?;
+
     let durability = store.replace(&bytes)?;
     for key in &evicted {
         eprintln!(
@@ -342,36 +344,23 @@ impl Server {
     pub(super) fn stage_wallpaper_apply(
         &mut self,
         config: &mut Value,
-        origin: ApplyOrigin,
+        removed: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>> {
         let invalid = |error: anyhow::Error| {
             control::Refusal::new(ErrorCode::InvalidRequest, format!("{error:#}"))
         };
-        let mut edits = Wallpapers::edits_from_document(config).map_err(invalid)?;
-        if edits.is_empty() && !matches!(origin, ApplyOrigin::Configuration { .. }) {
+        let edits = Wallpapers::edits_from_document(config).map_err(invalid)?;
+        if edits.is_empty() {
             return Ok(BTreeSet::new());
         }
         let assignments = Config::parse(&serde_json::to_vec(config)?)
             .map_err(invalid)?
             .assignments;
-        if let ApplyOrigin::Configuration { restricted } = origin {
-            let keys: BTreeSet<_> = assignments
-                .iter()
-                .filter_map(|assignment| wallpaper_key(assignment).ok())
-                .collect();
-            if restricted {
-                edits.retain(|key, _| keys.contains(key));
-            }
-            for key in keys {
-                edits.entry(key).or_default();
-            }
-        }
         self.check_wallpaper_edits(&assignments, &edits)?;
-        let (added, blocked) = self.wallpaper_sound_outputs(
-            &edits,
-            &assignments,
-            origin == ApplyOrigin::WallpaperAudio,
-        );
+        let (mut added, mut blocked) = self.wallpaper_sound_outputs(&edits, &assignments);
+        // What goes takes no new sound.
+        added.retain(|name| !removed.contains(name));
+        blocked.retain(|name| !removed.contains(name));
         let values = added
             .iter()
             .map(|name| self.desired[name].value())
@@ -380,31 +369,20 @@ impl Server {
             .as_array_mut()
             .expect("the parsed config has an assignments array")
             .extend(values);
-        if !edits.is_empty() {
-            self.pending_wallpapers = Some(edits);
-        }
+        self.pending_wallpapers = Some(edits);
         self.sound_only_outputs = added.into_iter().collect();
         Ok(blocked)
     }
 
     /// Writes the boot Store document through [`write_boot_store`], the
     /// command's pending edits protected from eviction; memory then holds the
-    /// records the written document holds. With `reserve_epoch` a held
-    /// service epoch covers the document before it is written.
-    pub(super) fn write_store(
-        &mut self,
-        document: &mut Value,
-        reserve_epoch: bool,
-    ) -> Result<Durability> {
+    /// records the written document holds.
+    pub(super) fn write_store(&mut self, document: &mut Value) -> Result<Durability> {
         let written = write_boot_store(
             &self.store,
             document,
             &self.wallpaper_keys,
             self.pending_wallpapers.as_ref(),
-            |store, document| match &mut self.service_epoch {
-                Some(epoch) if reserve_epoch => epoch.prepare_store(store, document),
-                _ => Ok(()),
-            },
         )?;
         self.wallpapers = written.wallpapers;
         Ok(written.durability)
@@ -480,7 +458,6 @@ impl Server {
         &self,
         edits: &BTreeMap<PathBuf, WallpaperAudio>,
         explicit: &[Assignment],
-        include_unchanged: bool,
     ) -> (Vec<String>, BTreeSet<String>) {
         let named: BTreeSet<_> = explicit
             .iter()
@@ -488,7 +465,7 @@ impl Server {
             .collect();
         let affected = edits
             .iter()
-            .filter(|(key, sound)| include_unchanged || **sound != self.wallpapers.audio(key))
+            .filter(|(key, sound)| **sound != self.wallpapers.audio(key))
             .flat_map(|(key, _)| self.enabled_outputs_of_wallpaper(key))
             .filter(|name| !named.contains(name.as_str()));
         let mut launchable = Vec::new();
@@ -501,79 +478,6 @@ impl Server {
             }
         }
         (launchable, blocked)
-    }
-
-    /// `set-wallpaper-audio` (decision `audio/sound-belongs-to-wallpaper`):
-    /// replaces the sound of an assigned or remembered wallpaper in one revision.
-    /// With no enabled output showing it the record is only stored; else
-    /// every such output is rebuilt with the new sound and ends in its own
-    /// terminal `transaction` (an output in recovery fails alone with
-    /// `recovery-required`).
-    pub(super) fn set_wallpaper_audio(
-        &mut self,
-        conn: &mut control::ControlConn<'_>,
-        key: PathBuf,
-        audio: &protocol::WallpaperAudio,
-        expected: Option<protocol::WallpaperAudio>,
-        stop: &wlr_platform::StopToken,
-    ) -> Result<()> {
-        let invalid = |message: String| {
-            anyhow::Error::new(control::Refusal::new(ErrorCode::InvalidRequest, message))
-        };
-        let sound =
-            WallpaperAudio::from_wire(audio).map_err(|error| invalid(format!("{error:#}")))?;
-        if !self.wallpaper_assigned(&key) && !self.wallpapers.contains(&key) {
-            return Err(invalid(format!(
-                "wallpaper {} has no assignment and no remembered record; its key is status.wallpapers[].key",
-                key.display()
-            )));
-        }
-        let current = self.wallpapers.audio(&key).wire();
-        // Compared in canonical form: a default written out equals the
-        // omitted one, and no record compares as `{}`.
-        if let Some(expected) = expected
-            && expected.canonical() != current
-        {
-            let mut refusal = control::Refusal::new(
-                ErrorCode::Conflict,
-                "the sound of the wallpaper changed since the client read it; reapply the change to the current sound in this error and send it again",
-            );
-            refusal.audio = Some(current);
-            return Err(refusal.into());
-        }
-        let outputs = self.enabled_outputs_of_wallpaper(&key);
-        conn.set_wallpaper_outputs(outputs.clone());
-        if outputs.is_empty() {
-            anyhow::ensure!(
-                !self.uncertain,
-                control::Refusal::new(
-                    ErrorCode::DurabilityUncertain,
-                    "manager durability is uncertain; mutating requests refused",
-                )
-            );
-            self.offer_next_revision(conn, stop)?;
-            self.pending_wallpapers = Some(BTreeMap::from([(key, sound)]));
-            let saved = self.persist(None, self.runtime_active());
-            self.pending_wallpapers = None;
-            saved?;
-            return conn.finish(self);
-        }
-        let text = key
-            .to_str()
-            .context("wallpaper key is not UTF-8")
-            .map_err(|error| invalid(format!("{error:#}")))?
-            .to_owned();
-        let config = json!({"version":protocol::DESIRED_VERSION,"assignments":[],
-            "wallpapers":{text:{"audio":sound.value()}}});
-        self.request_with(
-            conn,
-            ManagerCommand::Apply {
-                config,
-                outputs: None,
-                origin: ApplyOrigin::WallpaperAudio,
-            },
-            stop,
-        )
     }
 
     /// The sound of the wallpaper `assignment` shows, by its saved key when
@@ -751,15 +655,7 @@ impl Server {
                         worker.output
                     );
                     worker.sound_rebuild = true;
-                    // A replacement with the new sound (make-before-break).
-                    match generation {
-                        Generation::Active(name) | Generation::Candidate(name) => {
-                            self.queue_output_launch(&name);
-                        }
-                        Generation::Group(id) | Generation::GroupCandidate(id) => {
-                            self.queue_group_launch(&id);
-                        }
-                    }
+                    // That makes it owed a replacement with the new sound.
                 }
             }
         }
@@ -776,7 +672,7 @@ impl Server {
         }
     }
 
-    fn live_sound_worker_mut(&mut self, generation: &Generation) -> Option<&mut Worker> {
+    pub(super) fn live_sound_worker_mut(&mut self, generation: &Generation) -> Option<&mut Worker> {
         match generation {
             Generation::Active(name) => self.active.get_mut(name),
             Generation::Candidate(name) => self.candidates.get_mut(name),
@@ -820,13 +716,6 @@ impl Server {
             .collect()
     }
 
-    /// Whether `key` is the wallpaper of some desired assignment.
-    pub(super) fn wallpaper_assigned(&self, key: &Path) -> bool {
-        self.desired
-            .keys()
-            .any(|name| self.wallpaper_key_of(name) == Some(key))
-    }
-
     /// `status.wallpapers`: every assigned wallpaper and every remembered record,
     /// in key order, with its saved sound and hosted playback state.
     pub(super) fn wallpaper_statuses(&self) -> Vec<wlr_control::protocol::WallpaperStatus> {
@@ -838,6 +727,7 @@ impl Server {
         keys.extend(self.wallpapers.keys());
         keys.into_iter()
             .map(|key| wlr_control::protocol::WallpaperStatus {
+                name: None,
                 key: key.to_owned(),
                 audio: self.wallpapers.audio(key).wire(),
                 sound: self.wallpaper_sound_status(key),

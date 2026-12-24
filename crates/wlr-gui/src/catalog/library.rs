@@ -86,5 +86,6 @@ pub fn read(prefs: &Prefs, home: Option<&Path>, cache_dir: Option<&Path>) -> Lib
         home,
     };
     scan::find_bases(&mut entries, &places);
+    scan::name_all(&mut entries, &places);
     Library { steam, entries }
 }

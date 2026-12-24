@@ -21,12 +21,10 @@ pub(crate) const MAX_BYTES: usize = 1 << 20;
 /// `wallpapers`) and structured failures.
 pub(crate) const STORE_VERSION: u64 = 6;
 pub(crate) const BOOT_STORE_FILE: &str = "manager.json";
-pub(crate) const DESKTOP_POLICY_FILE: &str = "desktop-policy.json";
-pub(crate) const DESKTOP_POLICY_MAX_BYTES: usize = 4096;
-pub(crate) const INTENT_FILE: &str = "intent.json";
 pub(crate) const OUTPUTS_FILE: &str = "outputs.json";
-pub(crate) const SERVICE_EPOCH_FILE: &str = "service-epoch.json";
-pub(crate) const SERVICE_EPOCH_MAX_BYTES: usize = MAX_BYTES * 3;
+/// Next to `outputs.json` (decision `manager/desktop-guard`).
+pub(crate) const DESKTOP_FILE: &str = "desktop.json";
+pub(crate) const DESKTOP_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const TOPOLOGY_REFUSALS_FILE: &str = "topology-refusals.json";
 
 /// One saved failure of a boot Store with a non-empty diagnostic of at most 4096 bytes.
@@ -41,11 +39,8 @@ pub(crate) fn saved_failure(value: &Value) -> Result<wlr_control::protocol::Prob
     Ok(problem)
 }
 
-/// Config schema with `manager.shared_processes` (decision `shared/auto-topology`).
-pub(crate) const SHARED_PROCESSES_VERSION: u64 =
-    wlr_control::protocol::SHARED_PROCESSES_VERSION as u64;
 /// The only desired schema this release reads and writes.
-pub(crate) const CURRENT_VERSION: u64 = wlr_control::protocol::DESIRED_VERSION as u64;
+pub(crate) const CURRENT_VERSION: u64 = 11;
 /// User property values per assignment; project definitions are bounded at 4096.
 const MAX_USER_PROPERTIES: usize = 4096;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -191,7 +186,7 @@ impl PartialEq for Wallpapers {
 impl Eq for Wallpapers {}
 
 impl Wallpapers {
-    /// The field of a saved document (the boot Store, `intent.json`) that
+    /// The field of a saved document (the boot Store) that
     /// orders its records, oldest use first; absent when there are none.
     pub const RECENCY_FIELD: &str = "wallpaper_recency";
 
@@ -290,13 +285,6 @@ impl Wallpapers {
         Ok(())
     }
 
-    /// Moves the records out of a saved document, leaving neither field.
-    pub fn take_saved(saved: &mut Value) -> Result<Self> {
-        let wallpapers = Self::from_saved(saved)?;
-        Self::default().save_into(saved)?;
-        Ok(wallpapers)
-    }
-
     /// Writes the section into a desired document; no section when empty.
     pub fn store_into(&self, document: &mut Value) -> Result<()> {
         let fields = document
@@ -338,10 +326,6 @@ impl Wallpapers {
         }
     }
 
-    pub fn contains(&self, key: &Path) -> bool {
-        self.records.contains_key(key)
-    }
-
     pub fn keys(&self) -> impl Iterator<Item = &Path> {
         self.records.keys().map(PathBuf::as_path)
     }
@@ -373,10 +357,6 @@ impl Wallpapers {
 
     pub fn remove(&mut self, key: &Path) {
         self.records.remove(key);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
     }
 }
 
@@ -913,6 +893,9 @@ pub(crate) fn recovery_state(bytes: &[u8]) -> Result<Value> {
 }
 
 /// Decodes and validates a current-version boot Store for restore or recovery.
+/// The session and the engine that the saved stops of wallpapers belong to.
+pub(crate) const STOPPED_IN_FIELD: &str = "stopped_in";
+
 pub(crate) fn parse_boot_state(bytes: &[u8]) -> Result<(Value, BootState)> {
     ensure!(bytes.len() <= MAX_BYTES, "manager state exceeds 1 MiB");
     let value: Value = serde_json::from_slice(bytes).context("parsing saved manager state")?;
@@ -926,7 +909,7 @@ pub(crate) fn parse_boot_state(bytes: &[u8]) -> Result<(Value, BootState)> {
         "runtime_active",
         "failures",
     ];
-    const OPTIONAL: [&str; 1] = [Wallpapers::RECENCY_FIELD];
+    const OPTIONAL: [&str; 2] = [Wallpapers::RECENCY_FIELD, STOPPED_IN_FIELD];
     let allowed: Vec<&str> = REQUIRED.into_iter().chain(OPTIONAL).collect();
     let fields = object(&value, &allowed)?;
     ensure!(
@@ -1069,10 +1052,10 @@ pub(crate) enum Durability {
 
 /// Distinguishes a missing document from one set aside during loading.
 #[derive(Debug)]
-pub(crate) enum VersionedState {
+pub(crate) enum VersionedState<T> {
     Missing,
     SetAside,
-    Current(Value),
+    Current(T),
 }
 
 /// Context for a failed rename or directory sync while setting aside a state file.
@@ -1184,34 +1167,44 @@ impl Store {
         })
     }
 
-    /// Sets aside a foreign or oversized boot Store before intent seeding and epoch recovery.
+    /// Sets aside a boot Store this release cannot read, before intent seeding.
     pub(crate) fn prepare_boot_store(&self) -> Result<()> {
-        self.read_current_state(BOOT_STORE_FILE, MAX_BYTES, "version", STORE_VERSION)
-            .map(drop)
+        self.read_current_state(
+            BOOT_STORE_FILE,
+            MAX_BYTES,
+            "version",
+            STORE_VERSION,
+            |document| parse_boot_state(&serde_json::to_vec(&document)?).map(drop),
+        )
+        .map(drop)
     }
 
     /// Loads a current state document, or returns `None` if it is missing or set aside.
-    pub(crate) fn read_current_state(
+    pub(crate) fn read_current_state<T>(
         &self,
         name: &str,
         limit: usize,
         version_key: &str,
         current: u64,
-    ) -> Result<Option<Value>> {
-        match self.read_versioned_state(name, limit, version_key, current)? {
-            VersionedState::Current(value) => Ok(Some(value)),
+        decode: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<Option<T>> {
+        match self.read_versioned_state(name, limit, version_key, current, decode)? {
+            VersionedState::Current(state) => Ok(Some(state)),
             VersionedState::Missing | VersionedState::SetAside => Ok(None),
         }
     }
 
-    /// Loads a versioned entry, setting aside oversized or non-current documents.
-    pub(crate) fn read_versioned_state(
+    /// Loads a versioned entry. One that is oversized, of another version or
+    /// refused by `decode` is set aside: a damaged file never keeps the
+    /// service from starting.
+    pub(crate) fn read_versioned_state<T>(
         &self,
         name: &str,
         limit: usize,
         version_key: &str,
         current: u64,
-    ) -> Result<VersionedState> {
+        decode: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<VersionedState<T>> {
         let bytes = match self.read_entry(name, limit) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Ok(VersionedState::Missing),
@@ -1224,9 +1217,19 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        Ok(self
-            .current_state(&bytes, name, version_key, current)?
-            .map_or(VersionedState::SetAside, VersionedState::Current))
+        let Some(value) = self.current_state(&bytes, name, version_key, current)? else {
+            return Ok(VersionedState::SetAside);
+        };
+        match decode(value) {
+            Ok(state) => Ok(VersionedState::Current(state)),
+            Err(error) => {
+                let backup = self.set_aside(name, &current.to_string())?;
+                eprintln!(
+                    "manager: {name} is damaged ({error:#}): set aside as {backup}, starting with defaults"
+                );
+                Ok(VersionedState::SetAside)
+            }
+        }
     }
 
     /// Parses a state envelope if its version is current. A foreign or unreadable
@@ -1270,20 +1273,6 @@ impl Store {
         self.read_entry(BOOT_STORE_FILE, MAX_BYTES)
     }
 
-    #[cfg(test)]
-    pub(crate) fn read_desktop_policy(&self) -> Result<Option<Vec<u8>>> {
-        self.read_entry(DESKTOP_POLICY_FILE, DESKTOP_POLICY_MAX_BYTES)
-    }
-    pub(crate) fn replace_desktop_policy(&self, bytes: &[u8]) -> Result<Durability> {
-        self.replace_entry(DESKTOP_POLICY_FILE, bytes, DESKTOP_POLICY_MAX_BYTES)
-    }
-
-    /// The boot-independent user intent (decision `manager/intent-stored-outside-boot-store`); only in a Store
-    /// opened on the `--intent-dir` directory.
-    pub(crate) fn replace_intent(&self, bytes: &[u8]) -> Result<Durability> {
-        self.replace_entry(INTENT_FILE, bytes, MAX_BYTES)
-    }
-
     /// The registry of seen monitors (decision `manager/output-registry`).
     #[cfg(test)]
     pub(crate) fn read_outputs(&self) -> Result<Option<Vec<u8>>> {
@@ -1291,6 +1280,9 @@ impl Store {
             OUTPUTS_FILE,
             crate::manager_runtime::output_registry::MAX_FILE_BYTES,
         )
+    }
+    pub(crate) fn replace_desktop(&self, bytes: &[u8]) -> Result<Durability> {
+        self.replace_entry(DESKTOP_FILE, bytes, DESKTOP_MAX_BYTES)
     }
     pub(crate) fn replace_outputs(&self, bytes: &[u8]) -> Result<Durability> {
         self.replace_entry(
@@ -1309,11 +1301,6 @@ impl Store {
     }
     pub(crate) fn replace_topology_refusals(&self, bytes: &[u8]) -> Result<Durability> {
         self.replace_entry(TOPOLOGY_REFUSALS_FILE, bytes, MAX_BYTES)
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn read_service_epoch(&self) -> Result<Option<Vec<u8>>> {
-        self.read_entry(SERVICE_EPOCH_FILE, SERVICE_EPOCH_MAX_BYTES)
     }
 
     pub(crate) fn service_identity(&self) -> Result<(u64, u64, u64, u64)> {
@@ -1345,10 +1332,6 @@ impl Store {
     /// A failed pre-rename write leaves the previously committed bytes untouched.
     pub fn replace(&self, bytes: &[u8]) -> Result<Durability> {
         self.replace_entry(BOOT_STORE_FILE, bytes, MAX_BYTES)
-    }
-
-    pub(crate) fn replace_service_epoch(&self, bytes: &[u8]) -> Result<Durability> {
-        self.replace_entry(SERVICE_EPOCH_FILE, bytes, SERVICE_EPOCH_MAX_BYTES)
     }
 
     fn replace_entry(&self, target: &str, bytes: &[u8], limit: usize) -> Result<Durability> {

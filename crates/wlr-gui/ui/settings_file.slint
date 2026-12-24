@@ -1,0 +1,23 @@
+// What is wrong with the settings file. One text wherever it is said: above every
+// page while the file does not act, on the page of settings while it only cannot
+// be written, and in the setup wizard, which covers both.
+
+import { Backend } from "backend.slint";
+import { Button, Callout } from "widgets.slint";
+
+export component SettingsFileTrouble inherits Callout {
+    tone: Backend.file-does-not-act ? 2 : 0;
+    title: Backend.file-trouble-title;
+    text: Backend.file-trouble-text;
+    if Backend.file-trouble-folder != "": HorizontalLayout {
+        padding-top: 4px;
+        alignment: start;
+        Button {
+            text: @tr("Open folder");
+            compact: true;
+            has-icon: true;
+            icon: @image-url("icons/folder.svg");
+            clicked => { Backend.open-folder(Backend.file-trouble-folder); }
+        }
+    }
+}

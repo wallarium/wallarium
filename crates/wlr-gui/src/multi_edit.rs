@@ -192,7 +192,7 @@ pub enum Action {
     Start,
     /// `recover`.
     Recover,
-    /// `remove-assignment`.
+    /// No wallpaper from now on.
     Remove,
     /// `forget-output` (disconnected monitors only).
     Forget,
@@ -203,7 +203,7 @@ pub enum Action {
 /// outputs at once refuses it `not-supported`; the window does not split the
 /// set (decision `gui/protocol-2-monitors-page`).
 pub fn command(action: Action, outputs: &[String]) -> Option<wlr_control::protocol::Request> {
-    use wlr_control::protocol::Request;
+    use wlr_control::protocol::{Keys, MonitorsChange, Request, SettingsChange};
     let set = wlr_control::protocol::OutputSet::new(outputs.to_vec()).ok()?;
     Some(match action {
         Action::Pause => Request::Pause { outputs: Some(set) },
@@ -211,7 +211,13 @@ pub fn command(action: Action, outputs: &[String]) -> Option<wlr_control::protoc
         Action::Stop => Request::Stop { outputs: Some(set) },
         Action::Start => Request::Start { outputs: Some(set) },
         Action::Recover => Request::Recover { outputs: Some(set) },
-        Action::Remove => Request::RemoveAssignment { outputs: set },
+        Action::Remove => Request::Change(SettingsChange {
+            monitors: vec![MonitorsChange {
+                outputs: outputs.to_vec(),
+                set: Keys::from([("wallpaper".to_owned(), "none".into())]),
+            }],
+            ..SettingsChange::default()
+        }),
         Action::Forget => Request::ForgetOutput { outputs: set },
     })
 }
@@ -771,6 +777,7 @@ mod tests {
                 })
                 .collect(),
             settings: Default::default(),
+            config: None,
             installation: Default::default(),
             diagnostics: None,
         }
@@ -782,8 +789,7 @@ mod tests {
             code: None,
             rejection: None,
             message: "transport detail".into(),
-            current: None,
-            audio: None,
+            refused: Vec::new(),
         }
     }
 
@@ -953,8 +959,7 @@ mod tests {
                 code: Some(ErrorCode::OutputConnected),
                 rejection: None,
                 message: message.into(),
-                current: None,
-                audio: None,
+                refused: Vec::new(),
             };
             assert!(!dialog.finish_action(ticket, Err(&refusal), Instant::now()));
             assert!(!dialog.is_sending());

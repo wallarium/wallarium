@@ -21,6 +21,8 @@ rustix = { workspace = true, features = ["event", "net", "process"] }
 # answer Unsupported (decisions `platform/cfg-module-boundary`, `groups/native-target-opaque-struct`).
 [target.'cfg(target_os = "linux")'.dependencies]
 serde.workspace = true
+# How the display server ended (decision `manager/desktop-guard`).
+wlr-process.workspace = true
 # `clock_gettime(CLOCK_MONOTONIC)` pairs wp_presentation timestamps with `Instant`
 # (decision `power/divisor-vblank-lock`); already a workspace dependency with `time`.
 rustix.workspace = true

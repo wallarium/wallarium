@@ -18,27 +18,16 @@ pub enum Capability {
     OutputEvents,
     /// `inspect`.
     Inspect,
-    /// `set-assignment`.
-    SetAssignment,
-    /// `set-wallpaper-audio`, including its audio precondition.
+    /// `set-wallpaper-audio` of the core.
     WallpaperAudio,
-    /// `remove-assignment`.
-    RemoveAssignment,
-    /// `set-property` and `revert-preview`.
-    SetProperty,
-    /// `select-preset`.
-    SelectPreset,
-    /// `reset-properties`.
-    ResetProperties,
+    /// `change`.
+    Change,
+    /// `preview-properties` and `revert-preview`.
+    PreviewProperties,
     /// `playback_rate` in assignments.
     PlaybackRate,
-    /// `set-settings` (machine-wide manager settings).
-    Settings,
     /// `fit` and `position` in assignments are rendered.
     Fit,
-    /// `expected_assignment` in `set-assignment`, refused with `conflict`
-    /// when the output's assignment changed.
-    AssignmentPrecondition,
     /// Every accepted change ends in one terminal `transaction` event;
     /// `failed` carries `code`, `committed` carries `applied`.
     TransactionTerminal,
@@ -52,16 +41,11 @@ closed_code_enum!(Capability {
     ListOutputs => "list-outputs",
     OutputEvents => "output-events",
     Inspect => "inspect",
-    SetAssignment => "set-assignment",
     WallpaperAudio => "wallpaper-audio",
-    RemoveAssignment => "remove-assignment",
-    SetProperty => "set-property",
-    SelectPreset => "select-preset",
-    ResetProperties => "reset-properties",
+    Change => "change",
+    PreviewProperties => "preview-properties",
     PlaybackRate => "playback-rate",
-    Settings => "settings",
     Fit => "fit",
-    AssignmentPrecondition => "assignment-precondition",
     TransactionTerminal => "transaction-terminal",
     Pictures => "pictures",
 });

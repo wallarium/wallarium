@@ -21,8 +21,8 @@ use wlr_control::{
     discovery::{self, Endpoint, SOCKET_ENV, Source},
     framing::FrameError,
     protocol::{
-        DesiredConfig, DesktopMode, ErrorBody, ErrorCode, OutputSet, Reply, Request,
-        parse_manager_settings,
+        AbsentCode, AbsentWallpaper, ErrorBody, ErrorCode, OutputSet, RefusedKey, Reply, Request,
+        SettingsChange, Status, WithoutEffect,
     },
 };
 
@@ -34,6 +34,7 @@ use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET};
 const CLIENT_NAME: &str = concat!("wallarium-cli/", env!("CARGO_PKG_VERSION"));
 const INSTALL_GUIDE: &str = "https://github.com/wallarium/wallarium/blob/main/docs/user/install.md";
 const PROTOCOL_MISMATCH: &str = "manager is running a different control protocol version. Restart the service with the matching version";
+const OLDER_SERVICE: &str = "the running wallpaper service does not have this command. Restart the service so that it is of the same version as this program";
 
 /// Sends the CLI request `cli` (`command`, `outputs`, `config`, validated by
 /// `manager_runtime::cli`) as a control command, printing the result as JSON on
@@ -43,35 +44,72 @@ const PROTOCOL_MISMATCH: &str = "manager is running a different control protocol
 pub(super) fn run(state_dir: Option<&Path>, cli: &Value) -> Result<()> {
     let endpoint = discovery::discover(state_dir)?;
     let client = Client::new(endpoint.path(), ClientOptions::new(CLIENT_NAME));
-    let request = match request_from_cli(cli)? {
-        Some(request) => request,
-        // `set-settings` with single settings: the others as status reports
-        // them, with these changed.
-        None => {
-            let manager = match client.request(Request::Status {}) {
-                Ok(Reply::Status(status)) => status.settings,
-                Ok(other) => bail!("status answered {other:?}"),
-                Err(error) => return answer(Err(error), &endpoint),
-            };
-            let mut section = serde_json::to_value(manager)?;
-            merge(&mut section, &cli["change"]);
-            Request::SetSettings {
-                manager: parse_manager_settings(section).context("invalid settings")?,
-            }
-        }
+    let request = request_from_cli(cli)?;
+    let chosen: Vec<String> = match &request {
+        Request::Change(change) => change.wallpaper_chosen_for().map(str::to_owned).collect(),
+        _ => Vec::new(),
     };
-    answer(client.request(request), &endpoint)
+    let reply = client.request(request);
+    let told = match &reply {
+        Ok(Reply::Changed {
+            without_effect,
+            status,
+            ..
+        }) => told(&chosen, without_effect, status),
+        _ => Ok(()),
+    };
+    answer(reply, &endpoint)?;
+    told
 }
 
-/// Writes the keys of `change` into `section`, section by section.
-fn merge(section: &mut Value, change: &Value) {
-    match change {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                merge(&mut section[key], value);
-            }
-        }
-        value => *section = value.clone(),
+/// What a person has to know of an accepted change besides the state after it:
+/// settings that do nothing, and as an error the `chosen` wallpapers that this
+/// machine cannot show.
+fn told(chosen: &[String], without_effect: &[WithoutEffect], status: &Status) -> Result<()> {
+    for line in without_effect {
+        // `Scene`, `Video`, `Web`.
+        eprintln!(
+            "note: {} does nothing for a wallpaper of the kind {:?}",
+            line.key, line.kind
+        );
+    }
+    let outputs = status.outputs.iter();
+    let absent: String = outputs
+        .filter(|output| chosen.contains(&output.name))
+        .filter_map(|output| {
+            let absent = output.absent.as_ref()?;
+            let name = output.wallpaper.as_deref().unwrap_or("?");
+            let stays = match output.desired {
+                Some(_) => "; the previous wallpaper stays",
+                None => "",
+            };
+            Some(format!(
+                "\n  {}: {}{stays}",
+                output.name,
+                missing(name, absent)
+            ))
+        })
+        .collect();
+    ensure!(
+        absent.is_empty(),
+        "the change is accepted, but a chosen wallpaper cannot be shown:{absent}"
+    );
+    Ok(())
+}
+
+/// Why the wallpaper called `name` cannot be shown and what to do.
+fn missing(name: &str, absent: &AbsentWallpaper) -> String {
+    let reason = absent.reason.as_deref().unwrap_or("no reason given");
+    match absent.code {
+        AbsentCode::NotFound => format!(
+            "there is no wallpaper {name} on this machine: check the name, or add its folder to the library"
+        ),
+        AbsentCode::BaseNotFound => format!(
+            "{name} is a preset, and the wallpaper {} it is made for is not on this machine",
+            absent.base.as_deref().unwrap_or("?")
+        ),
+        AbsentCode::Unsupported => format!("Wallarium does not run {name}: {reason}"),
+        AbsentCode::Broken => format!("{name} is damaged: {reason}"),
     }
 }
 
@@ -341,6 +379,7 @@ fn certify(state_present: bool, from_revision: u64, revision: u64) {
 fn request_error_context(error: &ClientError, otherwise: &'static str) -> &'static str {
     match error {
         ClientError::UnsupportedProtocol { .. } => PROTOCOL_MISMATCH,
+        ClientError::MissingCapability { .. } => OLDER_SERVICE,
         _ => otherwise,
     }
 }
@@ -371,21 +410,75 @@ fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
         "error": error.message,
         "after_accept": accepted,
     });
-    // A stale precondition shows what to base the next attempt on.
-    if let Some(assignment) = &error.assignment {
-        report["assignment"] = serde_json::to_value(assignment)?;
-    }
-    if let Some(audio) = &error.audio {
-        report["audio"] = serde_json::to_value(audio)?;
+    if !error.refused.is_empty() {
+        report["refused"] = serde_json::to_value(&error.refused)?;
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
-    bail!("manager request refused ({})", error.code)
+    match error.code {
+        ErrorCode::ChangeRefused => bail!(
+            "nothing was changed ({}). Correct and send again:{}",
+            error.code,
+            error.refused.iter().map(correction).collect::<String>()
+        ),
+        ErrorCode::ConfigInvalid => bail!(
+            "nothing was changed ({}): the settings file has a mistake. \
+             \"wallarium config check\" says where and what to write instead",
+            error.code
+        ),
+        ErrorCode::ConfigReadOnly => bail!(
+            "nothing was changed ({}): the settings file is read-only. \
+             Change it where it is made, or make it writable",
+            error.code
+        ),
+        _ => bail!(
+            "manager request refused ({}): {}",
+            error.code,
+            error.message
+        ),
+    }
 }
 
-/// The control protocol form of a CLI request already validated by `manager_runtime::cli`;
-/// `None` for `set-settings` with single settings, which needs the current
-/// settings first.
-fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
+/// A line about a key of a change that does not fit: what to do about it.
+fn correction(refused: &RefusedKey) -> String {
+    let advice = match refused.code.as_str() {
+        "unknown-key" => "there is no such key",
+        "unknown-wallpaper-key" => {
+            "there is no such key; what the wallpaper itself offers goes into \"properties\""
+        }
+        "belongs-to" => "this key belongs to another part of the change, as in config.toml",
+        "wrong-value" => "the key does not take this value; write it as in config.toml",
+        "wrong-name" => {
+            "this names no wallpaper: write a Workshop number, a folder name or a path from / or ~/"
+        }
+        "workshop-address" => "write the number at the end of the address, not the address",
+        "unknown-monitor" => {
+            "this monitor has never been connected; \"wallarium manager status\" lists the known ones"
+        }
+        "no-monitors" => "name at least one monitor in \"outputs\"",
+        "twice" => "it is there twice; leave one",
+        "same-on-every-monitor" => {
+            "this is the same on every monitor; leave \"outputs\" out or move the key to an entry without it"
+        }
+        "unknown-property" => {
+            "the wallpaper has no such property; \"wallarium inspect --json FOLDER\" lists them"
+        }
+        "wrong-property-value" => {
+            "the property does not take this value; \"wallarium inspect --json FOLDER\" lists what fits"
+        }
+        // A newer service may know more reasons.
+        code => code,
+    };
+    let similar = refused.similar.as_ref();
+    let similar = similar.map(|key| format!("; did you mean {key}?"));
+    format!(
+        "\n  {}: {advice}{}",
+        refused.key,
+        similar.unwrap_or_default()
+    )
+}
+
+/// The control protocol form of a CLI request already validated by `manager_runtime::cli`.
+fn request_from_cli(cli: &Value) -> Result<Request> {
     let outputs = cli["outputs"]
         .as_array()
         .map(|names| {
@@ -400,7 +493,7 @@ fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
             OutputSet::new(names).map_err(|error| anyhow::anyhow!("--output: {error}"))
         })
         .transpose()?;
-    Ok(Some(
+    Ok(
         match cli["command"].as_str().context("manager command missing")? {
             "status" => Request::Status {},
             "start" => Request::Start { outputs },
@@ -408,68 +501,21 @@ fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
             "recover" => Request::Recover { outputs },
             "pause" => Request::Pause { outputs },
             "resume" => Request::Resume { outputs },
-            "apply" => Request::Apply {
-                config: serde_json::from_value::<DesiredConfig>(cli["config"].clone())
-                    .context("apply config does not fit the control protocol")?,
-                outputs,
-            },
-            "desktop-policy" => Request::DesktopPolicy {
-                mode: match cli["config"]["mode"].as_str() {
-                    Some("off") => DesktopMode::Off,
-                    Some("auto") => DesktopMode::Auto,
-                    Some("niri") => bail!("desktop policy mode \"niri\" was renamed to \"auto\""),
-                    _ => bail!("unsupported desktop policy mode"),
-                },
-            },
-            "set-assignment" => {
-                let mut body = cli["config"].clone();
-                let fields = body
-                    .as_object_mut()
-                    .context("set-assignment config must be a JSON object")?;
+            "change" => {
+                let change: SettingsChange = serde_json::from_value(cli["config"].clone())
+                    .context("this is not a change of settings. \"wallarium manager --help\" shows the form")?;
                 ensure!(
-                    !fields.contains_key("type"),
-                    "set-assignment config takes only assignments, expected_assignment and wallpapers"
+                    !change.is_empty(),
+                    "the change names no settings, so there is nothing to do"
                 );
-                fields.insert("type".into(), json!("set-assignment"));
-                let request = serde_json::from_value::<Request>(body)
-                    .context("set-assignment config does not fit the control protocol")?;
-                ensure!(
-                    matches!(request, Request::SetAssignment { .. }),
-                    "set-assignment config is not a set-assignment"
-                );
-                request
-            }
-            "set-wallpaper-audio" => {
-                let mut body = cli["config"].clone();
-                let fields = body
-                    .as_object_mut()
-                    .context("set-wallpaper-audio config must be a JSON object")?;
-                ensure!(
-                    !fields.contains_key("type"),
-                    "set-wallpaper-audio config takes only wallpaper, audio and expected_audio"
-                );
-                fields.insert("type".into(), json!("set-wallpaper-audio"));
-                let request = serde_json::from_value::<Request>(body)
-                    .context("set-wallpaper-audio config does not fit the control protocol")?;
-                ensure!(
-                    matches!(request, Request::SetWallpaperAudio { .. }),
-                    "set-wallpaper-audio config is not a set-wallpaper-audio"
-                );
-                request
+                Request::Change(change)
             }
             "forget-output" => Request::ForgetOutput {
                 outputs: outputs.context("forget-output requires --output")?,
             },
-            "set-settings" if cli.get("config").is_none() => return Ok(None),
-            "set-settings" => Request::SetSettings {
-                // The section is complete: a misspelt key would silently
-                // reset that setting to its default.
-                manager: parse_manager_settings(cli["config"].clone())
-                    .context("invalid set-settings config")?,
-            },
             other => bail!("{other} is not a CLI command of the control protocol"),
         },
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -526,7 +572,11 @@ mod tests {
                 assert!(line.contains("\"hello\""), "{line}");
                 writer
                     .write_all(
-                        b"{\"hello\":{\"protocol\":3,\"server\":\"test/1\",\"capabilities\":[]}}\n",
+                        format!(
+                            "{{\"hello\":{{\"protocol\":{},\"server\":\"test/1\",\"capabilities\":[]}}}}\n",
+                            wlr_control::protocol::PROTOCOL_VERSION
+                        )
+                        .as_bytes(),
                     )
                     .unwrap();
                 line.clear();
@@ -601,12 +651,7 @@ mod tests {
             &ServerFrame::Hello(ServerHello {
                 contract: wlr_control::protocol::Contract::PROTOCOL,
                 server: "test/1".into(),
-                capabilities: vec![
-                    Capability::SetAssignment,
-                    Capability::AssignmentPrecondition,
-                    Capability::Settings,
-                    Capability::WallpaperAudio,
-                ],
+                capabilities: vec![Capability::Change],
             }),
         )
         .unwrap();
@@ -832,12 +877,9 @@ mod tests {
     }
 
     /// The CLI forms reach the manager as protocol commands: several
-    /// outputs as one set, `set-assignment` with its map, precondition and
-    /// wallpaper records, `set-wallpaper-audio`, `forget-output`,
-    /// `set-settings` with the complete section.
+    /// outputs as one set, `change`, `forget-output`.
     #[test]
     fn cli_forms_reach_the_manager_as_protocol_commands() {
-        let assignment = json!({"output":"A","project":"/p/a","fps":24});
         let cases = [
             (
                 json!({"command":"stop","outputs":["A","B"]}),
@@ -848,33 +890,16 @@ mod tests {
                 json!({"type":"start"}),
             ),
             (
+                json!({"command":"change","outputs":null,"config":{
+                    "monitors":[{"outputs":["A"],"set":{"wallpaper":"aurora","fps":null}}],
+                    "power":{"idle_after":"15 min"}}}),
+                json!({"type":"change",
+                    "monitors":[{"outputs":["A"],"set":{"wallpaper":"aurora","fps":null}}],
+                    "power":{"idle_after":"15 min"}}),
+            ),
+            (
                 json!({"command":"forget-output","outputs":["DP-9"]}),
                 json!({"type":"forget-output","outputs":["DP-9"]}),
-            ),
-            (
-                json!({"command":"set-assignment","outputs":null,"config":{
-                    "assignments":{"A":assignment},
-                    "expected_assignment":{"A":null}}}),
-                json!({"type":"set-assignment","assignments":{"A":assignment},
-                    "expected_assignment":{"A":null}}),
-            ),
-            (
-                json!({"command":"set-assignment","outputs":null,"config":{
-                    "assignments":{"A":assignment},
-                    "wallpapers":{"/p/a":{"audio":{"volume":30}}}}}),
-                json!({"type":"set-assignment","assignments":{"A":assignment},
-                    "wallpapers":{"/p/a":{"audio":{"volume":30}}}}),
-            ),
-            (
-                json!({"command":"set-wallpaper-audio","outputs":null,"config":{
-                    "wallpaper":"/p/a","audio":{"volume":40},"expected_audio":{"volume":26}}}),
-                json!({"type":"set-wallpaper-audio","wallpaper":"/p/a","audio":{"volume":40},
-                    "expected_audio":{"volume":26}}),
-            ),
-            (
-                json!({"command":"set-settings","outputs":null,
-                    "config":{"shared_processes":false}}),
-                json!({"type":"set-settings","manager":{"shared_processes":false}}),
             ),
         ];
         for (index, (cli, expected)) in cases.into_iter().enumerate() {
@@ -888,113 +913,84 @@ mod tests {
         }
     }
 
-    /// `set-settings` with single settings changes only those: the others are
-    /// sent back as status reports them.
+    /// A mistyped name is accepted, as in the file, and must not look like success.
     #[test]
-    fn set_settings_with_single_settings_keeps_the_others() {
-        fn status(id: u64) -> Value {
-            json!({"id":id,"result":{"type":"status","revision":3,
-                "durability_unknown":false,"previous_owner_unconfirmed":false,
-                "last_error":null,"desktop_policy":{"mode":"auto"},"outputs":[],"wallpapers":[],
-                "installation":wlr_control::protocol::InstallationStatus::default(),
-                "settings":{"power":{"battery":{"mode":"pause"}},"shared_processes":true,
-                    "recent":{"for_s":3600}}}})
-        }
-        let directory = directory("shared-processes");
-        let manager = fake_manager(&directory, vec![status, refused]);
-        let result = run(
-            Some(&directory),
-            &json!({"command":"set-settings","outputs":null,
-                "change":{"shared_processes":false,"recent":{"keep":12}}}),
+    fn a_chosen_wallpaper_that_is_not_here_is_an_error() {
+        let status = |absent: Value| -> Status {
+            let mut output = json!({"name":"DP-1","stage":"active","enabled":true,
+                "paused":{"manual":false,"automatic":false},"confirmed":null,"desired":null,
+                "last_failure":null,"recovery":null,"generation":null,"connected":true,
+                "wallpaper":"auorra"});
+            if !absent.is_null() {
+                output["absent"] = absent;
+            }
+            serde_json::from_value(json!({"revision":3,"durability_unknown":false,
+                "previous_owner_unconfirmed":false,"last_error":null,
+                "desktop_policy":{"mode":"auto"},"outputs":[output],"wallpapers":[],"settings":{},
+                "installation":wlr_control::protocol::InstallationStatus::default()}))
+            .unwrap()
+        };
+        let chosen = ["DP-1".to_owned()];
+        let lost = status(json!({"code":"not-found"}));
+        let error = super::told(&chosen, &[], &lost).unwrap_err().to_string();
+        assert!(
+            error.contains("DP-1: there is no wallpaper auorra"),
+            "{error}"
         );
-        let requests = manager.join().unwrap();
-        let _ = std::fs::remove_dir_all(&directory);
-        assert!(result.is_err());
-        assert_eq!(requests[0], json!({"type":"status"}));
-        assert_eq!(
-            requests[1],
-            json!({"type":"set-settings","manager":{
-                "power":{"battery":{"mode":"pause"}},"shared_processes":false,
-                "recent":{"keep":12,"for_s":3600}}})
-        );
+        assert!(!error.contains("stays"), "nothing was there: {error}");
+        let base = status(json!({"code":"base-not-found","base":"12"}));
+        let error = super::told(&chosen, &[], &base).unwrap_err().to_string();
+        assert!(error.contains("the wallpaper 12"), "{error}");
+        // Another setting of the same monitor is no choice of a wallpaper.
+        assert!(super::told(&[], &[], &lost).is_ok());
+        assert!(super::told(&chosen, &[], &status(Value::Null)).is_ok());
     }
 
+    /// A refused change names every key and what to do about it.
     #[test]
-    fn set_settings_config_passes_automute_to_the_manager() {
-        let request = request_from_cli(&json!({
-            "command":"set-settings",
-            "outputs":null,
-            "config":{"audio":{"automute":false}},
-        }))
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            json!({"type":"set-settings","manager":{"audio":{"automute":false}}}),
+    fn a_refused_change_says_how_to_correct_every_key() {
+        let refusal = |code: ErrorCode, refused: Value| {
+            let mut body = json!({"code":code,"message":"no"});
+            if refused != json!([]) {
+                body["refused"] = refused;
+            }
+            let body: ErrorBody = serde_json::from_value(body).unwrap();
+            refused_text(&body)
+        };
+        let text = refusal(
+            ErrorCode::ChangeRefused,
+            json!([
+                {"key":"monitor.DP-1.fsp","code":"unknown-key","similar":"fps"},
+                {"key":"monitor.DP-9","code":"unknown-monitor"},
+                {"key":"power.idle_after","code":"from-the-future"},
+            ]),
         );
+        assert_eq!(
+            text,
+            "nothing was changed (change-refused). Correct and send again:\n  \
+             monitor.DP-1.fsp: there is no such key; did you mean fps?\n  \
+             monitor.DP-9: this monitor has never been connected; \
+             \"wallarium manager status\" lists the known ones\n  \
+             power.idle_after: from-the-future"
+        );
+        let text = refusal(ErrorCode::ConfigInvalid, json!([]));
+        assert!(text.contains("wallarium config check"), "{text}");
+        let text = refusal(ErrorCode::ConfigReadOnly, json!([]));
+        assert!(text.contains("read-only"), "{text}");
     }
 
-    #[test]
-    fn malformed_settings_config_never_builds_a_request() {
-        for (config, diagnostic) in [
-            (json!({"audio":{"automuet":false}}), "unknown field"),
-            (json!({"audio":null}), "manager.audio must be an object"),
-            (json!({"audio":{"automute":null}}), "manager.audio.automute"),
-            (json!({"shared_processes":null}), "manager.shared_processes"),
-            (json!({"recent":null}), "manager.recent must be an object"),
-            (json!({"recent":{"keep":-1}}), "manager.recent.keep"),
-            (json!({"recent":{"kept":1}}), "unknown field"),
-            (
-                json!({"power":{"idle":{"mode":"reduce","fps":null}}}),
-                "manager.power.idle.fps",
-            ),
-            (
-                json!({"power":{"idle":{"mode":"pause","after_s":null}}}),
-                "manager.power.idle.after_s",
-            ),
-            (
-                json!({"power":{"locked":{"mode":"reduce","fps":null}}}),
-                "manager.power.locked.fps",
-            ),
-            (
-                json!({"power":{"battery":{"mode":"reduce","fps":null}}}),
-                "manager.power.battery.fps",
-            ),
-            (json!({"power":{"idlee":{}}}), "unknown field"),
-            (
-                json!({"power":{"idle":{"mode":"pause","after_secs":60}}}),
-                "unknown field",
-            ),
-            (json!({"power":null}), "manager.power must be an object"),
-            (
-                json!({"power":{"idle":null}}),
-                "manager.power.idle must be an object",
-            ),
-            (Value::Null, "manager settings must be an object"),
-        ] {
-            let cli = json!({"command":"set-settings","outputs":null,"config":config});
-            let error =
-                request_from_cli(&cli).expect_err("malformed settings must fail before sending");
-            assert!(
-                format!("{error:#}").contains(diagnostic),
-                "{cli}: {error:#}"
-            );
-        }
+    fn refused_text(error: &ErrorBody) -> String {
+        super::refused(error, false).unwrap_err().to_string()
     }
 
     /// Before sending, the client rejects forms that the control protocol
-    /// disallows, including a repeated output, `set-assignment` with an output
-    /// keyed by another name or an unknown field, and a misspelt settings key.
+    /// disallows: a repeated output, an unknown part of a change, an empty one.
     #[test]
     fn malformed_forms_are_refused_before_sending() {
-        let assignment = |output: &str| json!({"output":output,"project":"/p/a"});
         for cli in [
             json!({"command":"stop","outputs":["A","A"]}),
-            json!({"command":"set-assignment","outputs":null,
-                "config":{"assignments":{"B":assignment("A")}}}),
-            json!({"command":"set-assignment","outputs":null,
-                "config":{"assignments":{"A":assignment("A")},"group":"desk"}}),
-            json!({"command":"set-settings","outputs":null,"config":{"shared_process":false}}),
+            json!({"command":"change","outputs":null,"config":{"monitor":[]}}),
+            json!({"command":"change","outputs":null,"config":{}}),
         ] {
             assert!(request_from_cli(&cli).is_err(), "{cli}");
         }

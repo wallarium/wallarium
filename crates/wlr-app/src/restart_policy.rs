@@ -33,17 +33,18 @@ pub(crate) fn retry_delay(failures: u8) -> Duration {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LaunchBudget {
     starts: u8,
-    last: Option<Instant>,
+    pub(crate) last: Option<Instant>,
 }
 
 impl LaunchBudget {
-    /// Counts a start at `now`; `false` when the limit is reached. An output
-    /// that `shows` and needed no process for [`STABLE_RUN`] has settled.
-    pub(crate) fn admit(&mut self, now: Instant, shows: bool) -> bool {
+    /// Counts a start at `now`; `false` when the limit is reached. A wallpaper
+    /// that `showed` and needed no process for [`STABLE_RUN`] had settled,
+    /// whatever has emptied its output since.
+    pub(crate) fn admit(&mut self, now: Instant, showed: bool) -> bool {
         let settled = self
             .last
             .is_some_and(|last| now.saturating_duration_since(last) >= STABLE_RUN);
-        if shows && settled {
+        if showed && settled {
             self.starts = 0;
         }
         if self.starts >= MAX_OWED_LAUNCHES {
@@ -52,11 +53,6 @@ impl LaunchBudget {
         self.starts += 1;
         self.last = Some(now);
         true
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn exhausted(&self) -> bool {
-        self.starts >= MAX_OWED_LAUNCHES
     }
 }
 
@@ -89,6 +85,15 @@ impl RestartBudget {
             .then(|| retry_delay(self.failures))
     }
 
+    /// The failures of the last hour alone allow another try at `now`.
+    pub(crate) fn window_allows(&self, now: Instant) -> bool {
+        let recent = self
+            .recent
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) <= FAILURE_WINDOW);
+        recent.count() < MAX_WINDOW_FAILURES
+    }
+
     /// Observation of the restarted owner: a run of [`STABLE_RUN`] resets
     /// the failures in a row (not the window); an interruption starts over.
     pub(crate) fn observe_running(&mut self, running: bool, now: Instant) {
@@ -108,7 +113,7 @@ mod tests {
     use super::*;
 
     /// A minute of picture without a new process settles an output. A
-    /// shorter one does not, nor does a minute without a picture.
+    /// shorter one does not, nor does a wallpaper that never showed.
     #[test]
     fn a_minute_of_picture_starts_the_launch_count_anew() {
         let start = Instant::now();

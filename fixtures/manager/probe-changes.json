@@ -1,0 +1,48 @@
+[
+ {
+  "monitors": [
+   {
+    "outputs": [
+     "Virtual-0",
+     "Virtual-1"
+    ],
+    "set": {
+     "wallpaper": "/wallpapers/clock",
+     "fps": 24
+    }
+   }
+  ]
+ },
+ {
+  "monitors": [
+   {
+    "outputs": [
+     "Virtual-0",
+     "Virtual-1"
+    ],
+    "set": {
+     "wallpaper": "/wallpapers/clock",
+     "fps": 30
+    }
+   }
+  ]
+ },
+ {
+  "monitors": [
+   {
+    "outputs": [
+     "Virtual-0",
+     "Virtual-1",
+     "Virtual-2"
+    ],
+    "set": {
+     "wallpaper": "/wallpapers/clock",
+     "fps": 30
+    }
+   }
+  ],
+  "performance": {
+   "share_identical": false
+  }
+ }
+]

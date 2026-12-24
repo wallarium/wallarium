@@ -420,3 +420,81 @@ fn an_edit_changes_its_key_and_nothing_else() {
         }
     }
 }
+
+/// The comments a person writes beside their folders are theirs.
+#[test]
+fn a_list_keeps_the_comments_of_what_stays() {
+    let folders = |paths: &[&str]| {
+        let paths = paths.iter().map(|path| UserPath::new(*path).unwrap());
+        let paths = UserPaths::new(paths.collect()).unwrap();
+        Change::Library(LibrarySetting::Folders(Some(paths)))
+    };
+    let after = |text: &str, paths: &[&str]| edit(text, &[folders(paths)]).unwrap();
+
+    let long = "[library]\nfolders = [\n  \"~/a\",   # мои\n  \"~/b\",\n  \"/c\",  # диск\n]\n";
+    assert_eq!(
+        after(long, &["~/a", "~/b", "/c", "/d"]),
+        long.replace("\"/c\",", "\"/c\", \"/d\",")
+    );
+    assert_eq!(
+        after(long, &["~/a", "/c"]),
+        long.replace("  \"~/b\",\n", "")
+    );
+    let without_c = after(long, &["~/a", "~/b"]);
+    assert!(
+        without_c.contains("# мои") && without_c.contains("# диск"),
+        "{without_c}"
+    );
+
+    let short = "[library]\nfolders = [\"~/a\", \"~/b\", \"/c\"]  # все\n";
+    for (paths, list) in [
+        (&["~/a", "/c"][..], "[\"~/a\", \"/c\"]"),
+        (&["~/a"], "[\"~/a\"]"),
+        (&["/c"], "[\"/c\"]"),
+        (&["~/a", "/d"], "[\"~/a\", \"/d\"]"),
+        (
+            &["~/a", "~/b", "/c", "/d"],
+            "[\"~/a\", \"~/b\", \"/c\", \"/d\"]",
+        ),
+        (&["/new"], "[\"/new\"]"),
+        (&["/c", "~/a"], "[\"/c\", \"~/a\"]"),
+    ] {
+        let text = format!("[library]\nfolders = {list}  # все\n");
+        assert_eq!(after(short, paths), text);
+    }
+
+    // Any list to any other, with commas and comments in awkward places.
+    let mut dice = Dice(11);
+    let names = ["~/a", "~/b", "/c", "/d # x, y"];
+    for _ in 0..2_000 {
+        let pick = |dice: &mut Dice| -> Vec<&str> {
+            let mut names = names.to_vec();
+            names.retain(|_| dice.below(2) == 0);
+            names
+        };
+        let (old, new) = (pick(&mut dice), pick(&mut dice));
+        let mut list = String::new();
+        for (index, name) in old.iter().enumerate() {
+            list += dice.pick(&["", " ", "\n  ", " # a, b\n "]);
+            list += &format!("\"{name}\"");
+            list += dice.pick(&["", " ", " # c, \"d\"\n"]);
+            if index + 1 < old.len() || dice.below(2) == 0 {
+                list.push(',');
+            }
+        }
+        list += dice.pick(&["", "\n", " # e\n"]);
+        let text = format!("[library]\nfolders = [{list}]\n");
+        let now = after(&text, &new);
+        let paths = super::accepted(&now).library.folders.unwrap();
+        let paths: Vec<_> = paths.as_slice().iter().map(UserPath::as_str).collect();
+        assert_eq!(paths, new, "{text}{now}");
+        let kept: Vec<_> = old.iter().filter(|name| new.contains(name)).collect();
+        if !kept.is_empty() && new.iter().zip(&kept).all(|(new, kept)| new == *kept) {
+            assert_eq!(
+                now.matches("# c").count(),
+                text.matches("# c").count(),
+                "{text}{now}"
+            );
+        }
+    }
+}

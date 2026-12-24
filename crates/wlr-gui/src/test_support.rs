@@ -45,31 +45,45 @@ pub fn empty_status() -> wlr_control::protocol::Status {
         },
         outputs: Vec::new(),
         settings: wlr_control::protocol::ManagerSettings::default(),
+        config: None,
         installation: Default::default(),
         diagnostics: None,
     }
 }
 
-/// The only assignment of a `set-assignment` (or `apply`) the window built;
-/// panics on anything else.
-pub fn single<E: std::fmt::Debug>(
-    request: Result<wlr_control::protocol::Request, E>,
-) -> Box<wlr_control::protocol::Assignment> {
-    let request = request.expect("a request");
-    match crate::assign::assignments_of(&request).as_slice() {
-        [only] => Box::new((*only).clone()),
-        other => panic!("one assignment expected, got {other:?} in {request:?}"),
+/// A shared display process whose automatic restart is in `state`.
+pub fn restarting(
+    state: wlr_control::protocol::RestartState,
+) -> wlr_control::protocol::ProcessStatus {
+    use wlr_control::protocol::{ProcessId, ProcessKind, ProcessRestart, ProcessStatus};
+    ProcessStatus {
+        kind: ProcessKind::Shared,
+        id: ProcessId("p1".into()),
+        peers: Vec::new(),
+        reason: None,
+        restart: Some(ProcessRestart {
+            state,
+            project: "/w".into(),
+            failures: 1,
+            limit: 5,
+            window_failures: 1,
+            window_limit: 10,
+            retry_delay_ms: None,
+            reason: None,
+        }),
     }
 }
 
-/// The assignment of `output` in a `set-assignment` the window built.
-pub fn of(
-    request: &wlr_control::protocol::Request,
-    output: &str,
-) -> wlr_control::protocol::Assignment {
-    crate::assign::assignments_of(request)
-        .into_iter()
-        .find(|a| a.output == output)
+/// What `edit` asks for, as JSON; a wallpaper is called by its folder.
+pub fn asked(edit: &crate::change::Edit) -> serde_json::Value {
+    let name = |dir: &Path| Some(dir.file_name()?.to_str()?.to_owned());
+    serde_json::to_value(edit.change(name).expect("names")).expect("JSON")
+}
+
+/// What `edit` wants on `output`.
+pub fn of(edit: &crate::change::Edit, output: &str) -> wlr_control::protocol::Assignment {
+    edit.assignments()
+        .find(|wanted| wanted.output == output)
         .cloned()
-        .unwrap_or_else(|| panic!("no assignment of {output} in {request:?}"))
+        .unwrap_or_else(|| panic!("nothing for {output} in {edit:?}"))
 }

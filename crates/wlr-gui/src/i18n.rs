@@ -7,7 +7,7 @@
 //! ([`tr!`](crate::tr)): toasts, service messages, the tray. Nothing is read at
 //! run time, so an installation carries no translation files.
 //!
-//! The language is the user's choice saved in `gui.json` ([`LanguageChoice`]),
+//! The language is the user's choice saved in `config.toml` ([`LanguageChoice`]),
 //! by default the system's ([`system_language`]). The current one is
 //! process-wide ([`set_language`]); the picker changes it live, the tray reads
 //! it at start.
@@ -17,21 +17,17 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
 };
 
-use serde::{Deserialize, Serialize};
 pub use wlr_host_env::locale::{Language, system_language};
 
-/// What the user chose in the settings (`gui.json` key `language`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// What the user chose in the settings (`config.toml` key `language`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum LanguageChoice {
     /// English regardless of the locale.
-    #[serde(rename = "en")]
     English,
     /// Russian regardless of the locale.
-    #[serde(rename = "ru")]
     Russian,
     /// Follow the system locale.
     #[default]
-    #[serde(rename = "system")]
     System,
 }
 
@@ -207,16 +203,11 @@ mod tests {
 
     #[test]
     fn language_choices_round_trip() {
-        for (choice, json) in [
-            (LanguageChoice::System, "\"system\""),
-            (LanguageChoice::English, "\"en\""),
-            (LanguageChoice::Russian, "\"ru\""),
+        for choice in [
+            LanguageChoice::System,
+            LanguageChoice::English,
+            LanguageChoice::Russian,
         ] {
-            assert_eq!(serde_json::to_string(&choice).expect("serialize"), json);
-            assert_eq!(
-                serde_json::from_str::<LanguageChoice>(json).expect("parse"),
-                choice
-            );
             assert_eq!(LanguageChoice::from_index(choice.index()), Some(choice));
         }
         assert_eq!(LanguageChoice::from_index(3), None);

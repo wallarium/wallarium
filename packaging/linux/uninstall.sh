@@ -1,5 +1,5 @@
 #!/bin/sh
-# Remove what install.sh installed. Settings and saved state stay unless --purge is given.
+# Remove what install.sh installed. Settings and what the service remembers stay unless --purge is given.
 set -eu
 
 CEF_VERSION=158.0.7
@@ -15,10 +15,10 @@ usage() {
 Usage: ./uninstall.sh [options]
 
 Stops the Wallarium service and the tray and removes the installed releases, the launcher,
-the user unit, menu entries, icons and the browser runtime. Settings, saved
-wallpaper choices and caches stay unless --purge is given.
+the user unit, menu entries, icons and the browser runtime. Your settings,
+the chosen wallpapers among them, and caches stay unless --purge is given.
 
-  --purge             also remove settings, saved state and caches
+  --purge             also remove your settings (config.toml), what Wallarium remembers and caches
   --systemctl PATH    systemctl binary to use (default: from PATH)
   -h, --help          show this help
 EOF
@@ -46,6 +46,8 @@ config_home=${XDG_CONFIG_HOME:-}
 case $config_home in /*) ;; *) config_home=$HOME/.config ;; esac
 cache_home=${XDG_CACHE_HOME:-}
 case $cache_home in /*) ;; *) cache_home=$HOME/.cache ;; esac
+state_home=${XDG_STATE_HOME:-}
+case $state_home in /*) ;; *) state_home=$HOME/.local/state ;; esac
 opt=$HOME/.local/opt/wallarium
 bin_dir=$HOME/.local/bin
 launcher=$bin_dir/wallarium-session
@@ -158,15 +160,15 @@ rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
 # The folder with the lock goes last: from there on another installation may start.
 if [ "$purge" = 1 ]; then
 	remove "$config_home/wallarium"
-	remove "$HOME/.config/wallarium"
-	remove "$HOME/.local/state/wallarium"
+	remove "$state_home/wallarium"
+	remove "$HOME/.local/state/wallarium" # the service's, wherever XDG_STATE_HOME points
 	remove "$HOME/.local/state/wallarium-store"
 	remove "$cache_home/wallarium"
 	remove "$data_home/wallarium"
 else
 	rm -f "$data_home/wallarium/.install-lock"
 	rmdir "$data_home/wallarium" 2>/dev/null || true
-	say "kept settings and saved state (~/.config/wallarium, ~/.local/state/wallarium); --purge removes them"
+	say "kept your settings ($config_home/wallarium/config.toml) and what Wallarium remembers (~/.local/state/wallarium); --purge removes them"
 fi
 say "a running picker is not stopped; close its window"
 say "Wallarium removed."

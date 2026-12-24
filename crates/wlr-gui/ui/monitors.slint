@@ -6,12 +6,13 @@ import { Theme, Labels } from "theme.slint";
 import { Backend, MonitorData } from "backend.slint";
 import { ErrorText } from "errors.slint";
 import { RejectedCallout } from "rejected.slint";
-import { Button, Callout, DetailsLink, Divider, Dot, EmptyState, Icon, Notice, PolicyRow, ReservedWrapText, Row, Section, Segmented, Spinner, StatusNote, Toggle } from "widgets.slint";
+import { Button, Callout, DetailsLink, Divider, Dot, EmptyState, Icon, Note, Notice, PolicyRow, ReservedWrapText, Row, Section, Segmented, Spinner, StatusNote, Toggle } from "widgets.slint";
 import { MonitorMap } from "details.slint";
 import { FadingDesktopMapBadge, DesktopNotices, DesktopText } from "desktop_warning.slint";
 import { PageNote } from "page_note.slint";
 import { FitCard } from "fit.slint";
 import { FocusTarget } from "focus.slint";
+import { Refused, RefusedNote } from "refused.slint";
 import { PlaybackRateCard, RateBackend } from "playback.slint";
 import { Check, MixedLine } from "checked.slint";
 import { KnobsBackend, MonitorDots, MultiKnobSlider } from "multi_knob_slider.slint";
@@ -19,6 +20,7 @@ import { KnobsBackend, MonitorDots, MultiKnobSlider } from "multi_knob_slider.sl
 component StatusChip inherits Rectangle {
     in property <MonitorData> m;
     property <string> rebuilding: @tr("Restarting…");
+    property <bool> restarting: m.reconfiguring || m.restarts-itself;
     property <length> indicator-size: 12px;
     property <length> side-padding: 10px;
     property <length> icon-gap: 7px;
@@ -40,15 +42,15 @@ component StatusChip inherits Rectangle {
             font-weight: 600;
         }
         for reason in 6: Text {
-            text: Labels.monitor-state(6, false, true, true, true, reason + 2);
+            text: Labels.monitor-state(6, false, true, true, true, reason + 2, false);
             font-size: Theme.font-s;
             font-weight: 600;
         }
         for label in [
-            Labels.monitor-state(0, false, false, false, false, 0),
-            Labels.monitor-state(0, false, false, true, false, 0),
-            Labels.monitor-state(6, true, false, true, true, 0),
-            Labels.monitor-state(6, false, true, true, true, 0),
+            Labels.monitor-state(0, false, false, false, false, 0, false),
+            Labels.monitor-state(0, false, false, true, false, 0, false),
+            Labels.monitor-state(6, true, false, true, true, 0, false),
+            Labels.monitor-state(6, false, true, true, true, 0, false),
             root.rebuilding,
         ]: Text {
             text: label;
@@ -64,21 +66,21 @@ component StatusChip inherits Rectangle {
             width: root.indicator-size;
             Dot {
                 tint: Theme.tone-color(m.tone);
-                pulse: !m.reconfiguring && m.tone == 1;
-                opacity: m.reconfiguring ? 0 : 1;
+                pulse: !root.restarting && m.tone == 1;
+                opacity: root.restarting ? 0 : 1;
                 animate opacity { duration: Theme.fast; }
             }
             Spinner {
                 tint: Theme.info;
                 width: root.indicator-size;
                 height: root.indicator-size;
-                opacity: m.reconfiguring ? 1 : 0;
-                visible: m.reconfiguring || self.opacity > 0;
+                opacity: root.restarting ? 1 : 0;
+                visible: root.restarting || self.opacity > 0;
                 animate opacity { duration: Theme.fast; }
             }
         }
         Text {
-            text: m.reconfiguring ? root.rebuilding : Labels.monitor-state(m.stage, m.paused-manual, m.paused-auto, m.connected, m.has-wallpaper, m.power-reason);
+            text: root.restarting ? root.rebuilding : Labels.monitor-state(m.stage, m.paused-manual, m.paused-auto, m.connected, m.has-wallpaper, m.power-reason, m.failed);
             color: Theme.text;
             font-size: Theme.font-s;
             font-weight: 600;
@@ -260,16 +262,25 @@ component BulkRecovery inherits Rectangle {
     visible: root.shown || self.opacity > 0;
     clip: true;
     animate width, opacity { duration: Theme.normal; easing: ease-out; }
+    // Keeps its label while it goes away.
+    property <bool> to-start: Backend.can-start-failed && !Backend.can-recover-all;
+    property <bool> last-to-start;
+    property <bool> starting: root.shown ? root.to-start : root.last-to-start;
+    init => { root.last-to-start = root.to-start; }
+    changed to-start => { if root.shown { root.last-to-start = root.to-start; } }
     recover := Button {
         x: parent.width - self.width - 10px;
         width: self.preferred-width;
         height: parent.height;
         has-icon: true;
-        icon: @image-url("icons/refresh.svg");
-        text: @tr("Recover");
+        icon: root.starting ? @image-url("icons/play.svg") : @image-url("icons/refresh.svg");
+        text: root.starting ? @tr("Start") : @tr("Recover");
         variant: 0;
         enabled: root.online && root.shown;
-        clicked => { Backend.recover-all(); }
+        clicked => {
+            if root.starting { Backend.start-failed(); }
+            else { Backend.recover-all(); }
+        }
     }
 }
 
@@ -324,14 +335,17 @@ component MonitorError inherits Notice {
     init => { if root.shown { root.last-monitor = root.monitor; } }
     changed monitor => { if root.shown { root.last-monitor = root.monitor; } }
     changed identity => { if root.shown { root.details = false; } }
-    shown: monitor.error-key != 0;
-    property <bool> can-recover: displayed.stage == 8 || displayed.stage == 9;
+    shown: monitor.error-key != 0 || monitor.restarts-itself || monitor.failed;
+    // Only when it is up to the user: a wallpaper that starts again by itself is not.
+    property <bool> can-start: displayed.failed && displayed.stage == 0;
+    property <bool> can-recover: displayed.failed && !root.can-start;
     Callout {
-        tone: root.can-recover ? 3 : 2;
-        title: root.displayed.stage == 9 ? @tr("Recovery needed") : root.displayed.stage == 8 ? @tr("Display failure") : @tr("Message from the wallpaper service");
+        tone: root.displayed.restarts-itself ? 0 : root.displayed.failed ? 3 : 2;
+        title: root.displayed.restarts-itself ? @tr("The wallpaper is restarting…") : root.displayed.stage == 9 ? @tr("Recovery needed") : root.displayed.failed ? @tr("Display failure") : @tr("Message from the wallpaper service");
         text: ErrorText.what(root.displayed.error-key);
         Text {
-            text: ErrorText.todo(root.displayed.error-key);
+            text: root.displayed.restarts-itself ? @tr("It starts again by itself; there is nothing to press. If it keeps failing, the “Recover” button appears here.")
+                : ErrorText.todo(root.displayed.error-key, root.can-start ? @tr("Start") : @tr("Recover"));
             color: Theme.muted;
             font-size: Theme.font-s;
             wrap: word-wrap;
@@ -348,16 +362,19 @@ component MonitorError inherits Notice {
                 min-width: 0px;
             }
         }
-        if root.can-recover || root.displayed.error != "": HorizontalLayout {
+        if root.displayed.failed || root.displayed.error != "": HorizontalLayout {
             spacing: 10px;
             alignment: start;
-            if root.can-recover: Button {
-                text: @tr("Recover");
+            if root.displayed.failed: Button {
+                text: root.can-start ? @tr("Start") : @tr("Recover");
                 compact: true;
                 has-icon: true;
-                icon: @image-url("icons/refresh.svg");
+                icon: root.can-start ? @image-url("icons/play.svg") : @image-url("icons/refresh.svg");
                 enabled: root.online && root.shown;
-                clicked => { Backend.recover-checked(); }
+                clicked => {
+                    if root.can-start { Backend.start-checked(); }
+                    else { Backend.recover-checked(); }
+                }
             }
             if root.displayed.error != "": DetailsLink {
                 expanded: root.details;
@@ -378,7 +395,7 @@ component MonitorNoticeDock inherits ScrollView {
     out property <length> card-width: max(0px, root.content-width - 14px);
     height: min(root.height-limit, notices.preferred-height);
     visible: self.height > 0px;
-    enabled: monitor.error-key != 0 || monitor.rejected.key != 0
+    enabled: monitor.error-key != 0 || monitor.restarts-itself || monitor.failed || monitor.rejected.key != 0
         || monitor.reconfiguring || monitor.desktop.notices.length > 0;
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
@@ -493,7 +510,8 @@ export component MonitorsPage inherits Rectangle {
     // Narrow windows put the primary actions under the title.
     // Set by the window from its own width (a page's width comes from its layout).
     in property <bool> compact: false;
-    property <bool> can-recover: Backend.headline == 1 || Backend.headline == 2;
+    // With everything stopped "Start all" is there already.
+    property <bool> can-recover: Backend.can-recover-all || (Backend.can-start-failed && Backend.can-stop-all);
     property <bool> show-fact: Backend.applied-hz > 0 && !Backend.settings-dirty;
     property <bool> active: Backend.page == 1;
     changed active => {
@@ -518,6 +536,7 @@ export component MonitorsPage inherits Rectangle {
             : Backend.headline == 4 ? @tr("Wallpapers are starting…")
             : Backend.headline == 5 ? @tr("Wallpapers are stopping…")
             : Backend.headline == 6 ? @tr("Wallpapers stopped")
+            : Backend.headline == 7 ? @tr("Wallpapers are restarting…")
             : "";
         if head == "" { return waiting == "" ? @tr("Which wallpaper is where and how it is shown") : waiting; }
         return waiting == "" ? head : head + " · " + waiting;
@@ -551,7 +570,8 @@ export component MonitorsPage inherits Rectangle {
                             text: root.activity();
                             color: root.online && (Backend.headline == 1 || Backend.headline == 2) ? Theme.danger : Theme.muted;
                             font-size: Theme.font-s;
-                            overflow: elide;
+                            // The count is the news here: beside the buttons it goes to a second line.
+                            wrap: word-wrap;
                         }
                     }
                     if !root.compact: BulkActions {
@@ -733,6 +753,14 @@ export component MonitorsPage inherits Rectangle {
                                         }
                                     }
                                 }
+                                if m.absent != "": VerticalLayout {
+                                    padding-top: 8px;
+                                    Note {
+                                        icon: @image-url("icons/alert.svg");
+                                        tint: Theme.warning;
+                                        text: m.absent;
+                                    }
+                                }
                                 PageNote {
                                     identity: m.name + "/" + m.wallpaper-title;
                                     page: Backend.mixed-wallpaper
@@ -827,6 +855,7 @@ export component MonitorsPage inherits Rectangle {
                                 kind: 0;
                             }
                             FrameRatePresets { }
+                            if Refused.at("monitor.fps") != "": RefusedNote { place: "monitor.fps"; }
                             Row {
                                 label: @tr("In step with the monitor");
                                 hint: @tr("Only rates that divide the monitor's refresh rate evenly: frames come at equal intervals, motion without jerks.");
@@ -886,6 +915,7 @@ export component MonitorsPage inherits Rectangle {
 
                         if Backend.monitor-has-assignment: Section {
                             title: @tr("Screen updates");
+                            subtitle: @tr("The same on every monitor with this wallpaper.");
                             Segmented {
                                 accessible-label: @tr("Screen updates");
                                 options: [@tr("On change"), @tr("Constant")];
@@ -896,6 +926,7 @@ export component MonitorsPage inherits Rectangle {
                                     Backend.settings-edited();
                                 }
                             }
+                            if Refused.at("wallpaper.frame_pacing") != "": RefusedNote { place: "wallpaper.frame_pacing"; }
                             Rectangle {
                                 property <string> source-help: @tr("A frame goes to the screen only when the picture changes: a still picture costs almost nothing.");
                                 property <string> fixed-help: @tr("Frames go to the screen at the set frame rate even when the picture is still. More load.");
@@ -942,6 +973,7 @@ export component MonitorsPage inherits Rectangle {
                                 shown: Backend.mixed-occ && Backend.edit-occ-mode != 1;
                                 values: Backend.mixed-occ-values;
                             }
+                            if Refused.at("monitor.when_covered") != "": RefusedNote { place: "monitor.when_covered"; }
                             PolicyRow {
                                 stacked: true;
                                 label: @tr("Fullscreen window");
@@ -961,10 +993,12 @@ export component MonitorsPage inherits Rectangle {
                                 shown: Backend.mixed-fs && Backend.edit-fs-mode != 1;
                                 values: Backend.mixed-fs-values;
                             }
+                            if Refused.at("monitor.when_fullscreen") != "": RefusedNote { place: "monitor.when_fullscreen"; }
                         }
 
                         if Backend.monitor-has-assignment && Backend.monitor-is-video: Section {
                             title: @tr("Advanced");
+                            subtitle: @tr("The same on every monitor with this wallpaper.");
                             Row {
                                 label: @tr("Video color conversion on the CPU (compatibility)");
                                 hint: @tr("Turn on if video colors are wrong or the video does not show. Uses more CPU.");
@@ -980,6 +1014,7 @@ export component MonitorsPage inherits Rectangle {
                                     }
                                 }
                             }
+                            if Refused.at("wallpaper.video_color") != "": RefusedNote { place: "wallpaper.video_color"; }
                         }
                         VerticalLayout {
                             VerticalLayout {
@@ -1025,7 +1060,7 @@ export component MonitorsPage inherits Rectangle {
                                                 pointer-hint := Text {
                                                     width: parent.width;
                                                     y: 0px;
-                                                    text: @tr("Parallax and interaction. Clicks on the wallpaper do not go to the desktop.");
+                                                    text: @tr("Parallax and interaction; the same on every monitor with this wallpaper. Clicks on the wallpaper do not go to the desktop.");
                                                     color: Theme.muted;
                                                     font-size: Theme.font-s;
                                                     wrap: word-wrap;
@@ -1059,6 +1094,7 @@ export component MonitorsPage inherits Rectangle {
                                         shown: Backend.mixed-pointer;
                                         values: Backend.mixed-pointer-values;
                                     }
+                                    if Refused.at("wallpaper.mouse") != "": RefusedNote { place: "wallpaper.mouse"; }
                                 }
                             }
                         }
@@ -1088,6 +1124,8 @@ export component MonitorsPage inherits Rectangle {
                                     : @tr("There are unsaved changes");
                                 color: Theme.muted;
                                 font-size: Theme.font-s;
+                                wrap: word-wrap;
+                                min-width: 0px;
                             }
                         }
                         Button {

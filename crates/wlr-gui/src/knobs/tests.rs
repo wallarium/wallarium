@@ -1,6 +1,5 @@
 use wlr_control::protocol::{
-    Assignment, OutputPower, OutputStatus, PowerMode, PowerPolicy, PropertyValue, Request, Stage,
-    Status,
+    Assignment, OutputPower, OutputStatus, PowerMode, PowerPolicy, PropertyValue, Stage, Status,
 };
 
 use super::*;
@@ -103,7 +102,7 @@ impl Panel {
         }
     }
 
-    fn command(&self, changes: &[Change]) -> Request {
+    fn command(&self, changes: &[Change]) -> Edit {
         command(
             self.row.kind(),
             changes,
@@ -115,25 +114,12 @@ impl Panel {
     }
 }
 
-/// The outputs a `set-assignment` assigns and the ones it expects, in order.
-fn touched(request: &Request) -> (Vec<String>, Vec<String>) {
-    match request {
-        Request::SetAssignment {
-            assignments,
-            expected_assignment,
-            ..
-        } => (
-            assignments.outputs().cloned().collect(),
-            expected_assignment
-                .as_ref()
-                .map(|e| e.keys().cloned().collect())
-                .unwrap_or_default(),
-        ),
-        other => panic!("set-assignment expected, got {other:?}"),
-    }
+/// The monitors an edit is for, in name order.
+fn touched(edit: &Edit) -> Vec<String> {
+    edit.outputs().cloned().collect()
 }
 
-fn limit_of(request: &Request, output: &str) -> Option<u32> {
+fn limit_of(request: &Edit, output: &str) -> Option<u32> {
     crate::test_support::of(request, output)
         .power
         .and_then(|p| p.occluded)
@@ -390,7 +376,7 @@ fn frame_rate_drag_keeps_the_protocol_cap_on_a_faster_divisor_scale() {
     let changes = panel.row.release().expect("a bounded cap change");
     assert_eq!(changes[0].value, 240.0);
     let request = panel.command(&changes);
-    assert_eq!(touched(&request).0, ["DP-1"]);
+    assert_eq!(touched(&request), ["DP-1"]);
     assert_eq!(crate::test_support::of(&request, "DP-1").fps, Some(240));
 }
 
@@ -419,7 +405,7 @@ fn frame_rate_caps_at_the_same_position_stay_independently_editable() {
         .command
         .expect("one cap changes");
     let request = panel.command(&changes);
-    assert_eq!(touched(&request).0, ["HDMI-A-1"]);
+    assert_eq!(touched(&request), ["HDMI-A-1"]);
     assert_eq!(crate::test_support::of(&request, "HDMI-A-1").fps, Some(119));
     assert_eq!(panel.row.monitor_value("DP-1"), Some(120.0));
 }
@@ -479,7 +465,7 @@ fn fps_presets_require_all_caps_and_send_only_the_changed_output() {
     assert!(fps_presets(&panel.sources).any(|preset| preset == 60));
     let request = panel.command(&fps_preset_changes(&panel.sources, 60.0));
     let outputs = vec![String::from("HDMI-A-1")];
-    assert_eq!(touched(&request), (outputs.clone(), outputs));
+    assert_eq!(touched(&request), outputs);
     let changed = crate::test_support::of(&request, "HDMI-A-1");
     assert_eq!(changed.fps_mode, FpsMode::Cap);
     assert_eq!(changed.fps, Some(60));
@@ -500,7 +486,7 @@ fn fps_preset_above_the_cap_scale_sends_nothing() {
 
     let faster = panel(144_000);
     let request = faster.command(&fps_preset_changes(&faster.sources, 144.0));
-    assert_eq!(touched(&request).0, ["DP-1"]);
+    assert_eq!(touched(&request), ["DP-1"]);
     assert_eq!(crate::test_support::of(&request, "DP-1").fps, Some(144));
 }
 
@@ -532,9 +518,8 @@ fn knobs_single_limit_drag_and_arrow_send_one_output() {
     assert_eq!(view.tooltip, Some(("70 fps".into(), 0.7)));
     let changes = p.row.release().expect("a command on release");
     let request = p.command(&changes);
-    let (assigned, expected) = touched(&request);
+    let assigned = touched(&request);
     assert_eq!(assigned, ["DP-1"]);
-    assert_eq!(expected, ["DP-1"]);
     assert_eq!(limit_of(&request, "DP-1"), Some(70));
 
     let changes = p
@@ -543,9 +528,8 @@ fn knobs_single_limit_drag_and_arrow_send_one_output() {
         .command
         .expect("a command on arrow");
     let request = p.command(&changes);
-    let (assigned, expected) = touched(&request);
+    let assigned = touched(&request);
     assert_eq!(assigned, ["DP-1"]);
-    assert_eq!(expected, ["DP-1"]);
     assert_eq!(limit_of(&request, "DP-1"), Some(71));
 }
 
@@ -560,10 +544,7 @@ fn knobs_release_after_detaching_one_sector_sends_only_that_monitor() {
     );
     let changes = p.row.release().expect("a command on release");
     let request = p.command(&changes);
-    assert_eq!(
-        touched(&request),
-        (vec!["DP-1".to_owned()], vec!["DP-1".to_owned()])
-    );
+    assert_eq!(touched(&request), ["DP-1"]);
     assert_eq!(limit_of(&request, "DP-1"), Some(70));
 }
 
@@ -574,11 +555,8 @@ fn knobs_moving_the_whole_knob_sends_both_in_one_request() {
     p.row.move_to(55.0);
     let changes = p.row.release().expect("a command on release");
     let request = p.command(&changes);
-    let (mut assigned, mut expected) = touched(&request);
-    assigned.sort();
-    expected.sort();
+    let assigned = touched(&request);
     assert_eq!(assigned, ["DP-1", "HDMI-A-1"]);
-    assert_eq!(expected, ["DP-1", "HDMI-A-1"]);
     assert_eq!(limit_of(&request, "DP-1"), Some(55));
     assert_eq!(limit_of(&request, "HDMI-A-1"), Some(55));
     // Each keeps its own other fields.
@@ -595,7 +573,7 @@ fn knobs_snapping_gives_the_dragged_monitor_the_target_value() {
     assert!(view.knobs.iter().any(|k| k.view.snap_target));
     let changes = p.row.release().expect("a command on release");
     let request = p.command(&changes);
-    assert_eq!(touched(&request).0, ["DP-1"]);
+    assert_eq!(touched(&request), ["DP-1"]);
     assert_eq!(limit_of(&request, "DP-1"), Some(40));
     assert_eq!(p.row.monitor_value("HDMI-A-1"), Some(40.0));
     assert_eq!(p.row.monitor_value("DP-1"), Some(40.0));
@@ -621,7 +599,7 @@ fn knobs_a_key_sends_at_once() {
     let outcome = p.row.key(Key::Right, false);
     let changes = outcome.command.expect("a key commits");
     let request = p.command(&changes);
-    assert_eq!(touched(&request).0, ["DP-1"]);
+    assert_eq!(touched(&request), ["DP-1"]);
     assert_eq!(limit_of(&request, "DP-1"), Some(31));
 }
 
@@ -762,9 +740,8 @@ fn knobs_fullscreen_changes_only_the_selected_outputs_fullscreen_policy() {
 
     let changes = p.row.step_knob(0, true, false).expect("a command");
     let request = p.command(&changes);
-    let (assigned, expected) = touched(&request);
+    let assigned = touched(&request);
     assert_eq!(assigned, ["DP-1"]);
-    assert_eq!(expected, ["DP-1"]);
     expected_assignment.power = Some(OutputPower {
         occluded: Some(PowerPolicy::OFF),
         fullscreen: Some(PowerPolicy::reduce(21)),
@@ -798,12 +775,6 @@ fn knobs_limit_step_keeps_the_forms_wallpaper_when_status_is_stale() {
         fullscreen: None,
     });
     assert_eq!(crate::test_support::of(&request, "DP-1"), want.canonical());
-    assert_eq!(
-        request
-            .expected_assignment()
-            .and_then(|bases| bases.get("DP-1")),
-        Some(&Some(current))
-    );
 }
 
 #[test]
@@ -828,10 +799,6 @@ fn knobs_consecutive_rate_and_settings_requests_keep_pending_changes() {
     let after_limit = crate::test_support::of(&limit_request, "DP-1");
     let after_rate = crate::test_support::of(&rate_request, "DP-1");
     assert_eq!(
-        rate_request.expected_assignment().expect("form bases")["DP-1"],
-        Some(after_limit.clone())
-    );
-    assert_eq!(
         after_rate,
         Assignment {
             playback_rate: playback::field_of(125),
@@ -844,10 +811,6 @@ fn knobs_consecutive_rate_and_settings_requests_keep_pending_changes() {
     edits[0].1.fullscreen = PowerPolicy::reduce(20);
     let settings_request =
         settings_command(Some(&p.st), &edits, p.form.bases()).expect("a settings request");
-    assert_eq!(
-        settings_request.expected_assignment().expect("form bases")["DP-1"],
-        Some(after_rate)
-    );
     assert_eq!(
         crate::test_support::of(&settings_request, "DP-1"),
         Assignment {

@@ -1,11 +1,12 @@
 //! Concrete local manager controller and same-executable background workers.
 
+use crate::desktop_id::{DesktopId, Sameness};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::Read,
+    io::{IsTerminal, Read},
     os::{
         fd::OwnedFd,
         unix::{
@@ -53,32 +54,7 @@ const WORKER_STOP_GRACE: Duration = Duration::from_secs(10);
 const WORKER_KILL_RETRY_DELAY: Duration = Duration::from_secs(1);
 const WORKER_HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 
-/// The options of `set-settings` that change one setting each and keep the others.
-const SETTING_OPTIONS: [&str; 3] = ["--shared-processes", "--keep-recent", "--keep-recent-for"];
-
-/// The part of the `manager` section the [`SETTING_OPTIONS`] in `options` change;
-/// `None` without any. The values are checked with the whole section.
-fn changed_settings(options: &BTreeMap<String, String>) -> Result<Option<Value>> {
-    let mut change = json!({});
-    if let Some(value) = options.get("--shared-processes") {
-        change["shared_processes"] = json!(match value.as_str() {
-            "true" => true,
-            "false" => false,
-            _ => bail!("--shared-processes takes true or false"),
-        });
-    }
-    for (option, key) in [("--keep-recent", "keep"), ("--keep-recent-for", "for_s")] {
-        if let Some(value) = options.get(option) {
-            let value: u32 = value
-                .parse()
-                .with_context(|| format!("{option} takes a whole number"))?;
-            change["recent"][key] = json!(value);
-        }
-    }
-    Ok((change != json!({})).then_some(change))
-}
-
-const HELP: &str = "manager status|start|stop|apply|recover|pause|resume|desktop-policy|set-assignment|set-wallpaper-audio|forget-output|set-settings [--state-dir ABSOLUTE_DIR] [--config FILE] [--output OUTPUT]...\nmanager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR]\nmanager quiesce --state-dir ABSOLUTE_DIR\nmanager watch [--pictures] [--state-dir ABSOLUTE_DIR]\nCommands find the running service themselves: at --state-dir if given, else at the socket path in $WLR_CONTROL_SOCKET, else through the link the service keeps in the runtime directory ($XDG_RUNTIME_DIR, on macOS $TMPDIR). The first of these that is set is used, the others are not tried. Without a running service a command fails with exit code 1 and says how to start the service, or names the address you set. serve and quiesce are the service's own commands and always name its state directory.\nwatch prints what the service reports, one JSON object a line, until its output is closed: {\"type\":\"service\",\"state\":\"running\"|\"stopped\"|\"incompatible\"} when the service comes or goes, and every event the core of the control protocol has (docs/user/control-socket.md), as it is. It waits for a service that does not run yet and reconnects after a restart. --pictures adds wallpaper-shown events with a picture (JPEG) of each wallpaper on screen.\nserve accepts --intent-dir ABSOLUTE_DIR (boot-independent saved assignments and enabled outputs; serve starts what was enabled).\nserve is explicit; no OS autostart is installed. apply accepts pending intent; status distinguishes waiting/prepared/active/recovery.\nThe CLI speaks control protocol 3. --output may be repeated to select outputs for start, stop, recover, pause, resume and apply (one command, one accepted revision). Apply can also rebuild other enabled outputs that share the changed wallpaper sound. Implicit recover skips healthy running outputs in the independent path. Which outputs share one display process is the manager's choice (setting shared_processes), never a command.\npause/resume change an output-local manual reason without changing wallpaper intent.\napply --config takes a desired.json {\"version\":11,\"assignments\":[...],\"wallpapers\":{...},\"manager\":{...}}; apply merges the selected assignments into the saved state. Sound belongs to the wallpaper, not to an output: \"wallpapers\" maps the canonical base project directory of an assigned wallpaper (status.wallpapers[].key) to {\"audio\":{\"volume\":0..100,\"mute\":bool,\"sink\":NAME,\"analysis\":bool,\"source\":MONITOR}} (absent fields use defaults, including volume 0). Apply resets the sound of applied wallpapers when their record is missing or empty. Without --output, apply also replaces records explicitly listed in the file. With --output, records for wallpapers outside the selected assignments are ignored. An applied key without an assignment is refused. Shader/script worker and browser helper/runtime paths come from install.json. Per assignment (output) the frame rate is \"fps_mode\": \"cap\" (default) with \"fps\": integer 1..240 (default 30), the upper bound of the average frame rate with about 1% tolerance for panel clock error (up to about 1.01% above the cap). For example, 100 on a 144 Hz output averages 100 frames per second across one- and two-refresh holds. The other mode is \"refresh-divisor\" with \"divisor\": integer 1..8 and no fps, every divisor-th refresh (144 Hz and 3 give an even 48; 1 is every refresh). Only refresh-divisor gives even frame spacing. Invalid values are refused before the request is sent, naming the assignment.\nset-assignment --config FILE replaces the named assignments in one revision: {\"assignments\":{\"OUTPUT\":ASSIGNMENT,...},\"expected_assignment\":{\"OUTPUT\":ASSIGNMENT|null,...},\"wallpapers\":{...}}; ASSIGNMENT is one desired.json version 11 assignment whose \"output\" is its key. expected_assignment is optional; when given, any mismatch with an output's current assignment (null: none) refuses the whole command as conflict and changes nothing. The optional wallpaper records are saved in the same revision and rebuild all enabled outputs whose wallpaper sound changes.\nset-wallpaper-audio --config FILE replaces the sound of one wallpaper on every output that shows it: {\"wallpaper\":KEY,\"audio\":{...},\"expected_audio\":{...}}; KEY is status.wallpapers[].key, audio is the complete record ({} = defaults), expected_audio is optional and a mismatch refuses the command as conflict.\nforget-output --output OUTPUT... forgets disconnected monitors: their assignment and their entry among the seen outputs, in one revision; a connected one refuses the whole command.\nset-settings replaces the machine-wide manager settings: --config FILE takes the complete section {\"power\":{...},\"shared_processes\":true|false,\"pointer\":true|false,\"audio\":{\"automute\":true|false},\"recent\":{...}} (absent keys = defaults); --shared-processes true|false, --keep-recent COUNT and --keep-recent-for SECONDS change only those settings, keeping the others as status reports them just before (a concurrent settings change in between is overwritten). \"recent\":{\"keep\":0..32 (default 8),\"for_s\":60..86400 (default 600)} is how many recently shown wallpapers stay ready for an instant return, on all outputs together, and how long after the last change; 0 keeps none. The memory limits hold whatever is set: a quarter of RAM and 3 GiB of GPU memory. shared_processes (default true) lets outputs that show the same wallpaper with the same recipe share one process; false gives every output its own process.\nPower policies: a policy is {\"mode\":\"off\"|\"reduce\"|\"pause\",\"fps\":1..240}; fps only with reduce (default 15); reduce caps presented frames (clocks and sound keep going), pause is the ordinary pause. Per assignment \"power\":{\"occluded\":P (default reduce 15),\"fullscreen\":P (default pause)}. Top level \"manager\":{\"power\":{\"idle\":P plus \"after_s\" 30..86400 (default pause after 600),\"locked\":P (default pause),\"battery\":P (default off)},\"shared_processes\":true|false}; apply without \"manager\" keeps the current settings, a present section is complete (absent keys = defaults). The manager and each assignment accept \"pointer\":true|false (default true). Both must be true for independent Web and pointer-reading Scene input. Only non-default keys are written.\ndesktop-policy --config FILE accepts version 2, mode off or auto, e.g. {\"version\":2,\"mode\":\"off\"}; default auto (automatic reasons on; layout without niri, sway, Hyprland or KWin IPC and idle without Wayland are unknown = open, full rate). off removes every automatic power reason (occluded, fullscreen, idle, locked, battery); manual pause stays.\nStatus reports the verified generation fence (owned_recovery) and attested recovery of a bound extinct prior epoch (service_recovery). Independent Scene/Video can be covered without delegation. Covered Web/Shared require the delegated unit policy, and Shared also requires a held generation scope.";
+const HELP: &str = "manager status|start|stop|recover|pause|resume|forget-output [--state-dir ABSOLUTE_DIR] [--output OUTPUT]...\nmanager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR] [--settings ABSOLUTE_FILE]\nmanager quiesce --state-dir ABSOLUTE_DIR\nmanager change [--config FILE] [--state-dir ABSOLUTE_DIR]\nmanager watch [--pictures] [--state-dir ABSOLUTE_DIR]\nCommands find the running service themselves: at --state-dir if given, else at the socket path in $WLR_CONTROL_SOCKET, else through the link the service keeps in the runtime directory ($XDG_RUNTIME_DIR, on macOS $TMPDIR). The first of these that is set is used, the others are not tried. Without a running service a command fails with exit code 1 and says how to start the service, or names the address you set. serve and quiesce are the service's own commands and always name its state directory.\nwatch prints what the service reports, one JSON object a line, until its output is closed: {\"type\":\"service\",\"state\":\"running\"|\"stopped\"|\"incompatible\"} when the service comes or goes, and every event the core of the control protocol has (docs/user/control-socket.md), as it is. It waits for a service that does not run yet and reconnects after a restart. --pictures adds wallpaper-shown events with a picture (JPEG) of each wallpaper on screen.\nserve shows what config.toml says: --settings ABSOLUTE_FILE names it, without it it is the file in the settings directory of the user. The service follows the file when it is saved, and change writes into it. --intent-dir ABSOLUTE_DIR keeps what outlives a boot: the monitors seen, which of them are stopped, what ran on each last, and a copy of the last good config.toml.\nserve is explicit; no OS autostart is installed. An accepted change is not on screen yet; status distinguishes waiting/prepared/active/recovery.\nThe CLI speaks control protocol 4. --output may be repeated to select outputs for start, stop, recover, pause and resume (one command, one accepted revision). Implicit recover skips healthy running outputs. Which outputs share one display process is the manager's choice, never a command.\npause/resume change an output-local manual reason, and stop/start whether a monitor runs; the settings stay as they are.\nchange changes the named settings and keeps the others: --config FILE, or standard input without it, is a JSON object with the keys and values of config.toml: {\"monitors\":[{\"outputs\":[\"DP-1\"],\"set\":{\"wallpaper\":3412342109,\"fps\":null}}],\"wallpapers\":[{\"wallpaper\":\"aurora\",\"set\":{\"volume\":30},\"properties\":{\"speed\":2},\"outputs\":[\"DP-1\"]}],\"power\":{...},\"sound\":{...},\"input\":{...},\"performance\":{...}}. Every part is optional and null is the default of a key. A wallpaper is named as in config.toml: a Workshop number, the name of a folder in the library, or a path from / or ~/; \"none\" takes it off a monitor. outputs of a wallpaper limits its properties to these monitors and does not go with set. All of it is accepted or nothing: a refusal lists every key that does not fit under \"refused\" and says what to correct. The answer has the state after the change, the outputs that change now, and under \"without_effect\" the keys that do nothing for this kind of wallpaper.\nforget-output --output OUTPUT... forgets disconnected monitors: their assignment and their entry among the seen outputs, in one revision; a connected one refuses the whole command.\nStatus reports the verified generation fence (owned_recovery) and attested recovery of a bound extinct prior epoch (service_recovery). Independent Scene/Video can be covered without delegation. Covered Web/Shared require the delegated unit policy, and Shared also requires a held generation scope.";
 
 #[path = "manager_controller_audio.rs"]
 mod controller_audio;
@@ -105,6 +81,13 @@ mod owned_scope;
 
 #[path = "manager_doubt.rs"]
 mod doubt;
+
+#[path = "manager_leave.rs"]
+mod leave;
+use leave::{Leave, Shown};
+
+#[path = "manager_attempt.rs"]
+mod attempt;
 
 #[path = "manager_cgroup.rs"]
 mod cgroup;
@@ -133,11 +116,16 @@ mod power_supply;
 )]
 mod session_lock;
 
+#[path = "manager_previous.rs"]
+mod previous;
+
 #[path = "manager_service_recovery.rs"]
 mod service_recovery;
 
-#[path = "manager_intent.rs"]
-mod intent;
+#[path = "manager_memory.rs"]
+mod memory;
+#[path = "manager_settings.rs"]
+mod settings;
 
 #[path = "manager_wallpapers.rs"]
 mod wallpapers;
@@ -154,6 +142,9 @@ pub(crate) mod output_registry;
 #[path = "manager_install.rs"]
 pub(crate) mod install;
 
+#[path = "manager_desktop_guard.rs"]
+mod desktop_guard;
+
 #[path = "manager_control.rs"]
 mod control;
 
@@ -167,32 +158,51 @@ mod event_loop;
 mod latency;
 
 /// Commands that address outputs with `--output` (repeatable).
-const OUTPUT_ACTIONS: [&str; 7] = [
+const OUTPUT_ACTIONS: [&str; 6] = [
     "start",
     "stop",
     "recover",
     "pause",
     "resume",
-    "apply",
     "forget-output",
 ];
 
+/// Reads the change of `manager change`: from `file`, else from standard input.
+fn read_change(file: Option<&Path>) -> Result<Value> {
+    if let Some(file) = file {
+        return read_config_file(file);
+    }
+    let input = std::io::stdin();
+    ensure!(
+        !input.is_terminal(),
+        "change takes a JSON object with the settings to change: name its file with --config FILE or pass it on standard input. \"wallarium manager --help\" shows the form"
+    );
+    read_json(input.lock())
+}
+
 /// Reads a bounded JSON document from a regular file for a `--config` option.
 fn read_config_file(path: &Path) -> Result<Value> {
-    let file = File::from(rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?);
+    let file = File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .with_context(|| format!("cannot open the file {}", path.display()))?,
+    );
     ensure!(
         file.metadata()?.is_file(),
         "manager config must be a regular file"
     );
+    read_json(file)
+}
+
+fn read_json(from: impl Read) -> Result<Value> {
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    from.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= MAX_BYTES, "config exceeds 1 MiB");
     serde_json::from_slice(&bytes).context("manager config is not JSON")
 }
@@ -237,27 +247,20 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             "status",
             "start",
             "stop",
-            "apply",
+            "change",
             "recover",
             "quiesce",
             "pause",
             "resume",
-            "desktop-policy",
-            "set-assignment",
-            "set-wallpaper-audio",
-            "forget-output",
-            "set-settings"
+            "forget-output"
         ]
         .contains(&action.as_str()),
         "{HELP}"
     );
     ensure!(
-        options
-            .keys()
-            .all(
-                |key| ["--state-dir", "--config", "--intent-dir"].contains(&key.as_str())
-                    || SETTING_OPTIONS.contains(&key.as_str())
-            ),
+        options.keys().all(
+            |key| ["--state-dir", "--config", "--intent-dir", "--settings"].contains(&key.as_str())
+        ),
         "unknown manager option"
     );
     let state_dir = options.get("--state-dir").map(PathBuf::from);
@@ -276,16 +279,23 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             intent.as_ref() != Some(&directory),
             "--intent-dir must differ from the boot --state-dir"
         );
+        let settings = options.get("--settings").map(PathBuf::from);
         ensure!(
-            options.len() == 1 + usize::from(intent.is_some()),
-            "serve only accepts --state-dir and --intent-dir"
+            settings.as_ref().is_none_or(|path| path.is_absolute()),
+            "--settings must be absolute"
         );
-        return serve(&directory, intent.as_deref());
+        ensure!(
+            options.len() == 1 + usize::from(intent.is_some()) + usize::from(settings.is_some()),
+            "serve only accepts --state-dir, --intent-dir and --settings"
+        );
+        let settings = settings
+            .or_else(|| wlr_host_env::user_dirs::settings_file(&|name| std::env::var_os(name)))
+            .context("the settings directory is unknown: HOME is not set")?;
+        return serve(&directory, intent.as_deref(), &settings);
     }
-    ensure!(
-        !options.contains_key("--intent-dir"),
-        "--intent-dir is serve-only"
-    );
+    for option in ["--intent-dir", "--settings"] {
+        ensure!(!options.contains_key(option), "{option} is serve-only");
+    }
     if action == "quiesce" {
         let directory = state_dir.context("manager quiesce requires --state-dir")?;
         ensure!(options.len() == 1, "quiesce only accepts --state-dir");
@@ -295,90 +305,14 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         action != "forget-output" || !outputs.is_empty(),
         "forget-output requires --output"
     );
-    if action != "set-settings"
-        && let Some(option) = SETTING_OPTIONS
-            .iter()
-            .find(|option| options.contains_key(**option))
-    {
-        bail!("{option} is only valid with set-settings");
-    }
     // Internal CLI request form, translated to a control command by manager_client.rs.
     let mut request = json!({"command":action,"outputs":(!outputs.is_empty()).then_some(&outputs)});
-    if action == "set-settings" {
-        match (options.get("--config"), changed_settings(&options)?) {
-            (Some(path), None) => request["config"] = read_config_file(Path::new(path))?,
-            (None, Some(change)) => request["change"] = change,
-            _ => bail!(
-                "set-settings takes either --config FILE or some of --shared-processes true|false, --keep-recent COUNT, --keep-recent-for SECONDS"
-            ),
-        }
-    } else if action == "set-assignment" {
-        let path = options
-            .get("--config")
-            .context("set-assignment requires --config")?;
-        let body = read_config_file(Path::new(path))?;
-        if body.get("version").is_some() {
-            crate::config::require_config_version(&body)?;
-        }
-        // Check each assignment before sending and name its output on failure.
-        let assignments = body["assignments"]
-            .as_object()
-            .context("set-assignment config needs an assignments object")?;
-        let expected = body["expected_assignment"].as_object();
-        for (name, assignment) in assignments
-            .iter()
-            .chain(expected.into_iter().flatten())
-            .filter(|(_, assignment)| !assignment.is_null())
-        {
-            Assignment::parse(assignment)
-                .with_context(|| format!("set-assignment config: assignment of {name}"))?;
-        }
-        crate::config::Wallpapers::edits_from_document(&body)
-            .context("set-assignment config: wallpapers")?;
-        request["config"] = body;
-    } else if action == "set-wallpaper-audio" {
-        let path = options
-            .get("--config")
-            .context("set-wallpaper-audio requires --config")?;
-        let body = read_config_file(Path::new(path))?;
-        // The sound passes the same checks as a saved wallpaper record.
-        for key in ["audio", "expected_audio"] {
-            if let Some(audio) = body.get(key) {
-                crate::config::WallpaperAudio::parse(audio)
-                    .with_context(|| format!("set-wallpaper-audio config: {key}"))?;
-            }
-        }
-        request["config"] = body;
-    } else if matches!(action.as_str(), "apply" | "desktop-policy") {
-        let path = options
-            .get("--config")
-            .with_context(|| format!("{action} requires --config"))?;
-        request["config"] = if action == "desktop-policy" {
-            let file = File::from(rustix::fs::open(
-                path,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::NONBLOCK
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )?);
-            ensure!(
-                file.metadata()?.is_file(),
-                "manager config must be a regular file"
-            );
-            let mut bytes = Vec::new();
-            file.take(4097).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() <= 4096, "desktop policy exceeds byte limit");
-            let value: Value = serde_json::from_slice(&bytes)?;
-            desktop_policy::Policy::parse_mode(&value)?;
-            value
-        } else {
-            intent::read_desired_file(Path::new(path))?
-        };
+    if action == "change" {
+        request["config"] = read_change(options.get("--config").map(Path::new))?;
     } else {
         ensure!(
             !options.contains_key("--config"),
-            "--config is only valid with apply, desktop-policy, set-assignment, set-wallpaper-audio or set-settings"
+            "--config is only valid with change"
         );
     }
     client::run(state_dir.as_deref(), &request)
@@ -438,14 +372,6 @@ const _: () = assert!(
     "the ExecStop budget must leave at least one second for the durable save"
 );
 
-/// Refusal text while `last_error` blocks a mutation: the error itself and
-/// the way out, never a durability claim (decision `groups/last-error-refusal-recovery-required`).
-fn unrecovered_error(error: &str) -> String {
-    format!(
-        "manager has an unrecovered error ({error}); run recover, or stop until its processes have ended"
-    )
-}
-
 /// A command shared by the control dispatcher and the manager's internal callers.
 #[derive(Debug)]
 enum ManagerCommand {
@@ -453,9 +379,10 @@ enum ManagerCommand {
         config: Value,
         outputs: Option<BTreeSet<String>>,
         origin: ApplyOrigin,
-    },
-    RemoveAssignment {
-        outputs: BTreeSet<String>,
+        /// Outputs whose assignment goes in the same revision.
+        removed: BTreeSet<String>,
+        /// Outputs the user chose a wallpaper for, with any origin.
+        chosen: BTreeSet<String>,
     },
     Start {
         outputs: Option<BTreeSet<String>>,
@@ -472,22 +399,14 @@ enum ManagerCommand {
     Resume {
         outputs: Option<BTreeSet<String>>,
     },
-    DesktopPolicy {
-        mode: desktop_policy::Mode,
-    },
     Quiesce,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApplyOrigin {
-    Requested,
-    /// The user chose these wallpapers for these outputs (`set-assignment`).
-    Chosen,
-    /// Apply replaces the sound records in the selected document's scope.
-    Configuration {
-        restricted: bool,
-    },
-    WallpaperAudio,
+    /// The settings file asks for it. The document is complete for the outputs
+    /// that differ; those that are not selected stay stopped.
+    Settings,
     /// Restore the saved intent during manager start-up.
     Restore,
 }
@@ -502,8 +421,7 @@ impl ManagerCommand {
             | Self::Recover { outputs }
             | Self::Pause { outputs }
             | Self::Resume { outputs } => outputs.as_ref(),
-            Self::RemoveAssignment { outputs } => Some(outputs),
-            Self::DesktopPolicy { .. } | Self::Quiesce => None,
+            Self::Quiesce => None,
         }
     }
 
@@ -515,16 +433,36 @@ impl ManagerCommand {
         }
     }
 
+    /// The outputs whose assignment an Apply takes away.
+    fn removed(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Apply { removed, .. } => Some(removed).filter(|names| !names.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// The outputs the user chose a wallpaper for, among others.
+    fn chosen(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Apply { chosen, .. } => Some(chosen),
+            _ => None,
+        }
+    }
+
+    /// The document says something about the service itself.
+    fn sets_manager(&self) -> bool {
+        self.config()
+            .is_some_and(|config| config.get("manager").is_some())
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Apply { .. } => "apply",
-            Self::RemoveAssignment { .. } => "remove-assignment",
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
             Self::Recover { .. } => "recover",
             Self::Pause { .. } => "pause",
             Self::Resume { .. } => "resume",
-            Self::DesktopPolicy { .. } => "desktop-policy",
             Self::Quiesce => "quiesce",
         }
     }
@@ -1749,6 +1687,8 @@ struct Launched {
     takes_pointer: bool,
     /// Pointer input was enabled for it at launch.
     pointer_enabled: bool,
+    /// The files of the wallpaper that it read.
+    files: Option<topology_refusals::FilesVersion>,
 }
 
 impl Launched {
@@ -1768,6 +1708,32 @@ impl Launched {
     fn pointer_serves(&self, enabled: bool) -> bool {
         self.pointer_enabled == (self.takes_pointer && enabled)
     }
+}
+
+/// Where the stops of wallpapers were made. They say nothing about another
+/// session, another engine or other files.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoppedIn {
+    desktop: DesktopId,
+    engine: String,
+    /// What stopped, by output: the wallpaper with the version of its files.
+    #[serde(default)]
+    wallpapers: BTreeMap<String, String>,
+}
+
+impl StoppedIn {
+    /// What is not known for certain is decided for the person: one more try.
+    fn holds_in(&self, now: &Self) -> bool {
+        self.engine == now.engine && self.desktop.compare(&now.desktop) == Sameness::Same
+    }
+}
+
+/// How the graphics device ended a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuEnd {
+    Lost,
+    OutOfMemory,
 }
 
 struct Worker {
@@ -1801,12 +1767,16 @@ struct Worker {
     /// The candidate's exhaustion is already in the output failure record.
     exhaustion_recorded: std::cell::Cell<bool>,
     // Failure of the previous worker that this handoff was waiting on.
-    handoff_exhaustion: Option<String>,
     compositor_lost: bool,
+    /// What ended the process was the graphics device.
+    gpu_end: Option<GpuEnd>,
     closed: bool,
     stop: WorkerStop,
     /// A candidate can retain a cleanup barrier after its process stop was handled.
     candidate_retirement: CandidateRetirement,
+    /// Its failure before the first frame has been judged: the wallpaper went
+    /// back or stopped. The end of the process then says nothing more.
+    refused: bool,
     stop_error: Option<String>,
     stop_failures: WorkerStopFailures,
     /// The (stage, outcome) of the last failure reported by the poll loop.
@@ -1822,6 +1792,8 @@ struct Worker {
     /// A live volume or mute change could not reach this generation: its
     /// sound is rebuilt, and it never counts as playing the wallpaper sound.
     sound_rebuild: bool,
+    /// The user chose this wallpaper again after its files had changed.
+    files_changed: bool,
     audio_hosted: bool,
     /// In-process Video or Web playback opened at launch (volume above 0,
     /// muted or not) and still possible.
@@ -2020,8 +1992,10 @@ impl Worker {
             self.output,
             self.owned.id()
         ));
-        self.stop = WorkerStop::NotRequested;
-        let _ = request_worker_stop(self, Ok(()));
+        if let Some(leave) = Leave::already(self) {
+            self.stop = WorkerStop::NotRequested;
+            let _ = request_worker_stop(self, leave, Ok(()));
+        }
     }
 
     /// Arms the stop deadline of a live root: at `stop_by` it is killed,
@@ -2156,13 +2130,15 @@ impl Worker {
     }
 
     fn failure<'a>(&'a self, code: ProblemCode, reason: &'a str) -> (ProblemCode, Cow<'a, str>) {
-        match (self.exhausted, self.handoff_exhaustion.as_deref()) {
-            (Some(limit), _) => (
+        match self.exhausted {
+            Some(limit) => (
                 ProblemCode::ResourceExhausted,
                 Cow::Owned(format!("{} limit reached; {reason}", limit.name())),
             ),
-            (None, Some(diagnostic)) => (ProblemCode::ResourceExhausted, Cow::Borrowed(diagnostic)),
-            (None, None) => (code, Cow::Borrowed(reason)),
+            None if self.gpu_end == Some(GpuEnd::OutOfMemory) => {
+                (ProblemCode::GpuOutOfMemory, Cow::Borrowed(reason))
+            }
+            None => (code, Cow::Borrowed(reason)),
         }
     }
 
@@ -2457,6 +2433,12 @@ impl Worker {
         Ok(())
     }
 
+    /// It was told to show: its frame can be up before the word of it comes.
+    fn may_have_a_frame(&self) -> bool {
+        self.stage == Stage::Prepared
+            && self.activated == Some((self.ticket.request, self.sequence))
+    }
+
     fn activate_once(&mut self) -> Result<()> {
         // A reused worker gets a new ticket and restarts its sequences.
         let key = (self.ticket.request, self.sequence);
@@ -2624,6 +2606,9 @@ struct Server {
     /// wallpaper's sound changes: a running independent worker that can take
     /// the sound live keeps running (decision `audio/sound-belongs-to-wallpaper`).
     sound_only_outputs: BTreeSet<String>,
+    /// Outputs of the command being executed whose wallpaper the settings file
+    /// names: it stays theirs, also when it fails and nothing was there before.
+    named_by_file: BTreeSet<String>,
     shared_desired: Option<crate::config::shared::SharedConfig>,
     groups: BTreeMap<String, group_runtime::GroupWorker>,
     /// Make-before-break candidate generations by group id, prepared next to
@@ -2633,10 +2618,10 @@ struct Server {
     memory_roots: wlr_host_env::memory::Roots,
     group_terminal: std::collections::VecDeque<group_runtime::TerminalRecord>,
     /// Sound health of each Shared group in its restart episode (decision `groups/exhausted-sound-failures-start-silent`).
-    group_audio: BTreeMap<String, group_runtime::GroupAudioHealth>,
     /// Launches owed after accepted changes, started once their outputs are
     /// free (decision `groups/running-change-internal-action`).
-    launches: BTreeSet<group_runtime::Launch>,
+    /// The outputs the plan in effect goes around or keeps apart.
+    planned_around: BTreeSet<String>,
     enabled: BTreeSet<String>,
     active: BTreeMap<String, Worker>,
     candidates: BTreeMap<String, Worker>,
@@ -2659,7 +2644,9 @@ struct Server {
     test_counts: latency::TestCounts,
     #[cfg(test)]
     test_shared_planning: bool,
-    unclean_owner: bool,
+    /// Processes of an earlier manager may still run: nothing is launched
+    /// until they have ended.
+    previous: Option<previous::Previous>,
     /// Doubts about processes of the previous service, by output. They have no
     /// generation here: its census of processes or an accepted command answers
     /// them.
@@ -2674,10 +2661,10 @@ struct Server {
     /// that ends with another value owes a write (`poll_owned_recovery_saved`),
     /// whatever path gave or dropped the ownership.
     saved_runtime_active: bool,
-    /// Independent recovery requirements loaded from the Store.
-    saved_output_recovery: BTreeSet<String>,
-    /// The recovery requirements eligible for the final stop write.
-    stop_output_recovery: Option<BTreeMap<String, wlr_control::protocol::Problem>>,
+    /// The stops as they were when the service began to leave: what fails
+    /// afterwards is not the wallpaper's.
+    leaving_stops: Option<BTreeMap<String, wlr_control::protocol::Problem>>,
+    stopped_in: StoppedIn,
     /// Event-loop exit in serve, or the start of shutdown for direct callers.
     stopping_since: Option<Instant>,
     /// The last manager-wide error (decision `protocol/status-error-codes`).
@@ -2689,11 +2676,13 @@ struct Server {
     audio: BTreeMap<String, controller_audio::Slot>,
     recovery: owned_scope::Recovery,
     service_epoch: Option<service_recovery::Epoch>,
-    /// Boot-independent user intent (`serve --intent-dir`, decision `manager/intent-stored-outside-boot-store`).
-    intent: Option<intent::IntentStore>,
-    /// The start-up restore step is over: from now on every committed change
-    /// is also recorded in `intent`.
-    intent_restored: bool,
+    /// What the service remembers across boots (`serve --intent-dir`).
+    memory: Option<memory::Memory>,
+    /// The person's settings file (`serve --settings`).
+    settings: Option<std::sync::Arc<settings::Desk>>,
+    /// Keeps wallpapers that bring the desktop down from starting by themselves.
+    /// `None`: nothing here tells how a desktop ends.
+    desktop_keeper: Option<desktop_guard::DesktopKeeper>,
     /// Trusted helper paths of the installation, located at `serve`
     /// (decision `packaging/worker-paths-install-property`); unconfigured until then.
     installation: install::Installation,
@@ -2719,8 +2708,8 @@ struct Server {
     pictures: pictures::Pictures,
     /// Fallbacks of accepted assignments and their rejections (decision `manager/rollback-before-first-frame`).
     rejections: rejection::Rejections,
-    /// Owed process starts per output since the user last changed it.
-    launch_budgets: BTreeMap<String, crate::restart_policy::LaunchBudget>,
+    /// Whether each desired output may be given a process, and why not.
+    attempts: BTreeMap<String, attempt::Attempts>,
     /// Outputs `forget-output` forgot whose worker is still retiring: their
     /// state record stays until the worker is reaped (the reap records its
     /// outcome there), then goes unless the cleanup was unconfirmed. Hidden
@@ -2734,10 +2723,6 @@ struct Server {
     /// Content a Shared process refused after preparing it (decision
     /// `shared/auto-topology`, transition 7), read before anything is planned.
     refusals: topology_refusals::Refusals,
-    /// Running Shared generations, by group id, whose candidate refused its
-    /// content (decision `shared/refusal-cache`): each member keeps showing
-    /// until the separate process of its output presents.
-    separating: BTreeSet<String>,
     /// Wakes the dispatch loop for in-process sources without an fd of their
     /// own (desktop signal sources, audio actors). `serve` replaces it with the control
     /// queue's waker so one fd covers every such source.
@@ -2875,7 +2860,8 @@ impl ControlReceiver {
 
     fn admit(&self, queued: Queued) -> Option<control::Dispatch> {
         let real_since = match &queued.incoming {
-            control::Incoming::Request { real_since, .. } => *real_since,
+            control::Incoming::Request { real_since, .. }
+            | control::Incoming::Change { real_since, .. } => *real_since,
             control::Incoming::Preview { .. } => queued.since,
         };
         if real_since.elapsed() > self.max_wait {
@@ -2902,39 +2888,29 @@ struct Quiesce {
 }
 
 /// The boot-independent intent directory can seed a new boot store.
-fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
+fn serve(directory: &Path, memory: Option<&Path>, settings: &Path) -> Result<()> {
+    let copy = memory.map(|directory| directory.join(settings::COPY));
     let store = Store::open(directory)?;
     // The lock is held, so a socket here is what a manager left that has ended.
     // At once: to `quiesce` a socket nobody listens on is a service that leaves.
     let path = directory.join("manager.sock");
-    let stale = match fs::symlink_metadata(&path) {
+    match fs::symlink_metadata(&path) {
         Ok(info) => {
             ensure!(
                 info.file_type().is_socket() && info.uid() == rustix::process::geteuid().as_raw(),
                 "manager endpoint is not an owned socket"
             );
             fs::remove_file(&path)?;
-            true
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
-    };
+    }
     store.prepare_boot_store()?;
-    // A new boot starts with an empty boot Store: seed it from the saved
-    // intent before the service epoch binds to it, so it is restored like a
-    // Store of this boot (decision `manager/intent-stored-outside-boot-store`).
-    let intent = match intent {
-        Some(intent_dir) => {
-            let intent = intent::IntentStore::open(intent_dir)?;
-            intent::seed_boot_store(&store, intent.intent())?;
-            Some(intent)
-        }
-        None => None,
-    };
+    let memory = memory.map(memory::Memory::open).transpose()?;
     let recovery = owned_scope::Recovery::probe_fence();
-    // Before listener, helper handshakes or any backend admission. The same
-    // writer lock remains held through recovery and the entire new manager.
-    let service_epoch = service_recovery::bootstrap(&store, directory)?;
+    let (service_epoch, scope) = service_recovery::bootstrap(&store, directory);
+    // The writer lock says that no other manager runs on this Store.
+    let previous = previous::Previous::new(directory, scope);
     let socket = listener(&path)?;
     let accept_wake = socket.try_clone()?;
     let mut stop = wlr_platform::StopToken::default();
@@ -2950,7 +2926,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     drop(signal_write);
     let mut endpoint = EndpointWatch::new(&path)?;
     let accept_stop = wlr_platform::StopToken::default();
-    let mut server = Server::restore(store, directory, stale)?;
+    let mut server = Server::restore(store, directory, DesktopId::current())?;
     match media_source::Source::start(directory, server.waker.task()) {
         Ok(source) => server.media = Some(source),
         Err(error) => journal(&format!(
@@ -2968,33 +2944,34 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         server.installation.shader_worker().map(Path::to_owned),
     );
     eprintln!("{}", server.installation.summary());
-    server.enter_service(service_epoch, recovery);
+    server.enter_service(service_epoch, recovery, previous);
     // Everything `status` reports is set before the Hub's first snapshot:
     // `status` is answered from it outside the queue, so state set later would
     // change the status without any request (decision `power/desktop-policy-before-first-snapshot`).
-    // Automatic power reasons are on unless `desktop-policy off` was saved
-    // (decision `power/auto-reasons-on-by-default`). A signal source the desktop does not provide (no
+    // Automatic power reasons are on until the settings say otherwise (decision
+    // `power/auto-reasons-on-by-default`). A signal source the desktop does not provide (no
     // compositor layout adapter, no Wayland idle, no logind) is unavailable,
     // which counts as open at the full rate.
-    let mode = desktop_policy::Policy::load_saved(&server.store)?
-        .unwrap_or(desktop_policy::Mode::SERVICE_DEFAULT);
-    server.configure_desktop(mode)?;
-    server.intent = intent;
-    // Seen monitors live next to the intent; the watch reports from now on
+    server.configure_desktop(desktop_policy::Mode::SERVICE_DEFAULT)?;
+    server.memory = memory;
+    // Before the first wallpaper of this service is launched.
+    server.guard_the_desktop();
+    // The watch reports from now on
     // (decision `manager/output-registry`).
     server.load_output_registry()?;
     server.start_output_watch();
     // The manager starts what the user left enabled itself; no external
     // apply is needed (decision `manager/serve-starts-saved-intent`). A refusal stays visible in status and
     // does not stop the manager.
-    if let Err(error) = server.restore_intent(&stop) {
-        eprintln!("manager: start-up restore failed: {error:#}");
-        server.last_error = Some(crate::manager::problem(
-            wlr_control::protocol::ProblemCode::RestoreFailed,
-            &bounded(&error),
-        ));
+    // The settings are known before: a stop is taken while the service waits for the
+    // processes of the previous manager.
+    let home = wlr_host_env::user_dirs::home(wlr_host_env::user_dirs::Os::CURRENT, &|name| {
+        std::env::var_os(name)
+    });
+    server.follow_settings(settings::Desk::new(settings, copy, home)?)?;
+    if server.previous.is_none() {
+        server.start_saved(&stop);
     }
-    server.intent_restored = true;
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
     let front = std::sync::Arc::new(control::Front::new(
         std::sync::Arc::clone(&hub),
@@ -3002,6 +2979,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         admission,
         accept_stop.clone(),
         server.latency.clock.clone(),
+        server.settings.clone(),
     ));
     // One wake fd for the queue and every in-process source (desktop
     // signals, audio): the sources started above already hold it
@@ -3042,6 +3020,8 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         stop_cause(server.quiesce.is_some(), stop.is_stopped(), result.is_ok())
     };
     server.journal_stop_phase("loop-exit", format_args!(r#","cause":"{cause}""#));
+    // Asked before anything is stopped, read when everything is.
+    let desktop_end = server.ask_the_desktop();
     // Only a signal sets the stop flag inside the loop; quiesce breaks it with
     // `server.quiesce` and leaves the flag clear.
     let signal_stop = stop.is_stopped() && server.quiesce.is_none();
@@ -3094,7 +3074,9 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         crate::web::finish(cleanup, accepted),
         drained,
     ));
-    server.finish_intent(drain_deadline, &urgent);
+    server.judge_the_desktop(desktop_end, drain_deadline);
+    server.finish_settings(drain_deadline);
+    server.finish_memory(drain_deadline, &urgent);
     let endpoint_cleanup = if cleanup.is_ok() {
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -3388,17 +3370,17 @@ impl Server {
     /// (no budget term of its own), or sooner on an urgent stop. A write still
     /// stuck on the disk is only journaled: the boot Store holds the intent,
     /// so it changes neither the quiescence certificate nor the exit status.
-    fn finish_intent(&mut self, deadline: Instant, urgent: &wlr_platform::StopToken) {
-        let Some(intent) = self.intent.take() else {
+    fn finish_memory(&mut self, deadline: Instant, urgent: &wlr_platform::StopToken) {
+        let Some(memory) = self.memory.take() else {
             return;
         };
         let since = Instant::now();
-        let flush = intent.close(deadline, urgent);
+        let flush = memory.close(deadline, urgent);
         self.journal_stop_phase(
-            "intent-flush",
+            "memory-flush",
             format_args!(
                 r#","settled":{},"wait_ms":{}"#,
-                flush == intent::Flush::Settled,
+                flush == memory::Flush::Settled,
                 stop_millis(since.elapsed())
             ),
         );
@@ -3537,7 +3519,8 @@ impl Server {
                 Some(Ok(Some(control::Dispatch {
                     stream, incoming, ..
                 }))) => match incoming {
-                    control::Incoming::Request { id, contract, .. } => {
+                    control::Incoming::Request { id, contract, .. }
+                    | control::Incoming::Change { id, contract, .. } => {
                         control::refuse_terminating(control::Peer::new(&stream, contract), id);
                     }
                     control::Incoming::Preview { previews, ticket } => {
@@ -3572,7 +3555,7 @@ impl Server {
     }
 
     fn keep_unclean_store(&mut self, error: Result<()>) -> Result<()> {
-        if self.quiesce.is_some() || self.uncertain || self.unclean_owner {
+        if self.quiesce.is_some() || self.uncertain {
             return error;
         }
         // A failed generation without a scope may have gone away without an
@@ -3614,6 +3597,16 @@ impl Server {
             )
         {
             if worker.exit.is_none() {
+                // The only trace of why it did not stop in time.
+                journal(&format!(
+                    "manager output {}: killing process {} (request {}, stage {:?}, stop request: {:?}), which did: {}",
+                    worker.output,
+                    worker.owned.id(),
+                    worker.ticket.request,
+                    worker.stage,
+                    worker.stop_error,
+                    crate::service_supervisor::thread_activity(worker.owned.id()),
+                ));
                 result = crate::web::finish(result, worker.owned.force_kill());
             }
         }
@@ -3676,7 +3669,7 @@ impl Server {
                 .chain(self.quarantine.iter())
                 .any(|worker| worker.exit.is_none() || worker.clean != Some(true))
     }
-    fn restore(store: Store, directory: &Path, _stale_socket: bool) -> Result<Self> {
+    fn restore(store: Store, directory: &Path, desktop_id: DesktopId) -> Result<Self> {
         let (saved, boot) = match store.read()? {
             Some(bytes) => parse_boot_state(&bytes)?,
             None => (Value::Null, BootState::default()),
@@ -3692,7 +3685,7 @@ impl Server {
             manager_power,
         } = boot;
         let mut state = Manager::restore(confirmed);
-        let mut saved_output_recovery = BTreeSet::new();
+        let mut stops = Vec::new();
         let mut previous_doubts = BTreeMap::new();
         for assignment in &desired.assignments {
             state.outputs.entry(assignment.output.clone()).or_default();
@@ -3706,20 +3699,7 @@ impl Server {
                 previous_doubts.insert(name.clone(), doubt::Doubt::saved(problem, &name));
             }
             if let Some(required) = saved.get("recovery_required") {
-                output.recovery_required = Some(crate::config::saved_failure(required)?);
-                saved_output_recovery.insert(name);
-            }
-        }
-        if unclean {
-            for name in state.outputs.keys() {
-                previous_doubts.insert(
-                    name.clone(),
-                    doubt::Doubt::new(
-                        ProblemCode::PreviousManagerUnconfirmed,
-                        "previous manager cleanup is unconfirmed; saved PIDs are not signalling authority",
-                    )
-                    .needed_by(name),
-                );
+                stops.push((name, crate::config::saved_failure(required)?));
             }
         }
         let mut desktop = desktop_policy::Policy::default();
@@ -3736,6 +3716,23 @@ impl Server {
             .collect();
         let wallpaper_keys =
             wallpapers::WallpaperKeys::default().refreshed(&desired, std::iter::empty());
+        let stopped_in = StoppedIn {
+            desktop: desktop_id,
+            engine: refusals.engine().to_owned(),
+            wallpapers: BTreeMap::new(),
+        };
+        // Another session or another engine can show what failed here: the
+        // wallpaper gets one new try.
+        let before = saved
+            .get(crate::config::STOPPED_IN_FIELD)
+            .and_then(|saved| <StoppedIn as serde::Deserialize>::deserialize(saved).ok())
+            .filter(|saved| saved.holds_in(&stopped_in));
+        stops.retain(|(name, _)| {
+            let stopped = before.as_ref().and_then(|saved| saved.wallpapers.get(name));
+            let now = desired.get(name).map(topology_refusals::refusal_key);
+            stopped.is_some() && stopped == now.as_ref().map(|key| &key.0)
+        });
+        let attempts = attempt::Attempts::restored(&desired, stops);
         Ok(Self {
             state,
             desired,
@@ -3744,14 +3741,14 @@ impl Server {
             accepted_work: None,
             pending_wallpapers: None,
             sound_only_outputs: BTreeSet::new(),
+            named_by_file: BTreeSet::new(),
             enabled,
             shared_desired: None,
             groups: BTreeMap::new(),
             group_candidates: BTreeMap::new(),
             memory_roots: wlr_host_env::memory::Roots::system(),
             group_terminal: std::collections::VecDeque::new(),
-            group_audio: BTreeMap::new(),
-            launches: BTreeSet::new(),
+            planned_around: BTreeSet::new(),
             active: BTreeMap::new(),
             candidates: BTreeMap::new(),
             quarantine: Vec::new(),
@@ -3768,13 +3765,13 @@ impl Server {
             test_counts: latency::TestCounts::default(),
             #[cfg(test)]
             test_shared_planning: false,
-            unclean_owner: unclean,
+            previous: None,
             previous_doubts,
             uncertain: false,
             store_owed: false,
             saved_runtime_active: unclean,
-            saved_output_recovery,
-            stop_output_recovery: None,
+            leaving_stops: None,
+            stopped_in,
             stopping_since: None,
             last_error: None,
             quiesce: None,
@@ -3784,8 +3781,9 @@ impl Server {
             pictures: pictures::Pictures::default(),
             recovery: owned_scope::Recovery::default(),
             service_epoch: None,
-            intent: None,
-            intent_restored: false,
+            memory: None,
+            settings: None,
+            desktop_keeper: None,
             installation: install::Installation::unconfigured(),
             desktop,
             signals: desktop_signals::Signals::new(desktop_signals::Environment::for_manager()),
@@ -3799,52 +3797,85 @@ impl Server {
             events: control::Outbox::default(),
             hub: None,
             rejections: rejection::Rejections::default(),
-            launch_budgets: BTreeMap::new(),
+            attempts,
             forgetting: BTreeSet::new(),
             // Keep start-up observations here until `serve` selects the registry store.
             seen_outputs: output_registry::OutputRegistry::default(),
             output_source: output_registry::OutputSource::default(),
             refusals,
-            separating: BTreeSet::new(),
             waker: crate::wake::Waker::new().context("creating manager loop wake fd")?,
         })
     }
 
     /// Takes the service over: its epoch and generation fence, then the
     /// answer to what the previous manager left in doubt.
-    fn enter_service(&mut self, epoch: service_recovery::Epoch, recovery: owned_scope::Recovery) {
+    fn enter_service(
+        &mut self,
+        epoch: service_recovery::Epoch,
+        recovery: owned_scope::Recovery,
+        previous: previous::Previous,
+    ) {
         self.service_epoch = Some(epoch);
         self.recovery = recovery;
-        self.settle_previous_cleanup();
+        self.previous = Some(previous);
+        if self.previous_gone(Instant::now()) && self.saved_runtime_active {
+            eprintln!(
+                "manager: the previous manager did not stop cleanly; none of its processes is left, starting from the saved state"
+            );
+        }
     }
 
-    /// The previous manager marked its Store clean, and the start-up census
-    /// found nothing in the service older than this manager: only both
-    /// together say that no process of an earlier one is left, which answers
-    /// every doubt about their end. A stop that waits for the user (a restart
-    /// limit, a wallpaper that failed before its first frame) stays (decision
-    /// `manager/quiesce-refuses-by-fact`).
-    fn settle_previous_cleanup(&mut self) {
-        if self.unclean_owner
-            || !self
-                .service_epoch
-                .as_ref()
-                .is_some_and(service_recovery::Epoch::previous_processes_gone)
-        {
-            return;
+    /// The processes of the previous manager have ended while this one waited
+    /// for them: what the user left enabled starts now.
+    fn poll_previous(&mut self, stop: &wlr_platform::StopToken) {
+        if self.previous_gone(Instant::now()) {
+            eprintln!("manager: no process of the previous manager is left");
+            self.start_saved(stop);
         }
-        for name in std::mem::take(&mut self.previous_doubts).into_keys() {
-            eprintln!(
-                "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
-            );
-            self.store_owed = true;
+    }
+
+    /// The wait for the previous manager is over. If everything was looked
+    /// through, that answers every doubt about the end of its processes. A
+    /// stop that waits for the user (a restart limit, a wallpaper that failed
+    /// before its first frame) stays (decision `manager/quiesce-refuses-by-fact`).
+    fn previous_gone(&mut self, now: Instant) -> bool {
+        let Some(previous) = &mut self.previous else {
+            return false;
+        };
+        let previous::Known::Gone { proven } = previous.check(now) else {
+            return false;
+        };
+        self.previous = None;
+        if proven {
+            for name in std::mem::take(&mut self.previous_doubts).into_keys() {
+                eprintln!(
+                    "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
+                );
+                self.store_owed = true;
+            }
+        }
+        true
+    }
+
+    /// The start-up restore. A refusal stays visible in the status and does
+    /// not stop the manager.
+    fn start_saved(&mut self, stop: &wlr_platform::StopToken) {
+        if let Err(error) = self.restore_intent(stop) {
+            eprintln!("manager: start-up restore failed: {error:#}");
+            self.last_error = Some(crate::manager::problem(
+                ProblemCode::RestoreFailed,
+                &bounded(&error),
+            ));
+        }
+        // What the restore has started stays where the file asks for the same.
+        if let Err(error) = self.begin_with_settings(stop) {
+            eprintln!("manager: the settings do not act yet: {error:#}");
         }
     }
 
     /// Applies this boot's saved desired state through the ordinary command
     /// path on an internal connection: only the saved-enabled outputs start
-    /// (`saved_intent_decision`, or the recovered epoch's exactly-once
-    /// decision after a crash). Nothing saved, nothing to do.
+    /// (`saved_intent_decision`). Nothing saved, nothing to do.
     fn restore_intent(&mut self, stop: &wlr_platform::StopToken) -> Result<()> {
         let Some(bytes) = self.store.read()? else {
             return Ok(());
@@ -3863,6 +3894,8 @@ impl Server {
                 config,
                 outputs: None,
                 origin: ApplyOrigin::Restore,
+                removed: BTreeSet::new(),
+                chosen: BTreeSet::new(),
             },
             stop,
         )
@@ -3895,14 +3928,14 @@ impl Server {
         // only when they differ from the defaults.
         self.desktop.manager().store_into(&mut desired);
         let (wallpapers, wallpaper_keys) = self.next_wallpapers();
-        let intent_desired = desired.clone();
         let mut doc = json!({"version":crate::config::STORE_VERSION,"revision":revision,
             "confirmed":serde_json::from_slice::<Value>(&confirmed.unwrap_or(&current).encode()?)?,
             "previous_confirmed":serde_json::from_slice::<Value>(&current.encode()?)?,
             "desired":desired,
             "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
         wallpapers.save_into(&mut doc)?;
-        match self.write_store(&mut doc, true)? {
+        self.save_stopped_in(&mut doc)?;
+        match self.write_store(&mut doc)? {
             Durability::Durable => {
                 self.wallpaper_keys = wallpaper_keys;
                 self.pending_wallpapers = None;
@@ -3915,32 +3948,12 @@ impl Server {
                 }
                 self.revision = revision;
                 self.saved_runtime_active = runtime_active;
-                self.saved_output_recovery
-                    .retain(|name| doc["failures"][name].get("recovery_required").is_some());
                 // The owed write is done only if this one carries the
                 // current `runtime_active`, not a caller's earlier value.
                 if runtime_active == self.runtime_active() {
                     self.store_owed = false;
                 }
-                // Once startup has restored the enabled set, a committed
-                // Store update can also update the disk-backed intent. Shared
-                // retirement can save failure facts during an accepted quiesce;
-                // keep those saves in the runtime Store before the reply.
-                if self.intent_restored
-                    && self.quiesce.is_none()
-                    && let Some(intent) = &mut self.intent
-                {
-                    // Handed to the intent writer, not written here. Not a
-                    // failure of this transaction: the boot Store already
-                    // holds it and rolling memory back would split the two.
-                    if let Err(error) = intent.record(intent::Intent {
-                        desired: intent_desired,
-                        enabled: self.enabled.clone(),
-                        wallpapers: self.wallpapers.clone(),
-                    }) {
-                        eprintln!("manager: saving boot-independent intent failed: {error:#}");
-                    }
-                }
+                self.note_stopped(false);
                 Ok(())
             }
             Durability::VisibleNotSynced(reason) => {
@@ -3953,40 +3966,51 @@ impl Server {
         }
     }
 
-    fn snapshot_stop_output_recovery(&mut self) {
-        self.stop_output_recovery = Some(
-            self.state
-                .outputs
-                .iter()
-                .filter_map(|(name, output)| {
-                    self.persistable_recovery_requirement(name, output)
-                        .map(|problem| (name.clone(), problem.clone()))
-                })
-                .collect(),
-        );
+    /// The saved stops of `document` hold in this session with this engine.
+    fn save_stopped_in(&mut self, document: &mut Value) -> Result<()> {
+        let stopped: BTreeMap<String, String> = document["failures"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, failure)| failure.get("recovery_required").is_some())
+            .filter_map(|(name, _)| {
+                Some((
+                    name.clone(),
+                    self.attempts.get(name)?.wanted_key().0.clone(),
+                ))
+            })
+            .collect();
+        let fields = document
+            .as_object_mut()
+            .context("saved state is not an object")?;
+        if !stopped.is_empty() {
+            self.stopped_in.wallpapers = stopped;
+            if self.stopped_in.desktop.is_partial() {
+                self.stopped_in.desktop = DesktopId::current();
+            }
+            fields.insert(
+                crate::config::STOPPED_IN_FIELD.into(),
+                serde_json::to_value(&self.stopped_in)?,
+            );
+        } else {
+            fields.remove(crate::config::STOPPED_IN_FIELD);
+        }
+        Ok(())
     }
 
-    /// The stop the next manager keeps. One whose automatic restart still
-    /// waits needs nobody: the next start is that restart. So does a launch
-    /// that gave up waiting for a process of this service to end.
-    fn persistable_recovery_requirement<'a>(
-        &self,
-        name: &str,
-        output: &'a crate::manager::Output,
-    ) -> Option<&'a wlr_control::protocol::Problem> {
-        if self.recovery.retry_pending(name) {
-            return None;
-        }
-        output
-            .recovery_required
-            .as_ref()
-            .filter(|problem| problem.code != ProblemCode::CleanupUnconfirmed)
+    fn keep_leaving_stops(&mut self) {
+        self.leaving_stops = Some(
+            self.attempts
+                .iter()
+                .filter_map(|(name, attempts)| Some((name.clone(), attempts.saved_stop()?.clone())))
+                .collect(),
+        );
     }
 
     /// The doubt the next manager inherits about the last process of `name`.
     /// An unclean marker says the same about every output.
     fn persistable_doubt(&self, name: &str) -> Option<&wlr_control::protocol::Problem> {
-        if self.unclean_owner || self.recovery.retry_pending(name) {
+        if self.restart_pending(name) {
             return None;
         }
         self.previous_doubts
@@ -4006,16 +4030,12 @@ impl Server {
                 if independent_only && !independent {
                     return None;
                 }
-                let required = if independent {
-                    match &self.stop_output_recovery {
-                        Some(required) => required.get(name),
-                        None if self.saved_output_recovery.contains(name) => {
-                            self.persistable_recovery_requirement(name, output)
-                        }
-                        None => None,
-                    }
-                } else {
-                    None
+                let required = match &self.leaving_stops {
+                    Some(stops) => stops.get(name),
+                    None => self
+                        .attempts
+                        .get(name)
+                        .and_then(attempt::Attempts::saved_stop),
                 };
                 let doubt = independent.then(|| self.persistable_doubt(name)).flatten();
                 let mut failure = json!(output.last_failure.as_ref().or(required).or(doubt)?);
@@ -4030,6 +4050,19 @@ impl Server {
                 Some((name.clone(), failure))
             })
             .collect()
+    }
+
+    /// [`Self::ensure_launch_marker`] for a launch that can wait: the Store that
+    /// cannot be written now may be written by the next pass. `false`: not yet.
+    fn launch_marker_ready(&mut self) -> Result<bool> {
+        match self.ensure_launch_marker() {
+            Ok(()) => Ok(true),
+            Err(error) if !self.uncertain => {
+                eprintln!("manager: a launch waits until the Store can be written: {error:#}");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Record unclean runtime before spawning, reusing the marker saved
@@ -4085,14 +4118,13 @@ impl Server {
             || !self.active.is_empty()
             || !self.candidates.is_empty()
             || !self.quarantine.is_empty()
-            || !self.launches.is_empty()
+            || !self.launches().is_empty()
             // An enabled independent output (a group is active only while
             // its process runs: the restart path owns a failed group).
             || self
                 .enabled
                 .iter()
                 .any(|name| self.desired_group_of(name).is_none())
-            || self.unclean_owner
     }
 
     fn status(&self) -> Result<Value> {
@@ -4107,7 +4139,7 @@ impl Server {
         let outputs = names.into_iter().map(|name| -> Result<Value> {
             let state = self.state.outputs.get(&name);
             let worker = self.candidates.get(&name).or_else(|| self.active.get(&name));
-            let stage = if self.unclean_owner || self.output_requires_recovery(&name) { "recovery-required" }
+            let stage = if self.output_requires_recovery(&name) { "recovery-required" }
                 else if let Some(group_stage)=self.group_output_stage(&name) {group_stage}
                 else { match worker.map(|worker| worker.stage) {
                     None => "stopped", Some(Stage::Launched | Stage::Waiting) => "waiting-for-output", Some(Stage::Content) => "preparing-content", Some(Stage::Preparing) => "preparing",
@@ -4153,7 +4185,7 @@ impl Server {
         let mut desktop_policy = self.desktop.status();
         desktop_policy["other_audio"] = self.signals.other_audio_status();
         let mut status = json!({"ok":true,"revision":self.revision,"durability_unknown":self.uncertain,"last_error":self.last_error.as_ref().and_then(|problem| problem.message.as_deref()),
-            "unconfirmed_previous_owner":self.unclean_owner,"outputs":outputs,"groups":self.group_status(),"group_history":self.group_history(),"group_history_omitted":0,"quarantine":quarantine,"owned_recovery":self.recovery.status(),"desktop_policy":desktop_policy,"desktop_source":self.signals.layout_status(),"compositor":self.signals.compositor_status(),"power_supply":self.signals.power_supply_status(),"session_lock":self.signals.lock_status(),"idle":self.signals.idle_status(),"service_recovery":self.service_epoch.as_ref().map(service_recovery::Epoch::status),"installation":serde_json::to_value(self.installation.status())?});
+            "unconfirmed_previous_owner":self.previous.is_some(),"waiting_for":self.previous.as_ref().map(previous::Previous::message),"outputs":outputs,"groups":self.group_status(),"group_history":self.group_history(),"group_history_omitted":0,"quarantine":quarantine,"owned_recovery":self.recovery.status(),"desktop_policy":desktop_policy,"desktop_source":self.signals.layout_status(),"compositor":self.signals.compositor_status(),"power_supply":self.signals.power_supply_status(),"session_lock":self.signals.lock_status(),"idle":self.signals.idle_status(),"service_recovery":self.service_epoch.as_ref().map(service_recovery::Epoch::status),"installation":serde_json::to_value(self.installation.status())?});
         let mut omitted = 0;
         loop {
             // send requires JSON < MAX_BYTES, then appends one newline. Only
@@ -4184,15 +4216,23 @@ impl Server {
         // The start-up restore brings the saved records back with the Store
         // itself; its keys are not checked again (a directory may be gone).
         let blocked = match &mut command {
-            ManagerCommand::Apply { config, origin, .. } if *origin != ApplyOrigin::Restore => {
-                self.stage_wallpaper_apply(config, *origin)?
-            }
+            ManagerCommand::Apply {
+                config,
+                origin,
+                removed,
+                ..
+            } if *origin != ApplyOrigin::Restore => self.stage_wallpaper_apply(config, removed)?,
             _ => BTreeSet::new(),
         };
+        let stops_all = matches!(command, ManagerCommand::Stop { outputs: None });
         let result = self.execute_command(conn, command, stop, &blocked);
+        if stops_all {
+            self.note_stopped(true);
+        }
         // A command that saved no intent drops its records with it.
         self.pending_wallpapers = None;
         self.sound_only_outputs.clear();
+        self.named_by_file.clear();
         result
     }
 
@@ -4212,19 +4252,12 @@ impl Server {
             ..
         } = &command
         {
-            let decision = match &mut self.service_epoch {
-                Some(epoch) if epoch.recovered_previous() => {
-                    epoch.recovered_restore(&self.store, config)?
-                }
-                _ => {
-                    let saved = self
-                        .store
-                        .read()?
-                        .map(|bytes| serde_json::from_slice::<Value>(&bytes))
-                        .transpose()?;
-                    service_recovery::saved_intent_decision(saved.as_ref(), config)
-                }
-            };
+            let saved = self
+                .store
+                .read()?
+                .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+                .transpose()?;
+            let decision = service_recovery::saved_intent_decision(saved.as_ref(), config);
             match decision {
                 service_recovery::StartupApply::Hold => return conn.finish(self),
                 service_recovery::StartupApply::Subset(enabled) => {
@@ -4242,16 +4275,31 @@ impl Server {
         if matches!(command, ManagerCommand::Quiesce) {
             return self.accept_quiesce(conn, stop);
         }
-        ensure!(
-            !self.unclean_owner,
-            control::Refusal::new(
-                ErrorCode::RecoveryRequired,
-                "previous manager cleanup is unconfirmed; recovery requires owned-scope verification, never PID adoption"
+        // What starts nothing is taken while the previous manager's processes
+        // still run; the start that follows them obeys it.
+        if let Some(previous) = &self.previous
+            && !restore
+            && !matches!(
+                command,
+                ManagerCommand::Stop { .. }
+                    | ManagerCommand::Pause { .. }
+                    | ManagerCommand::Resume { .. }
             )
-        );
-        // A manager-wide error blocks mutations until `recover`, except a
-        // fresh Start or Apply when nothing is owned any more: no process,
-        // scope or audio can conflict with it (decision `groups/start-apply-allowed-on-last-error`).
+        {
+            let mut reason = previous.message().to_owned();
+            if matches!(
+                command,
+                ManagerCommand::Apply {
+                    origin: ApplyOrigin::Settings,
+                    ..
+                }
+            ) {
+                reason.push_str("; nothing was changed, try again in a few seconds");
+            }
+            return Err(control::Refusal::new(ErrorCode::RecoveryRequired, reason).into());
+        }
+        // An error of the manager is only shown: what holds a launch back is the
+        // record of its output, or a named fault of the service itself.
         let owns_nothing = self.owns_nothing();
         if !matches!(command, ManagerCommand::Stop { .. }) && self.uncertain {
             return Err(control::Refusal::new(
@@ -4260,44 +4308,8 @@ impl Server {
             )
             .into());
         }
-        ensure!(
-            matches!(command, ManagerCommand::Stop { .. })
-                || self.last_error.is_none()
-                || matches!(
-                    command,
-                    ManagerCommand::Recover { .. }
-                        | ManagerCommand::Pause { .. }
-                        | ManagerCommand::Resume { .. }
-                        | ManagerCommand::DesktopPolicy { .. }
-                )
-                || (matches!(
-                    command,
-                    ManagerCommand::Start { .. } | ManagerCommand::Apply { .. }
-                ) && owns_nothing),
-            control::Refusal::new(
-                ErrorCode::RecoveryRequired,
-                unrecovered_error(
-                    self.last_error
-                        .as_ref()
-                        .and_then(|problem| problem.message.as_deref())
-                        .unwrap_or("unknown")
-                )
-            )
-        );
         let selected = command.outputs();
         let selects = |name: &str| selected.is_none_or(|set| set.contains(name));
-        if let ManagerCommand::DesktopPolicy { mode } = command {
-            let bytes = serde_json::to_vec(&desktop_policy::Policy::saved_value(mode))?;
-            if let Durability::VisibleNotSynced(reason) =
-                self.store.replace_desktop_policy(&bytes)?
-            {
-                self.uncertain = true;
-                bail!("desktop policy durability uncertain: {reason}");
-            }
-            self.configure_desktop(mode)?;
-            self.poll_desktop_policy()?;
-            return conn.finish(self);
-        }
         if matches!(
             command,
             ManagerCommand::Pause { .. } | ManagerCommand::Resume { .. }
@@ -4335,9 +4347,6 @@ impl Server {
                 .manual(&names, matches!(command, ManagerCommand::Pause { .. }))?;
             self.poll_desktop_policy()?;
             return conn.finish(self);
-        }
-        if let ManagerCommand::RemoveAssignment { outputs } = &command {
-            return self.remove_assignments(conn, outputs, stop);
         }
         // A desktop that cannot show a background refuses before anything is
         // started. Saved assignments are restored without this check: each output
@@ -4384,43 +4393,34 @@ impl Server {
                 .assignments;
                 (assignments, Some(Activation::Apply))
             }
-            ManagerCommand::Start { .. } => (
-                self.desired.values().cloned().collect(),
-                Some(Activation::Start),
-            ),
-            ManagerCommand::Recover { outputs } => {
-                let mut assignments = self.state.confirmed().assignments;
-                // A blocked assignment can be settled before ever showing a
-                // frame (decision `manager/rollback-before-first-frame`).
-                assignments.extend(
-                    self.desired
-                        .values()
-                        .filter(|assignment| {
-                            self.state
-                                .outputs
-                                .get(&assignment.output)
-                                .is_some_and(|output| {
-                                    output.confirmed.is_none()
-                                        && self.output_requires_recovery(&assignment.output)
-                                })
-                        })
-                        .cloned(),
-                );
-                // The implicit independent selection skips steady owners
-                // (decision `manager/recover-all-skips-healthy-outputs`).
-                if outputs.is_none() {
-                    assignments
-                        .retain(|assignment| !self.healthy_running_output(&assignment.output));
-                    if assignments.is_empty()
-                        && !self.desired.is_empty()
-                        && self
-                            .desired
-                            .keys()
-                            .all(|name| self.healthy_running_output(name))
-                    {
-                        return conn.finish(self);
-                    }
+            ManagerCommand::Start { outputs } => {
+                let mut assignments: Vec<_> = self.desired.values().cloned().collect();
+                // The others start; one that needs `recover` says so in the
+                // status. Named, or alone, its change ends with that reason.
+                let blocked =
+                    |assignment: &Assignment| self.launch_stop(&assignment.output).is_some();
+                if outputs.is_none() && !assignments.iter().all(blocked) {
+                    assignments.retain(|assignment| !blocked(assignment));
                 }
+                (assignments, Some(Activation::Start))
+            }
+            ManagerCommand::Recover { outputs } => {
+                // What the user wants, shown before or not. A healthy output is left
+                // alone, named or not (decision
+                // `manager/recover-all-skips-healthy-outputs`).
+                let named = |name: &String| outputs.as_ref().is_none_or(|set| set.contains(name));
+                let wanted = || self.desired.keys().filter(|name| named(name));
+                if wanted().next().is_some()
+                    && wanted().all(|name| self.healthy_running_output(name))
+                {
+                    return conn.finish(self);
+                }
+                let assignments = self
+                    .desired
+                    .values()
+                    .filter(|assignment| !self.healthy_running_output(&assignment.output))
+                    .cloned()
+                    .collect();
                 (assignments, Some(Activation::Recover))
             }
             ManagerCommand::Stop { .. } => (Vec::new(), None),
@@ -4475,6 +4475,7 @@ impl Server {
         // `protocol/v2-without-groups`, review H N21). So does the same one
         // chosen again for an output that needs `recover`.
         let chosen_again = self.chosen_again(&command)?;
+        let chosen = command.chosen().cloned().unwrap_or_default();
         let renewed: BTreeSet<String> = assignments
             .iter()
             .filter(|assignment| {
@@ -4486,7 +4487,9 @@ impl Server {
             .collect();
         if let Some(activation) = activation {
             ensure!(
-                !assignments.is_empty() || self.pending_wallpapers.is_some(),
+                !assignments.is_empty()
+                    || self.pending_wallpapers.is_some()
+                    || command.sets_manager(),
                 control::Refusal::new(ErrorCode::UnknownOutput, "no selected output assignments")
             );
             // Every output of the set or none (`apply` carries only the
@@ -4496,6 +4499,7 @@ impl Server {
                     !assignments
                         .iter()
                         .any(|assignment| &assignment.output == *name)
+                        && !self.healthy_running_output(name)
                 })
             {
                 return Err(control::Refusal::new(
@@ -4504,13 +4508,14 @@ impl Server {
                 )
                 .into());
             }
-            for assignment in &assignments {
-                let renewed = renewed.contains(&assignment.output);
-                self.check_assignment(activation, assignment, renewed)?;
+            if activation == Activation::Apply && !self.changes_wallpaper_sound() {
+                self.check_apply_starts_something(assignments.iter(), &chosen_again)?;
             }
-        }
-        if activation == Some(Activation::Recover) {
-            self.validate_recovery(&assignments)?;
+            // What runs or ends there now is no reason to refuse: the launch
+            // waits for it, and the change ends by the record of the output.
+            for assignment in &assignments {
+                self.check_content(assignment)?;
+            }
         }
         let offer = self
             .revision
@@ -4548,8 +4553,7 @@ impl Server {
                 .transpose()?
                 .flatten();
             let manager = manager.unwrap_or_else(|| self.desktop.manager());
-            let recovery_before = self.recovery.snapshot_intent();
-            let mut accepted_transitions = Vec::new();
+            let mut deferred = Vec::new();
             for assignment in &assignments {
                 // A live owner keeps its recovery intent on start.
                 if activation == Some(Activation::Start)
@@ -4560,30 +4564,11 @@ impl Server {
                 {
                     continue;
                 }
-                let restart_ready = self.recovery.restart_ready(&assignment.output)
-                    || (activation == Some(Activation::Apply)
-                        && self.recovery.replace_ready(&assignment.output));
-                let defer = activation == Some(Activation::Apply)
-                    && self.recovery.can_defer(&assignment.output);
-                let cooling_down = if restart_ready {
-                    self.recovery.retarget_closed(&assignment.output)
-                } else {
-                    self.recovery
-                        .change_intent(&assignment.output)
-                        .map(|()| false)
-                };
-                let cooling_down = match cooling_down {
-                    Ok(value) => value,
-                    Err(error) => {
-                        self.recovery.restore_intent(recovery_before);
-                        return Err(error);
-                    }
-                };
-                accepted_transitions.push((
-                    assignment.output.clone(),
-                    defer,
-                    restart_ready && !cooling_down,
-                ));
+                if activation == Some(Activation::Apply)
+                    && self.recovery.can_defer(&assignment.output)
+                {
+                    deferred.push(assignment.output.clone());
+                }
             }
             let previous_shared = self.shared_desired.clone();
             let previous_desired = self.desired.clone();
@@ -4603,14 +4588,13 @@ impl Server {
             let saved = if activation == Some(Activation::Apply) && !restore {
                 self.save_with_rejections(
                     |server| {
-                        server.arm_rejections_from(
+                        server.arm_rejections(
                             &group_edit::Desired::from_parts(
                                 &previous_desired,
                                 previous_shared.as_ref(),
                             ),
                             &previous_enabled,
                             &touched,
-                            Some(&recovery_before),
                         );
                     },
                     save,
@@ -4623,7 +4607,6 @@ impl Server {
                     self.shared_desired = previous_shared;
                     self.desired = previous_desired;
                     self.enabled = previous_enabled;
-                    self.recovery.restore_intent(recovery_before);
                 }
                 return Err(error);
             }
@@ -4631,11 +4614,27 @@ impl Server {
             // End any superseded change before owing the new revision for
             // each output (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&touched);
+            self.follow_command(
+                &touched,
+                &touched,
+                &previous_desired,
+                if activation == Some(Activation::Start) {
+                    if selected.is_some() {
+                        attempt::Asked::Start
+                    } else {
+                        attempt::Asked::StartAll
+                    }
+                } else if activation == Some(Activation::Recover) {
+                    attempt::Asked::Recover
+                } else {
+                    attempt::Asked::Edit
+                },
+                &chosen,
+            );
             let mut revoked = Vec::new();
             if activation == Some(Activation::Apply) {
                 for name in touched {
                     if let Some(ticket) = self.revoke_stale_output_candidate(&name) {
-                        self.queue_output_launch(&name);
                         revoked.push((name, ticket));
                     }
                 }
@@ -4648,7 +4647,7 @@ impl Server {
                 server.activate_independent(
                     activation,
                     assignments,
-                    accepted_transitions,
+                    deferred,
                     renewed,
                     owns_nothing,
                     sound_only_outputs,
@@ -4667,7 +4666,7 @@ impl Server {
         &mut self,
         activation: Option<Activation>,
         assignments: Vec<Assignment>,
-        accepted_transitions: Vec<(String, bool, bool)>,
+        deferred: Vec<String>,
         renewed: BTreeSet<String>,
         owns_nothing: bool,
         sound_only_outputs: BTreeSet<String>,
@@ -4681,161 +4680,89 @@ impl Server {
         // event and got no process ends `failed`; the failure is that
         // output's (its status), not a manager-wide `last_error` that
         // would refuse commands on healthy outputs.
-        let started = (|| -> Result<()> {
-            // Owner closure/state mutation starts only after intent publication.
-            for (output, defer, recovered) in accepted_transitions {
-                if defer {
-                    self.recovery.defer_apply(&output);
-                    self.state.cancel(&output);
-                }
-                if recovered {
-                    self.state.recovered(&output)?;
-                    self.store_owed |= self.saved_output_recovery.contains(&output);
-                }
-            }
-            // A new intent replaces the one whose failure required
-            // recovery, as `recover` does (`check_assignment` let it in). A
-            // requirement next to a pending transaction is left to `recover`.
-            for name in &renewed {
-                let pending = self.state.outputs.get(name);
-                if pending.is_some_and(|output| output.pending.is_some()) {
-                    self.answer_doubts(name);
-                } else {
-                    self.answer_recovery(name)?;
+        // Owner closure/state mutation starts only after intent publication.
+        for output in deferred {
+            self.recovery.close_all(&output);
+            self.state.cancel(&output);
+        }
+        // A new intent replaces the one whose failure required
+        // recovery, as `recover` does.
+        for name in &renewed {
+            self.answer_recovery(name);
+        }
+        if activation == Some(Activation::Recover) || owns_nothing {
+            // Accepted recover, or a fresh intent with nothing owned.
+            self.last_error = None;
+        }
+        if activation == Some(Activation::Recover) {
+            for assignment in &assignments {
+                self.recover_output(&assignment.output);
+                if self.owners(&assignment.output).showing.is_none() {
+                    self.state.recovered(&assignment.output);
                 }
             }
-            if activation == Some(Activation::Recover) || owns_nothing {
-                // Accepted recover, or a fresh intent with nothing owned.
-                self.last_error = None;
-            }
-            if activation == Some(Activation::Recover) {
-                for assignment in &assignments {
-                    self.answer_recovery(&assignment.output)?;
-                    self.state.recovered(&assignment.output)?;
-                }
-            }
-            for assignment in assignments {
-                if self.recovery.awaiting_retry(&assignment.output) {
-                    continue;
-                }
-                if self.recovery.can_defer(&assignment.output) {
-                    self.hand_over_or_stop_output_sound(&assignment.output);
-                    for worker in self
-                        .active
-                        .get_mut(&assignment.output)
-                        .into_iter()
-                        .chain(self.candidates.get_mut(&assignment.output))
-                        .chain(
-                            self.quarantine
-                                .iter_mut()
-                                .filter(|worker| worker.output == assignment.output),
-                        )
-                    {
-                        let _ = stop_worker(worker); // Exact held scope remains responsible for terminal proof.
-                    }
-                    // The launch follows that proof, whichever command asked for it.
-                    if !self.recovery.apply_queued(&assignment.output) {
-                        self.queue_output_launch(&assignment.output);
-                    }
-                    continue;
-                }
-                if activation == Some(Activation::Start)
-                    && self
-                        .active
-                        .get(&assignment.output)
-                        .is_some_and(Worker::keeps_running)
+        }
+        for assignment in assignments {
+            if let Some(leave) = self.closed_may_leave(&assignment.output) {
+                self.hand_over_or_stop_output_sound(&assignment.output);
+                for worker in self
+                    .active
+                    .get_mut(&assignment.output)
+                    .into_iter()
+                    .chain(self.candidates.get_mut(&assignment.output))
+                    .chain(
+                        self.quarantine
+                            .iter_mut()
+                            .filter(|worker| worker.output == assignment.output),
+                    )
                 {
-                    continue;
+                    // Closed before: only its end is waited for. The exact held
+                    // scope remains responsible for terminal proof.
+                    let _ = stop_worker(worker, leave);
                 }
-                // A previous owner whose retirement is not confirmed
-                // still holds the output (quarantine, a partial launch,
-                // a held generation without a live worker): the launch
-                // is owed and waits for it like any owed launch
-                // (`launch_output`), never a second owner next to it
-                // (review K3 B1). Its failure ends the change there.
-                let name = &assignment.output;
-                if activation == Some(Activation::Apply)
-                    && self.takes_sound_live(&assignment, &sound_only_outputs)
-                {
-                    // Its owed transaction settles `live` once the
-                    // worker took the sound (`settle_transactions`).
-                    continue;
-                }
-                self.retire_stale_output_candidate(name);
-                if self.output_requires_recovery(name) {
-                    self.fail_recovery_blocked_launch(&group_runtime::Launch::Output(name.clone()));
-                    continue;
-                }
-                if self.candidates.contains_key(name)
-                    || self.active.get(name).is_some_and(|worker| {
-                        worker.stage == Stage::Retiring || activation == Some(Activation::Start)
-                    })
-                    || self.quarantine.iter().any(|worker| worker.output == *name)
-                    || self.recovery.partial_output(name)
-                    || (!self.active.contains_key(name) && self.recovery.has_output(name))
-                    || !self.output_audio_launch_ready(&assignment)
-                    || self.launches_wait_for_display()
-                {
-                    self.launches
-                        .insert(group_runtime::Launch::Output(name.clone()));
-                    continue;
-                }
-                let ticket = self.state.begin(assignment.clone(), Instant::now())?;
-                if let Some(reason) = self.recovery.last_failure(&assignment.output) {
-                    self.state.failed(
-                        &assignment.output,
-                        wlr_control::protocol::ProblemCode::ProcessExited,
-                        &reason,
-                    )?;
-                }
-                if let Err(error) = self.spawn_output_candidate(&assignment, ticket) {
-                    // Accepted: the launch failure ends the output's
-                    // change `failed` and is shown in its status; the
-                    // command is not answered with it on top (decision
-                    // `protocol/v2-without-groups`, review H N1).
-                    self.cancel_controller_candidate(name);
-                    self.state.cancel(name);
-                    let reason = bounded(&error);
-                    eprintln!("manager: launch of output {name} failed: {error:#}");
-                    self.fail_transaction(
-                        &rejection::Subject::Output(name.clone()),
-                        wlr_control::protocol::RejectedCode::ActivationFailed,
-                        &reason,
-                    );
-                    if self.quarantine.iter().any(|worker| worker.output == *name)
-                        || self.recovery.has_output(name)
-                    {
-                        self.state.cleanup_refused(
-                            name,
-                            wlr_control::protocol::ProblemCode::LaunchFailed,
-                            &reason,
-                        )?;
-                    } else {
-                        self.state.failed(
-                            name,
-                            wlr_control::protocol::ProblemCode::LaunchFailed,
-                            &reason,
-                        )?;
-                    }
-                }
+                // The launch follows that proof, whichever command asked for it.
+                continue;
             }
-            Ok(())
-        })();
-        if let Err(error) = started {
+            if activation == Some(Activation::Start)
+                && self
+                    .active
+                    .get(&assignment.output)
+                    .is_some_and(Worker::keeps_running)
+            {
+                continue;
+            }
+            // A previous owner whose retirement is not confirmed
+            // still holds the output (quarantine, a partial launch,
+            // a held generation without a live worker): the launch
+            // is owed and waits for it like any owed launch
+            // (`launch_output`), never a second owner next to it
+            // (review K3 B1). Its failure ends the change there.
+            let name = &assignment.output;
+            if activation == Some(Activation::Apply)
+                && self.takes_sound_live(&assignment, &sound_only_outputs)
+            {
+                // Its owed transaction settles `live` once the
+                // worker took the sound (`settle_transactions`).
+                continue;
+            }
+            self.retire_stale_output_candidate(name);
+            if self.output_requires_recovery(name) {
+                self.fail_recovery_blocked_launch(&group_runtime::Launch::Output(name.clone()));
+                continue;
+            }
+        }
+        if let Err(error) = self.launch_owed(true) {
             eprintln!(
                 "manager: starting accepted revision {} failed: {error:#}",
                 self.revision
             );
             let stranded: Vec<String> = owed
                 .into_iter()
-                // By fact (review K3 NB4): a candidate started, a
-                // launch owed, a deferred apply queued, a restart in its
-                // backoff, or the output already shows its assignment.
+                // By fact (review K3 NB4): a candidate started, a launch
+                // owed, or the output already shows its assignment.
                 .filter(|name| {
                     !self.candidates.contains_key(name)
                         && !self.launch_owed_for(name)
-                        && !self.recovery.apply_queued(name)
-                        && !self.recovery.awaiting_retry(name)
                         && !(self.active.contains_key(name)
                             && self
                                 .state
@@ -4912,94 +4839,49 @@ impl Server {
                 };
                 let reason = bounded(&error);
                 eprintln!("manager output {name}: not started: {reason}");
-                self.state
-                    .failed(name, ProblemCode::RestoreFailed, &reason)?;
-                self.store_owed = true;
+                self.stop_launches(
+                    name,
+                    attempt::StopKind::Launch,
+                    ProblemCode::RestoreFailed,
+                    &reason,
+                )?;
             }
             held.insert(name.clone());
         }
         Ok(held)
     }
 
-    /// Checks one independent assignment before an `apply`, `start` or
-    /// `recover` offer: no incompatible launch or transaction holds the
-    /// output, the project resolves for a background, and recovery is not
-    /// required (except for `recover` and a `renewed` intent). A sound change
-    /// can apply during a pending launch and either update or replace it.
-    fn check_assignment(
+    /// The command under way brings sound records of its own.
+    fn changes_wallpaper_sound(&self) -> bool {
+        self.pending_wallpapers
+            .iter()
+            .flatten()
+            .any(|(key, audio)| self.wallpapers.audio(key) != *audio)
+    }
+
+    /// A document that leaves every wallpaper as it is, on outputs that all need
+    /// `recover`, would change nothing: it is refused, not accepted to fail.
+    fn check_apply_starts_something<'a>(
         &self,
-        activation: Activation,
-        assignment: &Assignment,
-        renewed: bool,
+        mut assignments: impl Iterator<Item = &'a Assignment>,
+        chosen_again: &BTreeSet<String>,
     ) -> Result<()> {
-        // Its launch then waits for the previous process, whatever is left of it.
-        let deferred =
-            activation != Activation::Recover && self.recovery.can_defer(&assignment.output);
+        let mut only_blocked = false;
+        let something = assignments.any(|assignment| {
+            let name = &assignment.output;
+            only_blocked = self.desired.get(name) == Some(assignment)
+                && self.enabled.contains(name)
+                && !chosen_again.contains(name)
+                && self.output_requires_recovery(name);
+            !only_blocked
+        });
         ensure!(
-            deferred || !self.recovery.partial_output(&assignment.output),
+            something || !only_blocked,
             control::Refusal::new(
-                ErrorCode::PendingTransaction,
-                "partial launch still owns this output"
+                ErrorCode::RecoveryRequired,
+                "every output of the document requires recovery: run recover"
             )
         );
-        ensure!(
-            deferred
-                || self
-                    .candidates
-                    .get(&assignment.output)
-                    .is_none_or(|worker| {
-                        activation == Activation::Apply
-                            && ((!renewed
-                                && (worker.sound_rebuild
-                                    || worker.launched.sound
-                                        != self.wallpaper_audio_with_edits(
-                                            assignment,
-                                            self.pending_wallpapers.as_ref(),
-                                        )))
-                                || (renewed
-                                    && (matches!(
-                                        worker.stage,
-                                        Stage::Launched
-                                            | Stage::Waiting
-                                            | Stage::Content
-                                            | Stage::Preparing
-                                            | Stage::Prepared
-                                            | Stage::Retiring
-                                    ) || self.completing_audio_visual_handoff(
-                                        &assignment.output,
-                                        worker.ticket,
-                                    ))))
-                    }),
-            control::Refusal::new(
-                ErrorCode::PendingTransaction,
-                "output has a pending transaction; stop it before replacing"
-            )
-        );
-        let kind = self.check_content(assignment)?;
-        // `renewed`: a new intent for the output, which clears its recovery
-        // requirement like `recover` (`Server::commit_desired`).
-        if activation != Activation::Recover && !renewed {
-            ensure!(
-                ((self.recovery.restart_ready(&assignment.output)
-                    || (activation == Activation::Apply
-                        && self.recovery.replace_ready(&assignment.output)))
-                    && !self
-                        .recovery
-                        .episode(&assignment.output)
-                        .is_some_and(owned_scope::Episode::awaits_recover))
-                    || (activation == Activation::Apply
-                        && self.recovery.can_defer(&assignment.output)
-                        && matches!(
-                            kind,
-                            wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Video
-                        ))
-                    || !self.output_requires_recovery(&assignment.output),
-                control::Refusal::new(
-                    ErrorCode::RecoveryRequired,
-                    "output requires explicit recovery"
-                )
-            );
-        }
         Ok(())
     }
 
@@ -5010,8 +4892,8 @@ impl Server {
     fn stop_outputs(&mut self, names: &BTreeSet<String>) -> Result<OutputFailures> {
         // Invalidate the entire selection before requesting any retirement.
         for name in names {
-            self.recovery.change_intent(name)?;
             self.enabled.remove(name);
+            self.end_pause(name);
             for worker in self
                 .candidates
                 .get(name)
@@ -5023,6 +4905,9 @@ impl Server {
         }
         let mut failures = OutputFailures::default();
         for name in names {
+            let Some(leave) = self.output_may_go_dark(name, None) else {
+                continue;
+            };
             self.hand_over_or_stop_output_sound(name);
             for worker in self
                 .candidates
@@ -5035,7 +4920,7 @@ impl Server {
                         .filter(|worker| &worker.output == name),
                 )
             {
-                stop_output_worker(worker, &mut failures);
+                stop_output_worker(worker, leave, &mut failures);
                 // A `start` right behind this `stop` already waits for it.
                 self.recovery.note(worker);
             }
@@ -5109,7 +4994,7 @@ impl Server {
     fn quiesce_not_ready(&self, error: anyhow::Error) -> anyhow::Error {
         let code = if self.uncertain {
             ErrorCode::DurabilityUncertain
-        } else if self.unclean_owner || self.recovery.shutdown_unclean() {
+        } else if self.recovery.shutdown_unclean() {
             ErrorCode::RecoveryRequired
         } else {
             ErrorCode::PendingTransaction
@@ -5117,15 +5002,16 @@ impl Server {
         control::refuse_as(code, error)
     }
     /// What the shutdown behind a quiesce cannot make good: the outcome of an
-    /// earlier write, the processes of an earlier manager and a generation
-    /// released without proof of its end. Everything this
+    /// earlier write and a generation released without proof of its end.
+    /// Processes of an earlier manager are not its matter: the next start
+    /// looks for them itself. Everything this
     /// manager owns is stopped by that shutdown, which certifies only proven
     /// cleanup (decision `manager/quiesce-refuses-by-fact`). So neither
     /// `recovery-required`, a restart backoff, an owed launch or `last_error`
     /// refuses a quiesce, nor does an independent process at any stage.
     fn quiesce_can_certify(&self) -> Result<()> {
         ensure!(
-            !self.unclean_owner && !self.uncertain && !self.recovery.shutdown_unclean(),
+            !self.uncertain && !self.recovery.shutdown_unclean(),
             "manager requires recovery before quiesce"
         );
         Ok(())
@@ -5237,7 +5123,7 @@ impl Server {
         let deadline = manager_io_deadline(Instant::now() + SHUTDOWN_GRACE);
         self.quiesce_grace_deadline = Some(deadline);
         let _io = ManagerIoDeadline::within(deadline);
-        self.snapshot_stop_output_recovery();
+        self.keep_leaving_stops();
         // Acceptance alone is not success. From here the owner must retire even
         // if the requester disconnects; no generic persist may rewrite history.
         // serve breaks before poll/advance; shutdown cancels pending candidates
@@ -5294,6 +5180,7 @@ impl Server {
             return Ok(());
         };
         let mut saved = saved.clone(); // Preserve the entire validated envelope and assignment order.
+        let before = saved.clone();
         let revision = quiesce
             .from_revision
             .checked_add(1)
@@ -5304,6 +5191,7 @@ impl Server {
             .as_object_mut()
             .context("saved failures missing")?
             .extend(self.saved_output_failures(true));
+        self.save_stopped_in(&mut saved)?;
         // A Shared quiesce certifies only after the genuine Shared
         // retirement; saved desired has no groups any more to tell it
         // (decision `shared/auto-topology`), runtime facts do (review K7-1).
@@ -5315,13 +5203,13 @@ impl Server {
                     .map(|bytes| serde_json::from_slice::<Value>(&bytes))
                     .transpose()?
                     .as_ref()
-                    == quiesce.saved.as_ref(),
+                    == Some(&before),
                 "Shared Store changed during accepted quiesce"
             );
             self.validate_shared_quiescent_terminal()?;
             ensure!(self.service_epoch.is_some(), "Shared service epoch missing");
         }
-        match self.write_store(&mut saved, shared)? {
+        match self.write_store(&mut saved)? {
             Durability::Durable => {
                 self.revision = revision;
                 self.saved_runtime_active = false;
@@ -5350,57 +5238,11 @@ impl Server {
             && !self.quarantine.iter().any(|worker| worker.output == name)
             && !self.recovery.closed(worker.ticket)
             && !self.recovery.partial_output(name)
-            && !self.recovery.apply_queued(name)
-            && !self
-                .recovery
-                .episode(name)
-                .is_some_and(|episode| episode.retry_pending() || episode.awaits_recover())
+            && !self.restart_pending(name)
             && self
                 .recovery
                 .group_generations(name)
                 .all(|request| request == worker.ticket.request)
-    }
-
-    fn validate_recovery(&self, assignments: &[Assignment]) -> Result<()> {
-        let recovery_required =
-            |message: &'static str| control::Refusal::new(ErrorCode::RecoveryRequired, message);
-        for assignment in assignments {
-            ensure!(
-                self.recovery
-                    .group_generations(&assignment.output)
-                    .all(|request| self.recovery.unprovable(request)),
-                recovery_required(
-                    "registered generation still requires owned retirement before recovery"
-                )
-            );
-            ensure!(
-                !self.quarantine.iter().any(|worker| {
-                    worker.output == assignment.output
-                        && !self.recovery.unprovable(worker.ticket.request)
-                }),
-                recovery_required("selected output cleanup remains unconfirmed")
-            );
-            ensure!(
-                !self.active.contains_key(&assignment.output),
-                recovery_required("stop owned active session before recovery")
-            );
-            let state = self
-                .state
-                .outputs
-                .get(&assignment.output)
-                .ok_or_else(|| recovery_required("unknown recovery output"))?;
-            ensure!(
-                state.pending.is_none(),
-                recovery_required("candidate still requires retirement")
-            );
-        }
-        ensure!(
-            self.recovery_audio_retired(assignments),
-            recovery_required(
-                "owned audio output still requires actual retirement before recovery"
-            )
-        );
-        Ok(())
     }
 
     fn spawn(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<Worker> {
@@ -5410,11 +5252,11 @@ impl Server {
         let source = self
             .recovery
             .register_launch(assignment, ticket, unshown.as_ref())?;
+        self.begin_tries(ticket.request, std::slice::from_ref(&assignment.output));
         let result = self.spawn_registered(assignment, ticket, source);
         if let Err(error) = &result {
             self.recovery.close(ticket, &bounded(error), Instant::now());
             self.recovery.abort_unsubmitted_audio(ticket.request);
-            self.recovery.block(&assignment.output, &bounded(error));
             self.cancel_controller_candidate(&assignment.output);
         }
         result
@@ -5431,7 +5273,17 @@ impl Server {
             owned_scope::LaunchSource::Spare(spare) => spare.token.clone(),
             owned_scope::LaunchSource::Parked(parked) => parked.token.clone(),
         };
-        let sound = self.wallpaper_audio_for(assignment);
+        let files = topology_refusals::FilesVersion::of(assignment);
+        let saved_sound = self.wallpaper_audio_for(assignment);
+        let silent = self.silent_for([assignment.output.as_str()]);
+        let sound = if silent {
+            crate::config::WallpaperAudio {
+                volume: 0,
+                ..saved_sound.clone()
+            }
+        } else {
+            saved_sound.clone()
+        };
         let (hosted, audio_receiver) = self
             .hosted_source(assignment, &sound, ticket, &token, None)?
             .unzip();
@@ -5453,7 +5305,9 @@ impl Server {
             self.quarantine_failed_launch(worker, &error);
             return Err(error);
         }
-        worker.launched.sound = sound;
+        worker.launched.sound = saved_sound;
+        worker.launched.silent = silent;
+        worker.launched.files = Some(files);
         worker.transaction_revision = self.rejections.owed(&assignment.output);
         Ok(worker)
     }
@@ -5473,7 +5327,7 @@ impl Server {
 
     /// The service epoch's admission of one worker launch (decision `shared/epoch-covers-video`);
     /// `None` without an epoch. An admission outside the service scope ends
-    /// the epoch's coverage before the launch.
+    /// the epoch's coverage.
     fn admit_service_launch(
         &mut self,
         assignment: &Assignment,
@@ -5482,7 +5336,7 @@ impl Server {
     ) -> Result<Option<service_recovery::Admission>> {
         self.service_epoch
             .as_mut()
-            .map(|epoch| epoch.admit(&self.store, assignment, message, generation_scoped))
+            .map(|epoch| epoch.admit(assignment, message, generation_scoped))
             .transpose()
     }
 
@@ -5544,8 +5398,7 @@ impl Server {
     /// Whether an independent worker can serve the desired sound and pointer
     /// policy. A queued replacement still needs to restore disabled sound.
     fn output_worker_matches(&self, worker: &Worker, assignment: &Assignment) -> bool {
-        !(worker.wallpaper_sound_disabled() && self.launch_owed_for(&assignment.output))
-            && self.generation_serves(worker, assignment)
+        self.generation_serves(worker, assignment)
     }
 
     /// Whether the running process `worker` (an independent worker or a
@@ -5553,7 +5406,8 @@ impl Server {
     /// wallpaper's sound route and the pointer policy (decision
     /// `shared/web-groups`).
     fn generation_serves(&self, worker: &Worker, assignment: &Assignment) -> bool {
-        self.worker_sound_matches(worker, assignment)
+        !worker.files_changed
+            && self.worker_sound_matches(worker, assignment)
             && self.worker_pointer_matches(worker, assignment)
     }
 
@@ -5689,11 +5543,12 @@ impl Server {
             error: None,
             exhausted: None,
             exhaustion_recorded: std::cell::Cell::new(false),
-            handoff_exhaustion: None,
             compositor_lost: false,
+            gpu_end: None,
             closed: false,
             stop: WorkerStop::NotRequested,
             candidate_retirement: CandidateRetirement::None,
+            refused: false,
             stop_error: None,
             stop_failures: WorkerStopFailures::default(),
             failure_reported: std::cell::Cell::new(None),
@@ -5706,8 +5561,10 @@ impl Server {
                 silent: false,
                 takes_pointer,
                 pointer_enabled,
+                files: None,
             },
             sound_rebuild: false,
+            files_changed: false,
             audio_hosted,
             audio_audible,
             audio_detached: None,
@@ -5752,7 +5609,9 @@ impl Server {
 
     /// Never loses the live owned child of a launch whose setup failed.
     fn quarantine_failed_launch(&mut self, mut worker: Worker, error: &anyhow::Error) {
-        let _ = stop_worker(&mut worker);
+        worker.error = Some(bounded(error));
+        let failed = Leave::failed(&worker);
+        let _ = stop_worker(&mut worker, failed);
         worker.error = Some(bounded(error));
         self.quarantine.push(worker);
     }
@@ -6133,10 +5992,10 @@ impl Server {
                 &bounded(&error),
             );
             let output_fault = !self.shared_quiesce()
-                && self.state.outputs.iter().any(|(name, output)| {
-                    self.audio.contains_key(name)
-                        && output.recovery_required.as_ref() == Some(&fault)
-                });
+                && self
+                    .audio
+                    .keys()
+                    .any(|name| self.launch_stop(name) == Some(&fault));
             if !output_fault {
                 return crate::web::finish(Err(error), self.poll_owned_recovery_saved());
             }
@@ -6151,7 +6010,6 @@ impl Server {
         let mut deferred: Result<()> = Ok(());
         let names: Vec<_> = self.active.keys().cloned().collect();
         for name in names {
-            self.keep_showing_worker(&name);
             let Some(mut worker) = self.active.remove(&name) else {
                 continue;
             };
@@ -6210,15 +6068,24 @@ impl Server {
             if (observation_failed || worker.exit.is_some())
                 && !matches!(worker.stage, Stage::Retiring | Stage::Failed)
             {
-                if !worker.confirmed_resource_exhaustion() {
+                if worker.confirmed_resource_exhaustion() {
+                    self.end_without_restart(&name, &worker);
+                } else {
                     self.recovery.failed_active(&worker);
+                    if !self.recovery.proves_extinction(worker.ticket) {
+                        // Nothing will prove the end of this process, so
+                        // nothing counts its failure either.
+                        self.end_without_restart(&name, &worker);
+                    }
                 }
                 self.controller_audio_owner_failed(&name, worker.ticket.request);
             }
             if let Err(error) = result {
                 let diagnostic = worker.retirement_diagnostic("active worker observation failed");
                 if worker.stop != WorkerStop::Escalated {
-                    let _ = stop_worker(&mut worker);
+                    worker.error.get_or_insert_with(|| diagnostic.clone());
+                    let failed = Leave::failed(&worker);
+                    let _ = stop_worker(&mut worker, failed);
                 }
                 let (code, diagnostic) =
                     worker.failure(ProblemCode::ObservationFailed, &diagnostic);
@@ -6227,8 +6094,10 @@ impl Server {
                     // and exit status.
                     Ok(())
                 } else {
-                    self.doubt_end(worker.ticket.request, code.clone(), &diagnostic);
-                    self.state.cancel(&name);
+                    if self.leaves_doubt(&worker) {
+                        self.doubt_end(worker.ticket.request, code.clone(), &diagnostic);
+                    }
+                    self.state.cancel_ticket(&name, worker.ticket);
                     self.state
                         .failed(&name, code, &diagnostic)
                         .map(|()| worker.stop_failures.mark_recorded())
@@ -6257,9 +6126,7 @@ impl Server {
                     && !worker.removal_requested
                     && !self.candidates.contains_key(&name)
                     && !self.output_held_by_group(&name)
-                    && !self.launch_owed_for(&name)
-                    && !self.recovery.apply_queued(&name)
-                    && !self.recovery.retry_pending(&name)
+                    && !self.restart_pending(&name)
                 {
                     self.fail_recovery_blocked_commit(
                         &name,
@@ -6342,7 +6209,12 @@ impl Server {
             };
             let owners = self.owners(&name);
             let showing = is_candidate(owners.showing);
-            let current = showing || is_candidate(owners.preparing);
+            // One whose channel closed owns nothing any more, and still is the
+            // process of the wanted wallpaper: its end is judged as such.
+            let ended = self.candidates.get(&name).is_some_and(|worker| {
+                worker.closed && !worker.refused && self.independent_candidate_wanted(&name, worker)
+            });
+            let current = showing || ended || is_candidate(owners.preparing);
             let audio_handoff = current && self.completing_audio_visual_handoff(&name, ticket);
             let Some(mut worker) = self.candidates.remove(&name) else {
                 continue;
@@ -6378,7 +6250,8 @@ impl Server {
                     // It did not end by itself, or did not say how.
                     worker.error.get_or_insert_with(|| bounded(error));
                     if !self.recovery.bounds_own_stop(&worker) {
-                        let _ = stop_worker(&mut worker);
+                        let failed = Leave::failed(&worker);
+                        let _ = stop_worker(&mut worker, failed);
                     }
                     if worker.stage != Stage::CleanupUnconfirmed {
                         worker.stage = Stage::Failed;
@@ -6390,7 +6263,7 @@ impl Server {
                 self.state.cancel_ticket(&name, worker.ticket);
                 // The assignment is not at fault: the restart shows it.
                 self.recovery.failed_active(&worker);
-                if carries_sound && !self.recovery.retry_pending(&name) {
+                if carries_sound && !self.restart_pending(&name) {
                     self.fail_transaction(
                         &rejection::Subject::Output(name.clone()),
                         wlr_control::protocol::RejectedCode::ActivationFailed,
@@ -6400,18 +6273,26 @@ impl Server {
                 let (code, diagnostic) = worker.failure(ProblemCode::ActivationFailed, reason);
                 worker.record_candidate_failure(&mut self.state, code, &diagnostic)
             } else if let Err(error) = result {
+                let failed = bounded(&error);
                 // A refusal already reported before escalation still owns
                 // the journal entry for this candidate.
                 let report_refusal =
                     worker.stop != WorkerStop::Escalated || worker.failure_reported.get().is_none();
-                let outcome = if current {
+                // A superseded one that was only told to show is no try of the
+                // wanted wallpaper.
+                let judged = current
+                    && (audio_handoff
+                        || worker.stage.irreversible_handoff()
+                        || worker.stage == Stage::CleanupUnconfirmed
+                        || self.independent_candidate_wanted(&name, &worker));
+                let outcome = if judged {
+                    worker.refused = true;
                     let withdrawal_started =
                         audio_handoff || self.controller_withdrawal_requested(&name);
                     self.cancel_controller_candidate(&name);
                     let diagnostic = bounded(&error);
                     let reason = worker.error.as_deref().unwrap_or(&diagnostic);
-                    let irreversible =
-                        withdrawal_started || showing || worker.stage.irreversible_handoff();
+                    let irreversible = withdrawal_started || worker.stage.irreversible_handoff();
                     let destructive = irreversible
                         || worker.stage == Stage::CleanupUnconfirmed
                         || worker.clean == Some(false);
@@ -6435,8 +6316,16 @@ impl Server {
                         if let Some(old) = self.active.remove(&name) {
                             self.recovery.note(&old);
                         }
+                        let wanted = self.independent_candidate_wanted(&name, &worker);
                         // The clean receipt can arrive before the child is reaped.
                         self.state.cancel_ticket(&name, worker.ticket);
+                        // No rollback is left, and another try needs the same
+                        // memory: a command asks for it.
+                        let problem =
+                            crate::manager::problem(failure_code.clone(), &failure_diagnostic);
+                        if wanted && let Some(attempts) = self.attempts_of(&name) {
+                            attempts.halt(attempt::StopKind::Launch, problem);
+                        }
                         if carries_sound && !self.launch_owed_for(&name) {
                             self.fail_transaction(&subject, code, &failure_diagnostic);
                         }
@@ -6459,7 +6348,7 @@ impl Server {
                         // takes the ordinary bounded restart.
                         let retry = if self.failed_for_the_display(&worker) {
                             self.recovery.failed_active(&worker);
-                            self.recovery.retry_pending(&name)
+                            self.restart_pending(&name)
                         } else {
                             irreversible
                                 && !withdrawal_started
@@ -6468,11 +6357,8 @@ impl Server {
                                 && self.recovery.proves_extinction(worker.ticket)
                                 && !self.output_held_by_group(&name)
                                 && self.desired_group_of(&name).is_none()
-                                && self.recovery.arm_retry_after_retirement(&name)
+                                && self.arm_retry(&name)
                         };
-                        if !retry {
-                            self.recovery.block(&name, reason);
-                        }
                         if audio_handoff {
                             self.fail_audio_handoff_transaction(
                                 &name,
@@ -6483,16 +6369,23 @@ impl Server {
                             self.fail_transaction(&subject, code, reason);
                         }
                         self.store_owed |= withdrawal_started;
-                        let outcome = if worker.stage == Stage::CleanupUnconfirmed && !audio_handoff
+                        let outcome = if worker.stage == Stage::CleanupUnconfirmed
+                            && !audio_handoff
+                            && self.leaves_doubt(&worker)
                         {
                             Ok(()) // Recorded with the quarantine below.
                         } else {
-                            self.state.candidate_cleanup_refused(
-                                &name,
-                                worker.ticket,
-                                failure_code,
-                                &failure_diagnostic,
-                            )
+                            self.state.cancel_ticket(&name, worker.ticket);
+                            if retry {
+                                self.state.failed(&name, failure_code, &failure_diagnostic)
+                            } else {
+                                self.stop_launches(
+                                    &name,
+                                    attempt::StopKind::Repeats,
+                                    failure_code,
+                                    &failure_diagnostic,
+                                )
+                            }
                         };
                         let disposition = if outcome.is_err() {
                             "failed to record recovery-required after destructive handoff failure"
@@ -6510,23 +6403,11 @@ impl Server {
                         self.state.cancel_ticket(&name, worker.ticket);
                         let failed = worker.record_candidate_failure(
                             &mut self.state,
-                            failure_code,
+                            failure_code.clone(),
                             &failure_diagnostic,
                         );
-                        // Before the old wallpaper retired: the saved intent goes
-                        // back to it (decision `manager/rollback-before-first-frame`),
-                        // whether its process still shows or already died; the
-                        // previous assignment then lives by its own recovery
-                        // policy, which the refused candidate does not block.
-                        // A rollback prevents the refused assignment from restarting.
-                        let rejected = self.reject_assignment(&subject, code, reason);
-                        if !matches!(rejected, Ok(true)) {
-                            self.recovery.block(&name, reason);
-                        }
-                        // reject_assignment settles the owed events on error.
-                        if matches!(rejected, Ok(false)) {
-                            self.fail_transaction(&subject, code, reason);
-                        }
+                        let problem = crate::manager::problem(failure_code, &failure_diagnostic);
+                        let rejected = self.refuse_candidate(&name, code, reason, problem);
                         let disposition = match &rejected {
                             Ok(true) => "rolled back to the previous assignment",
                             Ok(false) => "blocked: no rollback available",
@@ -6546,7 +6427,9 @@ impl Server {
                     Ok(())
                 };
                 if !self.recovery.bounds_own_stop(&worker) {
-                    let _ = stop_worker(&mut worker);
+                    worker.error.get_or_insert(failed);
+                    let failed = Leave::failed(&worker);
+                    let _ = stop_worker(&mut worker, failed);
                 }
                 if worker.stage != Stage::CleanupUnconfirmed {
                     worker.stage = Stage::Failed;
@@ -6576,7 +6459,7 @@ impl Server {
                 self.quarantine_candidate(worker);
                 crate::web::finish(cleanup, self.persist(None, self.runtime_active()))
             } else if worker.stage == Stage::Active {
-                if self.recovery.retry_after_retirement_succeeded(&name) {
+                if self.wallpaper_shown(&name) {
                     journal(&format!(
                         "manager output {name}: automatic retry after destructive retirement succeeded (request={})",
                         worker.ticket.request
@@ -6587,7 +6470,11 @@ impl Server {
             } else if worker.exit.is_some() {
                 let cleanup_unconfirmed = worker.clean != Some(true);
                 let needs_recovery = self.leaves_doubt(&worker);
-                let exited = self.candidate_exited(&name, &worker, needs_recovery);
+                let mut exited = self.candidate_exited(&name, &worker, needs_recovery);
+                if !needs_recovery {
+                    exited =
+                        crate::web::finish(exited, self.refuse_ended_candidate(&name, &worker));
+                }
                 if needs_recovery
                     && !failure_reported
                     && worker.stage != Stage::Failed
@@ -6644,22 +6531,6 @@ impl Server {
         crate::web::finish(deferred, self.poll_owned_recovery_saved())
     }
 
-    /// A command gives its output a new intent before it is known whether
-    /// that needs another process. When the running worker alone shows what
-    /// the output wants (the change was rejected or taken back, or was
-    /// applied live), the intent is that worker's: its crash is restarted
-    /// (decision `manager/kept-process-holds-the-intent`).
-    fn keep_showing_worker(&mut self, name: &str) {
-        let Some(ticket) = self.active.get(name).map(|worker| worker.ticket) else {
-            return;
-        };
-        if self.recovery.holds_earlier_intent(ticket)
-            && self.independent_shows_wanted_assignment(name, ticket)
-        {
-            self.recovery.keep_for_current_intent(ticket);
-        }
-    }
-
     /// The active worker on `name` left `active` for good after its exit,
     /// seen either by the active poll or by `poll_owned_recovery` retiring
     /// its generation, whichever observes the exit first. The state records
@@ -6688,7 +6559,12 @@ impl Server {
         } else if !retiring {
             let diagnostic = worker.retirement_diagnostic(unexpected);
             let (code, diagnostic) = worker.failure(ProblemCode::ProcessExited, &diagnostic);
-            self.state.cleanup_refused(name, code, &diagnostic)?;
+            self.state.cancel_ticket(name, worker.ticket);
+            if self.shows_an_earlier_try(name, worker) || self.restart_pending(name) {
+                self.state.failed(name, code, &diagnostic)?;
+            } else {
+                self.stop_launches(name, attempt::StopKind::Repeats, code, &diagnostic)?;
+            }
             (worker.clean != Some(true), None)
         } else if worker.retirement_confirmed() {
             self.state.stopped(name)?;
@@ -6701,8 +6577,10 @@ impl Server {
             let diagnostic =
                 worker.retirement_diagnostic("owned worker cleanup was not acknowledged");
             let (code, diagnostic) = worker.failure(ProblemCode::CleanupUnconfirmed, &diagnostic);
-            self.doubt_end(worker.ticket.request, code.clone(), &diagnostic);
-            self.state.cancel(name);
+            if self.leaves_doubt(worker) {
+                self.doubt_end(worker.ticket.request, code.clone(), &diagnostic);
+            }
+            self.state.cancel_ticket(name, worker.ticket);
             self.state.failed(name, code, &diagnostic)?;
             (true, None)
         };
@@ -6720,6 +6598,80 @@ impl Server {
         worker.stop_failures.mark_recorded();
         self.store_owed = true;
         Ok(unconfirmed)
+    }
+
+    /// `worker` of `name` ended by itself and no restart follows: only a command
+    /// starts its wallpaper again.
+    fn end_without_restart(&mut self, name: &str, worker: &Worker) {
+        if self.shows_an_earlier_try(name, worker) || self.launch_blocked(name) {
+            return;
+        }
+        let reason = worker.retirement_diagnostic("active worker ended unexpectedly");
+        let (code, reason) = worker.failure(ProblemCode::ProcessExited, &reason);
+        let problem = crate::manager::problem(code, &reason);
+        if let Some(attempts) = self.attempts_of(name) {
+            attempts.halt(attempt::StopKind::Launch, problem);
+        }
+    }
+
+    /// `worker` was started for a wallpaper that `name` no longer wants: its end
+    /// says nothing about the wanted one.
+    fn shows_an_earlier_try(&self, name: &str, worker: &Worker) -> bool {
+        let number = self.try_of(worker.ticket.request, name);
+        let wanted = self.attempts.get(name).map(attempt::Attempts::number);
+        number.is_some() && wanted.is_some() && number != wanted
+    }
+
+    /// The candidate of `name` failed before the old wallpaper retired: the saved
+    /// intent goes back to that (decision
+    /// `manager/rollback-before-first-frame`), whether its process still shows
+    /// or already died; the previous assignment then lives by its own recovery
+    /// policy. `false`: there is nothing to go back to, and the refused
+    /// wallpaper is stopped with `problem`.
+    fn refuse_candidate(
+        &mut self,
+        name: &str,
+        code: wlr_control::protocol::RejectedCode,
+        reason: &str,
+        problem: wlr_control::protocol::Problem,
+    ) -> Result<bool> {
+        let subject = rejection::Subject::Output(name.to_owned());
+        let rejected = self.reject_assignment(&subject, code, reason);
+        if !matches!(rejected, Ok(true)) && !self.keep_what_shows(&[name.to_owned()]).is_empty() {
+            self.refuse_try(name, false, attempt::StopKind::of_refusal(code), problem);
+        }
+        // reject_assignment settles the owed events on error.
+        if matches!(rejected, Ok(false)) {
+            self.fail_transaction(&subject, code, reason);
+        }
+        rejected
+    }
+
+    /// The candidate `worker` ended before its first frame and nobody has judged
+    /// that yet: nothing it did was an error of its own poll.
+    fn refuse_ended_candidate(&mut self, name: &str, worker: &Worker) -> Result<()> {
+        if worker.exit.is_none()
+            || worker.refused
+            || worker.superseded()
+            || matches!(worker.stage, Stage::Retiring | Stage::Failed)
+            || worker.stage.irreversible_handoff()
+            || self.failed_for_the_display(worker)
+        {
+            return Ok(());
+        }
+        let reason = self.recovery.end_reason(worker.ticket).map_or_else(
+            || worker.retirement_diagnostic("the wallpaper process ended before its first frame"),
+            str::to_owned,
+        );
+        let (code, diagnostic) = worker.failure(ProblemCode::ActivationFailed, &reason);
+        let problem = crate::manager::problem(code, &diagnostic);
+        let refused = self.refuse_candidate(
+            name,
+            wlr_control::protocol::RejectedCode::ActivationFailed,
+            &reason,
+            problem,
+        );
+        refused.map(drop)
     }
 
     /// The candidate on `name` left `candidates` for good after its exit,
@@ -6783,14 +6735,8 @@ impl Server {
             return self.record_superseded_candidate_cleanup(worker, code, reason);
         }
         let name = &worker.output;
-        // A rejected candidate leaves the stop of the assignment its output went
-        // back to. Otherwise the restart this failure paused is gone, and the
-        // doubt, then the blocked restart, say why.
         if !self.recovery.superseded(worker.ticket) {
-            self.recovery.block_retry_after_retirement(name);
-            if let Some(output) = self.state.outputs.get_mut(name) {
-                output.recovery_required = None;
-            }
+            self.stop_armed_retry(name);
         }
         self.doubt_end(worker.ticket.request, code.clone(), reason);
         self.state.cancel_ticket(name, worker.ticket);
@@ -6883,7 +6829,7 @@ impl Server {
         self.state.cancel_ticket(name, worker.ticket);
         self.state.failed(name, code, reason)?;
         if !waiting_for_scope {
-            self.recovery.block_retry_after_retirement(name);
+            self.stop_armed_retry(name);
             // One a command has answered for bounds that command's wait itself.
             let answered = self.recovery.doubt(request);
             if answered.is_none_or(|doubt| !doubt.answered_for(name)) {
@@ -6914,14 +6860,9 @@ impl Server {
             || group_runtime::Launch::Output(name.to_owned()),
             group_runtime::Launch::Group,
         );
-        if self.launches.contains(&launch) || self.recovery.apply_queued(name) {
-            self.stop_waiting_launch(name, reason);
-        }
-        self.recovery.block_waiting_apply(name, reason);
-        if self.launches.contains(&launch) {
-            if let group_runtime::Launch::Group(id) = &launch {
-                self.recovery.block(&format!("@shared:{id}"), reason);
-            }
+        if self.launch_owed_for(name) {
+            // The change is over, the wallpaper is still wanted: it starts once
+            // the end is proven.
             self.fail_recovery_blocked_launch(&launch);
         } else if self.rejections.owes(name) {
             self.fail_recovery_blocked_commit(name, reason);
@@ -7024,7 +6965,7 @@ impl Server {
             // replacement's teardown independently of the member's barrier.
             self.state.cancel_ticket(name, worker.ticket);
             self.cancel_controller_candidate(name);
-            if let Err(error) = stop_worker(worker) {
+            if let Err(error) = stop_worker(worker, Leave::too_late()) {
                 eprintln!("manager output {name}: stopping blocked replacement: {error:#}");
             }
             return Ok(());
@@ -7054,6 +6995,7 @@ impl Server {
             });
             bail!("owned worker {stage:?} deadline elapsed");
         }
+        let mut presented = false;
         apply_worker_events(worker, |worker, event| {
             if event["event"] == "visual-withdrawn" {
                 return record_retirement(worker, event);
@@ -7173,37 +7115,9 @@ impl Server {
                     } else if worker.stage == Stage::Prepared {
                         self.state.activated(name, worker.ticket, now)?;
                         worker.stage = Stage::Submitted;
-                        if self.active.contains_key(name) {
-                            // Same-layer submission is not a compositor takeover proof.
-                            // This marks the explicit irreversible retirement boundary.
-                            worker.stage = Stage::RetiringOld;
-                            // The old process parks or stops; a park that
-                            // does not complete stops it after `PARK_LIMIT`.
-                            let parking = self.leave_output(name);
-                            let limit = Duration::from_secs(10)
-                                + if parking {
-                                    owned_scope::PARK_LIMIT
-                                } else {
-                                    Duration::ZERO
-                                };
-                            worker.deadline = Some(now + limit);
-                        } else if replaces_member {
-                            // Both Shared handoffs detach the member after this
-                            // frame. Its siblings keep showing in the same root.
-                            worker.replaces_member = true;
-                            worker.stage = Stage::RetiringOld;
-                            // The member owns the detach deadline. A missed receipt
-                            // cannot interrupt the replacement's display.
-                            worker.deadline = None;
-                            if let Err(error) = self.release_output_member(name) {
-                                if !staged {
-                                    return Err(error);
-                                }
-                                // The K6 handoff still waits for withdrawal or scope extinction.
-                                eprintln!(
-                                    "manager output {name}: detaching the Shared member: {error:#}"
-                                );
-                            }
+                        if self.active.contains_key(name) || replaces_member {
+                            // It takes over below, unless it left meanwhile.
+                            presented = true;
                         } else {
                             self.state.retired_old(name, worker.ticket)?;
                             worker.stage = Stage::Confirming;
@@ -7232,6 +7146,40 @@ impl Server {
         })?;
         if worker.compositor_lost {
             return Ok(()); // The caller records the compositor loss as the candidate failure.
+        }
+        if presented && worker.stage == Stage::Submitted && !worker.closed && worker.exit.is_none()
+        {
+            // Same-layer submission is not a compositor takeover proof.
+            // This marks the explicit irreversible retirement boundary.
+            worker.stage = Stage::RetiringOld;
+            if self.active.contains_key(name) {
+                // The old process parks or stops; a park that
+                // does not complete stops it after `PARK_LIMIT`.
+                let shown = Shown::by(worker).expect("its frame is up");
+                let parking = self.leave_output(name, shown);
+                let limit = Duration::from_secs(10)
+                    + if parking {
+                        owned_scope::PARK_LIMIT
+                    } else {
+                        Duration::ZERO
+                    };
+                worker.deadline = Some(now + limit);
+            } else {
+                // Both Shared handoffs detach the member after this
+                // frame. Its siblings keep showing in the same root.
+                worker.replaces_member = true;
+                // The member owns the detach deadline. A missed receipt
+                // cannot interrupt the replacement's display.
+                worker.deadline = None;
+                let shown = Shown::by(worker).expect("its frame is up");
+                if let Err(error) = self.release_output_member(name, shown) {
+                    if !staged {
+                        return Err(error);
+                    }
+                    // The K6 handoff still waits for withdrawal or scope extinction.
+                    eprintln!("manager output {name}: detaching the Shared member: {error:#}");
+                }
+            }
         }
         ensure!(
             worker.stage != Stage::CleanupUnconfirmed,
@@ -7264,36 +7212,30 @@ impl Server {
                 worker.stage = Stage::Confirming;
                 worker.deadline = Some(now + Duration::from_secs(10));
             } else if released == Some(Released::Exited) {
-                let old = self
-                    .active
-                    .get(name)
-                    .context("retiring old session identity missing")?;
+                let old = self.active.remove(name).expect("just looked at");
+                self.recovery.note(&old);
                 let cleanup_confirmed = old.retirement_confirmed();
-                if old.exhausted.is_some() || (cleanup_confirmed && old.stop_failures.unrecorded())
-                {
-                    let reason = if cleanup_confirmed {
-                        "old session failed during retirement"
+                // The next wallpaper shows already: how the previous one ended is
+                // told, and takes no picture off.
+                if old.exhausted.is_some() || old.stop_failures.unrecorded() || !cleanup_confirmed {
+                    let (code, reason) = if cleanup_confirmed {
+                        let reason = "old session failed during retirement";
+                        (ProblemCode::ProcessExited, reason)
                     } else {
-                        "old session cleanup was not acknowledged"
+                        let reason = "old session cleanup was not acknowledged";
+                        (ProblemCode::CleanupUnconfirmed, reason)
                     };
                     let diagnostic = old.retirement_diagnostic(reason);
-                    let (code, diagnostic) = old.failure(ProblemCode::ProcessExited, &diagnostic);
-                    if !cleanup_confirmed {
-                        let diagnostic = worker.handoff_exhaustion.insert(diagnostic.into_owned());
-                        bail!("{diagnostic}");
+                    let (code, diagnostic) = old.failure(code, &diagnostic);
+                    if !cleanup_confirmed && self.leaves_doubt(&old) {
+                        self.doubt_end(old.ticket.request, code.clone(), &diagnostic);
                     }
                     self.state.failed(name, code, &diagnostic)?;
-                    self.store_owed |= old.stop_failures.any();
+                    self.store_owed = true;
                 }
-                ensure!(
-                    cleanup_confirmed,
-                    "old session cleanup refused: {}",
-                    old.error
-                        .as_deref()
-                        .unwrap_or("missing clean retirement acknowledgement")
-                );
-                self.recovery.note(old);
-                self.active.remove(name);
+                if !cleanup_confirmed {
+                    self.quarantine.push(old);
+                }
                 self.state.retired_old(name, worker.ticket)?;
                 // A change replaced the wallpaper of this output.
                 self.recovery.output_switched(now);
@@ -7334,8 +7276,8 @@ impl Server {
                 format_args!(r#","quiesce":{}"#, self.quiesce.is_some()),
             );
         }
-        if self.stop_output_recovery.is_none() {
-            self.snapshot_stop_output_recovery();
+        if self.leaving_stops.is_none() {
+            self.keep_leaving_stops();
         }
         self.interrupt_transactions("superseded by manager shutdown");
         self.recovery.stop_all(if self.quiesce.is_some() {
@@ -7359,12 +7301,6 @@ impl Server {
         let mut errors = Vec::new();
         if let Err(error) = group_stop {
             errors.push(bounded(&error));
-        }
-        if self.unclean_owner {
-            errors.push(
-                "previous owner cleanup remains unconfirmed; refusing to clear its runtime marker"
-                    .into(),
-            );
         }
         for name in self.candidates.keys() {
             self.state.cancel(name);
@@ -7450,7 +7386,6 @@ impl Server {
         }
         let mut cleanup_complete = self.groups.is_empty()
             && self.group_candidates.is_empty()
-            && !self.unclean_owner
             && self.audio.is_empty()
             && !self.recovery.has_owners();
         for worker in self
@@ -7866,16 +7801,17 @@ fn record_retirement(worker: &mut Worker, event: &Value) -> Result<()> {
     } else if event["event"] == "retired" {
         // The whole frame is checked before any state changes: a refused
         // receipt leaves the worker as it was.
-        let compositor_lost = match event.get("cause") {
+        let cause = match event.get("cause") {
             Some(cause) => {
                 ensure!(
                     event["ok"] == false,
                     "successful retirement has a failure cause"
                 );
-                <WorkerFailureCause as serde::Deserialize>::deserialize(cause)?
-                    == WorkerFailureCause::CompositorLost
+                Some(<WorkerFailureCause as serde::Deserialize>::deserialize(
+                    cause,
+                )?)
             }
-            None => false,
+            None => None,
         };
         let exhausted = match event.get("exhausted") {
             Some(limit) => {
@@ -7890,7 +7826,14 @@ fn record_retirement(worker: &mut Worker, event: &Value) -> Result<()> {
         let clean = event["clean"]
             .as_bool()
             .context("cleanup receipt missing")?;
-        worker.compositor_lost |= compositor_lost;
+        match cause {
+            Some(WorkerFailureCause::CompositorLost) => worker.compositor_lost = true,
+            Some(WorkerFailureCause::GpuLost) => worker.gpu_end = Some(GpuEnd::Lost),
+            Some(WorkerFailureCause::GpuOutOfMemory) => {
+                worker.gpu_end = Some(GpuEnd::OutOfMemory);
+            }
+            None => {}
+        }
         worker.exhausted = worker.exhausted.or(exhausted);
         worker.clean = Some(clean);
         if let Some(error) = event["error"].as_str().filter(|error| !error.is_empty()) {
@@ -7983,9 +7926,9 @@ impl ExecutionFailures<'_> {
     }
 }
 
-fn stop_output_worker(worker: &mut Worker, failures: &mut OutputFailures) {
+fn stop_output_worker(worker: &mut Worker, leave: Leave, failures: &mut OutputFailures) {
     worker.removal_requested = true;
-    if let Err(error) = stop_worker(worker) {
+    if let Err(error) = stop_worker(worker, leave) {
         let output = &worker.output;
         let pid = worker.owned.id();
         failures.record(
@@ -8001,12 +7944,12 @@ fn stop_output_worker(worker: &mut Worker, failures: &mut OutputFailures) {
     }
 }
 
-fn stop_worker(worker: &mut Worker) -> Result<()> {
+fn stop_worker(worker: &mut Worker, leave: Leave) -> Result<()> {
     let drained = apply_worker_events(worker, record_retirement);
-    request_worker_stop(worker, drained)
+    request_worker_stop(worker, leave, drained)
 }
 
-fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
+fn request_worker_stop(worker: &mut Worker, _: Leave, drained: Result<()>) -> Result<()> {
     if worker.stop == WorkerStop::Escalated {
         return drained;
     }
@@ -8095,9 +8038,10 @@ fn incomplete_v3_store_is_refused_by_recovery_and_runtime() {
             store.replace(&bytes).unwrap(),
             Durability::Durable
         ));
-        let runtime_error = Server::restore(store, &directory, false)
-            .err()
-            .unwrap_or_else(|| panic!("runtime accepted Store without {missing}"));
+        let runtime_error =
+            Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1))
+                .err()
+                .unwrap_or_else(|| panic!("runtime accepted Store without {missing}"));
         assert_eq!(runtime_error.to_string(), recovery_error.to_string());
     }
 }

@@ -543,7 +543,7 @@ impl ClockPolicy {
 /// The display process's GPU: opened once on the adapter the process policy
 /// chose before any surface. Every surface — an independent output, each
 /// member of a group, a reconnected surface — must admit this adapter.
-pub(crate) struct Adapter(Arc<wlr_render::Gpu>);
+pub(crate) struct Adapter(pub(super) Arc<wlr_render::Gpu>);
 
 /// The GPU a display command hands to its display host. A command that loads
 /// its content first starts opening it on a thread meanwhile
@@ -622,6 +622,11 @@ impl Adapter {
         Ok(Self(Arc::new(
             policy.open()?.with_pipeline_store(pipelines),
         )))
+    }
+
+    /// How the process's device ended; `None` while it can be used.
+    pub(super) fn device_end(&self) -> Option<wlr_render::DeviceEnd> {
+        self.0.device_end()
     }
 
     /// A sink on `target`, its capabilities on the adapter and the GPU it

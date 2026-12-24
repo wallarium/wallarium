@@ -131,6 +131,8 @@ pub(in crate::manager_runtime) struct Wants {
     pub(in crate::manager_runtime) sound: crate::config::WallpaperAudio,
     /// The manager and the assignment enable pointer input.
     pub(in crate::manager_runtime) pointer: bool,
+    /// The files of the wallpaper as they are now.
+    pub(in crate::manager_runtime) files: super::super::topology_refusals::FilesVersion,
 }
 
 /// What a parked process can show again: the assignment it showed on its
@@ -142,8 +144,8 @@ pub(in crate::manager_runtime) struct ParkKey {
 
 impl ParkKey {
     /// Whether the process serves a launch of `assignment` that `wants` it:
-    /// the same assignment on the same output, its sound's route and its
-    /// pointer policy. A process that runs without its sound is never
+    /// the same assignment on the same output, the files it read, its sound's
+    /// route and its pointer policy. A process that runs without its sound is never
     /// parked ([`Server::park_key`]).
     pub(in crate::manager_runtime) fn serves(
         &self,
@@ -153,6 +155,11 @@ impl ParkKey {
         self.assignment == *assignment
             && self.launched.plays(&wants.sound, false)
             && self.launched.pointer_serves(wants.pointer)
+            && self
+                .launched
+                .files
+                .as_ref()
+                .is_none_or(|read| *read == wants.files)
     }
 }
 
@@ -639,6 +646,7 @@ impl Server {
         Wants {
             sound: self.wanted_sound(assignment),
             pointer: self.pointer_wanted(assignment),
+            files: super::super::topology_refusals::FilesVersion::of(assignment),
         }
     }
 
@@ -661,7 +669,7 @@ impl Server {
             && old.error.is_none()
             && old.input.is_empty();
         if !leaving
-            || old.sound_rebuild
+            || old.to_rebuild()
             || old.wallpaper_sound_disabled()
             || !self.unshown_admits(assignment)
         {
@@ -684,7 +692,7 @@ impl Server {
     /// shown: it parks when it can ([`Self::park_key`]), otherwise it stops.
     /// Returns whether it was asked to park; its successor's wait for it
     /// grows by [`PARK_LIMIT`] then.
-    pub(in crate::manager_runtime) fn leave_output(&mut self, name: &str) -> bool {
+    pub(in crate::manager_runtime) fn leave_output(&mut self, name: &str, shown: Shown) -> bool {
         let Some(old) = self.active.get(name) else {
             return false;
         };
@@ -713,7 +721,7 @@ impl Server {
         }
         if let Some(old) = self.active.get_mut(name) {
             // Reconcile a request error with the actual terminal receipt.
-            let _ = stop_worker(old);
+            let _ = stop_worker(old, Leave::to_successor(shown));
         }
         false
     }

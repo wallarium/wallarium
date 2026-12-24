@@ -6,15 +6,16 @@
 pub mod menu;
 pub mod repeat;
 
-use wlr_control::protocol::{Stage, Status};
+use wlr_control::protocol::{OutputStatus, Stage, Status};
 
 use crate::{
     catalog::{
         compat::needs_browser_package,
         project::{ProjectType, read_project},
     },
+    file_trouble::FileTrouble,
     link::Offline,
-    model::Activity,
+    model::{Activity, failed, restarts_itself},
     problem, tr,
 };
 use std::path::Path;
@@ -52,6 +53,10 @@ pub struct Summary {
     pub failures: Vec<(String, String)>,
     /// Monitors whose wallpaper the manager is restarting (`transition`).
     pub reconfiguring: Vec<String>,
+    /// Monitors whose failed wallpaper starts again by itself ([`restarts_itself`]).
+    pub restarts_itself: Vec<String>,
+    /// What is wrong with the settings file while an earlier text acts.
+    pub file_trouble: Option<FileTrouble>,
 }
 
 /// What a tray menu item does.
@@ -127,6 +132,8 @@ impl Summary {
             activity: Activity::default(),
             failures: Vec::new(),
             reconfiguring: Vec::new(),
+            restarts_itself: Vec::new(),
+            file_trouble: None,
         }
     }
 
@@ -146,16 +153,7 @@ impl Summary {
         let failures: Vec<(String, String)> = status
             .outputs
             .iter()
-            .filter(|o| match o.stage {
-                Stage::Failed | Stage::RecoveryRequired => true,
-                // Wanted but not running, and the manager knows why: a wallpaper that
-                // was not restored, for one. Stopped by the user it is not `enabled`; an
-                // unplugged monitor has nothing to show, whatever its wallpaper met.
-                Stage::Stopped => {
-                    o.connected && o.enabled && o.desired.is_some() && o.last_failure.is_some()
-                }
-                _ => false,
-            })
+            .filter(|o| failed(o))
             .map(|o| {
                 let code = o
                     .recovery
@@ -178,12 +176,10 @@ impl Summary {
                 (o.name.clone(), problem::what(key).to_owned())
             })
             .collect();
-        let reconfiguring = status
-            .outputs
-            .iter()
-            .filter(|o| o.transition.is_some())
-            .map(|o| o.name.clone())
-            .collect();
+        let names = |fits: &dyn Fn(&OutputStatus) -> bool| {
+            let outputs = status.outputs.iter().filter(|o| fits(o));
+            outputs.map(|o| o.name.clone()).collect()
+        };
         let mood = if !failures.is_empty() {
             Mood::Error
         } else if activity.all_paused {
@@ -197,13 +193,16 @@ impl Summary {
             mood,
             activity,
             failures,
-            reconfiguring,
+            reconfiguring: names(&|o| o.transition.is_some()),
+            restarts_itself: names(&restarts_itself),
+            file_trouble: FileTrouble::of_service(status.config.as_ref()),
         }
     }
 
-    /// Whether the manager is restarting a wallpaper: the icon shows it.
-    pub fn is_reconfiguring(&self) -> bool {
-        !self.mood.is_offline() && !self.reconfiguring.is_empty()
+    /// Whether a wallpaper is restarting, for a change or after a failure: the
+    /// icon shows it.
+    pub fn is_restarting(&self) -> bool {
+        !self.reconfiguring.is_empty() || !self.restarts_itself.is_empty()
     }
 
     /// Whether every output that could show is paused manually.
@@ -220,9 +219,12 @@ impl Summary {
         } else if !self.mood.is_offline() && !waiting.is_empty() {
             lines[0] = tr!("Waiting for monitor: {}", waiting.join(", "));
         }
-        if self.is_reconfiguring() {
-            lines.push(tr!("Restarting: {}", self.reconfiguring.join(", ")));
+        if self.is_restarting() {
+            let names = [&self.reconfiguring[..], &self.restarts_itself[..]].concat();
+            lines.push(tr!("Restarting: {}", names.join(", ")));
         }
+        lines.extend(self.file_trouble.as_ref().map(FileTrouble::title));
+        lines.retain(|line| !line.is_empty());
         lines.join("\n")
     }
 
@@ -233,6 +235,7 @@ impl Summary {
             Mood::Offline(offline) => Text::of_offline(offline).get().to_owned(),
             Mood::Idle if activity.assigned == 0 => Text::NoWallpaper.get().to_owned(),
             Mood::Idle if activity.starting > 0 => Text::Starting.get().to_owned(),
+            Mood::Idle if activity.restarting > 0 => Text::Restarting.get().to_owned(),
             Mood::Idle if activity.live() > 0 && !activity.can_pause() => String::new(),
             Mood::Idle => Text::Stopped.get().to_owned(),
             Mood::Paused => Text::Paused.get().to_owned(),
@@ -261,8 +264,19 @@ impl Summary {
             MenuEntry::Separator,
         ];
         let activity = &self.activity;
-        if self.is_reconfiguring() {
+        if !self.reconfiguring.is_empty() {
             menu.push(MenuEntry::Note(Text::ReconfiguringNote.get()));
+        }
+        if !self.restarts_itself.is_empty() {
+            menu.push(MenuEntry::Note(Text::RestartDueNote.get()));
+        }
+        if let Some(trouble) = &self.file_trouble {
+            let note = if trouble.earlier_text_acts() {
+                Text::EarlierSettingsNote
+            } else {
+                Text::EarlierWallpapersNote
+            };
+            menu.push(MenuEntry::Note(note.get()));
         }
         if let Mood::Offline(offline) = self.mood {
             menu.push(MenuEntry::Note(Text::of_offline(offline).get()));
@@ -313,9 +327,13 @@ pub enum Text {
     NoWallpaper,
     Stopped,
     Starting,
+    Restarting,
     Paused,
     Failed,
     ReconfiguringNote,
+    RestartDueNote,
+    EarlierSettingsNote,
+    EarlierWallpapersNote,
 }
 
 impl Text {
@@ -352,16 +370,26 @@ impl Text {
             Self::NoWallpaper => tr!("No wallpaper chosen"),
             Self::Stopped => tr!("Wallpapers stopped"),
             Self::Starting => tr!("Wallpapers starting"),
+            Self::Restarting => tr!("Wallpapers restarting"),
             Self::Paused => tr!("Paused"),
             Self::Failed => tr!("Wallpaper display failed"),
             Self::ReconfiguringNote => tr!("Restarting… the screens blanked for a moment"),
+            Self::RestartDueNote => {
+                tr!("The wallpaper stopped with an error and starts again by itself")
+            }
+            Self::EarlierSettingsNote => {
+                tr!("The settings file is not in use; the earlier settings are")
+            }
+            Self::EarlierWallpapersNote => {
+                tr!("The settings file is not in use; the earlier wallpapers stay")
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use wlr_control::protocol::{Assignment, OutputStatus, PauseState, Problem, ProblemCode};
+    use wlr_control::protocol::{Assignment, PauseState, Problem, ProblemCode};
 
     use super::*;
 
@@ -654,7 +682,7 @@ mod tests {
         ]);
         st.outputs[0].transition = Some(wlr_control::protocol::Transition::Reconfiguring);
         let summary = Summary::of(&st);
-        assert!(summary.is_reconfiguring());
+        assert!(summary.is_restarting());
         assert!(
             summary.description().contains("Restarting: A"),
             "{}",
@@ -674,6 +702,84 @@ mod tests {
             ]
         );
         st.outputs[0].transition = None;
-        assert!(!Summary::of(&st).is_reconfiguring());
+        assert!(!Summary::of(&st).is_restarting());
+    }
+
+    /// Nothing to do for the user: no failure, no red icon, and the menu says
+    /// what happens. A failure of another monitor is still one.
+    #[test]
+    fn a_wallpaper_that_starts_again_by_itself_is_not_a_failure() {
+        let mut due = output("DP-1", Stage::Failed, false, true);
+        due.process = Some(crate::test_support::restarting(
+            wlr_control::protocol::RestartState::Waiting,
+        ));
+        let alone = Summary::of(&status(vec![due.clone()]));
+        assert_eq!((alone.mood, alone.failures.len()), (Mood::Idle, 0));
+        assert!(alone.is_restarting());
+        assert_eq!(
+            alone.description(),
+            "Wallpapers restarting\nRestarting: DP-1"
+        );
+        assert!(
+            alone
+                .menu()
+                .contains(&MenuEntry::Note(Text::RestartDueNote.get()))
+        );
+        assert!(
+            !alone
+                .menu()
+                .contains(&MenuEntry::Note(Text::ReconfiguringNote.get()))
+        );
+
+        let shown = output("DP-2", Stage::Active, false, true);
+        assert_eq!(
+            Summary::of(&status(vec![due.clone(), shown])).mood,
+            Mood::Running
+        );
+        let failed = output("DP-2", Stage::Failed, false, true);
+        let both = Summary::of(&status(vec![due.clone(), failed]));
+        assert_eq!((both.mood, both.failures.len()), (Mood::Error, 1));
+
+        use wlr_control::protocol::RestartState;
+        for (stage, state) in [
+            (Stage::RecoveryRequired, RestartState::Exhausted),
+            (Stage::RecoveryRequired, RestartState::Blocked),
+            (Stage::Failed, RestartState::Blocked),
+            (Stage::Stopped, RestartState::Blocked),
+        ] {
+            due.stage = stage;
+            due.process = Some(crate::test_support::restarting(state));
+            let given_up = Summary::of(&status(vec![due.clone()]));
+            assert_eq!(given_up.mood, Mood::Error, "{stage:?} {state:?}");
+            assert!(!given_up.is_restarting());
+        }
+    }
+
+    #[test]
+    fn a_settings_file_that_does_not_act_is_said_in_the_tray() {
+        use crate::file_trouble::tests::{config, earlier};
+        use wlr_control::protocol::EarlierTextCause;
+
+        let mut shown = status(vec![output("DP-1", Stage::Active, false, true)]);
+        let fine = Summary::of(&shown);
+        assert_eq!(fine.description(), "Running: 1 / 1");
+
+        shown.config = Some(config(earlier(EarlierTextCause::Mistakes)));
+        let broken = Summary::of(&shown);
+        assert_eq!(broken.mood, Mood::Running, "the wallpapers are fine");
+        assert_eq!(
+            broken.description(),
+            "Running: 1 / 1\nThere is a mistake in the settings file: line 2"
+        );
+        let note = MenuEntry::Note(Text::EarlierSettingsNote.get());
+        assert!(broken.menu().contains(&note));
+        assert!(!fine.menu().contains(&note));
+
+        // No earlier text was found: no settings are promised.
+        let config = shown.config.as_mut().expect("it");
+        config.earlier_text.as_mut().expect("it").saved_at = None;
+        let without = Summary::of(&shown).menu();
+        assert!(!without.contains(&note));
+        assert!(without.contains(&MenuEntry::Note(Text::EarlierWallpapersNote.get())));
     }
 }

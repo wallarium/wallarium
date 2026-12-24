@@ -49,7 +49,9 @@ else
 fi
 if [ "${tool:-curl}" = wget ]; then get() { wget -qO- "$1"; }; else get() { curl -fsSL "$1"; }; fi
 snapshot() { find $config -type f ! -path '*/gnupg/*' -exec sha256sum {} + | sort; }
-all_at() { local name; for name in wallarium wallarium-web; do [[ $(version $name) = *"-$1" ]] || { echo "$name $(version $name)"; return 1; }; done; }
+# The versions of the two releases, as 0.1.0-1.
+mapfile -t -O 1 release </check/versions
+all_at() { local name; for name in wallarium wallarium-web; do [ "$(version $name)" = "${release[$1]}" ] || { echo "$name $(version $name)"; return 1; }; done; }
 none() { [ -z "$(version wallarium)$(version wallarium-web)$(version wallarium-cef158)" ]; }
 
 useradd -m admin
@@ -338,7 +340,7 @@ check "installation before the change of the key" script --no-web
 step() { publication "$1"; update >/tmp/log 2>&1 </dev/null; }
 is() { [[ $(version "$1") = *"$2" ]]; }
 step both && is wallarium-repository 2-1 && trusted && trusted "$next" && pass "update: both keys are trusted" || fail "update: both keys are trusted"
-step taken-over && is wallarium-repository 3-1 && is wallarium -2 && pass "update: the new key signs" || fail "update: the new key signs"
+step taken-over && is wallarium-repository 3-1 && is wallarium "${release[2]}" && pass "update: the new key signs" || fail "update: the new key signs"
 step moved && is wallarium-repository 4-1 && grep -q new.wallarium.test $source && pass "update: another address" || fail "update: another address"
 # rpm keeps a key until somebody removes it; dnf does not use it for lists any more.
 [ "$config" = /etc/yum.repos.d ] || { trusted && fail "  the old key is not trusted any more" || pass "  the old key is not trusted any more"; }
@@ -352,9 +354,9 @@ publication 1
 forget >/dev/null 2>&1
 check "installation before a change of the key that is missed" script --no-web
 step taken-over
-is wallarium -1 && pass "update refused: only the unknown new key signs" || fail "update refused: only the unknown new key signs"
+is wallarium "${release[1]}" && pass "update refused: only the unknown new key signs" || fail "update refused: only the unknown new key signs"
 check "  the same command again" script
-is wallarium -2 && is wallarium-repository 3-1 && trusted "$next" && pass "  brings the new key and the update" || fail "  brings the new key and the update"
+is wallarium "${release[2]}" && is wallarium-repository 3-1 && trusted "$next" && pass "  brings the new key and the update" || fail "  brings the new key and the update"
 check "--remove" script --remove
 gone && pass "  nothing left" || fail "  nothing left"
 
@@ -407,7 +409,7 @@ elif command -v dnf >/dev/null; then
 else
 	# Unpacked and not configured, with a source that the user changed.
 	echo '# mine' >>$source
-	get https://github.com/wallarium/wallarium/releases/download/packages/wallarium_0.1.0-2_amd64.deb >/tmp/w.deb
+	get https://github.com/wallarium/wallarium/releases/download/packages/wallarium_${release[2]}_amd64.deb >/tmp/w.deb
 	publication moved
 	get https://wallarium.github.io/wallarium/wallarium-repository.deb >/tmp/r.deb
 	interrupt() { dpkg --unpack /tmp/r.deb /tmp/w.deb >/dev/null 2>&1; [ -n "$(dpkg --audit)" ]; }
@@ -503,14 +505,14 @@ check "installation before other files in /etc" script --no-web
 if [ -n "${tool:-}" ]; then
 	profile=/etc/apparmor.d/wallarium
 	# NAME VERSION: the published package under another version, unpacked for changes.
-	get https://github.com/wallarium/wallarium/releases/download/packages/wallarium_0.1.0-2_amd64.deb >/tmp/same.deb
+	get https://github.com/wallarium/wallarium/releases/download/packages/wallarium_${release[2]}_amd64.deb >/tmp/same.deb
 	variant() {
 		rm -rf "/tmp/$1"
 		dpkg-deb -R /tmp/same.deb "/tmp/$1"
 		sed -i "s/^Version:.*/Version: $2/" "/tmp/$1/DEBIAN/control"
 	}
 	pack() { dpkg-deb -Znone --root-owner-group -b "/tmp/$1" "/tmp/$1.deb" >/dev/null; }
-	variant next 0.1.0-99
+	variant next "${release[2]%-*}-99"
 	for file in $autostart $profile; do echo '# another version' >>/tmp/next/usr/share/wallarium$file; done
 	pack next
 	# As 0.1.0 was: the files are conffiles, and no script knows of them.
@@ -565,9 +567,9 @@ else
 		kept() { mine $autostart && other $autostart.rpmnew; }
 	else
 		mkdir /tmp/next
-		get https://github.com/wallarium/wallarium/releases/download/packages/wallarium-0.1.0-2-x86_64.pkg.tar.zst | bsdtar -xf - -C /tmp/next
+		get https://github.com/wallarium/wallarium/releases/download/packages/wallarium-${release[2]}-x86_64.pkg.tar.zst | bsdtar -xf - -C /tmp/next
 		echo '# another version' >>/tmp/next$autostart
-		sed -i 's/^pkgver = .*/pkgver = 0.1.0-99/' /tmp/next/.PKGINFO
+		sed -i 's/^pkgver = .*/pkgver = '"${release[2]%-*}"'-99/' /tmp/next/.PKGINFO
 		rm /tmp/next/.MTREE
 		bsdtar -C /tmp/next -czf /tmp/next.pkg.tar.gz .PKGINFO etc usr
 		install_next() { pacman -U --noconfirm /tmp/next.pkg.tar.gz; }

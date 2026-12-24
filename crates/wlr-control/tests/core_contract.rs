@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use wlr_control::protocol::{
     Applied, CORE_VERSION, ClientFrame, Contract, ErrorBody, ErrorCode, Event, Offer, OutputStatus,
     ProtocolRange, Reply, Request, ServerFrame, ServerHello, Status, TransactionPhase,
-    WallpaperAudio, WallpaperAudioApplied, WallpaperStatus,
+    WallpaperAudio, WallpaperStatus,
     core::{CoreClientFrame, CoreFrame},
 };
 
@@ -48,6 +48,7 @@ fn state() -> (Status, Value) {
     ];
     status.wallpapers = vec![
         WallpaperStatus {
+            name: Some("aurora".into()),
             key: "/w/a".into(),
             audio: WallpaperAudio {
                 volume: Some(40),
@@ -58,6 +59,7 @@ fn state() -> (Status, Value) {
             sound: None,
         },
         WallpaperStatus {
+            name: None,
             key: "/w/b".into(),
             audio: WallpaperAudio::default(),
             sound: None,
@@ -123,15 +125,16 @@ fn every_request_is_understood() {
         // Only what is named changes; what the core does not show stays.
         (
             json!({"type":"set-wallpaper-audio","wallpaper":"/w/a","audio":{"volume":10}}),
-            json!({"type":"set-wallpaper-audio","wallpaper":"/w/a",
-                "audio":{"volume":10,"mute":true,"sink":"speakers"},
-                "expected_audio":{"volume":40,"mute":true,"sink":"speakers"}}),
+            json!({"type":"change","wallpapers":[{"wallpaper":"aurora","set":{"volume":10}}]}),
         ),
         (
             json!({"type":"set-wallpaper-audio","wallpaper":"/w/a","audio":{"mute":false}}),
-            json!({"type":"set-wallpaper-audio","wallpaper":"/w/a",
-                "audio":{"volume":40,"mute":false,"sink":"speakers"},
-                "expected_audio":{"volume":40,"mute":true,"sink":"speakers"}}),
+            json!({"type":"change","wallpapers":[{"wallpaper":"aurora","set":{"muted":false}}]}),
+        ),
+        // One the service has no name for goes by its path.
+        (
+            json!({"type":"set-wallpaper-audio","wallpaper":"/w/b","audio":{"volume":10}}),
+            json!({"type":"change","wallpapers":[{"wallpaper":"/w/b","set":{"volume":10}}]}),
         ),
     ] {
         let got = understood(request.clone()).unwrap();
@@ -178,8 +181,7 @@ fn every_answer_is_told_whole_and_nothing_more() {
         told(&ServerFrame::Offer { id: 1, offer }).unwrap(),
         json!({"id":1,"offer":{"token":7}})
     );
-    let mut error = ErrorBody::new(ErrorCode::Conflict, "take the current sound in this error");
-    error.audio = Some(WallpaperAudio::default());
+    let error = ErrorBody::new(ErrorCode::Conflict, "internal");
     assert_eq!(
         told(&ServerFrame::Error { id: Some(1), error }).unwrap(),
         json!({"id":1,"error":{"code":"conflict",
@@ -195,10 +197,10 @@ fn every_answer_is_told_whole_and_nothing_more() {
     let (status, state) = state();
     for reply in [
         Reply::Status(status.clone()),
-        Reply::WallpaperAudio {
+        Reply::Changed {
             revision: 12,
-            applied: WallpaperAudioApplied::Transaction,
             outputs: vec!["DP-1".into()],
+            without_effect: Vec::new(),
             status,
         },
     ] {
@@ -311,4 +313,24 @@ fn stages_are_told_by_what_they_mean() {
             assert_eq!(told_stage(nothing.clone()), "off", "{nothing}");
         }
     }
+}
+
+/// `pending` promises a picture. Without a process it is true between two
+/// wallpapers and false once the service has given up.
+#[test]
+fn a_stopped_output_is_pending_only_while_the_service_still_starts_it() {
+    let stage = |restart: Value| {
+        let mut status = common::status(12);
+        status.outputs = vec![output(json!({
+            "stage":"stopped","desired":{"output":"DP-1","project":"/w/a"},
+            "process":{"kind":"separate","id":"output:DP-1","peers":[],"restart":restart}
+        }))];
+        let core = wlr_control::protocol::core::CoreState::from(&status);
+        serde_json::to_value(core).unwrap()["outputs"][0]["stage"].clone()
+    };
+    let restart = |state: &str| json!({"state":state,"project":"/w/a","failures":1,"limit":5,"window_failures":1,"window_limit":10});
+    assert_eq!(stage(Value::Null), "pending");
+    assert_eq!(stage(restart("restarted")), "pending");
+    assert_eq!(stage(restart("blocked")), "failed");
+    assert_eq!(stage(restart("exhausted")), "failed");
 }

@@ -75,7 +75,7 @@ A monitor that was unplugged keeps its last picture; whether it is connected is 
 | `outputs[].name` | name of the monitor, such as `DP-1` |
 | `outputs[].connected` | whether it is connected |
 | `outputs[].desired` | the wallpaper chosen for it, or absent: `project` and, for a preset, `preset` |
-| `outputs[].stage` | `active`: that wallpaper is on screen; `pending`: a change is on its way; `failed`: it does not come up by itself any more, open Wallarium and recover it there; `off`: nothing to show (no wallpaper, stopped or unplugged) |
+| `outputs[].stage` | `active`: that wallpaper is on screen; `pending`: a change is on its way; `failed`: it does not come up by itself any more: choose it again, or open Wallarium, which says why; `off`: nothing to show (no wallpaper, stopped or unplugged) |
 | `outputs[].paused.manual` | whether it was paused by hand |
 | `wallpapers[].key` | a wallpaper with sound settings: the `project` it belongs to |
 | `wallpapers[].audio` | its sound: `volume` from 0 to 100 and `mute` |
@@ -145,7 +145,9 @@ If it prints no JSON, nothing was changed, and the reason is on the standard err
 no such monitor, the service does not run, or too many programs follow it already (the command needs one of the 8 places).
 Ending the command does not stop a change that has begun.
 
-`--list` exits with 0 when it printed the library.
+`--list` exits with 0 when it printed the library. If the settings file does not say which folders it is in (the file
+cannot be read, is empty, or has a mistake that hides them), `--list` and `--put` print no JSON, exit with another code and name the
+mistake on the standard error.
 
 ## Example
 

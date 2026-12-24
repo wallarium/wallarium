@@ -19,11 +19,10 @@ under **Details**.
   `~/.local/bin`; add it to `PATH` or use the full path.
 - **The unit failed with `start-limit-hit`.** The service crashed five times within a minute. Read
   the log, fix the cause, then `systemctl --user reset-failed wallarium.service` and start it again.
-- **Exit status 78.** The saved state was written by a newer version than the one you started. Start
-  the newer version again, or move `~/.local/state/wallarium` aside to start clean.
-- **"Recovery required" after restarting the service following a crash.** The service could not prove that every
-  wallpaper process of the previous run has ended. Reboot, or make sure no `wallarium` processes are
-  left, then remove `manager.json` from the [runtime state folder](configuration.md#files-and-folders) and start the service again.
+- **The service runs after a crash, but shows nothing yet.** It waits for the wallpaper processes of the previous
+  run and names them in `wallarium manager status`. After six seconds it ends them itself, and the wallpapers
+  come back on their own; there is nothing to press. If it takes much longer, a process is stuck in the
+  system or the graphics driver, and only a reboot ends it.
 
 ## The picker says "No connection to the wallpaper service"
 
@@ -68,6 +67,12 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
 - **The monitor shows "waiting for monitor".** The assignment is for a monitor name that is not
   connected. Monitor names come from the compositor (`niri msg outputs`, `hyprctl monitors`,
   `swaymsg -t get_outputs`).
+- **The wallpaper crashed.** The service starts it again by itself: wait while the monitor says
+  "Restarting…". After five crashes in a row, or ten within an hour, it stops trying and the monitor
+  says why. Then choose another wallpaper or press **Recover**. A new login also tries once more.
+- **An edit of `config.toml` does nothing.** Run `wallarium config check`: while the file has a mistake, the last
+  good text stays in force. If the file is fine, look at the monitor in the picker: a wallpaper that this
+  computer does not have or cannot show leaves the previous one in place, with the reason.
 - **A wallpaper is paused although you are looking at it.** Check the reason in the picker ("Paused:
   idle", "Paused: fullscreen"). A window that fills the monitor counts as fullscreen on niri. Change
   the rule on the Monitors page or in Settings, Performance.
@@ -138,8 +143,8 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
 - **No sound.** Wallpaper sound is off by default: raise the volume in the picker's Sound section.
   While another application plays, wallpaper sound is muted automatically.
 - **"Sound kept failing, so the wallpaper plays without sound".** The PulseAudio or PipeWire server
-  was not reachable several times. Check `pactl info`, then press **Recover** or apply the wallpaper
-  again.
+  was not reachable several times. Check `pactl info`, then change the volume of the wallpaper or
+  apply it again: the sound comes back.
 - **A recording icon appears.** Audio-reactive wallpapers listen to the computer's output (never the
   microphone). Turn off **React to sound** for that wallpaper if you do not want it.
 
@@ -163,6 +168,20 @@ session: `systemctl --user stop wallarium.service`, then `wallarium-session star
 
 Hyprland fades new backgrounds in. Add the layer rule from
 [Start with your session](install.md#start-with-your-session).
+
+## The desktop freezes or the graphics card is reset
+
+A wallpaper is somebody else's program for your graphics card. Wallarium limits how much a scene may
+compute for each pixel, but not how long the card works on it: a wallpaper that is made to be heavy can
+occupy the card, and the driver may then reset it. The desktop can freeze or end with it. **Install
+wallpapers you trust**, above all if a scene has few subscribers or no ratings.
+
+If the card is reset twice while a wallpaper is running, Wallarium stops that wallpaper and says so. The
+cause may still be something else: a reset takes the card away from every program, so another wallpaper,
+a game or the driver can be behind it. **Start** runs the wallpaper again.
+
+If the desktop itself ends twice soon after the wallpapers have started, they do not start by themselves at the
+next login, so that you can get in. Choose another wallpaper, or press **Start** to try the same one.
 
 ## The wrong GPU is used
 

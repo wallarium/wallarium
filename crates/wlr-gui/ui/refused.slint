@@ -1,0 +1,21 @@
+// Why the wallpaper service did not take a setting, said beside its control
+// (wlr_gui::refusals). Nothing is laid out while there is nothing to say.
+
+import { Theme } from "theme.slint";
+import { Note } from "widgets.slint";
+
+export global Refused {
+    // Grows when the refusals change, so that the texts are asked for again.
+    in property <int> turn: 0;
+    pure callback text(string, int) -> string;
+    public pure function at(place: string) -> string {
+        return text(place, turn);
+    }
+}
+
+export component RefusedNote inherits Note {
+    in property <string> place;
+    icon: @image-url("icons/alert.svg");
+    tint: Theme.danger;
+    text: Refused.at(root.place);
+}

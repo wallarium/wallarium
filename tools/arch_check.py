@@ -15,7 +15,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from package import PackageError
-from package_engine import wlr_control_desired, wlr_control_protocol
+from package_engine import wlr_control_protocol
 
 
 CONFIG_PATH = "tools/arch_check.toml"
@@ -34,13 +34,11 @@ DOC_PROTOCOL = re.compile(
     r'|"supported"\s*:\s*\{\s*"min"\s*:\s*(\d+)\s*,\s*"max"\s*:\s*(\d+)',
     re.IGNORECASE,
 )
-DOC_DESIRED = re.compile(r'\{\s*"version"\s*:\s*(\d+)\s*,\s*"(?:assignments|wallpapers|manager)"')
 INNER_DOC = re.compile(r"^[ \t]*//![^\n]*", re.MULTILINE)
 COMMENT_PROTOCOL = re.compile(r"\b(?:protocol|version)\s+v?(\d+)\b|(?<![/\w-])v(\d+)\b", re.IGNORECASE)
 TEST_PROTOCOL = re.compile(r"^control_v(\d+)")
 HELP_DECLARATION = re.compile(r"^[ \t]*const[ \t]+HELP\s*:\s*&str\s*=\s*", re.MULTILINE)
 HELP_PROTOCOL = re.compile(r"\bcontrol protocol (\d+)\b")
-HELP_DESIRED = re.compile(r'desired\.json\s+(?:\{\s*\\?"version\\?"\s*:\s*|version\s+)(\d+)\b')
 
 TOML_KEY = r'''(?:[\w-]+|"(?:\\.|[^"\\])*"|'[^']*')'''
 TOML_ASSIGNMENT = re.compile(rf"\s*({TOML_KEY}(?:\s*\.\s*{TOML_KEY})*)\s*=")
@@ -609,7 +607,6 @@ def check_constants(root: Path, _config: Config) -> list[Violation]:
     protocol_dir = root / PROTOCOL_DIR
     try:
         protocol = wlr_control_protocol(str(protocol_dir / "envelope.rs"))
-        desired = wlr_control_desired(str(protocol_dir))
     except PackageError as error:
         raise ConfigError(str(error)) from error
 
@@ -622,10 +619,6 @@ def check_constants(root: Path, _config: Config) -> list[Violation]:
         violations.extend(version_violations(
             relative, source, "documentation", "PROTOCOL_VERSION", protocol, DOC_PROTOCOL.finditer(source),
         ))
-        if path.parent == root / "docs/behavior":
-            violations.extend(version_violations(
-                relative, source, "documentation", "DESIRED_VERSION", desired, DOC_DESIRED.finditer(source),
-            ))
 
     comments = sorted(root.glob("crates/wlr-control/src/**/*.rs"))
     comments.extend(sorted(root.glob("crates/wlr-app/src/manager_c*.rs")))
@@ -641,11 +634,11 @@ def check_constants(root: Path, _config: Config) -> list[Violation]:
     for path in sorted(root.glob("tools/*.py")):
         relative = path.relative_to(root).as_posix()
         source = path.read_text(encoding="utf-8")
-        for constant, expected in (("PROTOCOL_VERSION", protocol), ("DESIRED_VERSION", desired)):
-            pattern = rf"^{constant}[ \t]*=[ \t]*(\d+)[ \t]*(?:#.*)?$"
-            violations.extend(version_violations(
-                relative, source, "tool literal", constant, expected, re.finditer(pattern, source, re.MULTILINE),
-            ))
+        pattern = r"^PROTOCOL_VERSION[ \t]*=[ \t]*(\d+)[ \t]*(?:#.*)?$"
+        violations.extend(version_violations(
+            relative, source, "tool literal", "PROTOCOL_VERSION", protocol,
+            re.finditer(pattern, source, re.MULTILINE),
+        ))
 
     for path in sorted(root.glob("crates/*/tests/**/control_v*.rs")):
         relative = path.relative_to(root).as_posix()
@@ -653,32 +646,24 @@ def check_constants(root: Path, _config: Config) -> list[Violation]:
             relative, path.name, "test filename", "PROTOCOL_VERSION", protocol, TEST_PROTOCOL.finditer(path.name),
         ))
 
-    violations.extend(check_help(root, protocol, desired))
+    violations.extend(check_help(root, protocol))
     return violations
 
 
-def check_help(root: Path, protocol: int, desired: int) -> list[Violation]:
+def check_help(root: Path, protocol: int) -> list[Violation]:
     source = read_source(root, MANAGER_RUNTIME)
     declaration = HELP_DECLARATION.search(source)
-    violations = []
-    desired_mentions = []
+    mentions = []
     if declaration:
         literal = RUST_NON_CODE.match(source, declaration.end())
         if literal and literal[0].startswith(('"', 'r')):
-            desired_mentions = list(HELP_DESIRED.finditer(source, *literal.span()))
-            violations.extend(version_violations(
-                MANAGER_RUNTIME, source, "HELP", "DESIRED_VERSION", desired, desired_mentions,
-            ))
-            violations.extend(version_violations(
-                MANAGER_RUNTIME, source, "HELP", "PROTOCOL_VERSION", protocol,
-                HELP_PROTOCOL.finditer(source, *literal.span()),
-            ))
-    if not desired_mentions:
+            mentions = list(HELP_PROTOCOL.finditer(source, *literal.span()))
+    if not mentions:
         line = source.count("\n", 0, declaration.start()) + 1 if declaration else 1
-        violations.append(Violation(
-            MANAGER_RUNTIME, line, "constants", "HELP no longer names the desired.json version",
-        ))
-    return violations
+        return [Violation(
+            MANAGER_RUNTIME, line, "constants", "HELP no longer names the control protocol version",
+        )]
+    return version_violations(MANAGER_RUNTIME, source, "HELP", "PROTOCOL_VERSION", protocol, mentions)
 
 
 def size_paths(root: Path, args: argparse.Namespace) -> list[Path]:

@@ -1,7 +1,7 @@
 //! Output ownership derived from runtime state (decision `shared/output-owners`).
 
 use super::{
-    CandidatePhase, GroupMember, GroupWorker, Launch, MemberAddress, MemberStage, Stage, Worker,
+    CandidatePhase, GroupMember, GroupWorker, MemberAddress, MemberStage, Stage, Worker,
     live_independent_worker, member_detached,
 };
 use crate::config::Assignment;
@@ -35,8 +35,6 @@ pub(in crate::manager_runtime) enum Owner<'a> {
         /// The address contains both the generation and the member ticket.
         address: &'a MemberAddress,
     },
-    /// The queued launch for this output in the current topology.
-    Launch,
 }
 
 #[derive(Debug)]
@@ -108,6 +106,48 @@ impl Server {
         }
     }
 
+    /// The member of a candidate on an output where nothing else shows: its
+    /// frame may be the only picture there.
+    pub(super) fn holds_the_only_picture(&self, member: &GroupMember) -> bool {
+        let address = &member.expected.address;
+        member.may_have_a_frame()
+            && match self.owners(&address.output).showing {
+                None => true,
+                Some(Owner::Member { address: shown, .. }) => shown == address,
+                Some(Owner::Independent { .. }) => false,
+            }
+    }
+
+    /// The member at `address` is the one that shows its output.
+    pub(in crate::manager_runtime) fn member_has_the_picture(
+        &self,
+        address: &MemberAddress,
+    ) -> bool {
+        match self.owners(&address.output).showing {
+            Some(Owner::Member { address: shown, .. }) => shown == address,
+            Some(Owner::Independent { .. }) => false,
+            None => self
+                .group_candidates
+                .values()
+                .flat_map(|group| &group.members)
+                .any(|member| {
+                    member.expected.address == *address && self.holds_the_only_picture(member)
+                }),
+        }
+    }
+
+    /// The same for a separate process that prepares on `name`.
+    pub(in crate::manager_runtime) fn candidate_holds_the_only_picture(&self, name: &str) -> bool {
+        self.candidates
+            .get(name)
+            .is_some_and(Worker::may_have_a_frame)
+            && match self.owners(name).showing {
+                None => true,
+                Some(Owner::Independent { slot, .. }) => slot == IndependentSlot::Candidate,
+                Some(Owner::Member { .. }) => false,
+            }
+    }
+
     fn output_owners<'a>(
         &'a self,
         output: &str,
@@ -156,7 +196,11 @@ impl Server {
             .find(|pending| pending.ticket == ticket)
     }
 
-    pub(super) fn independent_candidate_wanted(&self, output: &str, worker: &Worker) -> bool {
+    pub(in crate::manager_runtime) fn independent_candidate_wanted(
+        &self,
+        output: &str,
+        worker: &Worker,
+    ) -> bool {
         // An independent apply changes the launched assignment. In-place
         // property commits require the output to have finished preparing.
         self.enabled.contains(output)
@@ -190,10 +234,10 @@ impl Server {
         desired: &Assignment,
     ) -> bool {
         // Live edits reach the running generation for members the plan keeps
-        // in it. A divergent property can instead put the output in a new process.
+        // in it, and a candidate once it has taken over. A divergent property
+        // can instead put the output in a new process.
         (group.effective_assignment(member) == desired
-            || (group.candidate_phase.is_none()
-                && member.fits_assignment(desired)
+            || (member.fits_assignment(desired)
                 && self.desired_group_of(&desired.output).as_deref() == Some(group.process_id())))
             && self.generation_serves(&group.worker, desired)
     }
@@ -204,13 +248,18 @@ impl Server {
         polled: Option<&'a GroupWorker>,
         mut visit: impl FnMut(Role, Owner<'a>),
     ) {
+        let shown = std::cell::Cell::new(false);
+        let mut visit = |role, owner| {
+            shown.set(shown.get() || matches!(role, Role::Showing));
+            visit(role, owner);
+        };
+        // What was told to show and has not taken over yet, and whether its
+        // wallpaper is wanted.
+        let mut presented = Vec::new();
         let assignment = self.desired.get(output);
         let desired = assignment.filter(|_| self.enabled.contains(output));
-        let mut preparing = false;
         let mut taking_over = false;
-        let mut independent_shows_desired = false;
-        let mut group_shows_desired = None;
-        let mut candidate_member_owns_output = false;
+        let mut candidate_prepares = false;
         if let Some(worker) = self.candidates.get(output).filter(|worker| {
             live_independent_worker(worker) && !self.recovery.closed(worker.ticket)
         }) {
@@ -237,11 +286,15 @@ impl Server {
             };
             if shows {
                 taking_over = true;
-                independent_shows_desired = wanted && sound_matches();
                 visit(Role::Showing, owner);
-            } else if wanted && (worker.stage == Stage::AudioHandoff || sound_matches()) {
-                preparing = true;
-                visit(Role::Preparing, owner);
+            } else {
+                let wanted = wanted && (worker.stage == Stage::AudioHandoff || sound_matches());
+                candidate_prepares = wanted;
+                if wanted {
+                    visit(Role::Preparing, owner);
+                } else if worker.may_have_a_frame() {
+                    presented.push((owner, false));
+                }
             }
         }
         for (slot, groups) in [
@@ -284,6 +337,19 @@ impl Server {
                     };
                     let has_frame =
                         matches!(member.stage, MemberStage::Confirming | MemberStage::Active);
+                    if !can_show && member.may_have_a_frame() {
+                        presented.push((
+                            Owner::Member {
+                                id,
+                                slot,
+                                index,
+                                address,
+                            },
+                            wanted(),
+                        ));
+                        candidate_prepares = true;
+                        continue;
+                    }
                     let role = if can_show && has_frame {
                         // A first frame transfers the showing role before
                         // Stop reaches the previous process (decision `shared/output-owners`).
@@ -292,26 +358,24 @@ impl Server {
                         }
                         if slot == GroupSlot::Candidate {
                             taking_over = true;
-                            if wanted() {
-                                group_shows_desired = Some(id);
-                            }
                         }
                         Role::Showing
                     } else if slot == GroupSlot::Running
                         && member.stage == MemberStage::Waiting
-                        && candidate_member_owns_output
+                        && candidate_prepares
                     {
-                        // The running member can bind again if the candidate
-                        // is refused. Until then, its ticket has no authority.
+                        // Its monitor went away while a candidate prepares it, in
+                        // a shared process or in one of its own. The member can
+                        // bind again if that is refused; until then its ticket
+                        // has no authority.
                         continue;
                     } else if wanted() {
-                        preparing = true;
                         Role::Preparing
                     } else {
                         continue;
                     };
                     if slot == GroupSlot::Candidate {
-                        candidate_member_owns_output = true;
+                        candidate_prepares = true;
                     }
                     visit(
                         role,
@@ -340,23 +404,13 @@ impl Server {
                 },
             );
         }
-        // During a handoff the queue can still contain the launch that
-        // supplied the showing candidate. Only a new target is preparing.
-        if !preparing && desired.is_some() && !self.launches.is_empty() {
-            let desired_group = self.desired_group_of(output);
-            for launch in &self.launches {
-                let wanted = match launch {
-                    Launch::Output(name) => {
-                        name == output && desired_group.is_none() && !independent_shows_desired
-                    }
-                    Launch::Group(id) => {
-                        desired_group.as_ref() == Some(id)
-                            && group_shows_desired != Some(id.as_str())
-                    }
-                };
-                if wanted {
-                    visit(Role::Preparing, Owner::Launch);
-                }
+        for (owner, wanted) in presented {
+            // Where nothing else shows, its frame is the picture of the output,
+            // whether the word of it has come or not.
+            if !shown.get() {
+                visit(Role::Showing, owner);
+            } else if wanted {
+                visit(Role::Preparing, owner);
             }
         }
     }
@@ -393,10 +447,6 @@ impl Server {
             .chain(self.candidates.keys())
             .map(String::as_str)
             .chain(self.quarantine.iter().map(|worker| worker.output.as_str()))
-            .chain(self.launches.iter().filter_map(|launch| match launch {
-                Launch::Output(output) => Some(output.as_str()),
-                Launch::Group(_) => None,
-            }))
             .chain(
                 self.groups
                     .values()

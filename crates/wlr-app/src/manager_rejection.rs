@@ -34,7 +34,6 @@ use super::*;
 use crate::manager_runtime::group_edit::Desired;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
-use crate::manager_runtime::owned_scope::{Episode, IntentSnapshot};
 use wlr_control::protocol;
 
 pub(super) fn launch_failure_code(error: &anyhow::Error) -> protocol::RejectedCode {
@@ -63,27 +62,17 @@ struct Fallback {
     previous: Option<Assignment>,
     /// Whether the output was enabled before the change.
     enabled: bool,
-    recovery: Option<RecoveryFallback>,
+    stopped: Option<StoppedBefore>,
     /// The assignment the change saved. A later change of the output
     /// supersedes the fallback: nothing is rolled back.
     expected: Assignment,
 }
 
-/// The earlier recovery requirement and diagnostics of a blocked assignment
-/// (decision `manager/rollback-before-first-frame`).
+/// The previous assignment was stopped. The stop itself is in the record that the
+/// output goes back to (decision `manager/rollback-before-first-frame`).
 #[derive(Debug, Clone)]
-struct RecoveryFallback {
-    required: Option<protocol::Problem>,
+struct StoppedBefore {
     last_failure: Option<protocol::Problem>,
-    episode: Option<Episode>,
-}
-
-impl RecoveryFallback {
-    /// Keep the replaced problems here until the Store write succeeds.
-    fn swap_problems(&mut self, output: &mut crate::manager::Output) {
-        std::mem::swap(&mut self.required, &mut output.recovery_required);
-        std::mem::swap(&mut self.last_failure, &mut output.last_failure);
-    }
 }
 
 /// The prior value of a topology setting, restored if an affected process
@@ -145,6 +134,10 @@ pub(crate) struct Rejected {
     message: String,
     revision: u64,
     at: Instant,
+    /// The person has chosen again since. Only a frame of that is the next successful
+    /// assignment: what the output went back to can show anew for a neighbour, after a
+    /// crash, or because of `start`.
+    answered: bool,
 }
 
 /// Armed fallbacks, recorded rejections and owed terminal events, per output.
@@ -159,7 +152,6 @@ pub(crate) struct Rejections {
     owed: BTreeMap<String, OwedTransaction>,
     /// Per (accepted revision, output): the worker generations still retiring.
     removals: BTreeMap<(u64, String), BTreeSet<u64>>,
-    property_restore: Option<PropertyRestore>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -181,9 +173,9 @@ impl OwedTransaction {
             deadline: None,
             first_frame: None,
         });
-        cleanup.deadline.get_or_insert_with(|| {
-            Instant::now() + WORKER_STOP_GRACE + WORKER_KILL_RETRY_DELAY + ESCALATION_REAP
-        });
+        cleanup
+            .deadline
+            .get_or_insert_with(|| Instant::now() + super::doubt::FORCED_RETIREMENT);
         if first_frame.is_some() {
             cleanup.first_frame = first_frame;
         }
@@ -211,14 +203,6 @@ impl Rejections {
                     .flatten()
             })
     }
-}
-
-/// Tracks which previews still need their own completion while apply runs.
-#[derive(Debug)]
-struct PropertyRestore {
-    accepted: u64,
-    outputs: BTreeSet<String>,
-    debts: BTreeMap<String, OwedTransaction>,
 }
 
 /// Longest diagnostic kept in a rejection (the wire `message` bound is 2048).
@@ -351,22 +335,11 @@ impl Server {
         previous_enabled: &BTreeSet<String>,
         touched: &BTreeSet<String>,
     ) {
-        self.arm_rejections_from(previous, previous_enabled, touched, None);
-    }
-
-    /// The independent command path changes its recovery intent before saving.
-    /// Its snapshot supplies the episode from before that change.
-    pub(super) fn arm_rejections_from(
-        &mut self,
-        previous: &Desired,
-        previous_enabled: &BTreeSet<String>,
-        touched: &BTreeSet<String>,
-        recovery_before: Option<&IntentSnapshot>,
-    ) {
-        let next = self.desired_edit();
         for name in touched {
             let before = previous.assignments.get(name);
-            let after = next.assignments.get(name);
+            // The accepted assignment itself: the groups beside a separate output
+            // learn of it with the write that follows.
+            let after = self.desired.get(name);
             if before == after {
                 continue;
             }
@@ -386,55 +359,27 @@ impl Server {
                 && owners.preparing.is_none()
                 && output
                     .is_none_or(|output| output.pending.is_none() && output.candidate.is_none());
-            let recovery = output
+            let stopped = output
                 .filter(|output| {
                     idle && owners.showing.is_none()
                         && was_enabled
                         && before.is_some()
                         && output.confirmed.is_none()
                 })
-                .and_then(|output| {
-                    let episode = match recovery_before {
-                        Some(snapshot) => snapshot.episode(name),
-                        None => self.recovery.episode(name),
-                    };
-                    if episode.is_some_and(Episode::retry_pending)
-                        || previous.group_of(name).is_some_and(|group| {
-                            self.recovery
-                                .retry_pending(&format!("@shared:{}", group.id))
-                        })
-                    {
-                        return None;
-                    }
-                    // A blocked restart outlives the doubt about its process.
-                    let required = output.recovery_required.clone().or_else(|| {
-                        let doubt = self.standing_doubt(name)?;
-                        let group = previous.group_of(name).and_then(|group| {
-                            self.recovery.episode(&format!("@shared:{}", group.id))
-                        });
-                        [episode, group]
-                            .into_iter()
-                            .flatten()
-                            .find(|episode| episode.awaits_recover())?;
-                        Some(crate::manager::problem(
-                            protocol::ProblemCode::RestartBlocked,
-                            doubt.problem.message.as_deref()?,
-                        ))
-                    })?;
-                    Some(RecoveryFallback {
-                        required: Some(required),
-                        last_failure: output.last_failure.clone(),
-                        episode: episode.filter(|episode| episode.awaits_recover()).cloned(),
-                    })
+                .filter(|_| {
+                    self.launch_stop(name).is_some() || self.held_by_the_desktop(name).is_some()
+                })
+                .map(|output| StoppedBefore {
+                    last_failure: output.last_failure.clone(),
                 });
-            let (rollback, enabled, recovery) =
+            let (rollback, enabled, stopped) =
                 match (owners.showing, self.rejections.fallbacks.get(name)) {
                     (None, _) if idle && !was_enabled => (before, false, None),
-                    (None, _) if recovery.is_some() => (before, true, recovery),
+                    (None, _) if stopped.is_some() => (before, true, stopped),
                     (None, Some(earlier))
                         if owes_change
                             && before == Some(&earlier.expected)
-                            && (!earlier.enabled || earlier.recovery.is_some())
+                            && (!earlier.enabled || earlier.stopped.is_some())
                             && earlier.previous.is_some() =>
                     {
                         // A pending replacement still rolls back to the settled
@@ -442,7 +387,7 @@ impl Server {
                         (
                             earlier.previous.as_ref(),
                             earlier.enabled,
-                            earlier.recovery.clone(),
+                            earlier.stopped.clone(),
                         )
                     }
                     (showing, earlier) => {
@@ -455,10 +400,16 @@ impl Server {
                         (rollback, enabled, None)
                     }
                 };
+            if rollback.is_none() && self.named_by_file.contains(name) {
+                // Nothing to go back to, and the file goes on naming it: a failure
+                // leaves the output waiting for `recover`, not without a wallpaper.
+                self.rejections.fallbacks.remove(name);
+                continue;
+            }
             let fallback = Fallback {
                 previous: rollback.cloned(),
                 enabled: rollback.is_some() && enabled,
-                recovery,
+                stopped,
                 expected: after.clone(),
             };
             self.rejections.fallbacks.insert(name.clone(), fallback);
@@ -495,7 +446,6 @@ impl Server {
                             .find_map(|(output, assignment)| (output == name).then_some(assignment))
                     })
             }
-            Some(Owner::Launch) => None,
             Some(Owner::Independent {
                 slot: IndependentSlot::Active,
                 ..
@@ -638,7 +588,6 @@ impl Server {
     /// debt before recording the new one.
     pub(super) fn owe_transactions(&mut self, touched: &BTreeSet<String>) {
         for name in touched {
-            self.launch_budgets.remove(name);
             self.supersede_transaction(name);
             self.rejections.owed.insert(
                 name.clone(),
@@ -693,14 +642,16 @@ impl Server {
 
     /// A launch for output `name` is owed: its own, or its Shared process's.
     pub(super) fn launch_owed_for(&self, name: &str) -> bool {
-        self.launches.contains(&Launch::Output(name.to_owned()))
-            || self
-                .desired_group_of(name)
-                .is_some_and(|id| self.launches.contains(&Launch::Group(id)))
+        let launch = self
+            .desired_group_of(name)
+            .map_or_else(|| Launch::Output(name.to_owned()), Launch::Group);
+        self.enabled.contains(name) && self.launches().contains(&launch)
     }
 
     /// Ends the debt of a launch that needs explicit recovery to start,
-    /// preserving the fallback of each affected output.
+    /// preserving the fallback of each affected output. Only the members that
+    /// need it wait for the user: the others get the process the plan gives
+    /// them without these (decision `shared/plan-around-blocked-outputs`).
     pub(super) fn fail_recovery_blocked_launch(&mut self, launch: &Launch) {
         self.fail_recovery_blocked_launch_with_reason(
             launch,
@@ -713,7 +664,6 @@ impl Server {
         launch: &Launch,
         reason: &str,
     ) {
-        self.launches.remove(launch);
         let outputs = match launch {
             Launch::Output(name) => vec![name.clone()],
             Launch::Group(id) => {
@@ -722,7 +672,25 @@ impl Server {
                 names
             }
         };
-        self.fail_outputs(&outputs, protocol::RejectedCode::RecoveryRequired, reason);
+        let (blocked, healthy): (Vec<_>, Vec<_>) = outputs
+            .into_iter()
+            .partition(|name| self.output_requires_recovery(name));
+        // The healthy ones get another process: the plan goes around the others.
+        let failed = if blocked.is_empty() { healthy } else { blocked };
+        self.fail_outputs(&failed, protocol::RejectedCode::RecoveryRequired, reason);
+    }
+
+    /// Moves the outputs to the processes the plan gives them now.
+    pub(super) fn replan(&mut self) {
+        let before = self.desired_topology();
+        let next = self.planned(&self.desired, &self.enabled);
+        let moved = self.set_desired(&next).and_then(|()| {
+            let target = self.desired_topology();
+            self.apply_topology(super::topology::diff_topology(&before, &target))
+        });
+        if let Err(error) = moved {
+            eprintln!("manager: planning around the outputs that need recovery: {error:#}");
+        }
     }
 
     pub(super) fn fail_blocked_wallpaper_outputs(&mut self, blocked: &BTreeSet<String>) {
@@ -755,9 +723,8 @@ impl Server {
             && !self.active.contains_key(name)
             && !self.candidates.contains_key(name)
             && !self.output_held_by_group(name)
-            && !self.launch_owed_for(name)
-            && !self.recovery.apply_queued(name)
-            && !self.recovery.retry_pending(name)
+            && (self.output_requires_recovery(name) || !self.launch_owed_for(name))
+            && !self.restart_pending(name)
         {
             self.fail_output(name, protocol::RejectedCode::ActivationFailed, reason);
         }
@@ -801,8 +768,8 @@ impl Server {
                     const REASON: &str =
                         "displaced resources still held after the presentation cleanup deadline";
                     self.doubt_holders(&name, holders, REASON);
-                    if let Some(output) = self.state.outputs.get_mut(&name)
-                        && output.recovery_required.is_none()
+                    if self.launch_stop(&name).is_none()
+                        && let Some(output) = self.state.outputs.get_mut(&name)
                     {
                         output.last_failure = Some(crate::manager::problem(
                             protocol::ProblemCode::CleanupUnconfirmed,
@@ -820,8 +787,15 @@ impl Server {
                 }
                 continue;
             }
-            if !self.launch_owed_for(&name) && !self.output_requires_recovery(&name) {
-                self.commit_shown_transaction(&name);
+            if self.launch_owed_for(&name) || self.owners(&name).preparing.is_some() {
+                continue;
+            }
+            // A wallpaper that shows ends its change, whatever is in doubt.
+            if self.commit_shown_transaction(&name) || self.standing_doubt(&name).is_some() {
+                continue;
+            }
+            if let Some((code, reason)) = self.outcome_of_stop(&name) {
+                self.fail_outputs(std::slice::from_ref(&name), code, &reason);
             }
         }
     }
@@ -863,14 +837,14 @@ impl Server {
             return;
         };
         let fallback = self.rejections.fallbacks.remove(&name);
-        if applied == protocol::Applied::FirstFrame {
-            self.rejections.rejected.remove(&name);
-            if fallback.is_some() {
-                // Cleanup delayed settlement past the frame's Store write.
-                // The next write can prune sound kept only for this fallback.
-                self.store_owed = true;
-                self.waker.wake();
-            }
+        self.rejections
+            .rejected
+            .retain(|output, rejected| *output != name || !rejected.answered);
+        if applied == protocol::Applied::FirstFrame && fallback.is_some() {
+            // Cleanup delayed settlement past the frame's Store write.
+            // The next write can prune sound kept only for this fallback.
+            self.store_owed = true;
+            self.waker.wake();
         }
         self.settle_settings_output(&name);
         self.emit_one(
@@ -883,78 +857,41 @@ impl Server {
         );
     }
 
-    /// Keeps older debts out of apply's settlement pass and returns the
-    /// outputs whose transaction still belongs to preview restoration.
-    pub(super) fn hold_property_transactions(
+    /// `output` does not show the `assignment` chosen for it since `revision`, because
+    /// the change was undone. What a rollback has said about it itself stays.
+    pub(super) fn note_rejected(
         &mut self,
-        outputs: BTreeSet<String>,
-        accepted: u64,
-        apply: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<BTreeSet<String>> {
-        let debts = outputs
-            .iter()
-            .filter_map(|output| self.rejections.owed.remove_entry(output))
-            .collect();
-        self.rejections.property_restore = Some(PropertyRestore {
-            accepted,
-            outputs,
-            debts,
+        output: &str,
+        assignment: &Assignment,
+        revision: u64,
+        message: &str,
+    ) {
+        let project = assignment.project.display().to_string();
+        let said = self.rejections.rejected.get(output).is_some_and(|said| {
+            said.revision >= revision
+                && (&said.project, &said.preset) == (&project, &assignment.preset)
         });
-        let result = apply(self);
-        let PropertyRestore {
-            outputs: mut restore,
-            debts,
-            ..
-        } = self
-            .rejections
-            .property_restore
-            .take()
-            .expect("apply runs without nesting property commands");
-        restore.retain(|output| self.rejections.owed(output) != Some(accepted));
-        for (output, debt) in debts {
-            if let Some(superseding_revision) = self.rejections.owed(&output)
-                && superseding_revision > debt.revision
-            {
-                self.emit_superseded(&output, debt.revision, superseding_revision);
-            } else {
-                self.rejections.owed.insert(output, debt);
-            }
+        if said {
+            return;
         }
-        result.map(|()| restore)
+        let rejected = Rejected {
+            code: protocol::RejectedCode::ActivationFailed,
+            project,
+            preset: assignment.preset.clone(),
+            message: bounded_message(message),
+            revision,
+            at: Instant::now(),
+            answered: false,
+        };
+        self.rejections.rejected.insert(output.to_owned(), rejected);
+        self.state.outputs.entry(output.to_owned()).or_default();
     }
 
-    /// An unchanged output's apply completes when its live preview restoration does.
-    pub(super) fn complete_property_restore(
-        &mut self,
-        output: String,
-        revision: u64,
-        result: std::result::Result<(), &str>,
-    ) {
-        if let Some(owed_revision) = self.rejections.owed(&output)
-            && owed_revision <= revision
-        {
-            self.rejections.owed.remove(&output);
-            if owed_revision == revision {
-                self.settle_settings_output(&output);
-            } else {
-                self.emit_superseded(&output, owed_revision, revision);
-            }
+    /// The person has chosen a wallpaper for `output`: its frame ends the rejection.
+    pub(super) fn answer_rejection(&mut self, output: &str) {
+        if let Some(rejected) = self.rejections.rejected.get_mut(output) {
+            rejected.answered = true;
         }
-        let (phase, message, code, applied) = match result {
-            Ok(()) => (
-                protocol::TransactionPhase::Committed,
-                None,
-                None,
-                Some(protocol::Applied::Live),
-            ),
-            Err(reason) => (
-                protocol::TransactionPhase::Failed,
-                Some(bounded_message(reason)),
-                Some(protocol::RejectedCode::ActivationFailed),
-                None,
-            ),
-        };
-        self.emit_one(output, phase, revision, message, code, applied);
     }
 
     /// Whether the showing process can satisfy the accepted assignment live.
@@ -963,17 +900,45 @@ impl Server {
             && self.showing_transaction_process(name).is_some()
     }
 
-    /// The independent worker of `ticket` shows the accepted assignment, and
-    /// no other process prepares the output.
-    pub(super) fn independent_shows_wanted_assignment(
-        &self,
-        name: &str,
-        ticket: crate::manager::Ticket,
-    ) -> bool {
-        matches!(
-            self.showing_transaction_process(name),
-            Some(PresentationProcess::Independent(request)) if request == ticket.request
-        )
+    /// The process that shows the accepted assignment of `name`.
+    pub(super) fn showing_request(&self, name: &str) -> Option<u64> {
+        Some(match self.showing_transaction_process(name)? {
+            PresentationProcess::Shared(request) | PresentationProcess::Independent(request) => {
+                request
+            }
+        })
+    }
+
+    /// The process that has the wanted wallpaper of `name` and prepares it, for
+    /// the first time or again.
+    pub(super) fn serving_request(&self, name: &str) -> Option<u64> {
+        let wanted = self.desired.get(name)?;
+        let owners = self.owners(name);
+        match owners.preparing.or(owners.showing)? {
+            Owner::Member { id, slot, .. } => {
+                let group = match slot {
+                    GroupSlot::Running => self.groups.get(id)?,
+                    GroupSlot::Candidate => self.group_candidates.get(id)?,
+                };
+                self.member_serves(group, wanted)
+                    .then_some(group.worker.ticket.request)
+            }
+            Owner::Independent { slot, ticket } => {
+                let serves = match slot {
+                    IndependentSlot::Active => {
+                        self.active
+                            .get(name)
+                            .is_some_and(|worker| self.output_worker_matches(worker, wanted))
+                            && self.state.outputs.get(name)?.confirmed.as_ref() == Some(wanted)
+                    }
+                    IndependentSlot::Candidate => self
+                        .candidates
+                        .get(name)
+                        .is_some_and(|worker| self.independent_candidate_wanted(name, worker)),
+                };
+                serves.then_some(ticket.request)
+            }
+        }
     }
 
     fn showing_transaction_process(&self, name: &str) -> Option<PresentationProcess> {
@@ -1091,7 +1056,7 @@ impl Server {
             ),
             // Nothing of ours shows (a queued launch is only ever a preparing
             // owner): the showing process's own failure path ends the debt.
-            None | Some(Owner::Launch) => return Vec::new(),
+            None => return Vec::new(),
         };
         self.independent_resource_generations(name)
             .filter(|&request| Some(request) != independent)
@@ -1213,12 +1178,6 @@ impl Server {
                 self.fail_output(name, protocol::RejectedCode::ActivationFailed, reason);
             } else {
                 self.fail_recovery_blocked_commit(name, reason);
-                let launch = self
-                    .desired_group_of(name)
-                    .map_or_else(|| Launch::Output(name.to_owned()), Launch::Group);
-                if self.launches.contains(&launch) {
-                    self.fail_recovery_blocked_launch(&launch);
-                }
             }
         }
     }
@@ -1268,23 +1227,18 @@ impl Server {
         ticket: Ticket,
         settles_change: bool,
     ) -> Result<()> {
-        ensure!(
-            !self.output_requires_recovery(name),
-            crate::manager::OutputRecoveryRequired
-        );
         let config = self.state.next_config(name, ticket)?;
-        let fallback = if settles_change && self.rejections.owes(name) {
-            self.rejections.fallbacks.remove(name)
-        } else {
-            None
-        };
+        if settles_change && self.rejections.owes(name) {
+            self.rejections.fallbacks.remove(name);
+        }
         if let Err(error) = self.persist(Some(&config), true) {
-            if let Some(fallback) = fallback
-                && !self.uncertain
-            {
-                self.rejections.fallbacks.insert(name.to_owned(), fallback);
+            if self.uncertain {
+                return Err(error);
             }
-            return Err(error);
+            // The wallpaper shows, and a Store that cannot be written now is no
+            // fault of it: the write is owed.
+            eprintln!("manager output {name}: saving its first frame waits: {error:#}");
+            self.store_owed = true;
         }
         self.state.committed(name, ticket)
     }
@@ -1353,7 +1307,7 @@ impl Server {
     /// its first frame with `reason` (`code`: why). Each output whose armed
     /// fallback still describes the saved intent gets its previous
     /// assignment, enabled flag and any recovery requirement back (and
-    /// `shared_processes` its previous value for a failed `set-settings`);
+    /// `shared_processes` its previous value for a failed change of the setting);
     /// the intent is saved under one new revision, the rejection of each restored
     /// output is recorded for status and every output of `outputs` that owes
     /// an event gets one `failed` with that revision; returns `true`.
@@ -1366,6 +1320,8 @@ impl Server {
         code: protocol::RejectedCode,
         reason: &str,
     ) -> Result<bool> {
+        #[cfg(test)]
+        self.test_bind_tries();
         let current = self.desired_edit();
         let mut restore: Vec<(String, Fallback)> = Vec::new();
         for name in outputs {
@@ -1398,14 +1354,9 @@ impl Server {
             self.shared_desired.clone(),
             self.desired.clone(),
             self.enabled.clone(),
-            self.launches.clone(),
+            self.attempts.clone(),
         );
         let topology_before = self.desired_topology();
-        let shown_shared: BTreeSet<String> = self
-            .groups
-            .values()
-            .flat_map(|group| group.shown_members().map(|(name, _)| name.to_owned()))
-            .collect();
         let mut next = current;
         let mut enabled = self.enabled.clone();
         for (name, fallback) in &mut restore {
@@ -1422,13 +1373,29 @@ impl Server {
             } else {
                 enabled.remove(name);
             }
-            if let Some(recovery) = &mut fallback.recovery {
-                recovery.swap_problems(
-                    self.state
-                        .outputs
-                        .get_mut(name)
-                        .expect("the blocked output still exists"),
+            if let Some(stopped) = &mut fallback.stopped {
+                let output = self.state.outputs.get_mut(name);
+                std::mem::swap(
+                    &mut stopped.last_failure,
+                    &mut output
+                        .expect("the blocked output still exists")
+                        .last_failure,
                 );
+            }
+        }
+        for (name, fallback) in &restore {
+            let Some(previous) = &fallback.previous else {
+                self.forget_attempts(name);
+                continue;
+            };
+            let of = super::topology_refusals::refusal_key(previous);
+            let Some(attempts) = self.attempts_of(name) else {
+                continue;
+            };
+            let refused = attempts.number();
+            attempts.go_back(of);
+            if fallback.stopped.is_some() {
+                self.recovery.supersede_try(name, refused);
             }
         }
         // Restore the settings before planning the fallback topology.
@@ -1444,19 +1411,10 @@ impl Server {
         // `shared/auto-topology`, transition 5): a failed merge leaves its
         // outputs separate again, each launched on its own; the processes
         // that keep their outputs follow the owed launches.
-        // A blocked output keeps its enabled intent but is left out of
-        // the rollback's launch plan until explicit recovery.
-        let mut launchable = enabled.clone();
-        for (name, fallback) in &restore {
-            if fallback.recovery.is_some() {
-                launchable.remove(name);
-                self.launches.remove(&Launch::Output(name.clone()));
-            }
-        }
         // The plan still sees the refused topology whole: its new process with
         // a stopped member would pass for an old process of one output, which
         // keeps its id (decision `shared/no-candidate-without-output`).
-        let next = self.planned(&next.assignments, &launchable);
+        let next = self.planned(&next.assignments, &enabled);
         self.enabled = enabled;
         let saved = saved.and_then(|()| self.set_desired(&next));
         let saved = saved.and_then(|()| self.persist(None, self.runtime_active()));
@@ -1466,15 +1424,17 @@ impl Server {
                     self.shared_desired,
                     self.desired,
                     self.enabled,
-                    self.launches,
+                    self.attempts,
                 ) = before;
                 let _ = self.desktop.set_manager(previous_manager);
                 for (name, fallback) in &mut restore {
-                    if let Some(recovery) = &mut fallback.recovery {
-                        recovery.swap_problems(
-                            self.state.outputs.get_mut(name).expect(
-                                "the blocked output still exists after a failed Store write",
-                            ),
+                    if let Some(stopped) = &mut fallback.stopped {
+                        let output = self.state.outputs.get_mut(name);
+                        std::mem::swap(
+                            &mut stopped.last_failure,
+                            &mut output
+                                .expect("the blocked output still exists")
+                                .last_failure,
                         );
                     }
                 }
@@ -1524,52 +1484,11 @@ impl Server {
             .collect();
         self.fail_outputs(&others, code, reason);
         // Apply the plan after saving the restored setting and assignments.
-        for (name, fallback) in &mut restore {
-            if let Some(recovery) = &mut fallback.recovery {
-                self.recovery
-                    .restore_blocked_episode(name, recovery.episode.take());
-            }
-        }
-        let target = self.topology_of(&self.desired_edit(), &launchable);
+        let target = self.desired_topology();
         if let Err(error) =
             self.apply_topology(super::topology::diff_topology(&topology_before, &target))
         {
             eprintln!("manager: topology of the rollback of {outputs:?}: {error:#}");
-        }
-        // A topology Keep cannot tell whether an unchanged process actually
-        // shows the restored assignment. In particular, a Shared member can
-        // still show an output planned Separate while a candidate is pending.
-        let pointer_outputs = launchable
-            .iter()
-            .filter(|name| {
-                pointer.is_some()
-                    && self.desired.get(*name).is_some_and(|assignment| {
-                        assignment.pointer && self.assignment_pointer_use(assignment).takes()
-                    })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in restore
-            .iter()
-            .map(|(name, _)| name)
-            .chain(&shown_shared)
-            .chain(&pointer_outputs)
-        {
-            match (topology_before.process_of(name), target.process_of(name)) {
-                (
-                    Some(super::topology::PlannedProcess::Separate { .. }),
-                    Some(super::topology::PlannedProcess::Separate { .. }),
-                ) => {
-                    self.queue_output_launch(name);
-                }
-                (
-                    Some(super::topology::PlannedProcess::Shared { id: before, .. }),
-                    Some(super::topology::PlannedProcess::Shared { id, .. }),
-                ) if before == id && !self.output_shown(name) => {
-                    self.launches.insert(Launch::Group(id.clone()));
-                }
-                _ => {}
-            }
         }
         for (name, fallback) in restore {
             self.rejections.rejected.insert(
@@ -1581,6 +1500,7 @@ impl Server {
                     message: message.clone(),
                     revision: self.revision,
                     at: Instant::now(),
+                    answered: false,
                 },
             );
         }
@@ -1598,15 +1518,8 @@ impl Server {
         code: Option<protocol::RejectedCode>,
         applied: Option<protocol::Applied>,
     ) {
-        // A rollback can report its own revision. Track completion here
-        // because the bounded outbox can evict events before apply returns.
-        if let Some(restore) = &mut self.rejections.property_restore
-            && revision >= restore.accepted
-            && restore.outputs.remove(&output)
-            && let Some(previous) = restore.debts.remove(&output)
-        {
-            let accepted = restore.accepted;
-            self.emit_superseded(&output, previous.revision, accepted);
+        if let Some(settings) = &self.settings {
+            settings.ended(&output, revision, phase, message.as_deref(), code);
         }
         self.emit(protocol::Event::Transaction {
             output,

@@ -25,12 +25,10 @@ VIDEO = '[package]\nname = "wlr-video"\n\n[dependencies]\nwlr-audio = "0.1"\n'
 DEPS = '[deps]\nwlr-audio = []\nwlr-video = ["wlr-audio"]\nwlr-web = []\n'
 LAUNCH = 'fn run() { std::process::Command::new("x").spawn(); }\n'
 PROTOCOL = "crates/wlr-control/src/protocol/envelope.rs"
-ASSIGNMENT = "crates/wlr-control/src/protocol/assignment.rs"
 RUNTIME = "crates/wlr-app/src/manager_runtime.rs"
 ARCHITECTURE = "docs/architecture.md"
 CONTROL = "docs/behavior/control.md"
-CONFIGURATION = "docs/behavior/configuration.md"
-HELP = r'const HELP: &str = "apply --config takes a desired.json {\"version\":11}";'
+HELP = 'const HELP: &str = "The CLI speaks control protocol 3.";'
 
 
 class ArchCheckTests(unittest.TestCase):
@@ -43,8 +41,6 @@ class ArchCheckTests(unittest.TestCase):
         for crate in ("wlr-audio", "wlr-web"):
             self.write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\n')
         self.write(PROTOCOL, "pub const PROTOCOL_VERSION: u32 = 3;\n")
-        self.write(ASSIGNMENT, "pub const DESIRED_VERSION: u32 = WALLPAPER_AUDIO_VERSION;\n"
-                   "pub const WALLPAPER_AUDIO_VERSION: u32 = 11;\n")
         self.write("docs/README.md", "")
         self.write(ARCHITECTURE, "")
         self.write(RUNTIME, HELP + "\n")
@@ -501,10 +497,8 @@ class ArchCheckTests(unittest.TestCase):
 
     def test_version_literals_in_python_tools(self):
         path = "tools/probe.py"
-        for constant, version in (("PROTOCOL_VERSION", 2), ("DESIRED_VERSION", 10)):
-            with self.subTest(constant=constant):
-                self.write(path, f"{constant} = {version}  # Probe version\n")
-                self.assert_violation(f"{path}:1: constants:")
+        self.write(path, "PROTOCOL_VERSION = 2  # Probe version\n")
+        self.assert_violation(f"{path}:1: constants:")
         self.write(path, "PROTOCOL_VERSION = wlr_control_protocol()\n")
         self.assert_clean()
 
@@ -515,21 +509,11 @@ class ArchCheckTests(unittest.TestCase):
         self.write(CONFIG, DEPS + self.exception(check="constants", path=path))
         self.assert_clean()
 
-    def test_desired_version_in_multiline_documented_example(self):
-        self.write(CONFIGURATION, '\n{\n"version":7,\n"assignments":[]}\n')
-        self.assertIn("says 7, DESIRED_VERSION is 11", self.assert_violation(f"{CONFIGURATION}:3: constants:"))
-        self.write(CONFIGURATION, '{"version":1,"service_unit":"x"}\n{"version":2,"mode":"off"}\n')
-        self.assert_clean()
-
-    def test_versions_in_manager_help(self):
-        for phrase, constant in ((r'desired.json {\"version\":10}', "DESIRED_VERSION"),
-                                 ("desired.json version 10", "DESIRED_VERSION"),
-                                 ("desired.json version 11, control protocol 2", "PROTOCOL_VERSION")):
-            with self.subTest(phrase=phrase):
-                self.write(RUNTIME, f'const HELP: &str = "{phrase}";\n')
-                self.assertIn(constant, self.assert_violation(f"{RUNTIME}:1: constants:"))
-        self.write(RUNTIME, 'const HELP: &str = "apply --config FILE";\n' + HELP.replace("HELP", "EXAMPLE"))
-        self.assert_violation(f"{RUNTIME}:1: constants: HELP no longer names the desired.json version")
+    def test_version_in_manager_help(self):
+        self.write(RUNTIME, 'const HELP: &str = "speaks control protocol 2";\n')
+        self.assertIn("PROTOCOL_VERSION", self.assert_violation(f"{RUNTIME}:1: constants:"))
+        self.write(RUNTIME, 'const HELP: &str = "manager status";\n' + HELP.replace("HELP", "EXAMPLE"))
+        self.assert_violation(f"{RUNTIME}:1: constants: HELP no longer names the control protocol version")
 
     def test_missing_or_unresolved_protocol_constant(self):
         (self.root / PROTOCOL).unlink()

@@ -52,7 +52,7 @@ export global ErrorText {
         if key == 45 { return @tr("The new wallpaper failed before showing its first frame."); }
         if key == 46 { return @tr("The new wallpaper did not get ready in time."); }
         if key == 47 { return @tr("The wallpaper service lost contact with the wallpaper process."); }
-        if key == 48 { return @tr("The wallpaper service could not confirm that wallpapers from its previous run had stopped."); }
+        if key == 48 { return @tr("Wallpapers from the previous run of the wallpaper service are still closing. Yours will start by themselves once they are gone."); }
         if key == 49 { return @tr("Sound kept failing, so the wallpaper plays without sound."); }
         if key == 50 { return @tr("Sound failed, and the wallpaper could not go on without it."); }
         if key == 51 { return @tr("This monitor's saved wallpaper could not be opened; its folder may be gone."); }
@@ -63,13 +63,21 @@ export global ErrorText {
         if key == 56 { return @tr("The wallpaper was stopped because its browser reached its memory limit."); }
         if key == 57 { return @tr("This desktop cannot show wallpapers yet."); }
         if key == 58 { return @tr("Web wallpapers need the browser package. It is not installed or is from another version of Wallarium."); }
+        if key == 59 { return @tr("The graphics card was reset twice while this wallpaper was running. It is stopped so that it does not disturb the desktop. The cause may be another wallpaper, a game or the driver."); }
+        if key == 60 { return @tr("There was not enough video memory."); }
+        if key == 61 { return @tr("The wallpaper service did not accept the change: a setting does not fit."); }
+        if key == 62 { return @tr("There is a mistake in the settings file, so the service changes nothing in it."); }
+        if key == 63 { return @tr("The settings file is read-only."); }
+        if key == 64 { return @tr("The wallpaper service did not find this wallpaper."); }
+        if key == 65 { return @tr("The desktop ended several times in a row soon after wallpapers were started. They do not start by themselves now, so that you can log in. The cause may be something else, such as an update of the graphics driver."); }
         return "";
     }
     public pure function forget-what(key: int) -> string {
         if key == 24 { return @tr("Result unknown — check the monitors"); }
         return self.what(key);
     }
-    public pure function todo(key: int) -> string {
+    // `button` starts the wallpaper again: its label where the text stands.
+    public pure function todo(key: int, button: string) -> string {
         if key == 1 { return @tr("Open the details; if the error repeats, restart the wallpaper service."); }
         if key == 2 { return @tr("Try again in a few seconds."); }
         if key == 3 { return @tr("Wait for the service to restart and try again."); }
@@ -96,12 +104,12 @@ export global ErrorText {
         if key == 24 { return @tr("Check the monitors: the change may have been applied."); }
         if key == 25 { return @tr("Click a monitor on the map."); }
         if key == 26 { return @tr("Apply a wallpaper to this monitor first."); }
-        if key == 27 { return @tr("Update or reinstall the engine so that the script worker is enabled, then press “Recover”. Or choose another wallpaper."); }
-        if key == 28 { return @tr("The reason is in the details. Fix it and press “Recover”, or choose another wallpaper."); }
-        if key == 29 { return @tr("Press “Recover” to start it again; if it keeps crashing, choose another wallpaper."); }
-        if key == 30 { return @tr("Press “Recover”. If it does not help, restart the wallpaper service."); }
-        if key == 31 { return @tr("Press “Recover”. If the failure repeats, the reason is in the details."); }
-        if key == 32 { return @tr("Press “Recover” to try again, or choose another wallpaper; the reason is in the details."); }
+        if key == 27 { return @tr("Update or reinstall the engine so that the script worker is enabled, then press “{}”. Or choose another wallpaper.", button); }
+        if key == 28 { return @tr("The reason is in the details. Fix it and press “{}”, or choose another wallpaper.", button); }
+        if key == 29 { return @tr("Press “{}” to start it again; if it keeps crashing, choose another wallpaper.", button); }
+        if key == 30 { return @tr("Press “{}”. If it does not help, restart the wallpaper service.", button); }
+        if key == 31 { return @tr("Press “{}”. If the failure repeats, the reason is in the details.", button); }
+        if key == 32 { return @tr("Press “{}” to try again, or choose another wallpaper; the reason is in the details.", button); }
         if key == 33 { return @tr("Reinstall the engine: the installer writes a plain file. A link is not followed on purpose."); }
         if key == 34 { return @tr("The installation is damaged — reinstall the engine."); }
         if key == 35 { return @tr("Check the file's permissions (the path is in the details) or reinstall the engine."); }
@@ -112,22 +120,29 @@ export global ErrorText {
         if key == 40 { return @tr("The installer and the app are from different builds: update them to the same build."); }
         if key == 41 { return @tr("The window now shows the current settings; repeat your change."); }
         if key == 42 { return @tr("Remove its wallpaper instead, or disconnect it first."); }
-        if key == 43 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
-        if key == 44 { return @tr("Check that the engine is installed completely (reinstall it if needed), then press “Recover”."); }
-        if key == 45 { return @tr("Choose another wallpaper or press “Recover” to try again; the reason is in the details."); }
+        if key == 43 { return @tr("Press “{}” to start it again; if it keeps happening, choose another wallpaper.", button); }
+        if key == 44 { return @tr("Check that the engine is installed completely (reinstall it if needed), then press “{}”.", button); }
+        if key == 45 { return @tr("Choose another wallpaper or press “{}” to try again; the reason is in the details.", button); }
         if key == 46 { return @tr("Try again; a heavy wallpaper may need a moment more."); }
-        if key == 47 { return @tr("Press “Recover”. If it repeats, restart the wallpaper service."); }
-        if key == 48 { return @tr("Press “Recover”. If it does not help, restart the wallpaper service."); }
+        if key == 47 { return @tr("Press “{}”. If it repeats, restart the wallpaper service.", button); }
+        if key == 48 { return @tr("Press “{}”. If it does not help, restart the wallpaper service.", button); }
         if key == 49 { return @tr("Sound returns after you apply the wallpaper again, change the volume or choose another wallpaper."); }
-        if key == 50 { return @tr("Check the sound system, then press “Recover”."); }
+        if key == 50 { return @tr("Check the sound system, then press “{}”.", button); }
         if key == 51 { return @tr("Choose another wallpaper or restore its subscription; the reason is in the details."); }
         if key == 52 { return @tr("Check the desktop settings and save them again."); }
         if key == 53 { return @tr("If a wallpaper is still visible, restart the wallpaper service."); }
         if key == 54 { return @tr("If the problem stays, restart the wallpaper service and report it with the details attached."); }
         if key == 55 { return @tr("The change may still take effect — check the monitor state."); }
-        if key == 56 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
+        if key == 56 { return @tr("Press “{}” to start it again; if it keeps happening, choose another wallpaper.", button); }
         if key == 57 { return @tr("On GNOME 49 or newer, switch on the Wallarium extension: run “gnome-extensions enable wallarium@wallarium.github.io” in a terminal or use the Extensions app. If GNOME does not find it, log out and in first. Older versions of GNOME are not supported."); }
         if key == 58 { return @tr("Run the installation command from github.com/wallarium/wallarium again with the option --web. If you unpacked the release archive yourself, run its install.sh again without options. Then restart the wallpaper service."); }
+        if key == 59 { return @tr("Press “Start” to try again, or choose another wallpaper."); }
+        if key == 60 { return @tr("Close a game or another heavy program, or choose a lighter wallpaper."); }
+        if key == 61 { return @tr("Open the details; if the error repeats, update the app and the engine to the same build."); }
+        if key == 62 { return @tr("“wallarium config check” explains every mistake. Correct the file and try again."); }
+        if key == 63 { return @tr("Change the settings in the file itself."); }
+        if key == 64 { return @tr("Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."); }
+        if key == 65 { return @tr("Press “Start” to try again, or choose another wallpaper."); }
         return "";
     }
 }

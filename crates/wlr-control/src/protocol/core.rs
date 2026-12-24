@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    ErrorBody, ErrorCode, Event, OutputSet, OutputStatus, ProtocolRange, Reply, Request,
-    ServerFrame, ServerHello, Stage, Status, WallpaperAudio,
+    ErrorBody, ErrorCode, Event, Keys, OutputSet, OutputStatus, ProtocolRange, Reply, Request,
+    ServerFrame, ServerHello, SettingsChange, Stage, Status, WallpaperChange,
 };
 
 /// Message of a `conflict` over the core.
@@ -74,22 +74,27 @@ impl CoreRequest {
             Self::Pause { outputs } => Request::Pause { outputs },
             Self::Resume { outputs } => Request::Resume { outputs },
             Self::SetWallpaperAudio { wallpaper, audio } => {
-                let saved = status
-                    .wallpapers
-                    .iter()
-                    .find(|known| known.key == wallpaper)
-                    .map(|known| known.audio.clone())
-                    .unwrap_or_default();
-                Request::SetWallpaperAudio {
-                    wallpaper,
-                    audio: WallpaperAudio {
-                        volume: audio.volume.or(saved.volume),
-                        mute: audio.mute.or(saved.mute),
-                        ..saved.clone()
-                    },
-                    // Changed by somebody else meanwhile: refused, not lost.
-                    expected_audio: Some(saved),
-                }
+                let known = status.wallpapers.iter();
+                let name = known
+                    .filter(|known| known.key == wallpaper)
+                    .find_map(|known| known.name.clone())
+                    .unwrap_or_else(|| wallpaper.to_string_lossy().into_owned());
+                let mut set = Keys::new();
+                set.extend(
+                    audio
+                        .volume
+                        .map(|volume| ("volume".to_owned(), volume.into())),
+                );
+                set.extend(audio.mute.map(|mute| ("muted".to_owned(), mute.into())));
+                Request::Change(SettingsChange {
+                    wallpapers: vec![WallpaperChange {
+                        wallpaper: name.into(),
+                        set,
+                        properties: Keys::new(),
+                        outputs: None,
+                    }],
+                    ..SettingsChange::default()
+                })
             }
         }
     }
@@ -221,6 +226,8 @@ impl CoreStage {
             _ if output.transition.is_some() => Self::Pending,
             Stage::Active => Self::Active,
             Stage::RecoveryRequired => Self::Failed,
+            // Nothing starts it any more until the user asks.
+            Stage::Stopped if output.launches_stopped() => Self::Failed,
             // `failed` there means that a restart is due. Without a process for a moment, between the old wallpaper and
             // the new one, the change is still on its way.
             Stage::Failed
@@ -381,7 +388,7 @@ impl CoreFrame {
             ServerFrame::Offer { id, offer } => (Some(*id), CoreBody::Offer { token: offer.token }),
             ServerFrame::Result {
                 id,
-                reply: Reply::Status(status) | Reply::WallpaperAudio { status, .. },
+                reply: Reply::Status(status) | Reply::Changed { status, .. },
             } => {
                 let status = status.into();
                 (Some(*id), CoreBody::Result { status })

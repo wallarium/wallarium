@@ -62,8 +62,9 @@ several monitors show the same wallpaper, the service may draw it once for all o
 [shared process](configuration.md#shared-process)); you do not have to choose.
 
 After a change the service may keep the previous scene or video loaded and paused, so that going
-back to it on the same monitor does not load it again. Kept wallpapers use memory: at most 5 per
-monitor and 8 in all, for up to 10 minutes after the last change. If memory is short at the moment
+back to it on the same monitor does not load it again. Kept wallpapers use memory: at most 8 on all
+monitors together, for up to 10 minutes after the last change; both numbers
+[can be changed](configuration.md#recent-wallpapers). If memory is short at the moment
 of the change, the previous wallpaper is closed at once. Web wallpapers, wallpapers drawn by a shared
 process and, when hardware decoding is installed, videos are not kept.
 
@@ -99,16 +100,19 @@ waiting for monitor, failed). Check one or more monitors and change their settin
 - **Frame rate:** a limit from 1 to 240 frames/s (default 30), or **In step with the monitor** for
   every n-th refresh with even frame spacing. The map shows the frame rate each monitor really gets.
 - **Speed of effects:** plays a scene's animation and sound, or a video, faster or slower (0.25×
-  to 4× for scenes, up to 2× for videos; not for web wallpapers).
+  to 4× for scenes, up to 2× for videos; not for web wallpapers). The speed belongs to the wallpaper: it
+  is the same on every monitor that shows it.
 - **Placement:** **Fill** (crop the edges, default), **Fit** (whole picture with bars) or
   **Stretch**.
-- **This wallpaper reacts to the mouse:** turn mouse input off for this monitor.
+- **This wallpaper reacts to the mouse:** turn mouse input off for the wallpaper, on every monitor that shows it.
 - **Power saving:** what to do when the monitor is **Covered by windows** (default: lower to
   15 frames/s) and under a **Fullscreen window** (default: pause). See
   [power rules](configuration.md#power-rules).
-- **Advanced** (videos only): **Video color conversion on the CPU (compatibility)**.
+- **Advanced** (videos only): **Video color conversion on the CPU (compatibility)**, for the wallpaper on
+  every monitor.
 - **Forget** removes a disconnected monitor and its settings.
-- **Recover** restarts a monitor that needs recovery after a failure.
+- **Recover** restarts a monitor that needs recovery after a failure. While there is no button and the
+  monitor says "Restarting…", the wallpaper starts again by itself.
 
 Settings on this page take effect with **Apply** (the frame-rate and speed sliders apply at once).
 
@@ -184,25 +188,24 @@ service, until you stop it. It is meant for testing; for everyday use let the se
 
 The Linux service keeps its runtime state in your runtime directory. A service restart uses the
 same Store. When the runtime directory is removed at logout or reboot, the next start loads your
-saved wallpaper choices, settings, and enabled monitors. Previous failures and the temporary
-`desktop-policy` switch reset.
+settings file again. Stopped monitors stay stopped; previous failures are forgotten.
 
 ```sh
 wallarium manager status                    # monitors, wallpapers, state, problems
 wallarium manager pause  --output eDP-1     # pause one monitor (repeat --output)
 wallarium manager resume --output eDP-1
-wallarium manager stop                      # stop the wallpapers (assignments are kept)
-wallarium manager start                     # start the saved assignments again
-wallarium manager recover                   # restart monitors that failed
-wallarium manager apply  --config desired.json   # apply assignments from a file
+wallarium manager stop                      # stop the wallpapers (your choice is kept)
+wallarium manager start                     # start them again; with --output also one the service gave up
+wallarium manager recover                   # try again where the service has given up
+wallarium manager change --config change.json    # change wallpapers and settings from a file
 ```
 
 The commands find the running service themselves. If it is not running, they say so and name the
 command that starts it. To address another service than the one of your session, name its state
 directory with `--state-dir`, or its socket in `WLR_CONTROL_SOCKET`.
 
-`wallarium manager --help` explains every command and the format of `desired.json`. Service
-logs: `journalctl --user -u wallarium.service`.
+`wallarium manager --help` explains every command; for `change` see
+[Settings from the command line](configuration.md#settings-from-the-command-line). Service logs: `journalctl --user -u wallarium.service`.
 
 `wallarium-picker` also takes `--page catalog|monitors|settings`, and
 `--select TEXT --apply [--all-monitors]` to find a wallpaper by title and apply it, which is handy
@@ -211,6 +214,9 @@ for key bindings:
 ```sh
 wallarium-picker --select "Winter Comfy" --apply --all-monitors
 ```
+
+That opens the window. `wallarium-picker --list` prints the library and `wallarium-picker --put DIR` puts a wallpaper on
+monitors without a window, for launchers and scripts: see [the library](control-socket.md#the-library).
 
 ### Following the wallpaper from a script
 

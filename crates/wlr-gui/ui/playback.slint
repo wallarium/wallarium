@@ -5,6 +5,7 @@
 import { FocusTarget } from "focus.slint";
 import { Theme } from "theme.slint";
 import { Section, StatusNote } from "widgets.slint";
+import { Refused, RefusedNote } from "refused.slint";
 import { KnobRowData, KnobsBackend, MultiKnobSlider } from "multi_knob_slider.slint";
 
 export global RateBackend {
@@ -16,16 +17,12 @@ export global RateBackend {
     in property <[float]> presets: [];
     // Rate the process applies now, 0 while it does not report one.
     in property <float> applied: 0;
-    // A remembered rate that did not fit the new wallpaper: what the user had
-    // and what was set instead (0 when nothing was held to a limit).
-    in property <float> clamped-from: 0;
-    in property <float> clamped-to: 0;
 }
 
 export component PlaybackRateCard inherits Section {
     property <KnobRowData> rate-row: KnobsBackend.rows[1];
     title: @tr("Speed of effects");
-    subtitle: RateBackend.mode == 3 ? @tr("How fast the wallpaper's animation, video and sound run. Applied right away.") : "";
+    subtitle: RateBackend.mode == 3 ? @tr("How fast the wallpaper's animation, video and sound run. Applied right away, on every monitor with this wallpaper.") : "";
 
     if RateBackend.mode == 1: Text {
         text: @tr("Web wallpapers do not support changing the speed");
@@ -77,14 +74,12 @@ export component PlaybackRateCard inherits Section {
             }
         }
     }
+    if Refused.at("wallpaper.speed") != "": RefusedNote { place: "wallpaper.speed"; }
     if RateBackend.mode == 3: StatusNote {
-        property <bool> clamped: RateBackend.clamped-from > 0;
         has-icon: false;
         data: {
-            text: self.clamped
-                ? @tr("{}× is outside what these wallpapers allow — set to {}×", round(RateBackend.clamped-from * 100) / 100, round(RateBackend.clamped-to * 100) / 100)
-                : RateBackend.applied > 0 ? @tr("Applied: {}×", round(RateBackend.applied * 100) / 100) : "",
-            tint: self.clamped ? Theme.warning : Theme.faint,
+            text: RateBackend.applied > 0 ? @tr("Applied: {}×", round(RateBackend.applied * 100) / 100) : "",
+            tint: Theme.faint,
         };
     }
 }

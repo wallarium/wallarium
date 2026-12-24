@@ -538,6 +538,12 @@ msgstr "ждёт монитор: {}"
 msgid "Wallpapers are starting…"
 msgstr "Обои запускаются…"
 
+msgid "Wallpapers are restarting…"
+msgstr "Обои перезапускаются…"
+
+msgid "It starts again by itself; there is nothing to press. If it keeps failing, the “Recover” button appears here."
+msgstr "Обои запустятся снова сами, нажимать ничего не нужно. Если сбой будет повторяться, здесь появится кнопка «Восстановить»."
+
 msgid "Running {} of {}"
 msgstr "Работают {} из {}"
 
@@ -643,9 +649,6 @@ msgstr "Кадры отправляются на экран с заданной 
 
 msgid "This wallpaper reacts to the mouse"
 msgstr "Эти обои реагируют на мышь"
-
-msgid "Parallax and interaction. Clicks on the wallpaper do not go to the desktop."
-msgstr "Параллакс и интерактив. Клики по обоям не уходят на рабочий стол."
 
 msgid "Off for all wallpapers in Settings"
 msgstr "Выключено для всех обоев в Настройках"
@@ -1276,38 +1279,38 @@ msgstr "выключено"
 msgid "The wallpaper runs scripts, but the engine started it without the script worker."
 msgstr "Обои используют скрипты, а движок запустил их без обработчика скриптов."
 
-msgid "Update or reinstall the engine so that the script worker is enabled, then press “Recover”. Or choose another wallpaper."
-msgstr "Обновите или переустановите движок, чтобы обработчик скриптов был включён, затем нажмите «Восстановить». Или выберите другие обои."
+msgid "Update or reinstall the engine so that the script worker is enabled, then press “{}”. Or choose another wallpaper."
+msgstr "Обновите или переустановите движок, чтобы обработчик скриптов был включён, затем нажмите «{}». Или выберите другие обои."
 
 msgid "The wallpaper failed before showing its first frame; a restart would fail the same way."
 msgstr "Обои упали, не показав первый кадр; перезапуск упадёт так же."
 
-msgid "The reason is in the details. Fix it and press “Recover”, or choose another wallpaper."
-msgstr "Причина — в подробностях. Устраните её и нажмите «Восстановить» или выберите другие обои."
+msgid "The reason is in the details. Fix it and press “{}”, or choose another wallpaper."
+msgstr "Причина — в подробностях. Устраните её и нажмите «{}» или выберите другие обои."
 
 msgid "The wallpaper or the desktop kept crashing, so automatic restart stopped."
 msgstr "Обои или рабочий стол падали раз за разом, и автоматический перезапуск остановлен."
 
-msgid "Press “Recover” to start it again; if it keeps crashing, choose another wallpaper."
-msgstr "Нажмите «Восстановить», чтобы запустить их снова; если падения повторятся, выберите другие обои."
+msgid "Press “{}” to start it again; if it keeps crashing, choose another wallpaper."
+msgstr "Нажмите «{}», чтобы запустить их снова; если падения повторятся, выберите другие обои."
 
 msgid "The wallpaper service could not confirm that an earlier wallpaper process had ended."
 msgstr "Служба обоев не смогла подтвердить, что прежний процесс обоев завершился."
 
-msgid "Press “Recover”. If it does not help, restart the wallpaper service."
-msgstr "Нажмите «Восстановить». Если не поможет, перезапустите службу обоев."
+msgid "Press “{}”. If it does not help, restart the wallpaper service."
+msgstr "Нажмите «{}». Если не поможет, перезапустите службу обоев."
 
 msgid "The wallpaper stopped after a failure and waits for recovery."
 msgstr "Обои остановились после сбоя и ждут восстановления."
 
-msgid "Press “Recover”. If the failure repeats, the reason is in the details."
-msgstr "Нажмите «Восстановить». Если сбой повторится, причина — в подробностях."
+msgid "Press “{}”. If the failure repeats, the reason is in the details."
+msgstr "Нажмите «{}». Если сбой повторится, причина — в подробностях."
 
 msgid "The wallpaper failed to start or stopped with an error."
 msgstr "Обои не запустились или остановились с ошибкой."
 
-msgid "Press “Recover” to try again, or choose another wallpaper; the reason is in the details."
-msgstr "Нажмите «Восстановить», чтобы попробовать снова, или выберите другие обои; причина — в подробностях."
+msgid "Press “{}” to try again, or choose another wallpaper; the reason is in the details."
+msgstr "Нажмите «{}», чтобы попробовать снова, или выберите другие обои; причина — в подробностях."
 
 msgid "The monitor settings changed meanwhile; your change was not saved."
 msgstr "Настройки монитора успели измениться — ваше изменение не сохранено."
@@ -1542,9 +1545,6 @@ msgstr "Возрастной рейтинг"
 msgid "{}: frames per second"
 msgstr "{}: кадров в секунду"
 
-msgid "Settings file not read: the defaults are used and changes are not saved"
-msgstr "Файл настроек не прочитан: действуют значения по умолчанию, изменения не сохраняются"
-
 # --- arch-fixes ---
 
 msgid "Loading properties…"
@@ -1562,14 +1562,8 @@ msgstr "Настройки не сохранены"
 msgid "The compatibility list was not saved"
 msgstr "Список совместимости не сохранён"
 
-msgid "Settings were not saved because the connection was lost. Try again when the service reconnects."
-msgstr "Настройки не сохранены: связь со службой прервалась. Повторите после восстановления связи."
-
 msgid "Could not confirm that the setting was saved. Check Settings when the service responds."
 msgstr "Результат сохранения настройки неизвестен. Проверьте настройки, когда служба ответит."
-
-msgid "Could not confirm that the setting was saved. The other changes were not sent. Check Settings when the service responds."
-msgstr "Результат сохранения настройки неизвестен. Остальные изменения не отправлены. Проверьте настройки, когда служба ответит."
 
 msgid "Could not find a wallpaper for “{}”. Check the title in the catalog and try again."
 msgstr "Обои по запросу «{}» не найдены. Проверьте название в каталоге и попробуйте снова."
@@ -1637,9 +1631,6 @@ msgstr "{} — файл пакета"
 msgid "Speed of effects"
 msgstr "Скорость эффектов"
 
-msgid "How fast the wallpaper's animation, video and sound run. Applied right away."
-msgstr "Как быстро идут анимация, видео и звук обоев. Применяется сразу."
-
 msgid "Web wallpapers do not support changing the speed"
 msgstr "Веб-обои не поддерживают изменение скорости"
 
@@ -1651,9 +1642,6 @@ msgstr "Эти обои не поддерживают изменение ско�
 
 msgid "{}×"
 msgstr "{}×"
-
-msgid "{}× is outside what these wallpapers allow — set to {}×"
-msgstr "{}× — больше, чем позволяют эти обои; установлено {}×"
 
 msgid "Applied: {}×"
 msgstr "Применено: {}×"
@@ -1684,6 +1672,12 @@ msgstr "Перезапуск: {}"
 
 msgid "Restarting… the screens blanked for a moment"
 msgstr "Перезапуск… экраны на мгновение погасли"
+
+msgid "Wallpapers restarting"
+msgstr "Обои перезапускаются"
+
+msgid "The wallpaper stopped with an error and starts again by itself"
+msgstr "Обои остановились с ошибкой и запустятся снова сами"
 
 # --- protocol-2-monitors-page ---
 
@@ -1825,23 +1819,38 @@ msgstr "Уберите обои или сначала отключите мон�
 msgid "The wallpaper process ended unexpectedly."
 msgstr "Процесс обоев неожиданно завершился."
 
+msgid "The desktop ended several times in a row soon after wallpapers were started. They do not start by themselves now, so that you can log in. The cause may be something else, such as an update of the graphics driver."
+msgstr "Рабочий стол несколько раз подряд прерывался вскоре после запуска обоев. Чтобы вы могли войти, сами они сейчас не запускаются. Причина может быть и не в них, а, например, в обновлении видеодрайвера."
+
+msgid "The graphics card was reset twice while this wallpaper was running. It is stopped so that it does not disturb the desktop. The cause may be another wallpaper, a game or the driver."
+msgstr "Видеокарта дважды сбрасывалась, пока шли эти обои. Они остановлены, чтобы не мешать рабочему столу. Причина может быть в других обоях, в игре или в драйвере."
+
+msgid "Press “Start” to try again, or choose another wallpaper."
+msgstr "Нажмите «Запустить», чтобы попробовать ещё раз, или выберите другие обои."
+
+msgid "There was not enough video memory."
+msgstr "Не хватило видеопамяти."
+
+msgid "Close a game or another heavy program, or choose a lighter wallpaper."
+msgstr "Закройте игру или тяжёлую программу либо выберите обои полегче."
+
 msgid "The wallpaper was stopped because its browser reached its memory limit."
 msgstr "Обои остановлены, потому что их браузер достиг лимита памяти."
 
-msgid "Press “Recover” to start it again; if it keeps happening, choose another wallpaper."
-msgstr "Нажмите «Восстановить», чтобы снова запустить обои. Если это повторяется, выберите другие обои."
+msgid "Press “{}” to start it again; if it keeps happening, choose another wallpaper."
+msgstr "Нажмите «{}», чтобы снова запустить обои. Если это повторяется, выберите другие обои."
 
 msgid "The engine could not start the wallpaper process."
 msgstr "Движок не смог запустить процесс обоев."
 
-msgid "Check that the engine is installed completely (reinstall it if needed), then press “Recover”."
-msgstr "Проверьте, что движок установлен полностью. При необходимости переустановите его, затем нажмите «Восстановить»."
+msgid "Check that the engine is installed completely (reinstall it if needed), then press “{}”."
+msgstr "Проверьте, что движок установлен полностью. При необходимости переустановите его, затем нажмите «{}»."
 
 msgid "The new wallpaper failed before showing its first frame."
 msgstr "Новые обои завершились с ошибкой до показа первого кадра."
 
-msgid "Choose another wallpaper or press “Recover” to try again; the reason is in the details."
-msgstr "Выберите другие обои или нажмите «Восстановить», чтобы попробовать снова. Причина указана в подробностях."
+msgid "Choose another wallpaper or press “{}” to try again; the reason is in the details."
+msgstr "Выберите другие обои или нажмите «{}», чтобы попробовать снова. Причина указана в подробностях."
 
 msgid "The new wallpaper did not get ready in time."
 msgstr "Новые обои не успели подготовиться к показу."
@@ -1852,11 +1861,11 @@ msgstr "Попробуйте ещё раз. Сложным обоям может
 msgid "The wallpaper service lost contact with the wallpaper process."
 msgstr "Служба обоев потеряла связь с процессом обоев."
 
-msgid "Press “Recover”. If it repeats, restart the wallpaper service."
-msgstr "Нажмите «Восстановить». Если ошибка повторится, перезапустите службу обоев."
+msgid "Press “{}”. If it repeats, restart the wallpaper service."
+msgstr "Нажмите «{}». Если ошибка повторится, перезапустите службу обоев."
 
-msgid "The wallpaper service could not confirm that wallpapers from its previous run had stopped."
-msgstr "Служба обоев не смогла подтвердить, что обои, запущенные ею в прошлый раз, остановились."
+msgid "Wallpapers from the previous run of the wallpaper service are still closing. Yours will start by themselves once they are gone."
+msgstr "Обои прошлого запуска службы ещё закрываются. Ваши включатся сами, как только те закроются."
 
 msgid "Sound kept failing, so the wallpaper plays without sound."
 msgstr "Звук несколько раз прерывался из-за ошибок, поэтому обои работают без звука."
@@ -1867,8 +1876,8 @@ msgstr "Чтобы вернуть звук, примените обои зано
 msgid "Sound failed, and the wallpaper could not go on without it."
 msgstr "Из-за ошибки звука обои не смогли продолжить работу."
 
-msgid "Check the sound system, then press “Recover”."
-msgstr "Проверьте звуковую систему, затем нажмите «Восстановить»."
+msgid "Check the sound system, then press “{}”."
+msgstr "Проверьте звуковую систему, затем нажмите «{}»."
 
 msgid "This monitor's saved wallpaper could not be opened; its folder may be gone."
 msgstr "Не удалось открыть сохранённые обои этого монитора: возможно, их папки больше нет."
@@ -2030,9 +2039,6 @@ msgstr "Звук восстанавливается…"
 msgid "Saved. It plays when the wallpaper is shown again."
 msgstr "Сохранено: зазвучит, когда обои снова покажутся."
 
-msgid "Changed elsewhere; showing the current value."
-msgstr "Изменено в другом месте — показано текущее значение."
-
 msgid "Sound"
 msgstr "Звук"
 
@@ -2117,3 +2123,108 @@ msgstr "Ни за одним рабочим столом Plasma ещё нет о
 
 msgid "The desktop icons were not switched"
 msgstr "Значки рабочего стола не переключены"
+
+msgid "The settings file is read-only"
+msgstr "Файл настроек доступен только для чтения"
+
+msgid "There is a mistake in the settings file: line {}"
+msgstr "В файле настроек ошибка: строка {}"
+
+msgid "The settings file is empty"
+msgstr "Файл настроек пуст"
+
+msgid "The settings file is gone"
+msgstr "Файл настроек пропал"
+
+msgid "The earlier settings stay in force."
+msgstr "Действуют прежние настройки."
+
+msgid "The wallpapers from before the service restarted stay."
+msgstr "Остаются обои, которые стояли до перезапуска службы."
+
+msgid "Until it is corrected, language, appearance and library cannot be changed in the window."
+msgstr "Пока файл не исправлен, язык, оформление и библиотеку в окне не изменить."
+
+msgid "More mistakes: {}. “wallarium config check” shows them all."
+msgstr "Ещё ошибок: {}. Все покажет «wallarium config check»."
+
+msgid "The settings file is not in use; the earlier wallpapers stay"
+msgstr "Файл настроек не действует, остались прежние обои"
+
+msgid "The settings file is not in use; the earlier settings are"
+msgstr "Файл настроек не действует, остались прежние настройки"
+
+msgid "The settings file cannot be read"
+msgstr "Файл настроек не читается"
+
+msgid "Language, appearance and library are changed in the file itself: {}"
+msgstr "Язык, оформление и библиотека меняются в самом файле: {}"
+
+msgid "The settings file is read-only."
+msgstr "Файл настроек доступен только для чтения."
+
+msgid "There is a mistake in line {} of the settings file."
+msgstr "Ошибка в строке {} файла настроек."
+
+msgid "The settings file cannot be read: {}"
+msgstr "Файл настроек не читается: {}"
+
+msgid "The settings file cannot be written: {}"
+msgstr "Файл настроек не записывается: {}"
+
+msgid "The settings are not written yet. The window keeps trying."
+msgstr "Настройки ещё не записаны. Окно продолжает пробовать."
+
+msgid "The wallpaper service did not accept the change: a setting does not fit."
+msgstr "Служба обоев не приняла изменение: одна из настроек не подходит."
+
+msgid "Open the details; if the error repeats, update the app and the engine to the same build."
+msgstr "Откройте подробности; если ошибка повторится, обновите приложение и движок до одной сборки."
+
+msgid "There is a mistake in the settings file, so the service changes nothing in it."
+msgstr "В файле настроек ошибка, поэтому служба ничего в нём не меняет."
+
+msgid "“wallarium config check” explains every mistake. Correct the file and try again."
+msgstr "Каждую ошибку объясняет команда «wallarium config check». Исправьте файл и попробуйте снова."
+
+msgid "Change the settings in the file itself."
+msgstr "Измените настройки в самом файле."
+
+msgid "The last change of the settings was not written. Make it again."
+msgstr "Последняя правка настроек не записалась. Сделайте её ещё раз."
+
+msgid "The wallpaper service did not find this wallpaper."
+msgstr "Служба обоев не нашла эти обои."
+
+msgid "Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."
+msgstr "Проверьте, что папка обоев на месте и добавлена в библиотеку в настройках, и выберите обои снова."
+
+msgid "How fast the wallpaper's animation, video and sound run. Applied right away, on every monitor with this wallpaper."
+msgstr "Как быстро идут анимация, видео и звук обоев. Меняется сразу и на всех мониторах с этими обоями."
+
+msgid "Parallax and interaction; the same on every monitor with this wallpaper. Clicks on the wallpaper do not go to the desktop."
+msgstr "Параллакс и взаимодействие — одинаково на всех мониторах с этими обоями. Щелчки по обоям не попадают на рабочий стол."
+
+msgid "The same on every monitor with this wallpaper."
+msgstr "Одинаково на всех мониторах с этими обоями."
+
+msgid "The wallpaper service does not accept this value. Choose another one."
+msgstr "Служба обоев не принимает это значение. Выберите другое."
+
+msgid "The wallpaper service does not know this setting. Update the app and the engine to the same build."
+msgstr "Служба обоев не знает эту настройку. Обновите приложение и движок до одной сборки."
+
+msgid "The settings file names the preset {}, and the wallpaper it is made for is not on this computer: {}"
+msgstr "В файле настроек указан пресет {}, а обоев, для которых он сделан, нет на диске: {}"
+
+msgid "The wallpaper from the settings file is not on this computer: {}"
+msgstr "Обоев из файла настроек нет на диске: {}"
+
+msgid "The settings file names a wallpaper of a kind that Wallarium does not run: {}"
+msgstr "В файле настроек указаны обои, которые Wallarium не запускает: {}"
+
+msgid "The wallpaper from the settings file is damaged: {}"
+msgstr "Обои из файла настроек повреждены: {}"
+
+msgid "The previous wallpaper stays."
+msgstr "Остаются прежние обои."

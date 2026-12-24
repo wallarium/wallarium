@@ -4,7 +4,7 @@
 //! runs itself again as a child with directories of its own.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -29,8 +29,9 @@ use slint::{
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
-        Assignment, ClientFrame, Event, Inspect, Offer, OutputInfo, OutputStatus, PropertyOutcome,
-        PropertyValue, Reply, Request, ServerFrame, ServerHello, Stage, Status,
+        Assignment, ClientFrame, ConfigProblem, ConfigState, ConfigStatus, EarlierText,
+        EarlierTextCause, Event, Inspect, Offer, OutputInfo, OutputStatus, PropertyValue, Reply,
+        Request, ServerFrame, ServerHello, SettingsChange, Stage, Status,
     },
 };
 use wlr_gui::{
@@ -64,6 +65,19 @@ impl Manager {
         for output in &mut status.outputs {
             output.desired.iter_mut().for_each(&edit);
         }
+        self.publish();
+    }
+
+    /// Says what the service thinks of the settings file.
+    fn config(&mut self, config: ConfigStatus) {
+        let status = self.status.as_mut().expect("a status");
+        status.revision += 1;
+        status.config = Some(config);
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        let status = self.status.as_ref().expect("a status");
         let frame = ServerFrame::Event(Event::StatusChanged {
             seq: status.revision,
             status: status.clone(),
@@ -104,6 +118,13 @@ fn inspect() -> Inspect {
     .expect("an inspection")
 }
 
+fn typed(value: &serde_json::Value) -> PropertyValue {
+    match value.as_f64() {
+        Some(number) => PropertyValue::Number(number),
+        None => text(value.as_str().expect("a text")),
+    }
+}
+
 fn output(name: &str, x: i32) -> OutputInfo {
     serde_json::from_value(json!({
         "name": name, "scale": 1.0, "transform": "normal",
@@ -125,10 +146,7 @@ fn serve(stream: UnixStream, manager: &Mutex<Manager>) -> Option<()> {
     let ClientFrame::Request { id, request } = reader.read::<ClientFrame>().ok()?? else {
         return None;
     };
-    if matches!(
-        request,
-        Request::SetProperty { .. } | Request::SetAssignment { .. }
-    ) {
+    if matches!(request, Request::Change(_)) {
         let offer = Offer {
             token: 1,
             meaning: "scripted".into(),
@@ -151,17 +169,29 @@ fn serve(stream: UnixStream, manager: &Mutex<Manager>) -> Option<()> {
             outputs: vec![output("DP-1", 0), output("DP-2", 1920)],
         },
         Request::Inspect { .. } => Reply::Inspect(inspect()),
-        Request::SetProperty { values, .. } => {
-            manager.change(|assignment| assignment.properties.extend(values.clone()));
-            Reply::Property {
-                outcome: PropertyOutcome::Applied,
-                revisions: Default::default(),
-            }
-        }
-        Request::SetAssignment { .. } => {
+        Request::Change(change) => {
+            let own = |assignment: &mut Assignment| {
+                for monitors in &change.monitors {
+                    let fps = monitors.set.get("fps").and_then(|fps| fps.as_u64());
+                    if monitors.outputs.contains(&assignment.output) && fps.is_some() {
+                        assignment.fps = fps.and_then(|fps| fps.try_into().ok());
+                    }
+                }
+                for wallpaper in &change.wallpapers {
+                    let outputs = wallpaper.outputs.as_ref();
+                    if outputs.is_none_or(|outputs| outputs.contains(&assignment.output)) {
+                        let values = wallpaper.properties.iter();
+                        let values = values.map(|(name, value)| (name.clone(), typed(value)));
+                        assignment.properties.extend(values);
+                    }
+                }
+            };
+            manager.change(own);
             let status = manager.status();
-            Reply::Accepted {
+            Reply::Changed {
                 revision: status.revision,
+                outputs: change.wallpaper_chosen_for().map(str::to_owned).collect(),
+                without_effect: Vec::new(),
                 status,
             }
         }
@@ -189,10 +219,27 @@ impl EventLoopProxy for Tasks {
     }
 }
 
+/// The time of the window: real, until a test stops it.
+struct Clock {
+    start: Instant,
+    stopped: Cell<Option<Duration>>,
+}
+
+impl Clock {
+    fn now(&self) -> Duration {
+        self.stopped.get().unwrap_or_else(|| self.start.elapsed())
+    }
+
+    /// From now on time passes only by this call.
+    fn pass(&self, time: Duration) {
+        self.stopped.set(Some(self.now() + time));
+    }
+}
+
 struct Headless {
     window: Rc<MinimalSoftwareWindow>,
     tasks: Tasks,
-    start: Instant,
+    clock: Rc<Clock>,
 }
 
 impl Platform for Headless {
@@ -201,7 +248,7 @@ impl Platform for Headless {
     }
 
     fn duration_since_start(&self) -> Duration {
-        self.start.elapsed()
+        self.clock.now()
     }
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
@@ -214,6 +261,7 @@ struct Desk {
     adapter: Rc<MinimalSoftwareWindow>,
     tasks: Tasks,
     manager: Arc<Mutex<Manager>>,
+    clock: Rc<Clock>,
     pixels: RefCell<Vec<slint::Rgb8Pixel>>,
 }
 
@@ -234,10 +282,11 @@ impl Desk {
         let config = dir.join("config/wallarium");
         std::fs::create_dir_all(&config).expect("the configuration");
         std::fs::write(
-            config.join("gui.json"),
-            json!({"version": 3, "setup_done": true, "language": "en",
-                "library_folders": [dir.join("library")]})
-            .to_string(),
+            config.join("config.toml"),
+            format!(
+                "[library]\nfolders = [{:?}]\n[window]\nlanguage = \"en\"\n",
+                dir.join("library")
+            ),
         )
         .expect("the preferences");
 
@@ -283,10 +332,14 @@ impl Desk {
 
         let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
         let tasks = Tasks::default();
+        let clock = Rc::new(Clock {
+            start: Instant::now(),
+            stopped: Cell::new(None),
+        });
         platform::set_platform(Box::new(Headless {
             window: adapter.clone(),
             tasks: tasks.clone(),
-            start: Instant::now(),
+            clock: Rc::clone(&clock),
         }))
         .expect("the platform");
         let window = AppWindow::new().expect("the window");
@@ -314,6 +367,7 @@ impl Desk {
             adapter,
             tasks,
             manager,
+            clock,
             pixels: RefCell::new(vec![slint::Rgb8Pixel::default(); WIDTH * HEIGHT]),
         };
         desk.wait("the properties can be edited", |desk| {
@@ -420,32 +474,28 @@ impl Desk {
         panic!("Tab does not reach the field of {name}");
     }
 
-    fn applied(&self) -> Vec<Vec<Assignment>> {
+    fn changes(&self) -> Vec<SettingsChange> {
         let manager = self.manager.lock().expect("the manager");
-        manager
-            .requests
-            .iter()
-            .filter_map(|request| match request {
-                Request::SetAssignment { assignments, .. } => {
-                    Some(assignments.iter().cloned().collect())
-                }
-                _ => None,
-            })
-            .collect()
+        let changes = manager.requests.iter().filter_map(|request| match request {
+            Request::Change(change) => Some(change.clone()),
+            _ => None,
+        });
+        changes.collect()
     }
 
-    /// The outputs and the value of each single property change.
-    fn changed(&self, name: &str) -> Vec<(Vec<String>, PropertyValue)> {
-        let manager = self.manager.lock().expect("the manager");
-        manager
-            .requests
-            .iter()
-            .filter_map(|request| match request {
-                Request::SetProperty {
-                    outputs, values, ..
-                } => Some((outputs.as_slice().to_vec(), values.get(name)?.clone())),
-                _ => None,
-            })
+    /// The changes that choose a wallpaper.
+    fn applied(&self) -> Vec<SettingsChange> {
+        let mut changes = self.changes();
+        changes.retain(|change| change.wallpaper_chosen_for().next().is_some());
+        changes
+    }
+
+    /// The values of the property `name` that were set without a choice.
+    fn changed(&self, name: &str) -> Vec<serde_json::Value> {
+        let mut changes = self.changes();
+        changes.retain(|change| change.wallpaper_chosen_for().next().is_none());
+        let own = changes.iter().flat_map(|change| &change.wallpapers);
+        own.filter_map(|wallpaper| wallpaper.properties.get(name).cloned())
             .collect()
     }
 }
@@ -466,6 +516,7 @@ fn alone(name: &str, test: impl FnOnce(&Desk)) {
         .env(CHILD, &dir)
         .env("HOME", at("home"))
         .env("XDG_CONFIG_HOME", at("config"))
+        .env("XDG_STATE_HOME", at("state"))
         .env("XDG_CACHE_HOME", at("cache"))
         .env("XDG_DATA_HOME", at("data"))
         .env("XDG_RUNTIME_DIR", at("run"))
@@ -498,16 +549,16 @@ fn ctrl_enter_applies_the_number_being_typed() {
         desk.settle();
         let applied = desk.applied();
         assert_eq!(applied.len(), 1);
-        assert_eq!(applied[0].len(), 1, "only the checked monitor");
-        assert_eq!(
-            applied[0][0].properties.get("speed"),
-            Some(&PropertyValue::Number(42.0))
-        );
-        // The other monitor with this wallpaper follows, as after Enter.
-        assert_eq!(
-            desk.changed("speed"),
-            [(vec!["DP-2".to_owned()], PropertyValue::Number(42.0))]
-        );
+        let chosen: Vec<_> = applied[0].wallpaper_chosen_for().collect();
+        assert_eq!(chosen, ["DP-1"], "only the checked monitor");
+        // The value goes with it, for the wallpaper: the other monitor that shows
+        // it follows, as after Enter.
+        let [own] = &applied[0].wallpapers[..] else {
+            panic!("one wallpaper: {applied:?}");
+        };
+        assert_eq!(own.properties["speed"], json!(42.0));
+        assert_eq!(own.outputs, None);
+        assert!(desk.changed("speed").is_empty());
     });
 }
 
@@ -526,10 +577,8 @@ fn ctrl_enter_applies_the_text_being_typed() {
         desk.wait("the wallpaper is applied", |desk| {
             !desk.applied().is_empty()
         });
-        assert_eq!(
-            desk.applied()[0][0].properties.get("caption"),
-            Some(&text("new"))
-        );
+        let applied = desk.applied();
+        assert_eq!(applied[0].wallpapers[0].properties["caption"], json!("new"));
         // The keys go on working: the grid has the focus now.
         desk.settle();
         desk.ctrl_enter(0);
@@ -550,7 +599,7 @@ fn a_field_left_without_enter_changes_nothing() {
         desk.wait("the wallpaper is applied", |desk| {
             !desk.applied().is_empty()
         });
-        assert!(desk.applied()[0][0].properties.is_empty());
+        assert!(desk.applied()[0].wallpapers.is_empty());
         assert!(desk.changed("speed").is_empty() && desk.changed("caption").is_empty());
     });
 }
@@ -568,10 +617,9 @@ fn enter_accepts_the_value_and_ctrl_enter_works_after_it() {
             assert!(desk.applied().is_empty(), "Enter alone applies nothing");
             desk.ctrl_enter(0);
             desk.wait("applied", |desk| desk.applied().len() == 1);
-            assert_eq!(
-                desk.applied()[0][0].properties.get("speed"),
-                Some(&PropertyValue::Number(7.0))
-            );
+            assert_eq!(desk.changed("speed"), [json!(7.0)]);
+            let applied = desk.applied();
+            assert!(applied[0].wallpapers.is_empty(), "it is there already");
         },
     );
 }
@@ -603,4 +651,139 @@ fn ctrl_enter_works_after_another_page() {
         desk.ctrl_enter(0);
         desk.wait("applied", |desk| desk.applied().len() == 1);
     });
+}
+
+/// The service has not answered «Apply» yet, and the user goes on.
+#[test]
+fn an_edit_made_before_the_answer_stays() {
+    const PAUSE: i32 = 2;
+    alone("an_edit_made_before_the_answer_stays", |desk| {
+        let backend = desk.backend();
+        backend.set_page(1);
+        backend.invoke_page_changed(1);
+        desk.settle();
+        backend.set_edit_fps(48.0);
+        backend.invoke_settings_edited();
+        assert!(backend.get_settings_dirty());
+        backend.invoke_settings_apply();
+        assert!(backend.get_settings_busy());
+        backend.set_edit_occ_mode(PAUSE);
+        backend.invoke_settings_edited();
+        desk.wait("the answer", |desk| !desk.backend().get_settings_busy());
+        desk.settle();
+        assert_eq!(desk.changes().len(), 1);
+        assert_eq!(backend.get_edit_fps().round() as i32, 48);
+        assert_eq!(backend.get_edit_occ_mode(), PAUSE);
+        assert!(
+            backend.get_settings_dirty(),
+            "it waits for the next «Apply»"
+        );
+    });
+}
+
+#[test]
+fn a_settings_file_that_does_not_act_is_said_until_it_is_corrected() {
+    alone(
+        "a_settings_file_that_does_not_act_is_said_until_it_is_corrected",
+        |desk| {
+            let path = wlr_gui::paths::settings_file().expect("its path");
+            let valid = std::fs::read_to_string(&path).expect("the settings");
+            let say = |because: Option<EarlierTextCause>, problems: Vec<ConfigProblem>| {
+                let revision = {
+                    let mut manager = desk.manager.lock().expect("the manager");
+                    manager.config(ConfigStatus {
+                        path: path.clone(),
+                        state: ConfigState::Saved {},
+                        problems,
+                        earlier_text: because.map(|because| EarlierText {
+                            because,
+                            saved_at: Some(1),
+                            reason: None,
+                        }),
+                    });
+                    manager.status().revision
+                };
+                desk.wait("the status has come", |_| {
+                    let seen = Rc::new(Cell::new(None));
+                    let out = Rc::clone(&seen);
+                    app::with_app(move |app| out.set(app.seen_revision()));
+                    seen.get() >= Some(revision)
+                });
+            };
+            let pass = |millis| {
+                desk.clock.pass(Duration::from_millis(millis));
+                desk.turn();
+            };
+            let backend = desk.backend();
+            pass(0);
+
+            // An editor that empties the file for a moment is not worth a word.
+            say(Some(EarlierTextCause::Empty), Vec::new());
+            pass(900);
+            assert!(!backend.get_file_does_not_act(), "too early");
+            say(None, Vec::new());
+            pass(5000);
+            assert!(!backend.get_file_does_not_act(), "it is over");
+
+            let line = valid.lines().count() + 2;
+            std::fs::write(&path, format!("{valid}[monitor.any]\nfsp = 30\n")).expect("a mistake");
+            let mistake = || {
+                vec![ConfigProblem {
+                    line,
+                    column: 1,
+                    key: Some("monitor.any.fsp".into()),
+                    code: "unknown-key".into(),
+                }]
+            };
+            say(Some(EarlierTextCause::Mistakes), mistake());
+            desk.wait("the mistake is explained", |desk| {
+                desk.clock.pass(Duration::from_millis(50));
+                let backend = desk.backend();
+                backend.get_file_does_not_act() && backend.get_file_trouble_text().contains("fps")
+            });
+            assert!(
+                backend
+                    .get_file_trouble_title()
+                    .ends_with(&format!("line {line}"))
+            );
+            assert!(backend.get_settings_locked());
+
+            // Another save goes through no file at all: the words do not flicker.
+            let title = backend.get_file_trouble_title();
+            let text = backend.get_file_trouble_text();
+            let unchanged = || {
+                assert_eq!(backend.get_file_trouble_title(), title);
+                assert_eq!(backend.get_file_trouble_text(), text);
+            };
+            say(Some(EarlierTextCause::Missing), Vec::new());
+            pass(900);
+            unchanged();
+            say(Some(EarlierTextCause::Mistakes), mistake());
+            pass(5000);
+            unchanged();
+            // The service has read the corrected file, the window has not yet.
+            say(None, Vec::new());
+            pass(900);
+            unchanged();
+
+            // Another trouble that lasts takes its place.
+            say(Some(EarlierTextCause::Missing), Vec::new());
+            pass(900);
+            unchanged();
+            pass(200);
+            assert_eq!(
+                backend.get_file_trouble_title(),
+                "The settings file is gone"
+            );
+
+            std::fs::write(&path, &valid).expect("the settings");
+            say(None, Vec::new());
+            desk.wait("all is well", |desk| {
+                let backend = desk.backend();
+                !backend.get_file_does_not_act()
+                    && backend.get_file_trouble_title().is_empty()
+                    && !backend.get_settings_locked()
+            });
+        },
+    );
 }

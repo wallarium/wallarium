@@ -22,7 +22,12 @@
 //! of an assignment ([`refusal_key`]). The cache is read in
 //! `Server::restore`, before the start-up restore plans anything, so a
 //! restarted manager does not merge the refused content again.
-use std::{collections::BTreeSet, fs::File, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -30,7 +35,7 @@ use wlr_content::ResolvedProject;
 use wlr_control::protocol::SeparateReason;
 
 use super::topology::{RefusalCache, RefusalKey};
-use super::{Server, Store, bounded, group_runtime::Launch};
+use super::{Server, Store, bounded};
 use crate::config::{Assignment, MAX_BYTES, SetAsideError, TOPOLOGY_REFUSALS_FILE};
 
 /// Version of the post-prepare Shared checks (`PreparedSource::new`). Raise
@@ -49,7 +54,7 @@ const MAX_ENTRIES: usize = 64;
 const MAX_KEY_BYTES: usize = 64;
 
 /// Prefix of a key: hash algorithm and version of the hashed text.
-const KEY_PREFIX: &str = "fnv1a-v1:";
+const KEY_PREFIX: &str = "fnv1a-v2:";
 
 /// The engine a refusal was observed with: package version, predicate
 /// version and the identity of the running executable (an install or a
@@ -84,8 +89,8 @@ impl EngineVersion {
 /// effective project and properties, import closure, dependencies, assets,
 /// audio, presentation, placement, rate; not the output, fps or preset path,
 /// review K6-2) and the version of its content (identity, size and
-/// modification time of the base and dependency roots and their
-/// `project.json`, `scene.json`, `scene.pkg`). An updated wallpaper gets
+/// modification time of the base and dependency roots, their
+/// `project.json`, `scene.json`, `scene.pkg` and the base's main file). An updated wallpaper gets
 /// another key, so its old refusal no longer applies. A project the resolver
 /// refuses is keyed by its raw recipe: it cannot be planned into a group.
 ///
@@ -102,6 +107,7 @@ pub(in crate::manager_runtime) fn refusal_key(assignment: &Assignment) -> Refusa
                 .chain(assignment.preset.as_ref())
                 .chain(assignment.dependencies.values())
                 .map(|root| root.as_path()),
+            None,
         ),
     }
 }
@@ -115,13 +121,59 @@ pub(super) fn resolved_refusal_key(
         crate::config::shared::recipe_identity(assignment, source),
         std::iter::once(source.base_root())
             .chain(assignment.dependencies.values().map(|root| root.as_path())),
+        Some(&source.base_root().join(source.project().file())),
     )
 }
 
-fn stamp_recipe<'a>(mut text: String, roots: impl Iterator<Item = &'a Path>) -> RefusalKey {
+/// Which files a process showing an assignment read, and their version: the
+/// stamps that [`refusal_key`] has, without the recipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::manager_runtime) struct FilesVersion {
+    roots: Vec<PathBuf>,
+    stamps: RefusalKey,
+}
+
+impl FilesVersion {
+    pub(in crate::manager_runtime) fn of(assignment: &Assignment) -> Self {
+        let source = crate::project_selection::resolve_assignment(assignment).ok();
+        let base = source
+            .as_ref()
+            .map_or(assignment.project.as_path(), |source| source.base_root());
+        let roots: Vec<PathBuf> = std::iter::once(base)
+            .chain(assignment.dependencies.values().map(|root| root.as_path()))
+            .map(Path::to_owned)
+            .collect();
+        let main = source
+            .as_ref()
+            .map(|source| base.join(source.project().file()));
+        let stamps = stamp_recipe(
+            String::new(),
+            roots.iter().map(PathBuf::as_path),
+            main.as_deref(),
+        );
+        Self { roots, stamps }
+    }
+
+    /// The same files are there in another version `now`.
+    pub(in crate::manager_runtime) fn is_outdated(&self, now: &Self) -> bool {
+        self.roots == now.roots && self.stamps != now.stamps
+    }
+}
+
+/// `main`: the file the project shows (a video, a page), which can be replaced
+/// under the same name.
+fn stamp_recipe<'a>(
+    mut text: String,
+    roots: impl Iterator<Item = &'a Path>,
+    main: Option<&Path>,
+) -> RefusalKey {
     for root in roots {
         text.push('\n');
         text.push_str(&content_stamp(root).to_string());
+    }
+    if let Some(main) = main {
+        text.push('\n');
+        text.push_str(&json!(file_stamp(main)).to_string());
     }
     hashed(&text)
 }
@@ -159,23 +211,26 @@ fn hashed(text: &str) -> RefusalKey {
     RefusalKey(format!("{KEY_PREFIX}{first:016x}{second:016x}"))
 }
 
-/// Version stamp of one content root; a missing file has no stamp.
+/// Which version of `path` is there, without reading it: its identity, size and
+/// modification time. A missing file has no stamp.
+fn file_stamp(path: &Path) -> Option<Value> {
+    std::fs::metadata(path).ok().map(|metadata| {
+        json!([
+            metadata.dev(),
+            metadata.ino(),
+            metadata.size(),
+            metadata.mtime(),
+            metadata.mtime_nsec()
+        ])
+    })
+}
+
+/// Version stamp of one content root.
 fn content_stamp(root: &Path) -> Value {
-    let stat = |path: &Path| {
-        std::fs::metadata(path).ok().map(|metadata| {
-            json!([
-                metadata.dev(),
-                metadata.ino(),
-                metadata.size(),
-                metadata.mtime(),
-                metadata.mtime_nsec()
-            ])
-        })
-    };
-    let mut stamp = json!({ "root": stat(root) });
+    let mut stamp = json!({ "root": file_stamp(root) });
     if root.is_dir() {
         for name in ["project.json", "scene.json", "scene.pkg"] {
-            if let Some(file) = stat(&root.join(name)) {
+            if let Some(file) = file_stamp(&root.join(name)) {
                 stamp[name] = file;
             }
         }
@@ -210,14 +265,20 @@ pub(crate) struct Refusals {
 impl Refusals {
     /// Loads the cache for this engine. An unreadable cache or invalid entries
     /// are logged and treated as empty so planning can recompute the refusals.
+    /// The engine that these refusals are of.
+    pub(crate) fn engine(&self) -> &str {
+        &self.engine.0
+    }
+
     pub(crate) fn load(store: &Store, engine: EngineVersion) -> Result<Self> {
         let decoded = match store.read_current_state(
             TOPOLOGY_REFUSALS_FILE,
             MAX_BYTES,
             "version",
             FILE_VERSION,
+            |document| decode(document, &engine),
         ) {
-            Ok(document) => document.map(|value| decode(value, &engine)).transpose(),
+            Ok(order) => Ok(order),
             Err(error) if error.is::<SetAsideError>() => return Err(error),
             Err(error) => Err(error),
         };
@@ -323,7 +384,6 @@ impl Server {
         let mut next = self.desired_edit();
         next.groups.retain(|group| group.id != id);
         self.set_desired(&next)?;
-        self.launches.remove(&Launch::Group(id.to_owned()));
         let mut result = Ok(());
         for name in members {
             // A merge can leave the output showing beside the refused
@@ -332,8 +392,6 @@ impl Server {
                 && self.desired_group_of(name).is_none()
             {
                 result = crate::web::finish(result, self.apply_detach(&process, name));
-            } else {
-                self.queue_output_launch(name);
             }
         }
         result

@@ -13,13 +13,16 @@
 pub const APP_ID: &str = "wallarium-picker";
 
 pub mod a11y;
+pub mod absent;
 pub mod activation;
 pub mod apply_truth;
 pub mod assign;
 pub mod capability;
 pub mod catalog;
+pub mod change;
 pub mod desktop_warning;
 pub mod errors;
+pub mod file_trouble;
 pub mod fit;
 pub mod frames;
 pub mod grid;
@@ -48,10 +51,12 @@ pub mod problem;
 pub mod process;
 pub mod prop_reset;
 pub mod properties;
+pub mod refusals;
 pub mod rejected;
 pub mod safety;
 pub mod save_errors;
 pub mod service;
+pub mod settings_keeper;
 pub mod sound;
 pub mod system_scheme;
 pub mod thumbs;
@@ -59,6 +64,7 @@ pub mod toasts;
 pub mod tray;
 pub mod tray_host;
 pub mod wallpaper_audio;
+pub mod window_state;
 
 #[cfg(test)]
 pub(crate) mod test_support;

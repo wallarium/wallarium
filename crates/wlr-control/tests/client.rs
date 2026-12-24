@@ -109,7 +109,7 @@ fn close_before_reply_is_retried_then_accept_is_sent_once() {
 #[test]
 fn lost_result_after_accept_is_not_retried() {
     let server = TestServer::spawn(1, |_, peer| {
-        peer.handshake(&[]);
+        peer.handshake(&[Capability::Change]);
         let (id, _) = peer.request();
         peer.send(&offer(id, 7));
         assert!(matches!(
@@ -120,13 +120,7 @@ fn lost_result_after_accept_is_not_retried() {
     });
     let client = Client::new(&server.socket, options());
     let error = client
-        .request(Request::Apply {
-            config: wlr_control::protocol::DesiredConfig {
-                assignments: vec![wlr_control::protocol::Assignment::new("A", "/p")],
-                ..Default::default()
-            },
-            outputs: None,
-        })
+        .request(Request::Change(Default::default()))
         .unwrap_err();
     assert!(
         matches!(error, ClientError::AcceptedPending { revision: 7, .. }),
@@ -479,7 +473,7 @@ fn a_newer_manager_is_understood_as_far_as_it_is_known() {
             stream.write_all(format!("{line}\n").as_bytes()).unwrap();
         };
         raw(
-            r#"{"hello":{"protocol":3,"server":"m/2","capabilities":["mind-reading","subscribe"]}}"#,
+            r#"{"hello":{"protocol":4,"server":"m/2","capabilities":["mind-reading","subscribe"]}}"#,
         );
         let _ = peer.request();
         let snapshot = |seq| {

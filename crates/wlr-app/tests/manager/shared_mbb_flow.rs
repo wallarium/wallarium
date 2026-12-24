@@ -12,9 +12,7 @@ use crate::manager_runtime::group_fit::FitMonitor;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::transitions::seam;
 use std::num::NonZeroU64;
-use wlr_control::protocol::{
-    Applied, Event, Reply, ServerFrame, TransactionPhase, WallpaperAudioApplied,
-};
+use wlr_control::protocol::{Applied, Event, Reply, ServerFrame, TransactionPhase};
 
 fn status_code(server: &mut Server) -> Option<RejectedCode> {
     let wire = server.wire_status(&mut super::super::super::control::WireCache::default());
@@ -44,43 +42,29 @@ fn change_wallpaper_sound(server: &mut Server) -> u64 {
             volume: 40,
             ..Default::default()
         },
-        WallpaperAudio::default(),
     )
 }
 
-fn set_wallpaper_sound(
-    server: &mut Server,
-    audio: WallpaperAudio,
-    expected: WallpaperAudio,
-) -> u64 {
+fn set_wallpaper_sound(server: &mut Server, audio: WallpaperAudio) -> u64 {
     let key = server.wallpaper_key_of("A").unwrap().to_owned();
     let audio = audio.wire();
-    let reply = run_accepted(
-        server,
-        Request::SetWallpaperAudio {
-            wallpaper: key.clone(),
-            audio: audio.clone(),
-            expected_audio: Some(expected.wire()),
-        },
-    )
-    .unwrap_or_else(|error| {
+    let reply = run_accepted(server, changes::sound(&key, &audio)).unwrap_or_else(|error| {
         let code = crate::manager_runtime::control::error_code(&error, false);
         panic!("the wallpaper sound command must be accepted, got {code:?}: {error:#}");
     });
     let ServerFrame::Result {
         reply:
-            Reply::WallpaperAudio {
+            Reply::Changed {
                 revision,
-                applied,
                 outputs,
                 status,
+                ..
             },
         ..
     } = reply
     else {
-        panic!("expected a wallpaper-audio reply, got {reply:?}");
+        panic!("expected an accepted change, got {reply:?}");
     };
-    assert_eq!(applied, WallpaperAudioApplied::Transaction);
     assert_eq!(outputs, ["A", "B"]);
     assert!(
         status
@@ -195,7 +179,7 @@ fn assert_desk_took_the_sound_live(server: &mut Server, running: u64, revision: 
         root_was_unused,
         "a live change leaves the supplied root unused"
     );
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     let events = sound_transactions(server, revision);
     assert_eq!(events.len(), 2, "{events:?}");
     for name in ["A", "B"] {
@@ -219,16 +203,16 @@ fn assert_desk_took_the_sound_live(server: &mut Server, running: u64, revision: 
 }
 
 fn assert_shared_wallpaper_sound_is_live(audio: WallpaperAudio) {
-    let (mut runtime, _running_peer, running, initial) = running_sound_desk(false, 40);
+    let (mut runtime, _running_peer, running, _) = running_sound_desk(false, 40);
     let server = &mut runtime.base.server;
-    let revision = set_wallpaper_sound(server, audio, initial);
+    let revision = set_wallpaper_sound(server, audio);
     server.settle_transactions();
     assert_desk_took_the_sound_live(server, running, revision);
 }
 
 #[test]
 fn live_wallpaper_sound_reaches_a_shared_process_playing_its_own_sound() {
-    let (mut runtime, mut running_peer, running, initial) = running_sound_desk(true, 40);
+    let (mut runtime, mut running_peer, running, _) = running_sound_desk(true, 40);
     let server = &mut runtime.base.server;
     received_messages(&mut running_peer);
     let wanted = WallpaperAudio {
@@ -236,7 +220,7 @@ fn live_wallpaper_sound_reaches_a_shared_process_playing_its_own_sound() {
         mute: true,
         ..Default::default()
     };
-    let revision = set_wallpaper_sound(server, wanted.clone(), initial);
+    let revision = set_wallpaper_sound(server, wanted.clone());
     server.settle_transactions();
     let sent: Vec<_> = received_messages(&mut running_peer)
         .into_iter()
@@ -260,7 +244,6 @@ fn failed_live_wallpaper_sound_rebuilds_the_sound_and_keeps_the_picture() {
             volume: 60,
             ..Default::default()
         },
-        initial.clone(),
     );
     server.settle_transactions();
     let early = sound_transactions(server, revision);
@@ -435,8 +418,7 @@ fn wallpaper_sound_shared_member_requiring_recovery_fails_alone() {
     let (_running_peer, _) = running_desk(&mut runtime);
     let server = &mut runtime.base.server;
     server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             ProblemCode::CleanupUnconfirmed,
             "explicit recovery needed",
@@ -491,8 +473,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     server.recovery.submit_audio(RESTART_KEY, running, running);
     for name in ["A", "B"] {
         server
-            .state
-            .cleanup_refused(
+            .test_stop(
                 name,
                 ProblemCode::CleanupUnconfirmed,
                 "explicit recovery needed",
@@ -506,14 +487,14 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     }
 
     // An unrelated first frame is still owed when the sound request settles.
-    run_accepted(server, apply_request(&[other], Some("C"), None)).unwrap();
+    run_accepted(server, changes::choose(&[other])).unwrap();
     assert!(server.rejections.owed("C").is_some());
     received_commands(&mut running_peer);
     let wanted = WallpaperAudio {
         volume: 40,
         ..Default::default()
     };
-    let revision = set_wallpaper_sound(server, wanted.clone(), initial.clone());
+    let revision = set_wallpaper_sound(server, wanted.clone());
     let key = server.wallpaper_key_of("A").unwrap();
     let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(
@@ -535,7 +516,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     }
 
     assert!(server.group_candidates.is_empty());
-    assert!(!server.launches.contains(&Launch::Group("desk".into())));
+    assert!(!server.launches().contains(&Launch::Group("desk".into())));
     let group = &server.groups["desk"];
     assert_eq!(group.worker.ticket.request, running);
     assert!(server.group_running(RESTART_KEY));
@@ -624,7 +605,7 @@ fn assert_gave_way(fixture: &mut MbbFixture, wanted: &std::path::Path) {
     assert!(server.group_candidates["desk"].stopping);
     assert_eq!(status_code(server), None, "not a refusal");
     assert_eq!(saved_project(server), wanted, "no rollback");
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(
         server
             .state
@@ -683,7 +664,7 @@ fn a_switch_keeps_the_running_generation_until_the_candidate_shows_and_retires_i
     assert_eq!(retired["completion"], "clean-retirement");
     assert_eq!(saved_project(server), other);
     assert_eq!(status_code(server), None);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     assert!(
         received_commands(&mut fixture.runtime.peer).contains(&"permit-audio".to_owned()),
         "the committed generation gets its sound and analysis permit"
@@ -719,7 +700,7 @@ fn a_refused_candidate_retires_only_its_own_scope() {
     assert!(server.recovery.generation_history(candidate).is_some());
     assert_eq!(status_code(server), Some(RejectedCode::ActivationFailed));
     assert_eq!(saved_project(server), previous, "rolled back");
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
 }
 
 /// Out of memory while the candidate prepares (its root reports it): not a
@@ -868,7 +849,7 @@ fn every_member_output_lost_ends_the_candidate_without_a_refusal() {
         server.group_candidates.is_empty(),
         "no new candidate without an output"
     );
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
 }
 
 /// The group's sound moves to the candidate at `RetiringOld` through the
@@ -1037,7 +1018,6 @@ fn a_silent_replacement_commits_both_members_and_stops_the_running_sound() {
             assert!(!group.worker.audio_hosted && !group.audio_started);
             assert_eq!(status_code(server), None);
             assert_eq!(saved_project(server), wanted);
-            assert!(server.launches.is_empty());
             let status = server.audio[RESTART_KEY].status();
             assert_eq!(status["no_sources"], false);
             assert!(status["failure"].is_null());
@@ -1129,7 +1109,7 @@ fn a_silent_replacement_commits_both_members_and_stops_the_running_sound() {
         }
         assert_eq!(status_code(server), None);
         assert_eq!(saved_project(server), wanted);
-        assert!(server.launches.is_empty());
+        assert!(server.launches().is_empty());
     }
 }
 
@@ -1143,10 +1123,6 @@ fn quiesce_aborts_a_preparing_candidate_without_rollback() {
     let (running, candidate) = (fixture.running, fixture.candidate);
     let other = fixture.arm();
     fixture.prepare(0);
-    fixture
-        .server()
-        .launches
-        .insert(Launch::Group("desk".into()));
     let server = fixture.server();
     let roots = server
         .groups
@@ -1168,10 +1144,6 @@ fn quiesce_aborts_a_preparing_candidate_without_rollback() {
 
     server.abort_candidates_for_quiesce();
     assert!(server.group_candidates["desk"].stopping);
-    assert!(
-        server.launches.is_empty(),
-        "nothing launches during quiesce"
-    );
     assert_eq!(status_code(server), None, "not a refusal");
     assert_eq!(
         saved_project(server),
@@ -1252,7 +1224,7 @@ fn a_member_failure_past_retiring_old_rolls_back_the_assignment() {
     assert!(saved["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
     assert_eq!(status_code(server), Some(RejectedCode::ActivationFailed));
     let restored = server.shared_desired.as_ref().unwrap().specifications();
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert_eq!(restored[0].id, "desk");
     assert_eq!(restored[0].members, previous_members);
 }
@@ -1386,7 +1358,7 @@ fn a_candidate_failing_past_retiring_old_stays_supervised_when_its_rollback_is_n
         failed.collect::<Vec<_>>(),
         [("A", accepted), ("B", accepted)]
     );
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
     let group = server
         .group_candidates
         .get("desk")
@@ -1499,7 +1471,7 @@ fn a_switch_with_a_disconnected_member_output_shows_on_the_connected_ones() {
             let server = fixture.server();
             assert_eq!(status_code(server), None, "{connection:?}: not a refusal");
             assert_eq!(saved_project(server), other);
-            assert!(server.launches.is_empty());
+            assert!(server.launches().is_empty());
             let group = &server.groups["desk"];
             assert_eq!(group.worker.ticket.request, candidate);
             assert!(group.audio_permitted);
@@ -1634,7 +1606,6 @@ fn a_member_output_back_after_activate_catches_up_before_the_old_retires() {
 /// next to the running one, which keeps showing.
 #[test]
 fn web_group_relaunches_when_its_pointer_policy_changes() {
-    use crate::manager_runtime::control::ControlConn;
     super::super::transaction_per_output::desk_planner();
     let mut runtime = restart_fixture_with(RuntimeFixture::web());
     let scopes = runtime.base.root.join("scopes");
@@ -1676,12 +1647,14 @@ fn web_group_relaunches_when_its_pointer_policy_changes() {
     let (replacement, _replacement_peer) = runtime.base.cpu_worker(RESTART_KEY);
     seam::hand_in_group_root(replacement, scopes.clone());
     let server = &mut runtime.base.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"pointer":false}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            pointer: Some(false),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     if let Some(unused) = seam::take_group_root(RESTART_KEY) {
         server.quarantine.push(unused.worker);
     }

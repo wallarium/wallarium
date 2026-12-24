@@ -9,7 +9,7 @@ description = "Process containment primitives for trusted worker launchers: work
 
 [target.'cfg(unix)'.dependencies]
 thiserror.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "thread"] }
+rustix = { workspace = true, features = ["event", "fs", "process", "thread"] }
 
 [features]
 # Hidden hooks and fixture constructors over plain directories for consumers'

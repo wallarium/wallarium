@@ -85,19 +85,14 @@ pub(super) fn in_revision_order(
     changes
 }
 
-/// How a validated set of values reaches the running wallpaper.
-#[derive(Debug)]
-pub(super) enum PropertyPlan {
-    /// Every value applies in place; the running worker reports each value's
-    /// own outcome (`property` event).
-    InPlace,
-    /// These values need a new preparation: apply `assignment` (the saved one
-    /// with every value laid over it) through the ordinary transaction.
-    Reprepare {
-        names: Vec<String>,
-        assignment: Box<Assignment>,
-    },
-}
+/// By output: the properties to save, and the values its process gets.
+pub(super) type LiveChanges = BTreeMap<
+    String,
+    (
+        BTreeMap<String, PropertyValue>,
+        Vec<(String, PropertyValue)>,
+    ),
+>;
 
 /// Live preview values and the names that will return to their saved values.
 pub(super) struct PropertyPreview {
@@ -159,25 +154,16 @@ impl Server {
         Ok(Ok(()))
     }
 
-    /// Validates and routes `values` for `output` without changing anything.
-    ///
-    /// Rejected: a Shared desired state, an invalid value, or (for an in-place
-    /// plan) a pending transaction on the output. Any value the running
-    /// session cannot take in place makes the whole change a re-preparation.
+    /// Plans a preview on a separate output. Every value must apply in place
+    /// and a worker must run.
     ///
     /// # Errors
-    /// Unknown output, unresolvable saved assignment, unreadable scene bindings.
-    pub(super) fn plan_properties(
+    /// Unknown output or unresolvable saved assignment.
+    pub(super) fn plan_separate_preview(
         &self,
         output: &str,
         values: &BTreeMap<String, PropertyValue>,
-    ) -> Result<std::result::Result<PropertyPlan, PropertyRejection>> {
-        if self.desired_group_of(output).is_some() {
-            return Ok(Err(PropertyRejection::new(
-                RejectionCode::NotSupported,
-                "a Shared group member changes properties with the group target",
-            )));
-        }
+    ) -> Result<std::result::Result<PropertyPreview, PropertyRejection>> {
         let assignment = self
             .desired
             .get(output)
@@ -189,120 +175,33 @@ impl Server {
                 return Ok(Err(reason));
             }
         }
-        // Web: the page receives an event. Video: no consumer (decision `properties/no-consumer-explicit`).
-        // Scene: decided by what the scene document binds to the property.
-        let kind = resolved.project().kind();
-        let bindings = match kind {
-            ProjectKind::Scene => Some(
-                wlr_content::ScenePropertyBindings::load(&resolved, assignment.assets.as_deref())
-                    .context("reading scene property bindings")?,
-            ),
-            _ => None,
-        };
-        let mut reprepare = Vec::new();
-        for name in values.keys() {
-            let route = match &bindings {
-                Some(bindings) => bindings.route(name),
-                None if kind == ProjectKind::Video => ScenePropertyRoute::NoConsumer,
-                None => ScenePropertyRoute::InPlace,
-            };
-            if route == ScenePropertyRoute::Reprepare {
-                reprepare.push(name.clone());
+        // Web: the page receives an event. Video: no consumer (decision
+        // `properties/no-consumer-explicit`). Scene: decided by what the scene
+        // document binds to the property.
+        if resolved.project().kind() == ProjectKind::Scene {
+            let assets = assignment.assets.as_deref();
+            let bindings = wlr_content::ScenePropertyBindings::load(&resolved, assets)
+                .context("reading scene property bindings")?;
+            let names: Vec<&str> = values
+                .keys()
+                .filter(|name| bindings.route(name) == ScenePropertyRoute::Reprepare)
+                .map(String::as_str)
+                .collect();
+            if !names.is_empty() {
+                return Ok(Err(PropertyRejection::new(
+                    RejectionCode::NotSupported,
+                    format!(
+                        "{} cannot change without re-preparing the wallpaper; save the value instead",
+                        names.join(", ")
+                    ),
+                )));
             }
-        }
-        if !reprepare.is_empty() {
-            let mut assignment = assignment.clone();
-            assignment.properties.extend(
-                values
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone())),
-            );
-            return Ok(Ok(PropertyPlan::Reprepare {
-                names: reprepare,
-                assignment: Box::new(assignment),
-            }));
         }
         if self.candidates.contains_key(output) {
             return Ok(Err(PropertyRejection::new(
                 RejectionCode::NotSupported,
                 "output has a pending transaction; retry when it is active",
             )));
-        }
-        Ok(Ok(PropertyPlan::InPlace))
-    }
-
-    /// Stores `values` (already planned in place) in desired and confirmed in
-    /// one Store write and sends each to the active worker. Returns the
-    /// revision of each sent value (empty when no worker runs).
-    ///
-    /// # Errors
-    /// Store or worker send failures.
-    pub(super) fn commit_in_place(
-        &mut self,
-        output: &str,
-        values: BTreeMap<String, PropertyValue>,
-    ) -> Result<BTreeMap<String, u64>> {
-        self.store_assignment(output, |assignment| {
-            assignment.properties.extend(
-                values
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone())),
-            );
-        })?;
-        let mut revisions = BTreeMap::new();
-        for (name, value) in values {
-            self.send_live(output, &name, value, false, &mut revisions)?;
-        }
-        Ok(revisions)
-    }
-
-    /// Removes the user values `removed` (already planned in place) from
-    /// desired and confirmed in one Store write and sends each effective
-    /// value of `changes` (preset or default) to the active worker. Returns
-    /// the revision of each sent value (empty when no worker runs).
-    ///
-    /// # Errors
-    /// Store or worker send failures.
-    pub(super) fn reset_in_place(
-        &mut self,
-        output: &str,
-        removed: &BTreeSet<String>,
-        changes: Vec<(String, PropertyValue)>,
-    ) -> Result<BTreeMap<String, u64>> {
-        self.store_assignment(output, |assignment| {
-            assignment
-                .properties
-                .retain(|name, _| !removed.contains(name));
-        })?;
-        let mut revisions = BTreeMap::new();
-        for (name, value) in changes {
-            self.send_live(output, &name, value, false, &mut revisions)?;
-        }
-        Ok(revisions)
-    }
-
-    /// Plans a preview on a separate output. Every value must apply in place
-    /// and a worker must run.
-    ///
-    /// # Errors
-    /// Unknown output or unresolvable saved assignment.
-    pub(super) fn plan_separate_preview(
-        &self,
-        output: &str,
-        values: &BTreeMap<String, PropertyValue>,
-    ) -> Result<std::result::Result<PropertyPreview, PropertyRejection>> {
-        match self.plan_properties(output, values)? {
-            Err(reason) => return Ok(Err(reason)),
-            Ok(PropertyPlan::Reprepare { names, .. }) => {
-                return Ok(Err(PropertyRejection::new(
-                    RejectionCode::NotSupported,
-                    format!(
-                        "{} cannot change without re-preparing the wallpaper; commit instead of preview",
-                        names.join(", ")
-                    ),
-                )));
-            }
-            Ok(PropertyPlan::InPlace) => {}
         }
         if !self.active.contains_key(output) {
             return Ok(Err(PropertyRejection::new(
@@ -372,7 +271,6 @@ impl Server {
         &self,
         key: &str,
         assignment: &Assignment,
-        includes: impl Fn(&str) -> bool,
     ) -> Result<Vec<(String, PropertyValue)>> {
         let names = self
             .live_properties
@@ -380,10 +278,30 @@ impl Server {
             .get(key)
             .into_iter()
             .flatten()
-            .filter(|name| includes(name))
             .cloned()
             .collect();
         effective_values(assignment, names)
+    }
+
+    /// Saves the properties of `changes` in one revision and sends each running
+    /// separate process what is new for it. Neither a new value nor a default that
+    /// comes back needs another process.
+    pub(super) fn commit_live(&mut self, changes: LiveChanges) -> Result<()> {
+        let outputs: Vec<&str> = changes.keys().map(String::as_str).collect();
+        self.store_assignments(&outputs, |assignment| {
+            let (properties, _) = &changes[&assignment.output];
+            assignment.properties.clone_from(properties);
+        })?;
+        let mut revisions = BTreeMap::new();
+        for (output, (_, values)) in changes {
+            for (name, value) in values {
+                // Saved already: a process that has just died gets it with the next.
+                if let Err(error) = self.send_live(&output, &name, value, false, &mut revisions) {
+                    eprintln!("manager output {output}: showing {name} live: {error:#}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns matching previews to their saved values without changing
@@ -392,8 +310,6 @@ impl Server {
         &mut self,
         key: &str,
         output: &str,
-        includes: impl Fn(&str) -> bool,
-        mode: wlr_control::protocol::ApplyMode,
         revisions: &mut BTreeMap<String, u64>,
     ) -> Result<()> {
         let running = if key.starts_with("@shared:") {
@@ -403,7 +319,7 @@ impl Server {
         };
         if !running {
             if let Some(names) = self.live_properties.previewed.get_mut(key) {
-                names.retain(|name| !includes(name));
+                names.clear();
             }
             return Ok(());
         }
@@ -411,10 +327,9 @@ impl Server {
             .desired
             .get(output)
             .with_context(|| format!("no assignment for output {output:?}"))?;
-        let saved = self.previewed_values(key, assignment, includes)?;
-        let preview = mode == wlr_control::protocol::ApplyMode::Preview;
+        let saved = self.previewed_values(key, assignment)?;
         for (name, value) in in_revision_order(saved, revisions) {
-            self.send_live(key, &name, value, preview, revisions)?;
+            self.send_live(key, &name, value, true, revisions)?;
             self.live_properties.clear_previewed(key, &name);
         }
         Ok(())
@@ -427,12 +342,6 @@ impl Server {
             .entry(key.to_owned())
             .or_default()
             .extend(names);
-    }
-
-    /// Forgets previews of `output`: its wallpaper is being re-prepared from
-    /// saved values.
-    pub(super) fn forget_previews(&mut self, output: &str) {
-        self.live_properties.previewed.remove(output);
     }
 
     /// Sends one value to the worker owned by `key`, remembering it for
@@ -516,45 +425,6 @@ impl Server {
         }
     }
 
-    /// Selects (`Some`) or clears (`None`) the preset of `output`.
-    ///
-    /// A preset changes many values and possibly files, so it always needs a
-    /// new preparation: the result is the assignment to `apply`. User values
-    /// stay and must still be valid over the new preset.
-    ///
-    /// # Errors
-    /// Unknown output or a preset that does not resolve over the project
-    /// (reported as `unknown_preset` in the returned rejection instead when
-    /// the directory is not a preset of this project).
-    pub(super) fn select_preset(
-        &self,
-        output: &str,
-        preset: Option<PathBuf>,
-    ) -> Result<std::result::Result<Assignment, PropertyRejection>> {
-        let mut assignment = self
-            .desired
-            .get(output)
-            .with_context(|| format!("no assignment for output {output:?}"))?
-            .clone();
-        if assignment.preset != preset {
-            assignment.preset = preset;
-            assignment.pointer = wlr_control::protocol::Assignment::DEFAULT_POINTER;
-        }
-        match crate::project_selection::resolve_assignment(&assignment) {
-            Ok(_) => Ok(Ok(assignment)),
-            Err(error) => Ok(Err(PropertyRejection::new(
-                RejectionCode::UnknownPreset,
-                format!("{error:#}"),
-            ))),
-        }
-    }
-
-    /// Changes desired and confirmed copies of one assignment and persists
-    /// them; on a Store failure the in-memory state is restored.
-    fn store_assignment(&mut self, output: &str, change: impl Fn(&mut Assignment)) -> Result<()> {
-        self.store_assignments(&[output], change)
-    }
-
     /// [`Self::store_assignment`] of several outputs in one Store write.
     fn store_assignments(
         &mut self,
@@ -597,33 +467,6 @@ impl Server {
             return Err(error);
         }
         Ok(())
-    }
-
-    /// [`Self::commit_in_place`] of several separate outputs: one Store
-    /// write (one revision), then the values sent to each active worker.
-    /// Returns one revision per name, shared by all workers taking that name.
-    ///
-    /// # Errors
-    /// Store or worker send failures.
-    pub(super) fn commit_in_place_set(
-        &mut self,
-        outputs: &[&str],
-        values: &BTreeMap<String, PropertyValue>,
-    ) -> Result<BTreeMap<String, u64>> {
-        self.store_assignments(outputs, |assignment| {
-            assignment.properties.extend(
-                values
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone())),
-            );
-        })?;
-        let mut revisions = BTreeMap::new();
-        for output in outputs {
-            for (name, value) in values {
-                self.send_live(output, name, value.clone(), false, &mut revisions)?;
-            }
-        }
-        Ok(revisions)
     }
 }
 

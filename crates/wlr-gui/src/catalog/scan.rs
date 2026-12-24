@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use wlr_control::protocol::Dependency;
 use wlr_host_env::{
     steam::{Source, SourceKind},
-    wallpapers::{Name, Places},
+    wallpapers::Places,
 };
 
 use super::project::{ProjectMeta, ProjectType, read_project};
@@ -36,14 +36,24 @@ pub struct CatalogEntry {
     /// every read of the library ([`find_bases`]) and never cached.
     #[serde(skip)]
     pub base: Option<Base>,
+    /// For a preset without [`Self::base`]: which project of the chain under it
+    /// is not here.
+    #[serde(skip)]
+    pub missing: Option<String>,
+    /// What the settings file calls it. As [`Self::base`], looked up on every
+    /// read of the library.
+    #[serde(skip)]
+    pub name: Option<String>,
 }
 
-/// The project a preset is made for.
+/// What a preset is laid over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Base {
-    /// Its Workshop id and directory, as the engine takes them.
+    /// The project it is made for, as the engine takes it.
     pub dependency: Dependency,
-    /// Its type.
+    /// The projects under that one, if it is a preset too; the wallpaper last.
+    pub deeper: Vec<Dependency>,
+    /// Type of the wallpaper.
     pub kind: ProjectType,
 }
 
@@ -63,6 +73,15 @@ impl CatalogEntry {
             .as_ref()
             .filter(|_| self.meta.kind == ProjectType::Preset)
             .map(|base| base.dependency.root.as_path())
+    }
+
+    /// Directory of the wallpaper itself: under all the presets, for a preset.
+    /// Sound belongs to it.
+    pub fn wallpaper_dir(&self) -> &Path {
+        self.base
+            .as_ref()
+            .map(|base| base.deeper.last().unwrap_or(&base.dependency))
+            .map_or(&self.dir, |wallpaper| &wallpaper.root)
     }
 
     /// Whether the preview is an animated format the GUI can play.
@@ -173,6 +192,8 @@ pub fn scan(sources: &[Source], cached: &[CatalogEntry]) -> ScanResult {
                         meta,
                         stamp,
                         base: None,
+                        missing: None,
+                        name: None,
                     });
                 }
                 Err(_) => result.skipped += 1,
@@ -216,33 +237,70 @@ fn added_time(dir: &Path) -> u64 {
 /// The catalogue itself is not enough: the base may lie in a source the user
 /// switched off, and the engine plays the preset all the same.
 pub fn find_bases(entries: &mut [CatalogEntry], places: &Places<'_>) {
-    let kinds: HashMap<PathBuf, ProjectType> = entries
+    let known: HashMap<PathBuf, (ProjectType, Option<String>)> = entries
         .iter()
-        .map(|entry| (entry.dir.clone(), entry.meta.kind))
+        .map(|entry| {
+            let meta = (entry.meta.kind, entry.meta.dependency.clone());
+            (entry.dir.clone(), meta)
+        })
         .collect();
     for entry in entries {
-        entry.base = entry
-            .meta
-            .dependency
-            .as_deref()
-            .and_then(|id| find_base(id, places, &kinds));
+        let dependency = entry.meta.dependency.as_deref();
+        let found = dependency.map(|id| find_base(id, places, &known));
+        (entry.base, entry.missing) = match found {
+            None => (None, None),
+            Some(Ok(base)) => (Some(base), None),
+            Some(Err(missing)) => (None, Some(missing)),
+        };
     }
 }
 
-fn find_base(id: &str, places: &Places<'_>, kinds: &HashMap<PathBuf, ProjectType>) -> Option<Base> {
-    let root = places.find(Name::Workshop(id.parse().ok()?)).ok()?;
-    let kind = match kinds.get(&root) {
-        Some(kind) => *kind,
-        None => read_project(&root).ok()?.kind,
-    };
-    // A preset of a preset is not something the engine plays.
-    (kind != ProjectType::Preset).then(|| Base {
-        dependency: Dependency {
-            id: id.to_owned(),
+/// Names every one of `entries` as the settings file does.
+pub fn name_all(entries: &mut [CatalogEntry], places: &Places<'_>) {
+    for entry in entries {
+        entry.name = places.name_of(&entry.dir);
+    }
+}
+
+/// Follows presets of presets down to the wallpaper, as the engine does; an
+/// error is the one that is not found.
+fn find_base(
+    id: &str,
+    places: &Places<'_>,
+    known: &HashMap<PathBuf, (ProjectType, Option<String>)>,
+) -> Result<Base, String> {
+    let mut chain: Vec<Dependency> = Vec::new();
+    let mut id = id.to_owned();
+    loop {
+        let Some(root) = places.base(&id) else {
+            return Err(id);
+        };
+        if chain.iter().any(|dependency| dependency.root == root) {
+            return Err(id);
+        }
+        let (kind, next) = match known.get(&root) {
+            Some(meta) => meta.clone(),
+            None => match read_project(&root) {
+                Ok(meta) => (meta.kind, meta.dependency),
+                Err(_) => return Err(id),
+            },
+        };
+        let dependency = Dependency {
+            id: id.clone(),
             root,
-        },
-        kind,
-    })
+        };
+        if kind != ProjectType::Preset {
+            chain.push(dependency);
+            let deeper = chain.split_off(1);
+            return Ok(Base {
+                dependency: chain.remove(0),
+                deeper,
+                kind,
+            });
+        }
+        chain.push(dependency);
+        id = next.ok_or(id)?;
+    }
 }
 
 /// Returns the project type of the engine that plays this wallpaper.
@@ -256,15 +314,16 @@ pub fn engine_kind(entry: &CatalogEntry) -> ProjectType {
     }
 }
 
-/// Dependency roots the engine needs to read `entry`: for a preset, its base
-/// project (`[[id, root]]`), so `inspect` and `apply` pass the manager's
+/// Dependency roots the engine needs to read `entry`: for a preset, every
+/// project under it (`[[id, root]]`), so `inspect` and `apply` pass the manager's
 /// explicit allowlist instead of failing with `preflight-failed`; empty for
 /// other projects and for a preset whose base is not installed.
 pub fn dependencies_of(entry: &CatalogEntry) -> Vec<Dependency> {
     entry
         .base
         .iter()
-        .map(|base| base.dependency.clone())
+        .flat_map(|base| std::iter::once(&base.dependency).chain(&base.deeper))
+        .cloned()
         .collect()
 }
 
@@ -302,6 +361,42 @@ mod tests {
         fs::create_dir_all(&dir).expect("mkdir");
         fs::write(dir.join("project.json"), json).expect("write");
         dir
+    }
+
+    /// The engine lays presets over presets, so the window must hand it all of
+    /// them; a circle has no wallpaper.
+    #[test]
+    fn a_preset_of_a_preset_reaches_the_wallpaper() {
+        let dir = TempDir::new();
+        let workshop = dir.path().join("431960");
+        let preset = |of: u32| format!(r#"{{"preset":{{}},"dependency":"{of}"}}"#);
+        project(&workshop, "1", r#"{"type":"video","file":"a.mp4"}"#);
+        project(&workshop, "2", &preset(1));
+        project(&workshop, "3", &preset(2));
+        project(&workshop, "4", &preset(5));
+        project(&workshop, "5", &preset(4));
+        project(&workshop, "6", r#"{"preset":{},"dependency":"aurora"}"#);
+        project(&workshop, "7", &preset(8));
+        project(&workshop, "8", &preset(9));
+        let entries = workshop_entries(workshop);
+        let entry = |name: &str| {
+            let named = |entry: &&CatalogEntry| entry.dir.ends_with(name);
+            entries.iter().find(named).expect("an entry")
+        };
+        let ids = |name: &str| -> Vec<String> {
+            let all = dependencies_of(entry(name));
+            all.into_iter().map(|one| one.id).collect()
+        };
+        assert_eq!(ids("3"), ["2", "1"]);
+        assert_eq!(engine_kind(entry("3")), ProjectType::Video);
+        assert!(entry("3").wallpaper_dir().ends_with("1"));
+        assert!(entry("1").wallpaper_dir().ends_with("1"));
+        for lost in ["4", "5", "6", "7"] {
+            assert_eq!(engine_kind(entry(lost)), ProjectType::Preset, "{lost}");
+        }
+        // The one that is not here, not the preset between.
+        assert_eq!(entry("7").missing.as_deref(), Some("9"));
+        assert_eq!(entry("3").missing, None);
     }
 
     #[test]
@@ -377,11 +472,6 @@ mod tests {
         project(&workshop, "556", r#"{"title":"Preset","dependency":"555"}"#);
         project(
             &workshop,
-            "557",
-            r#"{"title":"Of a preset","dependency":"556"}"#,
-        );
-        project(
-            &workshop,
             "558",
             r#"{"title":"Outside","dependency":"../555"}"#,
         );
@@ -394,7 +484,7 @@ mod tests {
             base_of("Preset").map(|found| found.dependency.root),
             Some(base)
         );
-        for title in ["Base", "Of a preset", "Outside"] {
+        for title in ["Base", "Outside"] {
             assert_eq!(base_of(title), None, "{title}");
         }
     }
@@ -477,7 +567,7 @@ mod tests {
     #[test]
     fn a_preset_names_its_base_root_for_the_engine() {
         // Live report: `inspect` of a preset without `dependencies` is
-        // `preflight-failed` (not in the explicit local allowlist).
+        // `preflight-failed`.
         let root = TempDir::new();
         let workshop = root.path().join("431960");
         let base_dir = project(&workshop, "555", r#"{"title":"Base","type":"scene"}"#);

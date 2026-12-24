@@ -71,11 +71,14 @@ mod scene_script_host;
 mod scene_script_live;
 mod scene_sound_control;
 mod scene_video;
+#[expect(dead_code, reason = "the service reads the settings file next")]
+mod settings_library;
 mod shader_cache;
 mod shader_host;
 mod shared_host;
 // The user service manager behind one API: systemd on Linux, Unsupported
 // elsewhere (decision `platform/service-supervisor-adapter`).
+mod desktop_id;
 #[cfg(target_os = "linux")]
 mod service_supervisor;
 #[cfg(not(target_os = "linux"))]
@@ -128,10 +131,11 @@ Usage:
       [--duration SECONDS | --forever] [--fps FPS] [--fps-mode cap]
       [--fps-mode refresh-divisor --divisor 1..8] [--presentation-mode source|fixed]
       [--playback-rate 0.25..4]
-  wallarium manager status|start|stop|apply|recover|pause|resume
-      [--config FILE] [--output OUTPUT] [--state-dir ABSOLUTE_DIR]
+  wallarium manager status|start|stop|recover|pause|resume
+      [--output OUTPUT] [--state-dir ABSOLUTE_DIR]
+  wallarium manager change [--config FILE] [--state-dir ABSOLUTE_DIR]
       (finds the running service itself; manager --help lists every command)
-  wallarium manager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR]
+  wallarium manager serve --state-dir ABSOLUTE_DIR [--intent-dir ABSOLUTE_DIR] [--settings ABSOLUTE_FILE]
   wallarium manager watch [--pictures] [--state-dir ABSOLUTE_DIR]
   wallarium config check [FILE]
 
@@ -143,8 +147,8 @@ Config check reads a settings file (config.toml of the user when FILE is omitted
 and prints FILE:LINE:COLUMN of every problem with what to write instead. It needs no
 running manager. Exits 1 when the file has errors.
 
-Manager serve is explicit and installs no OS autostart. Apply accepts pending
-intent; status distinguishes waiting/prepared/active and recovery-required.
+Manager serve is explicit and installs no OS autostart. An accepted change is not
+on screen yet; status distinguishes waiting/prepared/active and recovery-required.
 Manager controls only its own workers and never adopts a saved PID.
 
 PROJECT is a local project directory. Shared Wallpaper Engine assets may be

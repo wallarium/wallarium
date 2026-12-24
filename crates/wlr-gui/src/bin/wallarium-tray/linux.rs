@@ -16,7 +16,6 @@ use ksni::{
 use wlr_gui::{
     activation,
     link::{LinkEvent, ManagerLink, Offline},
-    prefs::Prefs,
     service::{self, Action, Outcome, Service, ServiceCapability, ServiceError, ServiceView},
     tray::{
         Action as TrayAction, Mood, Summary, Text,
@@ -97,7 +96,7 @@ impl Tray {
     }
 
     fn icon(&self) -> &[Icon] {
-        if self.summary.mood != Mood::Error && self.summary.is_reconfiguring() {
+        if self.summary.mood != Mood::Error && self.summary.is_restarting() {
             return &self.icons.busy[usize::from(self.spin % SPINNER_FRAMES)];
         }
         self.icons.for_mood(self.summary.mood)
@@ -304,9 +303,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
     }
 
     // The language the picker saved; the tray reads it once, at start.
-    let prefs = wlr_gui::prefs::file()
-        .map(|path| Prefs::load(&path))
-        .unwrap_or_default();
+    let prefs = wlr_gui::settings_keeper::read_prefs();
     wlr_gui::i18n::set_language(prefs.language.resolve());
 
     if let Some(limit) = wait {
@@ -405,7 +402,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
     loop {
         // While the manager restarts a wallpaper, the badge spins; a change the panel may
         // have missed is repeated; otherwise wait for news.
-        let spins = summary.is_reconfiguring();
+        let spins = summary.is_restarting();
         let now = Instant::now();
         let wake = spins
             .then(|| now + SPINNER_STEP)
@@ -773,6 +770,7 @@ mod tests {
             summary: Summary {
                 mood: Mood::Running,
                 reconfiguring: vec!["DP-1".into()],
+                restarts_itself: Vec::new(),
                 ..Summary::offline()
             },
             spin: 0,
@@ -805,6 +803,7 @@ mod tests {
             outputs: Vec::new(),
             wallpapers: Vec::new(),
             settings: Default::default(),
+            config: None,
             installation: Default::default(),
             diagnostics: None,
         };

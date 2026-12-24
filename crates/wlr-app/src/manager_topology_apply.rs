@@ -48,20 +48,13 @@ impl Server {
     ) {
         for action in actions {
             match action {
-                TopologyAction::Merge { into, outputs }
-                | TopologyAction::Launch(PlannedProcess::Shared { id: into, outputs }) => {
-                    failures.record(&outputs, self.apply_merge(&into, &outputs));
-                }
                 TopologyAction::Detach { process, output } => {
                     failures.record([&output], self.apply_detach(&process, &output));
-                }
-                TopologyAction::Launch(PlannedProcess::Separate { output, .. }) => {
-                    self.queue_output_launch(&output);
                 }
                 TopologyAction::Release { process, output } => {
                     failures.record(
                         [&output],
-                        self.release_group_member(&process, &output).map(drop),
+                        self.release_group_member(&process, &output, None).map(drop),
                     );
                 }
                 TopologyAction::Retire(PlannedProcess::Shared { id, outputs }) => {
@@ -69,7 +62,11 @@ impl Server {
                 }
                 // A separate process whose output has no assignment or is
                 // disabled was stopped by its command; an absent one waits.
+                // What a new or changed Shared process needs is owed to it
+                // (`launch_group`), and it chooses how it takes the outputs.
                 TopologyAction::Keep(_)
+                | TopologyAction::Merge { .. }
+                | TopologyAction::Launch(_)
                 | TopologyAction::Retire(PlannedProcess::Separate { .. }) => {}
             }
         }
@@ -88,7 +85,10 @@ impl Server {
             if self.enabled.contains(output) && self.desired.contains_key(output) {
                 continue;
             }
-            failures.record([output], self.release_group_member(id, output).map(drop));
+            failures.record(
+                [output],
+                self.release_group_member(id, output, None).map(drop),
+            );
         }
     }
 }

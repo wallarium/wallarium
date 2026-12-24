@@ -12,6 +12,7 @@ import { FocusRing, FocusTarget } from "focus.slint";
 import { A11y } from "a11y.slint";
 import { Check } from "checked.slint";
 import { WallpaperSound } from "sound.slint";
+import { Refused, RefusedNote } from "refused.slint";
 
 // Monitors drawn in their desktop arrangement; a monitor whose wallpaper the
 // manager is restarting is veiled with "Restarting…". Each is chosen on its
@@ -77,8 +78,9 @@ export component MonitorMap inherits Rectangle {
     // The backend updates monitor rows in place, keeping the tile instances mounted.
     for m[i] in root.monitors: Rectangle {
         property <bool> picked: m.selected;
+        property <bool> restarting: m.reconfiguring || m.restarts-itself;
         property <bool> has-desktop-badge: m.desktop.notices.length > 0;
-        property <int> fps-variant: root.show-fps && m.connected && !m.reconfiguring && m.fps != ""
+        property <int> fps-variant: root.show-fps && m.connected && !restarting && m.fps != ""
             ? A11y.fps-pill(self.width, self.height, fps-full.preferred-width, fps-short.preferred-width,
                 has-desktop-badge ? desktop-icon-size.width : 0px)
             : 0;
@@ -153,8 +155,8 @@ export component MonitorMap inherits Rectangle {
                 overflow: elide;
             }
             Rectangle {
-                property <bool> resolution-shown: tile-labels.height > (show-fps-pill ? 72px : 54px) && !m.reconfiguring;
-                height: m.reconfiguring ? restart-label.preferred-height + 2px
+                property <bool> resolution-shown: tile-labels.height > (show-fps-pill ? 72px : 54px) && !restarting;
+                height: restarting ? restart-label.preferred-height + 2px
                     : self.resolution-shown ? resolution.preferred-height + 2px : 0px;
                 animate height { duration: Theme.normal; easing: ease-out; }
                 clip: true;
@@ -174,10 +176,10 @@ export component MonitorMap inherits Rectangle {
                     height: self.preferred-height;
                     alignment: center;
                     spacing: 6px;
-                    opacity: m.reconfiguring ? 1 : 0;
+                    opacity: restarting ? 1 : 0;
                     visible: self.opacity > 0;
                     animate opacity { duration: Theme.normal; easing: ease-out; }
-                    if m.reconfiguring || restart-label.opacity > 0: Spinner {
+                    if restarting || restart-label.opacity > 0: Spinner {
                         tint: #ffffff;
                         width: 13px;
                         height: 13px;
@@ -195,7 +197,7 @@ export component MonitorMap inherits Rectangle {
         }
         Rectangle {
             background: #00000040;
-            opacity: m.reconfiguring ? 1 : 0;
+            opacity: restarting ? 1 : 0;
             visible: self.opacity > 0;
             animate opacity { duration: Theme.normal; easing: ease-out; }
         }
@@ -558,7 +560,7 @@ component SupportVerdict inherits Rectangle {
         explanation: Backend.details.unsupported-code == 1 ? @tr("Application wallpapers do not run: they are executable programs.")
             : Backend.details.unsupported-code == 2 ? @tr("The project does not declare a known type (scene, video, web).")
             : Backend.details.unsupported-code == 3 ? @tr("This is a preset, and its base wallpaper (ID {0}) was not found. Subscribe to it in the Workshop or, if you have it, name its folder {0}.", Backend.details.unsupported-detail)
-            : Backend.details.unsupported-code == 5 ? ErrorText.what(58) + " " + ErrorText.todo(58)
+            : Backend.details.unsupported-code == 5 ? ErrorText.what(58) + " " + ErrorText.todo(58, "")
             : Backend.details.unsupported-detail,
         browser-missing: Backend.details.unsupported-code == 5,
         reasons: Backend.details.compat-reasons,
@@ -962,9 +964,15 @@ export component DetailsPanel inherits Rectangle {
                                 selected => { Backend.preset-chosen(self.current-index); }
                             }
                         }
-                        for item in Backend.props: PropEditor {
-                            prop: item;
-                            editable: Backend.props-mode == 0;
+                        for item in Backend.props: VerticalLayout {
+                            spacing: 4px;
+                            PropEditor {
+                                prop: item;
+                                editable: Backend.props-mode == 0;
+                            }
+                            if Refused.at("property." + item.name) != "": RefusedNote {
+                                place: "property." + item.name;
+                            }
                         }
                         if Backend.playback-mode != 0: Row {
                             label: @tr("Speed of effects");

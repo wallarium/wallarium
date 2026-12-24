@@ -58,7 +58,7 @@ fn show(fixture: &mut Fixture) -> UnixStream {
     let (mut worker, peer) = fixture.failing_worker("A");
     let server = &mut fixture.server;
     let assignment = server.desired["A"].clone();
-    server.state.recovered("A").unwrap();
+    server.state.recovered("A");
     worker.ticket = server.state.begin(assignment, Instant::now()).unwrap();
     server.state.cancel("A");
     server
@@ -260,7 +260,7 @@ fn a_crash_with_a_restart_ahead_is_no_failure_over_the_core() {
     };
     assert_eq!(stage(server), CoreStage::Active);
     end(server, &mut peer, None);
-    assert!(server.recovery.retry_pending("A"));
+    assert!(server.test_restarts("A"));
     assert_eq!(stage(server), CoreStage::Pending);
     let due = Instant::now() + PAST_BACKOFF;
     assert!(starts(server, Instant::now()).is_empty(), "in the backoff");
@@ -293,7 +293,7 @@ fn compositor_that_keeps_crashing_ends_the_restarts() {
     assert_eq!(recovery.code, ProblemCode::RestartExhausted);
     let message = recovery.message.as_deref().unwrap();
     assert!(message.contains("compositor"), "{message}");
-    assert!(message.contains("5 failures in a row"), "{message}");
+    assert!(message.contains("5 times in a row"), "{message}");
 
     // `recover` begins anew.
     run_accepted(

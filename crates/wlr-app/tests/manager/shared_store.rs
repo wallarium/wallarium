@@ -36,7 +36,12 @@ impl SharedStoreFixture {
     }
     fn restore(&self) -> Server {
         let directory = self.directory();
-        let mut server = Server::restore(self.open(), &directory, false).unwrap();
+        let mut server = Server::restore(
+            self.open(),
+            &directory,
+            crate::desktop_id::DesktopId::for_test(1),
+        )
+        .unwrap();
         server.memory_roots = memory_roots(&directory);
         server.installation = crate::manager_runtime::install::Installation::fixture(&directory);
         server
@@ -118,13 +123,13 @@ fn shared_runtime_store_restart_preserves_desire_stopped_and_never_adopts_saved_
     for assignment in expected.assignments() {
         assert_eq!(server.desired.get(&assignment.output), Some(assignment));
     }
-    assert!(server.unclean_owner);
     assert!(
-        server
+        !server
             .state
             .outputs
             .keys()
-            .all(|name| server.output_requires_recovery(name))
+            .any(|name| server.output_requires_recovery(name)),
+        "what is saved says nothing about processes that still run"
     );
     assert_stopped_without_owners(&server);
     server.persist(None, false).unwrap();
@@ -160,9 +165,13 @@ fn shared_runtime_store_with_groups_refuses_before_rewriting_or_creating_owners(
         names
     };
     let before = entries();
-    let error = Server::restore(store, &fixture.directory(), false)
-        .err()
-        .expect("groups in desired state must refuse restore");
+    let error = Server::restore(
+        store,
+        &fixture.directory(),
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .err()
+    .expect("groups in desired state must refuse restore");
     assert!(
         error.to_string().contains("unknown config field"),
         "{error:#}"
@@ -192,12 +201,13 @@ fn older_boot_store_is_set_aside_before_restore() {
     fs::write(&backup, b"previous set-aside file").unwrap();
 
     store.prepare_boot_store().unwrap();
-    let mut server = Server::restore(store, &directory, false).unwrap();
+    let mut server =
+        Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     server.memory_roots = memory_roots(&directory);
     assert!(server.store.read().unwrap().is_none());
     assert_eq!(server.revision, 0);
     assert!(server.desired.is_empty() && server.enabled.is_empty());
-    assert!(!server.unclean_owner);
+    assert!(server.previous.is_none());
     assert_stopped_without_owners(&server);
     assert_eq!(fs::read(backup).unwrap(), bytes);
     let error = crate::config::recovery_state(&bytes).unwrap_err();

@@ -38,6 +38,8 @@ const MAX_COMMAND_LINE: usize = 16_384;
 
 /// A process by PID and kernel start time (clock ticks since boot): a reused
 /// PID has another start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Lifetime {
     pub(crate) pid: u32,
     pub(crate) starttime: u64,
@@ -47,7 +49,13 @@ pub(crate) struct Lifetime {
 pub(crate) fn process(pid: u32) -> Result<Option<(u32, u64)>> {
     let text = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // A process that ends between the opening and the reading gives ESRCH.
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error).with_context(|| format!("reading /proc/{pid}/stat")),
     };
     let fields: Vec<_> = text
@@ -58,22 +66,6 @@ pub(crate) fn process(pid: u32) -> Result<Option<(u32, u64)>> {
         .collect();
     ensure!(fields.len() > 19, "incomplete process stat");
     Ok(Some((fields[1].parse()?, fields[19].parse()?)))
-}
-
-/// Kernel start time of `pid`; `None` when no such process exists.
-pub(crate) fn process_start(pid: u32) -> Result<Option<u64>> {
-    let text = match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let tail = text.rsplit_once(')').context("invalid process stat")?.1;
-    Ok(Some(
-        tail.split_whitespace()
-            .nth(19)
-            .context("missing starttime")?
-            .parse()?,
-    ))
 }
 
 /// The invocation identity the service manager gave this process.
@@ -170,19 +162,57 @@ fn send_notification(address: &[u8], state: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Every running process of this user, with its command line as
+/// `/proc/PID/cmdline` has it.
+pub(crate) fn own_command_lines() -> Result<Vec<(u32, Vec<u8>)>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = rustix::process::geteuid().as_raw();
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").context("listing the running processes")? {
+        let entry = entry?;
+        let pid = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok());
+        let Some(pid) = pid else { continue };
+        // Neither can be read of a process that ended meanwhile.
+        if let (Ok(owner), Ok(line)) = (entry.metadata(), fs::read(entry.path().join("cmdline")))
+            && owner.uid() == uid
+        {
+            found.push((pid, line));
+        }
+    }
+    Ok(found)
+}
+
+/// What each thread of `pid` does, for the journal: its name, state and, asleep
+/// in the kernel, the function it waits in.
+pub(crate) fn thread_activity(pid: u32) -> String {
+    const MAX_THREADS: usize = 64;
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return "nothing any more".to_owned();
+    };
+    let threads: Vec<String> = tasks
+        .flatten()
+        .take(MAX_THREADS)
+        .map(|task| {
+            let read = |file: &str| fs::read_to_string(task.path().join(file)).unwrap_or_default();
+            let stat = read("stat");
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next())
+                .unwrap_or('?');
+            format!("{} {state} {}", read("comm").trim(), read("wchan"))
+        })
+        .collect();
+    threads.join(", ")
+}
+
 /// Best-effort name of a process for the journal; it may already have exited.
 pub(crate) fn process_name(pid: u32) -> String {
     fs::read_to_string(format!("/proc/{pid}/comm"))
         .map(|name| name.trim_end().to_owned())
         .unwrap_or_else(|_| "exited".to_owned())
-}
-
-/// Inode identity of the executable this process runs.
-pub(crate) fn engine_executable() -> Result<fs::Metadata> {
-    File::open("/proc/self/exe")
-        .context("pinning current engine executable")?
-        .metadata()
-        .context("reading current engine inode identity")
 }
 
 /// Window for one Shared ExecStop attestation, shared by both `systemctl show` queries.
@@ -380,6 +410,25 @@ impl PinnedProcess {
         let fd = crate::process_supervisor::pidfd_open(pid)?;
         let pid = pid.as_raw_pid() as u32;
         Ok(process(pid)?.map(|(_, start)| Self { pid, start, fd }))
+    }
+    pub(crate) fn lifetime(&self) -> Lifetime {
+        Lifetime {
+            pid: self.pid,
+            starttime: self.start,
+        }
+    }
+    /// SIGKILL to exactly this process.
+    pub(crate) fn kill(&self) -> Result<()> {
+        match rustix::process::pidfd_send_signal(&self.fd, rustix::process::Signal::KILL) {
+            // It has ended already.
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(error) => Err(error).context("killing it"),
+        }
+    }
+    /// Readable once the process has ended.
+    pub(crate) fn exit_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd as _;
+        self.fd.as_fd()
     }
     /// Inode identity of the file the process executes.
     pub(crate) fn executable(&self) -> Result<fs::Metadata> {

@@ -12,12 +12,15 @@ use std::{
 use serde::Serialize;
 use wlr_control::{
     client::{Client, ClientError, Subscription},
-    protocol::{ErrorCode, Event, Inspect, Reply, Request, Status, Verdict},
+    protocol::{
+        Assignment, ErrorBody, ErrorCode, Event, Inspect, MonitorsChange, OutputStatus, Reply,
+        Request, SettingsChange, Status, Verdict,
+    },
 };
+use wlr_host_env::wallpapers::Places;
 
 use crate::{
     apply_truth::Sent,
-    assign::{self, ApplyChoice, AssignError, Content},
     catalog::{
         compat,
         library::{self, Library},
@@ -26,7 +29,6 @@ use crate::{
     },
     link::InspectJob,
     outcome::{Outcome, Outcomes},
-    playback::{self, Choices, Offer},
     prefs::Prefs,
 };
 
@@ -101,12 +103,17 @@ pub enum PutError {
     /// The manager has never seen such a monitor.
     #[error("no monitor is called {0:?}")]
     NoMonitor(String),
-    /// Somebody else changed a monitor at the same moment.
-    #[error("another program changed the wallpaper at the same moment; try again")]
-    ChangedMeanwhile,
-    /// The monitors cannot be addressed.
-    #[error(transparent)]
-    Assign(#[from] AssignError),
+    /// No monitor to put it on.
+    #[error("no output selected")]
+    NoMonitors,
+    /// The settings file has no way to name this directory.
+    #[error(
+        "the settings file cannot name the directory {0:?}: rename it without control characters"
+    )]
+    Nameless(PathBuf),
+    /// The settings do not take the change.
+    #[error("{0}")]
+    Settings(String),
     /// The service did not answer or refused.
     #[error(transparent)]
     Client(#[from] ClientError),
@@ -159,10 +166,12 @@ pub fn put(
     client: &Client,
     library: &Library,
     prefs: &Prefs,
+    home: Option<&Path>,
     dir: &Path,
     monitors: &Monitors,
 ) -> Result<Put, PutError> {
     let entry = find(library, dir)?;
+    let name = file_name(library, prefs, home, &entry.dir)?;
     let job = InspectJob {
         project: entry.dir.clone(),
         dependencies: scan::dependencies_of(entry),
@@ -172,27 +181,93 @@ pub fn put(
     let Reply::Inspect(inspect) = client.request(job.request())? else {
         return Err(PutError::Answer);
     };
+    usable(&inspect)?;
     // Before the change, so that no place among the subscribers means no change
-    // either; after the check, so that the change starts from the state of now.
+    // either; after the check, so that the monitors are those of now.
     let mut events = client.subscribe()?;
     let Some(Event::Snapshot { status, .. }) = events.next().transpose()? else {
         return Err(PutError::Answer);
     };
-    let request = change(library, prefs, entry, monitors, &status, &inspect)?;
-    let sent = Sent::of(&request).ok_or(PutError::Answer)?;
-    let unknown = || sent.outputs().map(|name| (name.clone(), Outcome::Unknown));
-    let revision = match client.request(request.clone()) {
-        Ok(Reply::Accepted { revision, .. })
-        | Err(ClientError::AcceptedPending { revision, .. }) => revision,
-        // Sent, and nobody knows whether it arrived.
-        Ok(_) | Err(ClientError::ResultLost { .. }) => return Ok(Put::new(unknown().collect())),
-        Err(ClientError::Refused(error)) if error.code == ErrorCode::Conflict => {
-            return Err(PutError::ChangedMeanwhile);
+    let outputs = chosen(monitors, &status)?;
+    let assignments: Vec<_> = outputs
+        .iter()
+        .map(|output| Assignment::new(output, &entry.dir))
+        .collect();
+    let wanted = Sent::wanted(&assignments);
+    let request = Request::Change(choice(name, outputs.clone()));
+    let outcomes = match client.request(request) {
+        Ok(Reply::Changed {
+            revision,
+            outputs: touched,
+            status,
+            ..
+        }) => Outcomes::new(&wanted, &touched, revision, status),
+        // Accepted, and what the service made of it has to be asked for.
+        Err(ClientError::AcceptedPending { revision, .. }) => {
+            match client.request(Request::Status {}) {
+                Ok(Reply::Status(status)) if holds(&status, revision, &outputs, &entry.dir) => {
+                    Outcomes::new(&wanted, &outputs, revision, status)
+                }
+                _ => return Ok(unknown(outputs)),
+            }
         }
+        // Sent, and nobody knows whether it arrived.
+        Ok(_) | Err(ClientError::ResultLost { .. }) => return Ok(unknown(outputs)),
+        Err(ClientError::Refused(error)) => return Err(refused(error)),
         Err(error) => return Err(error.into()),
     };
-    let outcomes = Outcomes::new(&request, revision, status).ok_or(PutError::Answer)?;
     Ok(Put::new(follow(events, outcomes)))
+}
+
+fn unknown(outputs: Vec<String>) -> Put {
+    let outcomes = outputs.into_iter().map(|name| (name, Outcome::Unknown));
+    Put::new(outcomes.collect())
+}
+
+/// Whether `status` shows the change accepted at `revision`, and nobody else's
+/// after it: the wallpaper in `dir` is wanted on all of `outputs`.
+fn holds(status: &Status, revision: u64, outputs: &[String], dir: &Path) -> bool {
+    let is_dir = |path: &Path| match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(path), Ok(dir)) => path == dir,
+        _ => path == dir,
+    };
+    let wants = |output: &OutputStatus| {
+        let desired = output.desired.as_ref();
+        desired.is_some_and(|desired| is_dir(desired.preset.as_ref().unwrap_or(&desired.project)))
+    };
+    status.revision >= revision
+        && outputs
+            .iter()
+            .all(|name| status.outputs.iter().any(|o| o.name == *name && wants(o)))
+}
+
+/// A refusal in words that say what to do. The service names the reason, and
+/// the settings file is nothing `--put` can correct.
+fn refused(error: ErrorBody) -> PutError {
+    let what = match error.code {
+        ErrorCode::ChangeRefused => {
+            let keys: Vec<_> = error
+                .refused
+                .iter()
+                .map(|refused| format!("{} ({})", refused.key, refused.code))
+                .collect();
+            format!(
+                "the settings do not take this wallpaper: {}",
+                keys.join(", ")
+            )
+        }
+        ErrorCode::ConfigInvalid => format!(
+            "there is a mistake in the settings file, so nothing in it is changed: {}. \
+             \"wallarium config check\" explains every mistake; correct the file and try again",
+            error.message
+        ),
+        ErrorCode::ConfigReadOnly => format!(
+            "the settings file is read-only: {}. Change the wallpaper in the file itself",
+            error.message
+        ),
+        _ => return ClientError::Refused(error).into(),
+    };
+    PutError::Settings(what)
 }
 
 /// Reads `events` until every monitor has its outcome, the service goes away
@@ -226,44 +301,65 @@ fn find<'a>(library: &'a Library, dir: &Path) -> Result<&'a CatalogEntry, PutErr
         .ok_or_else(|| PutError::NotInLibrary(dir.to_owned()))
 }
 
-/// The change that puts `entry` on `monitors`, with the settings the window
-/// keeps and drops for a wallpaper like `inspect` found.
-fn change(
+/// How the settings file calls the wallpaper in `dir`.
+fn file_name(
     library: &Library,
     prefs: &Prefs,
-    entry: &CatalogEntry,
-    monitors: &Monitors,
-    status: &Status,
-    inspect: &Inspect,
-) -> Result<Request, PutError> {
-    if let Verdict::Unsupported { reason, .. } = &inspect.verdict {
-        return Err(PutError::Unusable(reason.clone()));
-    }
-    let outputs = match monitors {
-        Monitors::Named(names) => {
-            let known = |name: &String| status.outputs.iter().any(|output| output.name == *name);
-            if let Some(stranger) = names.iter().find(|name| !known(name)) {
-                return Err(PutError::NoMonitor(stranger.clone()));
-            }
-            names.clone()
-        }
-        Monitors::All => status
-            .outputs
-            .iter()
-            .filter(|output| output.connected)
-            .map(|output| output.name.clone())
-            .collect(),
+    home: Option<&Path>,
+    dir: &Path,
+) -> Result<String, PutError> {
+    let places = Places {
+        steam: &library.steam,
+        folders: &prefs.library_folders,
+        home,
     };
-    let choice = ApplyChoice::of(
-        entry,
-        library::assets(&library.steam, prefs),
-        outputs,
-        Some(Content::of(inspect)),
-    );
-    let mut request = assign::apply_request(Some(status), &choice)?;
-    let offer = Offer::of(&inspect.capabilities.playback_rate);
-    playback::fit_request(&mut request, &Choices::default(), &offer);
-    Ok(request)
+    places
+        .name_of(dir)
+        .ok_or_else(|| PutError::Nameless(dir.to_owned()))
+}
+
+fn usable(inspect: &Inspect) -> Result<(), PutError> {
+    match &inspect.verdict {
+        Verdict::Unsupported { reason, .. } => Err(PutError::Unusable(reason.clone())),
+        _ => Ok(()),
+    }
+}
+
+/// The monitors to put it on, each once.
+fn chosen(monitors: &Monitors, status: &Status) -> Result<Vec<String>, PutError> {
+    let mut outputs = Vec::new();
+    match monitors {
+        Monitors::Named(names) => {
+            for name in names {
+                if !status.outputs.iter().any(|output| output.name == *name) {
+                    return Err(PutError::NoMonitor(name.clone()));
+                }
+                if !outputs.contains(name) {
+                    outputs.push(name.clone());
+                }
+            }
+        }
+        Monitors::All => {
+            let connected = status.outputs.iter().filter(|output| output.connected);
+            outputs.extend(connected.map(|output| output.name.clone()));
+        }
+    }
+    if outputs.is_empty() {
+        return Err(PutError::NoMonitors);
+    }
+    Ok(outputs)
+}
+
+/// The wallpaper called `name` on `outputs`. Everything else stays with the
+/// service: a wallpaper has its settings and a monitor has its own.
+fn choice(name: String, outputs: Vec<String>) -> SettingsChange {
+    SettingsChange {
+        monitors: vec![MonitorsChange {
+            outputs,
+            set: BTreeMap::from([("wallpaper".to_owned(), name.into())]),
+        }],
+        ..SettingsChange::default()
+    }
 }
 
 #[cfg(test)]
@@ -368,14 +464,115 @@ mod tests {
         );
     }
 
-    /// A preset goes over its base project on every connected monitor; the
-    /// monitor's own settings stay, those of the old wallpaper go.
+    fn monitors() -> Status {
+        let mut status = empty_status();
+        status.revision = 7;
+        status.outputs = serde_json::from_value(json!([
+            {"name":"DP-1","connected":true,"stage":"active","enabled":true,
+             "paused":{"manual":false,"automatic":false},"confirmed":null,
+             "desired":{"output":"DP-1","project":"/w/100"},
+             "last_failure":null,"recovery":null,"generation":null},
+            {"name":"DP-2","connected":false,"stage":"stopped","enabled":false,
+             "paused":{"manual":false,"automatic":false},"confirmed":null,"desired":null,
+             "last_failure":null,"recovery":null,"generation":null}
+        ]))
+        .unwrap();
+        status
+    }
+
+    /// One change names the wallpaper as the settings file does, and nothing but
+    /// the wallpaper: the settings of a monitor stay, those of a wallpaper are
+    /// its own.
     #[test]
-    fn a_wallpaper_is_put_as_the_window_puts_it() {
+    fn a_wallpaper_is_put_by_its_name_in_the_settings_file() {
         let root = TempDir::new();
-        let (library, prefs) = library(root.path(), &projects());
+        let mut projects = projects().to_vec();
+        projects.push(("aurora", json!({"type":"web","title":"A","file":"i.html"})));
+        let (library, prefs) = library(root.path(), &projects);
+        let name = |dir: &str| {
+            let entry = find(&library, &root.path().join(dir)).unwrap();
+            file_name(&library, &prefs, None, &entry.dir).unwrap()
+        };
+        assert_eq!(name("200"), "200", "a preset has one name, its own");
+        assert_eq!(name("aurora"), "aurora");
+
+        let outputs = chosen(&Monitors::All, &monitors()).unwrap();
+        let request = Request::Change(choice(name("200"), outputs));
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"type":"change","monitors":[
+                {"outputs":["DP-1"],"set":{"wallpaper":"200"}}]})
+        );
+        let elsewhere = Path::new("relative");
+        assert!(matches!(
+            file_name(&library, &prefs, None, elsewhere),
+            Err(PutError::Nameless(_))
+        ));
+        assert!(matches!(
+            find(&library, Path::new("/elsewhere")),
+            Err(PutError::NotInLibrary(_))
+        ));
+    }
+
+    #[test]
+    fn monitors_are_known_and_named_once() {
+        let named = |names: &[&str]| {
+            let names = names.iter().map(|name| (*name).to_owned()).collect();
+            chosen(&Monitors::Named(names), &monitors())
+        };
+        assert_eq!(
+            named(&["DP-2", "DP-1", "DP-2"]).unwrap(),
+            ["DP-2", "DP-1"],
+            "an unplugged monitor keeps a wallpaper too"
+        );
+        let typo = named(&["DP-1", "DP-9"]);
+        assert!(matches!(typo, Err(PutError::NoMonitor(name)) if name == "DP-9"));
+        let none = chosen(&Monitors::All, &empty_status());
+        assert!(matches!(none, Err(PutError::NoMonitors)));
+    }
+
+    /// A lost reply is made up from a state only while the state is ours.
+    #[test]
+    fn somebody_elses_wallpaper_is_not_taken_for_ours() {
+        let one = ["DP-1".to_owned()];
+        let ours = Path::new("/w/100");
+        assert!(holds(&monitors(), 7, &one, ours));
+        assert!(!holds(&monitors(), 8, &one, ours), "not there yet");
+        assert!(!holds(&monitors(), 7, &one, Path::new("/w/200")));
+        assert!(!holds(&monitors(), 7, &["DP-2".to_owned()], ours));
+    }
+
+    #[test]
+    fn a_refusal_names_the_key_and_the_way_out() {
+        let error = |code, refused: Value| -> ErrorBody {
+            let mut body = json!({"code":code,"message":"line 3"});
+            if !refused.is_null() {
+                body["refused"] = refused;
+            }
+            serde_json::from_value(body).unwrap()
+        };
+        let keys = json!([{"key":"monitor.DP-1.wallpaper","code":"wrong-value"}]);
+        let text = refused(error("change-refused", keys)).to_string();
+        assert!(
+            text.contains("monitor.DP-1.wallpaper (wrong-value)"),
+            "{text}"
+        );
+        let text = refused(error("config-invalid", Value::Null)).to_string();
+        assert!(
+            text.contains("line 3") && text.contains("config check"),
+            "{text}"
+        );
+        let text = refused(error("config-read-only", Value::Null)).to_string();
+        assert!(text.contains("read-only"), "{text}");
+        let text = refused(error("terminating", Value::Null)).to_string();
+        assert_eq!(text, "manager refused the request: terminating: line 3");
+    }
+
+    #[test]
+    fn an_engine_that_cannot_show_it_says_why() {
         let inspect: Inspect = serde_json::from_value(json!({
-            "kind":"scene","title":"Zebra","verdict":{"type":"supported"},"properties":[],
+            "kind":"scene","title":"Zebra","properties":[],
+            "verdict":{"type":"unsupported","code":"x","reason":"broken scene"},
             "capabilities":{
                 "playback_rate":{"type":"supported","min":0.25,"max":2.0,"step":0.01},
                 "audio":{"type":"supported"},
@@ -385,51 +582,8 @@ mod tests {
                 "fit":{"type":"supported","modes":["cover"]}}
         }))
         .unwrap();
-        let mut status = empty_status();
-        status.outputs = serde_json::from_value(json!([
-            {"name":"DP-1","connected":true,"stage":"active","enabled":true,
-             "paused":{"manual":false,"automatic":false},"confirmed":null,
-             "desired":{"output":"DP-1","project":"/w/old","fps":60,"pointer":false,
-                "playback_rate":4.0,"properties":{"speed":{"type":"number","value":2.0}}},
-             "last_failure":null,"recovery":null,"generation":null},
-            {"name":"DP-2","connected":false,"stage":"stopped","enabled":false,
-             "paused":{"manual":false,"automatic":false},"confirmed":null,"desired":null,
-             "last_failure":null,"recovery":null,"generation":null}
-        ]))
-        .unwrap();
-        let entry = find(&library, &root.path().join("200")).unwrap();
-        let request = change(&library, &prefs, entry, &Monitors::All, &status, &inspect).unwrap();
-        let request = serde_json::to_value(request).unwrap();
-        let put = &request["assignments"]["DP-1"];
-        assert_eq!(put["project"], json!(root.path().join("100")));
-        assert_eq!(put["preset"], json!(root.path().join("200")));
-        assert_eq!(
-            (&put["fps"], &put["playback_rate"]),
-            (&json!(60), &json!(2.0))
+        assert!(
+            matches!(usable(&inspect), Err(PutError::Unusable(reason)) if reason == "broken scene")
         );
-        assert_eq!(
-            (&put["pointer"], &put["properties"]),
-            (&Value::Null, &Value::Null)
-        );
-        assert_eq!(request["assignments"].as_object().unwrap().len(), 1);
-        assert_eq!(request["expected_assignment"]["DP-1"]["project"], "/w/old");
-
-        let named = |name: &str| Monitors::Named(vec![name.to_owned()]);
-        let away = change(&library, &prefs, entry, &named("DP-2"), &status, &inspect);
-        assert!(away.is_ok(), "an unplugged monitor keeps a wallpaper too");
-        let typo = change(&library, &prefs, entry, &named("DP-9"), &status, &inspect);
-        assert!(matches!(typo, Err(PutError::NoMonitor(name)) if name == "DP-9"));
-
-        let mut refused = inspect;
-        refused.verdict = Verdict::Unsupported {
-            code: "x".into(),
-            reason: "broken scene".into(),
-        };
-        let error = change(&library, &prefs, entry, &Monitors::All, &status, &refused);
-        assert!(matches!(error, Err(PutError::Unusable(reason)) if reason == "broken scene"));
-        assert!(matches!(
-            find(&library, Path::new("/elsewhere")),
-            Err(PutError::NotInLibrary(_))
-        ));
     }
 }

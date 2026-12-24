@@ -4,7 +4,7 @@
 //! frames. No GPU or compositor; display and admission workers are test doubles.
 
 use super::control::{Front, Hub, Lister, MAX_SUBSCRIBERS, Publisher, WireCache};
-use super::tests::{Fixture, memory_roots};
+use super::tests::{Fixture, changes, memory_roots};
 use super::*;
 use std::{
     io::{BufRead, BufReader, Write as _},
@@ -48,6 +48,7 @@ impl Harness {
             ),
             accept_stop.clone(),
             server.latency.clock.clone(),
+            server.settings.clone(),
         ));
         let (accept, receiver) = queue
             .spawn(listener, accept_stop.clone(), front, server.waker.clone())
@@ -140,7 +141,12 @@ fn serve(fixture: &mut Fixture, queue: ControlQueue, lister: Lister) -> Harness 
         "spare-{}",
         NEXT_SPARE.fetch_add(1, Ordering::Relaxed)
     ));
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     let server = std::mem::replace(&mut fixture.server, placeholder);
     Harness::start(server, fixture.root.join("control.sock"), queue, lister)
 }
@@ -214,24 +220,17 @@ fn handshake_announces_only_implemented_capabilities() {
     let mut fixture = Fixture::new();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let hello = harness.client().hello().unwrap();
-    assert_eq!(hello.contract, wlr_control::protocol::Contract::Protocol(3));
+    assert_eq!(hello.contract, wlr_control::protocol::Contract::PROTOCOL);
     assert!(hello.server.starts_with("wallarium/"));
     for capability in [
-        Capability::AssignmentPrecondition,
+        Capability::Change,
         Capability::Status,
         Capability::Subscribe,
         Capability::ListOutputs,
         Capability::Inspect,
-        Capability::SetAssignment,
-        Capability::RemoveAssignment,
-        Capability::SetProperty,
-        Capability::SelectPreset,
-        Capability::ResetProperties,
-        Capability::Settings,
         Capability::Fit,
         Capability::PlaybackRate,
         Capability::TransactionTerminal,
-        Capability::WallpaperAudio,
     ] {
         assert!(hello.supports(&capability), "{capability}");
     }
@@ -253,7 +252,7 @@ fn unknown_protocol_version_is_refused_with_the_supported_range() {
     // or tray) and a newer one are refused alike, nothing runs.
     for (version, message) in [
         (2, "protocol 2 is not supported"),
-        (4, "protocol 4 is not supported"),
+        (5, "protocol 5 is not supported"),
     ] {
         let mut raw = Raw::connect(&harness.socket);
         raw.send(&json!({"hello":{"protocol":version,"client":"other"}}));
@@ -261,7 +260,7 @@ fn unknown_protocol_version_is_refused_with_the_supported_range() {
         assert_eq!(
             serde_json::from_str::<Value>(&line).unwrap(),
             json!({"error":{"code":"unsupported-protocol","message":message,
-                "supported":{"min":3,"max":3}}})
+                "supported":{"min":4,"max":4}}})
         );
         assert!(raw.line().is_none(), "connection closes after the refusal");
     }
@@ -557,24 +556,26 @@ pub(super) fn fake_engine(root: &Path) -> File {
 }
 
 #[test]
-fn set_and_remove_assignment_replace_and_forget_one_output() {
+fn a_change_adds_and_removes_one_output() {
     let mut fixture = Fixture::new();
     let kept = fixture.assignment("KEEP");
     fixture.install(vec![kept.clone()]);
     fixture.server.engine = fake_engine(&fixture.root);
     let added = fixture.assignment("NEW");
+    changes::follow(&mut fixture.server, &["NEW"]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    // Invalid assignment: refused before the queue.
-    let mut invalid = wire(&added);
-    invalid.fps = Some(1000);
-    match client.request(Request::set_assignment(invalid).unwrap()) {
-        Err(ClientError::Refused(error)) => assert_eq!(error.code, ErrorCode::InvalidRequest),
+    // An invalid value: refused before the queue.
+    match client.request(changes::set(&["NEW"], json!({"fps": 1000}))) {
+        Err(ClientError::Refused(error)) => {
+            assert_eq!(error.code, ErrorCode::ChangeRefused);
+            assert_eq!(error.refused[0].key, "monitor.NEW.fps");
+        }
         other => panic!("{other:?}"),
     }
-    let Reply::Accepted { revision, status } = client
-        .request(Request::set_assignment(wire(&added)).unwrap())
-        .unwrap()
+    let Reply::Changed {
+        revision, status, ..
+    } = client.request(changes::choose([&added])).unwrap()
     else {
         panic!("accepted");
     };
@@ -587,7 +588,7 @@ fn set_and_remove_assignment_replace_and_forget_one_output() {
     assert_eq!(
         names,
         ["KEEP", "NEW"],
-        "set-assignment adds without touching others"
+        "a choice adds without touching others"
     );
     let new = &status.outputs[1];
     assert_eq!(new.desired.as_ref(), Some(&wire(&added)));
@@ -597,19 +598,16 @@ fn set_and_remove_assignment_replace_and_forget_one_output() {
     assert_eq!(new.stage, WireStage::WaitingForOutput);
     assert!(new.generation.is_some());
     // Unknown output.
-    match client.request(Request::RemoveAssignment {
-        outputs: one_output("GONE"),
-    }) {
-        Err(ClientError::FailedAfterAccept(error) | ClientError::Refused(error)) => {
-            assert_eq!(error.code, ErrorCode::UnknownOutput)
+    match client.request(changes::show_nothing(&["GONE"])) {
+        Err(ClientError::Refused(error)) => {
+            assert_eq!(error.code, ErrorCode::ChangeRefused);
+            assert_eq!(error.refused[0].code, "unknown-monitor");
         }
         other => panic!("{other:?}"),
     }
-    let Reply::Accepted { revision, status } = client
-        .request(Request::RemoveAssignment {
-            outputs: one_output("NEW"),
-        })
-        .unwrap()
+    let Reply::Changed {
+        revision, status, ..
+    } = client.request(changes::show_nothing(&["NEW"])).unwrap()
     else {
         panic!("accepted");
     };
@@ -637,197 +635,33 @@ fn set_and_remove_assignment_replace_and_forget_one_output() {
     }
 }
 
-/// The desired assignment of `output` as a client reads it from status.
-fn desired_of(client: &Client, output: &str) -> Option<WireAssignment> {
-    let Reply::Status(status) = client.request(Request::Status {}).unwrap() else {
-        panic!("status");
-    };
-    status
-        .outputs
-        .into_iter()
-        .find(|status| status.name == output)
-        .and_then(|status| status.desired)
-}
-
-/// A `set-assignment` with an optional precondition.
-fn set_expecting(
-    client: &Client,
-    assignment: &WireAssignment,
-    expected: Option<Option<&WireAssignment>>,
-) -> Result<Reply, ClientError> {
-    client.request(Request::SetAssignment {
-        assignments: wlr_control::protocol::OutputAssignments::new(vec![assignment.clone()])
-            .unwrap(),
-        wallpapers: Default::default(),
-        expected_assignment: expected.map(|expected| {
-            std::collections::BTreeMap::from([(assignment.output.clone(), expected.cloned())])
-        }),
-    })
-}
-
-/// The `conflict` refusal and the current assignment it carries.
-fn conflict(result: Result<Reply, ClientError>) -> Option<WireAssignment> {
-    match result {
-        Err(ClientError::Refused(error)) => {
-            assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
-            error.assignment.map(|assignment| *assignment)
-        }
-        other => panic!("expected conflict, got {other:?}"),
-    }
-}
-
-/// `expected_assignment` guards a whole-assignment replacement (the GUI
-/// saving volume) against a change of the same target made since the client
-/// read status (decision `protocol/assignment-precondition`). It compares the target's
-/// assignment, not the Store revision: a change of another output and the
-/// first-frame write do not conflict; a CLI change of the same output does,
-/// and the refusal carries the current assignment and changes nothing. Each
-/// output is replaced at most once: a second replacement would wait for the
-/// first one's frame (`pending-transaction`).
+/// Two clients that read the same status and change different keys: both changes
+/// stay. A change names only what it is about, so nobody writes back what the
+/// other one has changed meanwhile.
 #[test]
-fn set_assignment_expected_assignment_guards_against_a_lost_update() {
-    use wlr_control::protocol::{OutputPower, PresentationMode};
+fn changes_of_two_clients_to_one_output_both_stay() {
     let mut fixture = Fixture::new();
-    let gui_target = fixture.assignment("A");
-    let other = fixture.assignment("B");
-    let mut explicit_pointer = fixture.assignment("C");
-    explicit_pointer.pointer = false;
-    let divisor = wlr_platform::RefreshDivisor::new(3).unwrap();
-    explicit_pointer.fps_mode = wlr_platform::FpsMode::RefreshDivisor(divisor);
-    explicit_pointer.fps = divisor.producer_fps();
-    explicit_pointer.dependencies = BTreeMap::from([
-        ("111".to_owned(), PathBuf::from("/deps/first")),
-        ("222".to_owned(), PathBuf::from("/deps/second")),
-    ]);
-    let kept = fixture.assignment("KEEP");
-    fixture.install(vec![
-        gui_target.clone(),
-        other.clone(),
-        explicit_pointer.clone(),
-        kept.clone(),
-    ]);
+    let shown = fixture.assignment("A");
+    fixture.install(vec![shown.clone()]);
     fixture.server.engine = fake_engine(&fixture.root);
-    let added = fixture.assignment("NEW");
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let client = harness.client();
-    assert!(
-        client
-            .hello()
-            .unwrap()
-            .supports(&Capability::AssignmentPrecondition)
+    let mouse = Request::Change(
+        serde_json::from_value(json!({
+            "wallpapers": [{"wallpaper": shown.project, "set": {"mouse": false}}]
+        }))
+        .unwrap(),
     );
-    // The GUI reads A.
-    let base = desired_of(&client, "A").unwrap();
-    assert_eq!(base, wire(&gui_target));
-    // Another output changes meanwhile.
-    let mut other_changed = wire(&other);
-    other_changed.fps = Some(20);
-    set_expecting(&client, &other_changed, None).unwrap();
-    // The first frame of a wallpaper is confirmed: a Store write that leaves
-    // desired as it is (the same `persist` as the confirmation in the loop).
-    restore(&mut fixture, harness);
-    let before = fixture.server.revision;
-    let confirmed = Config {
-        assignments: fixture.server.desired.values().cloned().collect(),
-    };
-    fixture.server.persist(Some(&confirmed), true).unwrap();
-    assert!(fixture.server.revision > before, "the Store revision moved");
-    fs::remove_file(fixture.root.join("control.sock")).unwrap();
-    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let client = harness.client();
-    // The GUI saves volume (here: fps) on its base: accepted. A default
-    // written out explicitly compares equal to the omitted one, and one
-    // omitted equals the one status writes out (`fps`, `audio`).
-    let mut gui = base.clone();
-    gui.fps = Some(45);
-    assert_eq!(base.fps, Some(WireAssignment::DEFAULT_FPS));
-    assert!(base.power.is_none());
-    let mut explicit = base.clone();
-    explicit.presentation_mode = Some(PresentationMode::Source);
-    explicit.fps = None;
-    explicit.power = Some(OutputPower {
-        occluded: Some(OutputPower::DEFAULT_OCCLUDED),
-        fullscreen: Some(OutputPower::DEFAULT_FULLSCREEN),
-    });
-    let Reply::Accepted { .. } = set_expecting(&client, &gui, Some(Some(&explicit))).unwrap()
-    else {
-        panic!("accepted");
-    };
-    assert_eq!(desired_of(&client, "A"), Some(gui));
-
-    // The GUI reads KEEP, then the CLI changes KEEP (no precondition: as before).
-    let gui_base = desired_of(&client, "KEEP").unwrap();
-    let mut cli = gui_base.clone();
-    cli.pointer = Some(false);
-    set_expecting(&client, &cli, None).unwrap();
-    let Reply::Status(status) = client.request(Request::Status {}).unwrap() else {
-        panic!("status");
-    };
-    // The GUI saves on its stale base: refused with the CLI's version.
-    let mut stale = gui_base.clone();
-    stale.fps = Some(50);
-    assert_eq!(
-        conflict(set_expecting(&client, &stale, Some(Some(&gui_base)))),
-        Some(cli.clone())
-    );
-    let Reply::Status(after) = client.request(Request::Status {}).unwrap() else {
-        panic!("status");
-    };
-    assert_eq!(after.revision, status.revision, "a conflict saves nothing");
-    assert_eq!(
-        desired_of(&client, "KEEP"),
-        Some(cli.clone()),
-        "desired unchanged"
-    );
-    // Compare a current, explicit pointer opt-out in the precondition.
-    let current = desired_of(&client, "C").unwrap();
-    assert_eq!(current.pointer, Some(false));
-    assert_eq!(current.dependencies.len(), 2);
-    let mut changed = current.clone();
-    changed.divisor = Some(2);
-    // Any explicit fps is invalid alongside a refresh divisor, even the
-    // default one: such an expectation never equals what the manager stored.
-    let mut invalid = current.clone();
-    invalid.fps = Some(WireAssignment::DEFAULT_FPS);
-    assert_eq!(
-        conflict(set_expecting(&client, &changed, Some(Some(&invalid)))),
-        Some(current.clone())
-    );
-    // The same dependencies in another order are the same assignment.
-    let mut reordered = current.clone();
-    reordered.dependencies.reverse();
-    assert_ne!(reordered.dependencies, current.dependencies);
-    let Reply::Accepted { .. } = set_expecting(&client, &changed, Some(Some(&reordered))).unwrap()
-    else {
-        panic!("accepted");
-    };
-
-    // `null`: the client saw no assignment for NEW.
-    let Reply::Accepted { .. } = set_expecting(&client, &wire(&added), Some(None)).unwrap() else {
-        panic!("accepted");
-    };
-    assert_eq!(
-        conflict(set_expecting(&client, &wire(&added), Some(None))),
-        Some(wire(&added)),
-        "NEW has an assignment now"
-    );
-    // An assignment expected where there is none.
-    let mut absent = wire(&added);
-    absent.output = "NONE".into();
-    assert_eq!(
-        conflict(set_expecting(&client, &absent, Some(Some(&absent)))),
-        None
-    );
-    client.request(Request::Stop { outputs: None }).unwrap();
-    fixture.server = harness.finish();
-    // Let the stopped fake workers be reaped before the fixture cleans up.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline
-        && (!fixture.server.candidates.is_empty() || !fixture.server.active.is_empty())
-    {
-        let _ = fixture.server.poll();
-        thread::sleep(Duration::from_millis(20));
+    for request in [changes::set(&["A"], json!({"fps": 45})), mouse] {
+        let reply = harness.client().request(request).unwrap();
+        assert!(matches!(reply, Reply::Changed { .. }), "{reply:?}");
     }
+    let mut both = wire(&shown);
+    both.fps = Some(45);
+    both.pointer = Some(false);
+    let (_, status) = harness.hub.latest();
+    assert_eq!(status.outputs[0].desired, Some(both));
+    restore(&mut fixture, harness);
 }
 
 #[test]
@@ -907,7 +741,11 @@ fn subscription_streams_snapshot_changes_and_lagged() {
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(last_seq, end, "the subscriber reaches the last publication");
+    // The service may have published by itself since.
+    assert!(
+        last_seq >= end,
+        "the subscriber reaches the last publication"
+    );
     assert!(
         snapshot_after_lagged,
         "lagged is followed by a fresh snapshot"
@@ -925,6 +763,7 @@ fn the_core_is_spoken_beside_the_protocol() {
     let assignment = fixture.assignment("A");
     let project = assignment.project.clone();
     fixture.install(vec![assignment]);
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
 
     let mut raw = Raw::connect(&harness.socket);
@@ -1106,31 +945,11 @@ fn list_outputs_and_inspect_are_typed_results() {
 }
 
 #[test]
-fn property_commands_on_a_group_target_are_invalid_requests() {
-    let mut fixture = Fixture::new();
-    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let mut raw = Raw::hello(&harness.socket);
-    raw.send(
-        &json!({"id":9,"request":{"type":"set-property","target":{"group":"desk"},
-        "values":{"speed":{"type":"number","value":2}},"mode":"commit"}}),
-    );
-    match raw.frame() {
-        Some(ServerFrame::Error { id: Some(9), error }) => {
-            // the protocol has no group targets (decision `protocol/v2-without-groups`).
-            assert_eq!(error.code, ErrorCode::InvalidRequest);
-        }
-        other => panic!("{other:?}"),
-    }
-    restore(&mut fixture, harness);
-}
-
-#[test]
-fn apply_carries_power_policies_and_the_manager_section() {
+fn a_change_carries_power_rules_of_an_output_and_of_the_service() {
     use crate::config::power::{Action, ManagerPower as StoredManagerPower};
     use wlr_control::client::Exchange;
     use wlr_control::protocol::{
-        DesiredConfig, IdlePolicy, ManagerPower, ManagerSettings, OutputPower, PowerMode,
-        PowerPolicy,
+        IdlePolicy, ManagerPower, ManagerSettings, OutputPower, PowerMode, PowerPolicy,
     };
     let idle = ManagerSettings {
         power: Some(ManagerPower {
@@ -1152,42 +971,36 @@ fn apply_carries_power_policies_and_the_manager_section() {
         idle_after_s: 900,
         ..StoredManagerPower::default()
     };
-    // One apply per fresh manager: `before` is its machine setting, `manager`
-    // the section sent; returns the accepted status.
+    // One change per fresh manager: `before` is its machine setting, `manager`
+    // the settings sent; returns the accepted status.
     let run = |before: StoredManagerPower, manager: Option<ManagerSettings>, accept: bool| {
         let mut fixture = Fixture::new();
         let assignment = fixture.assignment("A");
         fixture.install(vec![assignment.clone()]);
         fixture.server.engine = fake_engine(&fixture.root);
         fixture.server.desktop.set_manager(before).unwrap();
+        changes::follow(&mut fixture.server, &[]);
         let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
         let client = harness.client();
-        let mut powered = wire(&assignment);
-        powered.power = Some(OutputPower {
-            occluded: Some(PowerPolicy {
-                mode: PowerMode::Off,
-                fps: None,
-            }),
-            fullscreen: None,
-        });
-        let request = Request::Apply {
-            config: DesiredConfig {
-                assignments: vec![powered.clone()],
-                wallpapers: Default::default(),
-                manager,
-            },
-            outputs: None,
+        let mut powered = assignment;
+        powered.power.occluded = crate::config::power::Action::Off;
+        let request = match manager {
+            Some(manager) => changes::choose_with(&[powered.clone()], &manager),
+            None => changes::choose([&powered]),
         };
         let Exchange::Offered(offer) = client.begin(request).unwrap() else {
-            panic!("apply is offered");
+            panic!("a change is offered");
         };
         let status = if accept {
-            let Reply::Accepted { status, .. } = offer.accept().unwrap() else {
+            let Reply::Changed { status, .. } = offer.accept().unwrap() else {
                 panic!("accepted");
             };
             assert_eq!(
                 status.outputs[0].desired.as_ref().unwrap().power,
-                powered.power
+                Some(OutputPower {
+                    occluded: Some(PowerPolicy::OFF),
+                    fullscreen: None,
+                })
             );
             status
         } else {
@@ -1218,10 +1031,10 @@ fn apply_carries_power_policies_and_the_manager_section() {
     let (status, stored) = run(StoredManagerPower::default(), Some(idle.clone()), false);
     assert_eq!(Some(status.settings.clone()), defaults);
     assert_eq!(stored, StoredManagerPower::default());
-    // Without the section the machine settings stay as they are.
+    // Without them the machine settings stay as they are.
     let (_, stored) = run(stored_idle, None, true);
     assert_eq!(stored, stored_idle);
-    // An explicit empty section resets them to the defaults.
+    // Each one named without a value goes back to its default.
     let (status, stored) = run(stored_idle, Some(ManagerSettings::default()), true);
     assert_eq!(Some(status.settings.clone()), defaults);
     assert_eq!(stored, StoredManagerPower::default());
@@ -1240,7 +1053,7 @@ mod install_flow;
 mod playback_rate;
 
 #[test]
-fn set_settings_commits_on_accept_without_assignments_or_a_transaction() {
+fn settings_of_the_service_commit_on_accept_without_assignments_or_a_transaction() {
     use crate::config::power::{Action, ManagerPower as StoredManagerPower};
     use wlr_control::protocol::{IdlePolicy, ManagerPower, ManagerSettings, PowerMode};
     let idle = ManagerSettings {
@@ -1263,26 +1076,17 @@ fn set_settings_commits_on_accept_without_assignments_or_a_transaction() {
         idle_after_s: 900,
         ..StoredManagerPower::default()
     };
-    // Empty desired state: apply could not carry the section at all.
+    // Nothing is shown.
     let mut fixture = Fixture::new();
+    changes::follow(&mut fixture.server, &["NEW"]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let Exchange::Offered(offer) = client
-        .begin(Request::SetSettings {
-            manager: idle.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("set-settings is offered");
+    let Exchange::Offered(offer) = client.begin(changes::service(&idle)).unwrap() else {
+        panic!("a change is offered");
     };
     offer.decline();
-    let Reply::Status(status) = client
-        .request(Request::SetSettings {
-            manager: idle.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("status reply");
+    let Reply::Changed { status, .. } = client.request(changes::service(&idle)).unwrap() else {
+        panic!("accepted");
     };
     assert_eq!(Some(status.settings.clone()), Some(idle));
     restore(&mut fixture, harness);
@@ -1295,34 +1099,29 @@ fn set_settings_commits_on_accept_without_assignments_or_a_transaction() {
     let mut fixture = Fixture::new();
     fixture.server.engine = fake_engine(&fixture.root);
     let added = fixture.assignment("NEW");
+    changes::follow(&mut fixture.server, &["NEW"]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let Reply::Accepted { .. } = client
-        .request(Request::set_assignment(wire(&added)).unwrap())
-        .unwrap()
-    else {
+    let Reply::Changed { .. } = client.request(changes::choose([&added])).unwrap() else {
         panic!("accepted");
     };
     let launched = harness.wait_for_output_launch("NEW");
     let generation = launched.outputs[0].generation;
     assert!(generation.is_some());
-    let Reply::Status(status) = client
-        .request(Request::SetSettings {
-            manager: ManagerSettings::default(),
-        })
+    let Reply::Changed { status, .. } = client
+        .request(changes::service(&ManagerSettings::default()))
         .unwrap()
     else {
-        panic!("status reply");
+        panic!("accepted");
     };
     assert_eq!(status.outputs[0].generation, generation, "worker kept");
     assert_ne!(status.outputs[0].stage, WireStage::Stopped);
     // Invalid settings are refused before the offer.
     let mut raw = Raw::hello(&harness.socket);
-    raw.send(&json!({"id":5,"request":{"type":"set-settings",
-        "manager":{"power":{"idle":{"mode":"pause","after_s":0}}}}}));
+    raw.send(&json!({"id":5,"request":{"type":"change","power":{"idle_after":"0s"}}}));
     match raw.frame() {
         Some(ServerFrame::Error { id: Some(5), error }) => {
-            assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
+            assert_eq!(error.code, ErrorCode::ChangeRefused, "{}", error.message);
         }
         other => panic!("{other:?}"),
     }
@@ -1349,11 +1148,11 @@ fn automute_survives_status_edits_and_store_reopen() {
         .unwrap();
     let set_settings = |server: &mut Server, manager| {
         let ServerFrame::Result {
-            reply: Reply::Status(status),
+            reply: Reply::Changed { status, .. },
             ..
-        } = run_accepted(server, Request::SetSettings { manager }).unwrap()
+        } = run_accepted(server, changes::service(&manager)).unwrap()
         else {
-            panic!("set-settings returns status");
+            panic!("a change returns the status");
         };
         status.settings
     };
@@ -1389,9 +1188,18 @@ fn automute_survives_status_edits_and_store_reopen() {
 
     let directory = fixture.server.directory.clone();
     let spare = fixture.root.join("spare");
-    fixture.server = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
-    fixture.server =
-        Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    fixture.server = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
+    fixture.server = Server::restore(
+        Store::reopen(&directory).unwrap(),
+        &directory,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
     assert!(!fixture.server.desktop.manager().automute);
     assert_eq!(
@@ -1443,16 +1251,15 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
     assert!(fixture.server.quiesce.is_none());
     assert_eq!(fixture.server.store.read().unwrap(), before);
 
-    // An output failure and a manager-wide diagnostic are eligible. The
-    // unconfirmed processes of an earlier manager are recovery-required
+    // An output failure and a manager-wide diagnostic are eligible. A
+    // generation released without proof of its end is recovery-required
     // before the offer.
     let mut fixture = Fixture::new();
     let a = fixture.assignment("A");
     fixture.install(vec![a]);
     fixture
         .server
-        .state
-        .cleanup_refused(
+        .test_stop(
             "A",
             wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
             "earlier output failure",
@@ -1463,8 +1270,8 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
         "saving the desktop policy failed",
     ));
     assert!(fixture.server.quiesce_ready(false).unwrap().is_some());
-    fixture.server.unclean_owner = true;
-    fixture.server.persist(None, true).unwrap();
+    fixture.server.recovery.mark_shutdown_unclean();
+    fixture.server.persist(None, false).unwrap();
     let before = fixture.server.store.read().unwrap();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     match harness.client().begin(Request::Quiesce {}).unwrap_err() {
@@ -1479,92 +1286,27 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
     assert_eq!(fixture.server.store.read().unwrap(), before);
 }
 
-/// `fit` and `position`: every refusal is `invalid-request` before the offer,
-/// and nothing is saved. Web takes only the default placement, also when a
-/// set-assignment only changes the project and keeps the placement.
+/// `fit` and `position`: a value the file does not take is refused before the
+/// offer and named, never clamped or read as the default, and nothing is saved.
 #[test]
-fn placement_refusals_are_invalid_request_before_the_offer() {
-    use wlr_control::protocol::{Fit, Position};
+fn a_wrong_placement_is_refused_before_the_offer() {
+    use wlr_control::protocol::Fit;
     let mut fixture = Fixture::new();
     let mut scene = fixture.assignment("A");
     scene.fit = Fit::Contain;
     fixture.install(vec![scene.clone()]);
-    let web = fixture.root.join("web-project");
-    fs::create_dir(&web).unwrap();
-    fs::write(
-        web.join("project.json"),
-        br#"{"type":"web","file":"index.html","title":"Page"}"#,
-    )
-    .unwrap();
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let client = harness.client();
-    let refused = |assignment: WireAssignment, case: &str| match client
-        .request(Request::set_assignment(assignment).unwrap())
-    {
-        Err(ClientError::Refused(error)) => {
-            assert_eq!(
-                error.code,
-                ErrorCode::InvalidRequest,
-                "{case}: {}",
-                error.message
-            );
-            error.message
+    for (key, value) in [("position", json!([1.5, 0.5])), ("fit", json!("fill"))] {
+        let request = changes::set(&["A"], json!({key: value}));
+        match harness.client().request(request) {
+            Err(ClientError::Refused(error)) => {
+                assert_eq!(error.code, ErrorCode::ChangeRefused, "{}", error.message);
+                assert_eq!(error.refused[0].key, format!("monitor.A.{key}"));
+            }
+            other => panic!("{key}: {other:?}"),
         }
-        other => panic!("{case}: {other:?}"),
-    };
-    // Position with contain or stretch: the validator, not silently ignored.
-    for fit in [Fit::Contain, Fit::Stretch] {
-        let mut wire = wire(&scene);
-        wire.fit = fit.clone();
-        wire.position = Position::new(0.0, 0.0).unwrap();
-        let message = refused(wire, fit.name());
-        assert!(message.contains("only with fit"), "{message}");
     }
-    // Outside 0..1: the frame itself is refused, never clamped.
-    let mut raw = Raw::hello(&harness.socket);
-    let mut outside = serde_json::to_value(wire(&scene)).unwrap();
-    outside["position"] = json!([1.5, 0.5]);
-    outside["fit"] = json!("cover");
-    raw.send(&json!({"id":7,"request":{"type":"set-assignment","assignments":{"A":outside}}}));
-    match raw.frame() {
-        Some(ServerFrame::Error { id: Some(7), error }) => {
-            assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
-        }
-        other => panic!("{other:?}"),
-    }
-    // A mode no inspect lists: refused, not read as the default. A refused
-    // frame closes the connection, so a fresh one.
-    let mut raw = Raw::hello(&harness.socket);
-    let mut unknown = serde_json::to_value(wire(&scene)).unwrap();
-    unknown["fit"] = json!("fill");
-    raw.send(&json!({"id":8,"request":{"type":"set-assignment","assignments":{"A":unknown}}}));
-    match raw.frame() {
-        Some(ServerFrame::Error { id: Some(8), error }) => {
-            assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
-            assert!(
-                error.message.contains("unknown variant"),
-                "{}",
-                error.message
-            );
-        }
-        other => panic!("{other:?}"),
-    }
-    // Web with a placement other than the default, and a switch of the
-    // project to Web that keeps the saved `contain`.
-    for (fit, position) in [
-        (Fit::Stretch, Position::CENTER),
-        (Fit::Cover, Position::new(0.0, 1.0).unwrap()),
-    ] {
-        let mut wire = WireAssignment::new("B", &web);
-        wire.fit = fit;
-        wire.position = position;
-        let message = refused(wire, "web");
-        assert!(message.contains("web-unsupported"), "{message}");
-    }
-    let mut switched = wire(&scene);
-    switched.project = web.clone();
-    let message = refused(switched, "switch to web");
-    assert!(message.contains("web-unsupported"), "{message}");
     let server = harness.finish();
     let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(
@@ -1575,55 +1317,50 @@ fn placement_refusals_are_invalid_request_before_the_offer() {
     fixture.server = server;
 }
 
-/// The control request saves the desktop policy mode.
+/// A page fills its monitor whatever the monitor says about pictures: that
+/// stays for the next picture and does not keep the page away.
 #[test]
-fn desktop_policy_request_saves_the_mode() {
+fn a_page_is_shown_on_a_monitor_with_a_placement_for_pictures() {
+    use wlr_control::protocol::Fit;
     let mut fixture = Fixture::new();
+    let mut scene = fixture.assignment("A");
+    scene.fit = Fit::Contain;
+    let page = super::Assignment {
+        output: "A".into(),
+        ..fixture.web_assignment("page")
+    };
+    fixture.install(vec![scene]);
+    fixture.server.engine = fake_engine(&fixture.root);
+    let server = &mut fixture.server;
+    let request = changes::set(&["A"], json!({"wallpaper": page.project}));
+    super::tests::run_accepted(server, request).expect("accepted");
+    assert_eq!(server.desired["A"].project, page.project);
+    assert_eq!(server.desired["A"].fit, Fit::Cover);
+    assert!(changes::text(server).contains("fit = \"contain\""));
+}
+
+/// Whether the power rules act at all is a setting like any other.
+#[test]
+fn a_change_switches_the_power_rules_off_and_on() {
+    use wlr_control::protocol::DesktopMode;
+    let mut fixture = Fixture::new();
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let reply = harness
-        .client()
-        .request(Request::DesktopPolicy {
-            mode: wlr_control::protocol::DesktopMode::Auto,
-        })
-        .unwrap();
-    match reply {
-        Reply::Status(status) => assert_eq!(
-            status.desktop_policy.mode,
-            wlr_control::protocol::DesktopMode::Auto
-        ),
-        other => panic!("{other:?}"),
+    for (automatic, mode) in [(false, DesktopMode::Off), (true, DesktopMode::Auto)] {
+        let change = json!({"power": {"automatic": automatic}});
+        let change = Request::Change(serde_json::from_value(change).unwrap());
+        harness.client().request(change).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.hub.latest().1.desktop_policy.mode != mode {
+            assert!(Instant::now() < deadline, "{mode:?} is not in the status");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
     restore(&mut fixture, harness);
     assert_eq!(
         fixture.server.desktop.mode,
         super::desktop_policy::Mode::Auto
     );
-}
-
-/// `apply` takes only the current desired version; every older one
-/// is `invalid-request` before anything is queued.
-#[test]
-fn apply_with_an_older_desired_version_is_invalid_request() {
-    let mut fixture = Fixture::new();
-    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    for version in 1..wlr_control::protocol::DESIRED_VERSION {
-        let mut raw = Raw::hello(&harness.socket);
-        raw.send(
-            &json!({"id":3,"request":{"type":"apply","config":{"version":version,
-            "assignments":[{"output":"DP-1","project":"/w/aurora"}]}}}),
-        );
-        match raw.frame() {
-            Some(ServerFrame::Error { error, .. }) => {
-                assert_eq!(
-                    error.code,
-                    ErrorCode::InvalidRequest,
-                    "{version}: {error:?}"
-                );
-            }
-            other => panic!("version {version}: {other:?}"),
-        }
-    }
-    restore(&mut fixture, harness);
 }
 
 /// A set of one output.
@@ -1642,12 +1379,10 @@ fn forget_output_forgets_only_disconnected_monitors() {
     fixture.install(vec![kept.clone()]);
     fixture.server.engine = fake_engine(&fixture.root);
     let gone = fixture.assignment("GONE");
+    changes::follow(&mut fixture.server, &["GONE"]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let Reply::Accepted { revision, .. } = client
-        .request(Request::set_assignment(wire(&gone)).unwrap())
-        .unwrap()
-    else {
+    let Reply::Changed { revision, .. } = client.request(changes::choose([&gone])).unwrap() else {
         panic!("accepted");
     };
     let status = harness.wait_for_output_launch("GONE");
@@ -1733,9 +1468,26 @@ fn forget_output_forgets_only_disconnected_monitors() {
         }
         thread::sleep(Duration::from_millis(20));
     };
+    // Nothing will prove that end. Forgetting it once more answers for it.
+    client
+        .request(forget(&["GONE"]))
+        .expect("a process that did not end cleanly is no reason to refuse");
+    let gone = loop {
+        let Reply::Status(status) = client.request(Request::Status {}).unwrap() else {
+            panic!("status");
+        };
+        if status.outputs.iter().all(|output| output.name != "GONE") {
+            break true;
+        }
+        if Instant::now() > deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     let errors = Arc::clone(&harness.poll_errors);
     let server = harness.finish();
     assert_eq!(*errors.lock().unwrap(), Vec::<String>::new(), "poll failed");
+    assert!(gone, "it is not told of any more");
     let reappeared = reappeared.expect("the unacknowledged cleanup is reported");
     assert_eq!(reappeared.stage, WireStage::RecoveryRequired);
     assert_eq!(reappeared.desired, None, "the assignment stays forgotten");
@@ -1756,8 +1508,9 @@ fn forget_output_replies_with_the_offered_revision_before_state_cleanup() {
     let server = &mut fixture.server;
     server.seen_outputs.observe(&[], true);
     // An enabled assignment is still owed its first frame, with no process
-    // holding the disconnected output.
+    // holding the disconnected output: its pause outlasts the test.
     server.enabled.insert(output.into());
+    server.test_failed(output, Instant::now() + Duration::from_secs(3600));
     let owed_revision = server.revision;
     server.owe_transactions(&[output.to_owned()].into());
     // Advance the revision and save the runtime marker before polling starts.

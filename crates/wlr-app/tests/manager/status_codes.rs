@@ -155,17 +155,6 @@ fn clean_memory_exhaustion_during_first_confirmation_stops_without_recovery() {
     assert_memory_exhaustion_failed_once(server, OUTPUT, accepted);
 }
 
-fn web_assignment(fixture: &Fixture, name: &str) -> Assignment {
-    let assignment = fixture.assignment(name);
-    fs::write(
-        assignment.project.join("project.json"),
-        br#"{"type":"web","file":"index.html"}"#,
-    )
-    .unwrap();
-    fs::write(assignment.project.join("index.html"), b"<!doctype html>").unwrap();
-    assignment
-}
-
 fn submit_candidate_frame(server: &mut Server, name: &str, peer: &mut UnixStream) {
     let request = server.candidates[name].ticket.request;
     for event in [
@@ -195,7 +184,7 @@ fn confirm_candidate_frame(server: &mut Server, name: &str, peer: &mut UnixStrea
 }
 
 fn start_confirming_web_candidate(fixture: &mut Fixture, name: &str) -> (u64, UnixStream) {
-    let assignment = web_assignment(fixture, name);
+    let assignment = fixture.web_assignment(name);
     let (worker, mut peer) = fixture.failing_worker(name);
     group_runtime::transitions::seam::hand_in_output_candidate(worker);
     let server = &mut fixture.server;
@@ -226,10 +215,10 @@ fn clean_memory_exhaustion_of_retiring_web_worker_preserves_handoff_in_either_po
     const OUTPUT: &str = "A";
     for recovery_first in [false, true] {
         let mut fixture = Fixture::new();
-        let old = web_assignment(&fixture, OUTPUT);
+        let old = fixture.web_assignment(OUTPUT);
         let replacement = Assignment {
             output: OUTPUT.into(),
-            ..web_assignment(&fixture, "NEXT")
+            ..fixture.web_assignment("NEXT")
         };
         fixture.install(vec![old]);
         let (mut worker, mut old_peer) = fixture.hung_worker(OUTPUT);
@@ -249,13 +238,10 @@ fn clean_memory_exhaustion_of_retiring_web_worker_preserves_handoff_in_either_po
             .test_hold_unfenced_generation(OUTPUT, old_ticket);
         server.active.insert(OUTPUT.into(), worker);
 
-        let reply = run_accepted(
-            server,
-            apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
-        )
-        .unwrap();
+        let reply =
+            run_accepted(server, changes::choose(std::slice::from_ref(&replacement))).unwrap();
         let ServerFrame::Result {
-            reply: Reply::Accepted { revision, .. },
+            reply: Reply::Changed { revision, .. },
             ..
         } = reply
         else {
@@ -319,16 +305,14 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
 
     let reply = run_accepted(
         server,
-        Request::SetSettings {
-            manager: ManagerSettings {
-                pointer: Some(false),
-                ..ManagerSettings::default()
-            },
-        },
+        changes::service(&ManagerSettings {
+            pointer: Some(false),
+            ..ManagerSettings::default()
+        }),
     )
     .unwrap();
     let ServerFrame::Result {
-        reply: Reply::Status(status),
+        reply: Reply::Changed { status, .. },
         ..
     } = reply
     else {
@@ -339,7 +323,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
     assert_eq!(server.rejections.owed(OUTPUT), Some(changed));
     assert!(
         server
-            .launches
+            .launches()
             .contains(&group_runtime::Launch::Output(OUTPUT.into()))
     );
     assert_eq!(server.candidates[OUTPUT].ticket, old_ticket);
@@ -379,7 +363,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
 fn clean_memory_exhaustion_at_reconnect_deadline_settles_start() {
     const OUTPUT: &str = "A";
     let mut fixture = Fixture::new();
-    let assignment = web_assignment(&fixture, OUTPUT);
+    let assignment = fixture.web_assignment(OUTPUT);
     fixture.install(vec![assignment]);
     let (worker, mut peer) = fixture.hung_worker(OUTPUT);
     let ticket = worker.ticket;
@@ -762,13 +746,28 @@ fn status_code_unconfirmed_previous_manager_is_named_on_each_output() {
     let assignment = fixture.assignment("A");
     fixture.install(vec![assignment]);
     fixture.server.enabled.insert("A".into());
-    // The previous manager owned processes and never released them.
+    // A process of the previous manager still runs.
     fixture.server.persist(None, true).unwrap();
     let state = fixture.root.join("state");
     let spare = fixture.root.join("spare");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
-    let mut restarted = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut restarted = Server::restore(
+        Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
+    restarted.enter_service(
+        service_recovery::synthetic_bootstrap(&restarted.store, &state, 100),
+        owned_scope::Recovery::default(),
+        previous::Previous::for_test(&state, std::process::id()),
+    );
     restarted.memory_roots = memory_roots(&fixture.root);
     let status = wire_status(&restarted);
     assert!(status.previous_owner_unconfirmed);
@@ -795,7 +794,12 @@ fn status_code_survives_a_manager_restart_and_a_saved_text_is_refused() {
     fixture.server.persist(None, false).unwrap();
     let state = fixture.root.join("state");
     let spare = fixture.root.join("spare");
-    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    let placeholder = Server::restore(
+        Store::open(&spare).unwrap(),
+        &spare,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     let old = std::mem::replace(&mut fixture.server, placeholder);
     // The Store keeps the problem as an object.
     let doc: Value = serde_json::from_slice(&old.store.read().unwrap().unwrap()).unwrap();
@@ -804,7 +808,12 @@ fn status_code_survives_a_manager_restart_and_a_saved_text_is_refused() {
         json!({"code":"launch-failed","message":"spawn refused"})
     );
     drop(old);
-    let mut restarted = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut restarted = Server::restore(
+        Store::reopen(&state).unwrap(),
+        &state,
+        crate::desktop_id::DesktopId::for_test(1),
+    )
+    .unwrap();
     restarted.memory_roots = memory_roots(&fixture.root);
     assert_eq!(
         output(&wire_status(&restarted), "A").last_failure,

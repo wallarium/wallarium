@@ -9,7 +9,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-use wlr_control::protocol::DESIRED_VERSION;
+use wlr_control::protocol::RestartState;
 use wlr_process::exit_watch::ExitWatch;
 
 #[path = "support/memory_dir.rs"]
@@ -81,7 +81,7 @@ struct Fixture {
     child: Option<Child>,
     /// Name of the Store directory. A new directory models losing runtime state.
     boot: &'static str,
-    /// Extra `serve` arguments (`--intent-dir`).
+    /// Extra `serve` arguments (`--settings`, `--intent-dir`).
     serve_args: Vec<std::ffi::OsString>,
     /// The environment of `serve` on top of the isolated one.
     serve_env: Vec<(&'static str, PathBuf)>,
@@ -94,11 +94,12 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let settings = root.join("config.toml");
         Self {
             root,
             child: None,
             boot: "state",
-            serve_args: Vec::new(),
+            serve_args: vec!["--settings".into(), settings.into()],
             serve_env: Vec::new(),
         }
     }
@@ -161,10 +162,15 @@ impl Fixture {
             // Never the user's install.json: a private one with this
             // fixture's bundle (decision `packaging/worker-paths-install-property`).
             .env("XDG_DATA_HOME", self.data_home())
+            // Never the user's settings or wallpapers.
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("HOME", &self.root)
             .env(
                 "DBUS_SYSTEM_BUS_ADDRESS",
                 format!("unix:path={}", self.root.join("no-system-bus").display()),
             )
+            // The media players of the user are not asked either.
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("NIRI_SOCKET")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
@@ -232,6 +238,30 @@ impl Fixture {
         }
         command.output().unwrap()
     }
+    /// `manager change` with `request` in a file.
+    fn change(&self, request: &serde_json::Value) -> Output {
+        self.command("change", &[&write_json(self, "change.json", request)])
+    }
+    /// [`Self::change`] that is accepted: the reply.
+    #[track_caller]
+    fn changed(&self, request: &serde_json::Value) -> serde_json::Value {
+        let changed = self.change(request);
+        assert!(changed.status.success(), "{changed:?}");
+        let reply: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+        assert_eq!(reply["type"], "changed", "{reply}");
+        reply
+    }
+    /// The service has seen `CPU-1` and `CPU-2`; what it remembers of them is in
+    /// `intent/outputs.json`.
+    fn know_monitors(&mut self) {
+        let intent = self.root.join("intent");
+        fs::DirBuilder::new().mode(0o700).create(&intent).unwrap();
+        let seen = serde_json::json!({"version":2,"outputs":{"CPU-1":{},"CPU-2":{}}});
+        let seen = write_json(self, "intent/outputs.json", &seen);
+        fs::set_permissions(seen, fs::Permissions::from_mode(0o600)).unwrap();
+        self.serve_args
+            .extend(["--intent-dir".into(), intent.into()]);
+    }
     fn status(&self) -> serde_json::Value {
         let output = self.command("status", &[]);
         assert!(output.status.success(), "{:?}", output);
@@ -281,36 +311,27 @@ impl Drop for Fixture {
     }
 }
 
+/// An application wallpaper is never run: the monitor says why it shows none.
 #[test]
-fn private_controller_status_refuses_application_without_changing_state_or_starting_worker() {
+fn an_application_is_named_and_starts_no_worker() {
     let mut fixture = Fixture::new();
+    fixture.know_monitors();
     fixture.serve();
-    let initial = fixture.status();
-    assert_eq!(initial["revision"], 0);
-    assert_eq!(initial["outputs"], serde_json::json!([]));
-    let config = fixture.root.join("config.json");
     let project =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
-    fs::write(
-        &config,
-        serde_json::to_vec(
-            &serde_json::json!({"version":DESIRED_VERSION,"assignments":[{
-        "output":"eDP-1","project":project}]}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let failed = fixture.command("apply", &[&config]);
-    assert!(!failed.status.success());
+    let project = project.canonicalize().unwrap();
+    let failed = fixture.change(&serde_json::json!({"monitors":[
+        {"outputs":["CPU-1"],"set":{"wallpaper":project}}]}));
+    assert!(!failed.status.success(), "{failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(
-        String::from_utf8_lossy(&failed.stdout)
-            .contains("application wallpapers execute external programs")
+        stderr.contains("application wallpapers execute external programs"),
+        "{stderr}"
     );
-    assert_eq!(fixture.status(), initial);
-    assert!(
-        !fixture.state().join("manager.json").exists(),
-        "preflight refusal must not write state"
-    );
+    let status = fixture.status();
+    let output = named(&status, "CPU-1");
+    assert_eq!(output["absent"]["code"], "unsupported", "{status}");
+    assert!(output["desired"].is_null(), "{status}");
     assert!(fs::read_dir(fixture.state()).unwrap().all(|entry| {
         !entry
             .unwrap()
@@ -365,43 +386,131 @@ fn controller_shutdown_does_not_depend_on_the_socket_path_remaining_present() {
     fixture.stop_controller();
 }
 
-// The old refusal left out the reboot option and the absolute Store path.
-#[test]
-fn interrupted_owner_state_refuses_startup_without_service_authority_or_saved_pids() {
-    // An unclean Store (runtime_active) is recovered only under the supported
-    // systemd service authority (manager_service_epoch::bootstrap). A plain
-    // `manager serve` must refuse before any endpoint exists, keep the Store
-    // bytes and never adopt or signal the saved diagnostic PID.
-    let fixture = Fixture::new();
+/// A Store of a manager that was killed while its wallpapers ran.
+fn unclean_store(fixture: &Fixture) {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(fixture.state())
         .unwrap();
-    let config = serde_json::json!({"version":DESIRED_VERSION,"assignments":[{"output":"eDP-1","project":"/wallpaper-manager-fixture/project"}]});
+    let project =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
+    let config = serde_json::json!({"version":11,"assignments":[
+        {"output":"eDP-1","project":project}]});
     let state = serde_json::json!({"version":6,"revision":7,"confirmed":config,"desired":config,
-        "enabled":["eDP-1"],"runtime_active":true,"saved_pid_is_diagnostic_only":std::process::id()});
-    let path = fixture.state().join("manager.json");
-    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let before = fs::read(&path).unwrap();
-    let output = fixture.command("serve", &[]);
-    assert!(!output.status.success(), "{output:?}");
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "a refusal that can change is restartable"
+        "previous_confirmed":{"version":11,"assignments":[]},
+        "enabled":["eDP-1"],"runtime_active":true,"failures":{}});
+    write_private(
+        &fixture.state().join("manager.json"),
+        &serde_json::to_vec(&state).unwrap(),
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("unclean Store requires supported current-service authority"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("reboot"), "{stderr}");
-    assert!(path.is_absolute());
-    assert!(stderr.contains(path.to_string_lossy().as_ref()), "{stderr}");
-    assert_eq!(fs::read(&path).unwrap(), before);
-    assert!(!fixture.state().join("manager.sock").exists());
-    assert!(!fixture.state().join("service-epoch.json").exists());
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The processes of a killed manager are gone: the next one starts, with no
+/// word from the service manager and nothing asked of the user.
+#[test]
+fn a_start_after_a_killed_manager_needs_no_help() {
+    let mut fixture = Fixture::new();
+    unclean_store(&fixture);
+    fixture.serve();
+    let status = fixture.status();
+    assert_eq!(status["previous_owner_unconfirmed"], false);
+    assert_eq!(status["outputs"][0]["enabled"], true);
+    // Killed again and again, it starts again and again.
+    for _ in 0..2 {
+        let mut child = fixture.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fixture.serve();
+        assert_eq!(fixture.status()["previous_owner_unconfirmed"], false);
+    }
+    fixture.stop_controller();
+}
+
+/// A display process of the killed manager still holds the screen. The
+/// service runs, says what it waits for and answers a command with it. The
+/// process leaves by itself, or it hangs and is killed; the wait ends with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_beside_a_living_display_process_lasts_until_its_end() {
+    use std::os::unix::process::ExitStatusExt as _;
+    for hangs in [false, true] {
+        let mut fixture = Fixture::new();
+        unclean_store(&fixture);
+        let (input, lifeline) = std::io::pipe().unwrap();
+        let mut display = Command::new("sh")
+            .args(["-c", "read -r line", "manager", "worker", "--connect"])
+            .arg(fixture.state().join("w-0011.sock"))
+            .stdin(Stdio::from(input))
+            .spawn()
+            .unwrap();
+        // Older than the service by the clock of the kernel, 10 ms a tick.
+        std::thread::sleep(Duration::from_millis(50));
+        fixture.serve();
+        let status = fixture.status();
+        assert_eq!(status["previous_owner_unconfirmed"], true);
+        let recovery = &status["outputs"][0]["recovery"];
+        assert_eq!(recovery["code"], "previous-manager-unconfirmed");
+        let reason = recovery["message"].as_str().unwrap();
+        assert!(reason.contains(&display.id().to_string()), "{reason}");
+        let refused = fixture.command("start", &[]);
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(reason),
+            "{refused:?}"
+        );
+        let mut lifeline = Some(lifeline);
+        if !hangs {
+            lifeline = None;
+        }
+        let end = display.wait().unwrap();
+        drop(lifeline);
+        assert_eq!(end.signal(), hangs.then_some(9), "{end}");
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        while fixture.status()["previous_owner_unconfirmed"] != false {
+            assert!(Instant::now() < deadline, "the wait did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            fixture.status()["outputs"][0]["recovery"]["code"] != "previous-manager-unconfirmed"
+        );
+        fixture.stop_controller();
+    }
+}
+
+/// No file of the state directory keeps the service from starting, whatever
+/// is in it.
+#[test]
+fn a_damaged_state_file_is_set_aside_and_the_service_starts() {
+    for (name, version) in [
+        ("manager.json", r#"{"version":6}"#),
+        ("outputs.json", r#"{"version":2,"outputs":3}"#),
+        ("topology-refusals.json", r#"{"version":1,"refused":3}"#),
+    ] {
+        for bytes in ["", "{", "\0\0\0\0", version] {
+            let mut fixture = Fixture::new();
+            unclean_store(&fixture);
+            let path = fixture.state().join(name);
+            write_private(&path, bytes.as_bytes());
+            fixture.serve();
+            assert_eq!(
+                fixture.status()["previous_owner_unconfirmed"],
+                false,
+                "{name}: {bytes:?}"
+            );
+            fixture.stop_controller();
+        }
+        // Lost altogether.
+        let mut fixture = Fixture::new();
+        unclean_store(&fixture);
+        let _ = fs::remove_file(fixture.state().join(name));
+        fixture.serve();
+        fixture.stop_controller();
+    }
 }
 
 #[test]
@@ -535,16 +644,15 @@ fn test_manager_publishes_discovery_only_in_its_private_runtime() {
     fixture.stop_controller();
 }
 
-/// Saves two assignments, stops `CPU-1` through the control protocol and
+/// Assigns two outputs, stops `CPU-1` through the control protocol and
 /// restarts the controller orderly on the same state directory. Workers fail
 /// on the fixture content (no compositor in the environment); only intent is
 /// under test.
 ///
-/// The assignments come from seeded intent, so they survive the fixture
-/// workers' failures during restoration. The same-boot restart restores from
-/// the boot Store. Returns the desired file for explicit apply.
-fn stopped_output_across_orderly_restart(fixture: &mut Fixture) -> PathBuf {
-    let config = serve_with_intent(fixture);
+/// The assignments come from the settings file, so they survive the fixture
+/// workers' failures.
+fn stopped_output_across_orderly_restart(fixture: &mut Fixture) {
+    serve_with_settings(fixture);
     // Stop only after both failed workers are retired: a stop meeting a dying
     // worker reports its broken socket (`internal`) although intent is saved.
     retired(fixture);
@@ -564,7 +672,6 @@ fn stopped_output_across_orderly_restart(fixture: &mut Fixture) -> PathBuf {
     // The manager restores the saved intent itself (decision `manager/serve-starts-saved-intent`); its
     // workers fail on the fixture content like the first ones.
     retired(fixture);
-    config
 }
 
 #[test]
@@ -577,80 +684,56 @@ fn protocol_stop_survives_an_orderly_restart_in_the_store() {
 }
 
 /// The GUI's reproduction (decision `gui/stopped-state-not-persisted` of gui/service): a protocol stop
-/// survives a manager restart. Since decision `manager/serve-starts-saved-intent` the manager restores its
-/// saved intent itself; nothing replays desired.json (708).
+/// survives a manager restart. Since decision `manager/serve-starts-saved-intent` the manager restores
+/// what it showed itself.
 #[test]
-fn restart_keeps_a_protocol_stop_without_any_apply() {
+fn restart_keeps_a_protocol_stop_until_a_choice() {
     let mut fixture = Fixture::new();
-    let config = stopped_output_across_orderly_restart(&mut fixture);
+    stopped_output_across_orderly_restart(&mut fixture);
     assert_enabled(&fixture, "CPU-1", false);
     assert_enabled(&fixture, "CPU-2", true);
-    // A user Apply of the same file still enables everything.
-    let applied = fixture.command("apply", &[&config]);
-    assert!(applied.status.success(), "{applied:?}");
-    assert_enabled(&fixture, "CPU-1", true);
-    assert_enabled(&fixture, "CPU-2", true);
+    // A choice of the same wallpaper enables everything it names.
+    let reply = fixture.changed(&serde_json::json!({"monitors":[
+        {"outputs":["CPU-1","CPU-2"],"set":{"wallpaper":project(&fixture)}}]}));
+    for name in ["CPU-1", "CPU-2"] {
+        assert_eq!(named(&reply["status"], name)["enabled"], true, "{reply}");
+    }
+    retired(&fixture);
     fixture.stop_controller();
 }
 
-/// An Apply of an edited desired.json saves the edit and enables every
-/// output, the stopped one too. Checked on the apply answer, the status
-/// snapshot taken when the change was accepted: the fixture worker of the
-/// edited CPU-1 then fails before its first frame. The rollback is checked
-/// after the workers retire (decisions `manager/rollback-before-first-frame`
-/// and `shared/output-owners`).
+/// A choice on a stopped output with a new setting enables that output.
+/// Checked on the answer, the status snapshot taken when the change was
+/// accepted: the fixture worker of CPU-1 then fails before its first frame.
+/// The rollback is checked after the workers retire (decisions
+/// `manager/rollback-before-first-frame` and `shared/output-owners`).
 #[test]
-fn explicit_apply_of_an_edited_desired_json_enables_everything() {
+fn a_failed_choice_on_a_stopped_output_leaves_it_stopped_and_the_other_alone() {
     let mut fixture = Fixture::new();
-    let config = stopped_output_across_orderly_restart(&mut fixture);
-    let mut document: serde_json::Value =
-        serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    document["assignments"][0]["fps"] = serde_json::json!(24);
-    fs::write(&config, serde_json::to_vec(&document).unwrap()).unwrap();
-    let applied = fixture.command("apply", &[&config]);
-    assert!(applied.status.success(), "{applied:?}");
-    let answer: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
-    assert_eq!(answer["type"], "accepted", "{answer}");
+    stopped_output_across_orderly_restart(&mut fixture);
+    let answer = fixture.changed(&serde_json::json!({"monitors":[
+        {"outputs":["CPU-1"],"set":{"wallpaper":project(&fixture),"fps":24}}]}));
     let revision = answer["revision"].as_u64().expect("accepted revision");
-    let accepted = |name: &str| {
-        answer["status"]["outputs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|output| output["name"] == name)
-            .unwrap_or_else(|| panic!("{name} missing in {answer}"))
-            .clone()
-    };
-    // The answer precedes the launches (docs/behavior/control.md, admission):
-    // each output reports the launch it is owed, not a generation yet.
-    for name in ["CPU-1", "CPU-2"] {
-        let output = accepted(name);
-        assert_eq!(output["enabled"], true, "{name}: {answer}");
-        assert_eq!(
-            output["transition"], "reconfiguring",
-            "{name} owed a launch: {answer}"
-        );
-    }
-    assert_eq!(accepted("CPU-1")["desired"]["fps"], 24, "{answer}");
+    assert_eq!(answer["outputs"], serde_json::json!(["CPU-1"]), "{answer}");
+    // The answer precedes the launch (docs/behavior/control.md, admission):
+    // the output reports the launch it is owed, not a generation yet.
+    let accepted = named(&answer["status"], "CPU-1");
+    assert_eq!(accepted["enabled"], true, "{answer}");
     assert_eq!(
-        accepted("CPU-1").get("confirmed"),
+        accepted["transition"], "reconfiguring",
+        "owed a launch: {answer}"
+    );
+    assert_eq!(accepted["desired"]["fps"], 24, "{answer}");
+    assert_eq!(
+        accepted.get("confirmed"),
         Some(&serde_json::Value::Null),
         "{answer}"
     );
-    // The seeded CPU-1 assignment is saved while stopped. The rollback
-    // restores that assignment and its disabled state under a later revision.
+    // CPU-1 was stopped. The rollback restores its assignment and its
+    // disabled state under a later revision.
     retired(&fixture);
     let status = fixture.status();
-    let output = |name: &str| {
-        status["outputs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|output| output["name"] == name)
-            .unwrap_or_else(|| panic!("{name} missing in {status}"))
-            .clone()
-    };
-    let rolled_back = output("CPU-1");
+    let rolled_back = named(&status, "CPU-1");
     assert_eq!(rolled_back["enabled"], false, "{status}");
     assert_eq!(rolled_back["desired"]["fps"], 30, "{status}");
     let rejected = &rolled_back["last_rejected"];
@@ -660,10 +743,19 @@ fn explicit_apply_of_an_edited_desired_json_enables_everything() {
         rejected["revision"].as_u64().unwrap() > revision,
         "{status}"
     );
-    assert_eq!(output("CPU-2")["enabled"], true, "{status}");
-    assert_eq!(output("CPU-2")["desired"]["fps"], 30, "{status}");
-    assert!(output("CPU-2")["last_rejected"].is_null(), "{status}");
+    let other = named(&status, "CPU-2");
+    assert_eq!(other["enabled"], true, "{status}");
+    assert_eq!(other["desired"]["fps"], 30, "{status}");
+    assert!(other["last_rejected"].is_null(), "{status}");
     fixture.stop_controller();
+}
+
+/// The entry of the output `name` in a wire `status`.
+#[track_caller]
+fn named<'a>(status: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    let outputs = status["outputs"].as_array().unwrap();
+    let output = outputs.iter().find(|output| output["name"] == name);
+    output.unwrap_or_else(|| panic!("{name} missing in {status}"))
 }
 
 #[test]
@@ -678,45 +770,31 @@ fn restart_keeps_a_full_stop() {
     fixture.stop_controller();
 }
 
-/// Seeds saved intent and returns the matching desired file for explicit apply.
-fn serve_with_intent(fixture: &mut Fixture) -> PathBuf {
-    let project = fixture.root.join("project");
-    fs::create_dir(&project).unwrap();
-    fs::write(
-        project.join("project.json"),
-        br#"{"type":"scene","file":"scene.json"}"#,
-    )
-    .unwrap();
-    let intent = fixture.root.join("intent");
-    fs::DirBuilder::new().mode(0o700).create(&intent).unwrap();
-    let path = intent.join("intent.json");
-    let desired = serde_json::json!({"version":DESIRED_VERSION,"assignments":[
-        {"output":"CPU-1","project":project},{"output":"CPU-2","project":project}]});
-    let config = write_json(fixture, "desired.json", &desired);
-    let document = serde_json::json!({"schema":9,"enabled":["CPU-1","CPU-2"],"desired":desired});
-    fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    fixture.serve_args = vec!["--intent-dir".into(), intent.into()];
+/// Serves a settings file that shows the fixture's project on both outputs.
+fn serve_with_settings(fixture: &mut Fixture) {
+    fixture.know_monitors();
+    let wallpaper = serde_json::json!(project(fixture));
+    let text = format!(
+        "[monitor.CPU-1]\nwallpaper = {wallpaper}\n\n[monitor.CPU-2]\nwallpaper = {wallpaper}\n"
+    );
+    fs::write(fixture.root.join("config.toml"), text).unwrap();
     fixture.serve();
-    config
 }
 
 #[test]
 fn stop_survives_a_restart_and_a_reboot_and_start_survives_a_reboot() {
     let mut fixture = Fixture::new();
-    serve_with_intent(&mut fixture);
+    serve_with_settings(&mut fixture);
     retired(&fixture);
     protocol_stop(&fixture, "CPU-1");
-    // Same boot, manager restarted: it restores the stop by itself. (A crash
-    // leaves a dirty Store whose recovery needs an attested user service;
-    // that decision is `recovered_restore_starts_an_independent_enabled_subset`.)
+    // Same boot, manager restarted: it restores the stop by itself.
     fixture.stop_controller();
     fixture.serve();
     assert_enabled(&fixture, "CPU-1", false);
     assert_enabled(&fixture, "CPU-2", true);
     retired(&fixture);
     fixture.stop_controller();
-    // A new boot: empty boot Store, the saved intent keeps the stop.
+    // A new boot: empty boot Store, the stop is remembered beside the seen outputs.
     fixture.boot = "state-boot-2";
     fixture.serve();
     assert_enabled(&fixture, "CPU-1", false);
@@ -736,6 +814,7 @@ fn stop_survives_a_restart_and_a_reboot_and_start_survives_a_reboot() {
     fixture.serve();
     assert_enabled(&fixture, "CPU-1", true);
     assert_enabled(&fixture, "CPU-2", true);
+    retired(&fixture);
     fixture.stop_controller();
 }
 
@@ -749,7 +828,11 @@ fn protocol_stop(fixture: &Fixture, output: &str) {
         .arg(fixture.state())
         .output()
         .unwrap();
-    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(
+        stopped.status.success(),
+        "{stopped:?}: {:#?}",
+        controller_state(fixture)
+    );
 }
 
 /// The published snapshot includes all commands that have replied.
@@ -810,11 +893,13 @@ fn retired(fixture: &Fixture) {
             .outputs
             .iter()
             .all(|output| output.transition.is_none())
-            && recovery["episodes"].as_array().is_some_and(|episodes| {
-                episodes.iter().all(|episode| {
-                    episode["phase"]
-                        .as_str()
-                        .is_some_and(|phase| !matches!(phase, "retiring" | "backoff"))
+            && !state.outputs.iter().any(|output| {
+                let restart = output.process.as_ref().and_then(|p| p.restart.as_ref());
+                restart.is_some_and(|restart| {
+                    matches!(
+                        restart.state,
+                        RestartState::Retiring | RestartState::Waiting
+                    )
                 })
             });
         if no_owners && no_pending_launches {
@@ -985,9 +1070,9 @@ fn cli_quiesce_reports_an_incompatible_protocol_without_retry() {
 /// A real manager exits after the versioned CLI saves a clean Store and
 /// issues a quiescence certificate for the next revision.
 #[test]
-fn quiesce_preserves_saved_intent() {
+fn quiesce_preserves_what_is_wanted_and_what_is_stopped() {
     let mut fixture = Fixture::new();
-    serve_with_intent(&mut fixture);
+    serve_with_settings(&mut fixture);
     retired(&fixture);
     protocol_stop(&fixture, "CPU-1");
     protocol_stop(&fixture, "CPU-2");
@@ -996,6 +1081,9 @@ fn quiesce_preserves_saved_intent() {
     let before = controller_state(&fixture).revision;
     let path = fixture.state().join("manager.json");
     let previous: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let saved =
+        || ["config.toml", "intent/outputs.json"].map(|name| fs::read(fixture.root.join(name)));
+    let kept = saved().map(Result::unwrap);
     let output = fixture.command("quiesce", &[]);
     assert!(output.status.success(), "{output:?}");
     let certificate: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1017,15 +1105,19 @@ fn quiesce_preserves_saved_intent() {
     assert_eq!(certificate["revision"], before + 1, "{certificate}");
     assert_eq!(store["revision"], before + 1, "{store}");
     assert_eq!(store["runtime_active"], false, "{store}");
-    assert_eq!(store["enabled"], serde_json::json!([]), "{store}");
-    assert_eq!(
-        store["desired"]["assignments"].as_array().unwrap().len(),
-        2,
-        "{store}"
-    );
-    for key in ["enabled", "desired", "confirmed"] {
-        assert_eq!(store[key], previous[key], "quiesce preserves {key}");
+    assert_eq!(store["confirmed"], previous["confirmed"], "{store}");
+    assert_eq!(saved().map(Result::unwrap), kept);
+
+    // The next start wants the same and starts nothing.
+    fixture.serve();
+    let status = fixture.status();
+    for name in ["CPU-1", "CPU-2"] {
+        let output = named(&status, name);
+        assert_eq!(output["enabled"], false, "{status}");
+        let wanted = &output["desired"]["project"];
+        assert_eq!(*wanted, serde_json::json!(project(&fixture)), "{status}");
     }
+    fixture.stop_controller();
 }
 
 /// `manager ACTION --state-dir DIR ARGS…` against the fixture's manager.
@@ -1060,108 +1152,74 @@ fn write_json(fixture: &Fixture, name: &str, value: &serde_json::Value) -> PathB
     path
 }
 
-/// Decision `protocol/v2-without-groups`: `set-assignment --config` takes
-/// the map output → assignment and changes exactly those outputs in one
-/// revision; a stale `expected_assignment` refuses the whole command as
-/// `conflict` and changes nothing.
+/// Decision `protocol/v2-without-groups`: one `change` gives several outputs
+/// their own values in one revision; a value that does not fit on one of them
+/// refuses the whole command and changes nothing.
 #[test]
-fn cli_set_assignment_takes_a_map_and_a_precondition() {
+fn cli_change_takes_several_monitors_or_none() {
     let mut fixture = Fixture::new();
+    fixture.know_monitors();
     fixture.serve();
     let project = project(&fixture);
-    let config = write_json(
-        &fixture,
-        "set.json",
-        &serde_json::json!({"assignments":{
-            "CPU-1":{"output":"CPU-1","project":project,"fps":24},
-            "CPU-2":{"output":"CPU-2","project":project,"fps_mode":"refresh-divisor","divisor":2}}}),
-    );
-    let set = cli(
-        &fixture,
-        "set-assignment",
-        &["--config".as_ref(), config.as_ref()],
-    );
-    assert!(set.status.success(), "{set:?}");
-    // The accepted answer: one revision with both outputs as sent.
-    let answer: serde_json::Value = serde_json::from_slice(&set.stdout).unwrap();
-    assert_eq!(answer["type"], "accepted", "{answer}");
-    let desired = |name: &str| {
-        answer["status"]["outputs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|output| output["name"] == name)
-            .unwrap_or_else(|| panic!("{name} missing in {answer}"))["desired"]
-            .clone()
+    let monitors = |first: serde_json::Value, second: serde_json::Value| {
+        serde_json::json!({"monitors":[
+            {"outputs":["CPU-1"],"set":{"wallpaper":project,"fps":first}},
+            {"outputs":["CPU-2"],"set":{"wallpaper":project,"fps":second}}]})
     };
-    assert_eq!(desired("CPU-1")["fps"], 24, "{answer}");
-    assert_eq!(desired("CPU-2")["divisor"], 2, "{answer}");
+    // The answer: one revision with both outputs as asked.
+    let answer = fixture.changed(&monitors(24.into(), "refresh/2".into()));
+    let status = &answer["status"];
+    assert_eq!(named(status, "CPU-1")["desired"]["fps"], 24, "{answer}");
+    assert_eq!(named(status, "CPU-2")["desired"]["divisor"], 2, "{answer}");
     retired(&fixture);
-    // A precondition no current assignment matches: the whole command is a
-    // conflict, CPU-2 is not changed either.
-    let stale = write_json(
-        &fixture,
-        "stale.json",
-        &serde_json::json!({
-            "assignments":{
-                "CPU-1":{"output":"CPU-1","project":project,"fps":12},
-                "CPU-2":{"output":"CPU-2","project":project,"fps":12}},
-            "expected_assignment":{"CPU-1":{"output":"CPU-1","project":project,"fps":77}}}),
-    );
     let before = fixture.status()["revision"].clone();
-    let refused = cli(
-        &fixture,
-        "set-assignment",
-        &["--config".as_ref(), stale.as_ref()],
-    );
+    let refused = fixture.change(&monitors(12.into(), 0.into()));
     assert!(!refused.status.success(), "{refused:?}");
     let error: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
-    assert_eq!(error["code"], "conflict", "{error}");
+    assert_eq!(error["code"], "change-refused", "{error}");
+    assert_eq!(error["refused"][0]["key"], "monitor.CPU-2.fps", "{error}");
     assert_eq!(fixture.status()["revision"], before, "nothing was saved");
     fixture.stop_controller();
 }
 
-/// `set-settings` replaces the complete settings section from a file, and
-/// options of its own change only their settings. A number out of range is
-/// refused and changes nothing.
+/// A chosen wallpaper that is not here fails the command by its name, also where
+/// the previous one stays (docs/behavior/control.md, `change`).
 #[test]
-fn cli_set_settings_changes_single_settings_and_keeps_the_rest() {
+fn cli_change_names_a_wallpaper_that_is_not_here() {
+    let mut fixture = Fixture::new();
+    serve_with_settings(&mut fixture);
+    let missing = fixture.change(&serde_json::json!({"monitors":[
+        {"outputs":["CPU-1"],"set":{"wallpaper":"nowhere"}}]}));
+    let reply: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    let output = named(&reply["status"], "CPU-1");
+    assert_eq!(output["absent"]["code"], "not-found", "{reply}");
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("CPU-1") && stderr.contains("nowhere"),
+        "{stderr}"
+    );
+    retired(&fixture);
+    fixture.stop_controller();
+}
+
+/// `change` changes the settings it names and keeps the others; `null` is the
+/// default again. A number out of range is refused and changes nothing.
+#[test]
+fn cli_change_changes_single_settings_and_keeps_the_rest() {
     let mut fixture = Fixture::new();
     fixture.serve();
-    let config = write_json(
-        &fixture,
-        "settings.json",
-        &serde_json::json!({"power":{"battery":{"mode":"pause"}}}),
-    );
-    let set = cli(
-        &fixture,
-        "set-settings",
-        &["--config".as_ref(), config.as_ref()],
-    );
-    assert!(set.status.success(), "{set:?}");
+    fixture.changed(&serde_json::json!({"power":{"on_battery":"pause"}}));
     let settings = fixture.status()["settings"].clone();
     assert_eq!(settings["power"]["battery"]["mode"], "pause", "{settings}");
     assert!(
         settings["shared_processes"].is_null(),
         "default on: {settings}"
     );
-    let off = cli(
-        &fixture,
-        "set-settings",
-        &[
-            "--shared-processes".as_ref(),
-            "false".as_ref(),
-            "--keep-recent-for".as_ref(),
-            "3600".as_ref(),
-        ],
-    );
-    assert!(off.status.success(), "{off:?}");
-    for (count, accepted) in [("12", true), ("33", false)] {
-        let set = cli(
-            &fixture,
-            "set-settings",
-            &["--keep-recent".as_ref(), count.as_ref()],
-        );
+    fixture.changed(&serde_json::json!({
+        "performance":{"share_identical":false,"keep_recent_for":"1 h"}}));
+    for (count, accepted) in [(12, true), (33, false)] {
+        let set = fixture.change(&serde_json::json!({"performance":{"keep_recent":count}}));
         assert_eq!(set.status.success(), accepted, "{set:?}");
     }
     let settings = fixture.status()["settings"].clone();
@@ -1175,6 +1233,10 @@ fn cli_set_settings_changes_single_settings_and_keeps_the_rest() {
         settings["power"]["battery"]["mode"], "pause",
         "the other settings stay: {settings}"
     );
+    fixture.changed(&serde_json::json!({"performance":{"share_identical":null}}));
+    let settings = fixture.status()["settings"].clone();
+    assert!(settings["shared_processes"].is_null(), "{settings}");
+    assert_eq!(settings["recent"]["keep"], 12, "{settings}");
     fixture.stop_controller();
 }
 
@@ -1183,19 +1245,12 @@ fn cli_set_settings_changes_single_settings_and_keeps_the_rest() {
 /// `--output` reaches the manager as one set is checked against a fake
 /// manager in `manager_client`.)
 #[test]
-fn cli_refuses_malformed_protocol_2_forms_before_sending() {
+fn cli_refuses_malformed_forms_before_sending() {
     let mut fixture = Fixture::new();
     fixture.serve();
-    let project = project(&fixture);
-    let output_mode = write_json(
-        &fixture,
-        "output-mode.json",
-        &serde_json::json!({"assignments":{
-            "CPU-1":{"output":"CPU-1","project":project,"fps_mode":"output","fps":60}}}),
-    );
     let settings = write_json(&fixture, "settings.json", &serde_json::json!({}));
     let output: &std::ffi::OsStr = "--output".as_ref();
-    let cases: [(&str, Vec<&std::ffi::OsStr>, &str); 9] = [
+    let cases: [(&str, Vec<&std::ffi::OsStr>, &str); 4] = [
         (
             "stop",
             vec![output, "A".as_ref(), output, "A".as_ref()],
@@ -1203,44 +1258,14 @@ fn cli_refuses_malformed_protocol_2_forms_before_sending() {
         ),
         ("forget-output", vec![], "forget-output requires --output"),
         (
-            "set-settings",
+            "change",
             vec![output, "A".as_ref()],
             "--output is only valid with",
         ),
         (
-            "set-settings",
-            vec![],
-            "either --config FILE or some of --shared-processes",
-        ),
-        (
-            "set-settings",
-            vec![
-                "--config".as_ref(),
-                settings.as_ref(),
-                "--shared-processes".as_ref(),
-                "true".as_ref(),
-            ],
-            "either --config FILE or some of --shared-processes",
-        ),
-        (
-            "set-settings",
-            vec!["--shared-processes".as_ref(), "yes".as_ref()],
-            "takes true or false",
-        ),
-        (
-            "set-settings",
-            vec!["--keep-recent".as_ref(), "many".as_ref()],
-            "--keep-recent takes a whole number",
-        ),
-        (
             "stop",
-            vec!["--keep-recent".as_ref(), "4".as_ref()],
-            "--keep-recent is only valid with set-settings",
-        ),
-        (
-            "set-assignment",
-            vec!["--config".as_ref(), output_mode.as_ref()],
-            "assignment of CPU-1",
+            vec!["--config".as_ref(), settings.as_ref()],
+            "--config is only valid with",
         ),
     ];
     for (action, args, message) in cases {
@@ -1250,6 +1275,50 @@ fn cli_refuses_malformed_protocol_2_forms_before_sending() {
             String::from_utf8_lossy(&refused.stderr).contains(message),
             "{action} {args:?}: {refused:?}"
         );
+    }
+    assert_eq!(fixture.status()["revision"], 0, "nothing was sent");
+    fixture.stop_controller();
+}
+
+/// The change comes from a file or from standard input and is looked at before
+/// the service is asked.
+#[test]
+fn cli_change_reads_a_file_or_standard_input() {
+    use std::io::Write as _;
+
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let change = |from_file: bool, text: &str| {
+        let mut command = typed(&fixture, &["change"]);
+        if from_file {
+            let path = fixture.root.join("change.json");
+            fs::write(&path, text).unwrap();
+            command.arg("--config").arg(path);
+        }
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if !from_file {
+            input.write_all(text.as_bytes()).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{text}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for from_file in [false, true] {
+        for (text, message) in [
+            ("", "not JSON"),
+            ("{}", "names no settings"),
+            (r#"{"window":{"theme":"dark"}}"#, "unknown field `window`"),
+            (
+                r#"{"monitors":[{"set":{"fps":30}}]}"#,
+                "missing field `outputs`",
+            ),
+        ] {
+            let error = change(from_file, text);
+            assert!(error.contains(message), "{text}: {error}");
+        }
     }
     assert_eq!(fixture.status()["revision"], 0, "nothing was sent");
     fixture.stop_controller();
@@ -1287,44 +1356,20 @@ fn reached_keep_recent(command: &mut Command) -> serde_json::Value {
 fn every_client_command_finds_the_running_service() {
     let mut fixture = Fixture::new();
     fixture.serve();
-    let assignment = serde_json::json!({"output":"CPU-1","project":project(&fixture)});
-    let config = |name: &str, value: serde_json::Value| {
-        write_json(&fixture, name, &value)
-            .into_os_string()
-            .into_string()
-            .unwrap()
-    };
-    let apply = config(
-        "apply.json",
-        serde_json::json!({"version":DESIRED_VERSION,"assignments":[assignment]}),
-    );
-    let policy = config(
-        "policy.json",
-        serde_json::json!({"version":2,"mode":"auto"}),
-    );
-    let set_assignment = config(
-        "set-assignment.json",
-        serde_json::json!({"assignments":{"CPU-1":assignment}}),
-    );
-    let sound = config(
-        "sound.json",
-        serde_json::json!({"wallpaper":"/no/such","audio":{}}),
-    );
-    let settings = config("settings.json", serde_json::json!({}));
-    let commands: [&[&str]; 13] = [
+    let change = serde_json::json!({"performance":{"keep_recent":4}});
+    let change = write_json(&fixture, "change.json", &change)
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    let commands: [&[&str]; 8] = [
         &["status"],
         &["start"],
         &["stop"],
         &["pause"],
         &["resume"],
         &["recover"],
-        &["desktop-policy", "--config", &policy],
-        &["set-settings", "--config", &settings],
-        &["set-settings", "--keep-recent", "4"],
-        &["set-wallpaper-audio", "--config", &sound],
+        &["change", "--config", &change],
         &["forget-output", "--output", "CPU-9"],
-        &["apply", "--config", &apply],
-        &["set-assignment", "--config", &set_assignment],
     ];
     for args in commands {
         let output = typed(&fixture, args).output().unwrap();
@@ -1417,13 +1462,8 @@ fn the_first_configured_source_decides_and_is_named() {
     let mut second = Fixture::new();
     std::os::unix::fs::symlink(first.runtime(), second.root.join("runtime")).unwrap();
     second.serve();
-    for (fixture, keep) in [(&first, "1"), (&second, "2")] {
-        let set = cli(
-            fixture,
-            "set-settings",
-            &["--keep-recent".as_ref(), keep.as_ref()],
-        );
-        assert!(set.status.success(), "{set:?}");
+    for (fixture, keep) in [(&first, 1), (&second, 2)] {
+        fixture.changed(&serde_json::json!({"performance":{"keep_recent":keep}}));
     }
     let socket = second.state().join("manager.sock");
     let status = || typed(&second, &["status"]);
@@ -1667,10 +1707,7 @@ mod session {
         assert!(!fixture.state().exists(), "nothing is created");
 
         fixture.serve();
-        let policy = fixture.root.join("settings.json");
-        fs::write(&policy, br#"{"pointer":false}"#).unwrap();
-        let changed = fixture.command("set-settings", &[&policy]);
-        assert!(changed.status.success(), "{changed:?}");
+        fixture.changed(&serde_json::json!({"input":{"mouse":false}}));
         fixture.stop_controller();
         let mut saved = fixture.saved();
         assert_eq!(saved["runtime_active"], false);
@@ -1691,4 +1728,224 @@ mod session {
         assert!(!fixture.command("quiesce", &[]).status.success());
         assert_eq!(fs::read(&store).unwrap(), foreign);
     }
+}
+
+/// A library with three videos and a settings file that shows the first one.
+fn settings_file(fixture: &mut Fixture) -> PathBuf {
+    let library = fixture.root.join("library");
+    for name in ["aurora", "meadow", "canyon"] {
+        let project = library.join(name);
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("project.json"),
+            br#"{"type":"video","file":"clip.mp4"}"#,
+        )
+        .unwrap();
+        fs::write(project.join("clip.mp4"), b"no video").unwrap();
+    }
+    let intent = fixture.root.join("intent");
+    fs::DirBuilder::new().mode(0o700).create(&intent).unwrap();
+    let seen = serde_json::json!({"version":2,"outputs":{"CPU-1":{},"CPU-2":{}}});
+    let seen_path = write_json(fixture, "intent/outputs.json", &seen);
+    fs::set_permissions(seen_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let path = fixture.root.join("config.toml");
+    let text = format!(
+        "# mine\n[library]\nfolders = [\"{}\"]\n\n[monitor.CPU-1]\nwallpaper = \"aurora\" # calm\n\n[monitor.CPU-2]\nwallpaper = \"meadow\"\n",
+        library.display()
+    );
+    fs::write(&path, text).unwrap();
+    fixture.serve_args = ["--intent-dir", "--settings"]
+        .into_iter()
+        .zip([&intent, &path])
+        .flat_map(|(option, path)| [option.into(), path.into()])
+        .collect();
+    path
+}
+
+/// Waits until the service has wanted `wallpaper` on `CPU-1` and has nothing left
+/// to write. There is no display here, so a wallpaper fails soon after its start
+/// and the service goes back: then it is the rejected one.
+fn wait_for_wallpaper(fixture: &Fixture, wallpaper: &str) {
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    loop {
+        let status = controller_state(fixture);
+        let output = status.outputs.iter().find(|one| one.name == "CPU-1");
+        let wanted = output.is_some_and(|output| {
+            let desired = output.desired.as_ref().map(|one| one.project.as_path());
+            let rejected = output.last_rejected.as_ref();
+            let rejected = rejected.map(|one| Path::new(&one.project));
+            desired
+                .into_iter()
+                .chain(rejected)
+                .any(|project| project.ends_with(wallpaper))
+        });
+        let config = status.config.as_ref().unwrap();
+        if wanted && config.state == (wlr_control::protocol::ConfigState::Saved {}) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "CPU-1 was never to show {wallpaper}: {status:?}\n{}",
+            fs::read_to_string(fixture.root.join("serve.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_service_follows_the_settings_file_and_undoes_a_change_that_fails() {
+    let mut fixture = Fixture::new();
+    let path = settings_file(&mut fixture);
+    let before = fs::read_to_string(&path).unwrap();
+    fixture.serve();
+    wait_for_wallpaper(&fixture, "aurora");
+
+    // Everything a change names is accepted in one revision.
+    let request = serde_json::json!({
+        "monitors":[
+            {"outputs":["CPU-1"],"set":{"wallpaper":"meadow","fps":25}},
+            {"outputs":["CPU-2"],"set":{"wallpaper":"none"}}],
+        "wallpapers":[{"wallpaper":"meadow","set":{"volume":30}}],
+        "input":{"mouse":false}});
+    let request = write_json(&fixture, "change.json", &request);
+    let changed = fixture.command("change", &[&request]);
+    assert!(changed.status.success(), "{changed:?}");
+    let reply: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+    assert_eq!(reply["outputs"], serde_json::json!(["CPU-1"]), "{reply}");
+    let status = &reply["status"];
+    assert_eq!(status["revision"], reply["revision"], "{reply}");
+    let outputs = &status["outputs"];
+    let project = Path::new(outputs[0]["desired"]["project"].as_str().unwrap());
+    assert!(project.ends_with("meadow"), "{reply}");
+    assert_eq!(outputs[0]["desired"]["fps"], 25, "{reply}");
+    assert!(outputs[1]["desired"].is_null(), "{reply}");
+    assert_eq!(status["settings"]["pointer"], false, "{reply}");
+    assert_eq!(status["wallpapers"][0]["audio"]["volume"], 30, "{reply}");
+    assert_eq!(status["wallpapers"][0]["name"], "meadow", "{reply}");
+    assert_eq!(outputs[0]["wallpaper"], "meadow", "{reply}");
+    assert_eq!(status["config"]["state"]["state"], "waiting", "{reply}");
+
+    // There is no display to show it on: all of it is undone, and the file was
+    // never touched.
+    wait_for_wallpaper(&fixture, "meadow");
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text, before);
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    while controller_state(&fixture).settings.pointer == Some(false) {
+        assert!(
+            Instant::now() < deadline,
+            "the change is not undone: {:?}\n{}",
+            controller_state(&fixture),
+            fs::read_to_string(fixture.root.join("serve.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // What the person saves acts as well.
+    fs::write(&path, text.replace("aurora", "canyon")).unwrap();
+    wait_for_wallpaper(&fixture, "canyon");
+
+    // A wallpaper that is not here is named, and the status says so.
+    fs::write(&path, text.replace("\"aurora\"", "777")).unwrap();
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    loop {
+        let status = controller_state(&fixture);
+        let output = &status.outputs[0];
+        assert_eq!(output.name, "CPU-1");
+        if let Some(absent) = &output.absent {
+            let code = wlr_control::protocol::AbsentCode::NotFound;
+            assert_eq!(absent.code, code, "{output:?}");
+            assert_eq!(output.wallpaper.as_deref(), Some("777"), "{output:?}");
+            assert_eq!(status.outputs[1].wallpaper.as_deref(), Some("meadow"));
+            assert!(status.outputs[1].absent.is_none(), "{status:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A refusal names the key and changes nothing.
+    let before = fs::read_to_string(&path).unwrap();
+    let request = serde_json::json!({"monitors":[
+        {"outputs":["CPU-1"],"set":{"wallpaper":"aurora","fps":0}}]});
+    let request = write_json(&fixture, "change.json", &request);
+    let refused = fixture.command("change", &[&request]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("fps"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    fixture.stop_controller();
+}
+
+/// A stop is no setting: the file stays as it is, a reboot and an edit of the file
+/// leave the monitor stopped, and a choice of a wallpaper starts it.
+#[test]
+fn a_stopped_monitor_stays_stopped_until_a_wallpaper_is_chosen_for_it() {
+    let mut fixture = Fixture::new();
+    let path = settings_file(&mut fixture);
+    let before = fs::read_to_string(&path).unwrap();
+    // At once, as a script at the login does: the first answer already knows the file.
+    fixture.serve();
+    let stopped = fixture.command("stop", &[]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    // The wallpapers were still coming up: their end is not what this is about.
+    retired(&fixture);
+    fixture.stop_controller();
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    // A new boot: nothing is left in the runtime directory.
+    fixture.boot = "state-2";
+    fixture.serve();
+    let wanted = |fixture: &Fixture, fps: u32| {
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        loop {
+            let output = controller_state(fixture).outputs.remove(0);
+            if output
+                .desired
+                .as_ref()
+                .is_some_and(|one| one.fps == Some(fps))
+            {
+                return output;
+            }
+            assert!(Instant::now() < deadline, "{output:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let output = wanted(&fixture, 30);
+    assert!(!output.enabled, "{output:?}");
+    assert!(output.last_rejected.is_none(), "{output:?}");
+    fs::write(&path, before.replace("# calm\n", "# calm\nfps = 24\n")).unwrap();
+    let output = wanted(&fixture, 24);
+    assert!(
+        !output.enabled && output.last_rejected.is_none(),
+        "{output:?}"
+    );
+
+    let request = serde_json::json!({"monitors":[
+        {"outputs":["CPU-1"],"set":{"wallpaper":"canyon"}}]});
+    let request = write_json(&fixture, "change.json", &request);
+    let changed = fixture.command("change", &[&request]);
+    assert!(changed.status.success(), "{changed:?}");
+    let reply: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+    let output = &reply["status"]["outputs"][0];
+    assert_eq!(output["enabled"], true, "{reply}");
+
+    // The start fails without a display: the monitor is stopped again, with the
+    // wallpaper of the file.
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    loop {
+        let output = controller_state(&fixture).outputs.remove(0);
+        let project = output.desired.as_ref().map(|one| &one.project);
+        if !output.enabled && project.is_some_and(|project| project.ends_with("aurora")) {
+            let rejected = output.last_rejected.unwrap();
+            assert!(rejected.project.ends_with("canyon"), "{rejected:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{output:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!fs::read_to_string(&path).unwrap().contains("canyon"));
+    fixture.stop_controller();
 }

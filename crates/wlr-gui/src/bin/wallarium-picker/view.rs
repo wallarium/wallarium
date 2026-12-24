@@ -6,6 +6,7 @@ use wlr_control::protocol::{
     PresentationMode, Stage, VideoColor,
 };
 use wlr_gui::{
+    absent,
     assign::Settings,
     catalog::{
         compat::{Compat, UnsupportedReason},
@@ -153,6 +154,7 @@ pub fn headline_code(headline: Headline) -> i32 {
         Headline::Starting => 4,
         Headline::Stopping => 5,
         Headline::Stopped => 6,
+        Headline::Restarting => 7,
     }
 }
 
@@ -248,6 +250,12 @@ pub fn monitor(
         paused_manual: view.is_paused_manually(),
         paused_auto: view.is_paused_automatically(),
         has_wallpaper: desired.is_some(),
+        absent: view
+            .status
+            .as_ref()
+            .map(absent::line)
+            .unwrap_or_default()
+            .into(),
         wallpaper_title: wallpaper_title.into(),
         wallpaper_thumb,
         resolution: resolution.into(),
@@ -265,6 +273,8 @@ pub fn monitor(
         power_cap: power.1,
         power_reason: power.2,
         reconfiguring: view.reconfiguring(),
+        restarts_itself: view.restarts_itself(),
+        failed: view.failed(),
         rejected: rejected(marks.rejected),
         process: view
             .status

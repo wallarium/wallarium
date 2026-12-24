@@ -13,7 +13,7 @@
 //! * **Snapshot.** After every loop iteration the loop publishes a typed
 //!   [`Status`] ([`Publisher`]); subscribers get it as `status-changed`,
 //!   followed by the iteration's other events (`property-applied`).
-//! * **Properties.** `set-property`, `select-preset`, `reset-properties`,
+//! * **Previews.** `preview-properties`,
 //!   `revert-preview` and the preview coalescing live in
 //!   `manager_control_properties.rs`.
 
@@ -34,7 +34,7 @@ use std::{
 };
 
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::Value;
 use wlr_control::{
     framing::{self, FrameError, FrameReader},
     protocol::{
@@ -46,9 +46,8 @@ use wlr_control::{
 };
 
 use super::{
-    ApplyOrigin, Assignment, CONTROL_REQUEST_WAIT, ControlSender, MAX_BYTES, ManagerCommand,
-    OutputFailures, Queued, RuntimeConfig, Server, Stage, bounded, desktop_policy, latency,
-    receive_bytes_until, stop_output_worker,
+    Assignment, CONTROL_REQUEST_WAIT, ControlSender, MAX_BYTES, ManagerCommand, OutputFailures,
+    Queued, Server, Stage, bounded, latency, receive_bytes_until, stop_output_worker,
 };
 use crate::{
     config::Durability,
@@ -63,27 +62,20 @@ const SERVER_NAME: &str = concat!("wallarium/", env!("CARGO_PKG_VERSION"));
 /// (decision `protocol/handshake-capabilities`); output events are not.
 /// `fit`: Scene and Video render every mode; which kinds take it is per
 /// wallpaper, in inspect `capabilities.fit` (decision `protocol/fit-capability-announced`).
-const CAPABILITIES: [Capability; 15] = [
+const CAPABILITIES: [Capability; 9] = [
+    Capability::Change,
     Capability::Status,
     Capability::Subscribe,
     Capability::ListOutputs,
     Capability::Inspect,
-    Capability::SetAssignment,
-    Capability::RemoveAssignment,
-    Capability::SetProperty,
-    Capability::SelectPreset,
-    Capability::ResetProperties,
-    Capability::Settings,
+    Capability::PreviewProperties,
     Capability::Fit,
     // `playback_rate` is executed: the worker's clock, the actor's stretcher
     // and `applied_playback_rate`.
     Capability::PlaybackRate,
-    Capability::AssignmentPrecondition,
     // Every accepted change ends in one terminal `transaction` event
     // (decision `protocol/transaction-terminal-event`).
     Capability::TransactionTerminal,
-    // Sound belongs to the wallpaper (decision `audio/sound-belongs-to-wallpaper`).
-    Capability::WallpaperAudio,
 ];
 /// What a connection over the core can do beyond `pause` and `resume`.
 const CORE_CAPABILITIES: [Capability; 3] = [
@@ -141,11 +133,6 @@ pub(super) struct Refusal {
     code: ErrorCode,
     message: Cow<'static, str>,
     rejection: Option<protocol::RejectionCode>,
-    /// Current assignment of the target carried by `conflict` (decision `protocol/assignment-precondition`).
-    assignment: Option<Box<protocol::Assignment>>,
-    /// Current sound of the wallpaper carried by the `conflict` of
-    /// `set-wallpaper-audio` (decision `audio/sound-belongs-to-wallpaper`).
-    pub(super) audio: Option<protocol::WallpaperAudio>,
 }
 
 impl Refusal {
@@ -154,8 +141,6 @@ impl Refusal {
             code,
             message: message.into(),
             rejection: None,
-            assignment: None,
-            audio: None,
         }
     }
 }
@@ -204,8 +189,6 @@ fn refusal(error: &anyhow::Error) -> Option<&Refusal> {
 pub(super) fn error_body(error: &anyhow::Error, uncertain: bool) -> ErrorBody {
     let mut body = ErrorBody::new(error_code(error, uncertain), bounded(error));
     body.rejection = refusal(error).and_then(|refusal| refusal.rejection);
-    body.assignment = refusal(error).and_then(|refusal| refusal.assignment.clone());
-    body.audio = refusal(error).and_then(|refusal| refusal.audio.clone());
     body
 }
 
@@ -215,7 +198,7 @@ pub(super) fn error_body(error: &anyhow::Error, uncertain: bool) -> ErrorBody {
 /// Final reply shape of a queued command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplyKind {
-    /// `status` result (`pause`, `resume`, `desktop-policy`).
+    /// `status` result (`pause`, `resume`).
     Status,
     /// `accepted` result (offer-based commands).
     Accepted,
@@ -223,23 +206,16 @@ pub(super) enum ReplyKind {
     Quiesced,
     /// `property` result; `finish` reports a re-preparation transaction.
     Property,
-    /// `wallpaper-audio` result of `set-wallpaper-audio`.
-    WallpaperAudio,
+    /// `changed` result of `change`.
+    Changed,
 }
 
 impl ReplyKind {
     fn of(request: &Request) -> Self {
         match request {
-            Request::Pause { .. }
-            | Request::Resume { .. }
-            | Request::DesktopPolicy { .. }
-            | Request::SetSettings { .. } => Self::Status,
+            Request::Pause { .. } | Request::Resume { .. } => Self::Status,
             Request::Quiesce {} => Self::Quiesced,
-            Request::SetProperty { .. }
-            | Request::SelectPreset { .. }
-            | Request::ResetProperties { .. }
-            | Request::RevertPreview { .. } => Self::Property,
-            Request::SetWallpaperAudio { .. } => Self::WallpaperAudio,
+            Request::RevertPreview { .. } => Self::Property,
             _ => Self::Accepted,
         }
     }
@@ -288,9 +264,8 @@ struct Exchange {
 pub(super) struct ControlConn<'a> {
     exchange: Option<(Peer<'a>, Exchange)>,
     accepted_offer: Option<u64>,
-    /// Enabled outputs a `set-wallpaper-audio` change applies to.
-    wallpaper_outputs: Vec<String>,
-    deferred_property_revisions: Option<BTreeMap<String, u64>>,
+    /// What a `changed` reply lists.
+    change: (Vec<String>, Vec<protocol::WithoutEffect>),
     latency_marks: Option<&'a latency::ExchangeMarks>,
 }
 
@@ -299,8 +274,7 @@ impl<'a> ControlConn<'a> {
         Self {
             exchange: Some((peer, Exchange { id, kind })),
             accepted_offer: None,
-            wallpaper_outputs: Vec::new(),
-            deferred_property_revisions: None,
+            change: Default::default(),
             latency_marks: None,
         }
     }
@@ -316,27 +290,18 @@ impl<'a> ControlConn<'a> {
         Self {
             exchange: None,
             accepted_offer: None,
-            wallpaper_outputs: Vec::new(),
-            deferred_property_revisions: None,
+            change: Default::default(),
             latency_marks: None,
         }
     }
 
-    /// Uses the same offer and accept while the property command finishes its live work.
-    fn defer_property_reply(&self) -> Self {
-        Self {
-            exchange: self.exchange,
-            accepted_offer: None,
-            wallpaper_outputs: Vec::new(),
-            deferred_property_revisions: Some(BTreeMap::new()),
-            latency_marks: self.latency_marks,
-        }
-    }
-
-    /// The enabled outputs a `set-wallpaper-audio` reply lists: none means
-    /// the change was only stored.
-    pub(super) fn set_wallpaper_outputs(&mut self, outputs: Vec<String>) {
-        self.wallpaper_outputs = outputs;
+    /// The outputs a `changed` reply lists, and the keys that do nothing.
+    pub(super) fn set_change(
+        &mut self,
+        outputs: BTreeSet<String>,
+        without_effect: Vec<protocol::WithoutEffect>,
+    ) {
+        self.change = (outputs.into_iter().collect(), without_effect);
     }
 
     /// The socket and request id, including for peer checks before quiesce.
@@ -452,10 +417,6 @@ impl<'a> ControlConn<'a> {
         server: &Server,
         revisions: BTreeMap<String, u64>,
     ) -> Result<()> {
-        if let Some(deferred) = &mut self.deferred_property_revisions {
-            *deferred = revisions;
-            return Ok(());
-        }
         // Execution can save launch failure or rollback after accepting the
         // intent. The reply still identifies the revision the client accepted.
         // A no-op that did not save an intent returns the existing revision.
@@ -489,21 +450,32 @@ impl<'a> ControlConn<'a> {
                 status,
             },
             ReplyKind::Property => Reply::Property {
-                outcome: protocol::PropertyOutcome::Reprepared,
+                outcome: protocol::PropertyOutcome::Applied,
                 revisions,
             },
-            ReplyKind::WallpaperAudio => Reply::WallpaperAudio {
-                revision: accepted_revision,
-                applied: if self.wallpaper_outputs.is_empty() {
-                    protocol::WallpaperAudioApplied::Stored
-                } else {
-                    protocol::WallpaperAudioApplied::Transaction
-                },
-                outputs: self.wallpaper_outputs.clone(),
-                status,
-            },
+            ReplyKind::Changed => {
+                let (outputs, without_effect) = self.change.clone();
+                Reply::Changed {
+                    revision: accepted_revision,
+                    outputs,
+                    without_effect,
+                    status,
+                }
+            }
         };
         write_reply(peer, exchange.id, reply)
+    }
+
+    /// The result of a command that has replied. A client that is gone does not
+    /// make it fail.
+    fn delivered(&self, result: Result<()>) -> Result<()> {
+        let delivery = match result {
+            Err(error) if error.is::<ReplyWriteFailed>() => latency::ReplyDelivery::Lost,
+            Err(error) => return Err(error),
+            Ok(()) => latency::ReplyDelivery::Sent,
+        };
+        self.record_reply(delivery);
+        Ok(())
     }
 
     fn record_reply(&self, delivery: latency::ReplyDelivery) {
@@ -571,7 +543,7 @@ fn write_until(peer: Peer<'_>, frame: &ServerFrame, deadline: Instant) -> Result
 
 /// Marks the delivery failure of a result produced by an executed command.
 #[derive(Debug)]
-struct ReplyWriteFailed;
+pub(super) struct ReplyWriteFailed;
 
 impl fmt::Display for ReplyWriteFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -677,11 +649,18 @@ pub(super) enum Incoming {
         contract: Contract,
         real_since: Instant,
     },
-    /// Coalesced `set-property` previews of one output; the queued stream is
+    /// Coalesced previews of one output; the queued stream is
     /// a clone, the reply goes to the latest waiter in `previews`.
     Preview {
         previews: Arc<property_control::Previews>,
         ticket: u64,
+    },
+    /// A change of the settings, read and prepared by its connection.
+    Change {
+        id: u64,
+        prepared: Box<super::settings::Prepared>,
+        contract: Contract,
+        real_since: Instant,
     },
 }
 
@@ -689,7 +668,7 @@ impl Incoming {
     /// Refuses a request that waited too long in the queue.
     pub(super) fn refuse_busy(&self, stream: &UnixStream, reason: &str) {
         match self {
-            Self::Request { id, contract, .. } => {
+            Self::Request { id, contract, .. } | Self::Change { id, contract, .. } => {
                 refuse_busy(Peer::new(stream, *contract), *id, reason);
             }
             Self::Preview { previews, ticket } => {
@@ -730,55 +709,85 @@ impl Server {
                 contract,
                 ..
             } => {
-                let mut trace = latency::Trace::new(id, request.kind(), since, dequeued);
-                if !configured {
-                    trace.request_failed(ErrorCode::Internal);
-                    self.latency.finish(trace);
-                    return;
-                }
-                // A quiesce is traced up to its dispatch; its final reply
-                // after shutdown is not part of the request latency.
-                self.latency.executing = Some(trace);
-                let marks = latency::ExchangeMarks::new(self.latency.clock.clone());
-                let mut conn = ControlConn::with_kind(
-                    Peer::new(&stream, contract),
-                    id,
-                    ReplyKind::of(&request),
-                );
-                conn.latency_marks = Some(&marks);
                 let refusal_wait = if matches!(request, Request::Quiesce {}) {
                     QUIESCE_REPLY_WAIT
                 } else {
                     WRITE_WAIT
                 };
-                let code = self
-                    .handle_request(&mut conn, request, stop)
-                    .err()
-                    .map(|error| conn.fail_within(&error, self.uncertain, refusal_wait));
-                self.refresh_latency();
-                let mut trace = self
-                    .latency
-                    .executing
-                    .take()
-                    .expect("dispatch owns one mutation trace through execution");
-                trace.exchange(marks);
-                if let Some(code) = code {
-                    trace.request_failed(code);
-                }
-                if self.accepted_work.is_some() {
-                    // Spawn timing still belongs to the command that saved
-                    // the intent, even when its reply is already sent.
-                    self.latency.executing = Some(trace);
-                } else {
-                    self.latency.finish(trace);
-                }
+                let trace = latency::Trace::new(id, request.kind(), since, dequeued);
+                let conn = ControlConn::with_kind(
+                    Peer::new(&stream, contract),
+                    id,
+                    ReplyKind::of(&request),
+                );
+                self.answer(configured, trace, conn, refusal_wait, |server, conn| {
+                    server.handle_request(conn, request, stop)
+                });
+            }
+            Incoming::Change {
+                id,
+                prepared,
+                contract,
+                ..
+            } => {
+                let trace = latency::Trace::new(id, "change", since, dequeued);
+                let peer = Peer::new(&stream, contract);
+                let conn = ControlConn::with_kind(peer, id, ReplyKind::Changed);
+                self.answer(configured, trace, conn, WRITE_WAIT, |server, conn| {
+                    let result = server.adopt(conn, *prepared, stop);
+                    conn.delivered(result)
+                });
             }
             Incoming::Preview { previews, ticket } if configured => {
                 if let Some(pending) = previews.take(ticket) {
-                    self.run_preview(pending, stop);
+                    self.run_preview(pending);
                 }
             }
             Incoming::Preview { .. } => {}
+        }
+    }
+
+    /// Runs one command of a client; its refusal is the reply.
+    fn answer(
+        &mut self,
+        configured: bool,
+        mut trace: latency::Trace,
+        conn: ControlConn<'_>,
+        refusal_wait: Duration,
+        run: impl FnOnce(&mut Self, &mut ControlConn<'_>) -> Result<()>,
+    ) {
+        if !configured {
+            trace.request_failed(ErrorCode::Internal);
+            self.latency.finish(trace);
+            return;
+        }
+        // A quiesce is traced up to its dispatch; its final reply after
+        // shutdown is not part of the request latency.
+        self.latency.executing = Some(trace);
+        let marks = latency::ExchangeMarks::new(self.latency.clock.clone());
+        let mut conn = ControlConn {
+            latency_marks: Some(&marks),
+            ..conn
+        };
+        let code = run(self, &mut conn)
+            .err()
+            .map(|error| conn.fail_within(&error, self.uncertain, refusal_wait));
+        self.refresh_latency();
+        let mut trace = self
+            .latency
+            .executing
+            .take()
+            .expect("dispatch owns one mutation trace through execution");
+        trace.exchange(marks);
+        if let Some(code) = code {
+            trace.request_failed(code);
+        }
+        if self.accepted_work.is_some() {
+            // Spawn timing still belongs to the command that saved the intent,
+            // even when its reply is already sent.
+            self.latency.executing = Some(trace);
+        } else {
+            self.latency.finish(trace);
         }
     }
 
@@ -793,15 +802,8 @@ impl Server {
         // Quiesce retains the connection for its reply after shutdown.
         let replies_now = conn.exchange.is_some() && !matches!(request, Request::Quiesce {});
         match self.execute(conn, request, stop) {
-            Err(error) if error.is::<ReplyWriteFailed>() => {
-                conn.record_reply(latency::ReplyDelivery::Lost);
-                Ok(())
-            }
-            Ok(()) if replies_now => {
-                conn.record_reply(latency::ReplyDelivery::Sent);
-                Ok(())
-            }
-            result => result,
+            Ok(()) if !replies_now => Ok(()),
+            result => conn.delivered(result),
         }
     }
 
@@ -812,72 +814,7 @@ impl Server {
         request: Request,
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
-        // Checked first: a stale base explains any later refusal too. The
-        // queue runs one command at a time, so nothing commits between this
-        // check and the `accept` (decision `protocol/assignment-precondition`).
-        self.check_expected_assignments(&request)?;
         let command = match request {
-            Request::Apply {
-                mut config,
-                outputs,
-            } => {
-                // A set restricts `config` to its outputs: one revision for
-                // all of them.
-                let restricted = outputs.is_some();
-                if let Some(set) = outputs {
-                    if let Some(name) = set.as_slice().iter().find(|name| {
-                        !config
-                            .assignments
-                            .iter()
-                            .any(|assignment| &assignment.output == *name)
-                    }) {
-                        return Err(Refusal::new(
-                            ErrorCode::UnknownOutput,
-                            format!("no apply assignment for output {name}"),
-                        )
-                        .into());
-                    }
-                    config
-                        .assignments
-                        .retain(|assignment| set.contains(&assignment.output));
-                }
-                ManagerCommand::Apply {
-                    config: serde_json::to_value(config)?,
-                    outputs: None,
-                    origin: ApplyOrigin::Configuration { restricted },
-                }
-            }
-            Request::SetAssignment {
-                assignments,
-                wallpapers,
-                ..
-            } => {
-                // The listed outputs change together, in one accepted
-                // revision; the others stay.
-                let values = assignments
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut config = json!({"version":WIRE_VERSION,"assignments":values});
-                if !wallpapers.is_empty() {
-                    config["wallpapers"] = serde_json::to_value(&wallpapers)?;
-                }
-                ManagerCommand::Apply {
-                    config,
-                    outputs: None,
-                    origin: ApplyOrigin::Chosen,
-                }
-            }
-            Request::SetWallpaperAudio {
-                wallpaper,
-                audio,
-                expected_audio,
-            } => {
-                return self.set_wallpaper_audio(conn, wallpaper, &audio, expected_audio, stop);
-            }
-            Request::RemoveAssignment { outputs } => ManagerCommand::RemoveAssignment {
-                outputs: output_set(outputs),
-            },
             Request::Start { outputs } => ManagerCommand::Start {
                 outputs: outputs.map(output_set),
             },
@@ -893,19 +830,9 @@ impl Server {
             Request::Resume { outputs } => ManagerCommand::Resume {
                 outputs: outputs.map(output_set),
             },
-            Request::DesktopPolicy { mode } => ManagerCommand::DesktopPolicy {
-                mode: match mode {
-                    protocol::DesktopMode::Off => desktop_policy::Mode::Off,
-                    protocol::DesktopMode::Auto => desktop_policy::Mode::Auto,
-                },
-            },
             Request::Quiesce {} => ManagerCommand::Quiesce,
-            Request::SetSettings { manager } => return self.set_settings(conn, manager, stop),
             Request::ForgetOutput { outputs } => return self.forget_outputs(conn, &outputs, stop),
-            request @ (Request::SetProperty { .. }
-            | Request::SelectPreset { .. }
-            | Request::ResetProperties { .. }
-            | Request::RevertPreview { .. }) => return self.property_command(conn, request, stop),
+            Request::RevertPreview { outputs } => return self.revert_preview(conn, &outputs),
             other => {
                 return Err(Refusal::new(
                     ErrorCode::Internal,
@@ -915,55 +842,6 @@ impl Server {
             }
         };
         self.request_with(conn, command, stop)
-    }
-
-    /// `conflict` when the client based its whole-assignment replacement on
-    /// another assignment of any output of `expected_assignment` than the
-    /// current desired one, compared as validated assignments (decision
-    /// `protocol/assignment-precondition`). Atomic: one stale output refuses
-    /// the whole request.
-    fn check_expected_assignments(&self, request: &Request) -> Result<()> {
-        let Some(expected) = request.expected_assignment() else {
-            return Ok(());
-        };
-        let Request::SetAssignment { assignments, .. } = request else {
-            return Ok(());
-        };
-        if let Some(output) = expected
-            .keys()
-            .find(|output| assignments.get(output).is_none())
-        {
-            return Err(Refusal::new(
-                ErrorCode::InvalidRequest,
-                format!("expected_assignment names output {output}, which assignments does not"),
-            )
-            .into());
-        }
-        for output in expected.keys() {
-            let current = self.desired.get(output);
-            // The expected assignment goes through the same validator as a
-            // request, so defaults written out or omitted and dependencies in
-            // any order compare equal; one the manager cannot store never
-            // equals what it stored.
-            let same = match (&expected[output], current) {
-                (None, None) => true,
-                (Some(expected), Some(current)) => {
-                    Assignment::from_wire(expected).is_ok_and(|expected| expected == *current)
-                }
-                _ => false,
-            };
-            if !same {
-                let mut refusal = Refusal::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "the assignment of output {output} changed since the client read it; reapply the change to the current assignment in this error and send it again"
-                    ),
-                );
-                refusal.assignment = current.map(|current| Box::new(current.to_wire()));
-                return Err(refusal.into());
-            }
-        }
-        Ok(())
     }
 
     /// Offers the next revision and waits for its `accept`; refuses
@@ -995,30 +873,11 @@ impl Server {
         Ok(())
     }
 
-    /// `set-settings`: offer/accept, then the same commit as the `manager`
-    /// section of an accepted `apply` (durable write, global sources
-    /// re-synced). Topology and pointer changes can replace affected workers. Works with an
-    /// empty desired state and next to a pending activation.
-    fn set_settings(
-        &mut self,
-        conn: &mut ControlConn<'_>,
-        manager: protocol::ManagerSettings,
-        stop: &wlr_platform::StopToken,
-    ) -> Result<()> {
-        let document = json!({ "manager": manager });
-        self.offer_next_revision(conn, stop)?;
-        // The spare goes first when settings change; the parked processes stay
-        // as far as the new settings keep them (`Server::keep_parked`).
-        self.recovery.close_spare_window("manager settings changed");
-        // Topology settings can replace workers; power policies apply live.
-        self.commit_settings(conn, &document)
-    }
-
     /// `forget-output` (decision `protocol/v2-without-groups`): forgets
     /// disconnected monitors and their assignments in the offered revision.
-    /// One connected output refuses the whole set with
-    /// `output-connected`, and one that needs recovery with
-    /// `recovery-required` (as `remove-assignment`), changing nothing.
+    /// One connected output refuses the whole set with `output-connected`,
+    /// changing nothing. A process that has not ended yet is no reason to
+    /// refuse: the record goes when its end is proven.
     /// A forgotten output's pending change ends with `failed` and code
     /// `superseded`, naming the offered revision in its message. A worker
     /// waiting for the monitor is stopped. Only a failed stop emits a
@@ -1031,7 +890,7 @@ impl Server {
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
         for name in outputs.as_slice() {
-            if self.forgetting.contains(name)
+            if self.forgotten(name)
                 || (!self.desired.contains_key(name)
                     && !self.state.outputs.contains_key(name)
                     && !self.seen_outputs.contains(name))
@@ -1043,7 +902,9 @@ impl Server {
                 .into());
             }
             // The same judgement status shows as `connected`.
-            if self.output_connected(name) {
+            let forgotten_before =
+                self.forgetting.contains(name) && self.seen_outputs.connected(name).is_none();
+            if self.output_connected(name) && !forgotten_before {
                 return Err(Refusal::new(
                     ErrorCode::OutputConnected,
                     format!(
@@ -1052,26 +913,9 @@ impl Server {
                 )
                 .into());
             }
-            if self.output_requires_recovery(name)
-                || self.quarantine.iter().any(|worker| worker.output == *name)
-            {
-                return Err(Refusal::new(
-                    ErrorCode::RecoveryRequired,
-                    format!("output {name} requires recovery before it can be forgotten"),
-                )
-                .into());
-            }
         }
         self.offer_next_revision(conn, stop)?;
         let names: BTreeSet<String> = outputs.as_slice().iter().cloned().collect();
-        // Intent invalidation can still refuse the whole request before saving.
-        let previous_recovery = self.recovery.snapshot_intent();
-        for name in &names {
-            if let Err(error) = self.recovery.change_intent(name) {
-                self.recovery.restore_intent(previous_recovery);
-                return Err(error);
-            }
-        }
         let current = self.desired_edit();
         let before = (self.shared_desired.clone(), self.enabled.clone());
         self.enabled.retain(|name| !names.contains(name));
@@ -1084,7 +928,6 @@ impl Server {
             if !self.uncertain {
                 self.desired.extend(removed);
                 (self.shared_desired, self.enabled) = before;
-                self.recovery.restore_intent(previous_recovery);
             }
             return Err(error);
         }
@@ -1095,8 +938,8 @@ impl Server {
         for name in &names {
             registry_changed |= self.seen_outputs.forget(name);
             self.supersede_transaction(name);
-            self.launches
-                .remove(&super::group_runtime::Launch::Output(name.clone()));
+            self.forget_attempts(name);
+            self.answer_doubts(name);
             self.rejections.forget(name);
             self.forgetting.insert(name.clone());
             for worker in self
@@ -1111,6 +954,9 @@ impl Server {
         // Independent sound can transfer to a monitor outside the forgotten set.
         let mut failures = OutputFailures::default();
         for name in &names {
+            let Some(leave) = self.output_may_go_dark(name, None) else {
+                continue;
+            };
             self.hand_over_or_stop_output_sound(name);
             for worker in self
                 .candidates
@@ -1118,7 +964,7 @@ impl Server {
                 .into_iter()
                 .chain(self.active.get_mut(name))
             {
-                stop_output_worker(worker, &mut failures);
+                stop_output_worker(worker, leave, &mut failures);
             }
         }
         failures.merge(self.stop_group_selection(&current, &names, forget_revision));
@@ -1140,7 +986,7 @@ impl Server {
             }
             // The intent writer saves it after the intent handed over
             // before and journals a failure.
-            Ok(bytes) if let Some(intent) = &self.intent => intent.save_outputs(bytes),
+            Ok(bytes) if let Some(memory) = &self.memory => memory.save_outputs(bytes),
             // In the boot Store, keep the durability outcome for the
             // manager diagnostic.
             Ok(bytes) => match self.store.replace_outputs(&bytes) {
@@ -1172,11 +1018,22 @@ impl Server {
         }
     }
 
+    /// A forgotten output that the status no longer tells of.
+    pub(in crate::manager_runtime) fn forgotten(&self, name: &str) -> bool {
+        self.forgetting.contains(name) && !self.cleanup_unconfirmed(name)
+    }
+
+    /// A process of `name` has ended without a proof, or may not have ended.
+    fn cleanup_unconfirmed(&self, name: &str) -> bool {
+        self.output_requires_recovery(name)
+            || self.quarantine.iter().any(|worker| worker.output == name)
+    }
+
     /// On poll after `forget-output` replies, drops the hidden state record
     /// once the output has no independent workers or Shared members holding
     /// it. Worker cleanup records its outcome there (review K0-4 of
-    /// decision `protocol/v2-without-groups`). An unconfirmed cleanup keeps
-    /// the record and the output reappears with `recovery_required`.
+    /// decision `protocol/v2-without-groups`). While a cleanup is unconfirmed
+    /// the record stays and the output is told of with `recovery_required`.
     /// The cleanup is saved separately from the accepted command.
     pub(super) fn settle_forgotten(&mut self) -> Result<()> {
         let done: Vec<String> = self
@@ -1186,17 +1043,14 @@ impl Server {
                 !self.active.contains_key(*name)
                     && !self.candidates.contains_key(*name)
                     && !self.output_held_by_group(name)
+                    && !self.cleanup_unconfirmed(name)
             })
             .cloned()
             .collect();
         let mut removed = false;
         for name in done {
             self.forgetting.remove(&name);
-            let unconfirmed = self.output_requires_recovery(&name)
-                || self.quarantine.iter().any(|worker| worker.output == name);
-            if !unconfirmed {
-                removed |= self.state.outputs.remove(&name).is_some();
-            }
+            removed |= self.state.outputs.remove(&name).is_some();
         }
         if removed && !self.uncertain {
             self.persist(None, self.runtime_active())?;
@@ -1211,12 +1065,8 @@ impl Server {
     /// leaves it (`Release`, review K1-2): the process keeps running for the
     /// others, which are not restarted (decision `shared/auto-topology`).
     /// Pending changes end with `failed` and code `superseded` before removal starts.
-    pub(super) fn remove_assignments(
-        &mut self,
-        conn: &mut ControlConn<'_>,
-        names: &BTreeSet<String>,
-        stop: &wlr_platform::StopToken,
-    ) -> Result<()> {
+    /// Whether the assignments of `names` can go now.
+    pub(super) fn check_removal(&self, names: &BTreeSet<String>) -> Result<()> {
         for name in names {
             if !self.desired.contains_key(name) {
                 return Err(Refusal::new(
@@ -1225,7 +1075,9 @@ impl Server {
                 )
                 .into());
             }
-            if self.output_requires_recovery(name)
+            // A wallpaper that only failed can go; a process whose end is not proven
+            // still holds the output.
+            if self.standing_doubt(name).is_some()
                 || self.quarantine.iter().any(|worker| worker.output == *name)
             {
                 return Err(Refusal::new(
@@ -1235,63 +1087,45 @@ impl Server {
                 .into());
             }
         }
-        self.offer_next_revision(conn, stop)?;
-        // The topology in effect before the outputs go.
-        let topology = self.desired_topology();
-        let previous_edit = self.desired_edit();
-        let previous_shared = self.shared_desired.clone();
-        let previous_enabled = self.enabled.clone();
-        let previous_recovery = self.recovery.snapshot_intent();
-        for name in names {
-            if let Err(error) = self.recovery.change_intent(name) {
-                self.recovery.restore_intent(previous_recovery);
-                return Err(error);
+        Ok(())
+    }
+
+    /// Takes the confirmed assignment of each output that goes; the save that
+    /// fails gives them back ([`Self::restore_confirmed`]).
+    pub(super) fn take_confirmed(
+        &mut self,
+        names: &BTreeSet<String>,
+    ) -> BTreeMap<String, Assignment> {
+        let outputs = &mut self.state.outputs;
+        let taken = names.iter().filter_map(|name| {
+            let confirmed = outputs.get_mut(name)?.confirmed.take()?;
+            Some((name.clone(), confirmed))
+        });
+        taken.collect()
+    }
+
+    pub(super) fn restore_confirmed(&mut self, confirmed: BTreeMap<String, Assignment>) {
+        for (name, assignment) in confirmed {
+            if let Some(output) = self.state.outputs.get_mut(&name) {
+                output.confirmed = Some(assignment);
             }
         }
-        let mut previous = BTreeMap::new();
-        for name in names {
-            self.enabled.remove(name);
-            let desired = self.desired.remove(name);
-            let confirmed = self
-                .state
-                .outputs
-                .get_mut(name)
-                .and_then(|output| output.confirmed.take());
-            previous.insert(name.clone(), (desired, confirmed));
-        }
-        // Save the reduced intent before dispatching any retirement.
-        let planned = self.planned(&self.desired, &self.enabled);
-        let saved = self
-            .set_desired(&planned)
-            .and_then(|()| self.persist(None, self.runtime_active()));
-        if let Err(error) = saved {
-            if !self.uncertain {
-                self.shared_desired = previous_shared;
-                self.enabled = previous_enabled;
-                self.recovery.restore_intent(previous_recovery);
-                for (name, (desired, confirmed)) in previous {
-                    if let Some(desired) = desired {
-                        self.desired.insert(name.clone(), desired);
-                    }
-                    if let (Some(output), Some(confirmed)) =
-                        (self.state.outputs.get_mut(&name), confirmed)
-                    {
-                        output.confirmed = Some(confirmed);
-                    }
-                }
-            }
-            return Err(error);
-        }
-        let removal_revision = self.revision;
+    }
+
+    /// Stops what shows the outputs whose assignment is gone from the saved
+    /// state. The processes that keep other outputs follow by the topology.
+    pub(super) fn retire_removed(&mut self, names: &BTreeSet<String>) -> OutputFailures {
         let mut failures = OutputFailures::default();
         for name in names {
             self.supersede_transaction(name);
-            self.launches
-                .remove(&super::group_runtime::Launch::Output(name.clone()));
+            self.forget_attempts(name);
             self.state.cancel(name);
             if let Some(worker) = self.candidates.get(name) {
                 self.state.cancel_candidate(name, worker.ticket);
             }
+            let Some(leave) = self.output_may_go_dark(name, None) else {
+                continue;
+            };
             self.hand_over_or_stop_output_sound(name);
             for worker in self
                 .candidates
@@ -1299,7 +1133,7 @@ impl Server {
                 .into_iter()
                 .chain(self.active.get_mut(name))
             {
-                stop_output_worker(worker, &mut failures);
+                stop_output_worker(worker, leave, &mut failures);
             }
         }
         // A candidate may already be showing while the topology still
@@ -1308,25 +1142,7 @@ impl Server {
         for id in candidates {
             self.stop_group_candidate_members(&id, names, self.revision, &mut failures);
         }
-        // Members of Shared processes leave them; the processes that keep
-        // their outputs follow the next state.
-        // Reconcile also detaches separating members outside the old plan.
-        // Only a removed output whose owner failed to stop gets a new
-        // transaction (decision `protocol/v2-without-groups`).
-        let target = self.desired_topology();
-        let actions = super::topology::diff_topology(&topology, &target);
-        failures.merge(self.apply_topology_with_failures(actions));
-        failures.merge(self.reconcile_removal(
-            &previous_edit,
-            &super::group_runtime::Intent {
-                touched: names.clone(),
-                again: BTreeSet::new(),
-                start: false,
-            },
-        ));
-        failures.failures.retain(|name, _| names.contains(name));
-        self.track_shared_removal(removal_revision, names, failures);
-        conn.finish(self)
+        failures
     }
 }
 
@@ -1465,7 +1281,7 @@ impl Server {
                 id: protocol::ProcessId(format!("output:{name}")),
                 peers: Vec::new(),
                 reason: Some(separate_reason()),
-                restart: None,
+                restart: self.restart_status(name),
             };
         };
         let members: BTreeSet<String> = match self.status_group_outputs(id) {
@@ -1492,7 +1308,7 @@ impl Server {
             reason: (!shared).then(separate_reason),
             // A process running without sound reports its silenced
             // sound as a restart record, as before.
-            restart: self.group_restart(id).or_else(|| {
+            restart: self.restart_status(name).or_else(|| {
                 self.group_audio_warning(id)
                     .and_then(|(_, restart)| restart)
             }),
@@ -1562,7 +1378,7 @@ impl Server {
                 .filter(|name| self.state.outputs.contains_key(*name)),
         );
         // Hide forgotten outputs while their state records await cleanup.
-        names.retain(|name| !self.forgetting.contains(*name));
+        names.retain(|name| !self.forgotten(name));
         // The process each output runs in: the running Shared processes
         // first (the runtime topology), then the planned ones not running
         // yet.
@@ -1573,7 +1389,7 @@ impl Server {
             .flat_map(|group| {
                 group.members.into_iter().filter_map(move |member| {
                     let output = member.output;
-                    (!self.forgetting.contains(&output)
+                    (!self.forgotten(&output)
                         && !self.running_group_member_detached(&group.id, &output))
                     .then(|| (output, group.id.clone()))
                 })
@@ -1591,18 +1407,15 @@ impl Server {
             .map(|name| {
                 let state = self.state.outputs.get(name);
                 let worker = self.candidates.get(name).or_else(|| self.active.get(name));
-                let stage = if self.unclean_owner {
+                let stage = if self.previous.is_some() {
                     protocol::Stage::RecoveryRequired
+                } else if self.waits_for_restart(name) {
+                    // The manager starts it again by itself: the output has
+                    // failed and does not need `recover` (decision
+                    // `groups/auto-restart-outputs-failed`).
+                    protocol::Stage::Failed
                 } else if self.output_requires_recovery(name) {
-                    // While the group's own restart is under way the member
-                    // has failed, it does not need `recover` (decision `groups/auto-restart-outputs-failed`).
-                    // So does a separate output whose process the manager
-                    // starts again by itself.
-                    if self.group_restart_pending(name) || self.recovery.retry_pending(name) {
-                        protocol::Stage::Failed
-                    } else {
-                        protocol::Stage::RecoveryRequired
-                    }
+                    protocol::Stage::RecoveryRequired
                 } else if let Some(stage) = self.group_output_wire_stage(name) {
                     stage
                 } else {
@@ -1635,9 +1448,9 @@ impl Server {
                 // once it is gone, the restart status describes recovery.
                 let recovery = self
                     .standing_doubt(name)
+                    .filter(|_| self.previous.is_none())
                     .map(|doubt| doubt.problem.clone())
                     .filter(|problem| problem.code == ProblemCode::CleanupUnconfirmed)
-                    .or_else(|| self.group_member_fault(name))
                     .or_else(|| self.recovery_requirement(name).cloned());
                 protocol::OutputStatus {
                     last_rejected: self.rejections.wire(name),
@@ -1656,6 +1469,8 @@ impl Server {
                         manual: self.desktop.manual_paused(name),
                         automatic: self.desktop.automatic_paused(name, &power),
                     },
+                    wallpaper: None,
+                    absent: None,
                     confirmed: state
                         .and_then(|state| state.confirmed.as_ref())
                         .map(|assignment| cache.wire(assignment)),
@@ -1722,10 +1537,10 @@ impl Server {
                 }
             })
             .collect();
-        Status {
+        let mut status = Status {
             revision: self.revision,
             durability_unknown: self.uncertain,
-            previous_owner_unconfirmed: self.unclean_owner,
+            previous_owner_unconfirmed: self.previous.is_some(),
             last_error: self.last_error.clone(),
             desktop_policy: protocol::DesktopPolicyStatus {
                 mode: match self.desktop.mode {
@@ -1736,9 +1551,14 @@ impl Server {
             outputs,
             wallpapers: self.wallpaper_statuses(),
             settings: serde_json::from_value(self.desktop.manager().value()).unwrap_or_default(),
+            config: self.settings.as_ref().map(|desk| desk.status()),
             installation: self.installation.status(),
             diagnostics: None,
+        };
+        if let Some(desk) = &self.settings {
+            desk.name_wallpapers(&mut status);
         }
+        status
     }
 
     /// Unstable internal diagnostic details.
@@ -2215,6 +2035,7 @@ pub(super) struct Front {
     stop: wlr_platform::StopToken,
     previews: Arc<property_control::Previews>,
     pub(super) clock: latency::Clock,
+    settings: Option<Arc<super::settings::Desk>>,
 }
 
 impl Front {
@@ -2224,8 +2045,10 @@ impl Front {
         admission: Launcher,
         stop: wlr_platform::StopToken,
         clock: latency::Clock,
+        settings: Option<Arc<super::settings::Desk>>,
     ) -> Self {
         Self {
+            settings,
             hub,
             lister,
             admission,
@@ -2415,6 +2238,7 @@ impl Front {
                 drop(permit);
                 self.subscribe(peer, id, pictures, queue);
             }
+            Request::Change(change) => self.change(stream, contract, id, &change, queue),
             request => {
                 if let Err(error) = validate(&request) {
                     write_error(peer, Some(id), error);
@@ -2432,11 +2256,7 @@ impl Front {
                     return;
                 }
                 let request = match request {
-                    Request::SetProperty {
-                        outputs,
-                        values,
-                        mode: protocol::ApplyMode::Preview,
-                    } => {
+                    Request::PreviewProperties { outputs, values } => {
                         self.previews.coalesce(stream, id, outputs, values, queue);
                         return;
                     }
@@ -2461,6 +2281,51 @@ impl Front {
                     );
                 }
             }
+        }
+    }
+
+    /// Reads and prepares a change here, not in the queue: it may wait for a
+    /// disk.
+    fn change(
+        &self,
+        stream: UnixStream,
+        contract: Contract,
+        id: u64,
+        change: &protocol::SettingsChange,
+        queue: &ControlSender,
+    ) {
+        let peer = Peer::new(&stream, contract);
+        let prepared = if self.terminating.load(Ordering::Acquire) || self.stop.is_stopped() {
+            let message = "manager is terminating; mutations refused";
+            Err(ErrorBody::new(ErrorCode::Terminating, message))
+        } else if let Some(settings) = &self.settings {
+            settings.prepare(change)
+        } else {
+            let message = "this service runs without a settings file";
+            Err(ErrorBody::new(ErrorCode::NotSupported, message))
+        };
+        let prepared = match prepared {
+            Ok(prepared) => Box::new(prepared),
+            Err(error) => {
+                write_error(peer, Some(id), error);
+                return;
+            }
+        };
+        let (since, real_since) = self.clock.queue_stamps();
+        let incoming = Incoming::Change {
+            id,
+            prepared,
+            contract,
+            real_since,
+        };
+        let queued = Queued {
+            stream,
+            since,
+            incoming,
+        };
+        if let Some(queued) = self.previews.enqueue(queue, queued) {
+            let peer = Peer::new(&queued.stream, contract);
+            refuse_busy(peer, id, "manager busy: control queue is full");
         }
     }
 
@@ -2670,70 +2535,16 @@ fn frame_id(bytes: &[u8]) -> Option<u64> {
         .as_u64()
 }
 
-/// Desired-config version of documents built for `ManagerCommand::Apply`.
-const WIRE_VERSION: u32 = protocol::DESIRED_VERSION;
-
 /// Checks a mutating request before it is queued; failures are `invalid-request`.
-/// Assignments pass the manager's typed validator (decision `protocol/one-assignment-validator-over-wire-type`).
 fn validate(request: &Request) -> Result<(), ErrorBody> {
-    let invalid = |message: String| ErrorBody::new(ErrorCode::InvalidRequest, message);
     // Output names and sets are checked by `OutputSet` while parsing.
     match request {
-        Request::Apply { config, .. } => {
-            let bytes = serde_json::to_vec(config).map_err(|error| invalid(error.to_string()))?;
-            RuntimeConfig::parse(&bytes)
-                .map_err(|error| invalid(format!("invalid config: {error:#}")))?;
+        Request::PreviewProperties { values, .. } if values.is_empty() => {
+            let message = "preview-properties needs at least one value";
+            Err(ErrorBody::new(ErrorCode::InvalidRequest, message))
         }
-        Request::SetAssignment {
-            assignments,
-            wallpapers,
-            ..
-        } => {
-            for (key, settings) in wallpapers {
-                crate::config::WallpaperAudio::from_wire(&settings.audio).map_err(|error| {
-                    invalid(format!(
-                        "invalid sound of wallpaper {}: {error:#}",
-                        key.display()
-                    ))
-                })?;
-            }
-            for assignment in assignments.iter() {
-                Assignment::from_wire(assignment).map_err(|error| {
-                    invalid(format!(
-                        "invalid assignment of output {}: {error:#}",
-                        assignment.output
-                    ))
-                })?;
-            }
-        }
-        Request::SetWallpaperAudio {
-            audio,
-            expected_audio,
-            ..
-        } => {
-            for audio in std::iter::once(audio).chain(expected_audio) {
-                crate::config::WallpaperAudio::from_wire(audio)
-                    .map_err(|error| invalid(format!("invalid wallpaper audio: {error:#}")))?;
-            }
-        }
-        Request::SetSettings { manager } => {
-            crate::config::power::ManagerPower::from_document(&json!({ "manager": manager }))
-                .map_err(|error| invalid(format!("invalid manager settings: {error:#}")))?;
-        }
-        Request::SetProperty { values, .. } if values.is_empty() => {
-            return Err(invalid("set-property needs at least one value".to_owned()));
-        }
-        Request::ResetProperties {
-            names: Some(names), ..
-        } if names.is_empty() => {
-            return Err(invalid(
-                "reset-properties needs at least one name; omit names to reset every value"
-                    .to_owned(),
-            ));
-        }
-        _ => {}
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn output_set(outputs: protocol::OutputSet) -> BTreeSet<String> {

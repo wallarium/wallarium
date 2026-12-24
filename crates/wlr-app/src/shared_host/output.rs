@@ -1442,6 +1442,6 @@ impl Drop for SharedOutputPresenter {
 mod single_tests;
 #[cfg(test)]
 #[path = "output_tests.rs"]
-mod tests;
+pub(super) mod tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::StaticGroupMember;

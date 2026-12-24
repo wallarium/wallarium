@@ -146,9 +146,6 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
     );
     let owed_output = Launch::Output("B".into());
     let owed_group = Launch::Group(id.into());
-    server
-        .launches
-        .extend([owed_output.clone(), owed_group.clone()]);
     let previous = server.revision;
     server.owe_transactions(&[String::from("B")].into());
 
@@ -168,10 +165,10 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
     );
     assert_eq!(server.groups[id].members[1].stage, MemberStage::Detaching);
     assert!(!server.desired.contains_key("B") && !server.enabled.contains("B"));
-    assert!(!server.launches.contains(&owed_output));
+    assert!(!server.launches().contains(&owed_output));
     assert!(
-        server.launches.contains(&owed_group),
-        "A still wants its process"
+        !server.launches().contains(&owed_group),
+        "A keeps its process"
     );
     let status = server.wire_status(&mut control::WireCache::default());
     assert_eq!(status.outputs.len(), 1);
@@ -224,7 +221,7 @@ fn live_confirmation_in_a_full_store_evicts_the_oldest_remembered_sound() {
     let server = &mut fixture.server;
     let oldest_kept = remembered
         .iter()
-        .find(|key| server.wallpapers.contains(key))
+        .find(|key| server.wallpapers.oldest_first().any(|known| known == *key))
         .unwrap()
         .clone();
     server
@@ -248,11 +245,22 @@ fn live_confirmation_in_a_full_store_evicts_the_oldest_remembered_sound() {
         saved["confirmed"]["assignments"][0]["properties"]["caption"]["value"],
         json!("x".repeat(3000))
     );
-    assert!(!server.wallpapers.contains(&oldest_kept), "the oldest goes");
+    assert!(
+        !server
+            .wallpapers
+            .oldest_first()
+            .any(|known| *known == oldest_kept),
+        "the oldest goes"
+    );
     assert_eq!(
         state.wallpapers, server.wallpapers,
         "memory follows the Store"
     );
     let newest = remembered.last().unwrap();
-    assert!(server.wallpapers.contains(newest));
+    assert!(
+        server
+            .wallpapers
+            .oldest_first()
+            .any(|known| known == newest)
+    );
 }

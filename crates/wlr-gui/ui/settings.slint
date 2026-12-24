@@ -10,6 +10,8 @@ import { ServiceSection } from "service.slint";
 import { LibraryText, Onboarding, WizardButton } from "onboarding.slint";
 import { AppearanceSection } from "a11y.slint";
 import { FocusTarget } from "focus.slint";
+import { SettingsFileTrouble } from "settings_file.slint";
+import { Refused, RefusedNote } from "refused.slint";
 
 component Card inherits Rectangle {
     in property <string> title;
@@ -115,6 +117,8 @@ export component SettingsPage inherits Rectangle {
     property <bool> power-editable: root.online && Backend.global-power-known;
     property <bool> automatic-rules-editable: root.power-editable && Backend.desktop-policy == 1;
     property <bool> show-caps: false;
+    // What the application itself keeps in the settings file.
+    property <bool> file-editable: !Backend.settings-locked;
     ScrollView {
         HorizontalLayout {
             alignment: center;
@@ -139,6 +143,8 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
 
+                if Backend.file-trouble-title != "" && !Backend.file-does-not-act: SettingsFileTrouble { }
+
                 Card {
                     // Both names, so the switch is found in a language one cannot read.
                     title: @tr("Language / Язык");
@@ -152,6 +158,7 @@ export component SettingsPage inherits Rectangle {
                             accessible-label: @tr("Interface language");
                             // Language names stay in their own language.
                             options: [@tr("System"), "English", "Русский"];
+                            enabled: root.file-editable;
                             current <=> Backend.language-choice;
                             changed(i) => { Backend.language-chosen(i); }
                         }
@@ -161,7 +168,7 @@ export component SettingsPage inherits Rectangle {
                 Card {
                     title: @tr("Appearance");
                     icon: @image-url("icons/sparkle.svg");
-                    AppearanceSection { }
+                    AppearanceSection { editable: root.file-editable; }
                 }
 
                 Card {
@@ -207,6 +214,7 @@ export component SettingsPage inherits Rectangle {
                             if source.kind != 2: Toggle {
                                 y: (parent.height - self.height) / 2;
                                 label: Labels.source(source.kind);
+                                enabled: root.file-editable;
                                 checked: source.enabled;
                                 toggled(v) => { Onboarding.toggle-source(source.path, v); }
                             }
@@ -214,6 +222,8 @@ export component SettingsPage inherits Rectangle {
                                 y: (parent.height - self.height) / 2;
                                 icon: @image-url("icons/trash.svg");
                                 label: @tr("Remove folder");
+                                enabled: root.file-editable;
+                                opacity: root.file-editable ? 1 : 0.5;
                                 clicked => { Backend.remove-folder(source.path); }
                             }
                         }
@@ -228,6 +238,7 @@ export component SettingsPage inherits Rectangle {
                         TextField {
                             horizontal-stretch: 1;
                             placeholder: @tr("/path/to/wallpaper folder or project");
+                            enabled: root.file-editable;
                             text <=> Backend.new-folder;
                             accepted => { Backend.add-folder(); }
                         }
@@ -235,7 +246,7 @@ export component SettingsPage inherits Rectangle {
                             text: @tr("Add");
                             has-icon: true;
                             icon: @image-url("icons/plus.svg");
-                            enabled: Backend.new-folder != "";
+                            enabled: root.file-editable && Backend.new-folder != "";
                             clicked => { Backend.add-folder(); }
                         }
                     }
@@ -284,6 +295,7 @@ export component SettingsPage inherits Rectangle {
                         Toggle {
                             y: (parent.height - self.height) / 2;
                             label: @tr("Check all wallpapers in advance");
+                            enabled: root.file-editable;
                             checked: Backend.prefetch-verdicts;
                             toggled(v) => {
                                 Backend.prefetch-verdicts = v;
@@ -315,6 +327,7 @@ export component SettingsPage inherits Rectangle {
                                 toggled(v) => { Backend.set-desktop-policy(v ? 1 : 0); }
                             }
                         }
+                        if Refused.at("power.automatic") != "": RefusedNote { place: "power.automatic"; }
                         Divider { }
                         GlobalPolicyRow {
                             enabled: root.automatic-rules-editable;
@@ -323,6 +336,7 @@ export component SettingsPage inherits Rectangle {
                             mode <=> Backend.idle-mode;
                             fps <=> Backend.idle-fps;
                         }
+                        if Refused.at("power.when_idle") != "": RefusedNote { place: "power.when_idle"; }
                         HorizontalLayout {
                             height: 26px;
                             spacing: 8px;
@@ -370,6 +384,7 @@ export component SettingsPage inherits Rectangle {
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
+                        if Refused.at("power.idle_after") != "": RefusedNote { place: "power.idle_after"; }
                         Divider { }
                         GlobalPolicyRow {
                             enabled: root.automatic-rules-editable;
@@ -378,6 +393,7 @@ export component SettingsPage inherits Rectangle {
                             mode <=> Backend.locked-mode;
                             fps <=> Backend.locked-fps;
                         }
+                        if Refused.at("power.when_locked") != "": RefusedNote { place: "power.when_locked"; }
                         Divider { }
                         GlobalPolicyRow {
                             enabled: root.automatic-rules-editable;
@@ -386,6 +402,7 @@ export component SettingsPage inherits Rectangle {
                             mode <=> Backend.battery-mode;
                             fps <=> Backend.battery-fps;
                         }
+                        if Refused.at("power.on_battery") != "": RefusedNote { place: "power.on_battery"; }
                         Divider { }
                         // Shared drawing for identical wallpapers (`manager.shared_processes`,
                         // decision `gui/protocol-2-monitors-page`).
@@ -405,6 +422,7 @@ export component SettingsPage inherits Rectangle {
                                 toggled(on) => { Backend.shared-processes-changed(on); }
                             }
                         }
+                        if Refused.at("performance.share_identical") != "": RefusedNote { place: "performance.share_identical"; }
                         Divider { }
                         // Both hints reserve the row height: the switch does not move (decision
                         // `gui/no-layout-shift-animated`).
@@ -422,6 +440,7 @@ export component SettingsPage inherits Rectangle {
                                 toggled(on) => { Backend.pointer-enabled-changed(on); }
                             }
                         }
+                        if Refused.at("input.mouse") != "": RefusedNote { place: "input.mouse"; }
                         Divider { }
                         // `manager.recent.keep` (decision `manager/recent-wallpapers-setting`).
                         recent := Row {
@@ -437,6 +456,7 @@ export component SettingsPage inherits Rectangle {
                                 changed(i) => { Backend.recent-chosen(i); }
                             }
                         }
+                        if Refused.at("performance.keep_recent") != "": RefusedNote { place: "performance.keep_recent"; }
                     }
                 }
 

@@ -1,5 +1,5 @@
 """Pure parts of the wallpaper change latency probe: journal parsing, rows, summary
-and the apply order. No systemd, no binaries."""
+and the order of the changes. No systemd, no binaries."""
 import json
 from pathlib import Path
 import sys
@@ -9,10 +9,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import swap_latency_probe as probe  # noqa: E402
 
 
-def latency(request_id, kind="apply", first_present=500.0, origin="launch"):
+def latency(request_id, kind="change", first_present=500.0, origin="launch"):
     workers = [{"output": "Virtual-0", "pid": 7, "request": request_id, "origin": origin,
                 "spawn_enter": 10.0, "spawn_return": 12.0, "hello": 50.0, "ready": 499.0,
-                "first_present": first_present}] if kind == "apply" else []
+                "first_present": first_present}] if kind == "change" else []
     return "manager-latency " + json.dumps({"request_id": request_id, "kind": kind,
                                             "workers": workers})
 
@@ -22,7 +22,7 @@ def mark(name, t_ms):
 
 
 class Journal(unittest.TestCase):
-    def test_trace_marks_go_to_the_next_apply_record(self):
+    def test_trace_marks_go_to_the_next_change_record(self):
         lines = [mark("main", 0.0), mark("scene-load-end", 90.0), latency(1),
                  "unrelated line", mark("main", 0.0), mark("gpu-end", 400.0), latency(2)]
         changes = probe.parse_journal(lines)

@@ -18,17 +18,14 @@ pub(crate) const UNIT_QUERY_WAIT: Duration = Duration::from_secs(3);
 const UNSUPPORTED: &str = "the user service supervisor is Linux-only (systemd)";
 
 /// A process by PID and kernel start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Lifetime {
     pub(crate) pid: u32,
     pub(crate) starttime: u64,
 }
 
 pub(crate) fn process(pid: u32) -> Result<Option<(u32, u64)>> {
-    let _ = pid;
-    bail!(UNSUPPORTED)
-}
-
-pub(crate) fn process_start(pid: u32) -> Result<Option<u64>> {
     let _ = pid;
     bail!(UNSUPPORTED)
 }
@@ -42,14 +39,25 @@ pub(crate) fn supervisor_pid() -> Option<u32> {
     rustix::process::getppid().map(|pid| pid.as_raw_nonzero().get().unsigned_abs())
 }
 
-/// No `/proc` off Linux: the name is unknown, not "exited".
-pub(crate) fn process_name(pid: u32) -> String {
+/// Nothing to look through: no process of an earlier manager is known here.
+pub(crate) fn own_command_lines() -> Result<Vec<(u32, Vec<u8>)>> {
+    Ok(Vec::new())
+}
+
+pub(crate) fn split_command_line(raw: &[u8]) -> Vec<&[u8]> {
+    raw.split(|byte| *byte == 0).collect()
+}
+
+/// No `/proc` off Linux.
+pub(crate) fn thread_activity(pid: u32) -> String {
     let _ = pid;
     "unknown".to_owned()
 }
 
-pub(crate) fn engine_executable() -> Result<fs::Metadata> {
-    bail!(UNSUPPORTED)
+/// No `/proc` off Linux: the name is unknown, not "exited".
+pub(crate) fn process_name(pid: u32) -> String {
+    let _ = pid;
+    "unknown".to_owned()
 }
 
 pub(crate) fn unit_properties(unit: &str, deadline: Instant) -> Result<BTreeMap<String, String>> {
@@ -72,6 +80,15 @@ impl PinnedProcess {
     pub(crate) fn pin(pid: rustix::process::Pid) -> Result<Option<Self>> {
         let _ = pid;
         bail!(UNSUPPORTED)
+    }
+    pub(crate) fn lifetime(&self) -> Lifetime {
+        match self.0 {}
+    }
+    pub(crate) fn kill(&self) -> Result<()> {
+        match self.0 {}
+    }
+    pub(crate) fn exit_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        match self.0 {}
     }
     pub(crate) fn executable(&self) -> Result<fs::Metadata> {
         match self.0 {}

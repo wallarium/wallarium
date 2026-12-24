@@ -35,9 +35,8 @@ SET_ASIDE_NAME = re.compile(r"^.+\.old-v(?:-?[0-9]+|unknown)$")
 MAX_TEXT = 64 << 10
 MAX_JSON_FILE = 1 << 20
 DEFAULT_WATCH = 45
-# The control protocol the binaries of this checkout speak: wlr-control's PROTOCOL_VERSION, and the
-# desired-state format they accept: its DESIRED_VERSION. Tools run from the checkout (tools/ next to
-# crates/), so both are read from the source instead of literals that drift with every change;
+# The control protocol the binaries of this checkout speak: wlr-control's PROTOCOL_VERSION. Tools
+# run from the checkout (tools/ next to crates/), so it is read from the source instead of a literal that drifts;
 # lazily, by the commands that talk to a manager, so --help and the GUI commands work without it.
 PROTOCOL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "crates/wlr-control/src/protocol")
@@ -81,16 +80,6 @@ def wlr_control_constant(name, sources):
 def wlr_control_protocol(source=PROTOCOL_SOURCE):
     """wlr-control's `PROTOCOL_VERSION`, the control protocol version, from its `envelope.rs`."""
     return wlr_control_constant("PROTOCOL_VERSION", [source])
-
-
-def wlr_control_desired(directory=PROTOCOL_DIR):
-    """wlr-control's `DESIRED_VERSION`, the desired-state format version `apply` accepts, from the
-    protocol module (it is a chain of feature versions across several of its files)."""
-    try:
-        names = sorted(name for name in os.listdir(directory) if name.endswith(".rs"))
-    except OSError as error:
-        raise PackageError(f"control protocol: cannot list {directory}: {error}") from error
-    return wlr_control_constant("DESIRED_VERSION", [os.path.join(directory, name) for name in names])
 
 
 def release_protocol(release):
@@ -138,12 +127,13 @@ def locations(environ, releases_dir=None):
         "home": home or "/",
         "launcher": home + "/.local/bin/" + LAUNCHER,
         "unit": config + "/systemd/user/" + UNIT,
-        # The launcher imports this file under HOME, independently of XDG_CONFIG_HOME.
-        "desired": home + "/.config/wallarium/desired.json",
+        # The user's own; named to them and never opened here.
+        "settings": config + "/wallarium/config.toml",
         "install": install,
         "pending": os.path.join(os.path.dirname(install), "engine-install-pending.json"),
         "store": runtime.rstrip("/") + "/wallarium/store",
-        "intent": home + "/.local/state/wallarium/intent.json",
+        # What the service remembers on this machine: the --intent-dir of the launcher.
+        "memory": home + "/.local/state/wallarium",
         "releases": pkg.absolute(releases_dir or home + "/.local/opt/wallarium/releases"),
     }
 
@@ -506,8 +496,8 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, interrupted=No
     else:
         lines.append(f"  order: systemctl --user stop {UNIT} (old launcher) -> files above"
                      " -> daemon-reload -> start (if previously running or with --start) -> check manager")
-    lines.append("State of another version is set aside as *.old-v<N>. "
-                 "Choose wallpapers again after a clean start.")
+    lines.append("What the service remembers in the format of another version is set aside as *.old-v<N>; "
+                 f"your settings, {loc['settings']}, stay as they are.")
     if interrupted == release:
         lines.append(f"note: completing an interrupted install of {release}")
     elif interrupted is not None:
@@ -521,9 +511,9 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, interrupted=No
 
 
 def set_aside_files(loc):
-    """The paths and inodes of regular set-aside files in the manager's state directories."""
+    """The paths and inodes of regular set-aside files in the directories the service writes for itself."""
     files = set()
-    directories = {os.path.dirname(loc["intent"]), loc["store"], os.path.dirname(loc["desired"])}
+    directories = (loc["memory"], loc["store"])
     for directory in directories:
         try:
             entries = os.scandir(directory)

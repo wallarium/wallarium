@@ -181,6 +181,15 @@ pub(crate) enum Connection {
     Present,
 }
 
+impl Connection {
+    fn after_a_leave(self) -> Self {
+        match self {
+            Self::Present => Self::Unknown,
+            known => known,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     WaitingForOutput,
@@ -265,11 +274,10 @@ pub(crate) struct Output {
     pub connection: Connection,
     pub generation: u64,
     pub running: bool,
-    /// Its launches are stopped until `recover` or another wallpaper. A doubt
-    /// about the end of a process is not recorded here: the process keeps it
-    /// (decision `shared/display-lifecycle-unit`).
-    pub recovery_required: Option<Problem>,
     pub last_failure: Option<Problem>,
+    /// The last failure when the present try was asked for: it is over once that
+    /// try shows. One since then is about the process before it, and stays.
+    pub(crate) failure_before: Option<Problem>,
 }
 
 impl Output {
@@ -315,8 +323,8 @@ impl Default for Output {
             connection: Connection::Unknown,
             generation: 0,
             running: false,
-            recovery_required: None,
             last_failure: None,
+            failure_before: None,
         }
     }
 }
@@ -432,15 +440,13 @@ impl Manager {
     }
 
     /// Only the concrete owner can attest that all failed owned scopes retired.
-    pub fn recovered(&mut self, name: &str) -> Result<()> {
-        let output = self.outputs.get_mut(name).context("unknown output")?;
-        ensure!(
-            output.pending.is_none(),
-            "candidate still requires retirement"
-        );
-        output.recovery_required = None;
-        output.running = false;
-        Ok(())
+    /// Nothing runs on `name` any more, unless a process prepares for it.
+    pub fn recovered(&mut self, name: &str) {
+        if let Some(output) = self.outputs.get_mut(name)
+            && output.pending.is_none()
+        {
+            output.running = false;
+        }
     }
 
     pub(crate) fn group_member_bound(
@@ -472,12 +478,24 @@ impl Manager {
         output.running = false;
         Ok(())
     }
+    /// The member on `name` lost its output.
     pub(crate) fn group_member_unbound(&mut self, name: &str) -> Result<()> {
+        self.group_member_off(name, Connection::Absent)
+    }
+
+    /// The member on `name` left it. That tells nothing about the monitor: what
+    /// was known to be away still is, what was there may be.
+    pub(crate) fn group_member_left(&mut self, name: &str) -> Result<()> {
+        let output = self.outputs.get(name).context("unknown group member")?;
+        self.group_member_off(name, output.connection.after_a_leave())
+    }
+
+    fn group_member_off(&mut self, name: &str, connection: Connection) -> Result<()> {
         let output = self.outputs.get_mut(name).context("unknown group member")?;
         // A running member withdrawn next to a bound candidate leaves the
         // output connected: the candidate is on it.
         if !output.candidate_bound() {
-            output.connection = Connection::Absent;
+            output.connection = connection;
         }
         output.running = false;
         if let Some(pending) = &mut output.pending {
@@ -523,12 +541,12 @@ impl Manager {
             return Ok(());
         }
         if output.pending.is_none() {
-            return self.group_member_unbound(name);
+            return self.group_member_left(name);
         }
         // An independent candidate that waits for the output keeps waiting.
         output.running = false;
         if !output.candidate_bound() {
-            output.connection = Connection::Absent;
+            output.connection = output.connection.after_a_leave();
         }
         Ok(())
     }
@@ -547,7 +565,6 @@ impl Manager {
             output.candidate.is_none(),
             "retire the previous candidate member before another"
         );
-        ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);
         let candidate = output.open(self.requests.next()?, assignment, now);
         Ok(output.candidate.insert(candidate).ticket)
     }
@@ -615,8 +632,6 @@ impl Manager {
             output.pending.is_none(),
             "cancel and retire the previous candidate before replacing it"
         );
-        ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);
-        output.last_failure = None;
         let pending = output.open(self.requests.next()?, assignment, now);
         Ok(output.pending.insert(pending).ticket)
     }
@@ -689,7 +704,6 @@ impl Manager {
             pending.phase == Phase::OldRetired,
             "old session retirement has not been acknowledged"
         );
-        ensure!(output.recovery_required.is_none(), OutputRecoveryRequired);
         let mut config = self.confirmed();
         config
             .assignments
@@ -751,46 +765,7 @@ impl Manager {
         if output.pending.is_some() || output.candidate.is_some() {
             return Ok(());
         }
-        self.group_member_unbound(name)
-    }
-
-    /// The launches of the output are stopped until `recover`: `code` names the
-    /// cause (decision `protocol/status-error-codes`), `reason` is its
-    /// diagnostic.
-    pub fn cleanup_refused(
-        &mut self,
-        name: &str,
-        code: ProblemCode,
-        reason: &str,
-    ) -> Result<Option<Pending>> {
-        Ok(self.record_refusal(name, code, reason)?.pending.take())
-    }
-
-    /// [`Self::cleanup_refused`] that releases only the affected ticket.
-    pub(crate) fn candidate_cleanup_refused(
-        &mut self,
-        name: &str,
-        ticket: Ticket,
-        code: ProblemCode,
-        reason: &str,
-    ) -> Result<()> {
-        self.record_refusal(name, code, reason)?;
-        self.cancel_ticket(name, ticket);
-        Ok(())
-    }
-
-    fn record_refusal(
-        &mut self,
-        name: &str,
-        code: ProblemCode,
-        reason: &str,
-    ) -> Result<&mut Output> {
-        ensure!(!reason.is_empty(), "invalid cleanup diagnostic");
-        let output = self.outputs.get_mut(name).context("unknown output")?;
-        let problem = problem(code, reason);
-        output.recovery_required = Some(problem.clone());
-        output.last_failure = Some(problem);
-        Ok(output)
+        self.group_member_left(name)
     }
 
     /// The last failure of the output: `code` names the cause, `reason` is
@@ -1031,6 +1006,11 @@ impl Drop for WakeOnWireExit<'_> {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum WorkerFailureCause {
     CompositorLost,
+    /// The graphics device was lost: usually the driver reset it. It wins over a
+    /// lost compositor, which such a reset often takes down as well.
+    GpuLost,
+    /// Video memory ran out and the device could not go on.
+    GpuOutOfMemory,
 }
 
 impl WorkerFailureCause {
@@ -1137,6 +1117,8 @@ struct WorkerState {
     /// Why the control thread takes no more commands: the first one refused.
     refused_command: std::sync::OnceLock<String>,
     exhausted: std::sync::OnceLock<ResourceLimit>,
+    /// How the process's graphics device ended, if it did before the run.
+    device_end: std::sync::OnceLock<wlr_render::DeviceEnd>,
     /// The source's preparation was cut short: its failure is no verdict
     /// about the wallpaper.
     preparation_interrupted: AtomicBool,
@@ -1803,6 +1785,7 @@ impl WorkerControl {
             finished: AtomicBool::new(false),
             refused_command: std::sync::OnceLock::new(),
             exhausted: std::sync::OnceLock::new(),
+            device_end: std::sync::OnceLock::new(),
             preparation_interrupted: AtomicBool::new(false),
             owned_work_started: AtomicBool::new(false),
             containment: std::sync::OnceLock::new(),
@@ -2405,6 +2388,25 @@ impl WorkerControl {
         let _ = self.0.exhausted.set(limit);
     }
 
+    /// Records how the graphics device ended: it explains the run's failure,
+    /// whichever error came out of it first.
+    pub(crate) fn device_ended(&self, end: wlr_render::DeviceEnd) {
+        let _ = self.0.device_end.set(end);
+    }
+
+    /// Why the run failed, for the manager. A lost card outranks a lost
+    /// compositor, which its reset often takes down; spent memory does not.
+    fn failure_cause(&self, error: &anyhow::Error) -> Option<WorkerFailureCause> {
+        use wlr_render::DeviceEnd;
+        let device = self.0.device_end.get();
+        if device == Some(&DeviceEnd::Lost) {
+            return Some(WorkerFailureCause::GpuLost);
+        }
+        WorkerFailureCause::from_error(error).or_else(|| {
+            (device == Some(&DeviceEnd::OutOfMemory)).then_some(WorkerFailureCause::GpuOutOfMemory)
+        })
+    }
+
     pub(crate) fn preparation_interrupted(&self) {
         self.0
             .preparation_interrupted
@@ -2450,7 +2452,7 @@ impl WorkerControl {
         if let Some(cause) = result
             .as_ref()
             .err()
-            .and_then(WorkerFailureCause::from_error)
+            .and_then(|error| self.failure_cause(error))
         {
             receipt["cause"] = json!(cause);
         }

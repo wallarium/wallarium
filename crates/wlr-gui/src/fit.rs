@@ -1,23 +1,18 @@
 //! Placement of a wallpaper on its monitor (`fit`, `position`): what the
-//! settings card offers and how a change of wallpaper keeps the choice valid.
+//! settings card offers. The settings file keeps it per monitor, and it acts on
+//! the wallpapers that take it.
 //!
 //! Protocol rules:
 //! - `cover` and the centre `[0.5, 0.5]` are defaults and are not written;
-//! - `position` with `contain` or `stretch` is refused `invalid-request`, so
-//!   the window never sends it;
-//! - a wallpaper whose `capabilities.fit` is `unsupported` refuses any `fit`
-//!   other than `cover` and any `position`, so a change to such a wallpaper
-//!   drops them, and [`Memory`] brings them back when the monitor returns to a
-//!   wallpaper that takes them.
+//! - `position` does nothing with `contain` or `stretch`, so the window does not
+//!   ask for it with them.
 //!
 //! The card is shown when the wallpaper offers a choice: at
 //! least two modes (`cover` at the centre is always taken, so Web, whose
 //! `capabilities.fit` is `unsupported`, has none). Which mode takes a
 //! `position` is the shared rule [`Fit::takes_position`].
 
-use std::collections::BTreeMap;
-
-use wlr_control::protocol::{Assignment, Fit, FitSupport, Inspect, Position, Request, Status};
+use wlr_control::protocol::{Assignment, Fit, FitSupport, Inspect, Position};
 
 /// Placement of one assignment, canonical: `position` only with `cover` and
 /// never the centre.
@@ -76,8 +71,7 @@ pub fn mode_from(code: i32) -> Fit {
     }
 }
 
-/// What a wallpaper takes, from `capabilities.fit`, as a `Copy` summary for
-/// [`crate::assign::Content`].
+/// What a wallpaper takes, from `capabilities.fit`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Takes {
     /// The wallpaper has not been inspected.
@@ -206,81 +200,14 @@ pub fn offer(inspect: Option<&Inspect>, current: &Fit) -> Offer {
     }
 }
 
-/// Makes the placement of `assignment` fit the new wallpaper: a placement it
-/// does not take falls back to the default (otherwise the change is
-/// refused). Called by [`crate::assign`] when the wallpaper changes.
-pub fn follow_content(assignment: &mut Assignment, takes: Takes) {
-    if takes.allows(&FitChoice::of(assignment)) == Some(false) {
-        FitChoice::default().write_to(assignment);
-    }
-}
-
-/// Placements dropped by a change to a wallpaper that does not take them,
-/// per output, to bring back when the output returns to one that does.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Memory(BTreeMap<String, FitChoice>);
-
-impl Memory {
-    /// The remembered placement of `output`.
-    pub fn get(&self, output: &str) -> Option<FitChoice> {
-        self.0.get(output).cloned()
-    }
-
-    /// The user set the placement of `output` themselves: nothing to bring back.
-    pub fn forget(&mut self, output: &str) {
-        self.0.remove(output);
-    }
-
-    /// Settles `request` (built by [`crate::assign::apply_request`] for a
-    /// wallpaper that takes `takes`) against the memory: a placement the
-    /// change drops is remembered; a remembered one comes back into a
-    /// default assignment when the new wallpaper takes it. `status` is the
-    /// state before the change.
-    pub fn settle(&mut self, status: Option<&Status>, takes: Takes, request: &mut Request) {
-        if takes == Takes::Uninspected {
-            return;
-        }
-        crate::assign::edit_assignments(request, |assignment| {
-            let output = assignment.output.clone();
-            let before = status
-                .and_then(|s| s.outputs.iter().find(|o| o.name == output))
-                .and_then(|o| o.desired.as_ref())
-                .map(FitChoice::of)
-                .unwrap_or_default();
-            let after = FitChoice::of(assignment);
-            if takes.allows(&before) == Some(false) {
-                // Dropped by `follow_content`.
-                self.0.insert(output, before);
-                return;
-            }
-            if !takes.any() {
-                // Still a wallpaper without placement: keep what is remembered.
-                return;
-            }
-            let Some(saved) = self.get(&output) else {
-                return;
-            };
-            if !after.is_default() {
-                // A placement of its own stands: nothing to bring back.
-                self.forget(&output);
-            } else if takes.allows(&saved) == Some(true) {
-                saved.write_to(assignment);
-                self.forget(&output);
-            }
-            // Otherwise this wallpaper does not take it either: keep waiting.
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use wlr_control::protocol::{
-        OutputStatus, PauseState, PlaybackRateSupport, ProjectKind, SharedSupport, Stage, Support,
-        Verdict, WallpaperCapabilities,
+        PlaybackRateSupport, ProjectKind, SharedSupport, Support, Verdict, WallpaperCapabilities,
     };
 
     use super::*;
-    use crate::assign::{ApplyChoice, Content, Settings, apply_request, settings_request};
+    use crate::assign::Settings;
 
     fn all() -> FitSupport {
         FitSupport::Supported {
@@ -322,61 +249,6 @@ mod tests {
         a
     }
 
-    fn status(assignments: Vec<Assignment>) -> Status {
-        Status {
-            outputs: assignments
-                .into_iter()
-                .map(|desired| OutputStatus {
-                    audio: None,
-                    desktop: None,
-                    last_rejected: None,
-                    applied_playback_rate: None,
-                    frames: None,
-                    name: desired.output.clone(),
-                    stage: Stage::Active,
-                    enabled: true,
-                    paused: PauseState::default(),
-                    confirmed: Some(desired.clone()),
-                    desired: Some(desired),
-                    last_failure: None,
-                    recovery: None,
-                    generation: Some(1),
-                    power: None,
-                    applied_interval_ms: None,
-                    applied_hz: None,
-                    transition: None,
-                    ..Default::default()
-                })
-                .collect(),
-            ..crate::test_support::empty_status()
-        }
-    }
-
-    fn choice(outputs: &[&str], project: &str, fit: &FitSupport) -> ApplyChoice {
-        ApplyChoice {
-            project: project.into(),
-            preset: None,
-            dependencies: Vec::new(),
-            assets: None,
-            outputs: outputs.iter().map(|o| (*o).to_owned()).collect(),
-            content: Some(Content::of(&inspect(fit.clone()))),
-        }
-    }
-
-    /// The one assignment of the requests of a wallpaper change, settled.
-    fn change(
-        status: &Status,
-        memory: &mut Memory,
-        outputs: &[&str],
-        project: &str,
-        fit: &FitSupport,
-    ) -> Assignment {
-        let choice = choice(outputs, project, fit);
-        let mut request = apply_request(Some(status), &choice).expect("request");
-        memory.settle(Some(status), Takes::of(fit), &mut request);
-        *crate::test_support::single(Ok::<_, ()>(request))
-    }
-
     fn top_left() -> Position {
         Position::from_units(0, 0).expect("in range")
     }
@@ -403,26 +275,13 @@ mod tests {
 
     #[test]
     fn switching_mode_in_settings_drops_position() {
-        let a = placed("DP-1", "/w/a", FitChoice::new(Fit::Cover, top_left()));
-        let st = status(vec![a.clone()]);
+        let mut a = placed("DP-1", "/w/a", FitChoice::new(Fit::Cover, top_left()));
         let settings = Settings {
             fit: FitChoice::new(Fit::Contain, top_left()),
             ..Settings::of(&a)
         };
-        let assignment =
-            crate::test_support::single(settings_request(Some(&st), "DP-1", &settings, None));
-        assert_eq!(
-            (assignment.fit.clone(), assignment.position),
-            (Fit::Contain, Position::CENTER)
-        );
-        // Back to cover: the position the settings kept returns.
-        let back = Settings {
-            fit: FitChoice::new(Fit::Cover, top_left()),
-            ..Settings::of(&assignment)
-        };
-        let mut again = (*assignment).clone();
-        back.write_to(&mut again);
-        assert_eq!(again.position, top_left());
+        settings.write_to(&mut a);
+        assert_eq!((a.fit, a.position), (Fit::Contain, Position::CENTER));
     }
 
     #[test]
@@ -456,88 +315,6 @@ mod tests {
             .visible
         );
         assert!(!offer(None, &Fit::Cover).visible, "not inspected yet");
-    }
-
-    #[test]
-    fn a_wallpaper_without_placement_drops_it_and_the_return_restores_it() {
-        let mut memory = Memory::default();
-        let stretched = placed(
-            "DP-1",
-            "/w/scene",
-            FitChoice::new(Fit::Stretch, Position::CENTER),
-        );
-        let st = status(vec![stretched]);
-
-        let on_web = change(&st, &mut memory, &["DP-1"], "/w/web", &web());
-        assert_eq!(FitChoice::of(&on_web), FitChoice::default(), "else refused");
-        assert_eq!(
-            memory.get("DP-1"),
-            Some(FitChoice::new(Fit::Stretch, Position::CENTER))
-        );
-
-        // Web to another Web wallpaper: still nothing to place, still remembered.
-        let st = status(vec![on_web]);
-        let other_web = change(&st, &mut memory, &["DP-1"], "/w/web2", &web());
-        assert!(FitChoice::of(&other_web).is_default());
-        assert!(memory.get("DP-1").is_some());
-
-        let st = status(vec![other_web]);
-        let back = change(&st, &mut memory, &["DP-1"], "/w/scene2", &all());
-        assert_eq!(back.fit, Fit::Stretch, "the choice comes back");
-        assert_eq!(memory.get("DP-1"), None, "and is used up");
-    }
-
-    #[test]
-    fn position_on_cover_is_dropped_and_restored_too() {
-        let mut memory = Memory::default();
-        let st = status(vec![placed(
-            "DP-1",
-            "/w/scene",
-            FitChoice::new(Fit::Cover, top_left()),
-        )]);
-        let on_web = change(&st, &mut memory, &["DP-1"], "/w/web", &web());
-        assert_eq!(on_web.position, Position::CENTER);
-        let st = status(vec![on_web]);
-        let back = change(&st, &mut memory, &["DP-1"], "/w/scene", &all());
-        assert_eq!(back.position, top_left());
-    }
-
-    #[test]
-    fn a_mode_the_new_wallpaper_does_not_list_falls_back() {
-        let mut memory = Memory::default();
-        let st = status(vec![placed(
-            "DP-1",
-            "/w/a",
-            FitChoice::new(Fit::Stretch, Position::CENTER),
-        )]);
-        let only = FitSupport::Supported {
-            modes: vec![Fit::Cover, Fit::Contain],
-        };
-        let a = change(&st, &mut memory, &["DP-1"], "/w/b", &only);
-        assert_eq!(a.fit, Fit::Cover);
-        // Not restored into a wallpaper that does not list it either.
-        let st = status(vec![a]);
-        let b = change(&st, &mut memory, &["DP-1"], "/w/c", &only);
-        assert_eq!(b.fit, Fit::Cover);
-        assert!(memory.get("DP-1").is_some());
-    }
-
-    #[test]
-    fn an_explicit_choice_is_not_overwritten_by_memory() {
-        let mut memory = Memory::default();
-        memory.0.insert(
-            "DP-1".into(),
-            FitChoice::new(Fit::Stretch, Position::CENTER),
-        );
-        let st = status(vec![placed(
-            "DP-1",
-            "/w/a",
-            FitChoice::new(Fit::Contain, Position::CENTER),
-        )]);
-        let a = change(&st, &mut memory, &["DP-1"], "/w/b", &all());
-        assert_eq!(a.fit, Fit::Contain);
-        memory.forget("DP-1");
-        assert_eq!(memory.get("DP-1"), None);
     }
 
     /// Web wallpapers take only `cover` at the centre: nothing to choose, so

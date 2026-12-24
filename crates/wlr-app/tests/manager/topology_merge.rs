@@ -6,17 +6,16 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use wlr_control::protocol::{Event, RejectedCode, Request, SeparateReason, TransactionPhase};
+use wlr_control::protocol::{Event, RejectedCode, SeparateReason, TransactionPhase};
 
 use super::seam;
 use crate::config::Assignment;
 use crate::manager::{Connection, Phase};
-use crate::manager_runtime::control::ControlConn;
 use crate::manager_runtime::group_edit::GroupEntry;
 use crate::manager_runtime::group_runtime::transitions::seam as runtime;
 use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
 use crate::manager_runtime::rejection::Subject;
-use crate::manager_runtime::tests::{Fixture, apply_request, memory_roots, write_memory};
+use crate::manager_runtime::tests::{Fixture, changes, memory_roots, run_accepted, write_memory};
 use crate::manager_runtime::topology::{Environment, PlannedProcess, TopologyPlan};
 use crate::manager_runtime::{Server, Stage};
 
@@ -43,7 +42,7 @@ fn same_wallpaper_planner() {
                 }
             }
             let together = environment.shared_processes && environment.shared_capability;
-            let processes = parts
+            let processes: Vec<_> = parts
                 .into_iter()
                 .flat_map(|(_, outputs)| {
                     if together && outputs.len() > 1 {
@@ -62,7 +61,7 @@ fn same_wallpaper_planner() {
                     }
                 })
                 .collect();
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -98,7 +97,7 @@ fn running(fixture: &mut Fixture, assignments: &[Assignment]) {
     }
 }
 
-/// Apply assignments through the versioned command core and accept the offer.
+/// Chooses `assignments`, of them only that of `output` if one is named.
 fn apply(
     server: &mut Server,
     output: Option<&str>,
@@ -107,19 +106,22 @@ fn apply(
     apply_with_manager(server, output, assignments, None)
 }
 
-/// [`apply`] with a `manager` section.
+/// [`apply`] with settings of the service.
 fn apply_with_manager(
     server: &mut Server,
     output: Option<&str>,
     assignments: &[Assignment],
     manager: Option<Value>,
 ) -> anyhow::Result<()> {
-    let manager = manager.map(|value| serde_json::from_value(value).unwrap());
-    server.handle_request(
-        &mut ControlConn::internal(),
-        apply_request(assignments, output, manager),
-        &wlr_platform::StopToken::default(),
-    )
+    let chosen = assignments.iter().cloned();
+    let chosen: Vec<_> = chosen
+        .filter(|assignment| output.is_none_or(|output| assignment.output == output))
+        .collect();
+    let request = match manager {
+        Some(manager) => changes::choose_with(&chosen, &serde_json::from_value(manager).unwrap()),
+        None => changes::choose(&chosen),
+    };
+    run_accepted(server, request).map(drop)
 }
 
 fn groups(server: &Server) -> Vec<GroupEntry> {
@@ -156,7 +158,7 @@ fn transactions(server: &Server) -> Vec<(String, TransactionPhase, Option<Reject
         .collect()
 }
 
-/// `set-assignment` B on the wallpaper A shows: one Shared process A+B at
+/// The choice for B of the wallpaper A shows: one Shared process A+B at
 /// once. Two generations fit: a candidate prepares next to A's process,
 /// which keeps showing until the candidate's first frames.
 #[test]
@@ -171,8 +173,8 @@ fn b_on_the_wallpaper_of_running_a_merges_make_before_break() {
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert_eq!(server.candidate_fits("a"), CandidateFit::Fits);
     assert_eq!(runtime::starts(), ["a"], "a candidate next to A and B");
-    assert!(server.launches.contains(&Launch::Group("a".into())));
-    assert!(!server.launches.contains(&Launch::Output("B".into())));
+    assert!(server.launches().contains(&Launch::Group("a".into())));
+    assert!(!server.launches().contains(&Launch::Output("B".into())));
     assert!(shows(server, "A"), "A keeps showing until the first frames");
     assert!(shows(server, "B"), "B's old wallpaper too");
     for name in ["A", "B"] {
@@ -193,10 +195,10 @@ fn b_on_the_wallpaper_of_running_a_merges_make_before_break() {
     );
 }
 
-/// Two generations do not fit: A and B leave their processes first (A
-/// blinks) and the Shared process starts once they are free.
+/// Two generations do not fit: A goes on with the wallpaper it shows, and B gets
+/// a process of its own.
 #[test]
-fn a_merge_that_does_not_fit_is_break_before_make() {
+fn a_merge_that_does_not_fit_keeps_the_outputs_apart() {
     runtime::assume_candidate_starts(true);
     let mut fixture = fixture();
     fixture.low_memory();
@@ -204,14 +206,13 @@ fn a_merge_that_does_not_fit_is_break_before_make() {
     running(&mut fixture, std::slice::from_ref(&a));
     let server = &mut fixture.server;
     apply(server, Some("B"), &[on(&a, "B")]).expect("the merge is accepted");
-    assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert!(runtime::starts().is_empty(), "no candidate");
-    assert_eq!(server.active["A"].stage, Stage::Retiring, "A goes first");
-    assert!(server.launches.contains(&Launch::Group("a".into())));
+    assert_eq!(server.active["A"].stage, Stage::Active, "A stays");
+    assert_eq!(server.alone().collect::<Vec<_>>(), ["B"]);
 }
 
 #[test]
-fn a_merge_with_memory_below_the_estimate_is_break_before_make_with_the_reason() {
+fn a_merge_with_memory_below_the_estimate_keeps_the_outputs_apart() {
     let mut fixture = fixture();
     let a = fixture.assignment("A");
     running(&mut fixture, std::slice::from_ref(&a));
@@ -238,13 +239,10 @@ fn a_merge_with_memory_below_the_estimate_is_break_before_make_with_the_reason()
         matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("MemAvailable 2560 MiB")),
         "unexpected merge fit: {fit:?}"
     );
-    assert_eq!(
-        server.merge_switch("a", &outputs),
-        GroupSwitch::BreakBeforeMake
-    );
+    assert_eq!(server.merge_switch("a", &outputs), GroupSwitch::Apart);
 }
 
-/// One `apply` of the same wallpaper on two free outputs: one Shared
+/// One choice of the same wallpaper on two free outputs: one Shared
 /// process, no separate launch or retirement on the way.
 #[test]
 fn one_apply_on_two_outputs_launches_one_process() {
@@ -255,7 +253,7 @@ fn one_apply_on_two_outputs_launches_one_process() {
     apply(server, None, &[a.clone(), on(&a, "B")]).expect("accepted");
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert_eq!(runtime::launches(), ["a"]);
-    assert!(server.launches.is_empty(), "nothing else owed");
+    assert!(server.launches().is_empty(), "nothing else owed");
     assert!(server.active.is_empty() && server.candidates.is_empty());
 }
 
@@ -276,7 +274,7 @@ fn the_start_runs_two_equal_outputs_in_one_process() {
         .expect("restored");
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert_eq!(runtime::launches(), ["a"]);
-    assert!(server.launches.is_empty());
+    assert!(server.launches().is_empty());
 }
 
 /// Review K0-1: `shared_processes` false -> true is a transition by
@@ -294,12 +292,14 @@ fn turning_shared_processes_on_merges_with_an_event_per_output() {
     fixture.server.desktop.set_manager(settings).unwrap();
     running(&mut fixture, &[a.clone(), on(&a, "B"), c]);
     let server = &mut fixture.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":true}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(true),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     let accepted = server.revision;
     assert!(server.desktop.manager().shared_processes);
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
@@ -335,12 +335,14 @@ fn a_failed_merge_from_the_setting_restores_it() {
     fixture.server.desktop.set_manager(settings).unwrap();
     running(&mut fixture, &[a.clone(), on(&a, "B")]);
     let server = &mut fixture.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":true}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(true),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     let rolled = server
         .reject_assignment(
             &Subject::Group("a".into()),
@@ -412,9 +414,7 @@ fn a_merge_failing_before_its_first_frame_leaves_a_showing() {
             ),
         ]
     );
-    // Whatever stopped meanwhile (break-before-make) starts again on its own.
-    assert!(server.launches.contains(&Launch::Output("A".into())));
-    assert!(server.launches.contains(&Launch::Output("B".into())));
+    assert!(server.launches().is_empty(), "both kept their processes");
 }
 
 /// A plain apply assigns A's wallpaper to the absent B (review F5b).
@@ -437,7 +437,7 @@ fn an_absent_output_is_not_merged() {
         .connection = Connection::Absent;
     apply(server, Some("B"), &[on(&a, "B")]).expect("accepted");
     assert!(groups(server).is_empty(), "B is not merged");
-    assert!(!server.launches.contains(&Launch::Group("a".into())));
+    assert!(!server.launches().contains(&Launch::Group("a".into())));
     assert!(runtime::starts().is_empty(), "no candidate next to A");
     let candidate = &server.candidates["B"];
     let pending = server.state.outputs["B"].pending.as_ref().unwrap();
@@ -564,7 +564,7 @@ fn restore_starts_the_outputs_next_to_a_missing_wallpaper() {
             assert_eq!(groups(server), [group("a", &["A", "B"])]);
             assert!(
                 runtime::launches().contains(&"a".to_owned())
-                    || server.launches.contains(&Launch::Group("a".into()))
+                    || server.launches().contains(&Launch::Group("a".into()))
             );
         } else {
             assert!(server.candidates.contains_key("A"));
@@ -600,10 +600,10 @@ fn restore_starts_the_group_next_to_a_group_without_its_wallpaper() {
 
     assert!(
         runtime::launches().contains(&"a".to_owned())
-            || server.launches.contains(&Launch::Group("a".into()))
+            || server.launches().contains(&Launch::Group("a".into()))
     );
     assert!(!runtime::launches().contains(&"c".to_owned()));
-    assert!(!server.launches.contains(&Launch::Group("c".into())));
+    assert!(!server.launches().contains(&Launch::Group("c".into())));
     for name in ["C", "D"] {
         let failure = server.state.outputs[name].last_failure.as_ref().unwrap();
         assert_eq!(failure.code, ProblemCode::RestoreFailed, "{name}");
@@ -634,7 +634,9 @@ fn a_join_is_accepted_next_to_a_group_without_its_wallpaper() {
     apply(server, Some("E"), &[on(&a, "E")]).expect("E joins A and B without C's wallpaper");
     let three = [group("a", &["A", "B", "E"]), group("c", &["C", "D"])];
     assert_eq!(groups(server), three);
-    apply(server, Some("F"), &[on(&c, "F")]).expect_err("C's wallpaper is gone");
+    // C's wallpaper is gone: the file may name it, but F shows nothing.
+    apply(server, Some("F"), &[on(&c, "F")]).expect("accepted");
+    assert!(!server.desired.contains_key("F"));
     assert_eq!(groups(server), three);
 }
 
@@ -652,7 +654,7 @@ fn a_merge_leaves_other_outputs_alone() {
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
     assert!(shows(server, "C"));
     assert_eq!(server.active["C"].ticket, before);
-    assert!(!server.launches.contains(&Launch::Output("C".into())));
+    assert!(!server.launches().contains(&Launch::Output("C".into())));
 }
 
 /// A Shared process refused its content after preparing it (the
@@ -682,7 +684,7 @@ fn no_second_merge_after_a_restart() {
                 outputs: together,
             });
         }
-        TopologyPlan { processes }
+        TopologyPlan::from_iter(processes)
     });
     let mut fixture = Fixture::new();
     let root = fixture.root.clone();
@@ -691,7 +693,8 @@ fn no_second_merge_after_a_restart() {
     let assignments = [a.clone(), on(&a, "B")];
     {
         let store = crate::config::Store::open(&state).unwrap();
-        let mut server = Server::restore(store, &state, false).unwrap();
+        let mut server =
+            Server::restore(store, &state, crate::desktop_id::DesktopId::for_test(1)).unwrap();
         server.memory_roots = memory_roots(&root);
         server.recovery.test_capability(&root);
         server.desired = assignments
@@ -713,7 +716,8 @@ fn no_second_merge_after_a_restart() {
     }
     // The manager restarts: the cache is read before anything is planned.
     let store = crate::config::Store::reopen(&state).unwrap();
-    fixture.server = Server::restore(store, &state, false).unwrap();
+    fixture.server =
+        Server::restore(store, &state, crate::desktop_id::DesktopId::for_test(1)).unwrap();
     fixture.server.memory_roots = memory_roots(&root);
     fixture.server.installation = crate::manager_runtime::install::Installation::fixture(&root);
     fixture.server.recovery.test_capability(&root);
@@ -730,7 +734,7 @@ fn no_second_merge_after_a_restart() {
     assert!(groups(server).is_empty(), "no second merge");
     assert!(runtime::launches().is_empty());
     assert_eq!(
-        server.launches,
+        server.launches(),
         ["A", "B"]
             .map(|name| Launch::Output(name.to_owned()))
             .into()
@@ -748,7 +752,7 @@ fn no_second_merge_after_a_restart() {
     );
 }
 
-/// Review K0-1: an `apply` that turns `shared_processes` on and changes an
+/// Review K0-1: a change that turns `shared_processes` on and changes an
 /// assignment is one step planned with the NEW setting. B gets A's
 /// wallpaper: A and B merge at once (make-before-break), each output whose
 /// process changes owes its event, and both show until the first frames.
@@ -850,7 +854,7 @@ fn an_apply_turning_shared_processes_on_rolls_back_to_the_previous_setting() {
     );
 }
 
-/// Review F3 (a): an `apply` that only turns `shared_processes` on, with
+/// Review F3 (a): a change that only turns `shared_processes` on, with
 /// the assignments A and B already show, merges them by the new setting.
 #[test]
 fn an_apply_turning_shared_processes_on_alone_merges() {
@@ -875,7 +879,7 @@ fn an_apply_turning_shared_processes_on_alone_merges() {
     assert!(shows(server, "A") && shows(server, "B"));
 }
 
-/// Review F3 (2): `shared_processes` true -> false by `apply` detaches the
+/// Review F3 (2): `shared_processes` true -> false by a change detaches the
 /// outputs of a Shared process; each owes its event, and its fallback
 /// carries the previous setting (a failure before the first frame of its own
 /// process turns the setting back on and the plan merges it again).
@@ -956,10 +960,8 @@ fn a_merge_rollback_returns_the_output_to_its_previous_group() {
     apply(server, None, &[a.clone(), on(&a, "C")]).expect("A and C merge");
     assert_eq!(groups(server), [group("a", &["A", "C"])]);
     // "a" runs (its launch is no longer owed).
-    server.launches.clear();
     apply(server, Some("C"), &[on(&d, "C")]).expect("C joins D");
     assert_eq!(groups(server), [group("c", &["C", "D"])]);
-    server.launches.clear();
     let rolled = server
         .reject_assignment(
             &Subject::Group("c".into()),
@@ -970,14 +972,17 @@ fn a_merge_rollback_returns_the_output_to_its_previous_group() {
     assert!(rolled);
     assert_eq!(groups(server), [group("a", &["A", "C"])]);
     assert!(
-        server.launches.contains(&Launch::Group("a".into())),
+        server.launches().contains(&Launch::Group("a".into())),
         "the process of C is owed: {:?}",
-        server.launches
+        server.launches()
     );
-    assert!(server.launches.contains(&Launch::Output("D".into())));
+    assert!(
+        !server.launches().contains(&Launch::Output("D".into())),
+        "D kept its process"
+    );
 }
 
-/// Review F4: `set-settings` that fails after its Store write (here the
+/// Review F4: a change of the service that fails after its Store write (here the
 /// launch of the merged process) keeps the accepted setting in memory, as
 /// on disk and in the plan; each output it touched ends `failed` once.
 #[test]
@@ -992,12 +997,14 @@ fn a_settings_commit_failing_after_the_write_keeps_the_setting() {
     let server = &mut fixture.server;
     server.enabled = ["A", "B"].map(String::from).into();
     let revision = server.revision;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":true}}),
-        )
-        .expect("the command is accepted even though the launch fails");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(true),
+            ..Default::default()
+        }),
+    )
+    .expect("the command is accepted even though the launch fails");
     assert_eq!(server.revision, revision + 1, "the change was written");
     assert!(
         server.desktop.manager().shared_processes,
@@ -1027,14 +1034,13 @@ fn pointer_toggle_assignment_merge_owes_one_terminal_per_output() {
     runtime::assume_candidate_starts(true);
     let mut fixture = Fixture::new();
     fixture.server.recovery.test_capability(&fixture.root);
-    let mut a = fixture.scene_assignment("A");
+    let a = fixture.scene_assignment("A");
     std::fs::write(
         a.project.join("scene.json"),
         br#"{"general":{"cameraparallax":true},"objects":[]}"#,
     )
     .unwrap();
-    let mut b = on(&a, "B");
-    b.pointer = false;
+    let b = on(&a, "B");
     running(&mut fixture, &[a.clone(), b]);
     let server = &mut fixture.server;
     assert!(
@@ -1044,16 +1050,11 @@ fn pointer_toggle_assignment_merge_owes_one_terminal_per_output() {
             .is_empty()
     );
 
-    a.pointer = false;
-    let wire = a.to_wire();
+    let mut still = a.clone();
+    still.pointer = false;
+    let request = changes::edit([(&a, &still)]);
     let revision = server.revision + 1;
-    server
-        .handle_request(
-            &mut ControlConn::internal(),
-            Request::set_assignment(wire).unwrap(),
-            &wlr_platform::StopToken::default(),
-        )
-        .expect("the assignment change is accepted");
+    run_accepted(server, request).expect("the change is accepted");
     assert_eq!(server.revision, revision);
     let groups = groups(server);
     assert_eq!(groups.len(), 1);
@@ -1123,12 +1124,12 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
         br#"{"type":"video","file":"clip.mp4"}"#,
     )
     .unwrap();
-    let web = fixture.assignment("WEB");
-    let mut opted_out = on(&reading, "OPTED-OUT");
+    let web = fixture.web_assignment("WEB");
+    let mut opted_out = fixture.scene_assignment("OPTED-OUT");
     opted_out.pointer = false;
-    std::fs::write(
-        web.project.join("project.json"),
-        br#"{"type":"web","file":"index.html"}"#,
+    std::fs::copy(
+        reading.project.join("scene.json"),
+        opted_out.project.join("scene.json"),
     )
     .unwrap();
     running(
@@ -1150,12 +1151,14 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
         .collect();
 
     let server = &mut fixture.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"pointer":false}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            pointer: Some(false),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     assert!(!server.desktop.manager().pointer);
     assert_eq!(
         server
@@ -1175,12 +1178,14 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
         assert_eq!(server.rejections.owed(name), None);
     }
 
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"pointer":true}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            pointer: Some(true),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     for name in ["READING", "UNREADABLE", "WEB"] {
         assert!(
             server.active[name].launched.pointer_enabled,
@@ -1194,12 +1199,7 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
 #[test]
 fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
     let mut fixture = Fixture::new();
-    let web = fixture.assignment("A");
-    std::fs::write(
-        web.project.join("project.json"),
-        br#"{"type":"web","file":"index.html"}"#,
-    )
-    .unwrap();
+    let web = fixture.web_assignment("A");
     running(&mut fixture, &[web.clone(), on(&web, "B")]);
     for worker in fixture.server.active.values_mut() {
         worker.launched.takes_pointer = true;
@@ -1208,12 +1208,14 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
     runtime::record_separate_starts();
 
     let server = &mut fixture.server;
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"pointer":false}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            pointer: Some(false),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     assert!(!server.desktop.manager().pointer);
     assert_eq!(runtime::separate_starts().len(), 2);
 
@@ -1223,6 +1225,8 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
     server.assignment_committed("A", &shown);
     assert_eq!(server.rejections.owed("A"), None);
     assert!(server.rejections.owed("B").is_some());
+    // Both recorded starts are over.
+    runtime::record_separate_starts();
     assert!(
         server
             .reject_assignment(
@@ -1233,5 +1237,5 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
             .unwrap()
     );
     assert!(server.desktop.manager().pointer);
-    assert!(server.launches.contains(&Launch::Output("A".into())));
+    assert!(server.launches().contains(&Launch::Output("A".into())));
 }

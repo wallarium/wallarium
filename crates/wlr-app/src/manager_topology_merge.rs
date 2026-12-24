@@ -13,16 +13,12 @@
 //! and the process starts on free outputs.
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
 use wlr_control::protocol::SeparateReason;
 
 use super::super::Server;
 use super::super::group_edit::{Desired, GroupEntry};
 use super::super::group_runtime::output_owners::{GroupSlot, Owner};
-use super::super::group_runtime::{
-    GroupSwitch,
-    transitions::{CommitTopology, group_retiring},
-};
+use super::super::group_runtime::transitions::group_retiring;
 use super::super::topology::{
     Environment, PlannedProcess, ProjectFacts, RefusalCache, TopologyFacts, TopologyPlan,
     plan_topology,
@@ -41,6 +37,15 @@ pub(crate) struct TopologyInputs {
     shared_capability: bool,
     running_recipes: BTreeMap<String, Assignment>,
     refusal_cache: RefusalCache,
+    blocked: BTreeMap<String, Option<Home>>,
+    alone: BTreeSet<String>,
+}
+
+/// The process an output shows or prepares its wallpaper in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Home {
+    Separate(String),
+    Shared(String),
 }
 
 /// Test seam: a planner instead of [`plan_topology`] on this thread, so the
@@ -100,6 +105,14 @@ pub(crate) mod seam {
     }
 }
 
+/// Outputs that no other shares a process with.
+fn separate(outputs: Vec<String>) -> impl Iterator<Item = PlannedProcess> {
+    outputs.into_iter().map(|output| PlannedProcess::Separate {
+        output,
+        reason: SeparateReason::Alone,
+    })
+}
+
 impl Server {
     /// Absent outputs keep their process until their intent changes. After
     /// the last ticket is released, the live watch can tell us that a
@@ -135,25 +148,33 @@ impl Server {
     /// process it has (review F5b, decision `shared/merge-make-before-break`):
     /// a monitor going away and coming back changes nothing. A whole Shared
     /// process switching to the same recipe can take its waiting members
-    /// along (decision `shared/group-candidate-absent-output`).
+    /// along (decision `shared/group-candidate-absent-output`). An output that
+    /// needs `recover` does not hold the others back ([`Self::topology_plan`]).
     pub(crate) fn planned(
         &self,
         assignments: &BTreeMap<String, Assignment>,
         enabled: &BTreeSet<String>,
     ) -> Desired {
-        self.planned_with(assignments, enabled, self.desktop.manager())
+        self.planned_with(
+            assignments,
+            enabled,
+            self.desktop.manager(),
+            &BTreeSet::new(),
+        )
     }
 
-    /// [`Self::planned`] with the settings a command proposes to commit.
+    /// [`Self::planned`] with the settings a command proposes to commit and the
+    /// outputs whose requirement it answers once it is accepted.
     pub(crate) fn planned_with(
         &self,
         assignments: &BTreeMap<String, Assignment>,
         enabled: &BTreeSet<String>,
         settings: ManagerPower,
+        answered: &BTreeSet<String>,
     ) -> Desired {
         let groups = self
-            .topology_plan(assignments, enabled, settings)
-            .processes
+            .topology_plan(assignments, enabled, settings, answered)
+            .processes()
             .into_iter()
             .filter_map(|process| match process {
                 PlannedProcess::Shared { id, outputs } => Some(GroupEntry {
@@ -183,11 +204,18 @@ impl Server {
                 .filter(|name| self.output_absent(name))
                 .cloned()
                 .collect(),
+            alone: self.alone().cloned().collect(),
             shared_processes: self.desktop.manager().shared_processes,
             pointer: self.desktop.manager().pointer,
             shared_capability: self.can_plan_shared(),
             running_recipes: self.running_recipes(),
             refusal_cache: self.refusals.cache().clone(),
+            blocked: self
+                .enabled
+                .iter()
+                .filter(|name| self.launch_blocked(name))
+                .map(|name| (name.clone(), self.home_as_planned(name, &self.desired)))
+                .collect(),
         }
     }
 
@@ -196,14 +224,20 @@ impl Server {
     /// the plan over the current intent, the topology in effect as its
     /// previous one, so it is the plan the manager runs.
     pub(crate) fn separate_reasons(&self) -> BTreeMap<String, SeparateReason> {
-        self.topology_plan(&self.desired, &self.enabled, self.desktop.manager())
-            .processes
-            .into_iter()
-            .filter_map(|process| match process {
-                PlannedProcess::Separate { output, reason } => Some((output, reason)),
-                PlannedProcess::Shared { .. } => None,
-            })
-            .collect()
+        let answered = BTreeSet::new();
+        self.topology_plan(
+            &self.desired,
+            &self.enabled,
+            self.desktop.manager(),
+            &answered,
+        )
+        .processes()
+        .into_iter()
+        .filter_map(|process| match process {
+            PlannedProcess::Separate { output, reason } => Some((output, reason)),
+            PlannedProcess::Shared { .. } => None,
+        })
+        .collect()
     }
 
     fn can_plan_shared(&self) -> bool {
@@ -216,28 +250,168 @@ impl Server {
 
     /// The topology plan of `assignments` over the `enabled` outputs, with
     /// the current topology as the previous one.
+    ///
+    /// A Shared process launches only when none of its members needs `recover`.
+    /// So one that is planned with such a member and others does without it
+    /// (decision `shared/plan-around-blocked-outputs`): an empty member leaves
+    /// the plan, one that still shows stays where it shows. A process whose
+    /// every member needs `recover` stays planned and says so. `answered`: the
+    /// outputs whose requirement the command being planned answers.
     fn topology_plan(
         &self,
         assignments: &BTreeMap<String, Assignment>,
         enabled: &BTreeSet<String>,
         settings: ManagerPower,
+        answered: &BTreeSet<String>,
+    ) -> TopologyPlan {
+        let blocked: BTreeMap<&String, Option<Home>> = enabled
+            .iter()
+            .filter(|name| !answered.contains(*name) && self.launch_blocked(name))
+            .map(|name| (name, self.home_as_planned(name, assignments)))
+            .collect();
+        let alone: BTreeSet<String> = self
+            .alone()
+            .filter(|name| !answered.contains(*name))
+            .cloned()
+            .collect();
+        if blocked.is_empty() {
+            return self.plan_outputs(assignments, enabled, settings, &alone);
+        }
+        let mut launchable = enabled.clone();
+        loop {
+            let mut plan = self.plan_outputs(assignments, &launchable, settings, &alone);
+            let left_out: Vec<String> = plan
+                .shared()
+                .values()
+                .filter(|outputs| outputs.iter().any(|name| !blocked.contains_key(name)))
+                .flatten()
+                .filter(|name| blocked.get(name) == Some(&None))
+                .cloned()
+                .collect();
+            if left_out.is_empty() {
+                self.keep_blocked_pictures(&mut plan, assignments, &blocked);
+                return plan;
+            }
+            launchable.retain(|name| !left_out.contains(name));
+        }
+    }
+
+    /// The process that shows `name`, or prepares it, with the wallpaper that
+    /// `assignments` gives it. One that shows another wallpaper is no reason to
+    /// stay: its id belongs to those who still want what it shows.
+    fn home_as_planned(
+        &self,
+        name: &str,
+        assignments: &BTreeMap<String, Assignment>,
+    ) -> Option<Home> {
+        let owners = self.owners(name);
+        let wanted = assignments.get(name)?;
+        let facts = ProjectFacts::with_running(&self.groups);
+        match owners.showing.or(owners.preparing)? {
+            Owner::Member { id, slot, .. } => {
+                let group = match slot {
+                    GroupSlot::Running => self.groups.get(id)?,
+                    GroupSlot::Candidate => self.group_candidates.get(id)?,
+                };
+                let (_, shown) = group.shown_members().find(|(member, _)| *member == name)?;
+                facts
+                    .same_recipe(shown, wanted)
+                    .then(|| Home::Shared(id.to_owned()))
+            }
+            Owner::Independent { .. } => Some(Home::Separate(name.to_owned())),
+        }
+    }
+
+    /// Splits each Shared process that has members to launch and `blocked`
+    /// ones that show: these keep the process they show in, together with the
+    /// members it already shows as planned, and the rest gets its own.
+    fn keep_blocked_pictures(
+        &self,
+        plan: &mut TopologyPlan,
+        assignments: &BTreeMap<String, Assignment>,
+        blocked: &BTreeMap<&String, Option<Home>>,
+    ) {
+        let mut ids = self.free_process_ids(plan);
+        for (id, outputs) in plan.shared().clone() {
+            let homes: BTreeSet<&Home> = outputs
+                .iter()
+                .filter_map(|name| blocked.get(name)?.as_ref())
+                .collect();
+            if homes.is_empty() || outputs.iter().all(|name| blocked.contains_key(name)) {
+                continue;
+            }
+            let (stay, rest): (Vec<_>, Vec<_>) = outputs
+                .iter()
+                .map(|name| {
+                    let home = match blocked.get(name) {
+                        Some(home) => home.clone(),
+                        None => self.home_as_planned(name, assignments),
+                    };
+                    (name.clone(), home.filter(|home| homes.contains(home)))
+                })
+                .partition(|(_, home)| home.is_some());
+            // The others first: the id can be that of a home.
+            let rest: Vec<String> = rest.into_iter().map(|(name, _)| name).collect();
+            if rest.len() > 1 {
+                let id = if homes.contains(&Home::Shared(id.clone())) {
+                    ids.next().expect("ids never end")
+                } else {
+                    id
+                };
+                plan.put(PlannedProcess::Shared { id, outputs: rest });
+            } else {
+                separate(rest).for_each(|process| plan.put(process));
+            }
+            for (name, home) in stay {
+                match home {
+                    Some(Home::Shared(id)) => plan.put(PlannedProcess::Shared {
+                        id,
+                        outputs: vec![name],
+                    }),
+                    _ => separate(vec![name]).for_each(|process| plan.put(process)),
+                }
+            }
+        }
+    }
+
+    /// Internal ids that neither the current topology nor `plan` uses.
+    fn free_process_ids(&self, plan: &TopologyPlan) -> impl Iterator<Item = String> + use<> {
+        let mut used: BTreeSet<String> = self
+            .desired_edit()
+            .groups
+            .iter()
+            .map(|group| group.id.clone())
+            .chain(self.groups.keys().cloned())
+            .collect();
+        used.extend(plan.shared().keys().cloned());
+        (1_usize..)
+            .map(|index| format!("auto-{index}"))
+            .filter(move |id| !used.contains(id))
+    }
+
+    /// [`Self::topology_plan`] over outputs that can all launch.
+    fn plan_outputs(
+        &self,
+        assignments: &BTreeMap<String, Assignment>,
+        enabled: &BTreeSet<String>,
+        settings: ManagerPower,
+        alone: &BTreeSet<String>,
     ) -> TopologyPlan {
         let environment = Environment {
             shared_processes: settings.shared_processes,
             pointer: settings.pointer,
             shared_capability: self.can_plan_shared(),
         };
-        let mut previous = self.desired_topology();
-        let facts = ProjectFacts::with_running(&self.groups).with_pointer_memo(self);
+        let mut previous = self.desired_topology().shared().clone();
+        let facts = ProjectFacts::with_running(&self.groups)
+            .with_pointer_memo(self)
+            .with_alone(alone);
         let mut switching_absent: BTreeSet<&str> = BTreeSet::new();
         if environment.shared_processes && environment.shared_capability {
             // A whole group's new recipe is planned with its waiting members
             // too. Otherwise even two compatible outputs would split as soon
             // as one changed wallpaper while its monitor was unplugged.
-            for process in &previous.processes {
-                let PlannedProcess::Shared { outputs, .. } = process else {
-                    continue;
-                };
+            for outputs in previous.values() {
                 let mut absent = outputs
                     .iter()
                     .filter(|name| self.output_absent(name))
@@ -281,18 +455,10 @@ impl Server {
             self.reserve_absent_members(&mut plan, assignments, enabled, settings);
             return plan;
         }
-        let planned_ids: BTreeSet<String> = previous
-            .processes
-            .iter()
-            .filter_map(|process| match process {
-                PlannedProcess::Shared { id, .. } => Some(id.clone()),
-                PlannedProcess::Separate { .. } => None,
-            })
-            .collect();
         // A plan can replace a process while its members still show. Keep
         // that process eligible for its old recipe until the handoff.
         for (id, group) in &self.groups {
-            if planned_ids.contains(id) || group_retiring(group) {
+            if previous.contains_key(id) || group_retiring(group) {
                 continue;
             }
             let outputs = group
@@ -305,22 +471,20 @@ impl Server {
                     )
                 })
                 .map(|(name, _)| name.to_owned())
-                .collect::<Vec<_>>();
+                .collect::<BTreeSet<_>>();
             if !outputs.is_empty() {
-                previous.processes.push(PlannedProcess::Shared {
-                    id: id.clone(),
-                    outputs,
-                });
+                previous.insert(id.clone(), outputs);
             }
         }
-        let mut plan = plan_topology(&shown, &facts, environment, &refused, Some(&previous));
+        let mut plan = plan_topology(&shown, &facts, environment, &refused, &previous);
         self.reserve_absent_members(&mut plan, assignments, enabled, settings);
         plan
     }
 
     /// Keep the seats of gone members that were left out of the plan.
-    /// If the plan fills any of those seats, its new members use a
-    /// separate part (a process of their own when only one remains).
+    /// If the plan fills any of those seats, or gives their process another
+    /// wallpaper, its new members use a separate part (a process of their own
+    /// when only one remains).
     fn reserve_absent_members(
         &self,
         plan: &mut TopologyPlan,
@@ -333,66 +497,48 @@ impl Server {
             return;
         }
         let current = self.desired_edit();
-        let mut used: BTreeSet<String> = current
-            .groups
-            .iter()
-            .map(|group| group.id.clone())
-            .collect();
-        used.extend(plan.processes.iter().filter_map(|process| match process {
-            PlannedProcess::Shared { id, .. } => Some(id.clone()),
-            PlannedProcess::Separate { .. } => None,
-        }));
-        let mut ids = (1_usize..).map(|index| format!("auto-{index}"));
+        let facts = ProjectFacts::with_running(&self.groups);
+        let fits = |one: &String, other: &String| {
+            one == other || facts.same_recipe(&assignments[one], &assignments[other])
+        };
+        let mut ids = self.free_process_ids(plan);
         for (id, mut members) in kept {
             members.retain(|name| plan.process_of(name).is_none());
-            if members.is_empty() {
-                continue;
-            }
-            let Some(outputs) = plan.processes.iter_mut().find_map(|process| match process {
-                PlannedProcess::Shared {
-                    id: planned,
-                    outputs,
-                } if *planned == id => Some(outputs),
-                _ => None,
-            }) else {
-                plan.processes.push(PlannedProcess::Shared {
-                    id,
-                    outputs: members,
-                });
+            let Some(first) = members.first().cloned() else {
                 continue;
             };
-            let seats = GroupLimits::MAX_MEMBERS - members.len();
-            let overflow = if outputs.len() > seats {
+            members.retain(|name| fits(&first, name));
+            let mut outputs: Vec<String> = plan
+                .shared()
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            let seats = if outputs.iter().all(|name| fits(&first, name)) {
+                GroupLimits::MAX_MEMBERS - members.len()
+            } else {
+                0
+            };
+            if outputs.len() > seats {
                 let previous = current.group(&id);
                 outputs
                     .sort_by_key(|name| previous.is_none_or(|group| !group.members.contains(name)));
-                outputs.split_off(seats)
-            } else {
-                Vec::new()
-            };
-            outputs.extend(members);
-            outputs.sort();
-            match overflow.len() {
-                0 => {}
-                1 => plan.processes.extend(overflow.into_iter().map(|output| {
-                    PlannedProcess::Separate {
-                        output,
-                        reason: SeparateReason::Alone,
-                    }
-                })),
-                _ => {
-                    let id = ids
-                        .find(|candidate| !used.contains(candidate))
-                        .expect("only finitely many Shared process ids are used");
-                    plan.processes.push(PlannedProcess::Shared {
-                        id,
+                let overflow = outputs.split_off(seats);
+                if overflow.len() == 1 {
+                    separate(overflow).for_each(|process| plan.put(process));
+                } else {
+                    plan.put(PlannedProcess::Shared {
+                        id: ids.next().expect("ids never end"),
                         outputs: overflow,
                     });
                 }
             }
+            plan.put(PlannedProcess::Shared {
+                id,
+                outputs: members,
+            });
         }
-        plan.processes
-            .sort_by(|a, b| a.first_output().cmp(b.first_output()));
     }
 
     /// The gone outputs (`Connection::Absent`) among the `enabled` ones that
@@ -484,89 +630,12 @@ impl Server {
                     reason: reason.clone(),
                 }),
         );
-        TopologyPlan { processes }
+        processes.into_iter().collect()
     }
 
     /// The topology in effect: the plan the current desired state carries.
     pub(crate) fn desired_topology(&self) -> TopologyPlan {
         self.topology_of(&self.desired_edit(), &self.enabled)
-    }
-
-    /// `outputs` join the Shared process of internal group `into` (new or
-    /// running; transition 1). The process's launch is owed; it starts a
-    /// candidate next to what the outputs show and takes them off their
-    /// previous processes after its first frames (`launch_group`,
-    /// `RetiringOld`). Break-before-make (nothing to keep, or two generations
-    /// do not fit): the outputs leave their previous processes now and the
-    /// process starts once they are free. A running `into` whose generation
-    /// must change is retired or replaced by its own reconcile.
-    pub(in crate::manager_runtime) fn apply_merge(
-        &mut self,
-        into: &str,
-        outputs: &[String],
-    ) -> Result<()> {
-        // A rollback can put a member back in the process that still shows
-        // its assignment. There is no handoff to start for that member.
-        if outputs.iter().all(|name| {
-            matches!(
-                self.owners(name).showing,
-                Some(Owner::Member { id, slot: GroupSlot::Running, .. }) if id == into
-            ) && self
-                .desired
-                .get(name)
-                .is_some_and(|assignment| self.group_member_shows(name, assignment))
-        }) {
-            return Ok(());
-        }
-        if !self.queue_group_launch(into) {
-            return Ok(());
-        }
-        // The owed launch will choose its switch once the withdrawn output
-        // has completed its handoff. Even a merge that cannot fit must wait.
-        if outputs.iter().any(|name| {
-            self.candidates
-                .get(name)
-                .is_some_and(|worker| self.completing_audio_visual_handoff(name, worker.ticket))
-        }) {
-            return Ok(());
-        }
-        match self.merge_switch(into, outputs) {
-            GroupSwitch::MakeBeforeBreak => Ok(()),
-            GroupSwitch::BreakBeforeMake => self.release_displaced(into, outputs),
-        }
-    }
-
-    /// Applies the accepted settings globally. A change in Shared topology
-    /// uses the same durable commit as an apply carrying manager settings.
-    pub(in crate::manager_runtime) fn commit_settings(
-        &mut self,
-        conn: &mut super::super::control::ControlConn<'_>,
-        config: &serde_json::Value,
-    ) -> Result<()> {
-        let Some(next) = crate::config::power::ManagerPower::from_document(config)? else {
-            return conn.finish(self);
-        };
-        let previous = self.desktop.manager();
-        if next.shared_processes == previous.shared_processes && next.pointer == previous.pointer {
-            if next != previous {
-                self.persist_with_manager(next, self.runtime_active())?;
-            }
-            return conn.finish(self);
-        }
-        let current = self.desired_edit();
-        let work = self.prepare_desired_with_settings(
-            CommitTopology::Assignments(&current.assignments),
-            self.enabled.clone(),
-            &super::super::group_runtime::Intent {
-                touched: BTreeSet::new(),
-                again: BTreeSet::new(),
-                start: true,
-            },
-            Some(next),
-            None,
-            &BTreeSet::new(),
-        )?;
-        conn.finish_before_worker_io(self, work)
     }
 }
 

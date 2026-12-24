@@ -12,7 +12,7 @@ use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
 use crate::manager_runtime::rejection::Subject;
-use crate::manager_runtime::tests::run_accepted;
+use crate::manager_runtime::tests::{changes, run_accepted};
 use wlr_control::protocol::RejectedCode::{ActivationFailed, Superseded};
 use wlr_control::protocol::TransactionPhase::{Committed, Failed};
 use wlr_control::protocol::{
@@ -75,7 +75,7 @@ fn another_wallpaper_prepares_a_candidate_next_to_the_running_generation() {
         "a candidate start was asked"
     );
     // Owed until the candidate becomes the group's generation.
-    assert!(server.launches.contains(&Launch::Group(id)));
+    assert!(server.launches().contains(&Launch::Group(id)));
 }
 
 #[test]
@@ -89,13 +89,14 @@ fn two_generations_that_do_not_fit_take_the_old_path() {
         matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("MemAvailable")),
         "unexpected group fit: {fit:?}"
     );
-    assert_eq!(server.group_switch("desk"), GroupSwitch::BreakBeforeMake);
+    // For the same wallpaper nothing goes.
+    assert_eq!(server.group_switch("desk"), GroupSwitch::Apart);
     apply_project(server, &other).expect("the new generation waits for the old one");
     let id = planned_group(server, &["A", "B"]);
     assert_ne!(id, "desk");
     let group = &server.groups["desk"];
     assert!(group.members.iter().all(|member| member.stop_requested));
-    assert!(server.launches.contains(&Launch::Group(id)));
+    assert!(server.launches().contains(&Launch::Group(id)));
     assert!(seam::starts().is_empty(), "no candidate");
 }
 
@@ -149,8 +150,11 @@ fn web_candidate_of_another_project_is_estimated_from_its_shape() {
 fn nothing_shown_to_keep_is_break_before_make() {
     let mut fixture = running();
     let server = &mut fixture.base.server;
-    server.groups.get_mut("desk").unwrap().worker.stage = Stage::Preparing;
-    assert_eq!(server.groups["desk"].worker.stage, Stage::Preparing);
+    let group = server.groups.get_mut("desk").unwrap();
+    group.worker.stage = Stage::Preparing;
+    for member in &mut group.members {
+        member.stage = MemberStage::Preparing;
+    }
     assert_eq!(server.group_switch("desk"), GroupSwitch::BreakBeforeMake);
 }
 
@@ -317,7 +321,7 @@ fn another_wallpaper_keeps_a_waiting_member_in_the_group() {
         running_untouched(server),
         "A's first frame is still pending"
     );
-    assert!(!server.launches.contains(&Launch::Output("B".into())));
+    assert!(!server.launches().contains(&Launch::Output("B".into())));
     assert!(seam::separate_starts().is_empty());
     server.output_owners_invariant().unwrap();
 }
@@ -380,16 +384,14 @@ fn an_unclean_displaced_worker_delays_only_its_own_output_until_the_scope_proves
     let server = fixture.server();
     let reply = run_accepted(
         server,
-        Request::SetSettings {
-            manager: ManagerSettings {
-                shared_processes: Some(true),
-                ..ManagerSettings::default()
-            },
-        },
+        changes::service(&ManagerSettings {
+            shared_processes: Some(true),
+            ..ManagerSettings::default()
+        }),
     )
     .unwrap();
     let ServerFrame::Result {
-        reply: Reply::Status(status),
+        reply: Reply::Changed { status, .. },
         ..
     } = reply
     else {
@@ -420,7 +422,10 @@ fn an_unclean_displaced_worker_delays_only_its_own_output_until_the_scope_proves
             && !server.recovery.has_generation(old_b.request)
     });
     let server = fixture.server();
-    assert!(server.output_requires_recovery("A"));
+    assert!(
+        !server.output_requires_recovery("A"),
+        "its scope may still tell"
+    );
     assert!(server.recovery_requirement("B").is_none());
     assert_eq!(
         server.group_candidates["desk"].candidate_phase,
@@ -511,7 +516,7 @@ fn a_newer_command_supersedes_the_live_candidate() {
     );
     assert!(running_untouched(server), "the running generation stays");
     let next = planned_group(server, &["A", "B"]);
-    assert!(server.launches.contains(&Launch::Group(next.clone())));
+    assert!(server.launches().contains(&Launch::Group(next.clone())));
     // The rollback target is still what is shown, not the superseded
     // candidate's assignment.
     let subject = Subject::Group(next);
@@ -544,7 +549,7 @@ fn going_back_to_the_shown_wallpaper_keeps_the_running_generation() {
     assert_eq!(server.groups["desk"].worker.ticket, running);
     assert!(running_untouched(server));
     assert!(
-        server.launches.is_empty(),
+        server.launches().is_empty(),
         "the running generation shows it already"
     );
     server.output_owners_invariant().unwrap();
@@ -566,7 +571,7 @@ fn stop_retires_the_candidate_too() {
             .iter()
             .all(|member| member.stop_requested)
     );
-    assert!(!server.launches.contains(&Launch::Group("desk".into())));
+    assert!(!server.launches().contains(&Launch::Group("desk".into())));
 }
 
 fn stop_members(server: &mut Server, outputs: &[&str]) {
@@ -957,17 +962,11 @@ fn assert_removal_through_candidate_commit(phase: CandidatePhase) {
         .expected
         .address
         .ticket;
-    let reply = run_accepted(
-        server,
-        Request::RemoveAssignment {
-            outputs: OutputSet::new(vec!["A".into()]).unwrap(),
-        },
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::show_nothing(&["A"])).unwrap();
     assert!(matches!(
         reply,
         ServerFrame::Result {
-            reply: Reply::Accepted { .. },
+            reply: Reply::Changed { .. },
             ..
         }
     ));
@@ -1028,15 +1027,9 @@ fn removing_showing_candidate_members_reports_only_the_failed_detach() {
     seam::fail_next_member_stop("A");
     let server = fixture.server();
     let before_remove = server.revision;
-    let reply = run_accepted(
-        server,
-        Request::RemoveAssignment {
-            outputs: OutputSet::new(vec!["A".into(), "B".into()]).unwrap(),
-        },
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::show_nothing(&["A", "B"])).unwrap();
     let ServerFrame::Result {
-        reply: Reply::Accepted { revision, .. },
+        reply: Reply::Changed { revision, .. },
         ..
     } = reply
     else {
@@ -1132,7 +1125,7 @@ fn a_resource_failure_retries_once_break_before_make() {
             .all(|member| member.stop_requested),
         "the running generation retires first"
     );
-    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert_eq!(server.group_switch("desk"), GroupSwitch::BreakBeforeMake);
 }
 
@@ -1186,7 +1179,7 @@ fn a_shared_process_planned_out_of_name_order_rolls_back() {
 /// refuse it) falls back to break-before-make once: the running generation
 /// retires and no further poll asks for a candidate again.
 #[test]
-fn a_candidate_that_does_not_start_falls_back_to_break_before_make_once() {
+fn a_candidate_that_does_not_start_leaves_the_picture() {
     let mut fixture = running();
     let other = fixture.base.scene_assignment("C").project;
     let server = &mut fixture.base.server;
@@ -1202,16 +1195,12 @@ fn a_candidate_that_does_not_start_falls_back_to_break_before_make_once() {
         !server.group_candidates.contains_key(&id),
         "the candidate did not start"
     );
-    assert!(
-        server.groups["desk"]
-            .members
-            .iter()
-            .all(|member| member.stop_requested),
-        "the running generation retires: break-before-make"
-    );
-    assert!(server.launches.contains(&Launch::Group(id.clone())));
+    assert!(running_untouched(server), "the picture stays");
     for _ in 0..3 {
         server.launch_owed(false).unwrap();
     }
-    assert_eq!(seam::starts(), [id], "no candidate is started again");
+    assert_eq!(seam::starts(), [id], "it is tried again after a pause only");
+    for name in ["A", "B"] {
+        assert!(server.state.outputs[name].last_failure.is_some(), "{name}");
+    }
 }

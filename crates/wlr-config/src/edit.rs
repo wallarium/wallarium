@@ -55,7 +55,7 @@ pub enum Change {
 
 impl Change {
     /// Sections from the top of the file, and the key.
-    fn path(&self) -> (Vec<String>, String) {
+    pub(crate) fn path(&self) -> (Vec<String>, String) {
         let (sections, key) = match self {
             Self::Monitor(name, setting) => {
                 (vec!["monitor".to_owned(), name.to_string()], setting.key())
@@ -228,7 +228,75 @@ impl<'a> Slot<'a> {
     }
 
     fn replace(&self, value: &Value) -> String {
-        self.cut(self.spans().1, &value.to_string())
+        self.replace_in_list(value)
+            .unwrap_or_else(|| self.cut(self.spans().1, &value.to_string()))
+    }
+
+    /// The new list, if it is the old one without some values and with others
+    /// after them: only those are cut out and put in, so that the comments of
+    /// the rest stay. The comment of a value that goes stays too, as with a key.
+    fn replace_in_list(&self, value: &Value) -> Option<String> {
+        let old = self.item(self.key)?.as_array()?;
+        let mut wanted = value.as_array()?.iter().peekable();
+        let mut last_kept = None;
+        let mut gone = Vec::new();
+        for value in old {
+            let same = |next: &&Value| next.as_str().is_some() && next.as_str() == value.as_str();
+            if wanted.next_if(same).is_some() {
+                last_kept = Some(value.span()?.end);
+            } else {
+                gone.push(value.span()?);
+            }
+        }
+        // Without a kept value there is nothing to put another one after.
+        let last_kept = last_kept?;
+        let mut cuts = Vec::new();
+        let last = old.iter().last()?.span()?;
+        if last.end > last_kept && self.comma_after(last.end).is_none() {
+            // The last kept value ends the list now, which had no comma there.
+            cuts.extend(self.comma_after(last_kept));
+        }
+        for place in gone {
+            let comma = self.comma_after(place.end);
+            let end = comma.as_ref().map_or(place.end, |comma| comma.end);
+            let (start, line_end) = (self.line_start(place.start), self.line_end(end));
+            let alone = [&self.text[start..place.start], &self.text[end..line_end]]
+                .iter()
+                .all(|rest| rest.trim().is_empty())
+                && self.text[place.end..end].trim_matches(' ').len() <= 1;
+            if alone {
+                cuts.push(start..self.next_line(end));
+            } else {
+                cuts.push(place);
+                cuts.extend(comma);
+            }
+        }
+        let added: String = wanted.map(|value| format!(", {value}")).collect();
+        let mut text = self.text.to_owned();
+        // From the end, so that the earlier places stay right.
+        cuts.sort_unstable_by_key(|place| std::cmp::Reverse(place.start));
+        for place in cuts.iter().filter(|place| place.start >= last_kept) {
+            text.replace_range(place.clone(), "");
+        }
+        text.insert_str(last_kept, &added);
+        for place in cuts.iter().filter(|place| place.start < last_kept) {
+            text.replace_range(place.clone(), "");
+        }
+        Some(text)
+    }
+
+    /// The comma after the value that ends at `at`, with the blanks behind it.
+    fn comma_after(&self, at: usize) -> Option<Range<usize>> {
+        let comma = at + self.skip_blank(at);
+        let rest = self.text[comma..].strip_prefix(',')?;
+        let blank = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        // Blanks in front of a comment stay with it.
+        let blank = if rest[blank..].starts_with('#') {
+            0
+        } else {
+            blank
+        };
+        Some(comma..comma + 1 + blank)
     }
 
     fn remove(&self) -> String {

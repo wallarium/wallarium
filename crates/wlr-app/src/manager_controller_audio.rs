@@ -900,8 +900,7 @@ impl Server {
                 || self.output_held_by_group(name)
                 || self.recovery.closed(worker.ticket)
                 || self.recovery.partial_output(name)
-                || self.recovery.retry_pending(name)
-                || self.recovery.apply_queued(name)
+                || self.restart_pending(name)
                 || self.launch_owed_for(name)
                 || self.quarantine.iter().any(|worker| worker.output == *name)
                 || (visible && self.output_desktop_paused(name))
@@ -1247,27 +1246,37 @@ impl Server {
             slot.stop();
             return Ok(true);
         }
-        self.state.cleanup_refused(
+        self.stop_launches(
             name,
+            super::attempt::StopKind::Repeats,
             wlr_control::protocol::ProblemCode::AudioFailed,
             &reason,
         )?;
+        self.state.cancel(name);
         if let Some(revision) = visual_handoff {
-            self.recovery.block(name, &reason);
             self.fail_audio_handoff_transaction(name, revision, &reason);
         }
         if let Some(worker) = self.candidates.get_mut(name) {
             worker.error.get_or_insert_with(|| reason.clone());
-            let _ = stop_worker(worker);
+            let _ = {
+                let failed = Leave::failed(worker);
+                stop_worker(worker, failed)
+            };
         }
         if let Some(worker) = self.active.get_mut(name) {
             worker.error.get_or_insert_with(|| reason.clone());
             let _ = if withdrawing {
                 // Let the active poll observe the old worker's receipts with
                 // the failed slot back in place.
-                request_worker_stop(worker, Ok(()))
+                {
+                    let failed = Leave::failed(worker);
+                    request_worker_stop(worker, failed, Ok(()))
+                }
             } else {
-                stop_worker(worker)
+                {
+                    let failed = Leave::failed(worker);
+                    stop_worker(worker, failed)
+                }
             };
         }
         Ok(false)
@@ -1324,7 +1333,10 @@ impl Server {
         // as such once the transition is done.
         if let Some(worker) = self.candidates.get_mut(name) {
             worker.error = Some(reason.to_owned());
-            let _ = stop_worker(worker);
+            let _ = {
+                let failed = Leave::failed(worker);
+                stop_worker(worker, failed)
+            };
         }
         self.state.cancel(name);
         let mut refused = self.state.failed(
@@ -1381,7 +1393,7 @@ impl Server {
             );
             // A candidate already retiring (or gone) is only refused once.
             if self.group_candidates.contains_key(id) {
-                self.abort_group_candidate(id, &reason)?;
+                self.abort_group_candidate(id, Leave::for_its_sound(), &reason)?;
             }
         } else {
             // The slot cancels its candidate before the manager refuses the change.
@@ -1620,7 +1632,8 @@ impl Server {
                         slot.phase = Phase::RetiringOld;
                         // The hosted-audio handoff has ended: the old process
                         // parks or stops now, never before its sound moved.
-                        if self.leave_output(name)
+                        let shown = self.candidates.get(name).and_then(Shown::by);
+                        if shown.is_some_and(|shown| self.leave_output(name, shown))
                             && let Some(candidate) = self.candidates.get_mut(name)
                         {
                             candidate.deadline = candidate
@@ -1752,7 +1765,10 @@ impl Server {
                 }
                 ensure!(old.is_some(), "{reason}");
                 candidate.error = Some(reason.into());
-                let _ = stop_worker(candidate);
+                let _ = {
+                    let failed = Leave::failed(candidate);
+                    stop_worker(candidate, failed)
+                };
                 self.state.cancel(name);
                 self.state.failed(
                     name,
@@ -2023,13 +2039,6 @@ impl Server {
             .get(name)
             .is_none_or(|slot| slot.phase == Phase::Live)
     }
-    /// Recovery waits only for the audio owners of the outputs it recovers.
-    /// Another output's live actor is not a leftover of this failure.
-    pub(super) fn recovery_audio_retired(&self, assignments: &[Assignment]) -> bool {
-        assignments
-            .iter()
-            .all(|assignment| !self.audio.contains_key(&assignment.output))
-    }
     /// Hands the hosted sound of Shared group `key` (`@shared:<id>`) from its
     /// running generation `from` to its make-before-break candidate `to`
     /// once the running one reached `RetiringOld` (decision `shared/group-make-before-break`). Until then
@@ -2100,8 +2109,8 @@ impl Server {
             && !(slot.request != request && slot.generation_handoff)
         {
             let restarting = group_id(key).is_some_and(|id| {
-                self.recovery.retry_pending(key)
-                    && !self.separating.contains(id)
+                self.group_restarts(id)
+                    && !self.group_gives_way(id)
                     && !self.group_muted(id)
                     && self.shared_desired.as_ref().is_some_and(|shared| {
                         shared.specifications().iter().any(|specification| {
@@ -2245,7 +2254,7 @@ impl Server {
                     && old.ticket == ticket
                     && old.stage != Stage::Retiring
                 {
-                    let _ = stop_worker(old);
+                    let _ = stop_worker(old, Leave::after_its_withdrawal());
                 }
             } else {
                 slot.handover_pending |= slot.handover_old_visual.is_some();

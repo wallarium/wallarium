@@ -3,6 +3,7 @@
 
 use super::*;
 use anyhow::Context as _;
+use serde_json::json;
 
 #[test]
 fn a_full_inspect_pool_is_busy() {
@@ -362,20 +363,6 @@ fn assignment_round_trips_through_wire() {
 }
 
 #[test]
-fn set_assignment_refusal_names_output() {
-    let mut assignment = protocol::Assignment::new("A", "/w");
-    assignment.fps = Some(0);
-    let error = validate(&Request::set_assignment(assignment).unwrap()).unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    let message = error.message;
-    assert!(
-        message.contains("invalid assignment of output A"),
-        "{message}"
-    );
-    assert!(message.contains("fps must be in 1..240"), "{message}");
-}
-
-#[test]
 fn refusal_keeps_error_context_and_carries_its_code() {
     let marked =
         anyhow::Error::new(Refusal::new(ErrorCode::PendingTransaction, "pending")).context("outer");
@@ -409,6 +396,7 @@ fn status(revision: u64) -> Status {
         outputs: Vec::new(),
         wallpapers: Vec::new(),
         settings: protocol::ManagerSettings::default(),
+        config: None,
         installation: wlr_control::protocol::InstallationStatus::default(),
         diagnostics: None,
     }
@@ -628,35 +616,17 @@ fn power_is_reported_only_while_a_display_process_presents() {
     }
 }
 
-/// Each assignment command requires a divisor for `refresh-divisor` mode.
+/// The mode `refresh-divisor` needs its divisor.
 #[test]
-fn refresh_divisor_without_divisor_is_refused_by_every_assignment_command() {
-    let mut legacy = protocol::Assignment::new("DP-1", "/w/aurora");
-    legacy.fps_mode = protocol::FpsMode::RefreshDivisor;
-    legacy.fps = Some(60);
-    let invalid = |request: Request| {
-        let error = validate(&request).expect_err("refresh-divisor without a divisor is refused");
-        assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
-    };
-    invalid(Request::Apply {
-        config: protocol::DesiredConfig {
-            assignments: vec![legacy.clone()],
-            wallpapers: Default::default(),
-            manager: None,
-        },
-        outputs: None,
-    });
-    invalid(Request::set_assignment(legacy.clone()).unwrap());
-    assert!(
-        Assignment::from_wire(&legacy).is_err(),
-        "the typed validator refuses it too"
-    );
-    // With its divisor the same assignment passes every command.
-    legacy.fps = None;
-    legacy.divisor = Some(2);
-    assert!(validate(&Request::set_assignment(legacy.clone()).unwrap()).is_ok());
+fn refresh_divisor_without_divisor_is_refused() {
+    let mut assignment = protocol::Assignment::new("DP-1", "/w/aurora");
+    assignment.fps_mode = protocol::FpsMode::RefreshDivisor;
+    assignment.fps = Some(60);
+    assert!(Assignment::from_wire(&assignment).is_err());
+    assignment.fps = None;
+    assignment.divisor = Some(2);
     assert_eq!(
-        Assignment::from_wire(&legacy).unwrap().fps_mode,
+        Assignment::from_wire(&assignment).unwrap().fps_mode,
         wlr_platform::FpsMode::RefreshDivisor(
             wlr_platform::RefreshDivisor::new(2).expect("2 is a valid divisor")
         )

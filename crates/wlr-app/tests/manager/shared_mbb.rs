@@ -10,6 +10,7 @@
 //! (chunk 1), the path choice (chunk 3) and the sound handoff (chunk 4) are
 //! not exercised here: the fixture holds both generations itself.
 use super::*;
+use crate::manager_runtime::group_runtime::transitions::Intent;
 use crate::manager_runtime::group_runtime::{
     CANDIDATE_PREPARE_DEADLINE, CandidatePhase, GroupSwitch,
 };
@@ -262,7 +263,7 @@ impl MbbFixture {
     }
 
     /// The saved intent moves to the candidate's wallpaper and its fallback
-    /// is armed, as `set-assignment` on the group does.
+    /// is armed, as a choice for the group does.
     pub(super) fn arm(&mut self) -> std::path::PathBuf {
         let previous = self.server().desired_edit();
         let other = self.select_candidate_assignment();
@@ -307,7 +308,11 @@ impl MbbFixture {
                 Some(member.expected.address.ticket),
                 "the running member keeps its ticket"
             );
-            assert!(output.recovery_required.is_none());
+            assert!(
+                server
+                    .launch_stop(&member.expected.address.output)
+                    .is_none()
+            );
         }
         assert!(received_commands(&mut self.running_peer).is_empty());
     }
@@ -466,6 +471,8 @@ fn an_unplugged_unchanged_member_does_not_hold_the_next_generation() {
                 touched: ["B".to_owned()].into(),
                 again: BTreeSet::new(),
                 start: true,
+                asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             &mut BTreeMap::new(),
         )
@@ -525,8 +532,8 @@ fn contract_stubs_fit_and_switch_make_before_break() {
     assert!(!server.start_group_candidate("desk").unwrap());
 }
 
-/// The group's scope does not admit a second generation yet (chunk 1): the
-/// start falls back to break-before-make and leaves no candidate ticket.
+/// The group's scope does not admit a second generation: the start fails and
+/// leaves no candidate ticket.
 #[test]
 fn a_refused_candidate_launch_leaves_no_candidate_tickets() {
     let mut fixture = MbbFixture::new();
@@ -542,7 +549,7 @@ fn a_refused_candidate_launch_leaves_no_candidate_tickets() {
         );
     }
     server.quarantine.push(candidate.worker);
-    assert!(!server.start_group_candidate("desk").unwrap());
+    server.start_group_candidate("desk").unwrap_err();
     assert!(server.group_candidates.is_empty());
     assert!(
         server
@@ -723,7 +730,7 @@ fn a_candidate_refused_before_activate_keeps_the_running_generation() {
     fixture.assert_running_untouched();
     let server = fixture.server();
     assert!(server.last_error.is_none(), "{:?}", server.last_error);
-    assert!(server.launches.is_empty(), "no relaunch: nothing stopped");
+    assert!(server.launches().is_empty(), "no relaunch: nothing stopped");
     assert!(
         server
             .state
@@ -903,7 +910,6 @@ fn a_shared_failure_before_the_first_frame_names_the_action_on_each_output() {
     let mut group = fixture.group.take().unwrap();
     group.worker.stage = Stage::Preparing;
     let server = &mut fixture.base.server;
-    server.recovery.change_intent(RESTART_KEY).unwrap();
     let reason = "assignment 0 (output \"A\"): unknown config field \"properties\"";
     server.fail_group(&mut group, reason.into(), None).unwrap();
     let status = server.wire_status(&mut super::super::control::WireCache::default());

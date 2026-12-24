@@ -4,15 +4,15 @@
 //! A child of the controller module, like `rate_ui`. The logic (rows, hits,
 //! texts, the request) is in [`wlr_gui::knobs`] and [`wlr_gui::multi_knob`] and
 //! tested there; this file moves events in and views out. A release or a key
-//! sends one `set-assignment` of the touched monitors at once, without the
+//! sends one change of the touched monitors at once, without the
 //! panel's «Apply»; the form takes what was sent as its new base
-//! (`Form::committed`), so a later «Apply» neither reverts it nor conflicts
-//! with it (decision `gui/multi-knob-slider`, «UI»).
+//! (`Form::committed`), so a later «Apply» does not revert it (decision `gui/multi-knob-slider`, «UI»).
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use wlr_control::protocol::{PowerMode, PowerPolicy};
 use wlr_gui::{
     assign::Settings,
+    change::Edit,
     errors,
     knobs::{self, HoverPart, Kind, Ranges, Row, RowView, Source},
     multi_edit::{Field, values_line},
@@ -295,26 +295,23 @@ impl App {
             self.refresh_knobs();
             return;
         }
-        let request = knobs::command(
+        let edit = knobs::command(
             kind,
             &changes,
             &self.knobs.sources,
             self.status.as_ref(),
             self.form.bases(),
         );
-        match request {
-            Ok(request) => {
+        match edit {
+            Ok(edit) => {
                 let edits = knobs::edits(kind, &changes, &self.knobs.sources);
-                self.knob_sent(kind, &edits, &request);
-                if kind == Kind::Rate {
-                    self.record_rate_choice(&request);
-                }
+                self.knob_sent(kind, &edits, &edit);
                 let output = changes
                     .iter()
                     .map(|c| c.monitor.clone())
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.send(request, Pending::Knob { output });
+                self.ask(&edit, Vec::new(), Pending::Knob { output });
             }
             Err(error) => self.error_toast(15, errors::assign_key(&error), &error.to_string()),
         }
@@ -332,14 +329,14 @@ impl App {
             return;
         }
         match knobs::settings_command(self.status.as_ref(), &edits, self.form.bases()) {
-            Ok(request) => {
-                self.knob_sent(Kind::FrameRate, &edits, &request);
+            Ok(edit) => {
+                self.knob_sent(Kind::FrameRate, &edits, &edit);
                 let output = edits
                     .iter()
                     .map(|(name, _)| name.clone())
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.send(request, Pending::Knob { output });
+                self.ask(&edit, Vec::new(), Pending::Knob { output });
             }
             Err(error) => self.error_toast(15, errors::assign_key(&error), &error.to_string()),
         }
@@ -347,13 +344,8 @@ impl App {
     }
 
     /// The form takes what a knob sent; the field's controls follow it.
-    fn knob_sent(
-        &mut self,
-        kind: Kind,
-        edits: &[(String, Settings)],
-        request: &wlr_control::protocol::Request,
-    ) {
-        self.form.committed(edits, request);
+    fn knob_sent(&mut self, kind: Kind, edits: &[(String, Settings)], asked: &Edit) {
+        self.form.committed(edits, asked);
         if edits.is_empty() {
             return;
         }

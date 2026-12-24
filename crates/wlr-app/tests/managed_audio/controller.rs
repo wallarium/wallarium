@@ -578,7 +578,7 @@ impl Launching {
         assert_eq!(worker.stage, Stage::Active);
         assert!(!worker.audio_hosted && worker.audio_detached.is_some());
         let output = &server.state.outputs["A"];
-        assert!(output.pending.is_none() && output.recovery_required.is_none());
+        assert!(output.pending.is_none() && server.launch_stop("A").is_none());
         assert_eq!(
             server.output_sound_status("A").expect("sound status").state,
             wlr_control::protocol::AudioState::Disabled
@@ -1162,34 +1162,6 @@ fn second_output_of_owned_audio_group_is_not_hosted_and_cannot_stall_confirmatio
     );
 }
 
-/// A failed output's recovery waits only for its own audio owner, not for the
-/// live actor of another output.
-#[test]
-fn recovery_waits_only_for_audio_owner_of_recovered_output() {
-    let mut fixture = Fixture::new();
-    let a = fixture.assignment("A");
-    fixture.server.set_test_volume(&a, 30, false);
-    let b = fixture.assignment("B");
-    fixture.install(vec![a.clone(), b.clone()]);
-    let (output, _events, _commands) = audio::Output::cpu_channel();
-    let mut live = slot(output, &a, 100);
-    live.phase = Phase::Live;
-    fixture.server.audio.insert("A".into(), live);
-    assert!(
-        !fixture
-            .server
-            .recovery_audio_retired(std::slice::from_ref(&a)),
-        "the output's own audio actor must retire first"
-    );
-    assert!(
-        fixture
-            .server
-            .recovery_audio_retired(std::slice::from_ref(&b)),
-        "a sibling's live audio does not block recovery"
-    );
-    fixture.server.audio.clear();
-}
-
 /// Every command frame the peer of a worker has received so far.
 fn sent_commands(peer: &mut UnixStream) -> Vec<String> {
     use std::io::Read;
@@ -1251,7 +1223,8 @@ impl SoundHandoverFixture {
         old.ticket.request = 101;
         old.visual = crate::manager_runtime::VisualRecord::reported(binding(), true);
         let server = &mut fixture.server;
-        for (assignment, worker) in [(&owner, leaving), (&successor, old)] {
+        for (assignment, mut worker) in [(&owner, leaving), (&successor, old)] {
+            worker.launched.sound = server.wallpaper_audio_for(assignment);
             server
                 .recovery
                 .test_hold_unfenced_generation(&assignment.output, worker.ticket);
@@ -1431,7 +1404,6 @@ fn changing_the_owners_assignment_hands_over_sound_before_preparing_its_replacem
         seam::hand_in_output_candidate(b);
         let server = &mut handover.fixture.server;
         server.desired.insert("A".into(), next.clone());
-        server.launches.insert(Launch::Output("A".into()));
         server.launch_owed(false).unwrap();
         assert!(!server.audio.contains_key("A"), "{change}");
         assert_eq!(server.audio["B"].actor_epoch, 100, "{change}");
@@ -1472,9 +1444,8 @@ fn replacement_waits_for_the_departing_actor_to_join_when_nobody_can_take_it() {
     let old_pid = server.active["A"].owned.id();
     let launch = Launch::Output("A".into());
     server.desired.insert("A".into(), next.clone());
-    server.launches.insert(launch.clone());
     server.launch_owed(false).unwrap();
-    assert!(server.launches.contains(&launch));
+    assert!(server.launches().contains(&launch));
     assert!(!server.candidates.contains_key("A"));
     assert_eq!(server.audio["A"].phase, Phase::Stopping);
     assert_eq!(ledger_audio(server, 100), "Submitted(100)");
@@ -1499,7 +1470,7 @@ fn replacement_waits_for_the_departing_actor_to_join_when_nobody_can_take_it() {
         );
         thread::yield_now();
     }
-    assert!(!server.launches.contains(&launch));
+    assert!(!server.launches().contains(&launch));
     assert!(!server.audio.contains_key("A"));
     assert_eq!(ledger_audio(server, 100), "Retired(100)");
     assert_eq!(server.active["A"].owned.id(), old_pid);
@@ -1546,7 +1517,7 @@ fn a_crashed_owner_hands_over_sound_and_its_restart_is_silent() {
     let successor = server.candidates["B"].ticket;
     let _clock = handover.prepare(successor);
     let server = &mut handover.fixture.server;
-    assert!(server.recovery_audio_retired(std::slice::from_ref(&owner)));
+    assert!(!server.audio.contains_key(&owner.output));
     let restart = Ticket {
         request: 200,
         connection: 0,
@@ -1599,7 +1570,9 @@ fn an_independent_owner_retired_for_a_shared_merge_hands_over_sound() {
     let (worker, _peer) = handover.fixture.cpu_worker("B");
     seam::hand_in_output_candidate(worker);
     let server = &mut handover.fixture.server;
-    server.retire_independent("A").unwrap();
+    server
+        .retire_independent("A", Some(crate::manager_runtime::leave::Claim::OutputHeld))
+        .unwrap();
 
     assert!(!server.audio.contains_key("A"));
     assert_eq!(server.audio["B"].actor_epoch, 100);
@@ -2003,6 +1976,7 @@ fn a_failed_handover_tries_the_next_output_and_stops_after_the_last_refusal() {
     third.output = "C".into();
     let (mut old_c, mut old_c_peer) = handover.fixture.cpu_worker("C");
     old_c.ticket.request = 102;
+    old_c.launched.sound = handover.fixture.server.wallpaper_audio_for(&third);
     let (candidate_b, mut candidate_b_peer) = handover.fixture.cpu_worker("B");
     let (candidate_c, mut candidate_c_peer) = handover.fixture.cpu_worker("C");
     seam::hand_in_output_candidate(candidate_c);
@@ -2240,7 +2214,7 @@ fn sound_fault_of_a_running_independent_output_detaches_and_keeps_the_worker() {
 fn desktop_mute_send_failure_leaves_the_other_actor_and_manager_available() {
     use crate::manager_runtime::{
         desktop_policy::Mode,
-        tests::{apply_request, run_accepted},
+        tests::{changes, run_accepted},
     };
     use wlr_audio::other_audio::Snapshot;
     use wlr_control::protocol::{Reply, ServerFrame};
@@ -2297,16 +2271,12 @@ fn desktop_mute_send_failure_leaves_the_other_actor_and_manager_available() {
     assert!(server.last_error.is_none());
 
     server.set_test_volume(&b, 0, false);
-    let reply = run_accepted(
-        server,
-        apply_request(std::slice::from_ref(&b), Some("B"), None),
-    )
-    .unwrap();
+    let reply = run_accepted(server, changes::choose(std::slice::from_ref(&b))).unwrap();
     assert!(
         matches!(
             reply,
             ServerFrame::Result {
-                reply: Reply::Accepted { .. },
+                reply: Reply::Changed { .. },
                 ..
             }
         ),

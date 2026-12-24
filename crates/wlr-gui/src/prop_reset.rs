@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use wlr_control::protocol::{Assignment, OutputSet, PropertyValue, Request};
+use serde_json::Value;
+use wlr_control::protocol::{Assignment, Keys, PropertyValue};
 
 use crate::properties::Property;
 
@@ -75,19 +76,15 @@ pub fn resettable_names(properties: &[Property], targets: &[&Assignment]) -> BTr
         .collect()
 }
 
-/// Build one reset command for all outputs, as with `set-property`.
-///
-/// Separate resets can cause recipes to diverge and move an output out of its
-/// shared process (decision `gui/property-reset-one`).
-/// Returns `None` if the output set is empty or invalid.
+/// The values `reset` drops on the monitors that hold them (`targets`).
 #[must_use]
-pub fn reset_request(outputs: &[String], reset: &Reset) -> Option<Request> {
-    let outputs = OutputSet::new(outputs.to_vec()).ok()?;
-    let names = match reset {
-        Reset::All => None,
-        Reset::One(name) => Some(vec![name.clone()]),
-    };
-    Some(Request::ResetProperties { outputs, names })
+pub fn dropped(targets: &[&Assignment], reset: &Reset) -> Keys {
+    let held = targets.iter().flat_map(|target| target.properties.keys());
+    let named = held.filter(|name| match reset {
+        Reset::All => true,
+        Reset::One(one) => one == *name,
+    });
+    named.map(|name| (name.clone(), Value::Null)).collect()
 }
 
 #[cfg(test)]
@@ -227,46 +224,21 @@ mod tests {
     }
 
     #[test]
-    fn reset_all_omits_names_in_one_request_for_both_outputs() {
-        let outputs = ["DP-1".to_owned(), "HDMI-A-1".to_owned()];
-        let request = reset_request(&outputs, &Reset::All).expect("valid output set");
-
-        assert_eq!(
-            serde_json::to_value(request).expect("serializable reset request"),
-            json!({"type": "reset-properties", "outputs": ["DP-1", "HDMI-A-1"]})
-        );
-    }
-
-    #[test]
-    fn reset_one_includes_only_its_name_in_one_request_for_both_outputs() {
-        let outputs = ["DP-1".to_owned(), "HDMI-A-1".to_owned()];
-        let request =
-            reset_request(&outputs, &Reset::One("speed".into())).expect("valid output set");
-
-        assert_eq!(
-            serde_json::to_value(request).expect("serializable reset request"),
-            json!({
-                "type": "reset-properties",
-                "outputs": ["DP-1", "HDMI-A-1"],
-                "names": ["speed"]
-            })
-        );
-    }
-
-    #[test]
-    fn reset_request_includes_all_three_outputs_in_order() {
-        let outputs = ["DP-1".to_owned(), "HDMI-A-1".to_owned(), "DP-2".to_owned()];
-        let request = reset_request(&outputs, &Reset::All).expect("valid output set");
-
-        assert_eq!(
-            serde_json::to_value(request).expect("serializable reset request"),
-            json!({"type": "reset-properties", "outputs": ["DP-1", "HDMI-A-1", "DP-2"]})
-        );
-    }
-
-    #[test]
-    fn reset_request_rejects_empty_outputs() {
-        assert!(reset_request(&[], &Reset::All).is_none());
-        assert!(reset_request(&[], &Reset::One("speed".into())).is_none());
+    fn a_reset_drops_what_any_of_the_monitors_holds() {
+        let mut first = Assignment::new("A", "/w/a");
+        first
+            .properties
+            .insert("speed".into(), PropertyValue::Number(2.0));
+        let mut second = Assignment::new("B", "/w/a");
+        second
+            .properties
+            .insert("city".into(), PropertyValue::Text("Kazan".into()));
+        let targets = [&first, &second];
+        let all = dropped(&targets, &Reset::All);
+        assert_eq!(json!(all), json!({"city": null, "speed": null}));
+        let one = dropped(&targets, &Reset::One("speed".into()));
+        assert_eq!(json!(one), json!({"speed": null}));
+        assert!(dropped(&targets, &Reset::One("other".into())).is_empty());
+        assert!(dropped(&[], &Reset::All).is_empty());
     }
 }

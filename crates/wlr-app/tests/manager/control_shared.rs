@@ -204,164 +204,47 @@ fn status_reports_the_shared_process_of_each_member() {
 /// the schema first).
 #[test]
 fn member_targets_report_unknown_and_invalid_before_process_rules() {
-    use wlr_control::protocol::{ApplyMode, PropertyValue as WireValue, RejectionCode};
     let mut fixture = Fixture::new();
-    install_group(&mut fixture);
+    let (shown, _) = install_group(&mut fixture);
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let set = |outputs: &[&str], name: &str, value: WireValue| Request::SetProperty {
-        outputs: OutputSet::new(outputs.iter().map(|o| (*o).to_owned()).collect()).unwrap(),
-        values: [(name.to_owned(), value)].into(),
-        mode: ApplyMode::Commit,
-    };
-    for outputs in [&["A"][..], &["B"][..]] {
-        let error = refused(client.request(set(outputs, "glow", WireValue::Number(5.0))));
-        assert_eq!(error.code, ErrorCode::PropertyRejected, "{error:?}");
-        assert_eq!(error.rejection, Some(RejectionCode::OutOfRange));
-        let error = refused(client.request(set(outputs, "nope", WireValue::Number(1.0))));
-        assert_eq!(error.code, ErrorCode::PropertyRejected, "{error:?}");
-        assert_eq!(error.rejection, Some(RejectionCode::UnknownProperty));
+    for output in ["A", "B"] {
+        for (values, code) in [
+            (json!({"glow": 5}), "wrong-property-value"),
+            (json!({"nope": 1}), "unknown-property"),
+        ] {
+            let request = changes::property_of(&shown.project, &[output], &values);
+            let error = refused(client.request(request));
+            assert_eq!(error.code, ErrorCode::ChangeRefused, "{error:?}");
+            assert_eq!(error.refused[0].code, code, "{error:?}");
+        }
     }
-    let error = refused(client.request(Request::RemoveAssignment {
-        outputs: OutputSet::one("DP-9").unwrap(),
-    }));
-    assert_eq!(error.code, ErrorCode::UnknownOutput, "{error:?}");
+    let error = refused(client.request(changes::show_nothing(&["DP-9"])));
+    assert_eq!(error.code, ErrorCode::ChangeRefused, "{error:?}");
+    assert_eq!(error.refused[0].code, "unknown-monitor", "{error:?}");
     let server = harness.finish();
     assert_eq!(server.revision, 2, "nothing was offered or saved");
     fixture.server = server;
 }
 
-/// An assignment of a new output next to a Shared process is accepted and
-/// saved with the members' assignments; the process stays planned
-/// (decisions `groups/new-output-beside-group-is-addition`,
-/// `shared/auto-topology`). Saved desired has no groups.
+/// An error of the manager is only shown: it refuses no command about a member
+/// of a Shared process.
 #[test]
-fn set_assignment_next_to_a_shared_process_keeps_it() {
-    let mut fixture = Fixture::new();
-    install_group(&mut fixture);
-    // An output nobody has seen yet (DP-9): set-assignment adds it, it is no
-    // unknown output.
-    let mut c = scene(&fixture, "C");
-    c.output = "DP-9".into();
-    fixture.server.engine = fake_engine(&fixture.root);
-    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let client = harness.client();
-    let Reply::Accepted { status, .. } = client
-        .request(Request::set_assignment(wire(&c)).unwrap())
-        .unwrap()
-    else {
-        panic!("accepted");
-    };
-    let process = |name: &str| {
-        status
-            .outputs
-            .iter()
-            .find(|o| o.name == name)
-            .and_then(|o| o.process.clone())
-    };
-    assert_eq!(
-        process("A").map(|p| p.kind),
-        Some(ProcessKind::Shared),
-        "the Shared process stays"
-    );
-    let output = status.outputs.iter().find(|o| o.name == "DP-9").unwrap();
-    assert!(output.enabled);
-    client
-        .request(Request::Stop {
-            outputs: Some(OutputSet::one("DP-9").unwrap()),
-        })
-        .unwrap();
-    let server = harness.finish();
-    assert!(
-        server
-            .shared_desired
-            .as_ref()
-            .is_some_and(|shared| shared.specifications()[0].id == "desk"),
-        "the plan's group stays"
-    );
-    let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
-    assert!(saved["desired"].get("groups").is_none(), "{saved}");
-    assert_eq!(saved["desired"]["assignments"].as_array().unwrap().len(), 3);
-    fixture.server = server;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline
-        && (!fixture.server.candidates.is_empty() || !fixture.server.active.is_empty())
-    {
-        let _ = fixture.server.poll();
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// An apply for a Shared member is refused while the manager has a
-/// `last_error` and still owns a process. Each refusal names its own cause.
-#[test]
-fn a_member_command_refused_for_last_error_names_the_error_not_durability() {
+fn a_member_command_is_accepted_beside_an_error_of_the_manager() {
     let mut fixture = Fixture::new();
     let (a, _) = install_group(&mut fixture);
-    // Keep a retiring Shared root owned. With no owners, apply may clear last_error.
     let (root, _peer) = fixture.cpu_worker("@shared:desk");
     fixture.server.quarantine.push(root);
     fixture.server.persist(None, true).unwrap();
-    let before = fixture.server.store.read().unwrap();
     fixture.server.last_error = Some(wlr_control::protocol::Problem::new(
         wlr_control::protocol::ProblemCode::InternalError,
         "desktop policy group @shared:desk request 1: Broken pipe",
     ));
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let ClientError::Refused(error) = harness
+    harness
         .client()
-        .begin(Request::set_assignment(wire(&a)).unwrap())
-        .unwrap_err()
-    else {
-        panic!("expected a recovery refusal before the offer");
-    };
-    assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error:?}");
-    assert!(error.message.contains("unrecovered error"), "{error:?}");
-    assert!(error.message.contains("Broken pipe"), "{error:?}");
-    assert!(error.message.contains("run recover"), "{error:?}");
-    assert!(!error.message.contains("durability"), "{error:?}");
-    restore(&mut fixture, harness);
-    assert!(!fixture.server.uncertain);
-    assert_eq!(fixture.server.store.read().unwrap(), before);
-    let mut fixture = Fixture::new();
-    let (a, _) = install_group(&mut fixture);
-    fixture.server.uncertain = true;
-    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let ClientError::Refused(error) = harness
-        .client()
-        .begin(Request::set_assignment(wire(&a)).unwrap())
-        .unwrap_err()
-    else {
-        panic!("expected a durability refusal before the offer");
-    };
-    assert_eq!(error.code, ErrorCode::DurabilityUncertain, "{error:?}");
-    assert!(error.message.contains("durability"), "{error:?}");
-    fixture.server = harness.finish();
-}
-
-/// `expected_assignment` of an output in a Shared process compares that
-/// output's own assignment (`outputs[].desired`), not the process
-/// (decisions `protocol/assignment-precondition`,
-/// `protocol/v2-without-groups`): another one or `null` is `conflict` with
-/// the current one before any rule of the process and saves nothing.
-#[test]
-fn expected_assignment_of_a_member_compares_its_own_assignment() {
-    let mut fixture = Fixture::new();
-    let (a, _) = install_group(&mut fixture);
-    let revision = fixture.server.revision;
-    let before = fixture.server.desired.clone();
-    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
-    let client = harness.client();
-    let current = wire(&a);
-    let mut changed = current.clone();
-    changed.fps = Some(45);
-    for expected in [Some(&changed), None] {
-        let error = refused(set_expecting(&client, &changed, Some(expected)));
-        assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
-        assert_eq!(error.assignment.as_deref(), Some(&current), "{error:?}");
-    }
-    let server = harness.finish();
-    assert_eq!(server.revision, revision, "nothing was saved");
-    assert_eq!(server.desired, before, "the members' assignments stay");
-    fixture.server = server;
+        .begin(changes::choose([&a]))
+        .expect("an offer");
 }

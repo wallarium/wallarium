@@ -7,7 +7,6 @@ use super::topology_detach::{
     bind, confirm, first_frame, hand_in, member, member_stopped, process, root, running,
 };
 use super::*;
-use crate::manager_runtime::control::ControlConn;
 use crate::manager_runtime::topology::{Environment, PlannedProcess, TopologyPlan};
 use crate::manager_runtime::topology_apply::merge::seam as plan;
 use wlr_control::protocol::{ProcessKind, SeparateReason, TransactionPhase};
@@ -54,12 +53,12 @@ pub(super) fn desk_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
 
-/// `set-assignment` B with another recipe while "desk" runs A and B: B gets
+/// A change of B to another recipe while "desk" runs A and B: B gets
 /// a process of its own (make-before-break), A keeps its root generation and
 /// pid, its `process.id`, and gets no `transaction` event.
 fn b_leaves_by_command() -> RuntimeFixture {
@@ -71,8 +70,7 @@ fn b_leaves_by_command() -> RuntimeFixture {
     next.fps = 24;
     let server = &mut fixture.base.server;
     server.events = Default::default();
-    run_accepted(server, apply_request(&[next], Some("B"), None))
-        .expect("B's new wallpaper is accepted");
+    run_accepted(server, changes::choose(&[next])).expect("B's new wallpaper is accepted");
     assert_eq!(
         server.desired_edit().groups,
         [crate::manager_runtime::group_edit::GroupEntry {
@@ -157,12 +155,12 @@ fn running_recipe_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
 
-/// Review K1b-2 on the command path: "desk" runs A and B; `set-assignment`
+/// Review K1b-2 on the command path: "desk" runs A and B; a change
 /// changes A's recipe. The plan gets the recipe "desk" shows now (not the
 /// desired one the command just saved), so A leaves for a process of its
 /// own (Detach, make-before-break) and B stays: no restart of B, no event
@@ -177,8 +175,7 @@ fn a_changed_recipe_of_a_leaves_and_b_stays() {
     next.output = "A".into();
     let server = &mut fixture.base.server;
     server.events = Default::default();
-    run_accepted(server, apply_request(&[next], Some("A"), None))
-        .expect("A's new wallpaper is accepted");
+    run_accepted(server, changes::choose(&[next])).expect("A's new wallpaper is accepted");
     assert_eq!(
         server.desired_edit().groups,
         [crate::manager_runtime::group_edit::GroupEntry {
@@ -212,12 +209,14 @@ fn shared_processes_off_gives_the_lone_output_its_own_process() {
     let mut peer = hand_in(&mut fixture, "A");
     let server = &mut fixture.base.server;
     server.events = Default::default();
-    server
-        .commit_settings(
-            &mut ControlConn::internal(),
-            &json!({"manager":{"shared_processes":false}}),
-        )
-        .expect("accepted");
+    run_accepted(
+        server,
+        changes::service(&wlr_control::protocol::ManagerSettings {
+            shared_processes: Some(false),
+            ..Default::default()
+        }),
+    )
+    .expect("accepted");
     assert!(server.desired_edit().groups.is_empty());
     assert!(server.candidates.contains_key("A"));
     first_frame(server, &mut peer, "A");
@@ -275,7 +274,7 @@ fn desk_for_all_planner() {
                     },
                 );
             }
-            TopologyPlan { processes }
+            TopologyPlan::from_iter(processes)
         },
     );
 }
@@ -294,10 +293,10 @@ fn running_shows(server: &Server, outputs: &[&str]) {
     }
 }
 
-/// `apply` of A's unchanged assignment: a command that plans the topology
+/// The choice of A's wallpaper once more: a command that plans the topology
 /// anew without changing anyone's intent.
 fn replan_by_command(server: &mut Server) {
-    let request = apply_request(std::slice::from_ref(&server.desired["A"]), Some("A"), None);
+    let request = changes::choose(std::slice::from_ref(&server.desired["A"]));
     run_accepted(server, request).expect("accepted");
 }
 
@@ -330,7 +329,7 @@ fn a_monitor_gone_and_back_changes_nothing() {
     );
     running_shows(server, &["A", "B"]);
     assert_eq!(root(server), before, "the same root process");
-    assert!(server.launches.is_empty(), "nothing launched");
+    assert!(server.launches().is_empty(), "nothing launched");
     assert!(runtime::starts().is_empty(), "no candidate");
     assert!(
         !transactions(server).iter().any(|(output, _)| output == "B"),
@@ -469,7 +468,6 @@ fn merging(b: crate::manager::Connection, b_shows: bool) -> crate::manager_runti
         fit: None,
     };
     base.server.group_candidates.insert("a".into(), candidate);
-    base.server.launches.insert(Launch::Group("a".into()));
     base.server.events = Default::default();
     base
 }

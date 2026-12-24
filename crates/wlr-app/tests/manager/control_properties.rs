@@ -4,8 +4,8 @@
 
 use super::*;
 use wlr_control::protocol::{
-    ApplyMode, LiveOutcome, PropertyOutcome, PropertyValue as WireValue,
-    RejectionCode as WireRejection, Target, ValueSource,
+    LiveOutcome, PropertyOutcome, PropertyValue as WireValue, RejectionCode as WireRejection,
+    Target, ValueSource,
 };
 
 /// Scene whose `tint` binds an image color (in place) and `glow` an effect
@@ -39,12 +39,49 @@ pub(super) fn scene(fixture: &Fixture, output: &str) -> Assignment {
     assignment
 }
 
-fn set(name: &str, value: WireValue, mode: ApplyMode) -> Request {
-    Request::SetProperty {
+/// Shows a value on CPU-1 without saving it.
+fn preview(name: &str, value: WireValue) -> Request {
+    Request::PreviewProperties {
         outputs: super::one_output("CPU-1"),
         values: BTreeMap::from([(name.to_owned(), value)]),
-        mode,
     }
+}
+
+/// Saves values for the wallpaper of `assignment` on CPU-1.
+fn save(assignment: &Assignment, values: Value) -> Request {
+    let directory = assignment.preset.as_ref().unwrap_or(&assignment.project);
+    changes::property_of(directory, &["CPU-1"], &values)
+}
+
+/// A preset with `values` over the wallpaper of `base`, which becomes the
+/// Workshop item 777 in a folder of the person. Returns the assignment of the
+/// preset, and the head of a settings file that names the folder.
+fn preset(fixture: &Fixture, base: &Assignment, name: &str, values: Value) -> (Assignment, String) {
+    let library = fixture.root.join("library");
+    let item = library.join("777");
+    if !item.exists() {
+        fs::create_dir(&library).unwrap();
+        fs::rename(&base.project, &item).unwrap();
+    }
+    let directory = library.join(name);
+    fs::create_dir(&directory).unwrap();
+    let project = json!({"dependency": "777", "preset": values});
+    let project = serde_json::to_vec(&project).unwrap();
+    fs::write(directory.join("project.json"), project).unwrap();
+    let assignment = Assignment {
+        project: item.clone(),
+        preset: Some(directory),
+        dependencies: BTreeMap::from([("777".to_owned(), item)]),
+        ..base.clone()
+    };
+    let head = format!("[library]\nfolders = [\"{}\"]\n", library.display());
+    (assignment, head)
+}
+
+/// The changes a client reads of a refused request.
+fn refused_key(error: &wlr_control::protocol::ErrorBody) -> &str {
+    assert_eq!(error.code, ErrorCode::ChangeRefused, "{error:?}");
+    &error.refused[0].code
 }
 
 fn red() -> WireValue {
@@ -86,6 +123,7 @@ fn with_worker(fixture: &mut Fixture) -> (UnixStream, Value) {
     worker.stream.set_nonblocking(true).unwrap();
     let request = json!(worker.ticket.request);
     fixture.server.active.insert("CPU-1".into(), worker);
+    fixture.server.enabled.insert("CPU-1".into());
     // As in production, the Store knows the output is owned.
     fixture.server.persist(None, true).unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(10)))
@@ -110,6 +148,8 @@ fn two_separate_tint_workers() -> (Fixture, [UnixStream; 2]) {
 fn commit_in_place_saves_sends_and_reports_the_worker_result_as_an_event() {
     let mut fixture = Fixture::new();
     let (mut peer, request) = with_worker(&mut fixture);
+    let shown = fixture.server.desired["CPU-1"].clone();
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
     let mut events = client.subscribe().unwrap();
@@ -121,22 +161,17 @@ fn commit_in_place_saves_sends_and_reports_the_worker_result_as_an_event() {
     });
     assert!(matches!(events.next(), Some(Ok(Event::Snapshot { .. }))));
     // Invalid value: refused before the offer, nothing saved.
-    let error = refused(client.request(set("glow", WireValue::Number(5.0), ApplyMode::Commit)));
-    assert_eq!(error.code, ErrorCode::PropertyRejected);
-    assert_eq!(error.rejection, Some(WireRejection::OutOfRange));
-    let error = refused(client.request(set("nope", red(), ApplyMode::Commit)));
-    assert_eq!(error.rejection, Some(WireRejection::UnknownProperty));
-    let Reply::Property { outcome, revisions } = client
-        .request(set("tint", red(), ApplyMode::Commit))
-        .unwrap()
-    else {
-        panic!("property reply");
-    };
-    assert_eq!(outcome, PropertyOutcome::Applied);
-    let revision = revisions["tint"];
+    let error = refused(client.request(save(&shown, json!({"glow": 5}))));
+    assert_eq!(refused_key(&error), "wrong-property-value");
+    let error = refused(client.request(save(&shown, json!({"nope": 1}))));
+    assert_eq!(refused_key(&error), "unknown-property");
+    let reply = client
+        .request(save(&shown, json!({"tint": "#ff0000"})))
+        .unwrap();
+    assert!(matches!(reply, Reply::Changed { .. }), "{reply:?}");
     let command = receive(&mut peer, 4096).unwrap();
     assert_eq!(command["command"], "set-property");
-    assert_eq!(command["property"]["revision"], revision);
+    let revision = command["property"]["revision"].as_u64().unwrap();
     assert_eq!(
         command["property"]["value"],
         json!({"type":"color","value":[1.0,0.0,0.0]})
@@ -209,11 +244,9 @@ fn preview_sends_without_saving_and_revert_restores_the_saved_value() {
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
     // A value that needs re-preparation cannot be previewed.
-    let error = refused(client.request(set("glow", WireValue::Number(2.0), ApplyMode::Preview)));
+    let error = refused(client.request(preview("glow", WireValue::Number(2.0))));
     assert_eq!(error.rejection, Some(WireRejection::NotSupported));
-    let Reply::Property { outcome, revisions } = client
-        .request(set("tint", red(), ApplyMode::Preview))
-        .unwrap()
+    let Reply::Property { outcome, revisions } = client.request(preview("tint", red())).unwrap()
     else {
         panic!("property reply");
     };
@@ -254,28 +287,24 @@ fn preview_sends_without_saving_and_revert_restores_the_saved_value() {
 fn returning_a_separate_output_to_its_saved_color_clears_the_preview() {
     let mut fixture = Fixture::new();
     let (mut peer, _) = with_worker(&mut fixture);
+    let shown = fixture.server.desired["CPU-1"].clone();
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
     let white = [1.0, 1.0, 1.0];
     // Reset first: tint currently comes from the default, with no override to remove.
     for request in [
-        reset(Some(&["tint"])),
-        set("tint", WireValue::Color(white), ApplyMode::Preview),
-        set("tint", WireValue::Color(white), ApplyMode::Commit),
-        set("tint", WireValue::Color(white), ApplyMode::Commit),
-        reset(None),
+        save(&shown, json!({"tint": null})),
+        preview("tint", WireValue::Color(white)),
+        save(&shown, json!({"tint": "#ffffff"})),
+        save(&shown, json!({"tint": "#ffffff"})),
+        save(&shown, json!({"tint": null})),
     ] {
-        client
-            .request(set("tint", red(), ApplyMode::Preview))
-            .unwrap();
+        client.request(preview("tint", red())).unwrap();
         assert_tint_command(&mut peer, [1.0, 0.0, 0.0], None);
 
-        let Reply::Property { outcome, revisions } = client.request(request).unwrap() else {
-            panic!("expected a property reply");
-        };
-        assert_eq!(outcome, PropertyOutcome::Applied);
-        let revision = revisions.get("tint").copied().expect("white was sent");
-        assert_tint_command(&mut peer, white, Some(revision));
+        client.request(request).unwrap();
+        assert_tint_command(&mut peer, white, None);
 
         let Reply::Property { revisions, .. } = client
             .request(Request::RevertPreview {
@@ -291,7 +320,7 @@ fn returning_a_separate_output_to_its_saved_color_clears_the_preview() {
 }
 
 #[test]
-fn resetting_a_set_restores_previewed_defaults_in_one_property_revision() {
+fn resetting_a_set_restores_previewed_defaults() {
     use crate::manager_runtime::tests::run_accepted;
     use wlr_control::protocol::OutputSet;
 
@@ -301,34 +330,24 @@ fn resetting_a_set_restores_previewed_defaults_in_one_property_revision() {
     let outputs = OutputSet::new(vec!["A".into(), "B".into()]).unwrap();
     run_accepted(
         server,
-        Request::SetProperty {
+        Request::PreviewProperties {
             outputs: outputs.clone(),
             values: BTreeMap::from([("tint".into(), red())]),
-            mode: ApplyMode::Preview,
         },
     )
     .unwrap();
     for peer in &mut peers {
         assert_tint_command(peer, [1.0, 0.0, 0.0], None);
     }
-    let ServerFrame::Result {
-        reply: Reply::Property { outcome, revisions },
-        ..
-    } = run_accepted(
-        server,
-        Request::ResetProperties {
-            outputs: outputs.clone(),
-            names: None,
-        },
-    )
-    .unwrap()
-    else {
-        panic!("expected a property reply");
-    };
-    assert_eq!(outcome, PropertyOutcome::Applied);
-    let restored = revisions.get("tint").copied().expect("white was sent");
+    let request = changes::property(server, &["A", "B"], &json!({"tint": null}));
+    run_accepted(server, request).unwrap();
     for peer in &mut peers {
-        assert_tint_command(peer, [1.0, 1.0, 1.0], Some(restored));
+        let command = receive(peer, 4096).unwrap();
+        assert_eq!(command["property"]["name"], "tint");
+        assert_eq!(
+            command["property"]["value"],
+            json!({"type":"color","value":[1.0,1.0,1.0]})
+        );
     }
     assert_eq!(server.revision, revision, "the reset saved no override");
     assert!(matches!(
@@ -340,97 +359,68 @@ fn resetting_a_set_restores_previewed_defaults_in_one_property_revision() {
 }
 
 #[test]
-fn preview_without_a_running_wallpaper_and_preset_preview_are_refused() {
+fn a_preview_without_a_running_wallpaper_is_refused() {
     let mut fixture = Fixture::new();
     let assignment = scene(&fixture, "CPU-1");
     fixture.install(vec![assignment]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let error = refused(client.request(set("tint", red(), ApplyMode::Preview)));
+    let error = refused(client.request(preview("tint", red())));
     assert_eq!(error.code, ErrorCode::PropertyRejected);
     assert_eq!(error.rejection, Some(WireRejection::NotSupported));
-    let error = refused(client.request(Request::SelectPreset {
-        outputs: super::one_output("CPU-1"),
-        preset: None,
-        mode: ApplyMode::Preview,
-    }));
-    assert_eq!(error.code, ErrorCode::NotSupported);
-    let error = refused(client.request(Request::SelectPreset {
-        outputs: super::one_output("CPU-1"),
-        preset: Some(fixture.root.join("project-CPU-1")),
-        mode: ApplyMode::Commit,
-    }));
-    assert_eq!(error.rejection, Some(WireRejection::UnknownPreset));
-    let error = refused(client.request(Request::SetProperty {
+    let error = refused(client.request(Request::PreviewProperties {
         outputs: super::one_output("GONE"),
         values: BTreeMap::from([("tint".to_owned(), red())]),
-        mode: ApplyMode::Commit,
     }));
     assert_eq!(error.code, ErrorCode::UnknownOutput);
     restore(&mut fixture, harness);
 }
 
+/// A preset is a wallpaper of its own: what is set for one says nothing about
+/// another one over the same project.
 #[test]
-fn select_preset_resets_pointer_only_when_the_preset_changes() {
-    use crate::manager_runtime::control::ControlConn;
+fn a_preset_brings_its_own_pointer_setting() {
+    use crate::manager_runtime::tests::run_accepted;
 
     let mut fixture = Fixture::new();
-    let mut first = scene(&fixture, "CPU-1");
-    let presets = ["first", "second"].map(|name| {
-        let path = fixture.root.join(name);
-        fs::create_dir(&path).unwrap();
-        fs::write(
-            path.join("project.json"),
-            br#"{"dependency":"base","preset":{"glow":3}}"#,
-        )
-        .unwrap();
-        path
-    });
-    first.preset = Some(presets[0].clone());
+    let base = scene(&fixture, "CPU-1");
+    let (mut first, head) = preset(&fixture, &base, "first", json!({"glow": 3}));
+    let (second, _) = preset(&fixture, &base, "second", json!({"glow": 3}));
     first.pointer = false;
-    let mut second = first.clone();
-    second.output = "CPU-2".into();
-    fixture.install(vec![first, second]);
+    let mut same = first.clone();
+    same.output = "CPU-2".into();
+    fixture.install(vec![first.clone(), same]);
     fixture.server.engine = fake_engine(&fixture.root);
     let server = &mut fixture.server;
+    changes::follow_with(server, &[], &head);
 
-    for (output, preset) in [("CPU-1", &presets[1]), ("CPU-2", &presets[0])] {
-        server
-            .handle_request(
-                &mut ControlConn::internal(),
-                Request::SelectPreset {
-                    outputs: super::one_output(output),
-                    preset: Some(preset.clone()),
-                    mode: ApplyMode::Commit,
-                },
-                &wlr_platform::StopToken::default(),
-            )
-            .expect("the preset selection is accepted");
-        assert_eq!(server.desired[output].preset.as_ref(), Some(preset));
+    for (output, preset) in [("CPU-1", &second.preset), ("CPU-2", &first.preset)] {
+        let request = changes::set(&[output], json!({"wallpaper": preset}));
+        run_accepted(server, request).expect("the preset is accepted");
+        assert_eq!(server.desired[output].preset, *preset);
     }
     assert_eq!(
         ["CPU-1", "CPU-2"].map(|output| server.desired[output].pointer),
         [true, false],
-        "changing the preset resets pointer input and reselecting preserves it"
     );
 }
 
 #[test]
-fn reprepare_commit_and_preset_selection_go_through_the_apply_transaction() {
+fn a_value_that_needs_preparation_and_a_preset_are_transactions() {
     use wlr_control::protocol::{RejectedCode, TransactionPhase};
 
     let mut fixture = Fixture::new();
     let first = scene(&fixture, "CPU-1");
+    let (over, head) = preset(&fixture, &first, "preset", json!({"glow": 3}));
+    let first = Assignment {
+        project: over.project.clone(),
+        ..first
+    };
     let second = scene(&fixture, "CPU-2");
-    fixture.install(vec![first, second]);
+    fixture.install(vec![first.clone(), second]);
     fixture.server.engine = fake_engine(&fixture.root);
-    let preset = fixture.root.join("preset");
-    fs::create_dir(&preset).unwrap();
-    fs::write(
-        preset.join("project.json"),
-        br#"{"dependency":"base","preset":{"glow":3}}"#,
-    )
-    .unwrap();
+    changes::follow_with(&mut fixture.server, &[], &head);
+    let preset = over.preset.unwrap();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
     let mut events = Raw::hello(&harness.socket);
@@ -447,19 +437,18 @@ fn reprepare_commit_and_preset_selection_go_through_the_apply_transaction() {
             panic!("re-preparation must offer a revision");
         };
         let revision = offer.offer().token;
-        let Reply::Property { outcome, revisions } = offer.accept().unwrap() else {
-            panic!("property reply");
-        };
-        assert_eq!(outcome, PropertyOutcome::Reprepared);
-        assert!(revisions.is_empty());
+        let reply = offer.accept().unwrap();
+        assert!(
+            matches!(&reply, Reply::Changed { revision: accepted, .. } if *accepted == revision),
+            "{reply:?}"
+        );
         revision
     };
-    let select_preset = |output| Request::SelectPreset {
-        outputs: super::one_output(output),
-        preset: Some(preset.clone()),
-        mode: ApplyMode::Commit,
-    };
-    let glow_revision = reprepare(set("glow", WireValue::Number(2.0), ApplyMode::Commit));
+    let select_preset = |output| changes::set(&[output], json!({"wallpaper": preset}));
+    let mut glowing = first.clone();
+    let glow = wlr_content::PropertyValue::Number(2.0);
+    glowing.properties.insert("glow".into(), glow);
+    let glow_revision = reprepare(changes::choose([&glowing]));
     let cpu2_preset_revision = reprepare(select_preset("CPU-2"));
     let cpu1_preset_revision = reprepare(select_preset("CPU-1"));
     assert!(glow_revision < cpu2_preset_revision && cpu2_preset_revision < cpu1_preset_revision);
@@ -520,20 +509,12 @@ fn reprepare_commit_and_preset_selection_go_through_the_apply_transaction() {
             .unwrap()
             .clone()
     };
-    assert_eq!(
-        desired("CPU-1")["properties"]["glow"],
-        json!({"type":"number","value":2.0})
-    );
+    // The value stays with the wallpaper it was set for.
+    assert_eq!(desired("CPU-1")["properties"]["glow"], Value::Null);
+    assert!(changes::text(server).contains("glow = 2"));
     assert_eq!(desired("CPU-1")["preset"], json!(preset));
     assert_eq!(desired("CPU-2")["preset"], json!(preset));
     assert_eq!(desired("CPU-2")["properties"]["glow"], Value::Null);
-}
-
-fn reset(names: Option<&[&str]>) -> Request {
-    Request::ResetProperties {
-        outputs: super::one_output("CPU-1"),
-        names: names.map(|names| names.iter().map(|&name| name.to_owned()).collect()),
-    }
 }
 
 /// The status of CPU-1 once the published snapshot reaches `revision`
@@ -588,18 +569,12 @@ fn user_value<'a>(
 }
 
 #[test]
-fn reset_properties_removes_the_user_value_and_the_preset_applies_again() {
+fn a_value_taken_back_leaves_that_of_the_preset() {
     let mut fixture = Fixture::new();
-    let mut assignment = scene(&fixture, "CPU-1");
-    let preset = fixture.root.join("preset");
-    fs::create_dir(&preset).unwrap();
-    fs::write(
-        preset.join("project.json"),
-        br#"{"dependency":"base","preset":{"tint":"0 0 1"}}"#,
-    )
-    .unwrap();
-    assignment.preset = Some(preset);
-    fixture.install(vec![assignment]);
+    let base = scene(&fixture, "CPU-1");
+    let (assignment, head) = preset(&fixture, &base, "preset", json!({"tint": "0 0 1"}));
+    fixture.install(vec![assignment.clone()]);
+    fixture.server.enabled = ["CPU-1".to_owned()].into();
     let (mut worker, mut peer) = fixture.cpu_worker("CPU-1");
     worker.stage = Stage::Active;
     worker.stream.set_nonblocking(true).unwrap();
@@ -609,15 +584,12 @@ fn reset_properties_removes_the_user_value_and_the_preset_applies_again() {
     // Otherwise the first poll writes the runtime marker and takes a revision.
     fixture.server.persist(None, true).unwrap();
     let base = fixture.server.revision;
+    changes::follow_with(&mut fixture.server, &[], &head);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let Reply::Property { outcome, .. } = client
-        .request(set("tint", red(), ApplyMode::Commit))
-        .unwrap()
-    else {
-        panic!("property reply");
-    };
-    assert_eq!(outcome, PropertyOutcome::Applied);
+    client
+        .request(save(&assignment, json!({"tint": "#ff0000"})))
+        .unwrap();
     receive(&mut peer, 4096).unwrap();
     let status = status_at(&client, base + 1);
     assert_eq!(user_value(status.desired.as_ref(), "tint"), Some(&red()));
@@ -625,24 +597,10 @@ fn reset_properties_removes_the_user_value_and_the_preset_applies_again() {
         effective(&client, "tint"),
         (Some(red()), Some(ValueSource::User))
     );
-    // Unknown targets and an empty name list are refused before any offer.
-    let error = refused(client.request(Request::ResetProperties {
-        outputs: super::one_output("GONE"),
-        names: None,
-    }));
-    assert_eq!(error.code, ErrorCode::UnknownOutput);
-    let error = refused(client.request(reset(Some(&[]))));
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    // A name without a user value is skipped, not refused.
-    let Reply::Property { outcome, revisions } =
-        client.request(reset(Some(&["tint", "absent"]))).unwrap()
-    else {
-        panic!("property reply");
-    };
-    assert_eq!(outcome, PropertyOutcome::Applied);
+    let take_back = || save(&assignment, json!({"tint": null}));
+    client.request(take_back()).unwrap();
     let command = receive(&mut peer, 4096).unwrap();
     assert_eq!(command["command"], "set-property");
-    assert_eq!(command["property"]["revision"], revisions["tint"]);
     assert_eq!(
         command["property"]["value"],
         json!({"type":"color","value":[0.0,0.0,1.0]}),
@@ -658,12 +616,8 @@ fn reset_properties_removes_the_user_value_and_the_preset_applies_again() {
             Some(ValueSource::Preset)
         )
     );
-    // Nothing left to reset: nothing offered, saved or sent.
-    let Reply::Property { outcome, revisions } = client.request(reset(None)).unwrap() else {
-        panic!("property reply");
-    };
-    assert_eq!(outcome, PropertyOutcome::Applied);
-    assert!(revisions.is_empty());
+    // Nothing left to take back: nothing offered, saved or sent.
+    client.request(take_back()).unwrap();
     let server = harness.finish();
     assert_eq!(server.revision, base + 2, "a no-op reset commits nothing");
     let state = saved(&server);
@@ -678,7 +632,7 @@ fn reset_properties_removes_the_user_value_and_the_preset_applies_again() {
 }
 
 #[test]
-fn reset_properties_that_need_a_new_preparation_go_through_the_apply_transaction() {
+fn a_value_taken_back_that_needs_preparation_is_a_transaction() {
     let mut fixture = Fixture::new();
     // `glow` binds an effect uniform: its value changes only by preparation.
     let mut assignment = scene(&fixture, "CPU-1");
@@ -686,20 +640,24 @@ fn reset_properties_that_need_a_new_preparation_go_through_the_apply_transaction
         "glow".into(),
         serde_json::from_value(json!({"type":"number","value":2.0})).unwrap(),
     );
-    fixture.install(vec![assignment]);
+    fixture.install(vec![assignment.clone()]);
+    fixture.server.enabled = ["CPU-1".to_owned()].into();
     fixture.server.engine = fake_engine(&fixture.root);
     let base = fixture.server.revision;
+    changes::follow(&mut fixture.server, &[]);
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
     assert_eq!(
         effective(&client, "glow"),
         (Some(WireValue::Number(2.0)), Some(ValueSource::User))
     );
-    let Reply::Property { outcome, revisions } = client.request(reset(None)).unwrap() else {
-        panic!("property reply");
-    };
-    assert_eq!(outcome, PropertyOutcome::Reprepared);
-    assert!(revisions.is_empty());
+    let reply = client
+        .request(save(&assignment, json!({"glow": null})))
+        .unwrap();
+    assert!(
+        matches!(&reply, Reply::Changed { outputs, .. } if *outputs == ["CPU-1"]),
+        "{reply:?}"
+    );
     let status = status_at(&client, base + 1);
     assert_eq!(user_value(status.desired.as_ref(), "glow"), None);
     assert_eq!(
@@ -880,6 +838,7 @@ fn previews_of_a_set_coalesce_like_one_output() {
         crate::scene_admission::Launcher::absent(),
         wlr_platform::StopToken::default(),
         fixture.server.latency.clock.clone(),
+        None,
     ));
     let (sender, receiver) = mpsc::sync_channel(4);
     let queue = ControlSender {
@@ -898,13 +857,12 @@ fn previews_of_a_set_coalesce_like_one_output() {
         assert!(matches!(raw.frame(), Some(ServerFrame::Hello(_))));
         raw.send(&ClientFrame::Request {
             id,
-            request: Request::SetProperty {
+            request: Request::PreviewProperties {
                 outputs: wlr_control::protocol::OutputSet::new(
                     outputs.iter().map(|output| (*output).to_owned()).collect(),
                 )
                 .unwrap(),
                 values,
-                mode: ApplyMode::Preview,
             },
         });
         raw
@@ -967,4 +925,57 @@ fn previews_of_a_set_coalesce_like_one_output() {
             ("speed".to_owned(), WireValue::Number(3.0)),
         ])
     );
+}
+
+/// A property in a `change` goes to the running wallpaper, as it did with a command
+/// of its own: no new process.
+#[test]
+fn a_property_in_a_change_reaches_the_running_wallpaper() {
+    let mut fixture = Fixture::new();
+    let project = scene(&fixture, "CPU-1").project;
+    let path = fixture.root.join("config.toml");
+    let text = format!("[monitor.CPU-1]\nwallpaper = \"{}\"\n", project.display());
+    fs::write(&path, text).unwrap();
+    let (desk, shown) = settings::Desk::acting(&path, &["CPU-1"]);
+    fixture.install(shown);
+    fixture.server.enabled.insert("CPU-1".into());
+    let (mut worker, mut peer) = fixture.cpu_worker("CPU-1");
+    worker.stage = Stage::Active;
+    fixture.server.active.insert("CPU-1".into(), worker);
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    fixture.server.settings = Some(Arc::clone(&desk));
+
+    let stop = wlr_platform::StopToken::default();
+    let adopt = |server: &mut Server, value: Value| {
+        let tint = json!({"wallpapers": [{"wallpaper": project, "properties": {"tint": value}}]});
+        let prepared = desk.prepare(&serde_json::from_value(tint).unwrap());
+        let conn = &mut control::ControlConn::internal();
+        server.adopt(conn, prepared.ok().unwrap(), &stop).unwrap();
+        assert!(server.candidates.is_empty());
+        assert!(!server.rejections.owes("CPU-1"));
+    };
+    let server = &mut fixture.server;
+    adopt(server, json!("#ff0000"));
+    assert_tint_command(&mut peer, [1.0, 0.0, 0.0], None);
+    let saved = &server.desired["CPU-1"].properties["tint"];
+    assert_eq!(*saved, wlr_content::PropertyValue::Color([1.0, 0.0, 0.0]));
+
+    // Shown while dragging, then let go where it was: the saved value comes back.
+    let shown = BTreeMap::from([(
+        "tint".to_owned(),
+        wlr_content::PropertyValue::Color([0.0, 1.0, 0.0]),
+    )]);
+    let preview = server.plan_separate_preview("CPU-1", &shown).unwrap();
+    let revisions = &mut BTreeMap::new();
+    server
+        .send_previews("CPU-1", preview.unwrap(), revisions)
+        .unwrap();
+    assert_tint_command(&mut peer, [0.0, 1.0, 0.0], None);
+    adopt(server, json!("#ff0000"));
+    assert_tint_command(&mut peer, [1.0, 0.0, 0.0], None);
+
+    // The default comes back without a new process too.
+    adopt(server, Value::Null);
+    assert_tint_command(&mut peer, [1.0, 1.0, 1.0], None);
+    assert!(server.desired["CPU-1"].properties.is_empty());
 }
