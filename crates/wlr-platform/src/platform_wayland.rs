@@ -226,7 +226,7 @@ fn begin_visual_withdrawal<R: Presenter, T>(
     let began = now();
     let mut diagnostic = WithdrawalDiagnostic::new(request, began);
     visual
-        .begin(request, began)
+        .begin(request)
         .map_err(|error| diagnostic.error("begin", began, error))?;
     let fence = match renderer.fence_visual(request) {
         Ok(fence) => fence,
@@ -255,16 +255,10 @@ fn begin_visual_withdrawal<R: Presenter, T>(
             ));
         }
     }
-    visual.expire(fence_returned).map_err(|error| {
-        diagnostic.error("after-fence-before-native-issue", fence_returned, error)
-    })?;
     let callback = issue_withdrawal();
     let queued = now();
     diagnostic.native_queued_ns = Some(diagnostic.elapsed_ns(queued));
     diagnostic.phase = WithdrawalPhase::NativeQueued;
-    visual
-        .expire(queued)
-        .map_err(|error| diagnostic.error("after-native-issue", queued, error))?;
     Ok((callback, diagnostic))
 }
 
@@ -550,8 +544,8 @@ where
             let now = Instant::now();
             state
                 .visual
-                .expire(now)
-                .map_err(|error| state.withdrawal_error("loop-expiry", now, error))?;
+                .check()
+                .map_err(|error| state.withdrawal_error("loop", now, error))?;
             if options.stop.is_stopped() {
                 state
                     .visual
@@ -883,7 +877,7 @@ where
                 && let Some(receipt) =
                     state
                         .visual
-                        .complete(request, consumed_at)
+                        .complete(request)
                         .map_err(|error| {
                             state.withdrawal_error("callback-consume", consumed_at, error)
                         })?
@@ -1197,7 +1191,6 @@ where
                 deadline,
                 !state.closed && !state.visual.fenced(),
                 [
-                    state.visual.pending_deadline(),
                     pending_initialization
                         .as_ref()
                         .map(|pending| pending.expires),
@@ -1215,7 +1208,7 @@ where
                 trace.emit(wait_now, TraceEnd::Running);
             }
             // Observe only the held withdrawal, without changing dispatch/flush/wait.
-            let observe_withdrawal = state.visual.pending_deadline().is_some();
+            let observe_withdrawal = state.visual.pending();
             if observe_withdrawal && let Some(diagnostic) = &mut state.visual_diagnostic {
                 diagnostic.dispatch_enter(Instant::now());
             }

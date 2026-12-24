@@ -5,10 +5,7 @@ use std::process::Command;
 
 /// Set in the process that is the client: the loop finds its display by the environment.
 const PROBE: &str = "WLR_TEST_WITHDRAWAL_CLIENT";
-const TEST: &str = concat!(
-    "platform::wayland::withdrawal_compositor_tests::",
-    "a_surface_told_the_scale_of_no_output_is_withdrawn"
-);
+const TESTS: &str = "platform::wayland::withdrawal_compositor_tests::";
 const GLOBALS: [(&str, u32); 4] = [
     ("wl_compositor", 6),
     ("xdg_wm_base", 6),
@@ -102,8 +99,9 @@ fn scale(compositor: &mut Compositor, object: u32, scale120: u32) {
     compositor.event(object, 0, &scale120.to_ne_bytes());
 }
 
-/// Serves the client until its surface has lost its buffer and it asks for an answer.
-fn serve(compositor: &mut Compositor) {
+/// Serves the client until its surface has lost its buffer and it asks for an
+/// answer, which comes after `answers_after`.
+fn serve(compositor: &mut Compositor, answers_after: Duration) {
     const DISPLAY: u32 = 1;
     compositor.advertise(&GLOBALS);
     let mut known = Objects::default();
@@ -113,6 +111,9 @@ fn serve(compositor: &mut Compositor) {
         let word = |bytes: Option<&[u8; 4]>| bytes.map_or(0, |bytes| u32::from_ne_bytes(*bytes));
         let (first, id) = (word(arguments.first_chunk()), word(arguments.last_chunk()));
         if object == DISPLAY && opcode == 0 {
+            if withdrawn {
+                std::thread::sleep(answers_after);
+            }
             compositor.done(id);
             if withdrawn {
                 // The surface is on no output now: the scale of none is 1.
@@ -152,12 +153,29 @@ fn serve(compositor: &mut Compositor) {
 /// KWin answers the withdrawal and tells the surface scale 1 in the same breath.
 #[test]
 fn a_surface_told_the_scale_of_no_output_is_withdrawn() {
+    withdraws(
+        "a_surface_told_the_scale_of_no_output_is_withdrawn",
+        Duration::ZERO,
+    );
+}
+
+/// A compositor on a busy machine takes a second to answer. That is no failure:
+/// the process leaves clean.
+#[test]
+fn a_late_answer_still_withdraws_the_surface() {
+    withdraws(
+        "a_late_answer_still_withdraws_the_surface",
+        Duration::from_secs(1),
+    );
+}
+
+fn withdraws(test: &str, answers_after: Duration) {
     if std::env::var_os(PROBE).is_some() {
         return client();
     }
     let display = Display::new("withdrawal");
     let child = Command::new(std::env::current_exe().expect("this test"))
-        .args(["--exact", TEST, "--nocapture"])
+        .args(["--exact", &format!("{TESTS}{test}"), "--nocapture"])
         .env(PROBE, "1")
         .env("WAYLAND_DISPLAY", display.path())
         .env_remove("WAYLAND_SOCKET")
@@ -166,7 +184,7 @@ fn a_surface_told_the_scale_of_no_output_is_withdrawn() {
         .spawn()
         .expect("the client");
     let mut compositor = display.accept();
-    serve(&mut compositor);
+    serve(&mut compositor, answers_after);
     let output = child.wait_with_output().expect("the client ends");
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(

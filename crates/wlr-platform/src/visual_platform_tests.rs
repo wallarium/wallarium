@@ -92,10 +92,7 @@ fn withdrawal_fences_before_native_commands_and_keeps_update_and_shutdown_separa
     assert_eq!(updates.get(), 1);
     // An actual callback dispatcher performs the proxy check before this matching
     // completion; no receipt is delivered by begin_visual_withdrawal itself.
-    let receipt = lifecycle
-        .complete(request, Instant::now())
-        .unwrap()
-        .unwrap();
+    let receipt = lifecycle.complete(request).unwrap().unwrap();
     renderer
         .as_mut()
         .unwrap()
@@ -133,68 +130,16 @@ fn unsupported_or_failed_presenter_fence_never_issues_native_withdrawal_or_recei
             .is_err()
         );
         assert!(lifecycle.fenced());
-        assert!(lifecycle.complete(request, Instant::now()).is_err());
+        assert!(lifecycle.complete(request).is_err());
         assert_eq!(*events.borrow(), ["fence"]);
     }
 }
 
+/// What an error of a pending withdrawal tells, and that telling it changes no
+/// receipt: however late the answer comes, it completes the withdrawal.
 #[test]
-fn withdrawal_diagnostic_distinguishes_actual_expiry_phase_without_changing_receipts() {
+fn withdrawal_diagnostic_names_the_phase_without_changing_receipts() {
     let began = Instant::now();
-    for (fence_ms, queued_ms, branch, phase, issued) in [
-        (
-            201,
-            202,
-            "after-fence-before-native-issue",
-            "FenceReturned",
-            false,
-        ),
-        (5, 201, "after-native-issue", "NativeQueued", true),
-    ] {
-        let events = RefCell::new(Vec::new());
-        let updates = Cell::new(0);
-        let mut renderer = Fake {
-            events: &events,
-            updates: &updates,
-            fence: VisualFence::Fenced,
-            fail_fence: false,
-        };
-        let (mut lifecycle, request) = active();
-        let mut times = [
-            began,
-            began + Duration::from_millis(fence_ms),
-            began + Duration::from_millis(queued_ms),
-        ]
-        .into_iter();
-        let queued = Cell::new(false);
-        let error = begin_visual_withdrawal(
-            &mut renderer,
-            &mut lifecycle,
-            request,
-            || queued.set(true),
-            || {
-                times
-                    .next()
-                    .expect("exact existing helper clock boundaries")
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("visual withdrawal protocol timeout"));
-        assert!(error.contains(&format!("branch={branch} phase={phase}")));
-        assert!(error.contains("elapsed_ns=201000000 begin_ns=0"));
-        assert!(error.contains(&format!("request={request:?}")));
-        assert_eq!(
-            queued.get(),
-            issued,
-            "diagnosis must not issue extra commands"
-        );
-        assert!(
-            lifecycle.complete(request, began).is_err(),
-            "expiry stays sticky"
-        );
-    }
-
     for received in [false, true] {
         let events = RefCell::new(Vec::new());
         let updates = Cell::new(0);
@@ -270,12 +215,7 @@ fn withdrawal_diagnostic_distinguishes_actual_expiry_phase_without_changing_rece
             assert!(diagnostic.callback_received_ns.is_none());
             assert!(diagnostic.callback_consumed_ns.is_none());
         }
-        assert!(
-            lifecycle
-                .complete(wrong, began + Duration::from_millis(7))
-                .unwrap()
-                .is_none()
-        );
+        assert!(lifecycle.complete(wrong).unwrap().is_none());
         diagnostic.received(wrong, began + Duration::from_millis(3));
         diagnostic.consumed(request, began + Duration::from_millis(4));
         assert_eq!(diagnostic.phase, WithdrawalPhase::NativeQueued);
@@ -294,15 +234,14 @@ fn withdrawal_diagnostic_distinguishes_actual_expiry_phase_without_changing_rece
             );
             diagnostic.received(request, began + Duration::from_millis(10));
         }
-        let at = began + Duration::from_millis(201);
-        let reason = lifecycle.expire(at).unwrap_err();
-        let error = diagnostic.error("loop-expiry", at, reason).to_string();
+        let at = began + Duration::from_secs(1);
+        let error = diagnostic.error("loop", at, "output removed").to_string();
         let phase = if received {
             "CallbackReceived"
         } else {
             "NativeQueued"
         };
-        assert!(error.contains(&format!("branch=loop-expiry phase={phase}")));
+        assert!(error.contains(&format!("branch=loop phase={phase}")));
         assert!(error.contains("fence_returned_ns=Some(1000000) native_queued_ns=Some(2000000)"));
         assert!(error.contains("issued_callback_id=Some(35) dispatch(count,first_enter_ns,last_enter_ns,first_return_ns,last_return_ns,last_ok)=(2, Some(3000000), Some(5000000), Some(4000000), Some(7000000), Some(false))"));
         assert!(error.contains(&format!("raw_done_count={}", if received { 4 } else { 3 })));
@@ -313,20 +252,17 @@ fn withdrawal_diagnostic_distinguishes_actual_expiry_phase_without_changing_rece
             received.then_some(10_000_000)
         );
         assert!(diagnostic.callback_consumed_ns.is_none());
-        assert!(
-            lifecycle.complete(request, at).is_err(),
-            "received is not a late receipt"
-        );
+        assert!(lifecycle.complete(request).unwrap().is_some());
     }
 
     // Observation also distinguishes successful consumption, without granting it.
     let (mut lifecycle, request) = active();
-    lifecycle.begin(request, began).unwrap();
+    lifecycle.begin(request).unwrap();
     let mut diagnostic = WithdrawalDiagnostic::new(request, began);
     diagnostic.phase = WithdrawalPhase::NativeQueued;
     diagnostic.received(request, began + Duration::from_millis(10));
     let at = began + Duration::from_millis(11);
-    assert!(lifecycle.complete(request, at).unwrap().is_some());
+    assert!(lifecycle.complete(request).unwrap().is_some());
     diagnostic.consumed(request, at);
     assert_eq!(diagnostic.phase, WithdrawalPhase::CallbackConsumed);
     assert_eq!(diagnostic.callback_received_ns, Some(10_000_000));

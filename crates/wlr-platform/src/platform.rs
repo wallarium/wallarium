@@ -1238,7 +1238,7 @@ pub(crate) struct LoopWait {
 }
 
 /// Dispatch sleep until the earliest run/source/presentation deadline or extra
-/// loop-owned deadline (visual withdrawal, pending initialization, close retry,
+/// loop-owned deadline (pending initialization, close retry,
 /// frame-rate report); `None` when none is set.
 pub(crate) fn loop_wait<R: Presenter>(
     renderer: Option<&R>,
