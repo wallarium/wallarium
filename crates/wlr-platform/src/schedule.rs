@@ -2592,3 +2592,7 @@ mod cap_tests;
 #[cfg(test)]
 #[path = "schedule_backlog_tests.rs"]
 mod backlog_tests;
+
+#[cfg(test)]
+#[path = "schedule_mode_tests.rs"]
+mod mode_tests;
