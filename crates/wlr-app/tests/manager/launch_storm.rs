@@ -1861,6 +1861,9 @@ fn replaced_process_ends_badly(asked_to_stop: bool) {
     assert_eq!(world.shows("A"), Some(first.project.as_path()));
 }
 
+#[path = "storm_doubted_choice.rs"]
+mod doubted_choice;
+
 #[path = "storm_stories.rs"]
 mod stories;
 

@@ -1798,6 +1798,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
                     again: BTreeSet::new(),
                     start: false,
                     asked: crate::manager_runtime::attempt::Asked::Edit,
+                    chosen: BTreeSet::new(),
                 },
             )
             .unwrap();

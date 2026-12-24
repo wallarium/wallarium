@@ -158,11 +158,11 @@ impl OutputRegistry {
 
     /// Every seen monitor as the settings name them, and whether it is
     /// connected now, as far as a live source knows.
-    pub(crate) fn monitors(&self) -> Vec<(wlr_config::Monitor, bool)> {
+    pub(crate) fn monitors(&self) -> Vec<(wlr_config::Monitor, Option<bool>)> {
         let seen = self.seen.iter().filter_map(|(name, facts)| {
             let connector = wlr_config::OneMonitor::parse(name)?;
             let monitor = wlr_config::Monitor::new(connector, facts.model.as_deref());
-            Some((monitor, self.connected(name) == Some(true)))
+            Some((monitor, self.connected(name)))
         });
         seen.collect()
     }
@@ -479,6 +479,9 @@ impl super::Server {
                     self.seen_outputs.lost();
                     // What was shown in time still counts.
                     self.settle_transactions();
+                    if let Some(settings) = &self.settings {
+                        settings.wait_no_more();
+                    }
                     self.fail_waiting_transactions("the desktop session ended");
                 }
             }

@@ -699,6 +699,7 @@ impl Server {
                 again: BTreeSet::new(),
                 start: true,
                 asked: super::super::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             Some(next),
             None,

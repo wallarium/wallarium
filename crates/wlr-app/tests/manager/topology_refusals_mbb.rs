@@ -1558,6 +1558,7 @@ fn a_failed_assignment_rolls_back_to_the_picture_reselected_during_preparation()
                     again: BTreeSet::new(),
                     start: true,
                     asked: crate::manager_runtime::attempt::Asked::Edit,
+                    chosen: BTreeSet::new(),
                 },
             )
             .unwrap();
@@ -1666,6 +1667,7 @@ fn a_failed_apply_restores_the_saved_assignment_of_a_stopped_output() {
                 again: BTreeSet::new(),
                 start: false,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -1767,6 +1769,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
                 again: BTreeSet::new(),
                 start: false,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -1956,6 +1959,7 @@ fn an_edit_does_not_restart_a_wallpaper_that_spent_its_hour() {
             again: BTreeSet::new(),
             start: true,
             asked,
+            chosen: BTreeSet::new(),
         };
         server.commit_desired(&next, touched, &intent).unwrap();
         assert_eq!(server.launch_stop("A").is_some(), stays, "{asked:?}");
@@ -1998,6 +2002,7 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
                 again: BTreeSet::new(),
                 start: false,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -4211,7 +4216,6 @@ fn stopping_a_separating_member_discards_its_late_prepared_without_failing_its_s
     let pid = group.worker.owned.id();
     let server = &mut fixture.base.server;
     server.groups.insert("desk".into(), group);
-    server.separating.insert("desk".into());
     server.output_owners_invariant().unwrap();
     assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
 
@@ -5516,7 +5520,6 @@ fn retirement_of_the_previous_group_preserves_the_committed_members_state() {
     });
     assert_regrouped_active(&mut fixture, id, root);
     let server = fixture.server();
-    assert!(!server.separating.contains("desk"));
     let ticket = server.groups[id].members[0].expected.address.ticket;
     assert_eq!(server.groups[id].members[0].expected.address.output, "A");
     let a = &server.state.outputs["A"];
@@ -5622,7 +5625,6 @@ fn regrouping_with_a_reused_id_waits_for_the_retiring_root() {
     );
     let root = server.groups["desk"].worker.ticket;
     assert_ne!(root.request, old_root);
-    assert!(!server.separating.contains("desk"));
     prepare_group_frames(&mut fixture, "desk", root, &mut peer);
     present_group_frames(&mut fixture, "desk", root, 0, &mut peer);
     present_group_frames(&mut fixture, "desk", root, 1, &mut peer);
@@ -5672,7 +5674,7 @@ fn prepare_regrouping(fixture: &mut MbbFixture) -> (Ticket, UnixStream) {
     fixture.server().output_owners_invariant().unwrap();
     set_assignment_a(fixture.server(), shown);
     fixture.server().output_owners_invariant().unwrap();
-    assert!(fixture.server().separating.contains("desk"));
+    assert!(fixture.server().group_gives_way("desk"));
     assert_eq!(
         running_member(fixture.server(), "A"),
         (MemberStage::Active, false)
@@ -5716,6 +5718,7 @@ fn regroup_with_c(fixture: &mut MbbFixture, id: &str) {
                 again: BTreeSet::new(),
                 start: true,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             &mut BTreeMap::new(),
         )
@@ -5922,6 +5925,7 @@ fn set_assignment_a(server: &mut Server, assignment: Assignment) -> u64 {
                 again: BTreeSet::new(),
                 start: true,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             &mut BTreeMap::new(),
         )

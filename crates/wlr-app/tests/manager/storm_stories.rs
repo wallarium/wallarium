@@ -914,45 +914,18 @@ fn shorten(mut story: Story) -> (Story, String) {
     (story, said)
 }
 
-/// The first three hundred stories that go wrong today, by the complaint; the
-/// tests below that should panic tell each defect in the fewest steps. What
-/// repairs a story takes it out: [`tell`] asks for it.
-const KNOWN: &[(&str, &[u64])] = &[
-    (
-        "a monitor keeps the older wallpaper: the newer one is never launched",
-        &[205],
-    ),
-    (
-        "the status calls a monitor stopped that went over into a shared process and shows",
-        &[180, 256],
-    ),
-];
-
-/// Lives through the stories of `seeds` and complains about all at once: one
-/// that goes wrong does not hide the next.
+/// Tells the stories of `seeds`; each that goes wrong is shortened first.
 fn tell(seeds: std::ops::Range<u64>) {
-    let known: std::collections::BTreeSet<u64> = KNOWN
-        .iter()
-        .flat_map(|(_, seeds)| *seeds)
-        .copied()
-        .collect();
-    let (mut wrong, mut repaired) = (Vec::new(), Vec::new());
+    let mut wrong = Vec::new();
     for seed in seeds {
         let story = Story::told_by(seed);
-        match (complaint(&story), known.contains(&seed)) {
-            (Some(said), false) => {
-                let (_, shortest) = shorten(story);
-                eprintln!("storm seed {seed}: {said}\nin short: {shortest}");
-                wrong.push(seed);
-            }
-            (None, true) => repaired.push(seed),
-            _ => {}
+        if let Some(said) = complaint(&story) {
+            let (_, shortest) = shorten(story);
+            eprintln!("storm seed {seed}: {said}\nin short: {shortest}");
+            wrong.push(seed);
         }
     }
-    assert!(
-        wrong.is_empty() && repaired.is_empty(),
-        "stories that go wrong: {wrong:?}; repaired, to be taken out of KNOWN: {repaired:?}"
-    );
+    assert!(wrong.is_empty(), "stories that go wrong: {wrong:?}");
 }
 
 /// `acts` with nothing out of the ordinary around them.
@@ -1136,10 +1109,7 @@ fn a_neighbour_that_leaves_takes_no_restart_with_it() {
 }
 
 /// B and C share a process, then A and B another one.
-///
-/// A known defect: B shows, and its status says that it is stopped.
 #[test]
-#[should_panic(expected = "shows a wallpaper, and its status denies it")]
 fn a_monitor_that_changes_its_process_is_told_to_show() {
     live_through(&story(
         3,

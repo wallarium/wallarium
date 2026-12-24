@@ -476,6 +476,10 @@ enum ManagerCommand {
         config: Value,
         outputs: Option<BTreeSet<String>>,
         origin: ApplyOrigin,
+        /// Outputs whose assignment goes in the same revision.
+        removed: BTreeSet<String>,
+        /// Outputs the user chose a wallpaper for, with any origin.
+        chosen: BTreeSet<String>,
     },
     RemoveAssignment {
         outputs: BTreeSet<String>,
@@ -547,6 +551,28 @@ impl ManagerCommand {
             Self::Apply { config, .. } => Some(config),
             _ => None,
         }
+    }
+
+    /// The outputs whose assignment an Apply takes away.
+    fn removed(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Apply { removed, .. } => Some(removed).filter(|names| !names.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// The outputs the user chose a wallpaper for, among others.
+    fn chosen(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Apply { chosen, .. } => Some(chosen),
+            _ => None,
+        }
+    }
+
+    /// The document says something about the service itself.
+    fn sets_manager(&self) -> bool {
+        self.config()
+            .is_some_and(|config| config.get("manager").is_some())
     }
 
     fn name(&self) -> &'static str {
@@ -2801,10 +2827,6 @@ struct Server {
     /// Content a Shared process refused after preparing it (decision
     /// `shared/auto-topology`, transition 7), read before anything is planned.
     refusals: topology_refusals::Refusals,
-    /// Running Shared generations, by group id, whose candidate refused its
-    /// content (decision `shared/refusal-cache`): each member keeps showing
-    /// until the separate process of its output presents.
-    separating: BTreeSet<String>,
     /// Wakes the dispatch loop for in-process sources without an fd of their
     /// own (desktop signal sources, audio actors). `serve` replaces it with the control
     /// queue's waker so one fd covers every such source.
@@ -3894,7 +3916,6 @@ impl Server {
             seen_outputs: output_registry::OutputRegistry::default(),
             output_source: output_registry::OutputSource::default(),
             refusals,
-            separating: BTreeSet::new(),
             waker: crate::wake::Waker::new().context("creating manager loop wake fd")?,
         })
     }
@@ -3952,6 +3973,8 @@ impl Server {
                 config,
                 outputs: None,
                 origin: ApplyOrigin::Restore,
+                removed: BTreeSet::new(),
+                chosen: BTreeSet::new(),
             },
             stop,
         )
@@ -4271,8 +4294,13 @@ impl Server {
         // The start-up restore brings the saved records back with the Store
         // itself; its keys are not checked again (a directory may be gone).
         let blocked = match &mut command {
-            ManagerCommand::Apply { config, origin, .. } if *origin != ApplyOrigin::Restore => {
-                self.stage_wallpaper_apply(config, *origin)?
+            ManagerCommand::Apply {
+                config,
+                origin,
+                removed,
+                ..
+            } if *origin != ApplyOrigin::Restore => {
+                self.stage_wallpaper_apply(config, *origin, removed)?
             }
             _ => BTreeSet::new(),
         };
@@ -4529,6 +4557,7 @@ impl Server {
         // chosen again for an output that needs `recover`.
         let chosen_again = self.chosen_again(&command)?;
         let chosen_by_user = command.chooses();
+        let chosen = command.chosen().cloned().unwrap_or_default();
         let renewed: BTreeSet<String> = assignments
             .iter()
             .filter(|assignment| {
@@ -4540,7 +4569,9 @@ impl Server {
             .collect();
         if let Some(activation) = activation {
             ensure!(
-                !assignments.is_empty() || self.pending_wallpapers.is_some(),
+                !assignments.is_empty()
+                    || self.pending_wallpapers.is_some()
+                    || command.sets_manager(),
                 control::Refusal::new(ErrorCode::UnknownOutput, "no selected output assignments")
             );
             // Every output of the set or none (`apply` carries only the
@@ -4678,6 +4709,7 @@ impl Server {
                 } else {
                     attempt::Asked::Edit
                 },
+                &chosen,
             );
             let mut revoked = Vec::new();
             if activation == Some(Activation::Apply) {

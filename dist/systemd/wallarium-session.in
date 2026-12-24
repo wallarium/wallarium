@@ -1,17 +1,17 @@
 #!/bin/sh
-# Release launcher (decisions `groups/service-attestation-by-contract`, `manager/intent-stored-outside-boot-store`, `manager/serve-starts-saved-intent`, `manager/service-contract-no-execstartpost`). Installed as
+# Release launcher (decisions `groups/service-attestation-by-contract`, `architecture/one-settings-file`, `manager/serve-starts-saved-intent`, `manager/service-contract-no-execstartpost`). Installed as
 # ~/.local/bin/wallarium-session, mode 0700, with @ENGINE@ replaced by
 # the absolute path of the installed `wallarium` and @UNIT@ by the name of its unit.
 # `start` is the one command of a login, on every desktop (decision `packaging/one-login-command`);
 # `session` is its older name.
 # serve and stop are the unit's. They use the private Store at $XDG_RUNTIME_DIR/wallarium/store.
 # It lasts until the runtime directory is removed at logout or reboot.
-# The user's saved intent remains under ~/.local/state/wallarium. To apply desired.json, run
-# `wallarium manager apply --config ...`.
+# The settings of the user are in wallarium/config.toml of $XDG_CONFIG_HOME or ~/.config; the service finds it
+# itself. ~/.local/state/wallarium is what it remembers on this machine: monitors, and what is stopped.
 set -eu
 engine='@ENGINE@'
 unit='@UNIT@'
-intent="$HOME/.local/state/wallarium"
+memory="$HOME/.local/state/wallarium"
 unset WLR_SCENE_AUDIO_TRACE
 # Hands the variables of this session that the service reads to the user's systemd: those named in $1 and
 # $2 that are set here. Of those in $2 the ones that are not set are cleared: what an earlier session left
@@ -43,20 +43,22 @@ case "${1:-start}" in
       exit 1
     fi
     mkdir -p -m 0700 -- "$state"
-    # The manager creates only the last component of the intent directory; on a clean account
+    # The manager creates only the last component of this directory; on a clean account
     # ~/.local/state does not exist yet.
-    mkdir -p -m 0700 -- "$intent"
-    exec "$engine" manager serve --state-dir "$state" --intent-dir "$intent" ;;
+    mkdir -p -m 0700 -- "$memory"
+    exec "$engine" manager serve --state-dir "$state" --intent-dir "$memory" ;;
   stop) exec "$engine" manager quiesce --state-dir "$state" ;;
   start|session)
     compositors='NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE'
+    # XDG_CONFIG_HOME: the service and the window have to mean the same config.toml. One that is not set here is
+    # not cleared: the user may have set it for systemd alone, in environment.d.
     if [ -n "${WAYLAND_DISPLAY:-}" ]; then
       # DISPLAY is Xwayland's there and not ours to change.
-      hand_over 'WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE' "$compositors"
+      hand_over 'WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_HOME' "$compositors"
     else
       case "${DISPLAY:-}" in
         # An X server of this machine.
-        :* | unix/*) hand_over DISPLAY "WAYLAND_DISPLAY $compositors XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE" ;;
+        :* | unix/*) hand_over 'DISPLAY XDG_CONFIG_HOME' "WAYLAND_DISPLAY $compositors XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE" ;;
         # None, or one over the network (ssh -X): the user's systemd may know the display of a session.
       esac
     fi

@@ -343,6 +343,7 @@ impl Server {
         &mut self,
         config: &mut Value,
         origin: ApplyOrigin,
+        removed: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>> {
         let invalid = |error: anyhow::Error| {
             control::Refusal::new(ErrorCode::InvalidRequest, format!("{error:#}"))
@@ -367,11 +368,14 @@ impl Server {
             }
         }
         self.check_wallpaper_edits(&assignments, &edits)?;
-        let (added, blocked) = self.wallpaper_sound_outputs(
+        let (mut added, mut blocked) = self.wallpaper_sound_outputs(
             &edits,
             &assignments,
             origin == ApplyOrigin::WallpaperAudio,
         );
+        // What goes takes no new sound.
+        added.retain(|name| !removed.contains(name));
+        blocked.retain(|name| !removed.contains(name));
         let values = added
             .iter()
             .map(|name| self.desired[name].value())
@@ -571,6 +575,8 @@ impl Server {
                 config,
                 outputs: None,
                 origin: ApplyOrigin::WallpaperAudio,
+                removed: BTreeSet::new(),
+                chosen: BTreeSet::new(),
             },
             stop,
         )

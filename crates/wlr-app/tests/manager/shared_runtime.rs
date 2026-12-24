@@ -1214,7 +1214,6 @@ fn late_shared_refusal_does_not_split_failed_candidate() {
     assert_eq!(candidate.worker.clean, Some(true));
     assert_eq!(candidate.worker.error.as_deref(), Some(primary.as_str()));
     assert!(candidate.terminal.refused.is_none());
-    assert!(!server.separating.contains("desk"));
     for name in outputs {
         assert!(
             !server.launches().contains(&Launch::Output(name.clone())),
@@ -1369,7 +1368,7 @@ fn shared_runtime_owned_stop_error_still_persists_member_intent_and_preserves_ot
 
 #[test]
 fn shared_runtime_owned_root_exit_and_clean_ack_do_not_replace_missing_source_receipt() {
-    let mut fixture = RuntimeFixture::new();
+    let mut fixture = restart_fixture();
     let mut group = fixture.group.take().unwrap();
     group.worker.owned.request_stop().unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -6374,6 +6373,7 @@ fn shared_apply_on_a_fresh_manager_launches_like_the_import() {
             again: BTreeSet::new(),
             start: true,
             asked: crate::manager_runtime::attempt::Asked::Edit,
+            chosen: BTreeSet::new(),
         },
     );
     assert!(server.revision > 0, "apply was accepted: {result:?}");

@@ -267,7 +267,8 @@ impl Server {
     pub(super) fn chosen_again(&self, command: &ManagerCommand) -> Result<BTreeSet<String>> {
         let ManagerCommand::Apply {
             config,
-            origin: ApplyOrigin::Chosen,
+            origin,
+            chosen,
             ..
         } = command
         else {
@@ -278,6 +279,7 @@ impl Server {
             .context("a chosen assignment is missing")?
             .iter()
             .filter_map(|assignment| assignment["output"].as_str())
+            .filter(|name| *origin == ApplyOrigin::Chosen || chosen.contains(*name))
             .filter(|name| {
                 !self.sound_only_outputs.contains(*name) && self.output_requires_recovery(name)
             })

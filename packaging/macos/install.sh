@@ -6,9 +6,10 @@
 #   packaging/macos/install.sh [--no-build]
 #
 # Builds and installs the binaries, install.json, the manager launcher and the LaunchAgent that
-# runs `wallarium manager serve` at login with a new --state-dir on every start and the
-# saved assignments in --intent-dir (decision `platform/macos-manager`); wallpapers are chosen in
-# wallarium-picker. A running agent is stopped first and started again on the new binaries.
+# runs `wallarium manager serve` at login with a new --state-dir on every start and what it
+# remembers of the monitors in --intent-dir (decision `platform/macos-manager`). Wallpapers are chosen
+# in wallarium-picker or written into config.toml, which this script leaves alone. A running agent is
+# stopped first and started again on the new binaries.
 #
 # Written for the stock /bin/bash 3.2 of macOS and BSD tools: no bash 4 features, no GNU-only
 # options, no arrays.
@@ -22,7 +23,7 @@ die() { echo "install.sh: $*" >&2; exit 1; }
 note() { echo "install.sh: $*"; }
 
 usage() {
-    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------- options
@@ -65,9 +66,9 @@ BIN="$PREFIX/bin"
 AGENTS="$HOME/Library/LaunchAgents"
 PLIST="$AGENTS/$LABEL.plist"
 LOGS="$HOME/Library/Logs/wallarium"
-# Saved assignments and enabled screens of the manager (--intent-dir); user data, kept by
-# uninstall.sh unless --purge.
-INTENT="$HOME/Library/Application Support/wallarium/manager"
+# What the manager remembers on this machine: the monitors it has seen and what is stopped (--intent-dir). Kept
+# by uninstall.sh unless --purge, as is the user's own config.toml one directory above.
+MEMORY="$HOME/Library/Application Support/wallarium/manager"
 LAUNCHER="$PREFIX/bin/$LAUNCHER_NAME"
 # The reader of install.json (wlr-host-env `user_install_file`) looks under the XDG data
 # directory on every system, macOS included.
@@ -181,8 +182,8 @@ for name in $BINARIES; do
     codesign --force --sign - "$stage/$name"
 done
 # The LaunchAgent's manager launcher. A new state directory on every start: a Store left unclean
-# by a crash is never opened again (macOS has no service authority to recover it), the saved
-# intent comes from --intent-dir, and workers of a dead manager stop on their own. TMPDIR is the
+# by a crash is never opened again (macOS has no service authority to recover it), the wallpapers
+# come from config.toml, and workers of a dead manager stop on their own. TMPDIR is the
 # per-user private directory where the manager publishes its link for the picker; launchd may
 # not set it, so it falls back to the same directory from getconf.
 cat > "$stage/$LAUNCHER_NAME" <<EOF
@@ -199,10 +200,10 @@ chmod 0700 "\$runs"
 # Only one manager runs under this agent: earlier per-start directories are dead.
 find "\$runs" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 state=\$(mktemp -d "\$runs/XXXXXXXX")
-intent="$INTENT"
-mkdir -p "\$intent"
-chmod 0700 "\$intent"
-exec "$BIN/wallarium" manager serve --state-dir "\$state" --intent-dir "\$intent"
+memory="$MEMORY"
+mkdir -p "\$memory"
+chmod 0700 "\$memory"
+exec "$BIN/wallarium" manager serve --state-dir "\$state" --intent-dir "\$memory"
 EOF
 chmod 0755 "$stage/$LAUNCHER_NAME"
 # A local build carries no quarantine; this only clears one copied in from a download.

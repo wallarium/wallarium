@@ -913,6 +913,8 @@ impl Server {
                     config: serde_json::to_value(config)?,
                     outputs: None,
                     origin: ApplyOrigin::Configuration { restricted },
+                    removed: BTreeSet::new(),
+                    chosen: BTreeSet::new(),
                 }
             }
             Request::SetAssignment {
@@ -934,6 +936,8 @@ impl Server {
                     config,
                     outputs: None,
                     origin: ApplyOrigin::Chosen,
+                    removed: BTreeSet::new(),
+                    chosen: BTreeSet::new(),
                 }
             }
             Request::SetWallpaperAudio {
@@ -1067,7 +1071,7 @@ impl Server {
     /// section of an accepted `apply` (durable write, global sources
     /// re-synced). Topology and pointer changes can replace affected workers. Works with an
     /// empty desired state and next to a pending activation.
-    pub(super) fn set_settings(
+    fn set_settings(
         &mut self,
         conn: &mut ControlConn<'_>,
         manager: protocol::ManagerSettings,
@@ -1269,12 +1273,8 @@ impl Server {
     /// leaves it (`Release`, review K1-2): the process keeps running for the
     /// others, which are not restarted (decision `shared/auto-topology`).
     /// Pending changes end with `failed` and code `superseded` before removal starts.
-    pub(super) fn remove_assignments(
-        &mut self,
-        conn: &mut ControlConn<'_>,
-        names: &BTreeSet<String>,
-        stop: &wlr_platform::StopToken,
-    ) -> Result<()> {
+    /// Whether the assignments of `names` can go now.
+    pub(super) fn check_removal(&self, names: &BTreeSet<String>) -> Result<()> {
         for name in names {
             if !self.desired.contains_key(name) {
                 return Err(Refusal::new(
@@ -1293,46 +1293,34 @@ impl Server {
                 .into());
             }
         }
-        self.offer_next_revision(conn, stop)?;
-        // The topology in effect before the outputs go.
-        let topology = self.desired_topology();
-        let previous_edit = self.desired_edit();
-        let previous_shared = self.shared_desired.clone();
-        let previous_enabled = self.enabled.clone();
-        let mut previous = BTreeMap::new();
-        for name in names {
-            self.enabled.remove(name);
-            let desired = self.desired.remove(name);
-            let confirmed = self
-                .state
-                .outputs
-                .get_mut(name)
-                .and_then(|output| output.confirmed.take());
-            previous.insert(name.clone(), (desired, confirmed));
-        }
-        // Save the reduced intent before dispatching any retirement.
-        let planned = self.planned(&self.desired, &self.enabled);
-        let saved = self
-            .set_desired(&planned)
-            .and_then(|()| self.persist(None, self.runtime_active()));
-        if let Err(error) = saved {
-            if !self.uncertain {
-                self.shared_desired = previous_shared;
-                self.enabled = previous_enabled;
-                for (name, (desired, confirmed)) in previous {
-                    if let Some(desired) = desired {
-                        self.desired.insert(name.clone(), desired);
-                    }
-                    if let (Some(output), Some(confirmed)) =
-                        (self.state.outputs.get_mut(&name), confirmed)
-                    {
-                        output.confirmed = Some(confirmed);
-                    }
-                }
+        Ok(())
+    }
+
+    /// Takes the confirmed assignment of each output that goes; the save that
+    /// fails gives them back ([`Self::restore_confirmed`]).
+    pub(super) fn take_confirmed(
+        &mut self,
+        names: &BTreeSet<String>,
+    ) -> BTreeMap<String, Assignment> {
+        let outputs = &mut self.state.outputs;
+        let taken = names.iter().filter_map(|name| {
+            let confirmed = outputs.get_mut(name)?.confirmed.take()?;
+            Some((name.clone(), confirmed))
+        });
+        taken.collect()
+    }
+
+    pub(super) fn restore_confirmed(&mut self, confirmed: BTreeMap<String, Assignment>) {
+        for (name, assignment) in confirmed {
+            if let Some(output) = self.state.outputs.get_mut(&name) {
+                output.confirmed = Some(assignment);
             }
-            return Err(error);
         }
-        let removal_revision = self.revision;
+    }
+
+    /// Stops what shows the outputs whose assignment is gone from the saved
+    /// state. The processes that keep other outputs follow by the topology.
+    pub(super) fn retire_removed(&mut self, names: &BTreeSet<String>) -> OutputFailures {
         let mut failures = OutputFailures::default();
         for name in names {
             self.supersede_transaction(name);
@@ -1357,6 +1345,46 @@ impl Server {
         for id in candidates {
             self.stop_group_candidate_members(&id, names, self.revision, &mut failures);
         }
+        failures
+    }
+
+    pub(super) fn remove_assignments(
+        &mut self,
+        conn: &mut ControlConn<'_>,
+        names: &BTreeSet<String>,
+        stop: &wlr_platform::StopToken,
+    ) -> Result<()> {
+        self.check_removal(names)?;
+        self.offer_next_revision(conn, stop)?;
+        // The topology in effect before the outputs go.
+        let topology = self.desired_topology();
+        let previous_edit = self.desired_edit();
+        let previous_shared = self.shared_desired.clone();
+        let previous_enabled = self.enabled.clone();
+        let mut previous = BTreeMap::new();
+        for name in names {
+            self.enabled.remove(name);
+            if let Some(desired) = self.desired.remove(name) {
+                previous.insert(name.clone(), desired);
+            }
+        }
+        let confirmed = self.take_confirmed(names);
+        // Save the reduced intent before dispatching any retirement.
+        let planned = self.planned(&self.desired, &self.enabled);
+        let saved = self
+            .set_desired(&planned)
+            .and_then(|()| self.persist(None, self.runtime_active()));
+        if let Err(error) = saved {
+            if !self.uncertain {
+                self.shared_desired = previous_shared;
+                self.enabled = previous_enabled;
+                self.desired.extend(previous);
+                self.restore_confirmed(confirmed);
+            }
+            return Err(error);
+        }
+        let removal_revision = self.revision;
+        let mut failures = self.retire_removed(names);
         // Members of Shared processes leave them; the processes that keep
         // their outputs follow the next state.
         // Reconcile also detaches separating members outside the old plan.
@@ -1372,6 +1400,7 @@ impl Server {
                 again: BTreeSet::new(),
                 start: false,
                 asked: super::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
         ));
         failures.failures.retain(|name, _| names.contains(name));

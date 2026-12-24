@@ -226,14 +226,14 @@ class MacInstall(unittest.TestCase):
         gui_lock = tmp / "wallarium" / "gui.lock"
         gui_lock.parent.mkdir()
         gui_lock.touch()
-        intent = self.support / "manager"
+        memory = self.support / "manager"
         first, _ = self.run_launcher(TMPDIR=f"{tmp}/")
         second, _ = self.run_launcher(TMPDIR=f"{tmp}/")
         runs = tmp / "wallarium-store"
         for call in (first, second):
             self.assertEqual(len(call), 1, call)
             self.assertEqual(call[0][:3], ["manager", "serve", "--state-dir"])
-            self.assertEqual(call[0][4:], ["--intent-dir", *str(intent).split()])
+            self.assertEqual(call[0][4:], ["--intent-dir", *str(memory).split()])
             self.assertEqual(Path(call[0][3]).parent, runs)
             self.assertRegex(Path(call[0][3]).name, r"^[A-Za-z0-9]{8}$")
         self.assertNotEqual(first[0][3], second[0][3], "a new state directory per start")
@@ -242,7 +242,7 @@ class MacInstall(unittest.TestCase):
         self.assertTrue(gui_lock.is_file())
         self.assertEqual(self.mode(runs), 0o700)
         self.assertEqual(self.mode(Path(second[0][3])), 0o700)
-        self.assertEqual(self.mode(intent), 0o700)
+        self.assertEqual(self.mode(memory), 0o700)
 
     def test_launcher_without_tmpdir_takes_the_per_user_directory_from_getconf(self):
         self.install()
@@ -327,8 +327,10 @@ class MacInstall(unittest.TestCase):
 
     def test_uninstall_removes_the_installation_and_keeps_user_data(self):
         self.install()
-        intent = self.support / "manager"
-        intent.mkdir(parents=True)
+        memory = self.support / "manager"
+        memory.mkdir(parents=True)
+        settings = self.support / "config.toml"
+        settings.write_text("[monitor.any]\n")
         tmp = self.dir / "T"
         (tmp / "wallarium-store" / "abcdefgh").mkdir(parents=True)
         self.logs.joinpath("engine.out.log").write_text("log")
@@ -343,7 +345,8 @@ class MacInstall(unittest.TestCase):
         self.assertFalse(self.install_json.exists())
         self.assertFalse(self.install_json.parent.exists())
         self.assertTrue(self.logs.joinpath("engine.out.log").exists())
-        self.assertTrue(intent.is_dir(), "saved assignments are user data")
+        self.assertTrue(memory.is_dir())
+        self.assertEqual(settings.read_text(), "[monitor.any]\n")
 
     def test_uninstall_purge_also_removes_logs_settings_and_caches(self):
         self.install()

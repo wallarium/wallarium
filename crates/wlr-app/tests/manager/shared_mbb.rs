@@ -471,6 +471,7 @@ fn an_unplugged_unchanged_member_does_not_hold_the_next_generation() {
                 again: BTreeSet::new(),
                 start: true,
                 asked: crate::manager_runtime::attempt::Asked::Edit,
+                chosen: BTreeSet::new(),
             },
             &mut BTreeMap::new(),
         )
