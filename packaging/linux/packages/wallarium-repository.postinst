@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+# The source is not a configuration file for dpkg: an update that finds it changed would ask a question, and
+# without a terminal that stops the updates of the whole system. A changed source stays, and the new one goes
+# next to it.
+source=/etc/apt/sources.list.d/wallarium.sources
+new=/usr/share/wallarium-repository/wallarium.sources
+last=/var/lib/wallarium-repository/wallarium.sources   # what this package wrote there last
+
+put() {
+	mkdir -p "$(dirname "$2")"
+	cp "$1" "$2.dpkg-tmp"
+	cmp "$1" "$2.dpkg-tmp"
+	chmod 0644 "$2.dpkg-tmp"
+	mv -f "$2.dpkg-tmp" "$2"
+}
+
+case $1 in
+configure | abort-remove)
+	if [ ! -s "$source" ] || cmp -s "$source" "$last" || cmp -s "$source" "$new"; then
+		put "$new" "$source"
+		rm -f "$source.dpkg-dist"
+	elif ! cmp -s "$new" "$last"; then
+		put "$new" "$source.dpkg-dist"
+		echo "wallarium-repository: $source was changed and stays; the new one is $source.dpkg-dist"
+	fi
+	put "$new" "$last"
+	;;
+esac

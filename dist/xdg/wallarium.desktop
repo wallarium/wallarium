@@ -5,7 +5,7 @@
 Type=Application
 Name=Wallarium session
 Comment=Starts the wallpaper service for this session and stops it at logout
-# A removed deb leaves this file in /etc until it is purged.
+# Nothing to start where only this file is left.
 TryExec=wallarium-session
 Exec=wallarium-session session
 OnlyShowIn=X-Cinnamon;XFCE;MATE;

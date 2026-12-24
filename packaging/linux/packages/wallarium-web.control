@@ -1,0 +1,13 @@
+Package: wallarium-web
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Wallarium <wallarium@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: wallarium (= @VERSION@), @CEF@ (>= @CEF_VERSION@)
+Section: graphics
+Priority: optional
+Homepage: https://github.com/wallarium/wallarium
+Description: web wallpapers for Wallarium
+ This package has no files of its own. It brings the browser runtime that the
+ installed version of Wallarium works with, and updates bring the right one when
+ a new version needs another.

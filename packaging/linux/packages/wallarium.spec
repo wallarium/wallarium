@@ -18,6 +18,8 @@ ExclusiveArch: x86_64
 Requires: /usr/bin/ffmpeg
 Requires: /usr/bin/ffprobe
 Requires: systemd
+# setpriv, for running-services.
+Requires: util-linux
 # Loaded at run time, so rpm does not see them.
 Requires: libglvnd-egl
 Requires: libglvnd-glx
@@ -33,7 +35,7 @@ Requires: libxkbcommon-x11
 Requires: vulkan-loader
 Recommends: mesa-vulkan-drivers
 Recommends: pulseaudio-daemon
-Suggests: wallarium-cef158
+Suggests: wallarium-web
 
 %description
 Wallarium plays the scene, video and web wallpapers of a Wallpaper Engine
@@ -44,7 +46,15 @@ The package starts nothing by itself, with one exception: a Cinnamon, MATE or
 XFCE session on X11 starts the service at the next login, through
 /etc/xdg/autostart/wallarium.desktop.
 
-Web wallpapers need the browser runtime from the wallarium-cef158 package.
+An update restarts the service where it is running. Web wallpapers need the
+wallarium-web package.
+
+# After the whole transaction, so that an update of the browser runtime restarts the service too.
+%transfiletriggerin -- /usr/lib/wallarium
+/usr/lib/wallarium/running-services restart || :
+
+%preun
+if [ "$1" = 0 ]; then /usr/lib/wallarium/running-services stop || :; fi
 
 %install
 mkdir -p %{buildroot}
@@ -52,6 +62,7 @@ cp -a %{stage}/. %{buildroot}
 
 %files
 %license /usr/share/licenses/wallarium
+# Whoever switched the autostart off here does not want it back: the new version goes to .rpmnew.
 %config(noreplace) /etc/xdg/autostart/wallarium.desktop
 /usr/bin/wallarium
 /usr/bin/wallarium-picker

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+# The source goes before the key, which is a file of the package.
+source=/etc/apt/sources.list.d/wallarium.sources
+if [ "$1" = remove ] && [ -e "$source" ]; then
+	if cmp -s "$source" /usr/share/wallarium-repository/wallarium.sources ||
+		cmp -s "$source" /var/lib/wallarium-repository/wallarium.sources; then
+		rm -f "$source"
+	else
+		mv -f "$source" "$source.save"
+	fi
+	rm -f "$source.dpkg-dist"
+fi

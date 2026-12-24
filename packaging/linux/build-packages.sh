@@ -1,11 +1,12 @@
 #!/bin/sh
-# Build the deb and rpm packages from a finished release archive; nothing is compiled:
+# Build the deb, rpm and pacman packages from a finished release archive; nothing is compiled:
 #   packaging/linux/build-packages.sh --archive dist-out/wallarium-<version>-x86_64-linux.tar.zst
 # Needs podman. The archive's .sha256 file must lie next to it. The files and their .sha256 go to
 # the directory of the archive unless --out-dir says otherwise.
 #   --out-dir DIR      where the packages go
 #   --release N        package release number (default 1): a new packaging of the same version
-#   --no-cef           do not build wallarium-cef158, the browser runtime of Web wallpapers
+#   --no-cef           do not build wallarium-cef158, the browser runtime of Web wallpapers, and
+#                      wallarium-web, which brings it
 #   --cef-archive FILE use a downloaded CEF archive (its SHA-256 is still checked)
 set -eu
 

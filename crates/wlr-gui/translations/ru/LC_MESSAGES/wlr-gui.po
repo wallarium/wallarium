@@ -2016,8 +2016,8 @@ msgstr "Нужен браузерный пакет"
 msgid "Web wallpapers need the browser package. It is not installed or is from another version of Wallarium."
 msgstr "Веб-обоям нужен браузерный пакет. Он не установлен или остался от другой версии Wallarium."
 
-msgid "Install the package wallarium-cef158 from the releases page, github.com/wallarium/wallarium/releases (on Arch, wallarium-cef158-bin from the AUR). If you installed from the release archive, run its install.sh again without options. Then restart the wallpaper service."
-msgstr "Установите пакет wallarium-cef158 со страницы выпусков github.com/wallarium/wallarium/releases (в Arch — wallarium-cef158-bin из AUR). Если вы ставили архив релиза, запустите его install.sh ещё раз без параметров. Затем перезапустите службу обоев."
+msgid "Run the installation command from github.com/wallarium/wallarium again with the option --web. If you unpacked the release archive yourself, run its install.sh again without options. Then restart the wallpaper service."
+msgstr "Выполните команду установки с github.com/wallarium/wallarium ещё раз с параметром --web. Если вы сами распаковывали архив релиза, запустите его install.sh ещё раз без параметров. Затем перезапустите службу обоев."
 
 msgid "Unavailable"
 msgstr "Недоступно"

@@ -1,6 +1,38 @@
 #!/bin/sh
 set -e
-# The compiled profile that the boot leaves in the cache.
-if [ "$1" = purge ]; then
+files='apparmor.d/wallarium xdg/autostart/wallarium.desktop'
+state=/var/lib/wallarium/etc
+case $1 in
+remove)
+	for file in $files; do
+		path=/etc/$file
+		if [ -e "$path" ]; then
+			if [ "$(md5sum <"$path" | cut -d' ' -f1)" = "$(cat "$state/$file.md5" 2>/dev/null)" ]; then
+				rm -f "$path"
+			else
+				mv -f "$path" "$path.dpkg-old"
+			fi
+		fi
+		rm -f "$path.dpkg-dist"
+	done
+	rm -rf /var/lib/wallarium
+	;;
+purge)
+	for file in $files; do
+		rm -f "/etc/$file" "/etc/$file.dpkg-old" "/etc/$file.dpkg-dist" "/etc/$file.dpkg-new" \
+			"/etc/$file.dpkg-remove"
+	done
+	rm -rf /var/lib/wallarium
+	# The compiled profile that the boot leaves in the cache.
 	rm -f /var/cache/apparmor/*/wallarium
-fi
+	;;
+abort-install | abort-upgrade)
+	# What preinst did.
+	for file in $files; do
+		if [ -e "/etc/$file.dpkg-remove" ]; then
+			mv -f "/etc/$file.dpkg-remove" "/etc/$file"
+			rm -f "$state/$file.md5"
+		fi
+	done
+	;;
+esac

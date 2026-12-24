@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -70,6 +71,14 @@ class StageRelease(unittest.TestCase):
         unit = self.source / "wallarium-0.0.1-x86_64-linux/share/systemd/wallarium.service"
         unit.write_text(unit.read_text().replace("%h/.local/bin/wallarium-session serve", "%h/elsewhere serve"))
         self.assertNotEqual(self.stage().returncode, 0)
+
+    def test_scripts_name_the_same_files_in_etc(self):
+        folder = REPO / "packaging/linux/packages"
+        lines = {name: re.findall(r"^files='(.*)'$", (folder / f"wallarium.{name}").read_text(), re.MULTILINE)
+                 for name in ("preinst", "postinst", "postrm")}
+        self.assertEqual(lines["postinst"], ["apparmor.d/wallarium xdg/autostart/wallarium.desktop"])
+        self.assertEqual(lines["preinst"], lines["postinst"])
+        self.assertEqual(lines["postrm"], lines["postinst"])
 
 
 if __name__ == "__main__":
