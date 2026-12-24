@@ -1290,7 +1290,9 @@ impl Server {
                 )
                 .into());
             }
-            if self.output_requires_recovery(name)
+            // A wallpaper that only failed can go; a process whose end is not proven
+            // still holds the output.
+            if self.standing_doubt(name).is_some()
                 || self.quarantine.iter().any(|worker| worker.output == *name)
             {
                 return Err(Refusal::new(

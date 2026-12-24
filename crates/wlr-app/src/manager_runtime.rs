@@ -2725,6 +2725,9 @@ struct Server {
     /// wallpaper's sound changes: a running independent worker that can take
     /// the sound live keeps running (decision `audio/sound-belongs-to-wallpaper`).
     sound_only_outputs: BTreeSet<String>,
+    /// Outputs of the command being executed whose wallpaper the settings file
+    /// names: it stays theirs, also when it fails and nothing was there before.
+    named_by_file: BTreeSet<String>,
     shared_desired: Option<crate::config::shared::SharedConfig>,
     groups: BTreeMap<String, group_runtime::GroupWorker>,
     /// Make-before-break candidate generations by group id, prepared next to
@@ -3876,6 +3879,7 @@ impl Server {
             accepted_work: None,
             pending_wallpapers: None,
             sound_only_outputs: BTreeSet::new(),
+            named_by_file: BTreeSet::new(),
             enabled,
             shared_desired: None,
             groups: BTreeMap::new(),
@@ -4356,6 +4360,7 @@ impl Server {
         // A command that saved no intent drops its records with it.
         self.pending_wallpapers = None;
         self.sound_only_outputs.clear();
+        self.named_by_file.clear();
         result
     }
 

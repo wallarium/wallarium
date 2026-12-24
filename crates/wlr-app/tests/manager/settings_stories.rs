@@ -281,3 +281,26 @@ fn the_wallpaper_on_screen_keeps_its_settings_while_the_file_names_a_missing_one
     assert_eq!(sound.name.as_deref(), Some(shown.as_str()));
     assert_eq!(sound.audio.volume, Some(30));
 }
+
+/// Nothing was there before and nothing ran there last: the monitor keeps the
+/// wallpaper of the file and waits for `recover`. It can be stopped, and the
+/// wallpaper can be taken off.
+#[test]
+fn a_wallpaper_of_the_file_that_fails_with_nothing_before_it_stays_the_monitors() {
+    let mut story = Story::new(|world| file(&place(&world.broken), &place(&world.good[1])));
+    let broken = place(&story.world.broken);
+    let server = &story.world.fixture.server;
+    assert_eq!(server.desired["A"].project, Path::new(&broken));
+    assert!(server.enabled.contains("A"));
+    assert!(server.output_requires_recovery("A"));
+    assert_eq!(story.run(300), 0, "it is not tried again");
+
+    story.world.stop(&["A"]).unwrap();
+    story.run(100);
+    assert!(!story.world.fixture.server.enabled.contains("A"));
+
+    story.change(json!({"monitors": [{"outputs": ["A"], "set": {"wallpaper": "none"}}]}));
+    story.run(200);
+    assert!(!story.world.fixture.server.desired.contains_key("A"));
+    assert!(!story.text().contains(&broken), "{}", story.text());
+}

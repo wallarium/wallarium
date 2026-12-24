@@ -406,6 +406,12 @@ impl Server {
                         (rollback, enabled, None)
                     }
                 };
+            if rollback.is_none() && self.named_by_file.contains(name) {
+                // Nothing to go back to, and the file goes on naming it: a failure
+                // leaves the output waiting for `recover`, not without a wallpaper.
+                self.rejections.fallbacks.remove(name);
+                continue;
+            }
             let fallback = Fallback {
                 previous: rollback.cloned(),
                 enabled: rollback.is_some() && enabled,
