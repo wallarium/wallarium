@@ -131,6 +131,7 @@ pub(super) fn run(
             failed = true;
         }
         server.poll_media();
+        server.observe_the_desktop(Instant::now());
         if let Some(endpoint) = inputs.endpoint.as_deref_mut() {
             endpoint.check();
         }
@@ -281,6 +282,12 @@ impl Server {
         due = earliest(due, self.recovery.spare_deadline());
         due = earliest(due, self.recovery.parked_deadline());
         due = earliest(due, self.picture_deadline());
+        due = earliest(
+            due,
+            self.desktop_keeper
+                .as_ref()
+                .and_then(desktop_guard::DesktopKeeper::deadline),
+        );
         if self.store_owed || self.launch_can_start_unasked() {
             // What a launch waits for ends with an event that wakes the loop, as
             // a rule. One without it, such as a Store that cannot be written, is

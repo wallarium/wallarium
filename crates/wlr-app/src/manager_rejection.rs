@@ -366,7 +366,9 @@ impl Server {
                         && before.is_some()
                         && output.confirmed.is_none()
                 })
-                .filter(|_| self.launch_stop(name).is_some())
+                .filter(|_| {
+                    self.launch_stop(name).is_some() || self.held_by_the_desktop(name).is_some()
+                })
                 .map(|output| StoppedBefore {
                     last_failure: output.last_failure.clone(),
                 });

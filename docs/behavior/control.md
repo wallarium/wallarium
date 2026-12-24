@@ -1076,6 +1076,7 @@ JSON-объекту в строке, без обёртки `event`. От себ�
   | `observation-failed` | Manager потерял канал управления работающего процесса показа | `recovery`, `last_failure` |
   | `cleanup-unconfirmed` | Прежний процесс показа не завершился к сроку: его выход, область или поверхности не подтверждены. Обои запустятся сами, когда конец доказан | `recovery`, `restart.reason`, `last_failure` |
   | `previous-manager-unconfirmed` | Процессы прежнего manager ещё живы, или это не удалось узнать (и `previous_owner_unconfirmed`); `message` называет их или причину. Обои запустятся сами, когда они завершатся | `recovery` |
+  | `desktop-ended` | Рабочий стол несколько раз оборвался вскоре после запуска обоев, поэтому сами они не запускаются ни на одном мониторе (`restart.state: blocked`). Запускает команда: `start`, `recover` или выбор обоев | `restart.reason`, `last_failure` |
   | `restart-exhausted` | Обои падали или теряли compositor пять раз подряд или десять раз за час (`restart.state: exhausted`) | `recovery` |
   | `restart-blocked` | Обои не дошли до первого кадра, и вернуться не к чему: повтор дал бы тот же сбой (`restart.state: blocked`). Сам сбой — в `last_failure` | `recovery`, `restart.reason` |
   | `gpu-lost` | Видеокарта потеряна дважды за час, пока показывались эти обои. Виновник неизвестен. После первой потери код — `process-exited`, и обои запускаются снова. Потеря у процесса, пережившего сон машины, в счёт двух не идёт | `last_failure`, `restart.reason` |
@@ -1172,7 +1173,7 @@ JSON-объекту в строке, без обёртки `event`. От себ�
   | `exhausted` | Предел сбоев | `recovery-required` | `recover`, `start` с именем output, выбор обоев |
   | `blocked` | Manager сам больше не запускает: обои не дошли до первого кадра | `recovery-required` | `recover`, `start` с именем output, выбор обоев |
   | `blocked`, `reason` — `cleanup-unconfirmed` | Прежний процесс не завершился к сроку | `recovery-required` | Обои появятся сами, когда он кончится; `recover`, `start` и выбор обоев дают ему ещё срок |
-  | `blocked` | Процесс не удалось запустить, не хватило памяти, дважды потеряна видеокарта | `stopped` | `start`, `recover`, выбор обоев |
+  | `blocked` | Процесс не удалось запустить, не хватило памяти, дважды потеряна видеокарта, дважды оборвался рабочий стол | `stopped` | `start`, `recover`, выбор обоев |
 
   Стадия и отличает последний случай: при `stopped` `recovery` пуст, а причина — в
   `last_failure`. `project` — проект обоев, `failures`/`limit` — сбои подряд и их

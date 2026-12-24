@@ -84,6 +84,9 @@ pub enum ProblemCode {
     /// Cleanup of the previous manager is unconfirmed: its processes may
     /// still run (`previous_owner_unconfirmed` is set as well).
     PreviousManagerUnconfirmed,
+    /// The desktop ended several times soon after wallpapers were started: none
+    /// starts without `start`, `recover` or a choice of a wallpaper.
+    DesktopEnded,
     /// Automatic restart of the failed process stopped at its limit
     /// (`process.restart.state: exhausted`).
     RestartExhausted,
@@ -122,6 +125,7 @@ closed_code_enum!(ProblemCode {
     ObservationFailed => "observation-failed",
     CleanupUnconfirmed => "cleanup-unconfirmed",
     PreviousManagerUnconfirmed => "previous-manager-unconfirmed",
+    DesktopEnded => "desktop-ended",
     RestartExhausted => "restart-exhausted",
     RestartBlocked => "restart-blocked",
     AudioDisabledAfterFailures => "audio-disabled-after-failures",
@@ -134,7 +138,7 @@ closed_code_enum!(ProblemCode {
 
 impl ProblemCode {
     /// Every known code, in declaration order.
-    pub const KNOWN: [Self; 19] = [
+    pub const KNOWN: [Self; 20] = [
         Self::ProcessExited,
         Self::ResourceExhausted,
         Self::GpuLost,
@@ -146,6 +150,7 @@ impl ProblemCode {
         Self::ObservationFailed,
         Self::CleanupUnconfirmed,
         Self::PreviousManagerUnconfirmed,
+        Self::DesktopEnded,
         Self::RestartExhausted,
         Self::RestartBlocked,
         Self::AudioDisabledAfterFailures,

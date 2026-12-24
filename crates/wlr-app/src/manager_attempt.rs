@@ -621,6 +621,14 @@ impl Server {
         #[cfg(test)]
         self.test_bind_tries();
         let now = Instant::now();
+        // An edit of a wallpaper that a person has started is still that start.
+        let mut started: Vec<String> = named
+            .iter()
+            .filter(|name| {
+                asked != Asked::Edit || chosen.contains(*name) || self.started_by_a_person(name)
+            })
+            .cloned()
+            .collect();
         for name in named {
             self.restore_sound(name);
             if matches!(asked, Asked::Start | Asked::StartAll) {
@@ -666,6 +674,8 @@ impl Server {
                 output.failure_before = output.last_failure.clone();
             }
         }
+        started.retain(|name| self.desired.contains_key(name));
+        self.ask_the_keeper(started);
         // What shows already answers for this command.
         self.adopt_showing_processes();
     }
@@ -939,6 +949,7 @@ impl Server {
             .filter_map(|name| Some((name.clone(), self.attempts_of(name)?.begin())))
             .collect();
         self.recovery.begin_tries(request, tries);
+        self.desktop_is_tried();
     }
 
     /// A command can leave the process of an output running: nothing changed for
@@ -1153,13 +1164,19 @@ impl Server {
             .attempts
             .get(name)
             .is_none_or(|attempts| *attempts.state() == State::Ready);
-        ready && !self.ending(name)
+        ready && !self.ending(name) && self.held_by_the_desktop(name).is_none()
     }
 
     /// How an accepted change of `name` ends that starts nothing: the wallpaper is
     /// stopped, and the change was no new try of it. It follows from the record,
     /// whatever has happened or will.
     pub(super) fn outcome_of_stop(&self, name: &str) -> Option<(RejectedCode, String)> {
+        if let Some(held) = self.held_by_the_desktop(name) {
+            return Some((
+                RejectedCode::ActivationFailed,
+                held.message.clone().unwrap_or_default(),
+            ));
+        }
         let State::Stopped(stop) = self.attempts.get(name)?.state() else {
             return None;
         };
@@ -1204,10 +1221,11 @@ impl Server {
             })
     }
 
-    /// Nothing starts for `name` until a command: its launches are stopped, or
-    /// the end of its last process is in doubt.
+    /// Nothing starts for `name` until a command: its launches are stopped, the
+    /// end of its last process is in doubt, or the desktop holds all wallpapers.
     pub(super) fn launch_blocked(&self, name: &str) -> bool {
         self.output_requires_recovery(name)
+            || self.held_by_the_desktop(name).is_some()
             || self
                 .attempts
                 .get(name)
@@ -1322,6 +1340,10 @@ impl Server {
                 (RestartState::Blocked, None, doubt)
             }
             _ if !self.enabled.contains(name) => return None,
+            State::Ready | State::Paused { .. } if self.held_by_the_desktop(name).is_some() => {
+                let held = self.held_by_the_desktop(name).cloned();
+                (RestartState::Blocked, None, held)
+            }
             State::Ready | State::Paused { .. } if self.ending(name) => {
                 (RestartState::Retiring, None, last_failure())
             }

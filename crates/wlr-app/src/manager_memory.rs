@@ -1,15 +1,16 @@
 //! What the service remembers for itself across boots: the monitors it has seen,
 //! which of them the user has stopped, and what ran on each last
-//! (`outputs.json`, decision `manager/output-registry`). What the user wants is
-//! not here: that is the settings file.
+//! (`outputs.json`, decision `manager/output-registry`), and how the desktops it
+//! started wallpapers on ended (`desktop.json`, decision `manager/desktop-guard`).
+//! What the user wants is not here: that is the settings file.
 //!
 //! The per-boot Store (`--state-dir`, `$XDG_RUNTIME_DIR/wallarium/store` in the
 //! release launcher, so it ends with the runtime directory) keeps runtime facts.
 //! This directory (`serve --intent-dir`) is private and has its own writer lock.
 //!
-//! The file is written by a thread of its own, never by the manager thread: a
+//! The files are written by a thread of its own, never by the manager thread: a
 //! disk fsync costs milliseconds and under writeback has hung for tens of
-//! seconds. One slot holds the newest bytes; they replace ones the writer has not
+//! seconds. A slot for each file holds its newest bytes; they replace ones the writer has not
 //! taken yet, so an older document is never written after a newer one.
 
 use std::{
@@ -21,18 +22,42 @@ use std::{
 
 use anyhow::{Context, Result};
 
+use super::desktop_guard::DesktopGuard;
 use super::output_registry::OutputRegistry;
-use crate::config::{Durability, OUTPUTS_FILE, Store, VersionedState};
+use crate::config::{
+    DESKTOP_FILE, DESKTOP_MAX_BYTES, Durability, OUTPUTS_FILE, Store, VersionedState,
+};
 
-/// Where the writer thread replaces the file: the directory's own Store; a test
+/// A file of the directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryFile {
+    /// `outputs.json`.
+    Outputs,
+    /// `desktop.json`.
+    Desktop,
+}
+
+impl MemoryFile {
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Outputs => "the output registry",
+            Self::Desktop => "the record of the desktop",
+        }
+    }
+}
+
+/// Where the writer thread replaces the files: the directory's own Store; a test
 /// wraps it to hold or fail a write.
 pub(crate) trait MemorySink: Send {
-    fn write(&mut self, bytes: &[u8]) -> Result<Durability>;
+    fn write(&mut self, file: MemoryFile, bytes: &[u8]) -> Result<Durability>;
 }
 
 impl MemorySink for Store {
-    fn write(&mut self, bytes: &[u8]) -> Result<Durability> {
-        self.replace_outputs(bytes)
+    fn write(&mut self, file: MemoryFile, bytes: &[u8]) -> Result<Durability> {
+        match file {
+            MemoryFile::Outputs => self.replace_outputs(bytes),
+            MemoryFile::Desktop => self.replace_desktop(bytes),
+        }
     }
 }
 
@@ -43,14 +68,29 @@ pub(crate) enum Flush {
     Pending,
 }
 
-/// What the manager hands the writer and what the writer reports back.
+/// One file's handover between the manager and the writer.
 #[derive(Default)]
-struct Slot {
+struct FileSlot {
     /// The newest bytes the writer has not taken yet.
     pending: Option<Vec<u8>>,
     /// The bytes of the last write when it failed and nothing newer was
     /// handed over since: written again at close.
     failed: Option<Vec<u8>>,
+}
+
+impl FileSlot {
+    fn hand_over(&mut self, bytes: Vec<u8>) {
+        self.pending = Some(bytes);
+        self.failed = None;
+    }
+}
+
+/// What the manager hands the writer and what the writer reports back.
+#[derive(Default)]
+struct Slots {
+    /// Written first: a wallpaper that can bring the desktop down is starting.
+    desktop: FileSlot,
+    outputs: FileSlot,
     /// The writer holds taken bytes. Independent of the others: a newer document
     /// can wait while an older one is being written.
     writing: bool,
@@ -61,15 +101,28 @@ struct Slot {
     writer_exited: bool,
 }
 
-impl Slot {
+impl Slots {
     fn settled(&self) -> bool {
-        self.pending.is_none() && !self.writing
+        self.desktop.pending.is_none() && self.outputs.pending.is_none() && !self.writing
+    }
+
+    fn file(&mut self, file: MemoryFile) -> &mut FileSlot {
+        match file {
+            MemoryFile::Desktop => &mut self.desktop,
+            MemoryFile::Outputs => &mut self.outputs,
+        }
+    }
+
+    fn take(&mut self) -> Option<(MemoryFile, Vec<u8>)> {
+        [MemoryFile::Desktop, MemoryFile::Outputs]
+            .into_iter()
+            .find_map(|file| Some((file, self.file(file).pending.take()?)))
     }
 }
 
 #[derive(Default)]
 struct Shared {
-    slot: Mutex<Slot>,
+    slots: Mutex<Slots>,
     changed: Condvar,
 }
 
@@ -82,7 +135,7 @@ impl Drop for WriterExit<'_> {
         // The writer never panics while holding the lock (it only writes
         // whole flags under it), so the lock is not poisoned here. A batch
         // cut short by a panic stays `writing`: it is not settled.
-        if let Ok(mut slot) = self.0.slot.lock() {
+        if let Ok(mut slot) = self.0.slots.lock() {
             slot.writer_exited = true;
         }
         self.0.changed.notify_all();
@@ -90,10 +143,10 @@ impl Drop for WriterExit<'_> {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Slot> {
-        self.slot
+    fn lock(&self) -> MutexGuard<'_, Slots> {
+        self.slots
             .lock()
-            .expect("the slot is only replaced whole, never left half-updated")
+            .expect("the slots are only replaced whole, never left half-updated")
     }
 
     /// The writer thread, until the directory closes.
@@ -103,18 +156,18 @@ impl Shared {
             let mut slot = self
                 .changed
                 .wait_while(self.lock(), |slot| slot.settled() && !slot.closed)
-                .expect("the slot is only replaced whole, never left half-updated");
-            let Some(bytes) = slot.pending.take() else {
+                .expect("the slots are only replaced whole, never left half-updated");
+            let Some((file, bytes)) = slot.take() else {
                 return;
             };
             slot.writing = true;
             drop(slot);
-            let written = write(sink, &bytes);
+            let written = write(sink, file, &bytes);
             let mut slot = self.lock();
             slot.writing = false;
             // A newer document handed over meanwhile supersedes the failed one.
-            if !written && slot.pending.is_none() {
-                slot.failed = Some(bytes);
+            if !written && slot.file(file).pending.is_none() {
+                slot.file(file).failed = Some(bytes);
             }
             drop(slot);
             self.changed.notify_all();
@@ -139,20 +192,22 @@ impl Shared {
     }
 }
 
-/// Writes the file; a failure goes to the journal, as what it tells of has
+/// Writes one file; a failure goes to the journal, as what it tells of has
 /// happened already. Returns whether the file now holds `bytes`.
-fn write(sink: &mut impl MemorySink, bytes: &[u8]) -> bool {
-    match sink.write(bytes) {
+fn write(sink: &mut impl MemorySink, file: MemoryFile, bytes: &[u8]) -> bool {
+    match sink.write(file, bytes) {
         Ok(Durability::Durable) => true,
         Ok(Durability::VisibleNotSynced(reason)) => {
             super::journal(&format!(
-                "manager: saving the output registry failed: it is visible but its durability is unknown: {reason}"
+                "manager: saving {} failed: it is visible but its durability is unknown: {reason}",
+                file.subject()
             ));
             true
         }
         Err(error) => {
             super::journal(&format!(
-                "manager: saving the output registry failed: {error:#}"
+                "manager: saving {} failed: {error:#}",
+                file.subject()
             ));
             false
         }
@@ -168,6 +223,8 @@ pub(crate) struct Memory {
     /// The saved registry of seen monitors, read at open, until the
     /// manager loads it.
     saved_outputs: Option<VersionedState<OutputRegistry>>,
+    /// The saved record of the desktop, until the manager takes it.
+    desktop: DesktopGuard,
     shared: Arc<Shared>,
     /// Taken when the directory closes.
     writer: Option<JoinHandle<()>>,
@@ -193,15 +250,30 @@ impl Memory {
             super::output_registry::SCHEMA,
             OutputRegistry::decode,
         )?;
+        let desktop = store
+            .read_current_state(
+                DESKTOP_FILE,
+                DESKTOP_MAX_BYTES,
+                "version",
+                super::desktop_guard::SCHEMA,
+                DesktopGuard::decode,
+            )
+            .unwrap_or_else(|error| {
+                // It must never keep the wallpapers from starting.
+                eprintln!("manager: reading {DESKTOP_FILE}: {error:#}; starting without it");
+                None
+            })
+            .unwrap_or_default();
         let shared = Arc::new(Shared::default());
         let mut sink = sink(store);
         let writer = Arc::clone(&shared);
         let writer = std::thread::Builder::new()
             .name("wallarium-memory".into())
             .spawn(move || writer.run(&mut sink))
-            .context("starting the writer of the output registry")?;
+            .context("starting the writer of the memory")?;
         Ok(Self {
             saved_outputs: Some(saved_outputs),
+            desktop,
             shared,
             writer: Some(writer),
         })
@@ -213,12 +285,23 @@ impl Memory {
         self.saved_outputs.take()
     }
 
+    /// The record of the desktop as the directory held it at open.
+    pub(crate) fn take_desktop(&mut self) -> DesktopGuard {
+        std::mem::take(&mut self.desktop)
+    }
+
     /// Hands the `outputs.json` bytes to the writer. Does not wait for the write.
     pub(crate) fn save_outputs(&self, bytes: Vec<u8>) {
-        let mut slot = self.shared.lock();
-        slot.pending = Some(bytes);
-        slot.failed = None;
-        drop(slot);
+        self.save(MemoryFile::Outputs, bytes);
+    }
+
+    /// Hands the `desktop.json` bytes to the writer. Does not wait for the write.
+    pub(crate) fn save_desktop(&self, bytes: Vec<u8>) {
+        self.save(MemoryFile::Desktop, bytes);
+    }
+
+    fn save(&self, file: MemoryFile, bytes: Vec<u8>) {
+        self.shared.lock().file(file).hand_over(bytes);
         self.shared.changed.notify_all();
     }
 
@@ -234,10 +317,13 @@ impl Memory {
             return Flush::Settled;
         };
         {
-            let mut slot = self.shared.lock();
-            slot.closed = true;
-            if slot.pending.is_none() {
-                slot.pending = slot.failed.take();
+            let mut guard = self.shared.lock();
+            let slots = &mut *guard;
+            slots.closed = true;
+            for slot in [&mut slots.desktop, &mut slots.outputs] {
+                if slot.pending.is_none() {
+                    slot.pending = slot.failed.take();
+                }
             }
         }
         self.shared.changed.notify_all();
@@ -246,17 +332,17 @@ impl Memory {
         match flush {
             Flush::Settled => {
                 if writer.join().is_err() {
-                    super::journal("manager: the writer of the output registry panicked");
+                    super::journal("manager: the writer of the memory panicked");
                 }
             }
             Flush::Pending if exited => {
                 let _ = writer.join();
                 super::journal(
-                    "manager: the writer of the output registry panicked; the last one is not written",
+                    "manager: the writer of the memory panicked; its last documents are not written",
                 );
             }
             Flush::Pending => super::journal(
-                "manager: the output registry is still being written; the writer is left to finish it",
+                "manager: the memory is still being written; the writer is left to finish it",
             ),
         }
         flush

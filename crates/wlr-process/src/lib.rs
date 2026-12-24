@@ -1,5 +1,7 @@
 //! Process containment adapter for the trusted worker launchers on Unix.
 //!
+//! - [`foreign_exit`] (Linux): the exit status of a process that is nobody's
+//!   child here, through a pidfd.
 //! - [`limits`] (Unix): limits a worker applies to itself before reading
 //!   untrusted input (rlimits that never raise an inherited budget; on Linux
 //!   also `no_new_privs`).
@@ -30,6 +32,8 @@
 pub mod cgroup;
 #[cfg(unix)]
 pub mod exit_watch;
+#[cfg(target_os = "linux")]
+pub mod foreign_exit;
 #[cfg(unix)]
 pub mod limits;
 #[cfg(unix)]

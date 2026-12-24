@@ -180,6 +180,9 @@ If the card is reset twice while a wallpaper is running, Wallarium stops that wa
 cause may still be something else: a reset takes the card away from every program, so another wallpaper,
 a game or the driver can be behind it. **Start** runs the wallpaper again.
 
+If the desktop itself ends twice soon after the wallpapers have started, they do not start by themselves at the
+next login, so that you can get in. Choose another wallpaper, or press **Start** to try the same one.
+
 ## The wrong GPU is used
 
 On machines with two GPUs, set `WLR_RENDER_NODE`; see

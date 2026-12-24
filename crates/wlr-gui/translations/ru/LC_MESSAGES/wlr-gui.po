@@ -1819,6 +1819,9 @@ msgstr "Уберите обои или сначала отключите мон�
 msgid "The wallpaper process ended unexpectedly."
 msgstr "Процесс обоев неожиданно завершился."
 
+msgid "The desktop ended several times in a row soon after wallpapers were started. They do not start by themselves now, so that you can log in. The cause may be something else, such as an update of the graphics driver."
+msgstr "Рабочий стол несколько раз подряд прерывался вскоре после запуска обоев. Чтобы вы могли войти, сами они сейчас не запускаются. Причина может быть и не в них, а, например, в обновлении видеодрайвера."
+
 msgid "The graphics card was reset twice while this wallpaper was running. It is stopped so that it does not disturb the desktop. The cause may be another wallpaper, a game or the driver."
 msgstr "Видеокарта дважды сбрасывалась, пока шли эти обои. Они остановлены, чтобы не мешать рабочему столу. Причина может быть в других обоях, в игре или в драйвере."
 

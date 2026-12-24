@@ -167,12 +167,14 @@ pub enum ErrorKey {
     ConfigReadOnly,
     /// The service did not find the wallpaper the settings name.
     WallpaperNotFound,
+    /// `desktop-ended`.
+    DesktopEnded,
 }
 
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 66] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -238,6 +240,7 @@ impl ErrorKey {
         Self::ConfigInvalid,
         Self::ConfigReadOnly,
         Self::WallpaperNotFound,
+        Self::DesktopEnded,
     ];
 
     /// The index the UI table is keyed by.
@@ -484,7 +487,7 @@ mod tests {
         let what = ui_indices("what");
         let todo = ui_indices("todo");
         assert_eq!(
-            ErrorKey::WallpaperNotFound.index() + 1,
+            ErrorKey::DesktopEnded.index() + 1,
             ErrorKey::ALL.len() as i32,
             "ALL ends with the last variant"
         );
