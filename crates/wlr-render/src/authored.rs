@@ -2159,11 +2159,11 @@ impl PreparedPass {
         }
     }
 
-    /// See [`timed_image::TimedSource::forget_frame`].
-    pub(super) fn forget_frames(&mut self) {
-        for source in self.timed_images.values_mut() {
-            source.forget_frame();
-        }
+    /// Timed sources of this pass's textures, to follow a production.
+    pub(super) fn timed_images_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut timed_image::TimedSource> {
+        self.timed_images.values_mut()
     }
 
     /// Timed sources of this pass's textures, retained or host-fed video.

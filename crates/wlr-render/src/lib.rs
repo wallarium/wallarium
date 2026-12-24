@@ -21,6 +21,7 @@ pub use dmabuf::{
 mod effect_cache;
 mod frame;
 mod frame_readback;
+mod frame_upload;
 mod gpu_budget;
 mod gpu_queue;
 pub use gpu_queue::{GpuInstance, GpuQueue, GpuSurface};
@@ -1901,9 +1902,6 @@ pub struct SceneRenderer {
     /// Last observed pointer in scene UV (Y down), shared by `g_PointerPosition`
     /// and particle control points (decision `shaders/pointer-position-raw`).
     pointer_position: Option<[f32; 2]>,
-    /// Whether the last production reached the queue. Canvases it recorded a
-    /// frame for are stale otherwise.
-    production_submitted: bool,
     timed_images: Vec<(usize, timed_image::TimedSource)>,
     draw_order: Vec<wlr_content::SceneDraw>,
     /// Composition membership by image index, retained across live draw replacement.
@@ -2733,6 +2731,22 @@ struct SnapshotComposition {
     /// Indexed member composites over transparency (decision `text/group-buffer-blending`).
     puppet_group_pipelines: Vec<BuiltPipeline>,
 }
+/// Every animated source of a scene: layer pictures, masks and pass textures.
+fn timed_sources_mut<'a>(
+    timed: &'a mut [(usize, timed_image::TimedSource)],
+    images: &'a mut [ImageDraw],
+) -> impl Iterator<Item = &'a mut timed_image::TimedSource> {
+    let passes = images.iter_mut().flat_map(|image| &mut image.passes);
+    timed.iter_mut().map(|(_, source)| source).chain(
+        passes
+            .filter_map(|pass| match pass {
+                PreparedPass::Authored(pass) => Some(pass.timed_images_mut()),
+                PreparedPass::Copy { .. } | PreparedPass::Native(_) => None,
+            })
+            .flatten(),
+    )
+}
+
 impl SceneRenderer {
     /// Prepares a scene with zero bytes reserved for outputs or capture.
     ///
@@ -3399,7 +3413,6 @@ impl SceneRenderer {
             active_producers,
             parallax: scene.parallax.is_some(),
             histories,
-            production_submitted: true,
             history_initialized: false,
             history_last_time: None,
             pass_layout: layout,
@@ -4632,15 +4645,8 @@ impl SceneRenderer {
             .layer_revision
             .checked_add(1)
             .ok_or_else(|| RenderError::Input("scene production revision overflow".into()))?;
-        if !std::mem::replace(&mut self.production_submitted, false) {
-            for (_, source) in &mut self.timed_images {
-                source.forget_frame();
-            }
-            for pass in self.images.iter_mut().flat_map(|image| &mut image.passes) {
-                if let PreparedPass::Authored(pass) = pass {
-                    pass.forget_frames();
-                }
-            }
+        for source in timed_sources_mut(&mut self.timed_images, &mut self.images) {
+            source.begin_production();
         }
         let needed = &self.work.needed;
         for &(image, index) in &self.animated_passes {
@@ -4953,7 +4959,9 @@ impl SceneRenderer {
         // Bloom's snapshot reads are submitted on this same queue before the
         // next production can submit writes to the snapshot.
         gpu.queue.submit([encoder.finish()]);
-        self.production_submitted = true;
+        for source in timed_sources_mut(&mut self.timed_images, &mut self.images) {
+            source.production_submitted(gpu);
+        }
         if let Some(timing) = timing {
             timing.submitted(gpu);
         }
@@ -4968,6 +4976,14 @@ impl SceneRenderer {
             [effect_passes, history_copies, skipped_composites],
             revision,
         ))
+    }
+
+    /// Frees the frames prepared ahead of time, for a display that stops for long.
+    /// The next production expands its frames in place and prepares again.
+    pub fn release_prepared_frames(&mut self) {
+        for source in timed_sources_mut(&mut self.timed_images, &mut self.images) {
+            source.release_uploads();
+        }
     }
 
     /// Reports reserved scene GPU bytes for a host's aggregate output admission budget.

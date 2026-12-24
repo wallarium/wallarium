@@ -68,8 +68,8 @@ fn gif_upload_selection_uses_active_time_exact_boundaries_pause_seek_repeat_and_
     assert_eq!(source.frame_count(), 3);
     assert_eq!(
         reservation(&source, true).unwrap(),
-        4,
-        "one GPU canvas; the frames stay compressed on the CPU"
+        4 + 2 * 256,
+        "one GPU canvas and two upload buffers of one aligned row"
     );
     let mut first = RetainedFrames::new(&source);
     let mut second = RetainedFrames::new(&source);
@@ -86,14 +86,25 @@ fn gif_upload_selection_uses_active_time_exact_boundaries_pause_seek_repeat_and_
         (10, false, [255, 0, 0, 255]),
     ] {
         let time = Duration::from_millis(millis);
-        assert_eq!(first.select(time).is_some(), changed, "active ms={millis}");
+        assert_eq!(
+            show(&mut first, time).is_some(),
+            changed,
+            "active ms={millis}"
+        );
         assert_eq!(shown(&first), rgba, "active ms={millis}");
     }
     // A new output selects the requested nonzero timestamp before its first
     // draw; it cannot inherit the first one's frame.
-    assert_eq!(second.select(Duration::from_millis(300)), Some(2));
+    assert_eq!(show(&mut second, Duration::from_millis(300)), Some(2));
     assert_eq!(first.shown, Some(0));
     assert!(first.is_animated());
+}
+
+/// Selects a frame and submits its production.
+fn show(frames: &mut RetainedFrames, time: Duration) -> Option<usize> {
+    let written = frames.select(time);
+    frames.shown = frames.recorded.take().map(|(_, index)| index);
+    written
 }
 
 /// Pixels of the 1x1 frame the canvas holds.
@@ -111,24 +122,24 @@ fn script_clock_pins_the_frame_until_released_to_the_scene_clock() {
     let mut frames = RetainedFrames::new(&animated(true));
     frames.clock = Some(Duration::from_millis(150));
     for scene in [0, 320, 999] {
-        frames.select(Duration::from_millis(scene));
+        show(&mut frames, Duration::from_millis(scene));
         assert_eq!(frames.shown, Some(1), "pinned at scene ms={scene}");
     }
     frames.clock = None;
-    assert_eq!(frames.select(Duration::from_millis(320)), Some(2));
+    assert_eq!(show(&mut frames, Duration::from_millis(320)), Some(2));
 }
 
 #[test]
 fn finite_gif_holds_final_canvas_and_static_sources_never_upload_again() {
     let mut source = RetainedFrames::new(&animated(false));
-    assert_eq!(source.select(Duration::from_millis(350)), Some(2));
-    assert_eq!(source.select(Duration::MAX), None);
-    assert_eq!(source.select(Duration::ZERO), Some(0));
+    assert_eq!(show(&mut source, Duration::from_millis(350)), Some(2));
+    assert_eq!(show(&mut source, Duration::MAX), None);
+    assert_eq!(show(&mut source, Duration::ZERO), Some(0));
     let mut source = RetainedFrames::new(&still(1, 1, vec![19, 37, 83, 255]));
     assert!(!source.is_animated());
     for time in [Duration::ZERO, Duration::MAX, Duration::from_secs(1)] {
         assert_eq!(
-            source.select(time),
+            show(&mut source, time),
             None,
             "a still picture is uploaded once"
         );
@@ -227,39 +238,50 @@ fn source_upload_counter_is_checked_and_sticky() {
     );
 }
 
-/// A BC sheet whose 6x5 frames start at every offset inside a block.
-fn sheet(format: u32, block: usize) -> Vec<u8> {
-    const SIDE: u32 = 32;
+/// A one-page sheet of noise with a frame of `extent` at every origin.
+fn sheet(
+    (format, texels): (u32, wlr_content::TexelLayout),
+    page: [u32; 2],
+    extent: [u32; 2],
+    seconds: f32,
+    origins: &[[u32; 2]],
+) -> Vec<u8> {
     let words = |out: &mut Vec<u8>, values: &[u32]| {
         out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
     };
-    let page: Vec<u8> = (0..(SIDE / 4 * SIDE / 4) * block as u32)
+    let pixels: Vec<u8> = (0..texels.level_bytes(page).unwrap() as u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
         .collect();
+    let [width, height] = extent;
     let mut out = b"TEXV0005\0TEXI0001\0".to_vec();
-    words(&mut out, &[format, 2 | 4, 6, 5, 6, 5, 0]);
+    words(&mut out, &[format, 2 | 4, width, height, width, height, 0]);
     out.extend_from_slice(b"TEXB0002\0");
-    words(&mut out, &[1, 1, SIDE, SIDE, 0, 0, page.len() as u32]);
-    out.extend(page);
+    words(
+        &mut out,
+        &[1, 1, page[0], page[1], 0, 0, pixels.len() as u32],
+    );
+    out.extend(pixels);
     out.extend_from_slice(b"TEXS0002\0");
-    words(&mut out, &[16]);
-    for index in 0..16u32 {
-        // The last frame touches the far corner of the page.
-        let origin = if index == 15 {
-            [26, 27]
-        } else {
-            [index % 4 * 5, index / 4 * 5]
-        };
+    words(&mut out, &[origins.len() as u32]);
+    for &[x, y] in origins {
         words(&mut out, &[0]);
-        for value in [0.1, origin[0] as f32, origin[1] as f32, 6., 0., 0., 5.] {
+        for value in [
+            seconds,
+            x as f32,
+            y as f32,
+            width as f32,
+            0.,
+            0.,
+            height as f32,
+        ] {
             out.extend(f32::to_le_bytes(value));
         }
     }
     out
 }
 
-#[test]
-fn block_compressed_frames_reach_the_canvas_at_every_offset() {
+/// A scene as large as its only layer, which shows `sheet`.
+fn sheet_scene([width, height]: [u32; 2], sheet: &[u8]) -> wlr_content::Scene {
     let root = tempfile::tempdir().unwrap();
     let write = |name: &str, bytes: &[u8]| {
         let path = root.path().join(name);
@@ -286,15 +308,36 @@ fn block_compressed_frames_reach_the_canvas_at_every_offset() {
         "materials/sheet.json",
         br#"{"passes":[{"shader":"genericimage2","blending":"translucent","textures":["sheet"]}]}"#,
     );
-    write(
-        "scene.json",
-        br#"{"general":{"orthogonalprojection":{"width":6,"height":5}},"objects":[{"image":"models/sheet.json","origin":"3 2.5 0","size":"6 5"}]}"#,
-    );
+    write("materials/sheet.tex", sheet);
+    let scene = serde_json::json!({
+        "general": {"orthogonalprojection": {"width": width, "height": height}},
+        "objects": [{
+            "image": "models/sheet.json",
+            "origin": format!("{} {} 0", f64::from(width) / 2., f64::from(height) / 2.),
+            "size": format!("{width} {height}"),
+        }],
+    });
+    write("scene.json", &serde_json::to_vec(&scene).unwrap());
+    wlr_content::load_scene(root.path(), None).unwrap()
+}
+
+#[test]
+fn block_compressed_frames_reach_the_canvas_at_every_offset() {
+    use wlr_content::TexelLayout;
+    // Every offset inside a block, and the far corner of the page.
+    let origins: Vec<_> = (0..15)
+        .map(|index| [index % 4 * 5, index / 4 * 5])
+        .chain([[26, 27]])
+        .collect();
     let with_bc = Gpu::new(Gpu::instance(), None).unwrap();
     let without_bc = authored::tests::gpu_without_bc();
-    for (format, block) in [(7, 8), (6, 16), (4, 16)] {
-        write("materials/sheet.tex", &sheet(format, block));
-        let scene = wlr_content::load_scene(root.path(), None).unwrap();
+    for (format, texels) in [
+        (7, TexelLayout::Bc1),
+        (6, TexelLayout::Bc2),
+        (4, TexelLayout::Bc3),
+    ] {
+        let data = sheet((format, texels), [32, 32], [6, 5], 0.1, &origins);
+        let scene = sheet_scene([6, 5], &data);
         let wlr_content::ImageSource::Raw(source) = &scene.images[0].source else {
             panic!("a sheet is an animated source");
         };
@@ -322,22 +365,74 @@ fn block_compressed_frames_reach_the_canvas_at_every_offset() {
                 );
             }
             // A production that fails before its submission loses the copy.
-            let time = Duration::from_millis(50);
-            let target = renderer.timed_images[0].0;
-            let shown = readback(gpu, &renderer.targets[target], [6, 5]).unwrap();
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            drop(crate::begin_pass(
-                &mut encoder,
-                &renderer.targets[target].view,
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-            ));
-            gpu.queue.submit([encoder.finish()]);
-            renderer.production_submitted = false;
-            renderer.capture(gpu, [6, 5], time, 0).unwrap();
-            assert_eq!(
-                readback(gpu, &renderer.targets[target], [6, 5]).unwrap(),
-                shown
-            );
+            let frames = retained(&mut renderer);
+            let lost = frames.select(Duration::from_millis(150));
+            assert_eq!(lost, Some(1));
+            assert_eq!(frames.shown, None);
+            renderer
+                .capture(gpu, [6, 5], Duration::from_millis(50), 0)
+                .unwrap();
+            assert_eq!(retained(&mut renderer).shown, Some(0));
         }
     }
+}
+
+fn retained(renderer: &mut SceneRenderer) -> &mut RetainedFrames {
+    let TimedSource::Retained(frames) = &mut renderer.timed_images[0].1 else {
+        panic!("an animated layer");
+    };
+    frames
+}
+
+#[test]
+fn the_next_frame_is_prepared_and_every_clock_shows_the_right_one() {
+    let gpu = Gpu::new(Gpu::instance(), None).unwrap();
+    // Rows of 1500 bytes are not aligned, and a frame takes two chunks.
+    let extent = [375, 900];
+    let origins: Vec<_> = (0..8).map(|index| [index * 375, 0]).collect();
+    let format = (0, wlr_content::TexelLayout::Rgba8);
+    let scene = sheet_scene(extent, &sheet(format, [3000, 900], extent, 0.04, &origins));
+    let wlr_content::ImageSource::Raw(source) = &scene.images[0].source else {
+        unreachable!()
+    };
+    let mut renderer = SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let produce = |renderer: &mut SceneRenderer, millis: u64| {
+        let time = Duration::from_millis(millis);
+        renderer.capture(&gpu, extent, time, 0).unwrap();
+        let target = renderer.timed_images[0].0;
+        let shown = readback(&gpu, &renderer.targets[target], extent).unwrap();
+        let clock = retained(renderer).clock.unwrap_or(time);
+        assert!(shown == source.frame_at(clock).rgba, "{millis} ms");
+        retained(renderer).uploads.prepared()
+    };
+    // Playing at 60 Hz, then at a rate that skips frames.
+    assert_eq!(produce(&mut renderer, 0), Some(1));
+    assert_eq!(produce(&mut renderer, 16), Some(1));
+    assert_eq!(produce(&mut renderer, 45), Some(2));
+    assert_eq!(produce(&mut renderer, 125), Some(5));
+    assert_eq!(produce(&mut renderer, 205), Some(7));
+    // A late production, a jump back and a script that holds its own position.
+    assert_eq!(produce(&mut renderer, 300), Some(1));
+    assert_eq!(produce(&mut renderer, 5), Some(1));
+    retained(&mut renderer).clock = Some(Duration::from_millis(170));
+    assert_eq!(produce(&mut renderer, 10), Some(0));
+    retained(&mut renderer).clock = None;
+    produce(&mut renderer, 20);
+    // Nothing is prepared for a hidden layer or a display that stopped.
+    renderer.release_prepared_frames();
+    assert_eq!(retained(&mut renderer).uploads.prepared(), None);
+    let state = wlr_content::ImageLayerState {
+        pivot: scene.images[0].pivot,
+        origin: scene.images[0].origin,
+        size: scene.images[0].size,
+        scale: scene.images[0].scale,
+        angles: scene.images[0].angles,
+        color: scene.images[0].color,
+        visible: false,
+    };
+    renderer.set_image_layer(&gpu, 0, &state).unwrap();
+    renderer
+        .capture(&gpu, extent, Duration::from_millis(60), 0)
+        .unwrap();
+    assert_eq!(retained(&mut renderer).uploads.prepared(), None);
 }

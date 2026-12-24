@@ -1510,6 +1510,11 @@ impl SourceCore {
         slot.cadence.interrupt();
         self.refresh_owner();
         let paused = self.sync_pause(now);
+        if !self.slots.iter().any(|slot| slot.attached)
+            && let Some(producer) = &mut self.producer
+        {
+            producer.release_prepared_frames();
+        }
         left.and(paused)
     }
 

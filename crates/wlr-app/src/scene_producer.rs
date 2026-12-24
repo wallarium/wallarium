@@ -336,6 +336,10 @@ impl SceneProducer {
                 .is_some_and(|live| live.get().presentation_tick_due(at))
     }
 
+    pub(crate) fn release_prepared_frames(&mut self) {
+        self.renderer.release_prepared_frames();
+    }
+
     pub(crate) fn continuous(&self) -> bool {
         self.continuous
     }

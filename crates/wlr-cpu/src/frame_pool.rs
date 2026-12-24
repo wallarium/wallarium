@@ -11,6 +11,8 @@ use std::{
 
 use crate::worker_set::{Affinity, WorkerSet};
 
+/// Workers the shared pool is created with.
+pub const THREADS: usize = 4;
 const CHUNKS_PER_THREAD: usize = 3;
 /// Keep adjacent workers from writing into the same cache line where possible.
 pub const CHUNK_ALIGNMENT: usize = 8;
@@ -24,6 +26,22 @@ impl FramePool {
     pub fn current_num_threads(&self) -> usize {
         self.0.current_num_threads()
     }
+
+    /// Runs `job` on a worker without waiting for it.
+    pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        self.0.spawn(job);
+    }
+}
+
+/// Splits a job of [`FramePool::spawn`] between the workers of its pool and waits
+/// for all parts.
+pub fn split<P: Send>(parts: Vec<P>, process: impl Fn(P) + Sync) {
+    let process = &process;
+    rayon::scope(|scope| {
+        for part in parts {
+            scope.spawn(move |_| process(part));
+        }
+    });
 }
 
 /// Returns the process-wide frame pool, creating it on the first positive limit.

@@ -8,8 +8,9 @@ use crate::{ContentError, DecodedImage, RawImage, TexelLayout, invalid};
 pub(crate) const MAX_FRAMES: usize = 512;
 /// Longest admitted cycle.
 pub(crate) const MAX_CYCLE: Duration = Duration::from_secs(86_400);
-/// Stored bytes of a frame are compressed in independent chunks of this many
-/// raw bytes, so a large frame can be expanded by several threads.
+/// Stored bytes of a frame are compressed in independent chunks of whole rows
+/// that take at most this many raw bytes (or one longer row), so a large frame
+/// can be expanded by several threads.
 const CHUNK_BYTES: usize = 1 << 20;
 
 /// Number of complete animation playthroughs, followed by the final frame.
@@ -48,6 +49,16 @@ impl FrameLayout {
             .and_then(|bytes| usize::try_from(bytes).ok())
             .filter(|&bytes| bytes > 0 && bytes <= isize::MAX as usize)
             .ok_or_else(|| invalid(asset, "animation canvas size"))
+    }
+
+    /// Raw bytes of a chunk: whole rows.
+    fn chunk_bytes(self, asset: &str) -> Result<usize, ContentError> {
+        let row = Self {
+            storage: [self.storage[0], 1],
+            ..self
+        }
+        .bytes(asset)?;
+        Ok((CHUNK_BYTES / row).max(1) * row)
     }
 
     /// The canvas at `offset` of a stored level as RGBA8.
@@ -102,6 +113,7 @@ pub struct FrameStore {
     repeat: AnimationRepeat,
     cycle: Duration,
     frame_bytes: usize,
+    chunk_bytes: usize,
     stored_bytes: usize,
 }
 
@@ -174,10 +186,50 @@ impl FrameStore {
     pub fn expand(&self, index: usize, buffer: &mut Vec<u8>) {
         buffer.resize(self.frame_bytes, 0);
         let chunks = &self.frames[index].level.chunks;
-        for (raw, stored) in buffer.chunks_mut(CHUNK_BYTES).zip(chunks) {
-            let written = lz4_flex::block::decompress_into(stored, raw);
-            assert_eq!(written.ok(), Some(raw.len()), "a chunk this store made");
+        for (raw, stored) in buffer.chunks_mut(self.chunk_bytes).zip(chunks) {
+            expand(stored, raw);
         }
+    }
+
+    /// Returns the raw bytes of one stored level.
+    pub fn frame_bytes(&self) -> usize {
+        self.frame_bytes
+    }
+
+    /// Returns the raw bytes of every chunk of a frame but the shorter last one.
+    /// They are whole rows of pixels or blocks.
+    pub fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+    }
+
+    /// Returns the number of independent chunks of a frame.
+    ///
+    /// # Panics
+    /// If `index` is outside [`Self::frame_count`].
+    pub fn chunk_count(&self, index: usize) -> usize {
+        self.frames[index].level.chunks.len()
+    }
+
+    /// Replaces `buffer` with the bytes of a level from chunk number `chunk`.
+    ///
+    /// # Panics
+    /// If the frame or the chunk does not exist.
+    pub fn expand_chunk(&self, index: usize, chunk: usize, buffer: &mut Vec<u8>) {
+        let stored = &self.frames[index].level.chunks[chunk];
+        let rest = self.frame_bytes - chunk * self.chunk_bytes;
+        buffer.resize(rest.min(self.chunk_bytes), 0);
+        expand(stored, buffer);
+    }
+
+    /// Selects the frame shown after the one active at `active_time`; `None`
+    /// when the picture no longer changes.
+    pub fn following(&self, active_time: Duration) -> Option<usize> {
+        let index = self.frame_index(active_time);
+        let into_cycle = active_time.as_nanos() % self.cycle.as_nanos();
+        // Both fit u64 nanoseconds: a cycle is at most one day.
+        let left = self.frames[index].end.as_nanos().checked_sub(into_cycle)?;
+        let change = active_time.checked_add(Duration::from_nanos(u64::try_from(left).ok()?))?;
+        Some(self.frame_index(change)).filter(|&next| next != index)
     }
 
     /// Returns the canvas of a frame as RGBA8.
@@ -189,6 +241,11 @@ impl FrameStore {
         self.expand(index, &mut level);
         self.layout.canvas(&level, self.offset(index))
     }
+}
+
+fn expand(stored: &[u8], raw: &mut [u8]) {
+    let written = lz4_flex::block::decompress_into(stored, raw);
+    assert_eq!(written.ok(), Some(raw.len()), "a chunk this store made");
 }
 
 /// Copies `size` cells of `cell` bytes at `origin` out of rows of `stride` bytes.
@@ -292,8 +349,9 @@ impl<'a> FrameStoreBuilder<'a> {
             self.still = Some(self.layout.canvas(level, offset));
             return Ok(());
         }
-        let mut chunks = Vec::with_capacity(level.len().div_ceil(CHUNK_BYTES));
-        for raw in level.chunks(CHUNK_BYTES) {
+        let chunk_bytes = self.layout.chunk_bytes(self.asset)?;
+        let mut chunks = Vec::with_capacity(level.len().div_ceil(chunk_bytes));
+        for raw in level.chunks(chunk_bytes) {
             self.scratch
                 .resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
             let length = lz4_flex::block::compress_into(raw, &mut self.scratch)
@@ -339,6 +397,7 @@ impl<'a> FrameStoreBuilder<'a> {
             frames.push(StoredFrame { level, end: cycle });
         }
         Ok(RawImage::Animated(FrameStore {
+            chunk_bytes: self.layout.chunk_bytes(self.asset)?,
             layout: self.layout,
             frames,
             repeat,

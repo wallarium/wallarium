@@ -143,3 +143,32 @@ fn malformed_frames_and_timing_are_refused() {
         assert!(FrameStoreBuilder::new(layout, count, usize::MAX, "frames.tex").is_err());
     }
 }
+
+#[test]
+fn the_following_frame_ends_with_a_finite_animation() {
+    let store = |repeat| {
+        let mut frames = builder(FrameLayout::rgba([1, 1]), 3, 1024);
+        for index in 0..3 {
+            frames.set(index, &[index as u8; 4], [0; 2], 0).unwrap();
+        }
+        match frames.finish(&[10 * MS, 30 * MS, 5 * MS], repeat).unwrap() {
+            RawImage::Animated(store) => store,
+            RawImage::Static(_) => panic!("three frames are an animation"),
+        }
+    };
+    let endless = store(AnimationRepeat::Infinite);
+    let twice = store(AnimationRepeat::Finite(NonZeroU32::new(2).unwrap()));
+    for (millis, endless_next, twice_next) in [
+        (0, Some(1), Some(1)),
+        (9, Some(1), Some(1)),
+        (10, Some(2), Some(2)),
+        (44, Some(0), Some(0)),
+        (46, Some(1), Some(1)),
+        (86, Some(0), None),
+        (900, Some(1), None),
+    ] {
+        let time = millis * MS;
+        assert_eq!(endless.following(time), endless_next, "{millis} ms");
+        assert_eq!(twice.following(time), twice_next, "{millis} ms");
+    }
+}

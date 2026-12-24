@@ -8,7 +8,6 @@ use wlr_cpu::frame_pool::{
 
 const DOMAIN: u64 = 0xa51c_27eb_4830_96df;
 const STEPS_PER_SECOND: u128 = 120;
-const PARTICLE_THREADS: usize = 4;
 const PARALLEL_MIN_STEPS: usize = 1024;
 
 #[derive(Debug, Default)]
@@ -24,7 +23,7 @@ pub(super) enum Parallelism {
 impl Parallelism {
     fn pool(&self, pool_allowed: bool) -> Option<&FramePool> {
         match self {
-            Self::Shared if pool_allowed => frame_pool::shared(PARTICLE_THREADS),
+            Self::Shared if pool_allowed => frame_pool::shared(frame_pool::THREADS),
             #[cfg(test)]
             Self::Pool(pool) => Some(pool),
             _ => None,
