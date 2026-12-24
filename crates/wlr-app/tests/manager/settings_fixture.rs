@@ -14,7 +14,10 @@ use std::os::unix::net::UnixStream;
 use super::super::*;
 use crate::{
     config::WallpaperAudio,
-    manager_runtime::{control::Refusal, desktop_policy::Mode},
+    manager_runtime::{
+        control::{Dispatch, Incoming, Refusal},
+        desktop_policy::Mode,
+    },
 };
 
 fn name(directory: &Path) -> Value {
