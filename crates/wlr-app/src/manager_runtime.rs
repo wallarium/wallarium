@@ -192,14 +192,17 @@ fn read_change(file: Option<&Path>) -> Result<Value> {
 
 /// Reads a bounded JSON document from a regular file for a `--config` option.
 fn read_config_file(path: &Path) -> Result<Value> {
-    let file = File::from(rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?);
+    let file = File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .with_context(|| format!("cannot open the file {}", path.display()))?,
+    );
     ensure!(
         file.metadata()?.is_file(),
         "manager config must be a regular file"

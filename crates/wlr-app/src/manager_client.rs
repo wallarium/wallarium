@@ -596,7 +596,11 @@ mod tests {
                 assert!(line.contains("\"hello\""), "{line}");
                 writer
                     .write_all(
-                        b"{\"hello\":{\"protocol\":3,\"server\":\"test/1\",\"capabilities\":[]}}\n",
+                        format!(
+                            "{{\"hello\":{{\"protocol\":{},\"server\":\"test/1\",\"capabilities\":[]}}}}\n",
+                            wlr_control::protocol::PROTOCOL_VERSION
+                        )
+                        .as_bytes(),
                     )
                     .unwrap();
                 line.clear();
