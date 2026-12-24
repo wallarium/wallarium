@@ -11,10 +11,13 @@ use crate::manager_runtime::tests::{Fixture, child_worker, children::Children};
 use crate::manager_runtime::{Stage, WorkerStop};
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     process::Stdio,
     rc::Rc,
 };
-use wlr_control::protocol::{Event, OutputAssignments, OutputSet, ProblemCode, TransactionPhase};
+use wlr_control::protocol::{
+    Event, OutputAssignments, OutputSet, ProblemCode, Reply, ServerFrame, TransactionPhase,
+};
 
 const OUTPUTS: [&str; 3] = ["A", "B", "C"];
 
@@ -33,6 +36,13 @@ struct Process {
     submitted: Option<u64>,
     /// Member tickets of a group root it already released.
     released: std::collections::BTreeSet<u64>,
+    /// The launch it was started for, as its scope is named.
+    request: u64,
+    /// How many processes started before it.
+    order: usize,
+    /// Passes until it exits after its goodbye.
+    exits_in: Option<usize>,
+    ended: bool,
 }
 
 struct World {
@@ -50,14 +60,31 @@ struct World {
     start_up: Rc<Cell<usize>>,
     /// Outputs whose monitor is unplugged.
     unplugged: std::collections::BTreeSet<String>,
+    /// The surfaces on each monitor, the topmost last: the process that
+    /// presented there and its project.
+    pictures: std::collections::BTreeMap<String, Vec<(u32, PathBuf)>>,
+    /// Processes that do not answer a request to leave.
+    deaf: std::collections::BTreeSet<u32>,
+    /// Passes between the goodbye of a process and its exit.
+    lingers: usize,
+    /// Revision of the last command the manager accepted.
+    accepted: Option<u64>,
+    /// The time [`Self::minutes`] let pass.
+    passed: Duration,
     launches: usize,
+    /// Processes ever started; [`Process::order`] counts them.
+    births: usize,
     /// Every Shared process fails to prepare, whatever its wallpaper.
     sick_groups: bool,
+    /// Every Shared process never gets ready, whatever its wallpaper.
+    late_groups: bool,
+    /// No process ever gets this one ready.
+    late: Assignment,
+    /// Scopes of dead processes that still hold one of their own.
+    leftovers: Vec<PathBuf>,
     /// A Shared process that refuses its wallpaper ends before its members
     /// exist: only its receipt says why.
     early_refusals: bool,
-    /// A process that does not answer a request to leave.
-    deaf: Option<u32>,
 }
 
 fn on(assignment: &Assignment, output: &str) -> Assignment {
@@ -89,6 +116,10 @@ fn launch_children(
             sequence: 0,
             submitted: None,
             released: Default::default(),
+            request: 0,
+            order: 0,
+            exits_in: None,
+            ended: false,
         };
         started.borrow_mut().push((worker.owned.id(), process));
         worker
@@ -101,6 +132,7 @@ impl World {
         let mut fixture = Fixture::new();
         let good = ["first", "second"].map(|name| fixture.scene_assignment(name));
         let broken = fixture.scene_assignment("broken");
+        let late = fixture.scene_assignment("late");
         fixture.install(Vec::new());
         let scopes = fixture.root.join("scopes");
         std::fs::create_dir(&scopes).unwrap();
@@ -117,10 +149,18 @@ impl World {
             start_up,
             processes: Default::default(),
             unplugged: Default::default(),
+            pictures: Default::default(),
+            deaf: Default::default(),
+            lingers: 0,
+            accepted: None,
+            passed: Duration::ZERO,
             launches: 0,
+            births: 0,
             sick_groups: false,
+            late_groups: false,
+            late,
+            leftovers: Vec::new(),
             early_refusals: false,
-            deaf: None,
         }
     }
 
@@ -147,7 +187,11 @@ impl World {
 
     /// Counts the processes the manager started.
     fn note_launches(&mut self) {
-        self.processes.extend(self.started.borrow_mut().drain(..));
+        for (pid, mut process) in self.started.borrow_mut().drain(..) {
+            process.order = self.births;
+            self.births += 1;
+            self.processes.insert(pid, process);
+        }
         let server = &self.fixture.server;
         let workers = server
             .candidates
@@ -167,6 +211,7 @@ impl World {
             });
             if !process.launched {
                 process.launched = true;
+                process.request = worker.ticket.request;
                 taken.push((worker.output.clone(), worker.ticket));
             }
         }
@@ -184,6 +229,8 @@ impl World {
 
     /// One pass of the manager loop, then every process answers it.
     fn step(&mut self) {
+        self.end_killed_leftovers();
+        self.end_lingering();
         // A failed process is an error of the pass, as in the manager loop:
         // logged, and the loop goes on.
         if let Err(error) = self.server().poll() {
@@ -214,7 +261,7 @@ impl World {
     /// The terminal receipt of `pid` and its exit. A group root whose outputs
     /// failed cannot call its end clean.
     fn leave(&mut self, pid: u32, request: u64, group: bool, error: Option<&str>) {
-        if self.deaf == Some(pid) {
+        if self.deaf.contains(&pid) {
             return;
         }
         let process = self.processes.get_mut(&pid).unwrap();
@@ -232,14 +279,57 @@ impl World {
             &json!({"event":"retired","request":request,"clean":!(group && error.is_some()),
                 "ok":error.is_none(),"error":error}),
         );
-        self.end(pid, rustix::process::Signal::TERM);
+        if self.lingers == 0 {
+            self.end(pid, rustix::process::Signal::TERM);
+        } else {
+            self.close_surfaces(pid);
+            self.processes.get_mut(&pid).unwrap().exits_in = Some(self.lingers);
+        }
+    }
+
+    /// Ends the processes that said goodbye [`Self::lingers`] passes ago.
+    fn end_lingering(&mut self) {
+        let mut over = Vec::new();
+        for (pid, process) in &mut self.processes {
+            if let Some(passes) = process.exits_in.take() {
+                if passes > 1 {
+                    process.exits_in = Some(passes - 1);
+                } else {
+                    over.push(*pid);
+                }
+            }
+        }
+        for pid in over {
+            self.end(pid, rustix::process::Signal::TERM);
+        }
+    }
+
+    /// `pid` put `project` on the monitor of `output`.
+    fn present(&mut self, output: &str, pid: u32, project: &std::path::Path) {
+        let surfaces = self.pictures.entry(output.into()).or_default();
+        surfaces.retain(|(shown_by, _)| *shown_by != pid);
+        surfaces.push((pid, project.to_owned()));
+    }
+
+    /// The picture on the monitor of `output`, and the process it is from.
+    fn picture(&self, output: &str) -> Option<&(u32, PathBuf)> {
+        self.pictures.get(output)?.last()
+    }
+
+    /// The surfaces of a process that ended or said goodbye are gone.
+    fn close_surfaces(&mut self, pid: u32) {
+        for surfaces in self.pictures.values_mut() {
+            surfaces.retain(|(shown_by, _)| *shown_by != pid);
+        }
     }
 
     /// Opens the gate of `pid` and ends it.
     fn end(&mut self, pid: u32, by: rustix::process::Signal) {
-        let gate = &mut self.processes.get_mut(&pid).unwrap().exit_gate;
+        let process = self.processes.get_mut(&pid).unwrap();
+        process.ended = true;
         // A process that already left has closed its end.
-        let _ = std::io::Write::write_all(gate, &[1]);
+        let _ = std::io::Write::write_all(&mut process.exit_gate, &[1]);
+        self.close_surfaces(pid);
         signal(pid, by);
     }
 
@@ -283,6 +373,7 @@ impl World {
             if self.processes[&pid].silent > 0 {
                 continue;
             }
+            let late = project.as_ref() == Some(&self.late.project);
             if project.as_ref() == Some(&self.broken.project)
                 && matches!(
                     stage,
@@ -303,6 +394,9 @@ impl World {
                         pid,
                         &json!({"event":"configuring","request":request,"sequence":sequence}),
                     );
+                    if late {
+                        continue;
+                    }
                     self.say(
                         pid,
                         &json!({"event":"prepared","request":request,"sequence":sequence,"width":8,"height":4,"rgba_bytes":128}),
@@ -319,6 +413,9 @@ impl World {
                         pid,
                         &json!({"event":"first-present-submitted","request":request,"sequence":sequence,"confirmation":0}),
                     );
+                    if let Some(project) = &project {
+                        self.present(&name, pid, project);
+                    }
                 }
                 Stage::Confirming if process.submitted != Some(1) => {
                     process.submitted = Some(1);
@@ -364,8 +461,10 @@ impl World {
         };
         let pid = group.worker.owned.id();
         let root = group.worker.ticket.request;
+        let mut presents = Vec::new();
         let gone =
             group.worker.exit.is_some() || (self.processes[&pid].silent > 0 && !group.stopping);
+        let late = self.late_groups || group.specification.members[0].project == self.late.project;
         let refuses =
             self.sick_groups || group.specification.members[0].project == self.broken.project;
         if !gone && !group.stopping && !refuses {
@@ -394,7 +493,10 @@ impl World {
                                 event: MemberEvent::VisualState { binding, sequence },
                             },
                         );
-                        if shown.is_err() || group.members[index].stage != MemberStage::Preparing {
+                        if late
+                            || shown.is_err()
+                            || group.members[index].stage != MemberStage::Preparing
+                        {
                             continue;
                         }
                         MemberEvent::Prepared {
@@ -411,6 +513,8 @@ impl World {
                     (MemberStage::Submitted | MemberStage::Confirming, Some(context))
                         if !member.actual_confirmed =>
                     {
+                        let project = group.specification.members[index].project.clone();
+                        presents.push((address.output.clone(), project));
                         MemberEvent::FirstPresent(SentFrame {
                             context,
                             lane: LaneSample {
@@ -427,6 +531,10 @@ impl World {
                 let _ = server.group_member_event(&mut group, Message::Member { address, event });
             }
         }
+        for (output, project) in presents {
+            self.present(&output, pid, &project);
+        }
+        let server = &mut self.fixture.server;
         let leaving: Vec<_> = group
             .members
             .iter()
@@ -471,10 +579,16 @@ impl World {
             self.leave(pid, root, true, None);
             return;
         }
+        if self.deaf.contains(&pid) {
+            return;
+        }
         for (address, current, nonce, targeted) in leaving {
             let process = self.processes.get_mut(&pid).unwrap();
             if !process.released.insert(address.ticket.request) {
                 continue;
+            }
+            if let Some(surfaces) = self.pictures.get_mut(&address.output) {
+                surfaces.retain(|(shown_by, _)| *shown_by != pid);
             }
             let ids = json!({"output":address.output,"member_request":address.ticket.request,
                 "member_connection":address.ticket.connection,"request":root});
@@ -513,7 +627,15 @@ impl World {
     /// The user's command; a refusal is an answer too.
     fn command(&mut self, request: Request) -> Result<()> {
         let what = format!("{request:?}");
-        let result = run_accepted(self.server(), request).map(drop);
+        let result = run_accepted(self.server(), request).map(|reply| {
+            if let ServerFrame::Result {
+                reply: Reply::Accepted { revision, .. },
+                ..
+            } = reply
+            {
+                self.accepted = Some(revision);
+            }
+        });
         if let Err(error) = &result {
             eprintln!("storm command refused: {error:#}: {what}");
         }
@@ -621,37 +743,12 @@ impl World {
             .unwrap();
     }
 
-    /// The process that shows or prepares on some output dies.
-    fn crash(&mut self, pick: usize, killed: bool) {
-        let server = &self.fixture.server;
-        let mut live: Vec<(u64, u32)> = server
-            .candidates
-            .values()
-            .chain(server.active.values())
-            .chain(server.groups.values().map(|group| &group.worker))
-            .chain(server.group_candidates.values().map(|group| &group.worker))
-            .filter(|worker| worker.exit.is_none())
-            .map(|worker| (worker.ticket.request, worker.owned.id()))
-            .collect();
-        // In the order of their launches: numbers of processes repeat no order.
-        live.sort_unstable();
-        if let Some(&(_, pid)) = live.get(pick % live.len().max(1)) {
-            self.end(
-                pid,
-                if killed {
-                    rustix::process::Signal::KILL
-                } else {
-                    rustix::process::Signal::TERM
-                },
-            );
-        }
-    }
-
     /// The monitor of `output` goes away; every process on it says so.
     fn unplug(&mut self, output: &str) {
         if !self.unplugged.insert(output.to_owned()) {
             return;
         }
+        self.pictures.remove(output);
         let server = &self.fixture.server;
         let mut lost = Vec::new();
         for worker in server
@@ -725,6 +822,152 @@ impl World {
         }
     }
 
+    /// `minutes` pass: every pause between restarts and every time to get
+    /// ready runs out in each.
+    fn minutes(&mut self, minutes: usize, what: &str) {
+        for _ in 0..minutes {
+            self.rest(what);
+            self.waits_are_over();
+            self.rest(what);
+            // One wait can begin where another ended: the time adds up.
+            self.passed += Duration::from_secs(60);
+            let later = Instant::now() + self.passed;
+            if let Err(error) = self.server().poll_owned_recovery_at(later) {
+                eprintln!("storm restart: {error:#}");
+            }
+            self.note_launches();
+            self.server().settle_transactions_at(later);
+        }
+        self.rest(what);
+        self.server().settle_transactions();
+    }
+
+    /// [`Self::settle`] by what the status tells: over soon once it promises
+    /// nothing more, and patient while it does.
+    fn rest(&mut self, what: &str) {
+        const QUIET: usize = 15;
+        const PATIENT: usize = 60;
+        const LIMIT: usize = 24;
+        let before = self.launches;
+        let (mut quiet, mut last) = (0, (self.launches, Vec::new()));
+        loop {
+            self.step();
+            let outputs = self.server().wire_status(&mut Default::default()).outputs;
+            let told: Vec<_> = outputs
+                .into_iter()
+                .map(|output| (output.stage, output.transition, output.recovery))
+                .collect();
+            let promises = told.iter().any(|(stage, transition, _)| {
+                use wlr_control::protocol::Stage;
+                transition.is_some()
+                    || !matches!(
+                        stage,
+                        Stage::Active | Stage::Stopped | Stage::RecoveryRequired
+                    )
+            });
+            let now = (self.launches, told);
+            quiet = if now == last { quiet + 1 } else { 0 };
+            last = now;
+            if quiet >= if promises { PATIENT } else { QUIET } {
+                break;
+            }
+            assert!(
+                self.launches - before <= LIMIT,
+                "{what}: {} launches and no end",
+                self.launches - before
+            );
+        }
+    }
+
+    /// The time of every process that never gets ready is up, and the wait
+    /// for every process that ended.
+    fn waits_are_over(&mut self) {
+        let now = Instant::now();
+        let ended: Vec<u32> = self
+            .processes
+            .iter()
+            .filter(|(_, process)| process.ended)
+            .map(|(pid, _)| *pid)
+            .collect();
+        let (late, late_groups) = (self.late.project.clone(), self.late_groups);
+        let server = self.server();
+        let late_outputs: Vec<_> = server
+            .candidates
+            .iter()
+            .filter(|(name, worker)| {
+                let assignment = server.candidate_assignment(name, worker.ticket);
+                assignment.is_some_and(|assignment| assignment.project == late)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in late_outputs {
+            server.candidates.get_mut(&name).unwrap().deadline = Some(now);
+        }
+        for worker in server
+            .active
+            .values_mut()
+            .chain(server.candidates.values_mut())
+            .chain(&mut server.quarantine)
+            .chain(server.groups.values_mut().map(|group| &mut group.worker))
+            .chain(
+                server
+                    .group_candidates
+                    .values_mut()
+                    .map(|group| &mut group.worker),
+            )
+            .filter(|worker| ended.contains(&worker.owned.id()) && worker.deadline.is_some())
+        {
+            worker.deadline = Some(now);
+        }
+        for group in server
+            .groups
+            .values_mut()
+            .chain(server.group_candidates.values_mut())
+            .filter(|group| late_groups || group.specification.members[0].project == late)
+        {
+            for member in &mut group.members {
+                if member.stage == MemberStage::Preparing && member.deadline.is_some() {
+                    member.deadline = Some(now);
+                }
+            }
+            if group.worker.deadline.is_some() {
+                group.worker.deadline = Some(now);
+            }
+            if let Some(CandidatePhase::Preparing { deadline }) = &mut group.candidate_phase {
+                *deadline = now;
+            }
+        }
+    }
+
+    /// A process that `pid` started will outlive it.
+    fn leave_one_behind(&mut self, pid: u32) {
+        let request = self.processes[&pid].request;
+        let scope = self.scopes.join(format!("worker-{request}"));
+        if scope.is_dir() {
+            std::fs::write(scope.join("cgroup.events"), "populated 1\n").unwrap();
+            self.leftovers.push(scope);
+        }
+    }
+
+    fn leftovers_end(&mut self) {
+        for scope in self.leftovers.drain(..) {
+            leave_scope(&scope);
+        }
+    }
+
+    /// The manager kills the whole scope of a process that is gone, and with
+    /// it what the process left behind.
+    fn end_killed_leftovers(&mut self) {
+        self.leftovers.retain(|scope| {
+            let killed = std::fs::read(scope.join("cgroup.kill"));
+            let lives = killed.is_ok_and(|asked| asked.is_empty());
+            if !lives {
+                leave_scope(scope);
+            }
+            lives
+        });
+    }
+
     /// Settles again and again with every pause between restarts run out.
     fn settle_past_backoff(&mut self, what: &str) {
         for _ in 0..4 {
@@ -790,6 +1033,14 @@ impl World {
             .confirmed
             .as_ref()
             .map(|assignment| assignment.project.as_path())
+    }
+}
+
+/// The last process of `scope` ends. One the manager has given up is gone with
+/// its directory.
+fn leave_scope(scope: &std::path::Path) {
+    if scope.is_dir() {
+        std::fs::write(scope.join("cgroup.events"), "populated 0\n").unwrap();
     }
 }
 
@@ -1239,7 +1490,7 @@ fn a_candidate_that_never_ends_blocks_only_its_own_output() {
     world.settle("all show");
     world.assign(&third, &["A"]).unwrap();
     let candidate = world.server().candidates["A"].owned.id();
-    world.deaf = Some(candidate);
+    world.deaf = [candidate].into();
     world.assign(&second, &["A", "B"]).unwrap();
     world.step();
     let late = Instant::now() + Duration::from_secs(60);
@@ -1605,155 +1856,8 @@ fn replaced_process_ends_badly(asked_to_stop: bool) {
     assert_eq!(world.shows("A"), Some(first.project.as_path()));
 }
 
-/// Orders of user commands and process ends, chosen by a fixed generator.
-/// After each run the desktop settles: launches end, and every enabled
-/// output on a plugged monitor shows its wallpaper or says why not.
-#[test]
-fn no_order_of_events_starts_processes_without_end() {
-    let seeds = std::env::var("WLR_STORM_SEEDS")
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(24_u64);
-    let first = std::env::var("WLR_STORM_FIRST")
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(0_u64);
-    // An order that leaves an output empty if a replaced group forgets it.
-    // Then orders that leave one empty next to an output that needs `recover`.
-    let known = [750_u64, 602, 904];
-    // Every order runs: one that fails does not hide the next.
-    let failed: Vec<u64> = known
-        .into_iter()
-        .chain(first..first + seeds)
-        .filter(|seed| std::panic::catch_unwind(|| run_order(*seed)).is_err())
-        .collect();
-    assert!(failed.is_empty(), "failed seeds: {failed:?}");
-}
-
-fn run_order(seed: u64) {
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut roll = |bound: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 33) as usize % bound
-    };
-    let mut world = World::new();
-    world.start_up.set(roll(5));
-    let count = 2 + roll(2);
-    let outputs = &OUTPUTS[..count];
-    let mut story = Vec::new();
-    let good = world.good.clone();
-    for name in outputs {
-        let _ = world.assign(&good[roll(2)], &[name]);
-    }
-    world.settle(&format!("seed {seed}: start"));
-    for _ in 0..6 {
-        let subset: Vec<&str> = loop {
-            let mask = roll(1 << count);
-            if mask != 0 {
-                break outputs
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| mask & (1 << index) != 0)
-                    .map(|(_, name)| *name)
-                    .collect();
-            }
-        };
-        let step = match roll(13) {
-            0..=2 => {
-                let broken = world.broken.clone();
-                let _ = world.assign(&broken, &subset);
-                format!("broken {subset:?}")
-            }
-            3 | 4 => {
-                let which = roll(2);
-                let _ = world.assign(&good[which], &subset);
-                format!("good{which} {subset:?}")
-            }
-            5 => {
-                let _ = world.stop(&subset);
-                format!("stop {subset:?}")
-            }
-            6 => {
-                let _ = world.start();
-                "start".into()
-            }
-            7 => {
-                let killed = roll(2) == 0;
-                world.crash(roll(8), killed);
-                format!("crash killed={killed}")
-            }
-            8 => {
-                let _ = world.remove(&subset);
-                format!("remove {subset:?}")
-            }
-            9 => {
-                world.unplug(subset[0]);
-                format!("unplug {}", subset[0])
-            }
-            10 => {
-                for name in outputs {
-                    world.plug(name);
-                }
-                "plug".into()
-            }
-            11 => {
-                // The release blocker's order: one is stopped, all get it.
-                let _ = world.stop(&subset[..1]);
-                for _ in 0..roll(40) {
-                    world.step();
-                }
-                let broken = world.broken.clone();
-                let _ = world.assign(&broken, outputs);
-                format!("stop {}, broken on all", subset[0])
-            }
-            _ => {
-                let which = roll(2);
-                let _ = world.assign(&good[which], outputs);
-                for _ in 0..roll(4) {
-                    world.step();
-                }
-                for name in outputs {
-                    world.unplug(name);
-                }
-                format!("good{which} on all, all unplugged")
-            }
-        };
-        eprintln!("storm seed {seed}: {step}");
-        story.push(step);
-        for _ in 0..roll(12) {
-            world.step();
-        }
-    }
-    for name in outputs {
-        world.plug(name);
-    }
-    let what = format!("seed {seed}: {story:?}");
-    world.settle(&what);
-    let server = world.server();
-    assert!(
-        server
-            .launch_budgets
-            .values()
-            .all(|budget| !budget.exhausted()),
-        "{what}: only the last defence ended the launches"
-    );
-    for name in outputs {
-        if !server.enabled.contains(*name) {
-            continue;
-        }
-        let output = &server.state.outputs[*name];
-        let explained = server.output_requires_recovery(name)
-            || output.last_failure.is_some()
-            || server.test_restarts(name);
-        assert!(
-            server.owners(name).showing.is_some() || explained,
-            "{what}: {name} shows nothing and says nothing: {:#}",
-            server.status().unwrap()
-        );
-    }
-}
+#[path = "storm_stories.rs"]
+mod stories;
 
 #[path = "monitors_come_back.rs"]
 mod monitors_come_back;
