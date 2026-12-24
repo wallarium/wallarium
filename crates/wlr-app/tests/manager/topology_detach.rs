@@ -248,9 +248,8 @@ fn b_with_another_wallpaper_leaves_the_shared_process_and_a_is_not_restarted() {
     });
 }
 
-/// Without a display B's own process cannot start next to its member, which
-/// shows nothing either: the member leaves, and the owed launch is carried
-/// out once a display answers.
+/// Without a display B's own process cannot start next to its member: the
+/// member stays, and the owed launch is carried out once a display answers.
 #[test]
 fn an_output_leaving_the_shared_process_waits_for_a_display() {
     use wlr_platform::WatchedOutputs;
@@ -285,11 +284,7 @@ fn leaves_without_a_display(gone: wlr_platform::WatchedOutputs, back: impl FnOnc
     assert!(!server.candidates.contains_key("B"));
     assert!(server.state.outputs["B"].pending.is_none());
     assert!(server.launch_owed_for("B"));
-    assert!(member(server, "B").stop_requested);
-    member_stopped(&mut fixture, "B");
-    let server = &mut fixture.base.server;
-    server.launch_owed(false).unwrap();
-    assert!(server.launch_owed_for("B"));
+    assert!(!member(server, "B").stop_requested, "its picture stays");
 
     back(server);
     server.launch_owed(false).unwrap();

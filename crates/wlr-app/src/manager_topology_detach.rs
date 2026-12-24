@@ -68,11 +68,8 @@ impl Server {
             return Ok(());
         };
         if self.launches_wait_for_display() || !self.output_free_beside_member(output) {
-            // Break-before-make: the member detaches, the launch waits for a
-            // display or for the output's other owner. It is owed first: the
-            // Shared process may be gone with the display already, and then
-            // its end frees the output instead of the detach.
-            self.release_group_member(process, output, Some(Claim::OutputHeld))?;
+            // The member keeps showing until a process can start next to it: the
+            // owed launch waits for that (`launch_output`).
             return Ok(());
         }
         if let Err(error) = self.start_output_candidate(&assignment) {

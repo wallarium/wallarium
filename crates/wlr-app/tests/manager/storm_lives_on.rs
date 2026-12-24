@@ -499,3 +499,27 @@ fn a_volume_changed_during_a_merge_leaves_no_monitor_dark() {
         }
     }
 }
+
+/// B leaves A for C, and both leave again for another wallpaper at once: the plan
+/// gives the name of their process to C. A and B show until the new one does.
+#[test]
+fn a_process_whose_name_goes_to_a_neighbour_keeps_its_picture() {
+    for last in [["A", "B"], ["B", "C"]] {
+        for passes in 0..6 {
+            let what = format!("{last:?}, {passes} passes");
+            let mut world = World::new();
+            let [first, second] = world.good.clone();
+            world.assign(&first, &["A", "B"]).unwrap();
+            world.settle(&what);
+            world.assign(&first, &["B", "C"]).unwrap();
+            for _ in 0..passes {
+                world.step();
+            }
+            world.assign(&second, &last).unwrap();
+            world.settle_past_backoff(&what);
+            world.all_show(&last, &second, &what);
+            let dark: Vec<_> = world.darkened.iter().map(ToString::to_string).collect();
+            assert!(dark.is_empty(), "{what}: {dark:?}");
+        }
+    }
+}

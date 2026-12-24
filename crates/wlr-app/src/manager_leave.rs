@@ -4,8 +4,8 @@
 //! monitor is away, or for one of the named [`Claim`]s (decision
 //! `manager/a-picture-goes-for-a-reason`). A command, the end of another process
 //! or a compositor that came back is no reason.
-use super::group_runtime::GroupWorker;
 use super::group_runtime::output_owners::Owner;
+use super::group_runtime::{CandidateFit, GroupWorker};
 use super::{Server, Stage, Worker, WorkerStop};
 use crate::manager::group_control::MemberAddress;
 
@@ -16,7 +16,7 @@ pub(super) enum Claim {
     Successor(Shown),
     /// Two processes do not fit into memory (decision
     /// `shared/group-candidate-fit`).
-    NoRoom,
+    NoRoom(NoRoom),
     /// The one retry of a shared process that ran out of a resource (decision
     /// `shared/group-make-before-break`).
     RetryForResources,
@@ -26,6 +26,16 @@ pub(super) enum Claim {
     /// A process that leaves holds the output, or no display answers: nothing
     /// can prepare beside the picture (decision `shared/detach-make-before-break`).
     OutputHeld,
+}
+
+/// The proof that two generations do not fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NoRoom(());
+
+impl NoRoom {
+    pub(super) fn by(fit: &CandidateFit) -> Option<Self> {
+        matches!(fit, CandidateFit::Exceeds { .. }).then_some(Self(()))
+    }
 }
 
 /// The proof that a successor has its first frame up, or has begun a handoff
