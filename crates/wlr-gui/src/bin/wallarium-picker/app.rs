@@ -1383,6 +1383,8 @@ impl App {
         if !changed {
             return;
         }
+        // Another wallpaper may have an option of the same name.
+        self.show_refusals(Refusals::default());
         self.sync_selected_player();
         // Rows come only from the manager's schema (decision `gui/properties-from-inspect-schema`); until
         // `inspect` answers the panel says why it is empty.
@@ -2166,6 +2168,9 @@ impl App {
         });
         let checked = self.checked();
         let same_form = self.form.is_for(&checked) && !force;
+        if !same_form {
+            self.show_refusals(Refusals::default());
+        }
         let reset_mixed_slots = !same_form || !has;
         if reset_mixed_slots {
             self.reset_knob_mixed_lines();
@@ -2734,6 +2739,19 @@ impl App {
         Some(ticket)
     }
 
+    /// The refused control shows again what the wallpaper has. Without a note at
+    /// it, the wallpaper has other properties now and is asked again.
+    fn take_property_back(&mut self, noted: bool) {
+        let known = self.assigned_details.as_ref().filter(|_| noted);
+        if let Some(inspect) = known.and_then(AssignedDetails::ready) {
+            self.props = properties::from_schemas(&inspect.properties);
+        } else {
+            self.assigned_details = None;
+            self.inspect_selected();
+        }
+        self.refresh_details();
+    }
+
     /// Notes beside the settings that were not taken.
     fn show_refusals(&self, refusals: Refusals) {
         if *self.refusals.borrow() == refusals {
@@ -3044,10 +3062,7 @@ impl App {
                     self.load_monitor_settings(false);
                 }
                 if matches!(pending.action, Pending::Property) {
-                    // The control shows again what the wallpaper has.
-                    self.assigned_details = None;
-                    self.inspect_selected();
-                    self.refresh_details();
+                    self.take_property_back(said);
                 }
                 if said {
                     return;
