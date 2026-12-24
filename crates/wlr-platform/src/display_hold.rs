@@ -45,7 +45,9 @@ mod linux {
         // Nobody stops the hold.
         let (_running, stop) = UnixStream::pair().map_err(|error| unreachable(error.into()))?;
         match session.protocol() {
-            Protocol::Wayland => session.follow(&stop, |stream| silent(&stream, &stop)),
+            Protocol::Wayland => {
+                session.follow(&stop, |stream| silent(&stream, &stop, None).map(drop))
+            }
             // Only a client the server has accepted learns that it was reset
             // for another session.
             Protocol::X11 { display, screen } => {

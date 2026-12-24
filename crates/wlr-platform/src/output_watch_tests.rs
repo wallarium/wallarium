@@ -165,6 +165,24 @@ fn output_watch_ends_with_the_session() {
     eventually("the watch ends", || thread.join.is_finished().then_some(()));
 }
 
+/// A session that ends right after it began, while the watch still pauses: a
+/// compositor closes its clients first and its socket a moment later.
+#[test]
+fn output_watch_sees_the_end_of_a_short_session_at_once() {
+    let mut display = Display::new("output-watch-short");
+    let watch = OutputWatch::watch(display.session(), None).expect("watch");
+    drop(display.accept());
+    let queued = display.accept();
+    std::thread::sleep(Duration::from_millis(50));
+    let ended = std::time::Instant::now();
+    display.end_session();
+    drop(queued);
+    eventually("the end is published", || {
+        (watch.snapshot().outputs == WatchedOutputs::SessionOver).then_some(())
+    });
+    assert!(ended.elapsed() < Duration::from_millis(500));
+}
+
 /// A refusal is this client's fault: asking again would repeat it. The next
 /// connection asks nothing and still learns that the session is over.
 #[test]

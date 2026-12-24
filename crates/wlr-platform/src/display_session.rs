@@ -239,6 +239,8 @@ impl DisplaySession {
         let mut session = None;
         let mut refused = false;
         let mut not_before = Instant::now();
+        // The display was tried once more during this pause.
+        let mut looked = false;
         loop {
             let (stream, server) = match first.take().map_or_else(|| socket.connect(), Ok) {
                 Ok(connected) => connected,
@@ -255,12 +257,29 @@ impl DisplaySession {
             if !server.is(*session.get_or_insert(server)) {
                 return Ended::SessionOver;
             }
-            if !paused(stop, not_before.saturating_duration_since(Instant::now())) {
-                return Ended::Stopped;
+            let pause = not_before.saturating_duration_since(Instant::now());
+            if looked || pause.is_zero() {
+                if !paused(stop, pause) {
+                    return Ended::Stopped;
+                }
+            } else {
+                // A server that goes away closes its clients before its socket:
+                // this connection can have come in between.
+                match silent(&stream, stop, Some(pause)) {
+                    Ok(Silence::Kept) => {}
+                    Ok(Silence::Stopped) => return Ended::Stopped,
+                    Err(_) => {
+                        // The silence after a refusal is over with it.
+                        refused = false;
+                        looked = true;
+                        continue;
+                    }
+                }
             }
+            looked = false;
             not_before = Instant::now() + RECONNECT_INTERVAL;
             let ended = if refused {
-                silent(&stream, stop)
+                silent(&stream, stop, None).map(drop)
             } else {
                 live(stream)
             };
@@ -281,22 +300,43 @@ fn paused(stop: &UnixStream, duration: Duration) -> bool {
     crate::wayland_watch::pause(stop, duration).unwrap_or(false)
 }
 
-/// Waits on a connection without a word until the server closes it.
+/// How a wait on a silent connection ended that is still open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Silence {
+    /// The time is over.
+    Kept,
+    /// `stop` became readable.
+    Stopped,
+}
+
+/// Waits on a connection without a word until the server closes it, for `time`
+/// at most.
 ///
 /// # Errors
-/// [`Lost::Closed`] once it is closed; none when `stop` became readable.
-pub(crate) fn silent(stream: &UnixStream, stop: &UnixStream) -> Result<(), Lost> {
-    use rustix::event::{PollFd, PollFlags, poll};
+/// [`Lost::Closed`] once it is closed.
+pub(crate) fn silent(
+    stream: &UnixStream,
+    stop: &UnixStream,
+    time: Option<Duration>,
+) -> Result<Silence, Lost> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let until = time.map(|time| Instant::now() + time);
     loop {
+        let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+        let left = left
+            .map(Timespec::try_from)
+            .transpose()
+            .map_err(|_| Lost::Refused)?;
         // Of the display only its end counts, not what it sends.
         let mut ends = [
             PollFd::new(stop, PollFlags::IN),
             PollFd::new(stream, PollFlags::empty()),
         ];
-        match poll(&mut ends, None) {
-            Ok(_) if !ends[0].revents().is_empty() => return Ok(()),
-            Ok(_) if !ends[1].revents().is_empty() => return Err(Lost::Closed),
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+        match poll(&mut ends, left.as_ref()) {
+            Ok(0) => return Ok(Silence::Kept),
+            Ok(_) if !ends[0].revents().is_empty() => return Ok(Silence::Stopped),
+            Ok(_) => return Err(Lost::Closed),
+            Err(rustix::io::Errno::INTR) => {}
             Err(_) => return Err(Lost::Refused),
         }
     }

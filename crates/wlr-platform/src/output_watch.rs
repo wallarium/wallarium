@@ -207,11 +207,12 @@ impl OutputWatch {
                     if is_stopped(&stopped) {
                         return Ok(());
                     }
-                    publish(match lost {
-                        Lost::Closed => WatchedOutputs::CompositorLost,
-                        Lost::Replaced => WatchedOutputs::SessionOver,
-                        Lost::Refused => WatchedOutputs::Unknown,
-                    });
+                    match lost {
+                        Lost::Closed => publish(WatchedOutputs::CompositorLost),
+                        Lost::Refused => publish(WatchedOutputs::Unknown),
+                        // `follow` ends with it.
+                        Lost::Replaced => {}
+                    }
                     Err(lost)
                 });
                 if ended == Ended::SessionOver {
