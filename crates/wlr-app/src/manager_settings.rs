@@ -1917,7 +1917,8 @@ impl Server {
 
     fn stand(&self, output: &str) -> Stand {
         let rests = !self.enabled.contains(output)
-            || self.output_absent(output)
+            // An output whose process only starts counts as absent in the topology.
+            || self.seen_outputs.connected(output) == Some(false)
             || self.launch_stop(output).is_some();
         Stand {
             owed: self.rejections.owed(output),
