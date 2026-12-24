@@ -4530,9 +4530,9 @@ impl Server {
             ManagerCommand::Start { outputs } => {
                 let mut assignments: Vec<_> = self.desired.values().cloned().collect();
                 // The others start; one that needs `recover` says so in the
-                // status. Named, or alone, it is refused.
+                // status. Named, or alone, its change ends with that reason.
                 let blocked =
-                    |assignment: &Assignment| self.output_requires_recovery(&assignment.output);
+                    |assignment: &Assignment| self.launch_stop(&assignment.output).is_some();
                 if outputs.is_none() && !assignments.iter().all(blocked) {
                     assignments.retain(|assignment| !blocked(assignment));
                 }
@@ -4646,13 +4646,11 @@ impl Server {
             if activation == Activation::Apply && !self.changes_wallpaper_sound() {
                 self.check_apply_starts_something(assignments.iter(), &chosen_again)?;
             }
+            // What runs or ends there now is no reason to refuse: the launch
+            // waits for it, and the change ends by the record of the output.
             for assignment in &assignments {
-                let renewed = renewed.contains(&assignment.output);
-                self.check_assignment(activation, assignment, renewed)?;
+                self.check_content(assignment)?;
             }
-        }
-        if activation == Some(Activation::Recover) {
-            self.validate_recovery(&assignments)?;
         }
         let offer = self
             .revision
@@ -4822,15 +4820,9 @@ impl Server {
                 self.state.cancel(&output);
             }
             // A new intent replaces the one whose failure required
-            // recovery, as `recover` does (`check_assignment` let it in). A
-            // requirement next to a pending transaction is left to `recover`.
+            // recovery, as `recover` does.
             for name in &renewed {
-                let pending = self.state.outputs.get(name);
-                if pending.is_some_and(|output| output.pending.is_some()) {
-                    self.answer_doubts(name);
-                } else {
-                    self.answer_recovery(name)?;
-                }
+                self.answer_recovery(name);
             }
             if activation == Some(Activation::Recover) || owns_nothing {
                 // Accepted recover, or a fresh intent with nothing owned.
@@ -4838,9 +4830,9 @@ impl Server {
             }
             if activation == Some(Activation::Recover) {
                 for assignment in &assignments {
-                    self.recover_output(&assignment.output)?;
+                    self.recover_output(&assignment.output);
                     if !self.shows_undisturbed(&assignment.output) {
-                        self.state.recovered(&assignment.output)?;
+                        self.state.recovered(&assignment.output);
                     }
                 }
             }
@@ -5024,76 +5016,6 @@ impl Server {
                 "every output of the document requires recovery: run recover"
             )
         );
-        Ok(())
-    }
-
-    /// Checks one independent assignment before an `apply`, `start` or
-    /// `recover` offer: no incompatible launch or transaction holds the
-    /// output, the project resolves for a background, and recovery is not
-    /// required (except for `recover` and a `renewed` intent). A sound change
-    /// can apply during a pending launch and either update or replace it.
-    fn check_assignment(
-        &self,
-        activation: Activation,
-        assignment: &Assignment,
-        renewed: bool,
-    ) -> Result<()> {
-        // Its launch then waits for the previous process, whatever is left of it.
-        let deferred =
-            activation != Activation::Recover && self.recovery.can_defer(&assignment.output);
-        ensure!(
-            deferred || !self.recovery.partial_output(&assignment.output),
-            control::Refusal::new(
-                ErrorCode::PendingTransaction,
-                "partial launch still owns this output"
-            )
-        );
-        ensure!(
-            deferred
-                || self
-                    .candidates
-                    .get(&assignment.output)
-                    .is_none_or(|worker| {
-                        activation == Activation::Apply
-                            && ((!renewed
-                                && (worker.sound_rebuild
-                                    || worker.launched.sound
-                                        != self.wallpaper_audio_with_edits(
-                                            assignment,
-                                            self.pending_wallpapers.as_ref(),
-                                        )))
-                                || (renewed
-                                    && (matches!(
-                                        worker.stage,
-                                        Stage::Launched
-                                            | Stage::Waiting
-                                            | Stage::Content
-                                            | Stage::Preparing
-                                            | Stage::Prepared
-                                            | Stage::Retiring
-                                    ) || self.completing_audio_visual_handoff(
-                                        &assignment.output,
-                                        worker.ticket,
-                                    ))))
-                    }),
-            control::Refusal::new(
-                ErrorCode::PendingTransaction,
-                "output has a pending transaction; stop it before replacing"
-            )
-        );
-        self.check_content(assignment)?;
-        // Another wallpaper answers the requirement as `recover` does. A document
-        // that leaves this one as it is is about the others: this output keeps its
-        // requirement and says so in its own event.
-        if activation == Activation::Start {
-            ensure!(
-                !self.output_requires_recovery(&assignment.output),
-                control::Refusal::new(
-                    ErrorCode::RecoveryRequired,
-                    "output requires explicit recovery"
-                )
-            );
-        }
         Ok(())
     }
 
@@ -5463,59 +5385,6 @@ impl Server {
                     && !worker.failed_or_finished()
                     && !self.recovery.closed(worker.ticket)
             })
-    }
-
-    fn validate_recovery(&self, assignments: &[Assignment]) -> Result<()> {
-        let recovery_required =
-            |message: &'static str| control::Refusal::new(ErrorCode::RecoveryRequired, message);
-        for assignment in assignments {
-            if self.shows_undisturbed(&assignment.output) {
-                // Its process goes on; only the stop of further ones is lifted.
-                continue;
-            }
-            ensure!(
-                self.recovery
-                    .group_generations(&assignment.output)
-                    .all(|request| {
-                        // The user answers a doubt: the launch waits for the end.
-                        self.recovery.unprovable(request) || self.recovery.doubted_scope(request)
-                    }),
-                recovery_required(
-                    "registered generation still requires owned retirement before recovery"
-                )
-            );
-            ensure!(
-                !self.quarantine.iter().any(|worker| {
-                    worker.output == assignment.output
-                        && !self.recovery.unprovable(worker.ticket.request)
-                        && !self.recovery.doubted_scope(worker.ticket.request)
-                }),
-                recovery_required("selected output cleanup remains unconfirmed")
-            );
-            ensure!(
-                !self.active.contains_key(&assignment.output),
-                recovery_required("stop owned active session before recovery")
-            );
-            let state = self
-                .state
-                .outputs
-                .get(&assignment.output)
-                .ok_or_else(|| recovery_required("unknown recovery output"))?;
-            ensure!(
-                state.pending.is_none(),
-                recovery_required("candidate still requires retirement")
-            );
-        }
-        ensure!(
-            assignments.iter().all(|assignment| {
-                self.shows_undisturbed(&assignment.output)
-                    || self.recovery_audio_retired(std::slice::from_ref(assignment))
-            }),
-            recovery_required(
-                "owned audio output still requires actual retirement before recovery"
-            )
-        );
-        Ok(())
     }
 
     fn spawn(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<Worker> {

@@ -201,18 +201,17 @@ impl Server {
 
     /// [`Self::answer_doubts`], and the output takes a wallpaper again. A stop
     /// of its launches is the matter of [`Self::follow_command`].
-    pub(super) fn answer_recovery(&mut self, name: &str) -> Result<()> {
+    pub(super) fn answer_recovery(&mut self, name: &str) {
         if self.output_requires_recovery(name) && !self.shows_undisturbed(name) {
-            self.state.recovered(name)?;
+            self.state.recovered(name);
         }
         self.answer_doubts(name);
-        Ok(())
     }
 
     /// `recover` of `name`: [`Self::answer_recovery`], and its launches are no
     /// longer stopped.
-    pub(super) fn recover_output(&mut self, name: &str) -> Result<()> {
-        self.answer_recovery(name)?;
+    pub(super) fn recover_output(&mut self, name: &str) {
+        self.answer_recovery(name);
         if self.launch_stop(name).is_some()
             && let Some(wanted) = self.desired.get(name)
             && let Some(attempts) = self.attempts.get_mut(name)
@@ -220,7 +219,6 @@ impl Server {
             attempts.choose(super::topology_refusals::refusal_key(wanted));
             self.store_owed = true;
         }
-        Ok(())
     }
 
     /// An accepted change of `name`, or a launch for it, is on its way.

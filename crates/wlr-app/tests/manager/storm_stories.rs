@@ -1469,3 +1469,70 @@ fn a_monitor_that_leaves_its_neighbour_while_away_has_one_owner() {
     told.start_up = 0;
     live_through(&told);
 }
+
+/// A good wallpaper can always be chosen: the plan of the change before it, the
+/// compositor that ended, and what a neighbour was refused are no reason not to.
+#[test]
+fn a_good_wallpaper_is_accepted_after_the_compositor_ended() {
+    let mut told = story(3, Vec::new());
+    told.start_up = 2;
+    told.lingers = 5;
+    let what = format!("{told}");
+    let mut person = Person::new(&told);
+    let newest_quits = Act::Choose {
+        wallpaper: Wallpaper::Second,
+        on: vec!["A", "C"],
+        dies: Some((Victim::Newest, Death::Quits, 10)),
+    };
+    for (act, pause) in [
+        (choose(Wallpaper::First, &["A"]), Pause::Passes(1)),
+        (choose(Wallpaper::Second, &["B"]), Pause::Passes(1)),
+        (choose(Wallpaper::First, &["C"]), Pause::Rest),
+        (choose(Wallpaper::Broken, &["B", "C"]), Pause::Passes(13)),
+        (choose(Wallpaper::Heavy, &["B", "C"]), Pause::Passes(6)),
+        (newest_quits, Pause::Passes(5)),
+        (Act::DisplayLost { silent: false }, Pause::Passes(15)),
+    ] {
+        person.act(&act);
+        person.pause(pause, &what);
+    }
+    let first = person.world.good[0].clone();
+    person.world.assign(&first, &["A", "C"]).unwrap();
+}
+
+/// The same without a compositor's end: a neighbour is unplugged, and the
+/// others of its process get another wallpaper together with one more monitor.
+#[test]
+fn a_good_wallpaper_is_accepted_while_a_neighbour_is_unplugged() {
+    let told = story(3, Vec::new());
+    let what = format!("{told}");
+    for (sharing, chosen) in [
+        (&["B", "C"][..], &["A", "C"][..]),
+        (&["A", "B", "C"], &["A", "C"]),
+        (&["A", "B", "C"], &["C"]),
+    ] {
+        let mut person = Person::new(&told);
+        let [first, second] = person.world.good.clone();
+        person.world.assign(&first, sharing).unwrap();
+        person.pause(Pause::Rest, &what);
+        person.act(&Act::Unplug(vec!["B"]));
+        person.pause(Pause::Passes(5), &what);
+        person.world.assign(&second, chosen).unwrap();
+        person.pause(Pause::Rest, &what);
+        person.act(&Act::PlugAll);
+        person.pause(Pause::Minutes(2), &what);
+        for name in sharing {
+            let wanted = if chosen.contains(name) {
+                &second
+            } else {
+                &first
+            };
+            let shows = person.world.shows(name);
+            assert_eq!(
+                shows,
+                Some(wanted.project.as_path()),
+                "{sharing:?} {chosen:?} {name}"
+            );
+        }
+    }
+}

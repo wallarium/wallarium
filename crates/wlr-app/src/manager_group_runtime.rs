@@ -3800,7 +3800,7 @@ impl Server {
                     )?;
                     self.state.cancel(&member.output);
                     self.state.group_member_unbound(&member.output)?;
-                    self.state.recovered(&member.output)?;
+                    self.state.recovered(&member.output);
                 }
             }
         }

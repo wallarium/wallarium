@@ -236,6 +236,10 @@ fn an_output_that_waits_for_its_neighbour_says_what_for() {
         assert_eq!(output.stage, WireStage::Failed, "{}", output.name);
         let restart = server.restart_status(&output.name).unwrap();
         assert_eq!(restart.state, RestartState::Waiting, "{}", output.name);
+        assert!(restart.retry_delay_ms.is_some(), "{}", output.name);
+        let reason = restart.reason.and_then(|reason| reason.message);
+        let names_b = reason.is_some_and(|reason| reason.contains("waits for output B"));
+        assert_eq!(names_b, output.name == "A", "{}", output.name);
     }
     let a = status.outputs.iter().find(|output| output.name == "A");
     assert_eq!(a.unwrap().transition, Some(Transition::Reconfiguring));
@@ -299,5 +303,83 @@ fn sharing_ends_while_one_monitor_is_away() {
             world.all_show(&["A", "B"], &first, "both alone");
             assert_ne!(world.pids_of("A").0, world.pids_of("B").0);
         }
+    }
+}
+
+/// What a person does while a change is on its way.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Start,
+    Recover,
+    SameAgain,
+    Another,
+    FrameRate,
+}
+
+/// The second wallpaper is on its way in place of the first, at any step of it,
+/// also when the first dies at that moment. No command is refused because of
+/// that: it joins what is on its way or replaces it, and ends when the wallpaper
+/// shows.
+#[test]
+fn a_command_during_a_change_is_accepted_and_ends_with_the_picture() {
+    commands_during_a_change(SHARES[0]);
+}
+
+#[test]
+fn a_command_during_a_change_of_a_shared_process_ends_with_the_picture() {
+    commands_during_a_change(SHARES[1]);
+}
+
+fn commands_during_a_change(names: &[&str]) {
+    use Meanwhile::{Another, FrameRate, Recover, SameAgain, Start};
+
+    for dies in [false, true] {
+        for command in [Start, Recover, SameAgain, Another, FrameRate] {
+            for passes in 0..14 {
+                command_during_a_change(names, dies, command, passes);
+            }
+        }
+    }
+}
+
+fn command_during_a_change(names: &[&str], dies: bool, command: Meanwhile, passes: usize) {
+    let what = format!("{command:?} on {names:?} after {passes} passes, the first dies: {dies}");
+    let mut world = World::new();
+    let [first, second] = world.good.clone();
+    let third = world.fixture.scene_assignment("third");
+    world.assign(&first, names).unwrap();
+    world.settle(&what);
+    let old = world.pids_of("A").0.expect("it shows");
+    let before = world.launches;
+    world.assign(&second, names).unwrap();
+    for _ in 0..passes {
+        world.step();
+    }
+    if dies && !world.processes[&old].ended {
+        world.end(old, rustix::process::Signal::KILL);
+    }
+    let named = names.iter().map(|name| (*name).to_owned()).collect();
+    let outputs = Some(OutputSet::new(named).unwrap());
+    let accepted = match command {
+        Meanwhile::Start => world.command(Request::Start { outputs }),
+        Meanwhile::Recover => world.command(Request::Recover { outputs }),
+        Meanwhile::SameAgain => world.assign(&second, names),
+        Meanwhile::Another => world.assign(&third, names),
+        Meanwhile::FrameRate => world.edit(names, |assignment| assignment.fps /= 2),
+    };
+    accepted.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+    world.settle_past_backoff(&what);
+    let wanted = match command {
+        Meanwhile::Another => &third,
+        _ => &second,
+    };
+    world.all_show(names, wanted, &what);
+    for name in names {
+        let end = world.ends(name).pop();
+        assert_eq!(end, Some(TransactionPhase::Committed), "{what}: {name}");
+        assert!(world.server().rejections.owed(name).is_none(), "{what}");
+    }
+    if !dies && !matches!(command, Meanwhile::Another | Meanwhile::FrameRate) {
+        assert_eq!(world.launches - before, 1, "{what}: it joins the change");
     }
 }
