@@ -557,7 +557,7 @@ component SupportVerdict inherits Rectangle {
         code: Backend.details.compat,
         explanation: Backend.details.unsupported-code == 1 ? @tr("Application wallpapers do not run: they are executable programs.")
             : Backend.details.unsupported-code == 2 ? @tr("The project does not declare a known type (scene, video, web).")
-            : Backend.details.unsupported-code == 3 ? @tr("This is a preset, and its base wallpaper (ID {}) is not installed. Subscribe to it in the Workshop.", Backend.details.unsupported-detail)
+            : Backend.details.unsupported-code == 3 ? @tr("This is a preset, and its base wallpaper (ID {0}) was not found. Subscribe to it in the Workshop or, if you have it, name its folder {0}.", Backend.details.unsupported-detail)
             : Backend.details.unsupported-code == 5 ? ErrorText.what(58) + " " + ErrorText.todo(58)
             : Backend.details.unsupported-detail,
         browser-missing: Backend.details.unsupported-code == 5,

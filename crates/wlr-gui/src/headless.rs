@@ -66,11 +66,11 @@ pub fn list(library: &Library) -> Listing<'_> {
         .map(|entry| Listed {
             dir: &entry.dir,
             title: &entry.meta.title,
-            kind: scan::engine_kind(entry, entries),
+            kind: scan::engine_kind(entry),
             preview: entry.meta.preview.as_deref(),
             tags: &entry.meta.tags,
             added: entry.added,
-            usable: compat::static_verdict(entry, entries).is_usable(),
+            usable: compat::static_verdict(entry).is_usable(),
         })
         .collect();
     wallpapers.sort_by_cached_key(|listed| (listed.title.to_lowercase(), listed.dir));
@@ -165,7 +165,7 @@ pub fn put(
     let entry = find(library, dir)?;
     let job = InspectJob {
         project: entry.dir.clone(),
-        dependencies: scan::dependencies_of(entry, &library.entries),
+        dependencies: scan::dependencies_of(entry),
         assets: library::assets(&library.steam, prefs),
         output: None,
     };
@@ -256,7 +256,6 @@ fn change(
     };
     let choice = ApplyChoice::of(
         entry,
-        &library.entries,
         library::assets(&library.steam, prefs),
         outputs,
         Some(Content::of(inspect)),
@@ -271,11 +270,10 @@ fn change(
 mod tests {
     use serde_json::{Value, json};
 
+    use wlr_host_env::steam::SteamLibraries;
+
     use super::*;
-    use crate::{
-        catalog::steam::SteamLibraries,
-        test_support::{TempDir, empty_status},
-    };
+    use crate::test_support::{TempDir, empty_status};
 
     /// A library of project directories written to disk and scanned.
     fn library(root: &Path, projects: &[(&str, Value)]) -> (Library, Prefs) {

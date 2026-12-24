@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::paths::Os;
+use crate::user_dirs::Os;
 
 /// Steam app id of Wallpaper Engine.
 pub const WALLPAPER_ENGINE_APP_ID: &str = "431960";
@@ -64,13 +64,18 @@ impl SteamLibraries {
         !self.engine_dirs.is_empty()
     }
 
+    /// Directories of `kind`, in the order of the libraries.
+    pub fn dirs(&self, kind: SourceKind) -> impl Iterator<Item = &Path> {
+        self.sources
+            .iter()
+            .filter(move |source| source.kind == kind)
+            .map(|source| source.path.as_path())
+    }
+
     /// Workshop directories of Wallpaper Engine (they exist once something
     /// was ever subscribed).
     pub fn workshop_dirs(&self) -> impl Iterator<Item = &Path> {
-        self.sources
-            .iter()
-            .filter(|source| source.kind == SourceKind::Workshop)
-            .map(|source| source.path.as_path())
+        self.dirs(SourceKind::Workshop)
     }
 }
 
@@ -81,7 +86,7 @@ pub fn steam_roots(home: &Path) -> Vec<PathBuf> {
 
 /// Candidate Steam installation roots under the conventions of `os`, with the
 /// environment read through `var`: a pure function, so every platform is
-/// tested on any host (like [`crate::paths::base_dir`]).
+/// tested on any host (like [`crate::user_dirs::base_dir`]).
 ///
 /// - Linux and other Unix: native Steam (`~/.local/share/Steam`, the
 ///   `~/.steam/steam` and `~/.steam/root` links, `$XDG_DATA_HOME/Steam`),
@@ -316,7 +321,6 @@ fn tokenize(text: &str) -> Vec<Token> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
 
     #[test]
     fn parses_current_format() {
@@ -350,7 +354,7 @@ mod tests {
 
     #[test]
     fn discovers_workshop_myprojects_and_assets() {
-        let home = TempDir::new();
+        let home = tempfile::tempdir().expect("temp dir");
         let main = home.path().join("Steam");
         let second = home.path().join("Lib2");
         std::fs::create_dir_all(main.join("steamapps/common/wallpaper_engine/assets"))
@@ -438,7 +442,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_steam_through_its_links_is_one_library() {
-        let home = TempDir::new();
+        let home = tempfile::tempdir().expect("temp dir");
         let main = home.path().join(".local/share/Steam");
         steam_with_engine(&main);
         mkdir(&home.path().join(".steam"));
@@ -475,7 +479,7 @@ mod tests {
             ".var/app/com.valvesoftware.Steam/data/Steam",
             "snap/steam/common/.local/share/Steam",
         ] {
-            let home = TempDir::new();
+            let home = tempfile::tempdir().expect("temp dir");
             steam_with_engine(&home.path().join(rest));
             let found = discover(&roots_under(home.path()));
             assert_eq!(found.libraries.len(), 1, "{rest}: {found:?}");
@@ -486,7 +490,7 @@ mod tests {
 
     #[test]
     fn a_broken_vdf_keeps_the_root_and_a_second_library_holds_the_engine() {
-        let home = TempDir::new();
+        let home = tempfile::tempdir().expect("temp dir");
         let main = home.path().join(".local/share/Steam");
         mkdir(&main.join("steamapps/workshop/content/431960"));
         std::fs::write(
@@ -520,7 +524,7 @@ mod tests {
 
     #[test]
     fn steam_without_wallpaper_engine_and_no_steam_at_all() {
-        let home = TempDir::new();
+        let home = tempfile::tempdir().expect("temp dir");
         assert_eq!(
             discover(&roots_under(home.path())),
             SteamLibraries::default()
@@ -538,7 +542,7 @@ mod tests {
 
     #[test]
     fn assets_are_recognised_from_the_folder_or_the_installation() {
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().expect("temp dir");
         let engine = dir.path().join("wallpaper_engine");
         mkdir(&engine.join("assets/materials"));
         assert_eq!(assets_from_input(&engine), Some(engine.join("assets")));

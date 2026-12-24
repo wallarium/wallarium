@@ -14,6 +14,9 @@
 //!   OS, and a private directory below such a base, opened without symlinks (Unix).
 //! - [`locale`]: the language of the system's messages.
 //! - [`untrusted_file`]: a regular file opened without waiting on a FIFO or device.
+//! - [`steam`]: Steam libraries and the Wallpaper Engine content in them.
+//! - [`wallpapers`]: the directory of a wallpaper named by its Workshop number,
+//!   its folder name or a path.
 //! - [`scene_cache`]: the disk cache of scene-load results, owned by the
 //!   display process (Unix; Unsupported elsewhere).
 //!
@@ -45,9 +48,11 @@ pub mod locale;
 pub mod memory;
 pub mod scene_cache;
 mod service_start;
+pub mod steam;
 pub mod timezone;
 pub mod untrusted_file;
 pub mod user_dirs;
+pub mod wallpapers;
 
 use std::path::PathBuf;
 

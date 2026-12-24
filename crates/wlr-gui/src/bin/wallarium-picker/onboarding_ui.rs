@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use wlr_gui::{
     assign,
-    catalog::{library, steam},
+    catalog::library,
     errors,
     link::InspectJob,
     onboarding::{self, ApplyBlock, LibraryState, Step, Transition, Wizard},
 };
+use wlr_host_env::steam;
 
 use super::{App, Pending, expand_home, with_app};
 use crate::{AppWindow, Onboarding, PickData, view};

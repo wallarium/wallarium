@@ -5,7 +5,7 @@ use wlr_control::protocol::{KindStatus, UnavailableCode, Verdict};
 
 use super::{
     project::ProjectType,
-    scan::{CatalogEntry, engine_kind, find_dependency},
+    scan::{CatalogEntry, engine_kind},
 };
 
 /// Support verdict shown on cards and in the details panel.
@@ -77,7 +77,7 @@ impl From<&Verdict> for Compat {
 }
 
 /// What the catalog alone can tell: definite refusals, otherwise [`Compat::Unknown`].
-pub fn static_verdict(entry: &CatalogEntry, all: &[CatalogEntry]) -> Compat {
+pub fn static_verdict(entry: &CatalogEntry) -> Compat {
     match entry.meta.kind {
         ProjectType::Application => Compat::Unsupported {
             reason: UnsupportedReason::Application,
@@ -86,7 +86,7 @@ pub fn static_verdict(entry: &CatalogEntry, all: &[CatalogEntry]) -> Compat {
             reason: UnsupportedReason::UnknownType,
         },
         ProjectType::Preset => match &entry.meta.dependency {
-            Some(id) if find_dependency(all, id).is_none() => Compat::Unsupported {
+            Some(id) if entry.base.is_none() => Compat::Unsupported {
                 reason: UnsupportedReason::MissingDependency { id: id.clone() },
             },
             _ => Compat::Unknown,
@@ -106,12 +106,8 @@ pub fn needs_browser_package(web: &KindStatus) -> bool {
 
 /// Why the installation cannot run `entry` whatever the project holds, from the manager's `web`
 /// status. `inspect` reads only the project, so its verdict does not say this.
-pub fn installation_verdict(
-    entry: &CatalogEntry,
-    all: &[CatalogEntry],
-    web: &KindStatus,
-) -> Option<Compat> {
-    if engine_kind(entry, all) != ProjectType::Web {
+pub fn installation_verdict(entry: &CatalogEntry, web: &KindStatus) -> Option<Compat> {
+    if engine_kind(entry) != ProjectType::Web {
         return None;
     }
     let reason = match web.code {
@@ -136,8 +132,9 @@ mod tests {
     use super::*;
     use crate::catalog::{
         project::parse_project,
-        scan::{EntrySource, Stamp},
+        scan::{Base, EntrySource, Stamp},
     };
+    use wlr_control::protocol::Dependency;
 
     fn entry(name: &str, json: &str) -> CatalogEntry {
         let dir = PathBuf::from("/nonexistent/431960").join(name);
@@ -150,7 +147,22 @@ mod tests {
                 mtime_ns: 0,
                 size: 0,
             },
+            base: None,
         }
+    }
+
+    /// A preset whose base project is on this machine.
+    fn preset_over(name: &str, base: &CatalogEntry) -> CatalogEntry {
+        let id = base.workshop_id().expect("a Workshop item");
+        let mut preset = entry(name, &format!(r#"{{"dependency":"{id}"}}"#));
+        preset.base = Some(Base {
+            dependency: Dependency {
+                id: id.to_owned(),
+                root: base.dir.clone(),
+            },
+            kind: base.meta.kind,
+        });
+        preset
     }
 
     #[test]
@@ -158,26 +170,19 @@ mod tests {
         let base = entry("10", r#"{"type":"scene"}"#);
         let app = entry("11", r#"{"type":"application"}"#);
         let odd = entry("12", r#"{"type":"gizmo"}"#);
-        let preset_ok = entry("13", r#"{"dependency":"10"}"#);
+        let preset_ok = preset_over("13", &base);
         let preset_missing = entry("14", r#"{"dependency":"99"}"#);
-        let all = vec![
-            base.clone(),
-            app.clone(),
-            odd.clone(),
-            preset_ok.clone(),
-            preset_missing.clone(),
-        ];
-        assert_eq!(static_verdict(&base, &all), Compat::Unknown);
-        assert!(!static_verdict(&app, &all).is_usable());
+        assert_eq!(static_verdict(&base), Compat::Unknown);
+        assert!(!static_verdict(&app).is_usable());
         assert!(matches!(
-            static_verdict(&odd, &all),
+            static_verdict(&odd),
             Compat::Unsupported {
                 reason: UnsupportedReason::UnknownType
             }
         ));
-        assert_eq!(static_verdict(&preset_ok, &all), Compat::Unknown);
+        assert_eq!(static_verdict(&preset_ok), Compat::Unknown);
         assert_eq!(
-            static_verdict(&preset_missing, &all),
+            static_verdict(&preset_missing),
             Compat::Unsupported {
                 reason: UnsupportedReason::MissingDependency { id: "99".into() }
             }
@@ -189,7 +194,7 @@ mod tests {
         let web = entry("20", r#"{"type":"web"}"#);
         let scene = entry("21", r#"{"type":"scene"}"#);
         let video = entry("22", r#"{"type":"video"}"#);
-        let web_preset = entry("23", r#"{"dependency":"20"}"#);
+        let web_preset = preset_over("23", &web);
         let all = [web, scene, video, web_preset];
         let status = |available, code| KindStatus {
             available,
@@ -198,7 +203,7 @@ mod tests {
         };
         let verdicts = |status: &KindStatus| {
             all.iter()
-                .map(|entry| installation_verdict(entry, &all, status))
+                .map(|entry| installation_verdict(entry, status))
                 .collect::<Vec<_>>()
         };
         let missing = Some(Compat::Unsupported {

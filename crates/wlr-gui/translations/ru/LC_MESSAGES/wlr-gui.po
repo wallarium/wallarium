@@ -270,8 +270,8 @@ msgstr "Обои-приложения не запускаются: это исп
 msgid "The project does not declare a known type (scene, video, web)."
 msgstr "Проект не указывает известный тип (сцена, видео, веб)."
 
-msgid "This is a preset, and its base wallpaper (ID {}) is not installed. Subscribe to it in the Workshop."
-msgstr "Это пресет, а базовые обои (ID {}) не установлены. Подпишитесь на них в Мастерской."
+msgid "This is a preset, and its base wallpaper (ID {0}) was not found. Subscribe to it in the Workshop or, if you have it, name its folder {0}."
+msgstr "Это пресет, а базовые обои (ID {0}) не найдены. Подпишитесь на них в Мастерской или, если они у вас есть, назовите их папку {0}."
 
 msgid "Partially supported"
 msgstr "Поддерживается частично"

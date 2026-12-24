@@ -9,11 +9,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use wlr_control::protocol::Dependency;
-
-use super::{
-    project::{ProjectMeta, ProjectType, read_project},
+use wlr_host_env::{
     steam::{Source, SourceKind},
+    wallpapers::{Name, Places},
 };
+
+use super::project::{ProjectMeta, ProjectType, read_project};
 
 /// Most project directories read from one source.
 pub const MAX_PROJECTS_PER_SOURCE: usize = 20_000;
@@ -31,6 +32,19 @@ pub struct CatalogEntry {
     pub added: u64,
     /// Fingerprint of `project.json` (mtime and size), for the cache.
     pub stamp: Stamp,
+    /// The base project of a preset, if it is on this machine. Looked up on
+    /// every read of the library ([`find_bases`]) and never cached.
+    #[serde(skip)]
+    pub base: Option<Base>,
+}
+
+/// The project a preset is made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Base {
+    /// Its Workshop id and directory, as the engine takes them.
+    pub dependency: Dependency,
+    /// Its type.
+    pub kind: ProjectType,
 }
 
 impl CatalogEntry {
@@ -41,6 +55,14 @@ impl CatalogEntry {
                 .then(|| self.dir.file_name().and_then(|name| name.to_str()))
                 .flatten()
         })
+    }
+
+    /// Directory of the base project, for a preset whose base is on this machine.
+    pub fn preset_base(&self) -> Option<&Path> {
+        self.base
+            .as_ref()
+            .filter(|_| self.meta.kind == ProjectType::Preset)
+            .map(|base| base.dependency.root.as_path())
     }
 
     /// Whether the preview is an animated format the GUI can play.
@@ -150,6 +172,7 @@ pub fn scan(sources: &[Source], cached: &[CatalogEntry]) -> ScanResult {
                         source: source_kind,
                         meta,
                         stamp,
+                        base: None,
                     });
                 }
                 Err(_) => result.skipped += 1,
@@ -188,48 +211,91 @@ fn added_time(dir: &Path) -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-/// Finds the base project of a preset among `entries` by Workshop id.
-pub fn find_dependency<'a>(entries: &'a [CatalogEntry], id: &str) -> Option<&'a CatalogEntry> {
-    entries
+/// Finds the base project of every preset of `entries` in the known `places`.
+///
+/// The catalogue itself is not enough: the base may lie in a source the user
+/// switched off, and the engine plays the preset all the same.
+pub fn find_bases(entries: &mut [CatalogEntry], places: &Places<'_>) {
+    let kinds: HashMap<PathBuf, ProjectType> = entries
         .iter()
-        .find(|entry| entry.meta.kind != ProjectType::Preset && entry.workshop_id() == Some(id))
+        .map(|entry| (entry.dir.clone(), entry.meta.kind))
+        .collect();
+    for entry in entries {
+        entry.base = entry
+            .meta
+            .dependency
+            .as_deref()
+            .and_then(|id| find_base(id, places, &kinds));
+    }
+}
+
+fn find_base(id: &str, places: &Places<'_>, kinds: &HashMap<PathBuf, ProjectType>) -> Option<Base> {
+    let root = places.find(Name::Workshop(id.parse().ok()?)).ok()?;
+    let kind = match kinds.get(&root) {
+        Some(kind) => *kind,
+        None => read_project(&root).ok()?.kind,
+    };
+    // A preset of a preset is not something the engine plays.
+    (kind != ProjectType::Preset).then(|| Base {
+        dependency: Dependency {
+            id: id.to_owned(),
+            root,
+        },
+        kind,
+    })
 }
 
 /// Returns the project type of the engine that plays this wallpaper.
 ///
-/// A preset uses the type of its base project in the catalog, falling back to
-/// [`ProjectType::Preset`] when the base cannot be found.
-pub fn engine_kind(entry: &CatalogEntry, entries: &[CatalogEntry]) -> ProjectType {
-    let kind = entry.meta.kind;
-    if kind != ProjectType::Preset {
-        return kind;
+/// A preset uses the type of its base project, falling back to
+/// [`ProjectType::Preset`] when the base is not on this machine.
+pub fn engine_kind(entry: &CatalogEntry) -> ProjectType {
+    match &entry.base {
+        Some(base) if entry.meta.kind == ProjectType::Preset => base.kind,
+        _ => entry.meta.kind,
     }
-
-    entry
-        .meta
-        .dependency
-        .as_deref()
-        .and_then(|id| find_dependency(entries, id))
-        .map_or(kind, |base| base.meta.kind)
 }
 
 /// Dependency roots the engine needs to read `entry`: for a preset, its base
-/// project from the catalog (`[[id, root]]`), so `inspect` and `apply` pass
-/// the manager's explicit allowlist instead of failing with `preflight-failed`;
-/// empty for other projects and for a preset whose base is not installed.
-pub fn dependencies_of(entry: &CatalogEntry, entries: &[CatalogEntry]) -> Vec<Dependency> {
-    let base = entry
-        .meta
-        .dependency
-        .as_deref()
-        .and_then(|id| find_dependency(entries, id).map(|base| (id, base.dir.as_path())));
-    crate::assign::dependencies_for(base)
+/// project (`[[id, root]]`), so `inspect` and `apply` pass the manager's
+/// explicit allowlist instead of failing with `preflight-failed`; empty for
+/// other projects and for a preset whose base is not installed.
+pub fn dependencies_of(entry: &CatalogEntry) -> Vec<Dependency> {
+    entry
+        .base
+        .iter()
+        .map(|base| base.dependency.clone())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use wlr_host_env::steam::SteamLibraries;
+
     use super::*;
     use crate::test_support::TempDir;
+
+    /// The entries of one Workshop directory with their bases.
+    fn workshop_entries(workshop: PathBuf) -> Vec<CatalogEntry> {
+        let steam = SteamLibraries {
+            sources: vec![Source {
+                kind: SourceKind::Workshop,
+                path: workshop,
+            }],
+            ..SteamLibraries::default()
+        };
+        let mut entries = scan(&steam.sources, &[]).entries;
+        find_bases(&mut entries, &places(&steam));
+        entries
+    }
+
+    fn places(steam: &SteamLibraries) -> Places<'_> {
+        Places {
+            steam,
+            folders: &[],
+            home: None,
+        }
+    }
 
     fn project(root: &Path, name: &str, json: &str) -> PathBuf {
         let dir = root.join(name);
@@ -307,18 +373,52 @@ mod tests {
     fn finds_preset_dependency_by_workshop_id() {
         let root = TempDir::new();
         let workshop = root.path().join("431960");
-        project(&workshop, "555", r#"{"title":"Base","type":"scene"}"#);
+        let base = project(&workshop, "555", r#"{"title":"Base","type":"scene"}"#);
         project(&workshop, "556", r#"{"title":"Preset","dependency":"555"}"#);
-        let result = scan(
-            &[Source {
-                kind: SourceKind::Workshop,
-                path: workshop,
-            }],
-            &[],
+        project(
+            &workshop,
+            "557",
+            r#"{"title":"Of a preset","dependency":"556"}"#,
         );
-        let base = find_dependency(&result.entries, "555").expect("base found");
-        assert_eq!(base.meta.title, "Base");
-        assert!(find_dependency(&result.entries, "556").is_none());
+        project(
+            &workshop,
+            "558",
+            r#"{"title":"Outside","dependency":"../555"}"#,
+        );
+        let entries = workshop_entries(workshop);
+        let base_of = |title: &str| {
+            let entry = entries.iter().find(|entry| entry.meta.title == title);
+            entry.expect("entry").base.clone()
+        };
+        assert_eq!(
+            base_of("Preset").map(|found| found.dependency.root),
+            Some(base)
+        );
+        for title in ["Base", "Of a preset", "Outside"] {
+            assert_eq!(base_of(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn the_base_is_found_in_a_source_that_is_switched_off() {
+        let root = TempDir::new();
+        let (shown, off) = (root.path().join("shown"), root.path().join("off"));
+        let base = project(&off, "555", r#"{"title":"Base","type":"web"}"#);
+        project(&shown, "556", r#"{"title":"Preset","dependency":"555"}"#);
+        let source = |path: &Path| Source {
+            kind: SourceKind::Workshop,
+            path: path.to_owned(),
+        };
+        let steam = SteamLibraries {
+            sources: vec![source(&shown), source(&off)],
+            ..SteamLibraries::default()
+        };
+        // The catalogue reads only the first one.
+        let mut entries = scan(&steam.sources[..1], &[]).entries;
+        find_bases(&mut entries, &places(&steam));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(engine_kind(&entries[0]), ProjectType::Web);
+        assert_eq!(dependencies_of(&entries[0])[0].root, base);
     }
 
     #[test]
@@ -338,21 +438,14 @@ mod tests {
             r#"{"title":"Scene Preset","dependency":"557"}"#,
         );
         project(&workshop, "559", r#"{"title":"Orphan","dependency":"999"}"#);
-        let entries = scan(
-            &[Source {
-                kind: SourceKind::Workshop,
-                path: workshop,
-            }],
-            &[],
-        )
-        .entries;
+        let entries = workshop_entries(workshop);
         let engine_kind_by_title = |title: &str| {
             let entry = entries
                 .iter()
                 .find(|entry| entry.meta.title == title)
                 .expect("preset is in the catalog");
             assert_eq!(entry.meta.kind, ProjectType::Preset, "{title}");
-            engine_kind(entry, &entries)
+            engine_kind(entry)
         };
 
         let web = engine_kind_by_title("Web Preset");
@@ -378,7 +471,7 @@ mod tests {
         )
         .entries;
         let entry = entries.first().expect("Web project is in the catalog");
-        assert_eq!(engine_kind(entry, &entries), ProjectType::Web);
+        assert_eq!(engine_kind(entry), ProjectType::Web);
     }
 
     #[test]
@@ -390,25 +483,18 @@ mod tests {
         let base_dir = project(&workshop, "555", r#"{"title":"Base","type":"scene"}"#);
         project(&workshop, "556", r#"{"title":"Preset","dependency":"555"}"#);
         project(&workshop, "557", r#"{"title":"Orphan","dependency":"999"}"#);
-        let entries = scan(
-            &[Source {
-                kind: SourceKind::Workshop,
-                path: workshop,
-            }],
-            &[],
-        )
-        .entries;
+        let entries = workshop_entries(workshop);
         let by_title = |title: &str| {
             entries
                 .iter()
                 .find(|e| e.meta.title == title)
                 .expect("entry")
         };
-        let deps = dependencies_of(by_title("Preset"), &entries);
+        let deps = dependencies_of(by_title("Preset"));
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].id, "555");
         assert_eq!(deps[0].root, base_dir);
-        assert!(dependencies_of(by_title("Base"), &entries).is_empty());
-        assert!(dependencies_of(by_title("Orphan"), &entries).is_empty());
+        assert!(dependencies_of(by_title("Base")).is_empty());
+        assert!(dependencies_of(by_title("Orphan")).is_empty());
     }
 }

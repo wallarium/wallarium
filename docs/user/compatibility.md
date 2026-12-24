@@ -118,7 +118,8 @@ either.
 ## Presets and your own projects
 
 - Presets (wallpapers that reuse another wallpaper with different settings) work when the base
-  wallpaper is installed; the picker finds it automatically.
+  wallpaper is installed; the picker finds it automatically. If the base wallpaper is not in Steam
+  but in your own folder or in "my projects", name its folder by its Workshop number.
 - Projects you made in the Wallpaper Engine editor ("my projects") and folders you add in
   Settings, Library, appear in the catalog next to the Workshop subscriptions.
 
