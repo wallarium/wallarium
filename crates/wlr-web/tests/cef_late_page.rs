@@ -171,3 +171,49 @@ fn a_page_that_hangs_is_given_up_though_its_size_changes_every_second() {
     assert!(session.recovery_reason().is_some(), "{error}");
     assert!(since.elapsed() >= Duration::from_secs(29), "{error}");
 }
+
+/// The size may change faster than a picture of it can be made, as while a window is
+/// dragged. The page draws all the time and keeps its browser.
+#[test]
+#[ignore = "requires coordinated native CEF slot and WLR_CEF_RUNTIME; takes 45 s"]
+fn a_page_whose_size_changes_without_end_goes_on() {
+    let mut session = launch("index.html");
+    stays(&mut session, |_, frames| frames > 2);
+    let since = Instant::now();
+    let mut sizes = 0;
+    stays(&mut session, |session, _| {
+        if since.elapsed() >= Duration::from_millis(16 * sizes) {
+            sizes += 1;
+            let size = [128 + (sizes % 16) as u32 * 8, 96];
+            let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+            view.resize_viewport(CefViewport::new(size, 120).unwrap())
+                .unwrap();
+        }
+        since.elapsed() >= Duration::from_secs(40)
+    });
+    stays(&mut session, |_, frames| frames > 2);
+    session.stop().unwrap();
+}
+
+/// Another view has its own start and nobody but the helper to judge it: a page that
+/// never comes to a picture there gets a new browser, whatever the first view shows.
+#[test]
+#[ignore = "requires coordinated native CEF slot and WLR_CEF_RUNTIME; takes 35 s"]
+fn a_second_view_that_never_shows_the_page_gets_a_new_browser() {
+    let mut session = launch("reloading.html");
+    stays(&mut session, |_, frames| frames > 2);
+    let second = session
+        .create_view(CefViewport::new([192, 96], 120).unwrap())
+        .unwrap();
+    let since = Instant::now();
+    let error = serve(&mut session, |session, _| {
+        let mut view = session.view_mut(second).unwrap();
+        if let Ok(CefPoll::Frame(_)) = view.poll_frame() {
+            panic!("a page that only loads itself was shown");
+        }
+        since.elapsed() > Duration::from_secs(45)
+    })
+    .expect_err("the second view is given up");
+    assert!(session.recovery_reason().is_some(), "{error}");
+    assert!(since.elapsed() >= Duration::from_secs(29), "{error}");
+}

@@ -1630,7 +1630,7 @@ unsafe extern "C" fn capture_result(
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
             if success != 0 {
-                readiness.captured_too_late(id);
+                readiness.answered(id);
             }
             readiness.expected(id).is_some()
         } || view
@@ -3892,7 +3892,7 @@ fn page_now(view: &View, change: Option<u64>) -> Page {
             .unwrap_or_else(|_| std::process::abort());
         (activity.engaged(), activity.paused())
     };
-    let (picture, mut drawn) = {
+    let (picture, answers) = {
         let readiness = view
             .readiness
             .lock()
@@ -3900,7 +3900,7 @@ fn page_now(view: &View, change: Option<u64>) -> Page {
         if !readiness.shown() {
             return Page::Starting;
         }
-        (readiness.owes().is_some(), readiness.drawn())
+        (readiness.owes(), readiness.answers())
     };
     if paused && change.is_none() {
         return Page::Paused;
@@ -3912,7 +3912,6 @@ fn page_now(view: &View, change: Option<u64>) -> Page {
             .activation
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        drawn += activation.drawn();
         let settings = activation.holding()
             || activation.wanted() && view.activity_gate.load(Ordering::Acquire);
         !engaged && (picture || settings)
@@ -3928,7 +3927,7 @@ fn page_now(view: &View, change: Option<u64>) -> Page {
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .owes(),
-        picture: picture.then_some(drawn),
+        picture: picture.then_some(answers),
         spectrum: view
             .spectrum
             .lock()
@@ -8013,6 +8012,7 @@ mod tests {
         ready.main_loaded();
         ready.loading(false);
         let request = ready.request(now, sequence - 1).unwrap();
+        ready.answered(request.id);
         ready.captured(request.id);
         assert!(ready.draw_queued(request.revision, sequence));
         assert!(ready.published(sequence));
@@ -8139,20 +8139,33 @@ mod tests {
         });
         assert_eq!(answering, None);
 
-        // Each size is replaced before its picture is there, and the picture comes late.
+        // Each size is replaced before its picture is there, and the picture comes after
+        // one more size, or after several.
+        for behind in 1..5 {
+            let view = shown_state();
+            let mut asked = std::collections::VecDeque::new();
+            let drawing = given_up(&view, |second| {
+                let now = Duration::from_secs(second);
+                let mut ready = view.readiness.lock().unwrap();
+                ready.resize(second + 2, now, false);
+                asked.push_back(ready.request(now, 1).unwrap().id);
+                if asked.len() > behind {
+                    ready.answered(asked.pop_front().unwrap());
+                }
+            });
+            assert_eq!(drawing, None, "{behind} sizes behind");
+        }
+
+        // The picture comes in time, and the next size before a Draw.
         let view = shown_state();
-        let mut asked = std::collections::VecDeque::new();
         let drawing = given_up(&view, |second| {
-            if second % 10 != 0 {
-                return;
-            }
             let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
             ready.resize(second + 2, now, false);
-            if let Some(late) = asked.pop_front() {
-                ready.captured_too_late(late);
-            }
-            asked.push_back(ready.request(now, 1).unwrap().id);
+            let id = ready.request(now, 1).unwrap().id;
+            ready.answered(id);
+            ready.captured(id);
+            assert!(ready.waiting_for_draw());
         });
         assert_eq!(drawing, None);
     }

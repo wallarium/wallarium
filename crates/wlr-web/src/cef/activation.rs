@@ -30,8 +30,6 @@ pub(super) struct ActivationCapture {
     context: Option<(i32, i32, u64)>,
     outcome: Option<Outcome>,
     phase: Phase,
-    /// Qualifying Draws published so far.
-    drawn: u64,
 }
 impl ActivationCapture {
     pub fn new() -> Self {
@@ -39,7 +37,6 @@ impl ActivationCapture {
             context: None,
             outcome: None,
             phase: Phase::Dormant,
-            drawn: 0,
         }
     }
     pub fn quiescent(&self) -> bool {
@@ -79,9 +76,6 @@ impl ActivationCapture {
     /// A Draw is wanted, asked for already or not.
     pub fn wanted(&self) -> bool {
         self.phase == Phase::Need || self.holding()
-    }
-    pub fn drawn(&self) -> u64 {
-        self.drawn
     }
     /// The page's answer to its settings is known, or no script context waits for them.
     pub fn settings_delivered(&self) -> bool {
@@ -151,7 +145,6 @@ impl ActivationCapture {
     pub fn published(&mut self, sequence: u64) -> bool {
         if matches!(self.phase,Phase::Queued(_,seq) if seq==sequence) {
             self.phase = Phase::Settled;
-            self.drawn += 1;
             true
         } else {
             false
@@ -204,7 +197,6 @@ mod tests {
         c.outcome(ticket(), Outcome::NoListener);
         assert!(!c.needs_capture(view()));
         assert!(!c.wanted());
-        assert_eq!(c.drawn(), 1);
         c.outcome(ticket(), Outcome::Applied);
         assert_eq!(c.begin(11, view(), 6).unwrap().kind, 1);
     }

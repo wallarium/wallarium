@@ -73,10 +73,9 @@ pub(super) struct Readiness {
     initial: bool,
     phase: Phase,
     fault: Option<&'static str>,
-    /// Pictures of a document and size shown so far, and late answers to captures
-    /// that a newer document or size had cancelled: a slow page is no silent one.
-    drawn: u64,
-    cancelled: Option<i32>,
+    /// The last capture of this view that has shown a picture, whether anybody still
+    /// waited for it: a page too slow for its new sizes is no silent one.
+    answered: i32,
     resize_retry: Option<ResizeRetry>,
 }
 impl Readiness {
@@ -90,8 +89,7 @@ impl Readiness {
             initial: true,
             phase: Phase::Loading,
             fault: None,
-            drawn: 0,
-            cancelled: None,
+            answered: 0,
             resize_retry: None,
         }
     }
@@ -120,12 +118,13 @@ impl Readiness {
     pub fn shown(&self) -> bool {
         !self.initial
     }
-    /// The answers so far while the page owes the picture of its document and size.
-    pub fn owes(&self) -> Option<u64> {
-        (!matches!(self.phase, Phase::Ready | Phase::Stopped)).then_some(self.drawn)
+    /// Whether the page owes the picture of its document and size.
+    pub fn owes(&self) -> bool {
+        !matches!(self.phase, Phase::Ready | Phase::Stopped)
     }
-    pub fn drawn(&self) -> u64 {
-        self.drawn
+    /// Grows with every picture of the page, by document, size or settings.
+    pub fn answers(&self) -> u64 {
+        self.answered.unsigned_abs().into()
     }
     pub fn fail(&mut self, reason: &'static str) {
         self.fault.get_or_insert(reason);
@@ -169,9 +168,6 @@ impl Readiness {
             return;
         };
         self.revision = revision;
-        if let Phase::Waiting(request) = self.phase {
-            self.cancelled = Some(request.id);
-        }
         self.phase = Phase::Loading;
     }
     pub fn main_loaded(&mut self) {
@@ -233,12 +229,9 @@ impl Readiness {
             _ => None,
         }
     }
-    /// A successful answer to a capture nobody waits for any more.
-    pub fn captured_too_late(&mut self, id: i32) {
-        if self.cancelled == Some(id) {
-            self.cancelled = None;
-            self.drawn += 1;
-        }
+    /// The capture `id`, one of [`Self::reserve_id`], succeeded.
+    pub fn answered(&mut self, id: i32) {
+        self.answered = self.answered.max(id);
     }
     pub fn waiting_for_draw(&self) -> bool {
         matches!(self.phase, Phase::WaitingDraw(_))
@@ -264,7 +257,6 @@ impl Readiness {
     pub fn published(&mut self, sequence: u64) -> bool {
         if matches!(self.phase, Phase::Queued(_, queued) if sequence == queued) {
             self.initial = false;
-            self.drawn += 1;
             self.phase = Phase::Ready;
             self.resize_retry = None;
             return true;
@@ -358,26 +350,34 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_is_owed_until_it_is_published_and_a_late_capture_is_an_answer() {
+    fn a_picture_is_owed_until_it_is_published_and_every_capture_is_an_answer() {
         let mut state = loaded();
-        assert_eq!(state.owes(), Some(0));
-        let first = state.request(Duration::ZERO, 0).unwrap();
-        state.captured_too_late(first.id);
-        assert_eq!(state.owes(), Some(0), "it is still waited for");
-        state.resize(2, Duration::ZERO, false);
-        let second = state.request(Duration::ZERO, 0).unwrap();
-        state.captured_too_late(first.id);
-        state.captured_too_late(first.id);
-        assert_eq!(state.owes(), Some(1));
-        state.captured(second.id);
-        assert!(state.draw_queued(second.revision, 1));
-        assert_eq!(state.owes(), Some(1), "queued is not shown");
+        assert!(state.owes());
+        let mut asked = Vec::new();
+        for generation in 2..5 {
+            asked.push(state.request(Duration::ZERO, 0).unwrap());
+            state.resize(generation, Duration::ZERO, false);
+        }
+        let last = state.request(Duration::ZERO, 0).unwrap();
+        assert_eq!(state.answers(), 0);
+        for (before, late) in asked.iter().enumerate() {
+            assert_eq!(state.answers(), before as u64);
+            state.answered(late.id);
+            state.answered(late.id);
+        }
+        assert_eq!(state.answers(), 3);
+        state.answered(last.id);
+        state.answered(asked[0].id);
+        assert_eq!(state.answers(), 4);
+        state.captured(last.id);
+        assert!(state.draw_queued(last.revision, 1));
+        assert!(state.owes(), "queued is not shown");
         assert!(state.published(1));
-        assert_eq!((state.owes(), state.drawn()), (None, 2));
+        assert!(!state.owes());
         state.context_replaced();
-        assert_eq!(state.owes(), Some(2));
+        assert!(state.owes());
         state.fail("load failed");
-        assert_eq!(state.owes(), None);
+        assert!(!state.owes());
     }
 
     #[test]
