@@ -103,6 +103,7 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
                 visual_receipt: None,
                 contexts: Default::default(),
                 deadline: None,
+                activation: None,
                 applied_interval: None,
                 frame_stats: None,
                 doubt: None,

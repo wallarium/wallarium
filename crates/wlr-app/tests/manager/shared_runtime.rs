@@ -197,6 +197,7 @@ impl RuntimeFixture {
                     visual_receipt: None,
                     contexts: std::collections::VecDeque::new(),
                     deadline: None,
+                    activation: None,
                     applied_interval: None,
                     frame_stats: None,
                     doubt: None,
@@ -854,10 +855,32 @@ fn shared_runtime_owned_member_gate_timeout_keeps_root_and_sibling_live() {
     fixture.advance().unwrap();
     let _ = receive(&mut fixture.peer, 4096).unwrap();
     let _ = receive(&mut fixture.peer, 4096).unwrap();
+    let address = fixture.group.as_ref().unwrap().members[0]
+        .expected
+        .address
+        .clone();
+    for step in [PresentStep::Picture, PresentStep::Target] {
+        let event = MemberEvent::Reached(step);
+        let message = Message::Member {
+            address: address.clone(),
+            event,
+        };
+        let group = fixture.group.as_mut().unwrap();
+        fixture
+            .base
+            .server
+            .group_member_event(group, message)
+            .unwrap();
+    }
     let group = fixture.group.as_mut().unwrap();
     let root = group.worker.ticket;
     group.members[0].deadline = Some(Instant::now() - Duration::from_secs(1));
     fixture.advance().unwrap();
+    let error = format!("{:?}", fixture.base.server.state.outputs["A"].last_failure);
+    assert!(
+        error.contains("surface image after") && error.contains("no drawn frame for"),
+        "{error}"
+    );
     let action = receive(&mut fixture.peer, 4096).unwrap();
     assert_eq!(action["command"], "shared-stop-member");
     assert_eq!(action["output"], "A");
@@ -1709,6 +1732,7 @@ fn shared_history_is_bounded_to_latest_eight_unique_completed_generations() {
             visual_receipt: None,
             contexts: std::collections::VecDeque::new(),
             deadline: None,
+            activation: None,
             applied_interval: None,
             frame_stats: None,
             doubt: None,
@@ -3408,6 +3432,7 @@ fn restarting_group(
                 visual_receipt: None,
                 contexts: std::collections::VecDeque::new(),
                 deadline: None,
+                activation: None,
                 applied_interval: None,
                 frame_stats: None,
                 doubt: None,

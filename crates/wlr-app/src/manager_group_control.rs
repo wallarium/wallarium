@@ -26,6 +26,47 @@ impl GroupGeneration {
     }
 }
 
+/// What an activated member reaches one after another on its way to the confirmed frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PresentStep {
+    /// The source has a picture for this output.
+    Picture,
+    /// The surface gave an image to draw into.
+    Target,
+    /// The picture is imported and drawn into that image.
+    Drawn,
+    Committed,
+    /// The compositor asked for the next frame.
+    Requested,
+}
+impl PresentStep {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Picture,
+        Self::Target,
+        Self::Drawn,
+        Self::Committed,
+        Self::Requested,
+    ];
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Picture => "picture",
+            Self::Target => "target",
+            Self::Drawn => "drawn",
+            Self::Committed => "committed",
+            Self::Requested => "requested",
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Picture => "picture",
+            Self::Target => "surface image",
+            Self::Drawn => "drawn frame",
+            Self::Committed => "commit",
+            Self::Requested => "frame request from the compositor",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemberAddress {
     pub group: GroupGeneration,
@@ -94,6 +135,9 @@ pub(crate) enum MemberEvent {
     /// `protocol/status-frame-stats`): the output's own, not the group's.
     /// Status only; grants nothing.
     FrameStats(wlr_platform::FrameStats),
+    /// The member reached this step after `Activate`. Status only: it names the
+    /// missing step when the presentation gate runs out.
+    Reached(PresentStep),
 }
 
 /// Bounds of a reported presented-frame spacing, as for an independent worker.
@@ -300,6 +344,7 @@ impl<'members> ExpectedGroup<'members> {
             MemberEvent::MemberFailed(_) => Matched::MemberFailed,
             MemberEvent::FrameInterval { .. } => Matched::FrameInterval,
             MemberEvent::FrameStats(_) => Matched::FrameStats,
+            MemberEvent::Reached(_) => Matched::Reached,
         })
     }
 }
@@ -328,6 +373,8 @@ pub(crate) enum Matched {
     FrameInterval,
     /// Status telemetry; no gate depends on it.
     FrameStats,
+    /// Status telemetry; no gate depends on it.
+    Reached,
 }
 
 impl Message {
@@ -449,6 +496,16 @@ impl Message {
                 object(data, &["fps_tenths", "discarded_tenths", "source"])?;
                 MemberEvent::FrameStats(crate::manager::frame_stats_from(data)?)
             }
+            "reached" => {
+                object(data, &["step"])?;
+                let step = data["step"].as_str().context("missing member step")?;
+                MemberEvent::Reached(
+                    PresentStep::ALL
+                        .into_iter()
+                        .find(|known| known.wire() == step)
+                        .context("unknown member step")?,
+                )
+            }
             // The root runs the manager's own executable (`/proc/<pid>/fd`),
             // so a kind unknown here is a defect, never version skew.
             _ => bail!(
@@ -507,6 +564,7 @@ impl Message {
                     MemberEvent::FrameStats(stats) => {
                         ("frame-stats", crate::manager::frame_stats_value(*stats))
                     }
+                    MemberEvent::Reached(step) => ("reached", json!({"step":step.wire()})),
                 };
                 json!({"kind":kind,"member":{"group":address.group.0.get(),"output":address.output,"ticket":ticket_value(address.ticket)},"data":data})
             }

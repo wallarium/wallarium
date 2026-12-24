@@ -177,19 +177,22 @@ impl State {
     }
 
     fn refresh_input_geometry(&mut self) {
-        if !self.configured || self.closed || self.output_removed || self.input_error.is_some() {
+        // A withdrawn visual takes no input and shows nothing: its size concerns nobody.
+        if self.visual.fenced()
+            || !self.configured
+            || self.closed
+            || self.output_removed
+            || self.input_error.is_some()
+        {
             return;
         }
         let geometry = self.surface_size().and_then(|size| {
             self.visual
                 .geometry(size)
                 .map_err(|error| appkit("visual geometry", error))?;
-            if !self.visual.fenced() {
-                self.input
-                    .set_geometry(size)
-                    .map_err(|error| appkit("surface input", error))?;
-            }
-            Ok(())
+            self.input
+                .set_geometry(size)
+                .map_err(|error| appkit("surface input", error))
         });
         if let Err(error) = geometry {
             self.input.withdraw();
@@ -468,6 +471,9 @@ where
             }
             if state.events.take_frame() && state.callback_requested.take().is_some() {
                 schedule.permission = true;
+                if let Some(renderer) = renderer.as_mut() {
+                    renderer.frame_requested();
+                }
             } else if callback_stalled(state.callback_requested, Instant::now())
                 && !state.closed
                 && !state.output_removed

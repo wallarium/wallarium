@@ -9,11 +9,13 @@ use crate::manager::OutputRecoveryRequired;
 use crate::manager::group_control::LaneSample;
 use crate::manager::group_control::{
     ExpectedGroup, ExpectedMember, FrameContext, GroupGeneration, Matched, MemberAddress,
-    MemberEvent, Message, SentFrame,
+    MemberEvent, Message, PresentStep, SentFrame,
 };
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
 
+#[path = "manager_group_activation.rs"]
+mod activation;
 #[path = "manager_group_transitions.rs"]
 pub(crate) mod transitions;
 
@@ -182,6 +184,8 @@ struct ControlledMember {
     cancel_unbound: bool,
     /// Presented-frame spacing last reported to the manager for this surface.
     interval: Option<Duration>,
+    /// The furthest step reported since the last `Activate`.
+    reached: Option<PresentStep>,
 }
 
 impl ControlledMember {
@@ -403,6 +407,7 @@ impl Control {
                     output_stop: wlr_platform::StopToken::default(),
                     cancel_unbound: false,
                     interval: None,
+                    reached: None,
                 })
             })
             .collect();
@@ -664,8 +669,11 @@ impl Control {
             event: event.clone(),
         })?;
         match matched {
-            Matched::Activate | Matched::Confirm => {
+            matched @ (Matched::Activate | Matched::Confirm) => {
                 ensure!(member.prepared, "activation before member prepared");
+                if matched == Matched::Activate {
+                    member.reached = None;
+                }
                 member.set_allowed(true);
             }
             Matched::Detach => {
@@ -861,6 +869,24 @@ impl Control {
             address: member.expected.address.clone(),
             event: MemberEvent::FrameStats(stats),
         })
+    }
+    /// Reports a step of an activated member towards its confirmed frame, each once.
+    pub(crate) fn reached(&self, index: usize, step: PresentStep) -> Result<()> {
+        let mut member = self
+            .members
+            .get(index)
+            .context("unknown group member")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("group member control poisoned"))?;
+        if !member.allowed || member.detached || member.reached.is_some_and(|last| last >= step) {
+            return Ok(());
+        }
+        self.send(Message::Member {
+            address: member.expected.address.clone(),
+            event: MemberEvent::Reached(step),
+        })?;
+        member.reached = Some(step);
+        Ok(())
     }
     pub(crate) fn allowed(&self, index: usize) -> bool {
         self.members[index].lock().is_ok_and(|member| {
@@ -1186,6 +1212,8 @@ const MEMBER_DETACH_TIMEOUT: &str =
 /// How long a member gets to confirm its detach. A root whose members all
 /// stop is stopped itself once they detached or this deadline passed.
 const MEMBER_DETACH_GRACE: Duration = Duration::from_secs(5);
+/// How long an activated member may take to confirm its first frame.
+const ACTIVATION_GRACE: Duration = Duration::from_secs(10);
 struct GroupMember {
     expected: ExpectedMember,
     stage: MemberStage,
@@ -1197,6 +1225,8 @@ struct GroupMember {
     visual_receipt: Option<wlr_platform::VisualWithdrawalReceipt>,
     contexts: std::collections::VecDeque<FrameContext>,
     deadline: Option<Instant>,
+    /// The way to the confirmed frame since the last `Activate`.
+    activation: Option<activation::Activation>,
     /// Presented-frame spacing the root reported last for this member's
     /// output (`frame-interval`); none while its surface is gone.
     applied_interval: Option<Duration>,
@@ -1209,6 +1239,32 @@ struct GroupMember {
     doubt: Option<Doubt>,
 }
 impl GroupMember {
+    /// Opens the presentation gate: the member has `ACTIVATION_GRACE` to confirm a frame.
+    fn activate(&mut self, now: Instant) -> Result<Message> {
+        let current = self
+            .expected
+            .current
+            .context("prepared member without a binding")?;
+        self.stage = MemberStage::Submitted;
+        self.deadline = Some(now + ACTIVATION_GRACE);
+        self.activation = Some(activation::Activation::new(now));
+        Ok(Message::Member {
+            address: self.expected.address.clone(),
+            event: MemberEvent::Activate {
+                sequence: current.sequence,
+                confirmation: current.confirmation,
+            },
+        })
+    }
+
+    /// Why the presentation gate ran out.
+    fn stuck(&self, now: Instant) -> String {
+        self.activation.as_ref().map_or_else(
+            || "not activated".to_owned(),
+            |activation| activation.stuck(now),
+        )
+    }
+
     fn fits_assignment(&self, desired: &Assignment) -> bool {
         let launched = &self.expected.assignment;
         transitions::fit(launched, launched, desired) != transitions::Fit::Relaunch
@@ -1965,8 +2021,9 @@ impl Server {
                 activated().find(|member| member.deadline.is_some_and(|deadline| now >= deadline))
             {
                 bail!(
-                    "candidate member {} presentation gate timed out",
-                    member.expected.address.output
+                    "candidate member {} presentation gate timed out: {}",
+                    member.expected.address.output,
+                    member.stuck(now)
                 );
             }
             // Every activated member presented and confirmed its first
@@ -2614,19 +2671,7 @@ fn activate_prepared_members(candidate: &mut GroupWorker, now: Instant) -> Resul
         if member.stage != MemberStage::Prepared || member.stop_requested {
             continue;
         }
-        let current = member
-            .expected
-            .current
-            .context("prepared candidate member without a binding")?;
-        member.stage = MemberStage::Submitted;
-        member.deadline = Some(now + Duration::from_secs(10));
-        messages.push(Message::Member {
-            address: member.expected.address.clone(),
-            event: MemberEvent::Activate {
-                sequence: current.sequence,
-                confirmation: current.confirmation,
-            },
-        });
+        messages.push(member.activate(now)?);
     }
     if !messages.is_empty() {
         candidate.dirty = true;
@@ -3664,6 +3709,7 @@ impl Server {
                 visual_receipt: None,
                 contexts: std::collections::VecDeque::new(),
                 deadline: None,
+                activation: None,
                 applied_interval: None,
                 frame_stats: None,
                 doubt: None,
@@ -4850,7 +4896,9 @@ impl Server {
             if !matches!(
                 &message,
                 Message::Member {
-                    event: MemberEvent::FrameInterval { .. } | MemberEvent::FrameStats(_),
+                    event: MemberEvent::FrameInterval { .. }
+                        | MemberEvent::FrameStats(_)
+                        | MemberEvent::Reached(_),
                     ..
                 }
             ) {
@@ -5069,19 +5117,8 @@ impl Server {
                 .members
                 .iter_mut()
                 .filter(|member| member.stage == MemberStage::Prepared && !member.stop_requested)
-                .map(|member| {
-                    let current = member.expected.current.expect("prepared member binding");
-                    member.stage = MemberStage::Submitted;
-                    member.deadline = Some(Instant::now() + Duration::from_secs(10));
-                    Message::Member {
-                        address: member.expected.address.clone(),
-                        event: MemberEvent::Activate {
-                            sequence: current.sequence,
-                            confirmation: current.confirmation,
-                        },
-                    }
-                })
-                .collect::<Vec<_>>();
+                .map(|member| member.activate(Instant::now()))
+                .collect::<Result<Vec<_>>>()?;
             for message in messages {
                 group.send(message)?;
             }
@@ -5268,7 +5305,10 @@ impl Server {
                 self.state.failed(
                     &name,
                     wlr_control::protocol::ProblemCode::ActivationTimeout,
-                    "member presentation gate timed out; retiring only this member",
+                    &format!(
+                        "member presentation gate timed out, retiring only this member: {}",
+                        member.stuck(Instant::now())
+                    ),
                 )?;
                 let nonce = self
                     .revision
@@ -5578,6 +5618,11 @@ impl Server {
                 // Status only, as `frame-interval`: a retired member keeps none.
                 if member.stage != MemberStage::Failed && !member.detach_overdue() {
                     member.frame_stats = Some(*stats);
+                }
+            }
+            MemberEvent::Reached(step) => {
+                if let Some(activation) = &mut member.activation {
+                    activation.reached(*step, Instant::now());
                 }
             }
             _ => bail!("worker sent a manager command as an event"),

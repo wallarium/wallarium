@@ -21,7 +21,7 @@ use super::{
 };
 use crate::manager::{
     CommitPolicy, CommitPolicyState,
-    group_control::{FrameContext, LaneSample},
+    group_control::{FrameContext, LaneSample, PresentStep},
 };
 use crate::manager_runtime::group_runtime::PresentConfirmation;
 use crate::output_sink::{Acquisition, SurfaceState};
@@ -305,6 +305,17 @@ impl Member {
         {
             // Status only: presentation does not depend on the report.
             eprintln!("member measured frame rate not reported: {error:#}");
+        }
+    }
+
+    /// Passes a step towards the first confirmed frame to the manager, which names
+    /// the missing one when it gives up.
+    pub(super) fn reached(&self, step: PresentStep) {
+        if let Some(control) = &self.control
+            && let Err(error) = control.reached(step)
+        {
+            // Status only: presentation does not depend on the report.
+            eprintln!("member step not reported: {error:#}");
         }
     }
 
@@ -1099,6 +1110,9 @@ impl Presenter for SharedOutputPresenter {
     fn frame_interval_changed(&mut self, interval: Duration) {
         frame_interval_changed(&self.source, &self.member, interval);
     }
+    fn frame_requested(&mut self) {
+        self.member.reached(PresentStep::Requested);
+    }
     fn frame_stats_changed(&mut self, stats: wlr_platform::FrameStats) {
         self.member.frame_stats_changed(stats);
     }
@@ -1173,6 +1187,9 @@ impl Presenter for SharedOutputPresenter {
         }
         self.member
             .prepare([self.config.width, self.config.height])?;
+        if self.member.active() {
+            self.member.reached(PresentStep::Picture);
+        }
         self.member.confirm()?;
         Ok(())
     }
@@ -1237,6 +1254,7 @@ impl Presenter for SharedOutputPresenter {
                 )));
             }
         };
+        self.member.reached(PresentStep::Target);
         let identity = self.member.identity();
         let composed = {
             let mut core = self.source.lock();
@@ -1305,6 +1323,7 @@ impl Presenter for SharedOutputPresenter {
             // The acquired image is released unpresented on drop.
             return self.skip(PresentOutcome::Skipped);
         };
+        self.member.reached(PresentStep::Drawn);
         self.member.count(|counts| &mut counts.queue_submissions);
         self.member.count(|counts| &mut counts.compositions);
         let receipt = Receipt {
@@ -1350,6 +1369,7 @@ impl Presenter for SharedOutputPresenter {
             return self.skip_commit();
         }
         let completed = Instant::now();
+        self.member.reached(PresentStep::Committed);
         #[cfg(all(test, feature = "bench"))]
         if let Some(after_present) = self.after_sink_present {
             after_present(&self.gpu);
