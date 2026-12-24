@@ -760,11 +760,21 @@ fn refraction_normal(
     Ok(crate::ParticleNormalMap { texture, encoding })
 }
 
-/// Audio response of an emitter or operator (decision `particles/sound-emitter-pulse-law`). Mode 0 (the combo default) leaves the
-/// other fields inert. Absent fields take the defaults the engine documents for an
-/// emitter (bands 0..1, bounds 0.8..1); the exponent is 1.
+/// What listens to the sound (decision `particles/sound-emitter-loudest-band`).
+#[derive(Clone, Copy)]
+enum Listener {
+    /// Measured on Wallpaper Engine.
+    Emitter,
+    /// `vortex` and `turbulence`: the law of `effects/pulse`, not measured.
+    Operator,
+}
+
+/// Audio response of a listener. Mode 0 (the combo default) leaves the other
+/// fields inert. Absent bands and bounds take the defaults the engine documents
+/// for an emitter (0..1 and 0.8..1).
 fn audio_response(
     component: &Value,
+    listener: Listener,
     props: &Value,
     asset: &str,
 ) -> Result<Option<crate::ParticleAudioResponse>, ContentError> {
@@ -783,19 +793,29 @@ fn audio_response(
         }
         Ok(value as u32)
     };
+    let (level, exponent) = match listener {
+        Listener::Emitter => (crate::ParticleAudioLevel::Loudest, 2.),
+        Listener::Operator => (crate::ParticleAudioLevel::Mean, 1.),
+    };
     let audio = crate::ParticleAudioResponse {
         channels,
         bands: [
             band("audioprocessingfrequencystart", 0.)?,
             band("audioprocessingfrequencyend", 1.)?,
         ],
+        level,
         bounds: vector::<2>(
             component.get("audioprocessingbounds"),
             [0.8, 1.],
             props,
             asset,
         )?,
-        exponent: number(component.get("audioprocessingexponent"), 1., props, asset)?,
+        exponent: number(
+            component.get("audioprocessingexponent"),
+            exponent,
+            props,
+            asset,
+        )?,
     };
     if !audio.is_valid() {
         return Err(invalid(
@@ -885,7 +905,7 @@ fn vortex(
             number(op.get("speedinner"), 2500., props, asset)?,
             number(op.get("speedouter"), 0., props, asset)?,
         ],
-        audio: audio_response(op, props, asset)?,
+        audio: audio_response(op, Listener::Operator, props, asset)?,
     };
     if !vortex.is_valid() {
         return Err(invalid(asset, "particle vortex outside bounded profile"));
@@ -1946,7 +1966,7 @@ fn parse_node(
         },
         playback_rate: modifiers.rate,
         emission_burst,
-        audio_emission: match audio_response(emitter, props, name)? {
+        audio_emission: match audio_response(emitter, Listener::Emitter, props, name)? {
             Some(_) if event.is_some() => {
                 return Err(unsupported(name, "audio-driven emitter in an event child"));
             }
@@ -2394,7 +2414,7 @@ fn parse_node(
                     scale: number(op.get("scale"), 0.005, props, name)?,
                     time_scale: number(op.get("timescale"), 0.01, props, name)?,
                     mask: vector(op.get("mask"), [1., 1., 0.], props, name)?,
-                    audio: audio_response(op, props, name)?,
+                    audio: audio_response(op, Listener::Operator, props, name)?,
                 };
                 if !field.is_valid() || system.linear_drag < 0. {
                     return Err(invalid(

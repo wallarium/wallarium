@@ -160,6 +160,7 @@ fn the_pulse_response_is_a_smoothstep_of_the_band_mean() {
     let audio = wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Stereo,
         bands: [0, 15],
+        level: wlr_content::ParticleAudioLevel::Mean,
         bounds: [0., 1.],
         exponent: 1.,
     };
@@ -169,6 +170,7 @@ fn the_pulse_response_is_a_smoothstep_of_the_band_mean() {
     let left = wlr_content::ParticleAudioResponse {
         channels: wlr_content::ParticleAudioChannels::Left,
         bands: [2, 3],
+        level: wlr_content::ParticleAudioLevel::Mean,
         bounds: [0.5, 1.],
         exponent: 2.,
     };
@@ -176,4 +178,23 @@ fn the_pulse_response_is_a_smoothstep_of_the_band_mean() {
     spectrum[0][2] = 0.5;
     spectrum[0][3] = 1.;
     assert_eq!(left.response(&spectrum), 0.25);
+}
+
+#[test]
+fn an_emitter_hears_the_loudest_band_and_the_mean_of_the_channels() {
+    let audio = wlr_content::ParticleAudioResponse {
+        channels: wlr_content::ParticleAudioChannels::Stereo,
+        bands: [2, 5],
+        level: wlr_content::ParticleAudioLevel::Loudest,
+        bounds: [0., 1.],
+        exponent: 1.,
+    };
+    let mut spectrum = [[0.; 16]; 2];
+    // Louder, but outside of the range.
+    spectrum[0][6] = 9.;
+    // The last band of the range counts, whatever is quiet beside it.
+    spectrum[0][5] = 1.;
+    assert_eq!(audio.response(&spectrum), 0.5);
+    spectrum[1][2] = 1.;
+    assert_eq!(audio.response(&spectrum), 1.);
 }

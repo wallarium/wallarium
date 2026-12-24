@@ -1,6 +1,6 @@
 use super::*;
 use crate::particles::{SEED, tests::system};
-use wlr_content::{ParticleAudioChannels, ParticleTrail, ParticleVortex};
+use wlr_content::{ParticleAudioChannels, ParticleAudioLevel, ParticleTrail, ParticleVortex};
 
 const fn millis(millis: u64) -> Duration {
     Duration::from_millis(millis)
@@ -54,6 +54,7 @@ fn silence_leaves_the_velocity_alone() {
         audio: Some(ParticleAudioResponse {
             channels: ParticleAudioChannels::Left,
             bands: [0, 15],
+            level: ParticleAudioLevel::Mean,
             bounds: [0., 1.],
             exponent: 1.,
         }),

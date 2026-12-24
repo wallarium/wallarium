@@ -290,6 +290,7 @@ fn a_follower_goes_with_the_drawn_parent_and_stays_where_it_died() {
             audio: Some(wlr_content::ParticleAudioResponse {
                 channels: wlr_content::ParticleAudioChannels::Left,
                 bands: [0, 15],
+                level: wlr_content::ParticleAudioLevel::Mean,
                 bounds: [0., 1.],
                 exponent: 1.,
             }),
