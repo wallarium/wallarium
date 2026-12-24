@@ -109,6 +109,11 @@ wallarium manager set-settings --config settings.json
 After a change on a monitor the previous wallpaper stays loaded for a while without being shown, so
 switching back to it is almost instant. This helps most with a wallpaper per workspace.
 
+If a script changes the wallpaper on every workspace switch, each change is written to your settings
+file, `config.toml`: after a reboot you get the wallpaper of the last workspace, a file kept in git
+shows a change almost all the time, and a read-only file refuses the change. Only the `wallpaper`
+line changes; your comments and other settings stay.
+
 Wallarium keeps the 8 most recent wallpapers, on all monitors together, for 10 minutes after the
 last change. Change the number in Settings, Performance, **Recent wallpapers kept ready**, or from
 the command line, where you can also change the time:
@@ -143,9 +148,12 @@ switch the setting off: each monitor then runs its own browser.
 
 Scenes with parallax or cursor effects and interactive web wallpapers react to the mouse while the
 pointer is over the visible part of the wallpaper. Windows always stay on top and get their clicks
-as usual; wallpapers never get keyboard focus or global input. Turn it off per monitor on the Monitors
-page, or for the whole machine in Settings (**Wallpapers react to the mouse**). Turning it off can
+as usual; wallpapers never get keyboard focus or global input. Turn it off for one wallpaper, or for the whole machine in Settings (**Wallpapers react to the mouse**). Turning it off can
 save resources: identical scenes can then share one process.
+
+**Mouse input and playback speed belong to the wallpaper,** like its sound: a wallpaper shown on two
+monitors has the same ones on both. In 0.1.0 they could differ between monitors; now they cannot.
+Properties of a wallpaper, such as its colour, can still differ.
 
 On KDE Plasma with the wallpaper type **Wallarium** the mouse belongs to Plasma's desktop, and
 wallpapers do not react to it.
