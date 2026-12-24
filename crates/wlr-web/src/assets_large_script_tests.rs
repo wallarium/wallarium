@@ -34,13 +34,6 @@ impl Drop for Fixture {
 }
 const MIB: u64 = 1024 * 1024;
 
-fn stream(assets: &mut WebAssets, name: &str, now: Instant) -> Result<AssetBody, WebError> {
-    Ok(assets
-        .request_http(&format!("{ORIGIN}{name}"), "GET", true, false, now)?
-        .unwrap()
-        .0)
-}
-
 #[test]
 fn unity_representations_have_inner_mime_and_declared_encoding() {
     let fixture = Fixture::new();
@@ -72,36 +65,33 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
     for (name, _, _) in cases {
         fixture.sparse(name, 11);
     }
-    fixture.sparse("x.exe.br", 11);
-    let mut assets = fixture.assets();
-    let now = Instant::now();
+    let assets = fixture.assets();
     for (name, mime, encoding) in cases {
         let url = format!("{ORIGIN}{name}");
         assert!(
             matches!(
-                assets.request_http(&url, "HEAD", false, false, now).unwrap(),
-                Some((AssetBody::Metadata(11), actual_mime, actual_encoding))
+                assets.request_http(&url, "HEAD", ByteRange::Absent).unwrap(),
+                Ok((AssetBody::Metadata(11), actual_mime, actual_encoding))
                     if actual_mime == mime && actual_encoding == encoding
             ),
             "wrong representation metadata for {name}"
         );
     }
-    assert!(
-        assets
-            .request_http(&format!("{ORIGIN}x.exe.br"), "GET", true, false, now)
-            .unwrap()
-            .is_none()
-    );
+    for name in ["x.exe.br", "x.exe"] {
+        fixture.sparse(name, 11);
+        let answer = assets.request_http(&format!("{ORIGIN}{name}"), "GET", ByteRange::Absent);
+        assert_eq!(answer.unwrap().err(), Some(NoFile::UnknownType), "{name}");
+    }
     for (name, mime, encoding) in cases {
         assert!(
             matches!(
                 assets
-                    .request_http(&format!("{ORIGIN}{name}"), "GET", true, false, now)
+                    .request_http(&format!("{ORIGIN}{name}"), "GET", ByteRange::Absent)
                     .unwrap(),
-                Some((AssetBody::Buffered(bytes), actual_mime, actual_encoding))
-                    if bytes.len() == 11 && actual_mime == mime && actual_encoding == encoding
+                Ok((AssetBody::Stream { body, .. }, actual_mime, actual_encoding))
+                    if body.length() == 11 && actual_mime == mime && actual_encoding == encoding
             ),
-            "small {name} is served buffered with its declared encoding"
+            "{name} is served with its declared encoding"
         );
     }
 }
@@ -117,23 +107,22 @@ fn compressed_unityweb_assets_have_metadata_and_stream_body() {
     for (name, _) in cases {
         fixture.sparse(name, LENGTH);
     }
-    let mut assets = fixture.assets();
-    let now = Instant::now();
+    let assets = fixture.assets();
 
     for (name, encoding) in cases {
         let url = format!("{ORIGIN}{name}");
         assert!(
             matches!(
-                assets.request_http(&url, "HEAD", false, false, now).unwrap(),
-                Some((AssetBody::Metadata(LENGTH), "application/octet-stream", Some(actual_encoding)))
+                assets.request_http(&url, "HEAD", ByteRange::Absent).unwrap(),
+                Ok((AssetBody::Metadata(LENGTH), "application/octet-stream", Some(actual_encoding)))
                     if actual_encoding == encoding
             ),
             "wrong HEAD metadata for {name}"
         );
         assert!(
             matches!(
-                assets.request_http(&url, "GET", true, false, now).unwrap(),
-                Some((AssetBody::Stream(body), "application/octet-stream", Some(actual_encoding)))
+                assets.request_http(&url, "GET", ByteRange::Absent).unwrap(),
+                Ok((AssetBody::Stream { body, .. }, "application/octet-stream", Some(actual_encoding)))
                     if body.length() == LENGTH && actual_encoding == encoding
             ),
             "wrong GET stream for {name}"
@@ -142,144 +131,35 @@ fn compressed_unityweb_assets_have_metadata_and_stream_body() {
 }
 
 #[test]
-fn unity_loader_and_binary_limits_apply_to_on_disk_length() {
-    const UNITY_LOADER_LENGTH: u64 = 51_095_148;
+fn a_file_of_any_length_is_a_stream_and_asking_again_costs_nothing() {
     let fixture = Fixture::new();
-    fixture.sparse("Release/UnityLoader.js", UNITY_LOADER_LENGTH);
-    fixture.sparse("max.js", 64 * MIB);
-    fixture.sparse("over.js", 64 * MIB + 1);
-    fixture.sparse("max.data", 256 * MIB);
-    fixture.sparse("over.data", 256 * MIB + 1);
-    fixture.sparse("over.wasm.br", 256 * MIB + 1);
-    fixture.sparse("over.unityweb.br", 256 * MIB + 1);
-    fixture.sparse("over.unityweb.gz", 256 * MIB + 1);
-    fixture.sparse("Build/game.wasm.br", 5 * MIB);
-    fixture.sparse("ordinary.css", MAX_ASSET_BYTES + 1);
-    let mut assets = fixture.assets();
-    let start = Instant::now();
-
-    for name in ["max.js", "max.data"] {
-        assert!(
-            matches!(
-                assets.request_http(&format!("{ORIGIN}{name}"), "GET", false, false, start),
-                Ok(Some((AssetBody::Busy, "text/plain", None)))
-            ),
-            "large {name} is never buffered"
-        );
-    }
+    let assets = fixture.assets();
     for (name, length) in [
-        ("Release/UnityLoader.js", UNITY_LOADER_LENGTH),
-        ("max.js", 64 * MIB),
-        ("max.data", 256 * MIB),
+        ("Release/UnityLoader.js", 51_095_148),
+        ("over.js", 64 * MIB + 1),
+        ("over.data", 5 << 30),
+        ("picture.png", 12 * MIB),
     ] {
-        assert!(
-            matches!(stream(&mut assets, name, start), Ok(AssetBody::Stream(body)) if body.length() == length),
-            "stream admission failed for {name}"
-        );
+        fixture.sparse(name, length);
+        for _ in 0..1000 {
+            let answer = assets
+                .request_http(&format!("{ORIGIN}{name}"), "GET", ByteRange::Ignored)
+                .unwrap();
+            assert!(
+                matches!(&answer, Ok((AssetBody::Stream { body, range: None }, _, None)) if body.length() == length),
+                "{name}: {answer:?}"
+            );
+        }
     }
-    for name in [
-        "over.js",
-        "over.data",
-        "over.wasm.br",
-        "over.unityweb.br",
-        "over.unityweb.gz",
-    ] {
-        assert!(
-            matches!(stream(&mut assets, name, start), Err(WebError::Limit(_))),
-            "over-limit {name} should be rejected"
-        );
-    }
-    assert!(matches!(
-        stream(&mut assets, "ordinary.css", start),
-        Err(WebError::Asset(_))
-    ));
-    assert!(matches!(
-        assets
-            .request_http(
-                &format!("{ORIGIN}Build/game.wasm.br"),
-                "GET",
-                true,
-                true,
-                start,
-            )
-            .unwrap(),
-        Some((AssetBody::Stream(body), "application/wasm", Some(ContentEncoding::Brotli)))
-            if body.length() == 5 * MIB
-    ));
 }
 
 #[test]
-fn cancelled_streams_keep_their_full_session_reservations() {
+fn only_rooted_once_decoded_paths_are_served() {
     let fixture = Fixture::new();
-    fixture.sparse("first.data", 256 * MIB);
-    fixture.sparse("second.data.gz", 256 * MIB);
-    let mut assets = fixture.assets();
-    let start = Instant::now();
-    for (name, expected) in [("first.data", 256 * MIB), ("second.data.gz", 512 * MIB)] {
-        let body = stream(&mut assets, name, start).unwrap();
-        assert!(matches!(&body, AssetBody::Stream(body) if body.length() == 256 * MIB));
-        drop(body);
-        assert_eq!(assets.stream_reserved, expected);
-    }
-    assert!(matches!(
-        stream(&mut assets, "first.data", start),
-        Err(WebError::Limit(_))
-    ));
-    assert_eq!(assets.stream_reserved, 512 * MIB);
-    assert!(
-        tests::buffered_get(&mut assets, &format!("{ORIGIN}small.css"))
-            .unwrap()
-            .is_some()
-    );
-}
-
-#[test]
-fn continuous_stream_reservation_renews_at_sixty_seconds() {
-    let fixture = Fixture::new();
-    fixture.sparse("max.data", 256 * MIB);
-    fixture.sparse("small.js", MAX_ASSET_BYTES);
-    let mut assets = fixture.assets();
-    assets.continuous();
-    let start = Instant::now();
-    for _ in 0..2 {
-        drop(stream(&mut assets, "max.data", start).unwrap());
-    }
-    assert!(matches!(
-        stream(&mut assets, "max.data", start + Duration::from_secs(59)),
-        Err(WebError::Limit(_))
-    ));
-    assert!(matches!(
-        stream(&mut assets, "max.data", start + Duration::from_secs(60)),
-        Ok(AssetBody::Stream(_))
-    ));
-    assert_eq!(
-        assets.stream_reserved, 0,
-        "continuous charges use their own fixed window"
-    );
-    let mut ordinary = fixture.assets();
-    for _ in 0..7 {
-        assert_eq!(
-            tests::buffered_get(&mut ordinary, &format!("{ORIGIN}small.js"))
-                .unwrap()
-                .unwrap()
-                .0
-                .len() as u64,
-            MAX_ASSET_BYTES
-        );
-    }
-    assert!(
-        tests::buffered_get(&mut ordinary, &format!("{ORIGIN}small.js")).is_err(),
-        "entry plus eight 4 MiB reads exceeds the ordinary session budget"
-    );
-}
-#[test]
-fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() {
-    let fixture = Fixture::new();
-    fixture.sparse("big.js", MAX_ASSET_BYTES + 1);
+    fixture.sparse("big.js", 4 * MIB + 1);
     symlink("big.js", fixture.0.join("linked.js")).unwrap();
     std::fs::create_dir(fixture.0.join("directory.js")).unwrap();
-    let mut assets = fixture.assets();
-    let now = Instant::now();
+    let assets = fixture.assets();
     for path in [
         "../big.js",
         "%2e%2e/big.js",
@@ -290,46 +170,31 @@ fn admission_keeps_rooted_once_decoded_paths_and_explicit_busy_range_refusals() 
     ] {
         assert!(
             assets
-                .request_http(&format!("{ORIGIN}{path}"), "GET", true, false, now)
+                .request_http(&format!("{ORIGIN}{path}"), "GET", ByteRange::Absent)
                 .unwrap()
-                .is_none(),
+                .is_err(),
             "{path}"
         );
     }
     for path in ["linked.js", "directory.js"] {
         assert!(
             assets
-                .request_http(&format!("{ORIGIN}{path}"), "GET", true, false, now)
-                .is_err()
+                .request_http(&format!("{ORIGIN}{path}"), "GET", ByteRange::Absent)
+                .unwrap()
+                .is_err(),
+            "{path} is not served and ends nothing"
         );
     }
     assert!(
         assets
-            .request_http("file:///big.js", "GET", true, false, now)
+            .request_http("file:///big.js", "GET", ByteRange::Absent)
             .unwrap()
-            .is_none()
+            .is_err()
     );
     assert!(
         assets
-            .request_http(&format!("{ORIGIN}big.js"), "POST", true, false, now)
+            .request_http(&format!("{ORIGIN}big.js"), "POST", ByteRange::Absent)
             .unwrap()
-            .is_none()
+            .is_err()
     );
-    assert!(matches!(
-        assets
-            .request_http(&format!("{ORIGIN}big.js"), "GET", false, false, now)
-            .unwrap()
-            .unwrap()
-            .0,
-        AssetBody::Busy
-    ));
-    assert!(matches!(
-        assets
-            .request_http(&format!("{ORIGIN}big.js"), "GET", true, true, now)
-            .unwrap()
-            .unwrap()
-            .0,
-        AssetBody::RangeUnsupported
-    ));
-    assert_eq!(assets.stream_reserved, 0, "refusals were not admissions");
 }

@@ -28,13 +28,13 @@ fn one_decode_preserves_spaces_unicode_percent_and_encoded_looking_names() {
         assert_eq!(decoded(encoded).as_deref(), Some(expected), "{encoded}");
         validate_name(expected).expect("filesystem validation never URL-decodes");
     }
-    let mut assets = WebAssets::open(&fixture(), "入口 % start.html").unwrap();
+    let assets = WebAssets::open(&fixture(), "入口 % start.html").unwrap();
     let url = format!("{ORIGIN}{}", encode_path("入口 % start.html"));
     assert_eq!(
         url,
         "https://wallpaper.invalid/%E5%85%A5%E5%8F%A3%20%25%20start.html"
     );
-    let (bytes, mime) = tests::buffered_get(&mut assets, &url).unwrap().unwrap();
+    let (bytes, mime) = tests::whole_get(&assets, &url).unwrap().unwrap();
     assert_eq!(
         bytes,
         std::fs::read(fixture().join("入口 % start.html")).unwrap()
@@ -127,12 +127,12 @@ fn rooted_reads_distinguish_literal_percent_namespace_and_refuse_symlink_escape(
     std::fs::write(scratch.0.join("secret.js"), b"OUTSIDE_ROOT_CANARY").unwrap();
     symlink(scratch.0.join("secret.js"), root.join("linked.js")).unwrap();
     symlink(&root, scratch.0.join("root-link")).unwrap();
-    let mut assets = WebAssets::open(&root, "index.html").unwrap();
+    let assets = WebAssets::open(&root, "index.html").unwrap();
     for (path, expected) in [
         ("a%252eb.js", b"LITERAL_PERCENT".as_slice()),
         ("%252e%252e/secret.js", b"LITERAL_DIRECTORY".as_slice()),
     ] {
-        let response = tests::buffered_get(&mut assets, &format!("{ORIGIN}{path}"))
+        let response = tests::whole_get(&assets, &format!("{ORIGIN}{path}"))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -141,17 +141,21 @@ fn rooted_reads_distinguish_literal_percent_namespace_and_refuse_symlink_escape(
         );
     }
     assert!(
-        tests::buffered_get(&mut assets, &format!("{ORIGIN}%2e%2e/secret.js"))
+        tests::whole_get(&assets, &format!("{ORIGIN}%2e%2e/secret.js"))
             .unwrap()
             .is_none()
     );
-    assert!(tests::buffered_get(&mut assets, &format!("{ORIGIN}linked.js")).is_err());
+    assert!(
+        tests::whole_get(&assets, &format!("{ORIGIN}linked.js"))
+            .unwrap()
+            .is_none()
+    );
     assert!(WebAssets::open(&scratch.0.join("root-link"), "index.html").is_err());
 }
 
 #[test]
 fn every_encoded_first_party_script_reads_the_exact_file_with_existing_mime() {
-    let mut assets = WebAssets::open(&fixture(), "index.html").unwrap();
+    let assets = WebAssets::open(&fixture(), "index.html").unwrap();
     for (encoded, file) in [
         (
             "Library%20With%20Spaces/Audio/script%2001.js",
@@ -187,7 +191,7 @@ fn every_encoded_first_party_script_reads_the_exact_file_with_existing_mime() {
         ("nested/script%2014.js", "nested/script 14.js"),
         ("finish.js", "finish.js"),
     ] {
-        let (bytes, mime) = tests::buffered_get(&mut assets, &format!("{ORIGIN}{encoded}"))
+        let (bytes, mime) = tests::whole_get(&assets, &format!("{ORIGIN}{encoded}"))
             .unwrap()
             .unwrap();
         assert_eq!(

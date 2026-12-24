@@ -79,7 +79,8 @@ pub(super) unsafe fn decode(
             0 => None,
             1 => Some(Outcome::Applied),
             2 => Some(Outcome::NoListener),
-            3 => Some(Outcome::Exception),
+            3 => Some(Outcome::Threw),
+            4 => Some(Outcome::Failed),
             _ => return Err(WebError::Limit("invalid property message outcome")),
         };
         let string =
@@ -160,7 +161,8 @@ pub(super) unsafe fn send(
             None => 0,
             Some(Outcome::Applied) => 1,
             Some(Outcome::NoListener) => 2,
-            Some(Outcome::Exception) => 3,
+            Some(Outcome::Threw) => 3,
+            Some(Outcome::Failed) => 4,
         };
         let set = list
             .set_int
@@ -346,7 +348,8 @@ mod tests {
         for (kind, outcome) in [
             (1, Outcome::Applied),
             (2, Outcome::NoListener),
-            (3, Outcome::Exception),
+            (3, Outcome::Threw),
+            (4, Outcome::Failed),
         ] {
             list.values[0] = kind;
             let ack = decode_native().unwrap().unwrap();
@@ -379,7 +382,7 @@ mod tests {
             "missing field cannot impersonate typed empty ACK"
         );
         list.size = 8;
-        list.values[0] = 4;
+        list.values[0] = 5;
         assert!(
             decode_native().is_err(),
             "unknown outcome cannot authorize empty ACK"

@@ -1,6 +1,11 @@
 //! Renderer-only literal data construction. No JavaScript source interpolation.
-use super::{generated::*, helper::text, refs::Ref};
-use crate::{WebError, cef_property_state::Outcome};
+use super::{
+    generated::*,
+    helper::text,
+    page_call::{self, CallError},
+    refs::Ref,
+};
+use crate::{WebError, cef_general::Outcome};
 use serde_json::Value;
 
 /// # Safety
@@ -8,7 +13,7 @@ use serde_json::Value;
 pub(super) unsafe fn apply(api: &CefApi, context: &Ref<cef_v8_context_t>, bytes: &[u8]) -> Outcome {
     let event = match crate::cef_properties::decode_event(bytes) {
         Ok(event) => event,
-        Err(_) => return Outcome::Exception,
+        Err(_) => return Outcome::Failed,
     };
     // SAFETY: the caller retains this renderer-thread context; event is bounded.
     unsafe { invoke(api, context, "applyUserProperties", &event) }
@@ -19,16 +24,12 @@ pub(super) unsafe fn apply_general(
     api: &CefApi,
     context: &Ref<cef_v8_context_t>,
     fps: u32,
-) -> crate::cef_general::Outcome {
+) -> Outcome {
     let Ok(event) = general_event(fps) else {
-        return crate::cef_general::Outcome::Exception;
+        return Outcome::Failed;
     };
     // SAFETY: one fixed bounded literal field, no source evaluation or user schema.
-    match unsafe { invoke(api, context, "applyGeneralProperties", &event) } {
-        Outcome::Applied => crate::cef_general::Outcome::Applied,
-        Outcome::NoListener => crate::cef_general::Outcome::NoListener,
-        Outcome::Exception => crate::cef_general::Outcome::Exception,
-    }
+    unsafe { invoke(api, context, "applyGeneralProperties", &event) }
 }
 // This same bounded fixed payload is passed to typed V8 construction below.
 // It never goes through the user-property schema/envelope decoder.
@@ -55,7 +56,7 @@ unsafe fn invoke(
             .is_some_and(|call| call(context.ptr()) != 0)
             || !context.enter.is_some_and(|call| call(context.ptr()) != 0)
         {
-            return Outcome::Exception;
+            return Outcome::Failed;
         }
         struct Entered<'a>(&'a Ref<cef_v8_context_t>);
         impl Drop for Entered<'_> {
@@ -70,13 +71,10 @@ unsafe fn invoke(
             }
         }
         let _entered = Entered(context);
-        let call = || -> Result<Outcome, WebError> {
-            let global = Ref::owned(context
-                .get_global
-                .ok_or(WebError::Limit("property context global API"))?(
-                context.ptr()
-            ))
-            .ok_or(WebError::Limit("property context global missing"))?;
+        let failed = |_: WebError| CallError::Failed;
+        let call = || -> Result<Outcome, CallError> {
+            let global = Ref::owned(context.get_global.ok_or(CallError::Failed)?(context.ptr()))
+                .ok_or(CallError::Failed)?;
             let Some(listener) = lookup(&global, "wallpaperPropertyListener")? else {
                 return Ok(Outcome::NoListener);
             };
@@ -95,28 +93,18 @@ unsafe fn invoke(
             {
                 return Ok(Outcome::NoListener);
             }
-            let argument = object(api)?;
+            let argument = object(api).map_err(failed)?;
             for (key, value) in event {
-                let value = value_to_v8(api, value)?;
-                define(&argument, key, value)?;
+                let value = value_to_v8(api, value).map_err(failed)?;
+                define(&argument, key, value).map_err(failed)?;
             }
-            let execute = function
-                .execute_function_with_context
-                .ok_or(WebError::Limit("property invocation API"))?;
-            let arg = argument.transfer();
-            let returned = Ref::owned(execute(
-                function.ptr(),
-                context.retained().transfer(),
-                listener.retained().transfer(),
-                1,
-                &arg,
-            ));
-            if returned.is_none() || exception(&function) {
-                return Err(WebError::Browser("property callback exception".into()));
-            }
+            page_call::call(context, &function, Some(&listener), argument)?;
             Ok(Outcome::Applied)
         };
-        call().unwrap_or(Outcome::Exception)
+        call().unwrap_or_else(|error| match error {
+            CallError::Threw => Outcome::Threw,
+            CallError::Failed => Outcome::Failed,
+        })
     }
 }
 /// # Safety
@@ -129,22 +117,21 @@ unsafe fn exception(value: &Ref<cef_v8_value_t>) -> bool {
             .is_none_or(|call| call(value.ptr()) != 0)
     }
 }
+/// A getter of the page may run here, and throw.
+///
+/// # Safety
+/// As for [`page_call::call`].
 unsafe fn lookup(
     value: &Ref<cef_v8_value_t>,
     key: &str,
-) -> Result<Option<Ref<cef_v8_value_t>>, WebError> {
+) -> Result<Option<Ref<cef_v8_value_t>>, CallError> {
     // SAFETY: caller's entered renderer context retains value; returned refs own+1.
     unsafe {
         let (_buf, key) = text(key);
-        let found = Ref::owned(value
-            .get_value_bykey
-            .ok_or(WebError::Limit("property getter API"))?(
-            value.ptr(), &key
-        ));
-        if exception(value) {
-            return Err(WebError::Browser(
-                "property listener getter exception".into(),
-            ));
+        let get = value.get_value_bykey.ok_or(CallError::Failed)?;
+        let found = Ref::owned(get(value.ptr(), &key));
+        if page_call::threw(value) {
+            return Err(CallError::Threw);
         }
         Ok(found)
     }

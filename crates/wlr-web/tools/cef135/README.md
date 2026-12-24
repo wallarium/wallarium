@@ -83,7 +83,7 @@ classes use generated opaque representations. The full renderer/V8/audio/message
 The reference output SHA256 is:
 
 ```text
-179898743bd526b7d739ddf9c919a2125326a09d4d5179f42b56729788acad77
+f2cb7cf681ccb7b50c9cf0666531c64288e437fab785a606c378f303630ad85d
 ```
 
 The portable bundle reproduced that exact checksum in a fresh ignored cache.
@@ -117,6 +117,8 @@ The startup-readiness prototype additionally keeps the exact
 than opaque pointer-only placeholders. Generated layout assertions cover observer
 size80/result callback offset48 and registration size40. No new global symbols
 or runtime ABI version changes are required.
+`cef_display_handler_t` is kept for the console messages of a page: size 128, console
+callback offset 88.
 C layout assertions also check audio parameters 24, audio handler 80/packet offset 56,
 render process handler 112/context-created offset 72, V8 context 112/value 456/handler 48/
 exception 104, list 264/value 216/process message 88. No constructor is called by smoke.

@@ -29,10 +29,10 @@ impl PageGraphics {
         self.lost = Some(now);
     }
 
-    /// The page does not draw any more since the GPU process ended at `gpu_ended`.
-    pub(crate) fn broken_by(&self, gpu_ended: Instant) -> bool {
+    /// The page does not draw any more since the GPU process ended at `gpu_replaced_at`.
+    pub(crate) fn broken_by(&self, gpu_replaced_at: Instant) -> bool {
         self.lost.is_some_and(|lost| {
-            let (from, to) = (gpu_ended.min(lost), gpu_ended.max(lost));
+            let (from, to) = (gpu_replaced_at.min(lost), gpu_replaced_at.max(lost));
             let asleep = self.slept.map_or(Duration::ZERO, |(slept, woke)| {
                 woke.unwrap_or(to)
                     .min(to)

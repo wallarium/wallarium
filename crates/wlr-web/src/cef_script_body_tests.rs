@@ -20,6 +20,7 @@ impl Fixture {
         std::fs::write(self.0.join("body.js"), bytes).unwrap();
         StreamBody::new(
             File::open(self.0.join("body.js")).unwrap(),
+            0,
             bytes.len() as u64,
         )
     }
@@ -112,7 +113,7 @@ fn truncation_and_read_failure_are_errors_growth_does_not_expand_admitted_body()
     assert_eq!(bytes, b"initial");
     let write_only = File::create(fixture.0.join("write-only.js")).unwrap();
     write_only.set_len(1).unwrap();
-    let mut failed = StreamBody::new(write_only, 1);
+    let mut failed = StreamBody::new(write_only, 0, 1);
     assert!(
         matches!(failed.write_next(&mut Vec::new()), Err(WebError::Asset(reason)) if reason.contains("read failed"))
     );

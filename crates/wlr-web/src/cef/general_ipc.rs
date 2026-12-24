@@ -18,11 +18,12 @@ fn fields(message: Message) -> [i32; 8] {
             match outcome {
                 Outcome::Applied => 1,
                 Outcome::NoListener => 2,
-                Outcome::Exception => 3,
+                Outcome::Threw => 3,
+                Outcome::Failed => 4,
             },
             ticket,
         ),
-        Message::Released { context, process } => return [4, context, process, 0, 0, 0, 0, 0],
+        Message::Released { context, process } => return [5, context, process, 0, 0, 0, 0, 0],
     };
     [
         kind,
@@ -40,7 +41,7 @@ fn parse(values: [i32; 8]) -> Result<Message, WebError> {
     if context <= 0 || process <= 0 {
         return Err(WebError::Limit("invalid general context"));
     }
-    if kind == 4 {
+    if kind == 5 {
         if values[3..].iter().any(|v| *v != 0) {
             return Err(WebError::Limit("invalid general release"));
         }
@@ -63,7 +64,8 @@ fn parse(values: [i32; 8]) -> Result<Message, WebError> {
         0 => Ok(Message::Request(ticket)),
         1 => Ok(Message::Reply(ticket, Outcome::Applied)),
         2 => Ok(Message::Reply(ticket, Outcome::NoListener)),
-        3 => Ok(Message::Reply(ticket, Outcome::Exception)),
+        3 => Ok(Message::Reply(ticket, Outcome::Threw)),
+        4 => Ok(Message::Reply(ticket, Outcome::Failed)),
         _ => Err(WebError::Limit("invalid general outcome")),
     }
 }
@@ -170,7 +172,8 @@ mod tests {
                 Message::Request(ticket),
                 Message::Reply(ticket, Outcome::Applied),
                 Message::Reply(ticket, Outcome::NoListener),
-                Message::Reply(ticket, Outcome::Exception),
+                Message::Reply(ticket, Outcome::Threw),
+                Message::Reply(ticket, Outcome::Failed),
                 Message::Released {
                     context: 1,
                     process: 2,

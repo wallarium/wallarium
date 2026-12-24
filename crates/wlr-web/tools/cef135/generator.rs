@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "cef_value_t",
         "cef_process_message_t",
         "cef_audio_handler_t",
+        "cef_display_handler_t",
         "cef_dev_tools_message_observer_t",
         "cef_registration_t",
     ];
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .clang_arg("-DCEF_API_VERSION=13500")
         .clang_arg("--target=x86_64-unknown-linux-gnu")
         .clang_arg("-xc")
-        .allowlist_type("cef_(app|client|render_handler|life_span_handler|browser_process_handler|browser|browser_host|command_line|base_ref_counted|settings|window_info|main_args|browser_settings|rect|screen_info|string_utf16|paint_element_type|scheme_handler_factory|scheme_registrar|resource_handler|request_handler|resource_request_handler|request|response|callback|resource_read_callback|resource_skip_callback|request_context|load_handler|frame|render_process_handler|v8_context|v8_value|v8_handler|v8_exception|list_value|value|process_message|audio_handler|audio_parameters|channel_layout|dev_tools_message_observer|registration)_t")
+        .allowlist_type("cef_(app|client|render_handler|life_span_handler|browser_process_handler|browser|browser_host|command_line|base_ref_counted|settings|window_info|main_args|browser_settings|rect|screen_info|string_utf16|paint_element_type|scheme_handler_factory|scheme_registrar|resource_handler|request_handler|resource_request_handler|request|response|callback|resource_read_callback|resource_skip_callback|request_context|load_handler|frame|render_process_handler|v8_context|v8_value|v8_handler|v8_exception|list_value|value|process_message|audio_handler|display_handler|audio_parameters|channel_layout|dev_tools_message_observer|registration)_t")
         .allowlist_function("cef_(api_hash|api_version|version_info|execute_process|initialize|shutdown|run_message_loop|do_message_loop_work|quit_message_loop|browser_host_create_browser|register_scheme_handler_factory|clear_scheme_handler_factories|string_utf8_to_utf16|string_utf16_clear|string_userfree_utf16_free|process_message_create|list_value_create|v8_context_get_current_context|v8_value_create_function|v8_value_create_array|v8_value_create_double|v8_value_create_undefined|v8_value_create_null|v8_value_create_bool|v8_value_create_string|v8_value_create_object)")
         .allowlist_var("CEF_(API_VERSION.*|API_HASH.*|COMMIT_HASH|VERSION.*|CHROME.*)")
         .dynamic_library_name("CefApi")

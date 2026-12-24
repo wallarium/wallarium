@@ -18,12 +18,7 @@ pub(crate) struct Ticket {
     pub document: u64,
     pub revision: u64,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Applied,
-    NoListener,
-    Exception,
-}
+pub(crate) use crate::cef_general::Outcome;
 #[derive(Debug)]
 pub(crate) struct Delivery {
     pub ticket: Ticket,
@@ -175,8 +170,8 @@ impl Properties {
         {
             return Ok(None);
         }
-        if outcome == Outcome::Exception {
-            return Err(WebError::Browser("user property listener exception".into()));
+        if outcome == Outcome::Failed {
+            return Err(WebError::Browser("user properties not delivered".into()));
         }
         let sent = self.inflight.take().expect("matched ticket");
         // Backoff belongs to the settled revision. A newer desired revision
@@ -186,7 +181,7 @@ impl Properties {
         }
         self.settled = Some(ticket.revision);
         self.observed = Some((ticket, outcome));
-        if outcome == Outcome::Applied {
+        if outcome.delivered() {
             self.applied = ticket.revision;
             self.acknowledged = Some((ticket.revision, sent.full));
             self.retry = None;
@@ -350,7 +345,7 @@ mod tests {
         let a = request(&mut state, 40_000);
         assert!(
             state
-                .acknowledge(a.ticket, Outcome::Exception, Duration::ZERO)
+                .acknowledge(a.ticket, Outcome::Failed, Duration::ZERO)
                 .is_err()
         );
         state.stop();
@@ -363,6 +358,22 @@ mod tests {
                 .acknowledge(a.ticket, Outcome::Applied, Duration::ZERO)
                 .unwrap()
         );
+    }
+    #[test]
+    fn a_listener_that_threw_has_its_values_and_gets_the_next_ones() {
+        let mut state = Properties::new(1);
+        state.context(Some(PAGE));
+        state.accept(1, br#"{"x":{"value":1}}"#).unwrap();
+        let first = request(&mut state, 0);
+        state
+            .acknowledge(first.ticket, Outcome::Threw, Duration::ZERO)
+            .unwrap();
+        assert!(state.ready());
+        assert_eq!(state.revision(), 1);
+        let later = Duration::from_secs(100);
+        assert!(state.request(later, true, true).unwrap().is_none());
+        state.accept(2, br#"{"x":{"value":2}}"#).unwrap();
+        assert_eq!(request(&mut state, 200_000).ticket.revision, 2);
     }
     #[test]
     fn newer_desired_does_not_deadlock_old_capture_and_invocation_is_fenced() {

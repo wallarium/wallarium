@@ -4,7 +4,7 @@ const VIEW: CefViewId = CefViewId::FIRST;
 
 pub(super) fn server() -> AssetServer {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
-    AssetServer::at_root(&root, "index.html", false).unwrap()
+    AssetServer::at_root(&root, "index.html").unwrap()
 }
 pub(super) fn request(server: &AssetServer, target: &str, metadata: &str) -> TcpStream {
     request_method(server, target, metadata, "GET")
@@ -259,33 +259,22 @@ fn wrong_missing_or_duplicate_host_cannot_donate_same_path_document_response() {
 }
 
 #[test]
-fn http_script_policy_allows_blob_and_code_from_strings_in_both_audio_modes() {
+fn http_policy_allows_blob_scripts_code_from_strings_and_media() {
     // Independent full expected policy makes changes to any other directive visible.
-    const EXPECTED: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
+    const EXPECTED: &str = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob: data:; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-same-origin";
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/blob-script-policy");
-    for audio in [false, true] {
-        let mut server = AssetServer::at_root(&root, "index.html", audio).unwrap();
-        for target in ["/index.html", "/loader.js"] {
-            let client = request(&server, target, "");
-            let response = drain(&mut server, client);
-            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-            let response = std::str::from_utf8(&response).unwrap();
-            let header = response.split_once("\r\n\r\n").unwrap().0;
-            let policies: Vec<_> = header
-                .lines()
-                .filter_map(|line| line.strip_prefix("Content-Security-Policy: "))
-                .collect();
-            let expected = if audio {
-                EXPECTED.replace("media-src 'none'", "media-src 'self'")
-            } else {
-                EXPECTED.to_owned()
-            };
-            assert_eq!(
-                policies,
-                [expected.as_str()],
-                "audio={audio} target={target}"
-            );
-        }
+    let mut server = AssetServer::at_root(&root, "index.html").unwrap();
+    for target in ["/index.html", "/loader.js"] {
+        let client = request(&server, target, "");
+        let response = drain(&mut server, client);
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let response = std::str::from_utf8(&response).unwrap();
+        let header = response.split_once("\r\n\r\n").unwrap().0;
+        let policies: Vec<_> = header
+            .lines()
+            .filter_map(|line| line.strip_prefix("Content-Security-Policy: "))
+            .collect();
+        assert_eq!(policies, [EXPECTED], "{target}");
     }
 }
 

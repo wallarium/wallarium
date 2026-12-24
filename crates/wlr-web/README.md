@@ -175,12 +175,11 @@ session sockets, or host network is mounted. The runtime directory is trusted an
 not contain personal files. A browser namespace is additional confinement, not a claim
 that this old external Chromium runtime safely supports every hostile page.
 
-Asset limits are4MiB perfile,32MiB/512requests per bounded session, or separate
-fixed60second windows of32MiB/512requests in continuous mode, and ASCII relative paths
-up to 1024 bytes/depth 16. Linux `openat2` beneath/no-symlink/no-magiclink resolution rejects
+Files of any size and number are served, 64 KiB at a time for as long as one turn of the
+browser loop allows, under ASCII relative paths up to 1024 bytes/depth 16. Linux `openat2` beneath/no-symlink/no-magiclink resolution rejects
 traversal and symlink escapes. The HTTP server allows eight connections, 8 KiB headers,
 a three-second request deadline, and bounded writes per tick. CSP denies external
-connections, workers, frames, media by default, forms, and object embeds. The paint pool contains
+connections, workers, frames, foreign media, forms, and object embeds. The paint pool contains
 three preallocated maximum-size buffers. Versioned IPC checks extent, seals, exact FD
 count/CLOEXEC/size, publication, sequence and generation before allocation. Stderr retains
 64KiB and permits1MiB per bounded session or per60second continuous window.
@@ -246,8 +245,10 @@ per34ms; one current-context envelope is in flight and one pending snapshot is r
 The separate30s ACK watchdog limits renderer liveness. Reload releases every old V8 reference;
 old context data/ACKs cannot invoke the replacement listener or clear its ticket.
 
-`CefConfig::with_local_audio()` explicitly enables local-media/WebAudio capture:
-self-only media CSP, explicit media MIME and autoplay, retaining all filesystem/network/cgroup limits.
+Pages play the sound and video files of their project in every configuration: the browser
+asks for ranges, and the origin answers with up to 4 MiB of a file of any length.
+`CefConfig::with_local_audio()` explicitly enables local-media/WebAudio capture, retaining
+all filesystem/network/cgroup limits; without it the browser is muted.
 Default capture and rendering configurations remain silent. CEF's Alloy audio handler
 intercepts source playback; no browser audio device or host audio/session socket is exposed.
 The host owns actual audible playback. Installed CEF158 decoded first-party MP3,

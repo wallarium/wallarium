@@ -4,6 +4,7 @@ mod activation;
 mod activity;
 mod activity_ipc;
 mod activity_v8;
+mod browser_process;
 pub(crate) mod diagnostic;
 mod general_ipc;
 #[allow(
@@ -23,12 +24,14 @@ mod import_image;
 mod media_ipc;
 mod media_v8;
 mod navigation;
+mod page_call;
+mod page_problems;
 mod pointer;
 mod property_ipc;
 mod property_v8;
 mod readiness;
 mod refs;
 mod renderer;
-mod startup_diagnostic;
+mod trusted_listener;
 
 pub(crate) use helper::run;

@@ -90,22 +90,7 @@ pub(super) unsafe fn invoke(
         }
         let _entered = Entered(context);
         let argument = value_to_v8(api, snapshot.part(kind)).ok()?;
-        let execute = listener.execute_function_with_context?;
-        let argument = argument.transfer();
-        let _result = Ref::owned(execute(
-            listener.ptr(),
-            context.retained().transfer(),
-            ptr::null_mut(),
-            1,
-            &argument,
-        ));
-        if listener
-            .has_exception
-            .is_some_and(|check| check(listener.ptr()) != 0)
-            && let Some(clear) = listener.clear_exception
-        {
-            clear(listener.ptr());
-        }
+        super::page_call::call(context, listener, None, argument).ok()?;
         Some(())
     }
 }

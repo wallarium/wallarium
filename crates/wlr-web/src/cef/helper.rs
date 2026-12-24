@@ -462,6 +462,15 @@ struct Process {
     stopping: AtomicBool,
     started: Instant,
     audio: Audio,
+    /// One for all views: they show one project.
+    problems: Mutex<super::page_problems::PageProblems>,
+}
+impl Process {
+    fn problems(&self) -> MutexGuard<'_, super::page_problems::PageProblems> {
+        self.problems
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+    }
 }
 
 /// The process PCM channel with its epoch, position, sounding view and fault accounting.
@@ -507,7 +516,9 @@ struct View {
     load: AtomicPtr<cef_load_handler_t>,
     request: AtomicPtr<cef_request_handler_t>,
     observer: AtomicPtr<cef_dev_tools_message_observer_t>,
-    startup_diagnostic: Mutex<super::startup_diagnostic::FirstError>,
+    display: AtomicPtr<cef_display_handler_t>,
+    /// A main document began here before: the next one takes its place.
+    had_document: AtomicBool,
     readiness: Mutex<Readiness>,
     startup_cutoff: AtomicU64,
     document_ready: AtomicBool,
@@ -784,7 +795,7 @@ fn base<T>() -> cef_base_ref_counted_t {
     }
 }
 
-/// The seven CEF handler roots of one view, created together and released together.
+/// The eight CEF handler roots of one view, created together and released together.
 ///
 /// Each root starts with one Rust-owned reference held here; every client getter
 /// transfers one more reference to CEF. The `View -> AtomicPtr<Object> -> Arc<View>`
@@ -796,6 +807,7 @@ struct ViewRoots {
     load: *mut Object<cef_load_handler_t>,
     request: *mut Object<cef_request_handler_t>,
     observer: *mut Object<cef_dev_tools_message_observer_t>,
+    display: *mut Object<cef_display_handler_t>,
     audio: *mut Object<cef_audio_handler_t>,
 }
 
@@ -836,7 +848,10 @@ impl ViewRoots {
         let mut observer: cef_dev_tools_message_observer_t = unsafe { mem::zeroed() };
         observer.base = base::<cef_dev_tools_message_observer_t>();
         observer.on_dev_tools_method_result = Some(capture_result);
-        observer.on_dev_tools_event = Some(startup_event);
+        // SAFETY: exact generated C POD callback table, nullable functions default null.
+        let mut display: cef_display_handler_t = unsafe { mem::zeroed() };
+        display.base = base::<cef_display_handler_t>();
+        display.on_console_message = Some(console_message);
         // SAFETY: same generated C POD/default-null validity; omitted getters return nohandler.
         let mut client: cef_client_t = unsafe { mem::zeroed() };
         client.base = base::<cef_client_t>();
@@ -844,6 +859,7 @@ impl ViewRoots {
         client.get_life_span_handler = Some(get_life);
         client.get_load_handler = Some(get_load);
         client.get_request_handler = Some(get_request);
+        client.get_display_handler = Some(get_display);
         if audio {
             client.get_audio_handler = Some(get_audio);
         }
@@ -863,12 +879,14 @@ impl ViewRoots {
         let load = object(load, Arc::clone(view));
         let request = object(request, Arc::clone(view));
         let observer = object(observer, Arc::clone(view));
+        let display = object(display, Arc::clone(view));
         let client = object(client, Arc::clone(view));
         view.render.store(render.cast(), Ordering::Release);
         view.life.store(life.cast(), Ordering::Release);
         view.load.store(load.cast(), Ordering::Release);
         view.request.store(request.cast(), Ordering::Release);
         view.observer.store(observer.cast(), Ordering::Release);
+        view.display.store(display.cast(), Ordering::Release);
         Self {
             client,
             render,
@@ -876,6 +894,7 @@ impl ViewRoots {
             load,
             request,
             observer,
+            display,
             audio,
         }
     }
@@ -884,7 +903,7 @@ impl ViewRoots {
         self.client.cast()
     }
 
-    /// Reference counts of the seven roots, ours included, the client's first.
+    /// Reference counts of the eight roots, ours included, the client's first.
     ///
     /// The order matters: CEF obtains new handler references only through the client's
     /// getters (the observer reference is one our code passed for a live browser). The client count is read first,
@@ -892,7 +911,7 @@ impl ViewRoots {
     /// handler reference after that read, so handler counts of one read afterwards are
     /// final. Reading a handler before the client could miss a reference taken through
     /// the client in between.
-    fn counts(&self) -> [usize; 7] {
+    fn counts(&self) -> [usize; 8] {
         // SAFETY: inspect our immutable stable Rust roots, without foreign calls. Each
         // stays allocated while this owner holds its reference.
         let client = unsafe { (*self.client).refs.load(Ordering::Acquire) };
@@ -905,6 +924,7 @@ impl ViewRoots {
                 (*self.audio).refs.load(Ordering::Acquire),
                 (*self.observer).refs.load(Ordering::Acquire),
                 (*self.request).refs.load(Ordering::Acquire),
+                (*self.display).refs.load(Ordering::Acquire),
             ]
         };
         [
@@ -915,13 +935,14 @@ impl ViewRoots {
             handlers[3],
             handlers[4],
             handlers[5],
+            handlers[6],
         ]
     }
 
     /// Releases the roots of a closed browser once CEF holds no reference to any of
     /// them; otherwise gives them back to wait for a later turn.
     fn try_release(self) -> Option<Self> {
-        if self.counts() != [1; 7] {
+        if self.counts() != [1; 8] {
             return Some(self);
         }
         // SAFETY: a count of one is this owner's own reference. CEF reaches a root only
@@ -947,7 +968,7 @@ impl ViewRoots {
         // closed/abort instead of freeing potentially referenced memory or unloading
         // native code.
         let counts = self.counts();
-        if counts != [1; 7] {
+        if counts != [1; 8] {
             diagnostic(format_args!(
                 "CEF retained handler references after shutdown: {counts:?}"
             ));
@@ -965,7 +986,7 @@ impl ReleasableRoots {
     /// Drops the last reference of each root, and with it the roots' hold on the view.
     fn release(self) {
         let roots = self.0;
-        // SAFETY: remove the last seven Rust-owned references. These are our Rust-only
+        // SAFETY: remove the last eight Rust-owned references. These are our Rust-only
         // release callbacks/destructors, not CEF calls. This value exists only once
         // every count was one with CEF unable to take a new reference (after
         // cef_shutdown, or for a closed browser), so no foreign references remain.
@@ -977,6 +998,7 @@ impl ReleasableRoots {
             release::<cef_audio_handler_t>(roots.audio.cast());
             release::<cef_dev_tools_message_observer_t>(roots.observer.cast());
             release::<cef_request_handler_t>(roots.request.cast());
+            release::<cef_display_handler_t>(roots.display.cast());
         }
     }
 }
@@ -1307,6 +1329,9 @@ unsafe extern "C" fn load_start(
         if main {
             // SAFETY: live immutable handler root; mutable flag uses atomic access.
             let view = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.view;
+            if view.had_document.swap(true, Ordering::AcqRel) {
+                view.process.problems().new_document(Instant::now());
+            }
             // SAFETY: callback owner retains frame throughout this copied URL read.
             if let Some(url) = unsafe { frame_url(view, frame) } {
                 view.navigation
@@ -1517,47 +1542,47 @@ unsafe extern "C" fn load_error(
     });
 }
 
-unsafe extern "C" fn startup_event(
-    this: *mut cef_dev_tools_message_observer_t,
-    browser: *mut cef_browser_t,
-    method: *const cef_string_t,
-    params: *const std::ffi::c_void,
-    size: usize,
-) {
+unsafe extern "C" fn get_display(this: *mut cef_client_t) -> *mut cef_display_handler_t {
     callback(|| {
-        // SAFETY: CEF transfers one browser reference, as for capture_result.
-        let _browser = unsafe { Ref::owned(browser) };
-        if method.is_null() || params.is_null() {
-            return;
+        // SAFETY: live stable client Object at offset zero, CEF owns a caller reference.
+        let view = &unsafe { &*this.cast::<Object<cef_client_t>>() }.view;
+        let display = view.display.load(Ordering::Acquire);
+        // SAFETY: the root retains this handler through shutdown; transfer a new ref.
+        unsafe {
+            add_ref::<cef_display_handler_t>(display.cast());
         }
-        // SAFETY: CEF borrows the method string for this callback.
-        let method = unsafe { &*method };
-        if method.str_.is_null() || method.length > 32 {
-            return;
+        display
+    })
+}
+
+/// Takes the errors of the page's console, and keeps Chromium from writing any console
+/// line itself: a page may write one in every frame.
+unsafe extern "C" fn console_message(
+    this: *mut cef_display_handler_t,
+    browser: *mut cef_browser_t,
+    level: cef_log_severity_t,
+    message: *const cef_string_t,
+    source: *const cef_string_t,
+    line: i32,
+) -> i32 {
+    callback(|| {
+        // SAFETY: CEF transfers one browser reference; both strings are borrowed for
+        // this UI-thread callback, and this is our retained exact handler Object.
+        unsafe {
+            let _browser = Ref::owned(browser);
+            if level >= cef_log_severity_t_LOGSEVERITY_ERROR {
+                let view = &(*this.cast::<Object<cef_display_handler_t>>()).view;
+                let seen = super::page_problems::Seen {
+                    kind: crate::CefPageProblemKind::Console,
+                    message: &super::page_call::bounded(message),
+                    url: &super::page_call::bounded(source),
+                    line,
+                };
+                view.process.problems().seen(&seen, Instant::now());
+            }
         }
-        // SAFETY: validated bounded length; CEF retains method units until return.
-        let method = unsafe { std::slice::from_raw_parts(method.str_, method.length) };
-        let Some(event) = super::startup_diagnostic::Event::from_method(method) else {
-            return;
-        };
-        // SAFETY: this is our retained exact generated observer Object.
-        let view = &unsafe { &*this.cast::<Object<cef_dev_tools_message_observer_t>>() }.view;
-        if !view.process.transfer_trace {
-            return;
-        }
-        // Never wait for the helper loop or write to stderr from this callback.
-        let Ok(mut first) = view.startup_diagnostic.try_lock() else {
-            return;
-        };
-        if first.finished() {
-            return;
-        }
-        let bounded = size.min(super::startup_diagnostic::MAX_EVENT_BYTES);
-        // SAFETY: nonnull CEF-owned params have size readable bytes until return;
-        // only the bounded prefix is accessed, even for oversized events.
-        let bytes = unsafe { std::slice::from_raw_parts(params.cast::<u8>(), bounded) };
-        first.observe(event, bytes, size > bounded);
-    });
+        1
+    })
 }
 
 unsafe extern "C" fn capture_result(
@@ -1592,12 +1617,6 @@ unsafe extern "C" fn capture_result(
                 }
                 return;
             }
-        }
-        if view.process.transfer_trace
-            && let Ok(mut first) = view.startup_diagnostic.try_lock()
-            && first.acknowledge(id, success != 0)
-        {
-            return;
         }
         let expected = {
             let mut readiness = view
@@ -2791,13 +2810,10 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     let mut asset_server = arguments
         .iter()
         .find_map(|argument| argument.strip_prefix("--wlr-entry="))
-        .map(|entry| AssetServer::open(entry, local_audio))
+        .map(AssetServer::open)
         .ok_or(WebError::Limit("rooted project entry missing"))??;
     if let Some(imports) = crate::cef_imports::MountedImports::from_arguments(arguments)? {
         asset_server.install_imports(imports)?;
-    }
-    if lifetime.is_none() {
-        asset_server.continuous();
     }
     let mut audio_test = AudioTest {
         delay: 0,
@@ -2844,6 +2860,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         stopping: AtomicBool::new(false),
         started: Instant::now(),
         audio: Audio::new(seed),
+        problems: Mutex::new(super::page_problems::PageProblems::new(asset_server.url())),
     });
     let mut views = Views::new(template);
     if arguments
@@ -3023,7 +3040,8 @@ fn build_view(
         load: AtomicPtr::new(ptr::null_mut()),
         request: AtomicPtr::new(ptr::null_mut()),
         observer: AtomicPtr::new(ptr::null_mut()),
-        startup_diagnostic: Mutex::new(super::startup_diagnostic::FirstError::new()),
+        display: AtomicPtr::new(ptr::null_mut()),
+        had_document: AtomicBool::new(false),
         readiness: Mutex::new(readiness),
         startup_cutoff: AtomicU64::new(0),
         document_ready: AtomicBool::new(false),
@@ -3272,9 +3290,6 @@ impl Views {
             }
             let OpenView { page, roots } = self.closing.swap_remove(index).view;
             let view = &page.view;
-            if view.process.transfer_trace {
-                page.report_startup_summary();
-            }
             diagnostic(format_args!(
                 "CEF158: stopped after {} accepted paints view={}",
                 view.sequence.load(Ordering::Acquire),
@@ -3431,6 +3446,32 @@ unsafe extern "C" fn renderer_message(
                 }
                 return 1;
             }
+            if let Some(report) = super::page_call::decode(view.process.free_string, message) {
+                use super::page_call::Report;
+                // A page can only make its own renderer say something else here.
+                if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
+                    let mut problems = view.process.problems();
+                    match report {
+                        Ok(Report::Refusal { directive, address }) => {
+                            problems.blocked(&directive, &address, Instant::now());
+                        }
+                        Ok(Report::RejectedTypeError { message }) => {
+                            problems.rejected_type_error(&message, Instant::now());
+                        }
+                        Ok(Report::Problem { kind, message, url }) => problems.seen(
+                            &super::page_problems::Seen {
+                                kind,
+                                message: &message,
+                                url: &url,
+                                line: 0,
+                            },
+                            Instant::now(),
+                        ),
+                        Err(error) => diagnostic(format_args!("{error}")),
+                    }
+                }
+                return 1;
+            }
             match super::activity_ipc::decode(view.process.free_string, message) {
                 Ok(Some(super::activity_ipc::Message::Reply(ticket, applied, witness))) => {
                     if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
@@ -3531,7 +3572,7 @@ unsafe extern "C" fn renderer_message(
                     if let Err(error) = result {
                         let reason = match error {
                             WebError::Limit(reason) => reason,
-                            _ => "CEF general property listener exception",
+                            _ => "CEF general properties not delivered",
                         };
                         view.readiness
                             .lock()
@@ -3790,7 +3831,7 @@ fn acknowledge_properties(
             }
             let reason = match error {
                 WebError::Limit(reason) => reason,
-                _ => "CEF user property listener exception",
+                _ => "CEF user properties not delivered",
             };
             view.readiness
                 .lock()
@@ -4692,53 +4733,11 @@ impl ViewLoop {
                 }
             });
             self.observer_registration = registration;
-            if view.process.transfer_trace && self.observer_registration.is_some() {
-                // Log.enable includes stored entries, covering early startup
-                // errors before registration. Runtime enables subsequent errors.
-                // Share the capture allocator: CEF may remap reused/negative IDs.
-                for (domain, method) in ["Log.enable", "Runtime.enable"].into_iter().enumerate() {
-                    let id = view
-                        .readiness
-                        .lock()
-                        .unwrap_or_else(|_| std::process::abort())
-                        .reserve_id();
-                    let Some(id) = id else {
-                        break;
-                    };
-                    view.startup_diagnostic
-                        .lock()
-                        .unwrap_or_else(|_| std::process::abort())
-                        .enabling(domain, id);
-                    let message = format!("{{\"id\":{id},\"method\":\"{method}\"}}");
-                    let mut sent = false;
-                    with_host(view, |host| {
-                        // SAFETY: live UI-thread host and borrowed message bytes.
-                        unsafe {
-                            sent = (*host).send_dev_tools_message.is_some_and(|send| {
-                                send(host, message.as_ptr().cast(), message.len()) != 0
-                            });
-                        }
-                    });
-                    diagnostic(format_args!(
-                        "CEF startup diagnostic enable method={method} id={id} sent={sent}"
-                    ));
-                }
-            }
             if self.observer_registration.is_none() {
                 view.readiness
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .fail("CEF DevTools observer registration failed");
-            }
-        }
-        if view.process.transfer_trace {
-            let startup_report = view
-                .startup_diagnostic
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .report();
-            if let Some(report) = startup_report {
-                diagnostic(format_args!("{report}"));
             }
         }
         let request = {
@@ -5177,11 +5176,7 @@ impl ViewLoop {
                 kind: crate::cef_ipc::Kind::Properties(view.id),
                 generation: ticket.document,
                 sequence: ticket.revision,
-                nanos: if outcome == crate::cef_property_state::Outcome::Applied {
-                    1
-                } else {
-                    2
-                },
+                nanos: if outcome.delivered() { 1 } else { 2 },
                 width: 0,
                 height: 0,
                 payload: 0,
@@ -5332,22 +5327,6 @@ impl ViewLoop {
     #[cfg(debug_assertions)]
     fn inject_readiness_fault(&self) {
         readiness_fault_tick(&self.view);
-    }
-
-    fn report_startup_summary(&self) {
-        let mut first = self
-            .view
-            .startup_diagnostic
-            .lock()
-            .unwrap_or_else(|_| std::process::abort());
-        if let Some(report) = first.report() {
-            diagnostic(format_args!("{report}"));
-        }
-        diagnostic(format_args!(
-            "{} view={}",
-            first.summary(),
-            self.view.id.get()
-        ));
     }
 }
 
@@ -5762,7 +5741,12 @@ struct ProcessPipes<'a> {
 
 /// Watches each open view's navigation, serves the asset origin and hands each view
 /// the evidence of its document response.
-fn serve_assets(views: &Views, server: &mut AssetServer, fault: &mut LoopFault<'_>) {
+fn serve_assets(
+    process: &Process,
+    views: &Views,
+    server: &mut AssetServer,
+    fault: &mut LoopFault<'_>,
+) {
     for page in views.pages() {
         if let Err(error) = page.watch_document(server) {
             fault.replace(error);
@@ -5770,6 +5754,10 @@ fn serve_assets(views: &Views, server: &mut AssetServer, fault: &mut LoopFault<'
     }
     if let Err(error) = server.tick() {
         fault.replace(error);
+    }
+    // Before the browser can say what the page made of a file it did not get.
+    for (kind, path) in server.take_refusals() {
+        process.problems().file(kind, &path, Instant::now());
     }
     for page in views.pages() {
         if let Some(response) = server.take_document_response(page.view.id) {
@@ -5833,6 +5821,7 @@ fn run_process(
     let mut last_control = started;
     let mut last_heartbeat = started;
     let mut last_transfer_report = started;
+    let mut gpu_told = 0;
     let mut phases = UiPhases::new(process.transfer_trace, process.started);
     let mut pcm_reports = PcmReports::default();
     loop {
@@ -5854,7 +5843,7 @@ fn run_process(
             last_transfer_report = Instant::now();
         }
         phases.finish(UiPhase::Report, &mut phase);
-        serve_assets(views, asset_server, &mut fault);
+        serve_assets(process, views, asset_server, &mut fault);
         phases.finish(UiPhase::Asset, &mut phase);
         // SAFETY: called on CEF initialization/main UI thread while runtime is live.
         unsafe {
@@ -5924,6 +5913,8 @@ fn run_process(
         for page in views.pages() {
             send_graphics_lost(output, &page.view, &mut fault);
         }
+        send_page_problems(output, process, &mut fault);
+        send_gpu_launched(output, &mut gpu_told, &mut fault);
         send_renderer_terminated(output, &mut terminated, &mut fault);
         if process.stopping.load(Ordering::Acquire) {
             views.close_all(&mut fault);
@@ -5979,6 +5970,41 @@ fn send_graphics_lost(status: &mut File, view: &View, fault: &mut LoopFault<'_>)
         Ok(64) => view.graphics_lost.store(false, Ordering::Release),
         Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
         _ => fault.replace(WebError::Limit("graphics lost status channel failed")),
+    }
+}
+
+/// Writes that the browser started another GPU process than the one told last; a full pipe
+/// retries next turn.
+fn send_gpu_launched(status: &mut File, told: &mut u32, fault: &mut LoopFault<'_>) {
+    let launches = super::browser_process::gpu_launches();
+    if launches == *told {
+        return;
+    }
+    match status.write(&cef_ipc::gpu_launched_status(launches).encode()) {
+        Ok(64) => *told = launches,
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+        _ => fault.replace(WebError::Limit("GPU launch status channel failed")),
+    }
+}
+
+/// Writes what the pages have trouble with; a full pipe retries next turn. A record is
+/// shorter than `PIPE_BUF`, so the pipe takes all of it or nothing.
+fn send_page_problems(status: &mut File, process: &Process, fault: &mut LoopFault<'_>) {
+    let mut problems = process.problems();
+    while let Some(problem) = problems.next() {
+        let record = cef_ipc::page_problem_status(problem);
+        match status.write(&record) {
+            Ok(written) if written == record.len() => problems.sent(),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                return;
+            }
+            _ => {
+                fault.replace(WebError::Limit("page problem status channel failed"));
+                return;
+            }
+        }
     }
 }
 
@@ -6427,6 +6453,7 @@ mod tests {
             stopping: AtomicBool::new(false),
             started: Instant::now(),
             audio: Audio::new(0),
+            problems: Mutex::new(super::super::page_problems::PageProblems::new("")),
         })
     }
 
@@ -6454,7 +6481,8 @@ mod tests {
             load: AtomicPtr::new(ptr::null_mut()),
             request: AtomicPtr::new(ptr::null_mut()),
             observer: AtomicPtr::new(ptr::null_mut()),
-            startup_diagnostic: Mutex::new(crate::cef::startup_diagnostic::FirstError::new()),
+            display: AtomicPtr::new(ptr::null_mut()),
+            had_document: AtomicBool::new(false),
             readiness: Mutex::new(Readiness::new(
                 1,
                 super::super::readiness::now() + crate::CEF_FIRST_PAINT_BUDGET,
@@ -7399,7 +7427,7 @@ mod tests {
     fn asset_server() -> AssetServer {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
-        AssetServer::at_root(&root, "index.html", false).unwrap()
+        AssetServer::at_root(&root, "index.html").unwrap()
     }
 
     #[test]

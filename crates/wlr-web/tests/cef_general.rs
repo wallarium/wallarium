@@ -345,43 +345,31 @@ fn causal_late_general_listener_preserves_ready_and_user_revision_zero() {
 }
 #[test]
 #[ignore = "coordinated native CEF slot and WLR_CEF_RUNTIME only"]
-fn getter_and_callback_exceptions_are_explicit_general_faults() {
+fn getter_and_callback_exceptions_are_told_and_the_page_stays() {
     for entry in ["getter-throws.html", "callback-throws.html"] {
         let mut session = launch(entry, 30, false);
         let deadline = Instant::now() + Duration::from_secs(10);
-        let fault = loop {
+        let mut told = Vec::new();
+        let mut shown = false;
+        while !shown || told.len() < 2 {
             assert!(Instant::now() < deadline, "{}", session.diagnostics());
-            match session
-                .view_mut(wlr_web::CefViewId::FIRST)
-                .unwrap()
-                .poll_frame()
-            {
-                Err(error) => break error,
-                Ok(CefPoll::Frame(frame)) => session
-                    .view_mut(wlr_web::CefViewId::FIRST)
-                    .unwrap()
-                    .recycle_paint(frame)
-                    .unwrap(),
-                Ok(CefPoll::Pending) => std::thread::sleep(Duration::from_millis(1)),
-                Ok(CefPoll::Stopped) => panic!("silent stop is not an exception"),
+            let mut view = session.view_mut(wlr_web::CefViewId::FIRST).unwrap();
+            match view.poll_frame().expect("the page stays") {
+                CefPoll::Frame(frame) => {
+                    view.recycle_paint(frame).unwrap();
+                    shown = true;
+                }
+                CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
+                CefPoll::Stopped => panic!("an exception stops nothing"),
             }
-        };
-        if let Err(error) = session.stop() {
-            assert!(
-                matches!(&error, wlr_web::WebError::Browser(message) if message.starts_with("CEF helper exited ") && !message.contains("graceful close timed out")),
-                "{error}"
-            );
+            told.extend(session.take_page_problems());
         }
-        assert!(
-            fault
-                .to_string()
-                .contains("general property listener exception")
-                || session
-                    .diagnostics()
-                    .contains("general property listener exception"),
-            "{fault}; {}",
-            session.diagnostics()
-        );
+        use wlr_web::CefPageProblemKind as Kind;
+        for kind in [Kind::Exception, Kind::Console] {
+            let same = |problem: &&wlr_web::CefPageProblem| problem.kind() == kind;
+            let problem = told.iter().find(same).expect("told");
+            assert!(problem.text().contains("first-party General"), "{told:?}");
+        }
         session.stop().unwrap();
     }
 }

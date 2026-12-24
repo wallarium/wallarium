@@ -340,3 +340,58 @@ fn a_pause_taken_back_before_an_update_keeps_the_staged_paint() {
     playback.set_desktop_paused(false);
     assert!(playback.has_frame(&page).unwrap());
 }
+
+#[test]
+fn journal_child() {
+    if std::env::var_os("WLR_APP_TEST_JOURNAL").is_none() {
+        return;
+    }
+    let (mut playback, _page) = empty_playback();
+    playback.trace = None;
+    playback
+        .recreate_browser("the page lost WebGL with the browser's GPU process\nall it said")
+        .unwrap();
+    let (mut playback, _page) = empty_playback();
+    playback.trace = None;
+    playback.attach_monitor("default-monitor").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while playback.diagnostics.warnings == 0 {
+        assert!(Instant::now() < until, "no sound server is there");
+        // Without a browser the spectrum itself has nowhere to go.
+        let _ = playback.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+#[test]
+fn a_new_browser_and_a_lost_spectrum_are_in_the_journal_without_a_trace() {
+    let empty = std::env::temp_dir().join(format!("wlr-journal-{}", std::process::id()));
+    std::fs::create_dir(&empty).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "web::diagnostic_tests::journal_child",
+            "--nocapture",
+        ])
+        .env("WLR_APP_TEST_JOURNAL", "1")
+        .env_remove("WLR_WEB_TRACE")
+        .env("XDG_RUNTIME_DIR", &empty)
+        .env("PULSE_SERVER", format!("unix:{}/none", empty.display()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&empty).unwrap();
+    let journal = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{journal}");
+    let told = |start: &str| {
+        journal
+            .lines()
+            .filter(|line| line.starts_with(start))
+            .count()
+    };
+    assert_eq!(
+        told("web: the page lost WebGL with the browser's GPU process; starting the browser again"),
+        1,
+        "{journal}"
+    );
+    assert_eq!(told("web: output MONITOR unavailable"), 1, "{journal}");
+}

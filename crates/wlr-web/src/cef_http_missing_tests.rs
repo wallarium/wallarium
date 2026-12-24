@@ -53,8 +53,8 @@ fn missing_asset_and_intermediate_are_404_but_entry_is_required_and_sibling_surv
         listener,
         assets,
         connections: Vec::with_capacity(MAX_CONNECTIONS),
-        csp: CSP.to_owned(),
         documents: Vec::new(),
+        refusals: Refusals::default(),
     };
     for target in ["/missing-page.html", "/missing-directory/page.html"] {
         let response = exchange(&mut server, target);
@@ -108,15 +108,19 @@ fn missing_only_does_not_hide_symlink_directory_or_size_faults() {
         .unwrap()
         .set_len(4 * 1024 * 1024 + 1)
         .unwrap();
-    let mut assets = WebAssets::open(&root, "index.html").unwrap();
-    for target in ["link.js", "dangling.js", "directory.js", "oversized.css"] {
+    let assets = WebAssets::open(&root, "index.html").unwrap();
+    let get = |target: &str| {
+        let url = format!("https://wallpaper.invalid/{target}");
+        crate::assets::tests::whole_get(&assets, &url)
+    };
+    for target in ["link.js", "dangling.js", "directory.js"] {
         assert!(
-            crate::assets::tests::buffered_get(
-                &mut assets,
-                &format!("https://wallpaper.invalid/{target}")
-            )
-            .is_err(),
-            "must remain an explicit asset fault: {target}"
+            get(target).unwrap().is_none(),
+            "not there for a page: {target}"
         );
     }
+    assert_eq!(
+        get("oversized.css").unwrap().unwrap().0.len(),
+        4 * 1024 * 1024 + 1
+    );
 }
