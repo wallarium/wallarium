@@ -288,12 +288,6 @@ fn a_section_is_found_by_any_name_of_the_wallpaper() {
         remarks(&resolved),
         [("wallpaper.\"~/Wallpapers/aurora\"", &acting)]
     );
-    // Both can be found in the file.
-    let line = |name| crate::place_of(&both, name).map(|place| place.line);
-    assert_eq!(line(&resolved.remarks[0].key), Some(3));
-    assert_eq!(line("wallpaper.aurora"), Some(5));
-    assert_eq!(line("wallpaper.aurora.volume"), Some(6));
-    assert_eq!(line("wallpaper.nobody"), None);
 }
 
 #[test]

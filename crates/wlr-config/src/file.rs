@@ -228,7 +228,10 @@ impl Place {
         if !self.lock(FlockOperation::NonBlockingLockExclusive) {
             return Ok(Attempt::NotYet(Busy::Turn, None));
         }
-        self.recover()?;
+        if let Some(written) = self.recover()? {
+            let closed = CloseWatch::new(&written).ok();
+            return Ok(Attempt::NotYet(Busy::Written, closed));
+        }
 
         at(Step::Read);
         let current = match self.open()? {
@@ -527,7 +530,11 @@ impl Place {
     /// Cleans up after a program that ended in the middle of an update. Its
     /// file holds our own text, or the replaced one, or, if the person saved at
     /// that very moment, theirs: that one goes back into place.
-    fn recover(&self) -> Result<(), UpdateError> {
+    ///
+    /// Returns such a file while an editor still writes into it. Whose text it
+    /// is shows only after the close, and an edit made before that would hide
+    /// that it belongs in place.
+    fn recover(&self) -> Result<Option<File>, UpdateError> {
         let prefix = self.fresh_prefix();
         let entries = rustix::fs::Dir::read_from(&self.directory).map_err(not_written)?;
         for entry in entries {
@@ -538,13 +545,12 @@ impl Place {
             };
             let open = |name| open_regular(&self.directory, name).ok().flatten();
             let left = open(name);
-            // An editor still saves into it. Whose text it is shows later.
-            if left
-                .as_ref()
-                .is_some_and(|file| matches!(lease::take(file), Lease::Writing))
-            {
-                continue;
-            }
+            let left = match left {
+                Some(file) if matches!(lease::take(&file), Lease::Writing) => {
+                    return Ok(Some(file));
+                }
+                left => left,
+            };
             let mark_of = |file: Option<File>| Some(mark(&text(&file?).ok()?));
             let left = mark_of(left);
             let known = [ours, replaced, mark(b"")].map(Some).contains(&left);
@@ -555,7 +561,7 @@ impl Place {
                 self.discard(name)?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 

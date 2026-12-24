@@ -369,25 +369,6 @@ pub(crate) fn unfit_value(expected: Expected, item: &Item) -> ProblemKind {
     }
 }
 
-/// Where the key or section with this full name (as in a [`Problem`] or a
-/// `Remark`) stands in `text`.
-pub fn place_of(text: &str, full_name: &str) -> Option<Place> {
-    let path = Key::parse(full_name).ok()?;
-    let document = Document::parse(text).ok()?;
-    let (last, sections) = path.split_last()?;
-    let mut table: &dyn TableLike = document.as_table();
-    for section in sections {
-        table = table.get(section.get())?.as_table_like()?;
-    }
-    let header = table.get(last.get())?.as_table();
-    // Of a section the header; one known only from others below has none.
-    let span = header
-        .filter(|table| !table.is_dotted())
-        .and_then(toml_edit::Table::span)
-        .or_else(|| table.key(last.get())?.span())?;
-    Some(Place::of(text, span.start))
-}
-
 /// The sections that take `key`.
 fn owners(key: &str) -> Vec<SectionKind> {
     SectionKind::TOP
