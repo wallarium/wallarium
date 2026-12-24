@@ -51,10 +51,14 @@ fn a_crash_now_and_then_never_ends_the_restarts() {
         world.assign(&first, names).unwrap();
         world.settle("shown");
         for crash in 1..=12 {
+            // It showed for more than an hour.
+            let server = world.server();
+            server.observe_running_outputs(Instant::now());
             for name in names {
-                let attempts = world.server().attempts_of(name).unwrap();
+                let attempts = server.attempts_of(name).unwrap();
                 attempts.test_age(Duration::from_secs(4000));
             }
+            server.observe_running_outputs(Instant::now());
             world.kill_shown("A");
             let what = format!("{names:?}, crash {crash}");
             world.settle_past_backoff(&what);
@@ -158,12 +162,11 @@ fn a_restart_waits_until_the_store_can_be_written() {
         let store = world.server().directory.clone();
         let mode = std::fs::metadata(&store).unwrap().permissions();
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let before = world.launches;
         world.settle_past_backoff(&what);
         std::fs::set_permissions(&store, mode).unwrap();
-        assert_eq!(world.launches, before, "{what}: nothing starts unsaved");
         let server = world.server();
-        assert!(server.launch_can_start_unasked(), "{what}: it asks again");
+        let wake = server.next_poll(Instant::now());
+        assert!(wake.is_some(), "{what}: the write is tried again");
         for name in names {
             assert!(!server.launch_blocked(name), "{what}: {name}");
         }

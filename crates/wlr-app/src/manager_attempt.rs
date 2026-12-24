@@ -1109,19 +1109,23 @@ impl Server {
         ready && !self.ending(name)
     }
 
-    /// The launches of `name` are stopped, and not for `recover`: a change that
-    /// is no new try waits for nothing and has to be told why.
-    pub(super) fn stopped_without_recover(&self, name: &str) -> Option<Problem> {
-        match self.attempts.get(name)?.state() {
-            State::Stopped(stop) if !stop.kind.needs_recover() => Some(stop.problem.clone()),
-            State::Ready | State::Paused { .. } | State::Stopped(_) => None,
-        }
-    }
-
-    /// A launch for `name` is due: it may start, or an accepted change waits for
-    /// a launch that only `recover` allows, and has to be told.
-    pub(super) fn launch_due(&self, name: &str) -> bool {
-        self.may_start(name) || (self.rejections.owes(name) && self.output_requires_recovery(name))
+    /// How an accepted change of `name` ends that starts nothing: the wallpaper is
+    /// stopped, and the change was no new try of it. It follows from the record,
+    /// whatever has happened or will.
+    pub(super) fn outcome_of_stop(&self, name: &str) -> Option<(RejectedCode, String)> {
+        let State::Stopped(stop) = self.attempts.get(name)?.state() else {
+            return None;
+        };
+        let code = if stop.kind.needs_recover() {
+            RejectedCode::RecoveryRequired
+        } else {
+            RejectedCode::ActivationFailed
+        };
+        let reason = stop.problem.message.clone();
+        Some((
+            code,
+            reason.unwrap_or_else(|| "its launches are stopped".into()),
+        ))
     }
 
     /// The output whose restart `name` waits for, to start one Shared process

@@ -1655,10 +1655,6 @@ impl Server {
             let Some(group) = self.groups.get(&id) else {
                 continue;
             };
-            // A generation that runs without sound is restarted for it; the
-            // running one is silent, and a candidate equal to it would
-            // count as already running once the sound is requested below.
-            let muted = group.worker.to_rebuild();
             let plan = match self.plan_group(group, &next, &self.enabled) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -1715,9 +1711,7 @@ impl Server {
                     // (make-before-break) or once the running one is gone.
                     let wanted = next.group(&id).is_some() && intent.start;
                     if !(group_retiring(&self.groups[&id])
-                        || (wanted
-                            && !muted
-                            && self.group_switch(&id) == GroupSwitch::MakeBeforeBreak))
+                        || (wanted && self.group_switch(&id) == GroupSwitch::MakeBeforeBreak))
                     {
                         Self::detach_members(
                             self.groups.get_mut(&id),
@@ -1783,7 +1777,7 @@ impl Server {
             let Some(assignment) = self.desired.get(name) else {
                 continue;
             };
-            if !self.launch_due(name) {
+            if !self.may_start(name) {
                 continue;
             }
             match self.desired_group_of(name) {
@@ -1864,7 +1858,7 @@ impl Server {
         specification
             .members
             .iter()
-            .all(|member| self.launch_due(&member.output))
+            .all(|member| self.may_start(&member.output))
             && !self.groups.get(id).is_some_and(|group| {
                 !group_retiring(group)
                     && specification
@@ -1933,7 +1927,6 @@ impl Server {
         if around != self.planned_around {
             self.replan();
         }
-        self.tell_stopped_changes();
         for launch in self.launches() {
             let launched = match &launch {
                 Launch::Group(id) => self.launch_group(id),
@@ -2163,26 +2156,6 @@ impl Server {
             }
         }
         Ok(admitted)
-    }
-
-    /// An accepted change of a stopped wallpaper that is no new try of it, such as
-    /// another frame rate, starts nothing. It ends with the reason of the stop.
-    fn tell_stopped_changes(&mut self) {
-        let stopped: Vec<(String, wlr_control::protocol::Problem)> = self
-            .enabled
-            .iter()
-            .filter(|name| self.rejections.owes(name))
-            .filter(|name| !self.owners(name).has_process())
-            .filter_map(|name| Some((name.clone(), self.stopped_without_recover(name)?)))
-            .collect();
-        for (name, problem) in stopped {
-            let reason = problem
-                .message
-                .as_deref()
-                .unwrap_or("its launches are stopped");
-            let failed = wlr_control::protocol::RejectedCode::ActivationFailed;
-            self.fail_outputs(&[name], failed, reason);
-        }
     }
 
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.

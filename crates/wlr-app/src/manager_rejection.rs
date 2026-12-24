@@ -787,8 +787,14 @@ impl Server {
                 }
                 continue;
             }
-            if !self.launch_owed_for(&name) && !self.output_requires_recovery(&name) {
-                self.commit_shown_transaction(&name);
+            if self.launch_owed_for(&name) || self.owners(&name).preparing.is_some() {
+                continue;
+            }
+            if self.standing_doubt(&name).is_some() || self.commit_shown_transaction(&name) {
+                continue;
+            }
+            if let Some((code, reason)) = self.outcome_of_stop(&name) {
+                self.fail_outputs(std::slice::from_ref(&name), code, &reason);
             }
         }
     }
@@ -1265,18 +1271,17 @@ impl Server {
             crate::manager::OutputRecoveryRequired
         );
         let config = self.state.next_config(name, ticket)?;
-        let fallback = if settles_change && self.rejections.owes(name) {
-            self.rejections.fallbacks.remove(name)
-        } else {
-            None
-        };
+        if settles_change && self.rejections.owes(name) {
+            self.rejections.fallbacks.remove(name);
+        }
         if let Err(error) = self.persist(Some(&config), true) {
-            if let Some(fallback) = fallback
-                && !self.uncertain
-            {
-                self.rejections.fallbacks.insert(name.to_owned(), fallback);
+            if self.uncertain {
+                return Err(error);
             }
-            return Err(error);
+            // The wallpaper shows, and a Store that cannot be written now is no
+            // fault of it: the write is owed.
+            eprintln!("manager output {name}: saving its first frame waits: {error:#}");
+            self.store_owed = true;
         }
         self.state.committed(name, ticket)
     }

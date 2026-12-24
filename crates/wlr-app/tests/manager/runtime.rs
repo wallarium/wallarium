@@ -9037,6 +9037,8 @@ fn a_wallpaper_failing_before_its_first_frame_rolls_the_output_back() {
     );
     // The next accepted change owes an event when its first frame clears the rejection.
     server.desired.insert("CPU-1".into(), next.clone());
+    let chosen = topology_refusals::refusal_key(&next);
+    server.attempts_of("CPU-1").unwrap().choose(chosen);
     server.persist(None, true).unwrap();
     server.owe_transactions(&["CPU-1".to_owned()].into());
     server.state.outputs.get_mut("CPU-1").unwrap().confirmed = Some(next);

@@ -1358,7 +1358,6 @@ fn is_given_up_until_chosen_again(shortage: Shortage) {
 
 /// Known defect: the edit is accepted and nobody tells how it ended.
 #[test]
-#[should_panic(expected = "nobody tells how change")]
 fn a_wallpaper_that_runs_out_of_memory_is_given_up() {
     is_given_up_until_chosen_again(Shortage::Memory);
 }
@@ -1370,7 +1369,6 @@ fn a_wallpaper_that_runs_out_of_video_memory_is_given_up() {
 
 /// Known defect: the edit is accepted and nobody tells how it ended.
 #[test]
-#[should_panic(expected = "nobody tells how change")]
 fn a_wallpaper_that_loses_the_graphics_device_is_given_up() {
     is_given_up_until_chosen_again(Shortage::Device);
 }
@@ -1378,7 +1376,6 @@ fn a_wallpaper_that_loses_the_graphics_device_is_given_up() {
 /// Known defect: the frame rate is edited while a shared process takes over from
 /// one that just died, and nobody tells how the edit ended.
 #[test]
-#[should_panic(expected = "nobody tells how change")]
 fn an_edit_during_a_handoff_is_answered() {
     let handoff = Act::Choose {
         wallpaper: Wallpaper::First,
