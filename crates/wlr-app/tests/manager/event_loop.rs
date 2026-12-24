@@ -2,11 +2,13 @@
 //! that every wake source (control push, worker socket, deadline, signal)
 //! reaches it without a periodic tick. No GPU, compositor or wallpaper.
 
-use super::super::tests::Fixture;
+use super::super::tests::{
+    Fixture,
+    children::{Children, end_with_the_stand},
+};
 use super::*;
 use std::{
     io::{BufRead, BufReader, Write as _},
-    process::{Command, Stdio},
     sync::Arc,
 };
 
@@ -348,6 +350,7 @@ fn signal_child() {
     if std::env::var_os(SIGNAL_CHILD).is_none() {
         return;
     }
+    end_with_the_stand();
     let mut stop = wlr_platform::StopToken::default();
     let _flag = crate::termination::install(&mut stop).unwrap();
     let (signal_wake, signal_write) = UnixStream::pair().unwrap();
@@ -392,15 +395,10 @@ fn signal_child() {
 
 #[test]
 fn sigterm_wakes_the_idle_loop() {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "manager_runtime::event_loop::tests::signal_child",
-            "--nocapture",
-        ])
+    let children = Children::new();
+    let mut child = children
+        .command("manager_runtime::event_loop::tests::signal_child")
         .env(SIGNAL_CHILD, "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();

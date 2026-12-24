@@ -342,6 +342,13 @@ pub(crate) mod seam {
         pub(in crate::manager_runtime::group_runtime) hello_deadline: Option<std::time::Instant>,
     }
 
+    /// Starts the process of a launch key of this simulated desktop.
+    #[cfg(target_os = "linux")]
+    struct Launcher {
+        launch: Box<dyn FnMut(&str) -> super::Worker>,
+        scopes: PathBuf,
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::manager_runtime) const TEST_GROUP_TOKEN: &str = "synthetic";
 
@@ -352,6 +359,8 @@ pub(crate) mod seam {
         static OUTPUT_CANDIDATES: RefCell<Vec<super::Worker>> = const { RefCell::new(Vec::new()) };
         #[cfg(target_os = "linux")]
         static GROUP_ROOTS: RefCell<Vec<TestGroupRoot>> = const { RefCell::new(Vec::new()) };
+        #[cfg(target_os = "linux")]
+        static LAUNCHER: RefCell<Option<Launcher>> = const { RefCell::new(None) };
         static SEPARATE: RefCell<Option<Vec<(String, crate::manager::Ticket)>>> =
             const { RefCell::new(None) };
         #[cfg(target_os = "linux")]
@@ -365,19 +374,51 @@ pub(crate) mod seam {
         OUTPUT_CANDIDATES.with(|cell| cell.borrow_mut().push(worker));
     }
 
-    /// Drops every process handed in and not started: a new simulated
-    /// desktop on this thread begins without the previous one's.
-    #[cfg(target_os = "linux")]
-    pub(in crate::manager_runtime) fn drop_handed_in() {
-        OUTPUT_CANDIDATES.with(|cell| cell.borrow_mut().clear());
-        GROUP_ROOTS.with(|cell| cell.borrow_mut().clear());
-    }
-
     pub(super) fn take_output_candidate(output: &str) -> Option<super::Worker> {
-        OUTPUT_CANDIDATES.with(|cell| {
+        let handed_in = OUTPUT_CANDIDATES.with(|cell| {
             let mut workers = cell.borrow_mut();
             let index = workers.iter().position(|worker| worker.output == output)?;
             Some(workers.remove(index))
+        });
+        #[cfg(target_os = "linux")]
+        let handed_in = handed_in.or_else(|| Some(launch(output)?.worker));
+        handed_in
+    }
+
+    /// Until the returned guard is dropped, every process the manager starts
+    /// on this thread, independent or a Shared root, is what `launch` makes
+    /// of its output or group key at that moment.
+    #[cfg(target_os = "linux")]
+    pub(in crate::manager_runtime) fn launch_with(
+        scopes: PathBuf,
+        launch: impl FnMut(&str) -> super::Worker + 'static,
+    ) -> Launching {
+        let launch = Box::new(launch);
+        LAUNCHER.with(|cell| *cell.borrow_mut() = Some(Launcher { launch, scopes }));
+        Launching(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use = "the launches end with the guard"]
+    pub(in crate::manager_runtime) struct Launching(());
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Launching {
+        fn drop(&mut self) {
+            LAUNCHER.with(|cell| cell.borrow_mut().take());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn launch(key: &str) -> Option<TestGroupRoot> {
+        LAUNCHER.with(|cell| {
+            let mut launcher = cell.borrow_mut();
+            let Launcher { launch, scopes } = launcher.as_mut()?;
+            Some(TestGroupRoot {
+                worker: launch(key),
+                scopes: scopes.clone(),
+                hello_deadline: None,
+            })
         })
     }
 
@@ -404,11 +445,12 @@ pub(crate) mod seam {
 
     #[cfg(target_os = "linux")]
     pub(in crate::manager_runtime) fn take_group_root(key: &str) -> Option<TestGroupRoot> {
-        GROUP_ROOTS.with(|cell| {
+        let handed_in = GROUP_ROOTS.with(|cell| {
             let mut roots = cell.borrow_mut();
             let index = roots.iter().position(|root| root.worker.output == key)?;
             Some(roots.remove(index))
-        })
+        });
+        handed_in.or_else(|| launch(key))
     }
 
     /// While on, an independent process opens its ticket but is not

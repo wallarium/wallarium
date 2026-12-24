@@ -235,7 +235,7 @@ fn wait(server: &Server, inputs: &LoopInputs<'_>, due: Option<Instant>) -> Resul
 
 impl Server {
     /// Every owned worker whose socket or exit the loop watches.
-    fn workers(&self) -> impl Iterator<Item = &Worker> {
+    pub(super) fn workers(&self) -> impl Iterator<Item = &Worker> {
         self.active
             .values()
             .chain(self.candidates.values())

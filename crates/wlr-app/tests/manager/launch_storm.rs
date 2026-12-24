@@ -7,12 +7,16 @@
 //! the processes are idle CPU children whose wire the test speaks.
 use super::*;
 use crate::manager_runtime::group_runtime::transitions::seam;
-use crate::manager_runtime::tests::Fixture;
+use crate::manager_runtime::tests::{Fixture, child_worker, children::Children};
 use crate::manager_runtime::{Stage, WorkerStop};
+use std::{
+    cell::{Cell, RefCell},
+    process::Stdio,
+    rc::Rc,
+};
 use wlr_control::protocol::{Event, OutputAssignments, OutputSet, ProblemCode, TransactionPhase};
 
 const OUTPUTS: [&str; 3] = ["A", "B", "C"];
-const GROUPS: [&str; 3] = ["auto-1", "auto-2", "auto-3"];
 
 /// What the test already said for one process.
 struct Process {
@@ -32,17 +36,18 @@ struct Process {
 }
 
 struct World {
-    /// Dropped before the fixture, which waits for the children: that opens
-    /// their gates.
+    /// Starts a child for each process the manager starts, and holds them:
+    /// they end when it is dropped.
+    _launching: seam::Launching,
+    /// Children started since the last [`World::note_launches`].
+    started: Rc<RefCell<Vec<(u32, Process)>>>,
     processes: std::collections::BTreeMap<u32, Process>,
     fixture: Fixture,
     scopes: std::path::PathBuf,
     good: [Assignment; 2],
     broken: Assignment,
-    /// Children the manager can take for a launch, by its key.
-    spare: std::collections::BTreeMap<String, Vec<u32>>,
     /// [`Process::silent`] of a new process.
-    start_up: usize,
+    start_up: Rc<Cell<usize>>,
     /// Outputs whose monitor is unplugged.
     unplugged: std::collections::BTreeSet<String>,
     launches: usize,
@@ -60,10 +65,37 @@ fn on(assignment: &Assignment, output: &str) -> Assignment {
     }
 }
 
+/// Every process the manager starts is a child that waits for its gate.
+fn launch_children(
+    scopes: std::path::PathBuf,
+    started: Rc<RefCell<Vec<(u32, Process)>>>,
+    start_up: Rc<Cell<usize>>,
+) -> seam::Launching {
+    let mut children = Children::new();
+    seam::launch_with(scopes, move |key| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (exit_gate, gate) = UnixStream::pair().unwrap();
+        let gate = Stdio::from(std::os::fd::OwnedFd::from(gate));
+        let worker = child_worker(&mut children, key, "gated-exit", gate, stream);
+        peer.set_nonblocking(true).unwrap();
+        let process = Process {
+            peer,
+            exit_gate,
+            launched: false,
+            receipt: false,
+            silent: start_up.get(),
+            sequence: 0,
+            submitted: None,
+            released: Default::default(),
+        };
+        started.borrow_mut().push((worker.owned.id(), process));
+        worker
+    })
+}
+
 impl World {
     /// Nothing is assigned yet.
     fn new() -> Self {
-        seam::drop_handed_in();
         let mut fixture = Fixture::new();
         let good = ["first", "second"].map(|name| fixture.scene_assignment(name));
         let broken = fixture.scene_assignment("broken");
@@ -71,13 +103,16 @@ impl World {
         let scopes = fixture.root.join("scopes");
         std::fs::create_dir(&scopes).unwrap();
         fixture.server.recovery.test_capability(&scopes);
+        let started = Rc::default();
+        let start_up = Rc::new(Cell::new(3));
         Self {
+            _launching: launch_children(scopes.clone(), Rc::clone(&started), Rc::clone(&start_up)),
+            started,
             fixture,
             scopes,
             good,
             broken,
-            spare: Default::default(),
-            start_up: 3,
+            start_up,
             processes: Default::default(),
             unplugged: Default::default(),
             launches: 0,
@@ -88,42 +123,6 @@ impl World {
 
     fn server(&mut self) -> &mut Server {
         &mut self.fixture.server
-    }
-
-    /// A child stands ready for every process the manager can start.
-    fn restock(&mut self) {
-        let keys = OUTPUTS
-            .iter()
-            .map(|name| (*name).to_owned())
-            .chain(GROUPS.iter().map(|id| format!("@shared:{id}")));
-        for key in keys {
-            // One pass can start two: a crash and its successor.
-            while self.spare.get(&key).map_or(0, Vec::len) < 2 {
-                let (exit_gate, gate) = UnixStream::pair().unwrap();
-                let (worker, peer) = self.fixture.cpu_worker_with_exit_gate(&key, gate);
-                let pid = worker.owned.id();
-                peer.set_nonblocking(true).unwrap();
-                self.processes.insert(
-                    pid,
-                    Process {
-                        peer,
-                        exit_gate,
-                        launched: false,
-                        receipt: false,
-                        silent: self.start_up,
-                        sequence: 0,
-                        submitted: None,
-                        released: Default::default(),
-                    },
-                );
-                self.spare.entry(key.clone()).or_default().push(pid);
-                if key.starts_with("@shared:") {
-                    seam::hand_in_group_root(worker, self.scopes.clone());
-                } else {
-                    seam::hand_in_output_candidate(worker);
-                }
-            }
-        }
     }
 
     /// What another process did never takes the monitor away from an output
@@ -143,8 +142,9 @@ impl World {
         }
     }
 
-    /// Counts the children the manager took and restocks them.
+    /// Counts the processes the manager started.
     fn note_launches(&mut self) {
+        self.processes.extend(self.started.borrow_mut().drain(..));
         let server = &self.fixture.server;
         let workers = server
             .candidates
@@ -164,14 +164,11 @@ impl World {
             });
             if !process.launched {
                 process.launched = true;
-                taken.push((pid, worker.output.clone(), worker.ticket));
+                taken.push((worker.output.clone(), worker.ticket));
             }
         }
-        for (pid, output, ticket) in taken {
+        for (output, ticket) in taken {
             self.launches += 1;
-            for spare in self.spare.values_mut() {
-                spare.retain(|spare| *spare != pid);
-            }
             if OUTPUTS.contains(&output.as_str()) {
                 self.fixture.server.recovery.test_hold_removable_generation(
                     &output,
@@ -180,12 +177,10 @@ impl World {
                 );
             }
         }
-        self.restock();
     }
 
     /// One pass of the manager loop, then every process answers it.
     fn step(&mut self) {
-        self.restock();
         // A failed process is an error of the pass, as in the manager loop:
         // logged, and the loop goes on.
         if let Err(error) = self.server().poll() {
@@ -511,7 +506,6 @@ impl World {
 
     /// The user's command; a refusal is an answer too.
     fn command(&mut self, request: Request) -> Result<()> {
-        self.restock();
         let what = format!("{request:?}");
         let result = run_accepted(self.server(), request).map(drop);
         if let Err(error) = &result {
@@ -576,17 +570,18 @@ impl World {
     /// The process that shows or prepares on some output dies.
     fn crash(&mut self, pick: usize, killed: bool) {
         let server = &self.fixture.server;
-        let mut live: Vec<u32> = server
+        let mut live: Vec<(u64, u32)> = server
             .candidates
             .values()
             .chain(server.active.values())
             .chain(server.groups.values().map(|group| &group.worker))
             .chain(server.group_candidates.values().map(|group| &group.worker))
             .filter(|worker| worker.exit.is_none())
-            .map(|worker| worker.owned.id())
+            .map(|worker| (worker.ticket.request, worker.owned.id()))
             .collect();
+        // In the order of their launches: numbers of processes repeat no order.
         live.sort_unstable();
-        if let Some(&pid) = live.get(pick % live.len().max(1)) {
+        if let Some(&(_, pid)) = live.get(pick % live.len().max(1)) {
             self.end(
                 pid,
                 if killed {
@@ -680,7 +675,6 @@ impl World {
     fn settle_past_backoff(&mut self, what: &str) {
         for _ in 0..4 {
             self.settle(what);
-            self.restock();
             let later = Instant::now() + Duration::from_secs(9);
             if let Err(error) = self.server().poll_owned_recovery_at(later) {
                 eprintln!("storm restart: {error:#}");
@@ -1113,6 +1107,38 @@ fn a_lost_display_never_refuses_the_change_of_a_separate_process() {
     a_lost_display_refuses_nothing(&["A"]);
 }
 
+/// A and B share a process, C joins them. While the process of all three
+/// prepares, A is removed and the shared one dies. The next `start` has
+/// nothing to show on A, so it owes A no change.
+///
+/// A known defect: it does, and that change never ends. Drop `should_panic`
+/// with its repair.
+#[test]
+#[should_panic(expected = "start owes the removed A a change")]
+fn a_start_owes_nothing_to_an_output_removed_while_its_change_prepared() {
+    let mut world = World::new();
+    let [first, _] = world.good.clone();
+    world.assign(&first, &["A", "B"]).unwrap();
+    world.settle("A and B share");
+    let shared = world.server().groups["auto-1"].worker.owned.id();
+    world.assign(&first, &["A", "C"]).unwrap();
+    for _ in 0..3 {
+        world.step();
+    }
+    assert!(world.server().group_candidates.contains_key("auto-1"));
+    world.remove(&["A"]).unwrap();
+    world.end(shared, rustix::process::Signal::TERM);
+    world.settle_past_backoff("the shared process died");
+    assert!(world.shows("B").is_some() && world.shows("C").is_some());
+    assert!(!world.server().rejections.owes("A"), "the removal ended it");
+    world.start().unwrap();
+    world.settle_past_backoff("the start");
+    assert!(
+        !world.server().rejections.owes("A"),
+        "start owes the removed A a change"
+    );
+}
+
 /// Orders of user commands and process ends, chosen by a fixed generator.
 /// After each run the desktop settles: launches end, and every enabled
 /// output on a plugged monitor shows its wallpaper or says why not.
@@ -1142,7 +1168,7 @@ fn run_order(seed: u64) {
         (state >> 33) as usize % bound
     };
     let mut world = World::new();
-    world.start_up = roll(5);
+    world.start_up.set(roll(5));
     let count = 2 + roll(2);
     let outputs = &OUTPUTS[..count];
     let mut story = Vec::new();
