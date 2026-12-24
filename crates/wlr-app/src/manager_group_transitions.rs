@@ -3439,6 +3439,11 @@ impl Server {
             let relaunches = self.relaunch_outputs(&previous, next, plan_outputs, &touched);
             touched.extend(relaunches);
         }
+        // A process can still run for an output that was removed before: this
+        // command is no longer about it.
+        touched.retain(|name| {
+            next.assignments.contains_key(name) || previous.assignments.contains_key(name)
+        });
         let intent = Intent {
             touched,
             again: intent.again.clone(),
