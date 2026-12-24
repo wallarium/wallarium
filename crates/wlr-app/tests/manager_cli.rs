@@ -169,6 +169,8 @@ impl Fixture {
                 "DBUS_SYSTEM_BUS_ADDRESS",
                 format!("unix:path={}", self.root.join("no-system-bus").display()),
             )
+            // The media players of the user are not asked either.
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("NIRI_SOCKET")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
