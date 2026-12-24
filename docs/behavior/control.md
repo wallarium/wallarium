@@ -566,6 +566,9 @@ FPS), защищает чужую правку тех же outputs, сделан
 - Ответ `changed`: `revision`, `outputs` (каждый кончится одним `transaction`), `without_effect` (принятые ключи,
   которые на такие обои не действуют) и `status`. Записан ли выбор в файл, говорит `status.config`.
 
+Из командной строки — `wallarium manager change`: объект без `type` из `--config FILE` или из стандартного
+ввода. Отказ печатается в JSON с `refused`, а в stderr — строка о каждом ключе: что исправить.
+
 Служба пока отвечает на `change` отказом `not-supported`: команда заменит `apply`, `set-assignment`,
 `set-wallpaper-audio`, `remove-assignment`, `set-property`, `select-preset`, `reset-properties`,
 `set-settings` и `desktop-policy`.

@@ -206,14 +206,15 @@ wallarium manager resume --output eDP-1
 wallarium manager stop                      # остановить обои (назначения сохраняются)
 wallarium manager start                     # снова запустить сохранённые назначения
 wallarium manager recover                   # перезапустить мониторы со сбоем
-wallarium manager apply  --config desired.json   # применить назначения из файла
+wallarium manager change --config change.json    # изменить обои и настройки из файла
 ```
 
 Команды сами находят работающую службу. Если она не запущена, они сообщают об этом и называют
 команду запуска. Чтобы обратиться не к службе своего сеанса, а к другой, укажите её каталог
 состояния в `--state-dir` или её сокет в `WLR_CONTROL_SOCKET`.
 
-`wallarium manager --help` описывает все команды и формат `desired.json`. Журнал службы:
+`wallarium manager --help` описывает все команды; о `change` — в разделе
+[Настройки из командной строки](configuration.md#настройки-из-командной-строки). Журнал службы:
 `journalctl --user -u wallarium.service`.
 
 `wallarium-picker` также принимает `--page catalog|monitors|settings` и
