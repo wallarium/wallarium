@@ -247,3 +247,57 @@ fn a_return_to_a_mode_starts_it_anew() {
         }
     }
 }
+
+/// An exact cap asks for no feedback, so a period reported before it, late or
+/// wrong, would hold its frames until the next change of the output mode.
+#[test]
+fn an_exact_cap_keeps_its_rate_whatever_period_the_divisor_was_told() {
+    // Feedback of a frame of the old mode comes after the change to the new one.
+    for (old_mhz, new_mhz, cap) in [
+        (60_000, 144_000, 30),
+        (60_000, 165_000, 30),
+        (120_000, 144_000, 60),
+    ] {
+        let start = Instant::now();
+        let old = refresh_period(Some(old_mhz));
+        let mut schedule = Schedule::new(start, cap);
+        schedule.set_period(old);
+        schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(old_mhz), None), true);
+        assert!(schedule.completed(start, start, PresentOutcome::Presented));
+        schedule.set_period(refresh_period(Some(new_mhz)));
+        schedule.set_pacing(pacing(cap, FpsMode::Cap, Some(new_mhz), None), true);
+        schedule.presented_feedback(old, None, None, start + old.unwrap());
+        assert_rate(&mut schedule, cap, &format!("{old_mhz} -> {new_mhz} mHz"));
+    }
+
+    // The compositor reports a period that is not the mode's.
+    let start = Instant::now();
+    let mode = Some(REFRESH_MHZ);
+    let mut schedule = Schedule::new(start, 60);
+    schedule.set_period(refresh_period(mode));
+    schedule.set_pacing(pacing(60, FpsMode::Cap, mode, None), true);
+    assert!(schedule.completed(start, start, PresentOutcome::Presented));
+    schedule.presented_feedback(
+        refresh_period(Some(60_000)),
+        None,
+        None,
+        start + Duration::from_millis(17),
+    );
+    schedule.set_pacing(pacing(50, FpsMode::Cap, mode, None), true);
+    assert_rate(&mut schedule, 50, "60 Hz reported on 120 Hz");
+}
+
+/// Presents at every deadline and expects `cap` frames a second.
+fn assert_rate(schedule: &mut Schedule, cap: u32, label: &str) {
+    const FRAMES: u32 = 600;
+    let first = schedule.next_frame;
+    for _ in 0..FRAMES {
+        let at = schedule.next_frame;
+        assert!(schedule.completed(at, at, PresentOutcome::Presented));
+    }
+    let rate = f64::from(FRAMES) / (schedule.next_frame - first).as_secs_f64();
+    assert!(
+        (rate - f64::from(cap)).abs() < f64::from(cap) * 0.01,
+        "{label}: {rate:.2} fps at cap {cap}"
+    );
+}

@@ -957,8 +957,8 @@ impl Schedule {
                 let period = if self.feedback_divisor().is_some() {
                     self.floor_period()
                 } else {
-                    // The grid and timer keep their existing pacing when switching rates.
-                    self.feedback_period.or(self.period)
+                    // Without feedback nothing would correct a reported period.
+                    self.period
                 };
                 if let (Some(divisor), Some(period)) = (self.floor, period) {
                     if self.timer_divisor && self.grid.is_none() {
