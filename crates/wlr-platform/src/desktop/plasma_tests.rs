@@ -279,7 +279,7 @@ fn plasma_session_reloads_the_script_when_the_wallpaper_type_changes() {
     assert_eq!(desktop.stacking("DP-1"), None);
     session.shown(2);
     session.stands(StackingRule::AboveManager);
-    assert!(session.wakes.count() >= 1);
+    wait_until("a changed profile wakes", || session.wakes.count() >= 1);
     assert_eq!(session.questions(), 1, "the same desktops");
 
     // The user chooses the engine's wallpaper type.

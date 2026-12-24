@@ -560,8 +560,15 @@ mod tests {
                 storm.push_str(&format!("{}\n", json!({"WindowClosed":{"id":id}})));
             }
         }
+        // The count passes its last value before the storm ends; one more window
+        // marks the end.
+        let mark = tiled(300, 2, 300, (900., 1000.));
+        storm.push_str(&format!(
+            "{}\n",
+            json!({"WindowOpenedOrChanged":{"window":mark}})
+        ));
         send.send(storm).unwrap();
-        wait_until("storm consumed", || monitor.status()["windows"] == 101);
+        wait_until("storm consumed", || monitor.status()["windows"] == 102);
         assert_eq!(
             wakes.count(),
             settled,
@@ -586,7 +593,7 @@ mod tests {
                 .and_then(|layout| layout.visibility)
                 == Some(BTreeMap::from([("A".to_owned(), Visibility::Fullscreen)]))
         });
-        assert!(wakes.count() > settled);
+        wait_until("the change wakes", || wakes.count() > settled);
         drop(send);
         drop(monitor);
         peer.join().unwrap();

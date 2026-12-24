@@ -408,6 +408,11 @@ fn desktop_sway_wakes_only_when_the_classification_changes() {
     wait_until("connected and classified", || {
         visibility(&monitor) == occluded
     });
+    // The adapter wakes after it publishes. Once it has read one more event, the
+    // wake for the classification is counted.
+    let title = json!({"change":"title","container":{}}).to_string();
+    sway.event(EVENT_WINDOW, &title);
+    wait_until("one more event read", || monitor.status()["events"] == 1);
     let settled = wakes.count();
     assert!(settled >= 1, "the first classification wakes");
     let seen = monitor
@@ -417,11 +422,10 @@ fn desktop_sway_wakes_only_when_the_classification_changes() {
 
     // Titles never re-query.
     let queries = sway.queries();
-    let title = json!({"change":"title","container":{}}).to_string();
     for _ in 0..100 {
         sway.event(EVENT_WINDOW, &title);
     }
-    wait_until("titles consumed", || monitor.status()["events"] == 100);
+    wait_until("titles consumed", || monitor.status()["events"] == 101);
     assert_eq!(sway.queries(), queries, "a title event costs no query");
 
     // A storm of events that re-query an unchanged tree.
@@ -434,9 +438,19 @@ fn desktop_sway_wakes_only_when_the_classification_changes() {
             _ => sway.event(EVENT_OUTPUT, r#"{"change":"unspecified"}"#),
         }
     }
-    wait_until("storm consumed and answered", || {
-        let status = monitor.status();
-        status["events"] == 300 && status["snapshots"] == json!(sway.queries())
+    // The events are counted before the query they ask for is sent. One more
+    // window under the covering one marks the end: once it is seen, every answer
+    // with the storm's tree has been judged.
+    wait_until("storm consumed", || monitor.status()["events"] == 301);
+    let windows = monitor.status()["windows"].clone();
+    {
+        let mut tree = sway.tree.lock().unwrap();
+        let nodes = workspace(&mut tree)["nodes"].as_array_mut().unwrap();
+        nodes.push(nodes[0].clone());
+    }
+    sway.event(EVENT_WINDOW, WINDOW_NEW);
+    wait_until("the mark answered", || {
+        monitor.status()["windows"] != windows
     });
     assert!(sway.queries() > queries, "the storm re-queried");
     assert_eq!(

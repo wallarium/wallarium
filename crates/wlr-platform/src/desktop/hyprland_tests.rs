@@ -343,10 +343,12 @@ fn desktop_hyprland_wakes_only_when_the_classification_changes() {
     wait_until("event socket accepted", || {
         hyprland.events.lock().unwrap().is_some()
     });
-    // The adapter wakes after it publishes (outside the lock), so the new
-    // classification can be read before the wake lands.
-    wait_until("the first classification wakes", || wakes.count() >= 1);
+    // The adapter wakes after it publishes. Once it has read one more event, the
+    // wake for the classification is counted.
+    hyprland.send("windowtitlev2>>5d1a00000010,settled\n");
+    wait_until("one more event read", || monitor.status()["events"] == 1);
     let settled = wakes.count();
+    assert!(settled >= 1, "the first classification wakes");
     let seen = monitor
         .changed_since(None)
         .map(|layout| (layout.epoch, layout.revision));
@@ -355,7 +357,7 @@ fn desktop_hyprland_wakes_only_when_the_classification_changes() {
     // Title changes never re-query.
     let queries = hyprland.queries();
     hyprland.send(&"windowtitlev2>>5d1a00000010,~/src\n".repeat(100));
-    wait_until("titles consumed", || monitor.status()["events"] == 100);
+    wait_until("titles consumed", || monitor.status()["events"] == 101);
     assert_eq!(hyprland.queries(), queries, "a title event costs no query");
 
     // A storm that re-queries unchanged clients.
@@ -366,14 +368,14 @@ fn desktop_hyprland_wakes_only_when_the_classification_changes() {
     }
     hyprland.send(&storm);
     // The adapter counts a chunk's events before it re-queries (the query
-    // opens the next loop turn), so `events == 300` alone can be seen while
+    // opens the next loop turn), so `events == 301` alone can be seen while
     // the last query is still pending. A title marker written only after the
     // whole storm is counted lands in a later read, which the adapter starts
-    // only after answering the storm's last chunk: 301 events means that
+    // only after answering the storm's last chunk: 302 events means that
     // query is done, and the marker itself asks nothing.
-    wait_until("storm consumed", || monitor.status()["events"] == 300);
+    wait_until("storm consumed", || monitor.status()["events"] == 301);
     hyprland.send("windowtitlev2>>5d1a00000010,marker\n");
-    wait_until("storm answered", || monitor.status()["events"] == 301);
+    wait_until("storm answered", || monitor.status()["events"] == 302);
     assert!(hyprland.queries() > queries, "the storm re-queried");
     assert_eq!(
         monitor.status()["snapshots"],

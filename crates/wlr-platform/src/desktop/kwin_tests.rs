@@ -401,15 +401,18 @@ fn desktop_kwin_session_loads_the_script_and_trusts_only_kwin() {
     assert!(settled >= 1);
 
     // An identical snapshot wakes nobody; a changed one does.
-    bus.snapshot(OWNER, SNAPSHOT_JSON);
-    wait_until("repeat consumed", || monitor.status()["snapshots"] == 2);
+    // The answer goes out after the wake.
+    let repeat = bus.snapshot(OWNER, SNAPSHOT_JSON);
+    wait_until("repeat answered", || {
+        bus.seen(|seen| seen.answered == [serial, repeat])
+    });
     assert_eq!(wakes.count(), settled);
     let mut root = fixture();
     root["outputs"][1]["desktop"] = json!("d2");
     bus.snapshot(OWNER, &root.to_string());
     let fullscreen = Some(outputs(&[("DP-1", Occluded), ("eDP-1", Fullscreen)]));
     wait_until("fullscreen", || visibility(&monitor) == fullscreen);
-    assert!(wakes.count() > settled);
+    wait_until("one wake", || wakes.count() == settled + 1);
 
     // A malformed snapshot makes every output unknown until the next one.
     bus.snapshot(OWNER, "{\"version\":1");
