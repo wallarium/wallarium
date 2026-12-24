@@ -169,6 +169,8 @@ impl Fixture {
                 "DBUS_SYSTEM_BUS_ADDRESS",
                 format!("unix:path={}", self.root.join("no-system-bus").display()),
             )
+            // The media players of the user are not asked either.
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("NIRI_SOCKET")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
@@ -609,6 +611,7 @@ fn restart_keeps_a_protocol_stop_until_a_choice() {
     for name in ["CPU-1", "CPU-2"] {
         assert_eq!(named(&reply["status"], name)["enabled"], true, "{reply}");
     }
+    retired(&fixture);
     fixture.stop_controller();
 }
 
@@ -726,6 +729,7 @@ fn stop_survives_a_restart_and_a_reboot_and_start_survives_a_reboot() {
     fixture.serve();
     assert_enabled(&fixture, "CPU-1", true);
     assert_enabled(&fixture, "CPU-2", true);
+    retired(&fixture);
     fixture.stop_controller();
 }
 
@@ -1110,6 +1114,7 @@ fn cli_change_names_a_wallpaper_that_is_not_here() {
         stderr.contains("CPU-1") && stderr.contains("nowhere"),
         "{stderr}"
     );
+    retired(&fixture);
     fixture.stop_controller();
 }
 
