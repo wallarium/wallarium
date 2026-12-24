@@ -16,7 +16,10 @@ pub(crate) mod supervisor;
 const STOP_PREFIX: &str = "WLR_CAPS_STOP1 ";
 const STOP_LINE_MAX: usize = 512;
 const HOST_LEASE: Duration = Duration::from_secs(5);
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// What a browser that goes, or one of its views, may take at most. Nothing healthy comes
+/// near it: only the end itself, which the kernel tells, says that it is gone, and this
+/// says that it hangs (decision `web/browser-leaves-by-event`).
+pub(crate) const LEAVING_LIMIT: Duration = Duration::from_secs(10);
 const FORWARD_MAX: usize = 16384;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,8 +27,8 @@ enum StopCause {
     HostEof,
     HostReadError,
     HostLeaseExpired,
-    SandboxInputClosed,
-    SandboxInputError,
+    /// The sandbox took no more commands and did not end either.
+    SandboxHung,
     ChildExit,
     ChildSignal,
 }
@@ -51,8 +54,7 @@ impl StopCause {
             Self::HostEof => "host_eof",
             Self::HostReadError => "host_read_error",
             Self::HostLeaseExpired => "host_lease_expired",
-            Self::SandboxInputClosed => "sandbox_input_closed",
-            Self::SandboxInputError => "sandbox_input_error",
+            Self::SandboxHung => "sandbox_hung",
             Self::ChildExit => "child_exit",
             Self::ChildSignal => "child_signal",
         }
@@ -69,7 +71,8 @@ struct Forwarding {
     queued: Vec<u8>,
     last_host: Instant,
     first: Option<FirstStop>,
-    close_started: Option<Instant>,
+    /// Since when the sandbox takes no commands: it is ending, and its exit tells how.
+    leaving: Option<Instant>,
 }
 impl Forwarding {
     fn new(now: Instant) -> Self {
@@ -77,7 +80,7 @@ impl Forwarding {
             queued: Vec::with_capacity(FORWARD_MAX),
             last_host: now,
             first: None,
-            close_started: None,
+            leaving: None,
         }
     }
     fn note(
@@ -117,29 +120,19 @@ impl Forwarding {
             observe,
         );
     }
-    /// Same read -> lease -> close/grace -> write order as the bootstrap loop.
+    /// Moves commands from the host to the sandbox. True when the sandbox must be killed:
+    /// the host is gone or silent and nobody needs the browser, or it hangs in its end.
     /// The supplied clock makes this production path controllable without sleeping in CPU controls.
-    #[cfg(test)]
     fn step<R: Read, W: Write>(
-        &mut self,
-        source: &mut R,
-        sink: &mut Option<W>,
-        now: impl FnMut() -> Instant,
-        observe: &mut impl FnMut(FirstStop),
-    ) -> Result<bool, WebError> {
-        self.step_observing_close(source, sink, now, observe, &mut |_, _| {})
-    }
-    fn step_observing_close<R: Read, W: Write>(
         &mut self,
         source: &mut R,
         sink: &mut Option<W>,
         mut now: impl FnMut() -> Instant,
         observe: &mut impl FnMut(FirstStop),
-        closing: &mut impl FnMut(FirstStop, Instant),
-    ) -> Result<bool, WebError> {
+    ) -> bool {
         let mut bytes = [0; 8192];
         let available = FORWARD_MAX - self.queued.len();
-        if self.first.is_none() && available > 0 {
+        if self.first.is_none() && self.leaving.is_none() && available > 0 {
             let limit = available.min(bytes.len());
             match source.read(&mut bytes[..limit]) {
                 Ok(0) => self.note(StopCause::HostEof, None, now(), observe),
@@ -157,44 +150,34 @@ impl Forwarding {
             }
         }
         let at = now();
-        if available == 0 && self.first.is_none() {
+        if let Some(since) = self.leaving {
+            if at.duration_since(since) >= LEAVING_LIMIT {
+                self.note(StopCause::SandboxHung, None, at, observe);
+            }
+        } else if available == 0 {
             // Pause host lease accounting while a full queue prevents reading.
             self.last_host = at;
         } else if at.duration_since(self.last_host) > HOST_LEASE {
             self.note(StopCause::HostLeaseExpired, None, at, observe);
         }
-        if let Some(first) = self.first {
-            let since = match self.close_started {
-                Some(since) => since,
-                None => {
-                    let since = now();
-                    self.close_started = Some(since);
-                    // Original close-grace anchor, reported before closing the sink.
-                    closing(first, since);
-                    since
-                }
-            };
-            sink.take();
-            if now().duration_since(since) >= CLOSE_GRACE {
-                return Ok(true);
-            }
+        if self.first.is_some() {
+            return true;
         }
-        if self.first.is_none() && !self.queued.is_empty() {
-            match sink.as_mut().ok_or(WebError::Stopped)?.write(&self.queued) {
-                Ok(0) => self.note(StopCause::SandboxInputClosed, None, now(), observe),
-                Ok(count) => {
+        if !self.queued.is_empty()
+            && let Some(pipe) = sink
+        {
+            match pipe.write(&self.queued) {
+                Ok(count) if count > 0 => {
                     self.queued.drain(..count);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => self.note(
-                    StopCause::SandboxInputError,
-                    error.raw_os_error(),
-                    now(),
-                    observe,
-                ),
+                Ok(_) | Err(_) => {
+                    sink.take();
+                    self.leaving = Some(at);
+                }
             }
         }
-        Ok(false)
+        false
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -635,13 +618,12 @@ fn supervise(
     source: &mut File,
     sink: impl Write,
     read_counts: impl Fn() -> ResourceCounts,
-    mut outcomes: supervisor::Reports,
+    outcomes: supervisor::Reports,
     mut report_pipe: Option<File>,
     scope_ends_with_wrapper: bool,
 ) -> Result<i32, WebError> {
     let mut sink = Some(sink);
     let mut forwarding = Forwarding::new(Instant::now());
-    let mut close_timed_out = false;
     loop {
         if let Some(status) = child.try_wait()? {
             forwarding.child_exit(status, Instant::now(), &mut |first| {
@@ -660,12 +642,7 @@ fn supervise(
             }
             report_pipe.take(); // No diagnostic endpoint outlives final child observation.
             if scope_ends_with_wrapper {
-                await_host_close(source, CLOSE_GRACE);
-            }
-            if close_timed_out {
-                return Err(WebError::Limit(
-                    "host EOF/lease expired; close grace exhausted; sandbox reaped",
-                ));
+                await_host_close(source, LEAVING_LIMIT);
             }
             if status.success() {
                 return Ok(0);
@@ -676,21 +653,14 @@ fn supervise(
                 counts,
             ));
         }
-        if forwarding.step_observing_close(
-            source,
-            &mut sink,
-            Instant::now,
-            &mut |first| {
-                emit_stop(
-                    &mut report_pipe,
-                    &stop_line(first, "first", None, ResourceCounts::default()),
-                );
-            },
-            &mut |first, since| outcomes.closing(first.cause, since),
-        )? {
+        if forwarding.step(source, &mut sink, Instant::now, &mut |first| {
+            emit_stop(
+                &mut report_pipe,
+                &stop_line(first, "first", None, ResourceCounts::default()),
+            );
+        }) {
             let _ = child.kill();
             child.wait()?; // try_wait returns this status on the next iteration.
-            close_timed_out = true;
         } else {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1174,37 +1144,6 @@ mod classification_tests {
             ),
             78
         );
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod supervisor_fixture {
-    use super::*;
-    use rustix::process::Signal;
-    use std::ffi::c_int;
-    use std::os::unix::process::ExitStatusExt;
-
-    #[allow(
-        unsafe_code,
-        reason = "redirect stdout inside the isolated supervisor probe"
-    )]
-    pub(crate) fn report_oom_to_status_pipe_and_exit() -> ! {
-        unsafe extern "C" {
-            fn dup2(old_fd: c_int, new_fd: c_int) -> c_int;
-        }
-
-        // SAFETY: Both descriptors are open in the probe. The test harness has
-        // already printed its startup output, and this function exits the probe.
-        assert_eq!(unsafe { dup2(2, 1) }, 1);
-        let counts = ResourceCounts {
-            oom: Some(1),
-            oom_kill: Some(1),
-            pids_max: Some(0),
-        };
-        let cause = StopCause::ChildSignal;
-        let status = ExitStatus::from_raw(Signal::KILL.as_raw());
-        supervisor::Reports::new().final_child(cause, status, counts, &mut None);
-        std::process::exit(wrapper_exit_code(status, Some(cause), counts));
     }
 }
 

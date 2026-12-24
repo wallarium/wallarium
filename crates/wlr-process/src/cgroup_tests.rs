@@ -782,3 +782,23 @@ fn a_fixture_is_removed_with_its_stand_in_interfaces() {
     group.remove_empty().expect("removed");
     assert!(!scratch.0.join("g").exists());
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn the_wait_for_an_empty_group_ends_with_it_or_at_the_deadline() {
+    let scratch = Scratch::new("wait-empty");
+    let path = scratch.0.join("g");
+    std::fs::create_dir(&path).expect("group directory");
+    events(&path, "populated 1\nfrozen 0\n");
+    let group = Group::fixture(scratch.open(), "g").expect("fixture");
+    let limit = std::time::Duration::from_millis(30);
+    assert!(!group.wait_empty(Instant::now() + limit).expect("waited"));
+    let emptied = std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        events(&path, "populated 0\nfrozen 0\n");
+    });
+    let long = Instant::now() + std::time::Duration::from_secs(30);
+    assert!(group.wait_empty(long).expect("waited"));
+    emptied.join().expect("emptied");
+    assert!(group.wait_empty(Instant::now()).expect("empty already"));
+}

@@ -103,37 +103,18 @@ impl Peer {
             .write_all(&header.encode())
             .unwrap();
     }
-    fn closing(&self, deadline: u64, cause: u64) -> Header {
+    fn final_record(&self, cause: u64, signal: bool, status: u64, count_bits: [u64; 3]) -> Header {
         Header {
             kind: crate::cef_ipc::Kind::Supervisor,
             generation: u64::from(self.pid),
-            sequence: 2 | (1 << 4) | (cause << 6),
-            nanos: deadline,
-            width: 0,
-            height: 0,
-            payload: 0,
-        }
-    }
-    fn final_record(
-        &self,
-        deadline: u64,
-        cause: u64,
-        signal: bool,
-        status: u64,
-        count_bits: [u64; 3],
-    ) -> Header {
-        Header {
-            kind: crate::cef_ipc::Kind::Supervisor,
-            generation: u64::from(self.pid),
-            sequence: 2
-                | (2 << 4)
+            sequence: 3
                 | (cause << 6)
                 | ((if signal { 2 } else { 1 }) << 10)
                 | (status << 12)
                 | (count_bits[0] << 20)
                 | (count_bits[1] << 34)
                 | (count_bits[2] << 48),
-            nanos: deadline,
+            nanos: 0,
             width: 0,
             height: 0,
             payload: 0,
@@ -217,7 +198,7 @@ impl Drop for Peer {
 #[test]
 fn final_precedes_delayed_wrapper_exit_and_only_authorizes_retirement_entry() {
     let mut peer = Peer::new();
-    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
     assert!(peer.health(0).is_err());
     assert_eq!(
         peer.owner.recovery_reason(),
@@ -271,7 +252,7 @@ fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
     for _ in 0..3 {
         peer.send(Peer::heartbeat());
     }
-    peer.send(peer.final_record(0, 7, false, 1, [1; 3]));
+    peer.send(peer.final_record(7, false, 1, [1; 3]));
 
     assert!(
         peer.owner
@@ -337,7 +318,7 @@ fn resolved_resource_counts_gate_recovery() {
         let mut peer = Peer::new();
         peer.owner.instance.oom_events = Some(counters(memory));
         peer.owner.instance.pids_events = Some(counters(pids));
-        peer.send(peer.final_record(0, 7, false, 0, final_counts));
+        peer.send(peer.final_record(7, false, 0, final_counts));
         let error = peer.health(0).unwrap_err();
         assert!(matches!(&error, WebError::Browser(_)), "{error:?}");
         assert_eq!(
@@ -367,8 +348,7 @@ fn oom_before_ready_with_contained_counter_fds() {
     );
     peer.kill_wrapper();
     close(peer.status.take());
-    peer.health(1).unwrap();
-    assert!(matches!(peer.health(202), Err(WebError::MemoryExhausted)));
+    assert!(matches!(peer.health(1), Err(WebError::MemoryExhausted)));
     assert!(!peer.owner.instance.caps_verified);
     assert!(peer.owner.instance.supervisor.final_reason().is_none());
     assert_eq!(peer.owner.recovery_reason(), None);
@@ -397,7 +377,7 @@ fn systemd_final_after_reap_can_supply_counts_before_verified_ready() {
             payload: 0,
         });
         peer.send(Peer::heartbeat());
-        peer.send(peer.final_record(0, 8, true, if exhausted { 15 } else { 9 }, counts));
+        peer.send(peer.final_record(8, true, if exhausted { 15 } else { 9 }, counts));
         close(peer.status.take());
 
         let error = peer.health(0).unwrap_err();
@@ -419,14 +399,15 @@ fn failed_host_pread_uses_final_or_leaves_counts_unknown() {
         peer.owner.instance.oom_events = Some(memory);
         peer.owner.instance.pids_events = None;
         if final_arrives {
-            peer.send(peer.final_record(0, 8, true, 9, [5, 3, 1]));
+            peer.send(peer.final_record(8, true, 9, [5, 3, 1]));
         }
         close(peer.status.take());
         let error = if final_arrives {
             peer.health(0).unwrap_err()
         } else {
             peer.health(0).unwrap();
-            peer.health(201).unwrap_err()
+            peer.health(cef_caps::LEAVING_LIMIT.as_millis() as u64)
+                .unwrap_err()
         };
         if final_arrives {
             assert!(matches!(error, WebError::MemoryExhausted));
@@ -456,7 +437,7 @@ fn stop_after_oom_propagates_a_typed_error_through_retirement() {
         if use_final {
             let (memory, _writer) = std::io::pipe().unwrap();
             peer.owner.instance.oom_events = Some(File::from(OwnedFd::from(memory)));
-            peer.send(peer.final_record(0, 8, true, 15, [3, 4, 1]));
+            peer.send(peer.final_record(8, true, 15, [3, 4, 1]));
         } else {
             peer.owner.instance.oom_events = Some(counters(b"oom 2\noom_kill 3\n"));
         }
@@ -486,58 +467,23 @@ fn stop_after_oom_propagates_a_typed_error_through_retirement() {
     }
 }
 
+/// The host ends the browser itself and needs no goodbye from it.
 #[test]
-fn stop_drains_full_status_pipe_before_wrapper_exit_to_receive_oom_final() {
-    const PROBE: &str = "WLR_TEST_STOP_FULL_STATUS_PIPE";
-    const TEST: &str = concat!(
-        "cef_session::supervisor_health_tests::",
-        "stop_drains_full_status_pipe_before_wrapper_exit_to_receive_oom_final"
-    );
-    if std::env::var_os(PROBE).is_some() {
-        // Wait for the session's shutdown command before attempting Final delivery.
-        std::io::stdin().lock().read_exact(&mut [0]).unwrap();
-        cef_caps::supervisor_fixture::report_oom_to_status_pipe_and_exit();
-    }
-
-    let (output, writer) = std::io::pipe().unwrap();
-    let output = File::from(OwnedFd::from(output));
-    let writer = File::from(OwnedFd::from(writer));
-    for fd in [&output, &writer] {
-        let flags = rustix::fs::fcntl_getfl(fd).unwrap();
-        rustix::fs::fcntl_setfl(fd, flags | OFlags::NONBLOCK).unwrap();
-    }
-    let heartbeat = Peer::heartbeat().encode();
-    loop {
-        match rustix::io::write(&writer, &heartbeat) {
-            Ok(HEADER_BYTES) => {}
-            Err(rustix::io::Errno::AGAIN) => break,
-            result => panic!("filling the status pipe: {result:?}"),
-        }
-    }
-
-    let mut owner = CefInstance::inert();
-    owner.instance.terminal = None;
-    owner.instance.cleanup_failure = None;
-    owner.instance.output = output;
-    let (memory, _memory_writer) = std::io::pipe().unwrap();
-    let memory = File::from(OwnedFd::from(memory));
-    assert!(rustix::io::pread(&memory, &mut [0], 0).is_err());
-    owner.instance.oom_events = Some(memory);
-
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST])
-        .env(PROBE, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(writer))
+fn stop_ends_a_browser_that_ignores_it_without_an_error() {
+    let mut peer = Peer::new();
+    let mut child = Command::new("/usr/bin/sh")
+        .args(["-c", "trap '' TERM HUP; echo; while :; do sleep 9; done"])
+        .env_clear()
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    owner.instance.input = Some(File::from(OwnedFd::from(child.stdin.take().unwrap())));
-    owner.instance.supervisor.bind(child.id());
-    owner.instance.child = Some(child);
-
-    let error = owner.stop().expect_err("the wrapper reported a scope OOM");
-    assert!(matches!(error, WebError::MemoryExhausted), "{error:?}");
+    child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+    peer.kill_wrapper();
+    peer.owner.instance.child = Some(child);
+    let since = Instant::now();
+    peer.owner.stop().unwrap();
+    assert!(since.elapsed() < Duration::from_secs(1));
+    assert!(peer.owner.instance.child.is_none());
 }
 
 #[test]
@@ -642,7 +588,7 @@ fn unreadable_host_counters_preserve_the_highest_known_values() {
     let before = peer.owner.instance.capture_terminal_counts();
     peer.owner.instance.oom_events = None;
     peer.owner.instance.pids_events = None;
-    peer.send(peer.final_record(0, 8, true, 9, [2, 4, 2]));
+    peer.send(peer.final_record(8, true, 9, [2, 4, 2]));
     assert!(matches!(peer.health(0), Err(WebError::MemoryExhausted)));
     assert_eq!(
         peer.owner.instance.terminal_counts(),
@@ -655,17 +601,15 @@ fn unreadable_host_counters_preserve_the_highest_known_values() {
 }
 
 #[test]
-fn late_host_drains_expired_closing_at_budget_edge_then_already_written_final() {
+fn a_late_host_drains_older_statuses_and_then_the_written_final() {
     let mut peer = Peer::new();
-    let old_deadline = peer.mono - 10_000_000_000;
-    for _ in 0..3 {
+    for _ in 0..4 {
         peer.send(Peer::heartbeat());
     }
-    peer.send(peer.closing(old_deadline, 3));
-    peer.send(peer.final_record(old_deadline, 3, true, 9, [1; 3]));
-    peer.health(0).unwrap();
+    peer.send(peer.final_record(3, true, 9, [1; 3]));
+    peer.health(60_000).unwrap();
     assert_eq!(peer.owner.recovery_reason(), None);
-    assert!(peer.health(1).is_err());
+    assert!(peer.health(60_001).is_err());
     assert_eq!(
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::TransportDisconnected)
@@ -673,71 +617,28 @@ fn late_host_drains_expired_closing_at_budget_edge_then_already_written_final() 
     peer.retire();
 }
 #[test]
-fn earliest_eof_anchor_duplicate_and_heartbeat_cannot_renew_delivery() {
+fn a_browser_that_goes_is_waited_for_until_it_hangs_and_nothing_renews_that() {
     let mut peer = Peer::new();
-    let expired = peer.mono - 10_000_000_000;
-    peer.owner.instance.disconnected_since = Some(peer.time);
-    peer.send(peer.closing(expired, 3));
-    peer.health(199).unwrap();
-    peer.send(peer.closing(expired, 3));
-    peer.send(Peer::heartbeat());
-    assert!(peer.health(201).is_err());
+    peer.owner.instance.leaving_since = Some(peer.time);
+    let limit = cef_caps::LEAVING_LIMIT.as_millis() as u64;
+    for millis in [201, 2_001, limit - 1] {
+        peer.send(Peer::heartbeat());
+        peer.health(millis).unwrap();
+    }
+    assert!(peer.health(limit).is_err());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 }
 #[test]
-fn original_unexpired_grace_bridges_early_eof_but_missing_final_is_fatal() {
-    let mut peer = Peer::new();
-    let deadline = peer.mono + 2_000_000_000;
-    peer.owner.instance.disconnected_since = Some(peer.time - Duration::from_secs(1));
-    peer.send(peer.closing(deadline, 3));
-    peer.health(0).unwrap();
-    peer.health(1999).unwrap();
-    peer.health(2200).unwrap();
-    assert!(peer.health(2201).is_err());
-    assert_eq!(peer.owner.recovery_reason(), None);
-    peer.retire();
-}
-#[test]
-fn fresh_record_clock_accepts_closing_created_after_initial_poll_sample() {
-    let mut peer = Peer::new();
-    peer.send(peer.closing(peer.mono + 2_001_000_000, 3));
-    let mut calls = 0;
-    let time = peer.time;
-    let mono = peer.mono;
-    peer.owner
-        .instance
-        .health_with_clock(&mut peer.owner.views, || {
-            calls += 1;
-            let offset = if calls == 1 { 0 } else { 1 };
-            (
-                time + Duration::from_millis(offset),
-                mono + offset * 1_000_000,
-            )
-        })
-        .unwrap();
-    assert!(calls >= 3);
-    peer.retire();
-}
-#[test]
-fn malformed_truncated_wrong_pid_future_and_conflicting_final_are_fatal() {
-    for kind in 0..6 {
+fn malformed_truncated_wrong_pid_and_second_final_are_fatal() {
+    for kind in 0..4 {
         let mut peer = Peer::new();
-        let deadline = peer.mono + 2_000_000_000;
-        let mut header = peer.closing(deadline, 3);
+        let mut header = peer.final_record(3, true, 9, [1; 3]);
         match kind {
             0 => header.generation += 1,
             1 => header.sequence |= 1 << 63,
-            2 => header.nanos += 1,
-            3 => {
-                peer.send(header);
-                header.nanos -= 1;
-            }
-            4 => {
-                peer.send(header);
-                header = peer.final_record(deadline, 1, false, 0, [1; 3]);
-            }
-            5 => header.nanos = u64::MAX,
+            2 => header.nanos = 1,
+            3 => peer.send(header),
             _ => unreachable!(),
         }
         peer.send(header);
@@ -746,7 +647,7 @@ fn malformed_truncated_wrong_pid_future_and_conflicting_final_are_fatal() {
         peer.retire();
     }
     let mut peer = Peer::new();
-    let bytes = peer.final_record(0, 7, false, 0, [1; 3]).encode();
+    let bytes = peer.final_record(7, false, 0, [1; 3]).encode();
     peer.status
         .as_mut()
         .unwrap()
@@ -765,7 +666,7 @@ fn malformed_truncated_wrong_pid_future_and_conflicting_final_are_fatal() {
 fn partial_status_cannot_become_heartbeat_or_wrapper_success_recovery() {
     for exited in [false, true] {
         let mut peer = Peer::new();
-        let bytes = peer.final_record(0, 7, false, 0, [1; 3]).encode();
+        let bytes = peer.final_record(7, false, 0, [1; 3]).encode();
         peer.status
             .as_mut()
             .unwrap()
@@ -784,12 +685,13 @@ fn partial_status_cannot_become_heartbeat_or_wrapper_success_recovery() {
 }
 
 #[test]
-fn unknown_bare_status_and_frame_eof_keep_the_original_200ms_failure() {
+fn a_closed_channel_without_a_final_fails_only_when_the_browser_hangs() {
     let mut peer = Peer::new();
     close(peer.status.take());
+    let limit = cef_caps::LEAVING_LIMIT.as_millis() as u64;
     peer.health(0).unwrap();
-    peer.health(200).unwrap();
-    assert!(peer.health(201).is_err());
+    peer.health(limit - 1).unwrap();
+    assert!(peer.health(limit).is_err());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
     let mut peer = Peer::new();
@@ -802,7 +704,7 @@ fn unknown_bare_status_and_frame_eof_keep_the_original_200ms_failure() {
             .unwrap(),
         CefPoll::Pending
     ));
-    peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
+    peer.owner.instance.leaving_since = Some(Instant::now() - cef_caps::LEAVING_LIMIT);
     assert!(
         peer.owner
             .view_mut(crate::CefViewId::FIRST)
@@ -813,29 +715,15 @@ fn unknown_bare_status_and_frame_eof_keep_the_original_200ms_failure() {
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 }
+/// The whole sandbox ends after the helper, and a busy machine takes its time for that.
 #[test]
-fn frame_eof_uses_valid_closing_then_final_without_new_wait_window() {
+fn a_final_a_second_after_the_first_closed_channel_allows_another_browser() {
     let mut peer = Peer::new();
-    let kernel = crate::audio::monotonic_nanos();
-    peer.send(peer.closing(kernel + 2_000_000_000, 3));
     close(peer.frame.take());
-    peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
-    assert!(matches!(
-        peer.owner
-            .view_mut(crate::CefViewId::FIRST)
-            .unwrap()
-            .poll_frame()
-            .unwrap(),
-        CefPoll::Pending
-    ));
-    peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
-    assert!(
-        peer.owner
-            .view_mut(crate::CefViewId::FIRST)
-            .unwrap()
-            .poll_frame()
-            .is_err()
-    );
+    peer.owner.instance.leaving_since = Some(Instant::now() - Duration::from_secs(1));
+    assert!(peer.poll_pending(false).unwrap());
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
+    assert!(peer.poll_pending(false).is_err());
     assert_eq!(
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::TransportDisconnected)
@@ -846,7 +734,7 @@ fn frame_eof_uses_valid_closing_then_final_without_new_wait_window() {
 fn deadline_user_stop_and_forged_stderr_cannot_resurrect() {
     let mut peer = Peer::new();
     peer.owner.instance.deadline = Some(peer.time + Duration::from_millis(1));
-    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
     assert!(matches!(
         peer.health(1),
         Err(WebError::Limit("CEF session deadline exceeded"))
@@ -857,11 +745,14 @@ fn deadline_user_stop_and_forged_stderr_cannot_resurrect() {
     peer.owner.instance.stop_diagnostics.feed(format!("WLR_CAPS_STOP1 {{\"pid\":{},\"phase\":\"final\",\"first\":\"host_lease_expired\",\"host_age_ms\":6000,\"queued\":0,\"io_errno\":null,\"child_code\":0,\"child_signal\":null,\"oom\":0,\"oom_kill\":0,\"pids_max\":0}}\n", peer.pid).as_bytes());
     close(peer.status.take());
     peer.health(0).unwrap();
-    assert!(peer.health(201).is_err());
+    assert!(
+        peer.health(cef_caps::LEAVING_LIMIT.as_millis() as u64)
+            .is_err()
+    );
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
     let mut peer = Peer::new();
-    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
     // Closing actual owned cat stdin lets stop reap it normally; unread Final must
     // not reopen a stopped owner or confer a retry token after explicit Stop.
     close(peer.owner.instance.child.as_mut().unwrap().stdin.take());
@@ -888,8 +779,7 @@ fn wrapper_exit0_without_final_recovers_only_with_clean_caps() {
         close(wrapper.stdin.take());
         assert!(wrapper.wait().unwrap().success());
         peer.owner.instance.child = Some(wrapper);
-        peer.health(0).unwrap();
-        assert!(peer.health(201).is_err());
+        assert!(peer.health(0).is_err(), "nobody can tell more");
         assert_eq!(
             peer.owner.recovery_reason(),
             clean.then_some(CefRecoveryReason::TransportDisconnected)
@@ -914,7 +804,7 @@ fn pending_real_priority_does_not_preempt_buffered_final_on_closed_control() {
         )
         .unwrap();
     peer.close_control();
-    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
     assert!(
         peer.owner
             .view_mut(crate::CefViewId::FIRST)
@@ -957,10 +847,10 @@ fn actual_setters_retain_requests_on_broken_pipe_before_final_classification() {
             assert_eq!(peer.owner.instance.spectrum_generation, 7);
         }
         assert!(peer.owner.instance.priority.pending());
-        assert!(peer.owner.instance.disconnected_since.is_some());
+        assert!(peer.owner.instance.leaving_since.is_some());
         assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
-        peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+        peer.send(peer.final_record(7, false, 0, [1; 3]));
         assert!(
             peer.owner
                 .view_mut(crate::CefViewId::FIRST)
@@ -982,8 +872,11 @@ fn command_broken_pipe_without_final_is_bounded_and_other_write_error_is_fatal()
     peer.owner
         .set_spectrum_state(crate::AudioState::Running, 7)
         .unwrap();
-    peer.owner.instance.disconnected_since = Some(peer.time);
-    assert!(peer.health(201).is_err());
+    peer.owner.instance.leaving_since = Some(peer.time);
+    assert!(
+        peer.health(cef_caps::LEAVING_LIMIT.as_millis() as u64)
+            .is_err()
+    );
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
     let mut peer = Peer::new();
@@ -995,7 +888,7 @@ fn command_broken_pipe_without_final_is_bounded_and_other_write_error_is_fatal()
     );
     assert!(peer.owner.instance.terminal.is_some());
     assert_eq!(peer.owner.recovery_reason(), None);
-    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
     assert!(
         peer.owner
             .view_mut(crate::CefViewId::FIRST)
@@ -1007,7 +900,7 @@ fn command_broken_pipe_without_final_is_bounded_and_other_write_error_is_fatal()
     peer.retire();
 }
 #[test]
-fn valid_closing_skips_pending_outgoing_and_direct_sample_failure_has_no_retry_token() {
+fn a_closed_control_keeps_the_pending_command_until_the_final() {
     let mut peer = Peer::new();
     peer.owner
         .set_spectrum_state(crate::AudioState::Running, 7)
@@ -1019,12 +912,11 @@ fn valid_closing_skips_pending_outgoing_and_direct_sample_failure_has_no_retry_t
             .submit_spectrum(&[0.0; 128], 7, Instant::now())
             .unwrap()
     );
-    assert!(peer.owner.instance.disconnected_since.is_some());
+    assert!(peer.owner.instance.leaving_since.is_some());
     assert!(peer.owner.instance.terminal.is_none());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
     let mut peer = Peer::new();
-    let kernel = crate::audio::monotonic_nanos();
     peer.owner
         .instance
         .priority
@@ -1038,10 +930,9 @@ fn valid_closing_skips_pending_outgoing_and_direct_sample_failure_has_no_retry_t
         )
         .unwrap();
     peer.close_control();
-    peer.send(peer.closing(kernel + 2_000_000_000, 3));
     assert!(peer.poll_pending(false).unwrap());
     assert!(peer.owner.instance.terminal.is_none() && peer.owner.instance.priority.pending());
-    peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
+    peer.send(peer.final_record(3, true, 9, [1; 3]));
     assert!(
         peer.owner
             .view_mut(crate::CefViewId::FIRST)
@@ -1067,18 +958,18 @@ fn pcm_header() -> Header {
     }
 }
 #[test]
-fn clean_pcm_eof_during_closing_waits_for_final_in_frame_and_audio_poll() {
+fn clean_pcm_eof_waits_for_final_in_frame_and_audio_poll() {
     for audio in [false, true] {
         let mut peer = Peer::new();
         let writer = peer.pcm_pipe();
         close(Some(writer));
         close(peer.frame.take());
-        let kernel = crate::audio::monotonic_nanos();
-        peer.send(peer.closing(kernel + 2_000_000_000, 3));
+        assert!(peer.poll_pending(audio).unwrap());
+        peer.owner.instance.leaving_since = Some(Instant::now() - Duration::from_secs(1));
         assert!(peer.poll_pending(audio).unwrap());
         assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
-        peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
+        peer.send(peer.final_record(3, true, 9, [1; 3]));
         assert!(peer.poll_pending(audio).is_err());
         assert_eq!(
             peer.owner.recovery_reason(),
@@ -1088,23 +979,13 @@ fn clean_pcm_eof_during_closing_waits_for_final_in_frame_and_audio_poll() {
     }
 }
 #[test]
-fn clean_pcm_eof_without_final_cannot_extend_closing_or_bare_delivery() {
+fn clean_pcm_eof_without_final_fails_only_when_the_browser_hangs() {
     for audio in [false, true] {
         let mut peer = Peer::new();
         let writer = peer.pcm_pipe();
         close(Some(writer));
-        peer.time = Instant::now();
-        peer.mono = crate::audio::monotonic_nanos();
-        peer.send(peer.closing(peer.mono + 2_000_000_000, 3));
         assert!(peer.poll_pending(audio).unwrap());
-        assert!(peer.health(2201).is_err());
-        assert_eq!(peer.owner.recovery_reason(), None);
-        peer.retire();
-        let mut peer = Peer::new();
-        let writer = peer.pcm_pipe();
-        close(Some(writer));
-        assert!(peer.poll_pending(audio).unwrap());
-        peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
+        peer.owner.instance.leaving_since = Some(Instant::now() - cef_caps::LEAVING_LIMIT);
         assert!(peer.poll_pending(audio).is_err());
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.retire();
@@ -1125,10 +1006,8 @@ fn actual_truncated_pcm_header_and_payload_stay_fatal_even_with_buffered_final()
                     writer.write_all(&header[..31]).unwrap();
                 }
                 close(Some(writer));
-                let kernel = crate::audio::monotonic_nanos();
-                peer.send(peer.closing(kernel + 2_000_000_000, 3));
                 if final_queued {
-                    peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
+                    peer.send(peer.final_record(3, true, 9, [1; 3]));
                 }
                 let polled = peer.poll_pending(audio);
                 assert!(
@@ -1149,7 +1028,7 @@ fn final_defers_non_eof_partial_pcm_then_accepts_completed_valid_packet() {
         let mut writer = peer.pcm_pipe();
         let header = pcm_header().encode();
         writer.write_all(&header[..31]).unwrap();
-        peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+        peer.send(peer.final_record(7, false, 0, [1; 3]));
         assert!(peer.poll_pending(audio).unwrap());
         assert_eq!(peer.owner.instance.pcm_header_bytes.len(), 31);
         assert!(peer.owner.instance.terminal.is_none());
@@ -1169,10 +1048,13 @@ fn final_defers_non_eof_partial_pcm_then_accepts_completed_valid_packet() {
     let mut peer = Peer::new();
     let mut writer = peer.pcm_pipe();
     writer.write_all(&pcm_header().encode()[..31]).unwrap();
-    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
     assert!(peer.poll_pending(true).unwrap());
-    peer.owner.instance.disconnected_since = Some(peer.time);
-    assert!(peer.health(201).is_err());
+    peer.owner.instance.leaving_since = Some(peer.time);
+    assert!(
+        peer.health(cef_caps::LEAVING_LIMIT.as_millis() as u64)
+            .is_err()
+    );
     assert_eq!(peer.owner.recovery_reason(), None);
     close(Some(writer));
     peer.retire();
@@ -1214,7 +1096,7 @@ fn final_does_not_hide_pcm_sequence_failure() {
         writer.write_all(&header.encode()).unwrap();
         writer.write_all(&[0; 8]).unwrap();
         close(Some(writer));
-        peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+        peer.send(peer.final_record(7, false, 0, [1; 3]));
         let error = peer.poll_pending(audio).unwrap_err();
         assert!(
             matches!(
@@ -1281,7 +1163,7 @@ fn actual_new_pcm_generation_resets_full_fifo_before_approved_final() {
         assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
         close(Some(writer));
-        peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+        peer.send(peer.final_record(7, false, 0, [1; 3]));
         assert!(peer.poll_pending(audio).is_err());
         assert_eq!(
             peer.owner.recovery_reason(),
@@ -1305,7 +1187,7 @@ fn final_pcm_budget_cannot_hide_truncation_after_sixteen_complete_packets() {
         }
         writer.write_all(&pcm_header().encode()[..31]).unwrap();
         close(Some(writer));
-        peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+        peer.send(peer.final_record(7, false, 0, [1; 3]));
         assert!(peer.poll_pending(audio).is_err());
         assert_eq!(peer.owner.instance.pcm_received_frames, 16);
         assert_eq!(peer.owner.recovery_reason(), None);
@@ -1313,64 +1195,6 @@ fn final_pcm_budget_cannot_hide_truncation_after_sixteen_complete_packets() {
     }
 }
 
-#[test]
-fn deferred_final_rejects_late_completed_pcm_in_frame_and_audio_poll() {
-    for audio in [false, true] {
-        for closing in [false, true] {
-            let mut peer = Peer::new();
-            let mut writer = peer.pcm_pipe();
-            let header = pcm_header().encode();
-            writer.write_all(&header[..31]).unwrap();
-            let kernel = crate::audio::monotonic_nanos();
-            // Near-expired ORIGINAL producer close deadline: this models an old
-            // queued Closing, not a receiver-created replacement two-second grace.
-            let deadline = if closing { kernel + 1_000_000 } else { 0 };
-            if closing {
-                peer.send(peer.closing(deadline, 3));
-            }
-            peer.send(peer.final_record(deadline, if closing { 3 } else { 7 }, false, 0, [1; 3]));
-            assert!(peer.poll_pending(audio).unwrap());
-            assert!(peer.owner.instance.final_pcm_deferred);
-            let first_anchor = peer.owner.instance.disconnected_since;
-            assert!(first_anchor.is_some());
-            assert_eq!(peer.owner.recovery_reason(), None);
-            // Exercise the actual public poll entry clocks. Wait past the fixed
-            // existing bound, without moving/resetting either observation anchor.
-            // This CPU test deadline is not a production readiness sleep/heuristic.
-            let observed = crate::audio::monotonic_nanos();
-            let expired = deadline.max(observed) + 201_000_000;
-            let wall_limit = Instant::now() + Duration::from_secs(2);
-            loop {
-                let now = crate::audio::monotonic_nanos();
-                if now >= expired {
-                    break;
-                }
-                assert!(Instant::now() < wall_limit, "bounded owned CPU wait");
-                std::thread::sleep(
-                    Duration::from_nanos(expired - now).min(Duration::from_millis(10)),
-                );
-            }
-            writer.write_all(&header[31..]).unwrap();
-            writer.write_all(&[0; 8]).unwrap();
-            close(Some(writer));
-            assert!(
-                peer.poll_pending(audio).is_err(),
-                "late completion cannot renew {audio}/{closing}"
-            );
-            assert_eq!(
-                peer.owner.instance.disconnected_since, first_anchor,
-                "earliest anchor never reset"
-            );
-            assert_eq!(peer.owner.recovery_reason(), None);
-            assert_eq!(
-                peer.owner.instance.pcm_received_frames, 0,
-                "expired continuation fails before late parser work"
-            );
-            assert!(peer.owner.instance.terminal.is_some());
-            peer.retire();
-        }
-    }
-}
 /// A property or activity status names the view it answers; a number the host
 /// never gave out is a protocol violation, not an answer for the only view.
 #[test]
@@ -2202,7 +2026,7 @@ fn renderer_terminated_status_recovers_with_its_reason() {
         peer.send(terminated(view));
         peer.health(0).unwrap();
         assert_eq!(peer.owner.recovery_reason(), None, "the helper still stops");
-        peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+        peer.send(peer.final_record(7, false, 0, [1; 3]));
         let health = peer.health(0);
         assert!(
             matches!(&health, Err(WebError::Browser(message))
@@ -2220,7 +2044,7 @@ fn renderer_terminated_status_recovers_with_its_reason() {
     let mut peer = Peer::scoped();
     peer.send(terminated(crate::CefViewId::FIRST));
     peer.health(0).unwrap();
-    peer.send(peer.final_record(0, 7, false, 139, [1; 3]));
+    peer.send(peer.final_record(7, false, 139, [1; 3]));
     assert!(peer.health(0).is_err());
     assert_eq!(
         peer.owner.recovery_reason(),
@@ -2243,7 +2067,7 @@ fn renderer_terminated_status_recovers_with_its_reason() {
     );
     peer.retire();
     let mut peer = Peer::scoped();
-    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
     peer.send(terminated(crate::CefViewId::FIRST));
     assert!(matches!(
         peer.health(0),
@@ -2544,7 +2368,7 @@ fn unconfirmed_sound_move_releases_pcm_once_final_is_observed() {
         second,
         cef_ipc::RendererTermination::Killed,
     ));
-    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(peer.final_record(7, false, 0, [1; 3]));
     assert!(peer.health(0).is_err());
     assert_eq!(
         peer.owner.recovery_reason(),

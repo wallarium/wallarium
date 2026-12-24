@@ -26,6 +26,7 @@ use std::{
     os::unix::process::CommandExt,
     path::{Component, Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 
 const CGROUP2_MAGIC: u32 = 0x6367_7270;
@@ -702,6 +703,50 @@ impl Group {
     /// I/O.
     pub fn kill(&self) -> Result<(), CgroupError> {
         write(&self.directory, "cgroup.kill", b"1")
+    }
+
+    /// Waits until neither the group nor any descendant holds a process; `false`
+    /// when that has not happened by `deadline`. The kernel wakes the wait at each
+    /// change of `cgroup.events`.
+    ///
+    /// # Errors
+    /// [`CgroupError::Malformed`] as [`Self::populated`]; I/O.
+    pub fn wait_empty(&self, deadline: Instant) -> Result<bool, CgroupError> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let events = interface(&self.directory, "cgroup.events", OFlags::RDONLY)?;
+        loop {
+            // The read comes first: it also arms the next wake.
+            let mut text = [0; 512];
+            let length = match rustix::io::pread(&events, &mut text, 0) {
+                Ok(length) => length,
+                // Whoever owns the group, as the user manager its scope, removed it,
+                // which only an empty group allows.
+                Err(rustix::io::Errno::NODEV) => return Ok(true),
+                Err(error) => return Err(error.into()),
+            };
+            let text = std::str::from_utf8(&text[..length])
+                .map_err(|_| CgroupError::Malformed("cgroup.events"))?;
+            if !populated(text)? {
+                return Ok(true);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            // A plain file of a fixture tells of no change.
+            #[cfg(feature = "test-support")]
+            let remaining = if self.fixture {
+                remaining.min(std::time::Duration::from_millis(5))
+            } else {
+                remaining
+            };
+            let timeout =
+                Timespec::try_from(remaining).map_err(|_| CgroupError::Bound("time to wait"))?;
+            match poll(&mut [PollFd::new(&events, PollFlags::PRI)], Some(&timeout)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Removes the group and its empty descendant groups. Refuses while

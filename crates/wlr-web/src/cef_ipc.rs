@@ -14,7 +14,7 @@ pub(crate) const HEADER_BYTES: usize = 64;
 pub(crate) const MAX_PROBLEM_BYTES: usize = crate::cef_page_problem::MAX_TEXT;
 /// A status is a header, and a page problem has its text after it.
 pub(crate) const MAX_STATUS_BYTES: usize = HEADER_BYTES + MAX_PROBLEM_BYTES;
-/// `WLHB`, `WLGR` and `WLST`: signature, version 1, zeros. They address the instance.
+/// `WLHB` and `WLGR`: signature, version 1, zeros. They address the instance.
 pub(crate) const INSTANCE_CONTROL_BYTES: usize = 24;
 /// `WLVP`: signature, view, CSS extent, generation, version, scale, zero.
 pub(crate) const VIEWPORT_BYTES: usize = 36;
@@ -603,8 +603,6 @@ pub(crate) enum InstanceControl {
     Heartbeat,
     /// `WLAS`: audio spectrum levels shared by every view.
     Spectrum,
-    /// `WLST`: stop the instance.
-    Stop,
     /// `WLVC`: open the view numbered in the body.
     CreateView,
     /// `WLVX`: close the view numbered in the body.
@@ -651,7 +649,6 @@ pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
     let message = match magic {
         b"WLHB" => return Ok(Some(Route::Instance(InstanceControl::Heartbeat))),
         b"WLAS" => return Ok(Some(Route::Instance(InstanceControl::Spectrum))),
-        b"WLST" => return Ok(Some(Route::Instance(InstanceControl::Stop))),
         b"WLVC" => return Ok(Some(Route::Instance(InstanceControl::CreateView))),
         b"WLVX" => return Ok(Some(Route::Instance(InstanceControl::CloseView))),
         b"WLSV" => return Ok(Some(Route::Instance(InstanceControl::SoundView))),
@@ -1119,11 +1116,6 @@ pub(crate) fn restart_gpu() -> [u8; INSTANCE_CONTROL_BYTES] {
     instance_control(b"WLGR")
 }
 
-/// `WLST`: stop the instance and every view in it.
-pub(crate) fn stop() -> [u8; INSTANCE_CONTROL_BYTES] {
-    instance_control(b"WLST")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,7 +1286,7 @@ mod tests {
         );
         for (control, message) in [
             (InstanceControl::Heartbeat, heartbeat().as_slice()),
-            (InstanceControl::Stop, stop().as_slice()),
+            (InstanceControl::RestartGpu, restart_gpu().as_slice()),
             (InstanceControl::Spectrum, spectrum.as_slice()),
         ] {
             assert_eq!(
@@ -1652,18 +1644,5 @@ mod tests {
             invalid[at] = 1;
             assert!(Header::decode(&invalid).is_err(), "field at {at}");
         }
-    }
-
-    #[test]
-    fn stop_control_is_its_own_message() {
-        let stop = stop();
-        assert_eq!(&stop[..4], b"WLST");
-        assert_eq!(stop[4..8], 1u32.to_le_bytes());
-        assert_eq!(stop[8..], [0; INSTANCE_CONTROL_BYTES - 8]);
-        assert_ne!(stop, heartbeat());
-        assert_eq!(
-            route(&stop).unwrap(),
-            Some(Route::Instance(InstanceControl::Stop))
-        );
     }
 }

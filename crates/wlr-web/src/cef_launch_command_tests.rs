@@ -654,8 +654,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
             owner.instance.first_paint = ready.then(Instant::now);
             owner.instance.caps_verified = true;
             resource_counters(&mut owner, exhausted);
-            record_child_exit(&mut owner, "1");
-            owner.instance.disconnected_since = None;
+            start_cat_peer(&mut owner);
             let pid = owner.instance.child.as_ref().unwrap().id();
             owner.instance.supervisor.bind(pid);
             let mut writer = status_pipe(&mut owner);
@@ -682,10 +681,19 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
                 CefPoll::Pending
             ));
             assert_eq!(owner.recovery_reason(), None);
+            // All of the sandbox ends before the Final, on a busy machine not at once.
+            owner.instance.leaving_since = Some(Instant::now() - Duration::from_secs(1));
+            assert!(matches!(
+                owner
+                    .view_mut(crate::CefViewId::FIRST)
+                    .unwrap()
+                    .poll_frame()
+                    .unwrap(),
+                CefPoll::Pending
+            ));
 
             if let Some(cause) = final_cause {
-                let sequence = 2
-                    | (2 << 4)
+                let sequence = 3
                     | (cause << 6)
                     | (1 << 10)
                     | (u64::from(cef_gpu_frames::FAILURE_EXIT_CODE) << 12)
@@ -698,11 +706,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
                             kind: crate::cef_ipc::Kind::Supervisor,
                             generation: u64::from(pid),
                             sequence,
-                            nanos: if cause == 7 {
-                                0
-                            } else {
-                                crate::audio::monotonic_nanos()
-                            },
+                            nanos: 0,
                             width: 0,
                             height: 0,
                             payload: 0,
@@ -711,7 +715,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
                     )
                     .unwrap();
             } else {
-                owner.instance.disconnected_since = Some(Instant::now() - Duration::from_secs(1));
+                owner.instance.leaving_since = Some(Instant::now() - cef_caps::LEAVING_LIMIT);
             }
             let error = owner
                 .view_mut(crate::CefViewId::FIRST)
@@ -803,8 +807,7 @@ fn child_exit_final(pid: u32, code: u64, pids_bits: u64) -> Header {
     Header {
         kind: crate::cef_ipc::Kind::Supervisor,
         generation: u64::from(pid),
-        sequence: 2
-            | (2 << 4)
+        sequence: 3
             | (7 << 6) // ChildExit
             | (1 << 10)
             | (code << 12)
@@ -826,7 +829,7 @@ fn record_child_exit(owner: &mut CefInstance, code: &str) {
         .unwrap();
     assert_eq!(child.wait().unwrap().code().unwrap().to_string(), code);
     owner.instance.child = Some(child);
-    owner.instance.disconnected_since = Some(Instant::now() - Duration::from_secs(1));
+    owner.instance.leaving_since = Some(Instant::now() - Duration::from_secs(1));
 }
 
 fn resource_counter(bytes: &[u8]) -> File {
@@ -1968,7 +1971,7 @@ fn first_paint_timeout_defers_to_final_on_clean_eof() {
             .instance
             .health_with_clock(&mut owner.views, || (disconnect, mono))
             .unwrap();
-        assert!(owner.instance.disconnected_since.is_some());
+        assert!(owner.instance.leaving_since.is_some());
         assert_eq!(owner.recovery_reason(), None);
 
         status
@@ -2012,7 +2015,7 @@ fn first_paint_timeout_with_unread_status_on_open_pipe_cannot_select_cpu() {
         .health_with_clock(&mut owner.views, || (late, mono))
         .unwrap_err();
     assert!(rustix::io::ioctl_fionread(&owner.instance.output).unwrap() > 0);
-    assert!(owner.instance.disconnected_since.is_none());
+    assert!(owner.instance.leaving_since.is_none());
     assert!(
         error
             .to_string()
@@ -2053,7 +2056,7 @@ fn status_hangup_with_queued_final_starts_a_window_after_the_startup_budget() {
         .instance
         .health_with_clock(&mut owner.views, || (late, mono))
         .unwrap();
-    assert_eq!(owner.instance.disconnected_since, Some(late));
+    assert_eq!(owner.instance.leaving_since, Some(late));
     assert!(rustix::io::ioctl_fionread(&owner.instance.output).unwrap() > 0);
     assert_eq!(owner.recovery_reason(), None);
 
@@ -2395,7 +2398,7 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
             CefPoll::Pending
         ));
         assert!(owner.instance.frame_transport_closed);
-        let anchor = owner.instance.disconnected_since.unwrap();
+        let anchor = owner.instance.leaving_since.unwrap();
         assert!(owner.instance.terminal.is_none());
         assert_eq!(owner.recovery_reason(), None);
         owner
@@ -2403,26 +2406,19 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
             .unwrap()
             .recycle_paint(paint)
             .unwrap();
-        assert_eq!(owner.instance.disconnected_since, Some(anchor));
+        assert_eq!(owner.instance.leaving_since, Some(anchor));
 
         if final_arrives {
             let mut outcome =
                 child_exit_final(pid, u64::from(cef_gpu_frames::FAILURE_EXIT_CODE), 1);
             if oom {
                 owner.instance.oom_events = None;
-                outcome.sequence = 2
-                    | (2 << 4)
-                    | (8 << 6)
-                    | (2 << 10)
-                    | (9 << 12)
-                    | (3 << 20)
-                    | (4 << 34)
-                    | (1 << 48); // ChildSignal/SIGKILL, OOM counts.
+                outcome.sequence =
+                    3 | (8 << 6) | (2 << 10) | (9 << 12) | (3 << 20) | (4 << 34) | (1 << 48); // ChildSignal/SIGKILL, OOM counts.
             }
             status.write_all(&outcome.encode()).unwrap();
         } else {
-            owner.instance.disconnected_since =
-                Some(Instant::now() - cef_caps::supervisor::DELIVERY - Duration::from_millis(1));
+            owner.instance.leaving_since = Some(Instant::now() - cef_caps::LEAVING_LIMIT);
         }
 
         let error = owner
@@ -2664,7 +2660,7 @@ fn child_exit_86_final_authorizes_cpu_recreation_only_with_clean_counters() {
             Some(reader)
         };
         record_child_exit(&mut owner, "86");
-        owner.instance.disconnected_since = None;
+        owner.instance.leaving_since = None;
         let pid = owner.instance.child.as_ref().unwrap().id();
         owner.instance.supervisor.bind(pid);
         let mut status = status_pipe(&mut owner);
@@ -2797,14 +2793,14 @@ fn final_after_gpu_ready_waits_only_for_the_original_status_window() {
         .unwrap();
     assert_eq!(owner.instance.supervisor.final_reason(), Some(None));
     assert_eq!(owner.recovery_reason(), None);
-    let window = cef_caps::supervisor::DELIVERY;
+    let window = cef_caps::LEAVING_LIMIT - Duration::from_millis(1);
     owner
         .instance
         .health_with_clock(&mut owner.views, || {
             (first + window, mono + window.as_nanos() as u64)
         })
         .unwrap();
-    assert_eq!(owner.instance.disconnected_since, Some(first));
+    assert_eq!(owner.instance.leaving_since, Some(first));
     let delay = window + Duration::from_millis(1);
     let error = owner
         .instance

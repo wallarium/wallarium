@@ -46,7 +46,7 @@ use crate::{
 
 const UI_HEARTBEAT_BUDGET: Duration = Duration::from_secs(5);
 // Queued frame IPC gets the same bounded delivery window as supervisor IPC.
-const ACCELERATED_FIRST_PAINT_GRACE_NS: u64 = cef_caps::supervisor::DELIVERY.as_nanos() as u64;
+const ACCELERATED_FIRST_PAINT_GRACE_NS: u64 = 200_000_000;
 
 pub(crate) fn validate_frame_rate(rate: u32) -> Result<u32, WebError> {
     if !(1..=240).contains(&rate) {
@@ -596,12 +596,13 @@ struct Instance {
     started: Instant,
     heartbeat: Option<Instant>,
     heartbeat_sent: Instant,
-    disconnected_since: Option<Instant>,
+    /// Since when the browser goes: it said so, or closed one of its channels. Nothing is
+    /// written to it any more; the supervisor tells how it ended.
+    leaving_since: Option<Instant>,
     /// The frame channel every view's records arrive on; gone once stopped.
     frames: Option<crate::cef_frames::FrameChannel>,
     frame_transport_closed: bool,
     supervisor: cef_caps::supervisor::Observed,
-    final_pcm_deferred: bool,
     gpu_worker: Option<CopyWorker>,
     gpu_fallback_selected: bool,
     gpu_fault: Option<String>,
@@ -1142,11 +1143,10 @@ impl CefInstance {
                 started,
                 heartbeat: None,
                 heartbeat_sent: started,
-                disconnected_since: None,
+                leaving_since: None,
                 frames: Some(channel),
                 frame_transport_closed: false,
                 supervisor: cef_caps::supervisor::Observed::default(),
-                final_pcm_deferred: false,
                 gpu_worker,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
@@ -1719,7 +1719,7 @@ impl CefInstance {
     /// True while a paint, frame-copy/ACK work or supervisor reconciliation needs service.
     /// Service at1ms while true; otherwise use the independent audio/monitor cadence.
     pub fn needs_frame_service(&self) -> bool {
-        (self.instance.disconnected_since.is_some()
+        (self.instance.leaving_since.is_some()
             && self.instance.terminal.is_none()
             && self.instance.child.is_some())
             || self.instance.priority.pending()
@@ -1922,11 +1922,9 @@ impl CefInstance {
         Ok(accepted)
     }
 
-    /// Closes the browser while its message pump runs, then reaps its owned sandbox.
-    ///
-    /// An independent supervisor also ends idle sessions. Repeated stop succeeds.
-    /// Project cleanup allows two seconds for graceful exit, 2.5 seconds for the owned
-    /// scope stop and one second for reset; kernel scheduling gives no hard reap bound.
+    /// Kills the browser with its whole sandbox and returns once the kernel tells that
+    /// nothing of it is left. It has nothing to save, so whatever it was doing, or that it
+    /// had already ended, is no error. Repeated stop succeeds.
     ///
     /// # Errors
     /// Reports `MemoryExhausted` after the owned process and scope are gone.
@@ -1938,91 +1936,41 @@ impl CefInstance {
         }
         instance.open_systemd_events();
         let has_owner = instance.child.is_some() || instance.scope().is_some();
-        if let Some(input) = instance.input.as_mut() {
-            let _ = input.write_all(&cef_ipc::stop());
-        }
-        instance.input.take();
-        let mut operational = None;
-        if instance.child.is_some() {
-            let until = Instant::now() + Duration::from_secs(2);
-            loop {
-                let _ = instance.drain_errors();
-                let child = instance.child.as_mut().ok_or(WebError::Stopped)?;
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if instance.terminal.is_some()
-                            && status.code().is_some_and(|code| {
-                                code == 1 || code == i32::from(cef_gpu_frames::FAILURE_EXIT_CODE)
-                            })
-                        {
-                            // Keep a deliberate failure exit for retirement diagnostics.
-                            instance.retain_diagnostic(&format!(
-                                "CEF helper exited {status} after reported failure\n"
-                            ));
-                        } else if !status.success() {
-                            operational = Some(format!(
-                                "CEF helper exited {status}; {}",
-                                instance.product_error_context(views)
-                            ));
-                        }
-                        break;
-                    }
-                    Ok(None) => instance.drain_retiring_status(views),
-                    Err(error) => {
-                        instance.cleanup_failure = Some(error.to_string());
-                        return Err(error.into());
-                    }
-                }
-                if Instant::now() >= until {
-                    let child = instance.child.as_mut().ok_or(WebError::Stopped)?;
-                    if let Err(error) = child.kill() {
-                        instance.cleanup_failure = Some(error.to_string());
-                        return Err(error.into());
-                    }
-                    if let Err(error) = child.wait() {
-                        instance.cleanup_failure = Some(error.to_string());
-                        return Err(error.into());
-                    }
-                    operational =
-                        Some("CEF graceful close timed out; owned launcher reaped".to_owned());
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
+        // A browser that ended by itself has left its outcome in the pipe.
         if instance.child.is_some() {
             instance.drain_retiring_status(views);
+            let _ = instance.drain_errors();
         }
-        instance.child.take();
-        let counts = if has_owner {
+        let before = if has_owner {
             instance.terminal_counts()
         } else {
             ResourceCounts::default()
         };
+        instance.input.take();
+        if let Err(error) = instance.end_browser() {
+            instance
+                .cleanup_failure
+                .get_or_insert_with(|| error.to_string());
+            return Err(if before.memory_exhausted() {
+                WebError::RetirementFailed {
+                    failure: Box::new(error),
+                    cause: Box::new(WebError::MemoryExhausted),
+                }
+            } else {
+                error
+            });
+        }
+        let _ = instance.drain_errors();
+        let counts = if has_owner {
+            instance.terminal_counts().max(before)
+        } else {
+            before
+        };
         if counts.memory_exhausted() || counts.task_limit_reached() {
             instance.recovery_reason = None;
         }
-        if let Some(rooted) = instance.rooted.as_mut()
-            && let Some(scope) = rooted.scope.as_ref()
-        {
-            let result = match &mut instance.owned_scope {
-                Some(sandbox::OwnedScope::Contained(owner)) => owner.stop(),
-                _ => sandbox::stop_scope(&rooted.recipe.config.tools.systemctl, scope),
-            };
-            if let Err(error) = result {
-                instance
-                    .cleanup_failure
-                    .get_or_insert_with(|| error.to_string());
-                return Err(if counts.memory_exhausted() {
-                    WebError::RetirementFailed {
-                        failure: Box::new(error),
-                        cause: Box::new(WebError::MemoryExhausted),
-                    }
-                } else {
-                    error
-                });
-            }
-            instance.owned_scope.take();
+        instance.owned_scope.take();
+        if let Some(rooted) = instance.rooted.as_mut() {
             rooted.scope.take();
         }
         instance.cleanup_failure = None;
@@ -2051,9 +1999,6 @@ impl CefInstance {
         instance.priority = crate::cef_control::Priority::default();
         if counts.memory_exhausted() {
             return Err(WebError::MemoryExhausted);
-        }
-        if let Some(error) = operational {
-            return Err(instance.classify_resource_error(counts, WebError::Browser(error)));
         }
         Ok(())
     }
@@ -2466,6 +2411,34 @@ impl Instance {
         output.push_str(&String::from_utf8_lossy(&self.diagnostics));
         output
     }
+    /// Ends the browser at once and waits for the kernel to tell that it is gone. It has
+    /// nothing to keep: its files are its own temporary file system, and nobody needs its
+    /// next frame or sound. So an ended browser is no failure, whatever it was doing.
+    fn end_browser(&mut self) -> Result<(), WebError> {
+        if let Some(status) = self.child.as_mut().and_then(|child| child.try_wait().ok()?) {
+            self.retain_diagnostic(&format!("CEF helper exited {status} before the stop\n"));
+        }
+        let unit = self.scope().map(str::to_owned);
+        let contained = match &mut self.owned_scope {
+            Some(sandbox::OwnedScope::Contained(scope)) if unit.is_some() => {
+                scope.stop()?;
+                true
+            }
+            _ => false,
+        };
+        if let (false, Some(child), Some(unit)) = (contained, &self.child, &unit) {
+            crate::cef_contained::end_systemd_scope(child.id(), unit)?;
+        }
+        if let Some(mut child) = self.child.take() {
+            // The scope took it along; a launcher still outside of one goes here.
+            child.kill()?;
+            child.wait()?;
+        }
+        if let (false, Some(rooted), Some(unit)) = (contained, &self.rooted, &unit) {
+            sandbox::stop_scope(&rooted.recipe.config.tools.systemctl, unit)?;
+        }
+        Ok(())
+    }
     /// The recovery recipe of a rooted launch, for in-place updates.
     fn recipe_mut(&mut self) -> Option<&mut LaunchRecipe> {
         self.rooted.as_mut().map(|rooted| &mut rooted.recipe)
@@ -2612,7 +2585,7 @@ impl Instance {
     }
     fn observe_frame_disconnect(&mut self, now: Instant) {
         self.frame_transport_closed = true;
-        self.disconnected_since.get_or_insert(now);
+        self.leaving_since.get_or_insert(now);
     }
     fn open_systemd_events(&mut self) {
         // systemd-run --scope execs the supervisor in the same owned process.
@@ -2797,7 +2770,7 @@ impl Instance {
         self.input.take();
     }
     fn flush_priority(&mut self, views: &mut Views) -> Result<bool, WebError> {
-        if self.disconnected_since.is_some() || self.supervisor.closing() {
+        if self.leaving_since.is_some() {
             return Ok(false); // Retain accepted controls; only status may authorize retirement.
         }
         if !self.priority.pending() {
@@ -2808,7 +2781,7 @@ impl Instance {
             .flush(self.input.as_mut().ok_or(WebError::Stopped)?);
         match result {
             Err(WebError::Io(error)) if error.kind() == ErrorKind::BrokenPipe => {
-                self.disconnected_since.get_or_insert_with(Instant::now);
+                self.leaving_since.get_or_insert_with(Instant::now);
                 Ok(false)
             }
             Err(error) => {
@@ -2829,7 +2802,7 @@ impl Instance {
             Ok(count) if count == bytes.len() => Ok(true),
             Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
             Err(error) if error.kind() == ErrorKind::BrokenPipe => {
-                self.disconnected_since.get_or_insert_with(Instant::now);
+                self.leaving_since.get_or_insert_with(Instant::now);
                 Ok(false)
             }
             Err(error) => {
@@ -2878,7 +2851,7 @@ impl Instance {
                 .flush(view.id, self.input.as_mut().ok_or(WebError::Stopped)?)
             {
                 if matches!(&error, WebError::Io(io) if io.kind() == ErrorKind::BrokenPipe) {
-                    self.disconnected_since.get_or_insert_with(Instant::now);
+                    self.leaving_since.get_or_insert_with(Instant::now);
                     return Ok(());
                 }
                 self.mark_terminal(views);
@@ -2929,7 +2902,7 @@ impl Instance {
                     break;
                 }
                 Err(error) if error.kind() == ErrorKind::BrokenPipe => {
-                    self.disconnected_since.get_or_insert_with(Instant::now);
+                    self.leaving_since.get_or_insert_with(Instant::now);
                     break;
                 }
                 Err(error) => return Err(error.into()),
@@ -2956,7 +2929,7 @@ impl Instance {
         let idle = rustix::io::ioctl_fionread(&*input).is_ok_and(|bytes| bytes == 0);
         match view.media.try_write(view.id, now, idle, input) {
             Err(WebError::Io(error)) if error.kind() == ErrorKind::BrokenPipe => {
-                self.disconnected_since.get_or_insert(now);
+                self.leaving_since.get_or_insert(now);
                 Ok(())
             }
             result => result,
@@ -3047,7 +3020,7 @@ impl Instance {
                     if !self.header_bytes.is_empty() {
                         return Err(WebError::Limit("truncated CEF status header"));
                     }
-                    self.disconnected_since.get_or_insert(now);
+                    self.leaving_since.get_or_insert(now);
                     status_drained = true;
                     break;
                 }
@@ -3143,9 +3116,9 @@ impl Instance {
                         .then(|| self.gpu_worker.as_ref().and_then(CopyWorker::take_refusal))
                         .flatten();
                     self.gpu_fault = Some(detail.unwrap_or_else(|| fault.to_string()));
-                    // The helper reports the fault before exiting. The supervisor
-                    // still has to attest the outcome and resource counters.
-                    self.disconnected_since.get_or_insert(now);
+                    // The helper ends right after this. The supervisor still has to
+                    // attest the outcome and resource counters.
+                    self.leaving_since.get_or_insert(now);
                 }
                 Kind::Activity(id) if self.caps_verified => {
                     let heard = views.sound.confirmed == id;
@@ -3220,19 +3193,12 @@ impl Instance {
                         self.supervisor
                             .bind(self.child.as_ref().ok_or(WebError::Stopped)?.id());
                     }
-                    // Producer may have created Closing after the poll's initial
-                    // clock sample. Validate against actual complete-record receipt.
-                    let (received, kernel) = clock();
+                    let (received, _) = clock();
                     if !retiring && self.deadline.is_some_and(|deadline| received >= deadline) {
                         return Err(WebError::Limit("CEF session deadline exceeded"));
                     }
-                    let since = *self.disconnected_since.get_or_insert(received);
-                    let age = u64::try_from(received.saturating_duration_since(since).as_nanos())
-                        .map_err(|_| WebError::Limit("supervisor delivery clock overflow"))?;
-                    let delivery_started = kernel
-                        .checked_sub(age)
-                        .ok_or(WebError::Limit("supervisor delivery clock mismatch"))?;
-                    self.supervisor.accept(header, kernel, delivery_started)?;
+                    self.leaving_since.get_or_insert(received);
+                    self.supervisor.accept(header)?;
                     if self.supervisor.final_reason().is_some() {
                         self.capture_terminal_counts();
                     }
@@ -3266,7 +3232,7 @@ impl Instance {
         }
         if exited.is_some() {
             self.capture_terminal_counts();
-            self.disconnected_since.get_or_insert(now);
+            self.leaving_since.get_or_insert(now);
         }
         let mut status_drained =
             self.drain_status(views, now, &mut clock, 4, exited.is_some(), false)?;
@@ -3308,7 +3274,7 @@ impl Instance {
         let timeout_pending = first_paint_expired || heartbeat_expired;
         let final_reason = self.supervisor.final_reason();
         if !status_drained
-            && (final_reason.is_some() || timeout_pending || self.disconnected_since.is_some())
+            && (final_reason.is_some() || timeout_pending || self.leaving_since.is_some())
         {
             // The last read can consume the entire queue. A writer can also
             // close while leaving more statuses than one poll reads.
@@ -3323,7 +3289,7 @@ impl Instance {
                     && rustix::io::ioctl_fionread(&self.output).map_err(std::io::Error::from)? == 0;
             if hung_up {
                 self.capture_terminal_counts();
-                self.disconnected_since.get_or_insert(now);
+                self.leaving_since.get_or_insert(now);
             }
         }
         if status_drained
@@ -3336,7 +3302,7 @@ impl Instance {
             // Producer reports child reaped, not whole-scope retirement. Only the
             // existing recovery worker may prove cleanup before launching again.
             let within_limits = self.host_within_limits();
-            let (observed, kernel) = clock();
+            let (observed, _) = clock();
             if self.deadline.is_some_and(|deadline| observed >= deadline) {
                 return Err(WebError::Limit("CEF session deadline exceeded"));
             }
@@ -3352,49 +3318,18 @@ impl Instance {
                 return Err(self.closed_error(views));
             };
             if !status_drained {
-                if self.disconnected_since.is_some_and(|since| {
-                    observed.duration_since(since) <= cef_caps::supervisor::DELIVERY
-                }) {
-                    return Ok(());
-                }
-                return Err(self.closed_error(views));
-            }
-            // Only a previously deferred PCM continuation is bound here. The
-            // first observation of already-buffered complete Final facts stays valid.
-            if self.final_pcm_deferred
-                && !self.disconnected_since.is_some_and(|since| {
-                    observed.duration_since(since) <= cef_caps::supervisor::DELIVERY
-                })
-                && !self.supervisor.waiting(kernel)
-            {
-                return Err(self.closed_error(views));
+                return self.still_leaving(views, observed);
             }
             // A buffered Final cannot hide already queued PCM truncation. Keep
             // the original bounded parser work; an unfinished non-EOF packet is
             // pending, not automatically malformed or eligible for recreation.
             let drained = self.drain_pcm(views)?;
-            let (observed, kernel) = clock();
+            let (observed, _) = clock();
             if self.deadline.is_some_and(|deadline| observed >= deadline) {
                 return Err(WebError::Limit("CEF session deadline exceeded"));
             }
-            // Preemption during the parser cannot allow a late completed grant.
-            if self.final_pcm_deferred
-                && !self.disconnected_since.is_some_and(|since| {
-                    observed.duration_since(since) <= cef_caps::supervisor::DELIVERY
-                })
-                && !self.supervisor.waiting(kernel)
-            {
-                return Err(self.closed_error(views));
-            }
             if !drained || self.pcm_header.is_some() || !self.pcm_header_bytes.is_empty() {
-                self.final_pcm_deferred = true;
-                let since = self.disconnected_since.get_or_insert(observed);
-                if observed.duration_since(*since) <= cef_caps::supervisor::DELIVERY
-                    || self.supervisor.waiting(kernel)
-                {
-                    return Ok(());
-                }
-                return Err(self.closed_error(views));
+                return self.still_leaving(views, observed);
             }
             self.recovery_reason = Some(reason);
             if gpu_exit {
@@ -3402,22 +3337,10 @@ impl Instance {
             }
             return Err(self.closed_error(views));
         }
-        if self.caps_verified && self.supervisor.closing() {
-            if self.supervisor.waiting(kernel_now) {
-                return Ok(());
-            }
-            // Missing Final or a denied first cause cannot become heartbeat recovery.
-            return Err(self.closed_error(views));
-        }
         if let Some(status) = exited {
-            // systemd-run can exit before its already-written status bytes are
-            // drained. Reuse the fixed transport reconciliation window, never renew.
-            let since = self.disconnected_since.get_or_insert(now);
-            if now.duration_since(*since) <= cef_caps::supervisor::DELIVERY {
-                return Ok(());
-            }
+            // What it wrote before its end is still in the pipe. Nobody writes any more.
             if !status_drained {
-                return Err(self.closed_error(views));
+                return self.still_leaving(views, now);
             }
             use std::os::unix::process::ExitStatusExt;
             if self.gpu_worker.is_some()
@@ -3450,11 +3373,8 @@ impl Instance {
             }
             return Err(self.closed_error(views));
         }
-        if let Some(since) = self.disconnected_since {
-            if now.duration_since(since) > cef_caps::supervisor::DELIVERY {
-                return Err(self.closed_error(views));
-            }
-            return Ok(());
+        if self.leaving_since.is_some() {
+            return self.still_leaving(views, now);
         }
         if timeout_pending
             && let Some(channel) = &self.frames
@@ -3469,13 +3389,13 @@ impl Instance {
             return Ok(());
         }
         // Classify buffered supervisor facts before any outgoing command can
-        // encounter a closed reader. A valid Closing above sends nothing further.
+        // encounter a closed reader.
         let serviced = Instant::now();
         for view in views.iter_mut() {
             self.service_activity(view, serviced)?;
         }
         self.service_properties(views)?;
-        if self.disconnected_since.is_some() {
+        if self.leaving_since.is_some() {
             return Ok(());
         }
         if exited.is_none() && now.duration_since(self.heartbeat_sent) >= Duration::from_millis(500)
@@ -3490,24 +3410,24 @@ impl Instance {
                 Ok(24) => self.heartbeat_sent = now,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) if e.kind() == ErrorKind::BrokenPipe => {
-                    self.disconnected_since.get_or_insert(now);
+                    self.leaving_since.get_or_insert(now);
                 }
                 Err(e) => return Err(e.into()),
                 _ => return Err(WebError::Limit("partial heartbeat control")),
             }
         }
-        if self.disconnected_since.is_some() {
+        if self.leaving_since.is_some() {
             return Ok(());
         }
         self.lower_scope_limits(views, now)?;
         self.service_media(views, now)?;
-        if self.disconnected_since.is_some() {
+        if self.leaving_since.is_some() {
             return Ok(());
         }
         let mut clean_accelerated_ipc = false;
         if accelerated_startup_expired && self.caps_verified {
             let pcm_drained = self.drain_pcm(views)?;
-            if self.disconnected_since.is_some() {
+            if self.leaving_since.is_some() {
                 // A clean EOF starts supervisor reconciliation, even when
                 // the PCM parser has no partial record left to check.
                 return Ok(());
@@ -3633,6 +3553,15 @@ impl Instance {
             },
         )
     }
+    /// Waits for the supervisor to tell the end of a browser that goes. Its exit or its
+    /// Final says that; the limit only says that the browser hangs.
+    fn still_leaving(&mut self, views: &Views, now: Instant) -> Result<(), WebError> {
+        let since = *self.leaving_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < cef_caps::LEAVING_LIMIT {
+            return Ok(());
+        }
+        Err(self.closed_error(views))
+    }
     fn closed_error(&self, views: &Views) -> WebError {
         if let Some(fault) = &self.gpu_fault {
             return cef_gpu_frames::failure(fault);
@@ -3696,7 +3625,7 @@ impl Instance {
                     Ok(0) if self.pcm_header_bytes.is_empty() && self.pcm_payload.is_empty() => {
                         // A poll can cross the delivery deadline after health
                         // reads the status pipe. Recheck Final before classifying.
-                        self.disconnected_since.get_or_insert_with(Instant::now);
+                        self.leaving_since.get_or_insert_with(Instant::now);
                         return Ok(true);
                     }
                     Ok(0) => return Err(WebError::Limit("truncated CEF PCM header")),
@@ -3730,7 +3659,7 @@ impl Instance {
             // drains under the view last confirmed.
             if header.generation > self.pcm_generation
                 && !views.sound.moving.is_empty()
-                && self.disconnected_since.is_none()
+                && self.leaving_since.is_none()
                 && self.supervisor.final_reason().is_none()
             {
                 return Ok(true);
@@ -4266,7 +4195,7 @@ mod tests {
             "CEF renderer sandbox PASS: seccomp2 nnp1 pidnamespace_depth{namespace_depth}; owned_tree_processes{}",
             pids.len()
         );
-        session.stop().expect("graceful close+shutdown+exit0");
+        session.stop().expect("clean stop");
         assert_dead(&pids);
         assert!(!profile.exists(), "private profile removed");
         assert!(
@@ -4483,6 +4412,11 @@ mod tests {
         let status = loop {
             assert!(Instant::now() < until, "panic helper bounded failure");
             session.instance.drain_errors().expect("panic diagnostics");
+            session.instance.drain_retiring_status(&mut session.views);
+            if session.instance.supervisor.final_reason().is_some() {
+                // The supervisor holds its scope until the host has settled the Final.
+                session.instance.input.take();
+            }
             if let Some(status) = session
                 .instance
                 .child
@@ -4513,10 +4447,8 @@ mod tests {
             !diagnostic.contains("library-unload sentinel dropped"),
             "guard aborted before unload sentinel was dropped"
         );
-        assert!(
-            session.stop().is_err(),
-            "aborted helper is not a successful close"
-        );
+        session.stop().expect("nobody needs the aborted helper");
+        assert!(session.diagnostics().contains("before the stop"));
         assert_dead(&pids);
         let until = Instant::now() + Duration::from_secs(8);
         config.injected_fault = Some("--wlr-close-stderr-after-initialize");
@@ -4543,9 +4475,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        quiet
-            .stop()
-            .expect("closed-stderr helper shuts down cleanly without unwind");
+        quiet.stop().expect("closed-stderr helper stops");
     }
     #[test]
     #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
@@ -5502,11 +5432,10 @@ impl CefInstance {
                 started: Instant::now(),
                 heartbeat: None,
                 heartbeat_sent: Instant::now(),
-                disconnected_since: None,
+                leaving_since: None,
                 frames: None,
                 frame_transport_closed: false,
                 supervisor: cef_caps::supervisor::Observed::default(),
-                final_pcm_deferred: false,
                 gpu_worker: None,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
@@ -5720,12 +5649,11 @@ mod recovery_tests {
             failure: None,
         }
     }
-    /// Regression: a failure already returned by poll ends with the helper's own
-    /// exit(1); stop must not report that same fault again (the native ACK/PCM
-    /// limit tests expected idempotent cleanup). Other exits remain stop failures.
+    /// Whoever stops a browser needs it no more: how it ended by itself is a line of the
+    /// diagnostics and no failure of the stop.
     #[test]
-    fn stop_after_reported_failure_does_not_repeat_the_helper_exit() {
-        fn exited(script: &str) -> Child {
+    fn stop_of_a_browser_that_ended_by_itself_tells_how_and_succeeds() {
+        for (script, told) in [("exit 1", "exit status: 1"), ("kill -ABRT $$", "signal: 6")] {
             let mut child = Command::new("/bin/sh")
                 .args(["-c", script])
                 .spawn()
@@ -5733,30 +5661,18 @@ mod recovery_tests {
             while child.try_wait().unwrap().is_none() {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            child
+            let mut owner = inert_owner();
+            owner.instance.terminal = None;
+            owner.instance.child = Some(child);
+            owner.stop().unwrap();
+            assert!(owner.instance.child.is_none());
+            assert!(
+                owner.diagnostics().contains(told),
+                "{}",
+                owner.diagnostics()
+            );
+            owner.stop().expect("repeated stop");
         }
-        let mut reported = inert_owner();
-        reported.instance.child = Some(exited("exit 1"));
-        reported.stop().expect("fault was already reported");
-        assert!(reported.instance.child.is_none());
-        assert!(reported.diagnostics().contains("after reported failure"));
-        reported.stop().expect("repeated stop");
-
-        let mut unreported = inert_owner();
-        unreported.instance.terminal = None;
-        unreported.instance.child = Some(exited("exit 1"));
-        let error = unreported.stop().expect_err("first report of the exit");
-        assert!(
-            matches!(error, WebError::Browser(ref message) if message.starts_with("CEF helper exited ")),
-            "{error}"
-        );
-
-        let mut crashed = inert_owner();
-        crashed.instance.child = Some(exited("kill -ABRT $$"));
-        let error = crashed
-            .stop()
-            .expect_err("a crash is not the deliberate exit");
-        assert!(error.to_string().contains("signal"), "{error}");
     }
     #[test]
     fn cancellation_stops_retryable_but_preserves_terminal_failure() {
@@ -5899,7 +5815,7 @@ mod recovery_tests {
             .unwrap()
             .poll_frame()
             .expect("first late frame must not trigger immediate steady timeout");
-        owner.stop().expect("late startup clean shutdown");
+        owner.stop().expect("late startup clean stop");
         println!(
             "continuous startup after5500ms delay PASS; authored{}x{}; elapsed{:?}",
             frame.width,

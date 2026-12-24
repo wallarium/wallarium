@@ -1,18 +1,9 @@
-use super::super::{FirstStop, Forwarding};
+use super::super::Forwarding;
 use super::*;
-use std::cell::Cell;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::process::ExitStatusExt;
-use std::rc::Rc;
+use std::time::Duration;
 
-fn closing(deadline: u64) -> Record {
-    Record {
-        pid: 41,
-        cause: StopCause::HostLeaseExpired,
-        deadline,
-        phase: Phase::Closing,
-    }
-}
 const CLEAN: ResourceCounts = ResourceCounts {
     oom: Some(0),
     oom_kill: Some(0),
@@ -23,30 +14,26 @@ fn finished(cause: StopCause, signal: bool, status: u8, counts: ResourceCounts) 
     Record {
         pid: 41,
         cause,
-        deadline: if matches!(cause, StopCause::ChildExit | StopCause::ChildSignal) {
-            0
-        } else {
-            2_000_000_100
-        },
-        phase: Phase::Final {
-            signal,
-            status,
-            counts,
-        },
+        signal,
+        status,
+        counts,
     }
 }
 #[test]
 fn strict_wire_roundtrip_rejects_reserved_phase_status_and_pid() {
-    let record = closing(2_000_000_100);
+    let record = finished(StopCause::HostLeaseExpired, true, 9, CLEAN);
     assert_eq!(
         Record::decode(Header::decode(&record.header().encode()).unwrap()).unwrap(),
         record
     );
-    for bit in [3, 5, 9, 10, 20, 26, 63] {
+    for bit in [0, 3, 4, 5, 9, 10, 11, 18, 63] {
         let mut header = record.header();
         header.sequence ^= 1 << bit;
         assert!(Record::decode(header).is_err(), "bit {bit}");
     }
+    let mut timed = record.header();
+    timed.nanos = 1;
+    assert!(Record::decode(timed).is_err());
     for offset in [40, 44, 48, 52, 56, 60] {
         let mut bytes = record.header().encode();
         bytes[offset] = 1;
@@ -59,7 +46,7 @@ fn strict_wire_roundtrip_rejects_reserved_phase_status_and_pid() {
     }
     let mut observed = Observed::default();
     observed.bind(42);
-    assert!(observed.accept(record.header(), 100, 100).is_err());
+    assert!(observed.accept(record.header()).is_err());
 }
 #[test]
 fn final_roundtrips_numeric_counters_and_saturates_each_field() {
@@ -104,8 +91,7 @@ fn terminal_authority_requires_narrow_first_cause() {
     for cause in [
         StopCause::HostEof,
         StopCause::HostReadError,
-        StopCause::SandboxInputClosed,
-        StopCause::SandboxInputError,
+        StopCause::SandboxHung,
     ] {
         assert_eq!(finished(cause, true, 9, CLEAN).recovery(), None);
     }
@@ -144,75 +130,23 @@ fn reserved_child_exit_identifies_gpu_failure_without_a_helper_fault_record() {
     let mut observed = Observed::default();
     observed.bind(41);
     observed
-        .accept(
-            finished(StopCause::ChildExit, false, code, CLEAN).header(),
-            100,
-            100,
-        )
+        .accept(finished(StopCause::ChildExit, false, code, CLEAN).header())
         .unwrap();
     assert!(observed.frame_path_failed());
     assert_eq!(observed.final_reason(), Some(None));
 }
 #[test]
-fn duplicate_closing_cannot_extend_and_old_final_is_not_a_new_wait() {
-    let record = closing(2_000_000_100);
+fn the_outcome_comes_once_and_only_from_the_owned_supervisor() {
+    let record = finished(StopCause::HostLeaseExpired, true, 9, CLEAN);
+    assert!(Observed::default().accept(record.header()).is_err());
     let mut observed = Observed::default();
     observed.bind(41);
-    observed.accept(record.header(), 100, 100).unwrap();
-    observed
-        .accept(record.header(), 1_000_000_100, 1_000_000_100)
-        .unwrap();
-    assert!(observed.waiting(2_200_000_100));
-    assert!(!observed.waiting(2_200_000_101));
-    assert!(
-        observed
-            .accept(
-                closing(3_000_000_100).header(),
-                1_000_000_100,
-                1_000_000_100
-            )
-            .is_err()
-    );
-    assert!(
-        Observed::default()
-            .accept(record.header(), 100, 100)
-            .is_err()
-    );
-    let mut late = Observed::default();
-    late.bind(41);
-    late.accept(record.header(), 17_000_000_100, 17_000_000_100)
-        .unwrap();
-    assert!(late.waiting(17_200_000_100));
-    assert!(!late.waiting(17_200_000_101));
-    late.accept(record.header(), 17_150_000_100, 17_150_000_100)
-        .unwrap();
-    assert!(!late.waiting(17_200_000_101));
-    late.accept(
-        finished(StopCause::HostLeaseExpired, true, 9, CLEAN).header(),
-        17_200_000_100,
-        17_200_000_100,
-    )
-    .unwrap();
+    observed.accept(record.header()).unwrap();
     assert_eq!(
-        late.final_reason(),
+        observed.final_reason(),
         Some(Some(crate::CefRecoveryReason::TransportDisconnected))
     );
-    assert!(
-        late.accept(record.header(), 17_200_000_100, 17_200_000_100)
-            .is_err()
-    );
-    let mut future = Observed::default();
-    future.bind(41);
-    assert!(
-        future
-            .accept(closing(2_000_000_101).header(), 100, 100)
-            .is_err()
-    );
-    assert!(
-        future
-            .accept(closing(u64::MAX).header(), u64::MAX - 100, u64::MAX - 100)
-            .is_err()
-    );
+    assert!(observed.accept(record.header()).is_err());
 }
 struct Silent;
 impl Read for Silent {
@@ -220,76 +154,22 @@ impl Read for Silent {
         Err(io::ErrorKind::WouldBlock.into())
     }
 }
-struct Sink(Rc<Cell<bool>>);
-impl Write for Sink {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        panic!("no flush")
-    }
-}
-impl Drop for Sink {
-    fn drop(&mut self) {
-        self.0.set(true);
-    }
-}
 #[test]
-fn actual_forwarding_emits_closing_before_sink_drop_and_final_after_owned_wait() {
+fn a_silent_host_ends_the_browser_and_the_final_follows_the_owned_wait() {
     let (mut reader, writer) = io::pipe().unwrap();
-    let read_flags = rustix::fs::fcntl_getfl(&reader).unwrap();
-    rustix::fs::fcntl_setfl(&reader, read_flags | rustix::fs::OFlags::NONBLOCK).unwrap();
     let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
-    let mut reports = Reports {
+    let reports = Reports {
         pipe: independent_pipe(&writer),
-        closing: None,
     };
     assert!(reports.pipe.is_some());
     assert_eq!(rustix::fs::fcntl_getfl(&writer).unwrap(), flags);
     let now = Instant::now();
     let mut forwarding = Forwarding::new(now - Duration::from_millis(5001));
-    let dropped = Rc::new(Cell::new(false));
-    let mut sink = Some(Sink(Rc::clone(&dropped)));
     let mut first = None;
-    forwarding
-        .step_observing_close(
-            &mut Silent,
-            &mut sink,
-            || now,
-            &mut |s| first = Some(s),
-            &mut |s: FirstStop, since| {
-                assert!(!dropped.get());
-                reports.closing(s.cause, since);
-                let mut bytes = [0; HEADER_BYTES];
-                reader.read_exact(&mut bytes).unwrap();
-                let record = Record::decode(Header::decode(&bytes).unwrap()).unwrap();
-                assert_eq!(record.cause, StopCause::HostLeaseExpired);
-                assert_eq!(record.phase, Phase::Closing);
-            },
-        )
-        .unwrap();
-    assert!(dropped.get());
     assert!(
-        !forwarding
-            .step_observing_close(
-                &mut Silent,
-                &mut sink,
-                || now + Duration::from_millis(1999),
-                &mut |_| panic!("first changed"),
-                &mut |_, _| panic!("close renewed")
-            )
-            .unwrap()
-    );
-    assert!(
-        forwarding
-            .step_observing_close(
-                &mut Silent,
-                &mut sink,
-                || now + Duration::from_secs(2),
-                &mut |_| panic!("first changed"),
-                &mut |_, _| panic!("close renewed")
-            )
-            .unwrap()
+        forwarding.step(&mut Silent, &mut Some(Vec::new()), || now, &mut |s| first =
+            Some(s)),
+        "nobody needs this browser: it is killed at once"
     );
     // A real owned, bounded /bin/true child supplies actual wait status. No synthetic
     // status is claimed as proof of reaping; no browser/scope is involved here.
@@ -298,18 +178,7 @@ fn actual_forwarding_emits_closing_before_sink_drop_and_final_after_owned_wait()
         .spawn()
         .unwrap();
     let status = child.wait().unwrap();
-    assert!(status.success());
-    assert!(child.try_wait().unwrap().is_some());
-    reports.final_child(
-        first.unwrap().cause,
-        status,
-        ResourceCounts {
-            oom: Some(0),
-            oom_kill: Some(0),
-            pids_max: Some(0),
-        },
-        &mut None,
-    );
+    reports.final_child(first.unwrap().cause, status, CLEAN, &mut None);
     let mut bytes = [0; HEADER_BYTES];
     reader.read_exact(&mut bytes).unwrap();
     assert_eq!(
@@ -319,84 +188,37 @@ fn actual_forwarding_emits_closing_before_sink_drop_and_final_after_owned_wait()
         Some(crate::CefRecoveryReason::TransportDisconnected)
     );
 }
+/// A busy host reads its full status pipe late, and still learns the outcome.
 #[test]
-fn full_status_pipe_reports_final_timeout_without_delaying_sink_close() {
-    let (_reader, writer) = io::pipe().unwrap();
-    let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+fn the_final_waits_for_room_in_the_status_pipe() {
+    let (mut reader, writer) = io::pipe().unwrap();
     let pipe = independent_pipe(&writer).unwrap();
-    assert!(
-        rustix::fs::fcntl_getfl(&pipe)
-            .unwrap()
-            .contains(rustix::fs::OFlags::NONBLOCK)
-    );
     let mut filled = 0;
     loop {
         match rustix::io::write(&pipe, &[0; 4096]) {
-            Ok(n) => {
-                filled += n;
-                assert!(filled <= 1024 * 1024);
-            }
+            Ok(n) => filled += n,
             Err(rustix::io::Errno::AGAIN) => break,
             other => panic!("unexpected fill {other:?}"),
         }
     }
-    let mut reports = Reports {
-        pipe: Some(pipe),
-        closing: None,
-    };
-    let now = Instant::now();
-    let mut forwarding = Forwarding::new(now - Duration::from_millis(5001));
-    let mut sink = Some(Vec::new());
-    forwarding
-        .step_observing_close(
-            &mut Silent,
-            &mut sink,
-            || now,
-            &mut |_| {},
-            &mut |s, since| reports.closing(s.cause, since),
-        )
-        .unwrap();
-    assert!(sink.is_none());
-    assert!(!emit(
-        reports.pipe.as_ref(),
-        closing(2_000_000_100).header()
-    ));
-    let (mut diagnostic_reader, diagnostic_writer) = io::pipe().unwrap();
-    let flags_read = rustix::fs::fcntl_getfl(&diagnostic_reader).unwrap();
-    rustix::fs::fcntl_setfl(
-        &diagnostic_reader,
-        flags_read | rustix::fs::OFlags::NONBLOCK,
-    )
-    .unwrap();
-    let mut diagnostics = independent_pipe(&diagnostic_writer);
-    assert!(diagnostics.is_some());
-    let start = Instant::now();
-    reports.final_child(
-        StopCause::HostLeaseExpired,
+    let host = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        reader.read_exact(&mut vec![0; filled]).unwrap();
+        let mut bytes = [0; HEADER_BYTES];
+        reader.read_exact(&mut bytes).unwrap();
+        Record::decode(Header::decode(&bytes).unwrap()).unwrap()
+    });
+    Reports { pipe: Some(pipe) }.final_child(
+        StopCause::ChildSignal,
         std::process::ExitStatus::from_raw(9),
-        ResourceCounts::default(),
-        &mut diagnostics,
+        CLEAN,
+        &mut None,
     );
-    let elapsed = start.elapsed();
-    assert!(elapsed >= FINAL_WRITE_BUDGET, "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-    let mut line = [0; 512];
-    let count = diagnostic_reader.read(&mut line).unwrap();
-    let log = std::str::from_utf8(&line[..count]).unwrap();
-    assert!(
-        log.contains("CEF supervisor Final delivery failed"),
-        "{log}"
+    assert_eq!(
+        host.join().unwrap(),
+        Record {
+            pid: std::process::id(),
+            ..finished(StopCause::ChildSignal, true, 9, CLEAN)
+        }
     );
-    assert!(
-        forwarding
-            .step_observing_close(
-                &mut Silent,
-                &mut sink,
-                || now + Duration::from_secs(2),
-                &mut |_| panic!("first changed"),
-                &mut |_, _| panic!("renewed")
-            )
-            .unwrap()
-    );
-    assert_eq!(rustix::fs::fcntl_getfl(&writer).unwrap(), flags);
 }

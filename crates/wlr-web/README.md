@@ -188,8 +188,9 @@ count/CLOEXEC/size, publication, sequence and generation before allocation. Stde
 `Bounded(20s)`; explicit bounded trials accept1second..1day. Legacy `with_timeout`
 keeps1..30seconds. First authored paint has10seconds; steady UI heartbeat has5seconds,
 anchored once at first paint. Host commands renew an independent5second bootstrap lease.
-Host EOF closes downstream input and gives CEF2seconds to close, then kills/reaps the
-sandbox independently of its UI pump. Owned scopes use--collect, including failed exits.
+Host EOF or an expired lease kills the sandbox at once. `stop` kills the whole scope and
+waits for the kernel to tell that it is empty: the browser has nothing to save. Owned
+scopes use--collect, including failed exits.
 
 `CefRecovery::{recreate,stop}(&mut Option<CefInstance>)` transfers only after worker spawn.
 `poll()` returns Pending/Ready(Box<CefInstance>)/Retryable/Failed/Stopped. Retryable preserves
@@ -309,9 +310,9 @@ used in coordinate calculation. They establish attributed authored geometry resp
 untouched random-canvas screenshots alone do not. Original Steam assets are never modified
 or committed. The five-argument mode remains explicitly synthetic.
 
-The verified CEF library stays mapped until this dedicated helper process exits. Native
-shutdown and callback-reference barriers still complete; Rust does not `dlclose` Chromium
-while native process-exit/TLS work may remain.
+The verified CEF library stays mapped until this dedicated helper process exits. The browser
+process ends with `_exit`, without `cef_shutdown`: all it holds goes with the process and its
+private file system. A closed view still gives back its callback roots only once CEF holds none.
 
 ## Dependencies
 
