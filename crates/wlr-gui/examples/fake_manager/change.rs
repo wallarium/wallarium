@@ -15,7 +15,7 @@ use wlr_config::{
 use wlr_control::protocol::{
     Assignment, ComboValue, Dependency, DesktopMode, ErrorBody, ErrorCode, ManagerSettings,
     MonitorsChange, OutputInfo, PlaybackRate, PlaybackRateSupport, PropertyKind, PropertyValue,
-    RejectionCode, SettingsChange, WallpaperAudio, WallpaperChange, WithoutEffect,
+    RejectionCode, SettingsChange, Verdict, WallpaperAudio, WallpaperChange, WithoutEffect,
 };
 use wlr_gui::{catalog::project::read_project, wallpaper_audio::key_of};
 use wlr_host_env::{
@@ -73,6 +73,9 @@ impl Library for Folders {
         };
         let shown = base.as_ref().map_or(directory, |base| &base.directory);
         let inspect = super::inspect(shown).map_err(|error| broken(&error))?;
+        if let Verdict::Unsupported { reason, .. } = inspect.verdict {
+            return Err(Absent::Unsupported(reason));
+        }
         let speed = |speed: f64| PlaybackRate::from_f64(speed).ok();
         Ok(Project {
             kind: inspect.kind,
@@ -205,8 +208,8 @@ pub(crate) fn plan(
         known: &known,
         library: folders,
     };
-    // The commands `change` replaces do not know the text. After one of them it
-    // starts anew from what is held.
+    // The options of the command line, `forget-output` and a wallpaper taken back
+    // do not go through the text. After one of them it starts anew from what is held.
     let text = if saved.held.as_ref() == Some(held) {
         saved.text.clone()
     } else {

@@ -2,12 +2,9 @@
 //!
 //! Serves control protocol 4 (`docs/behavior/control.md`) on its own socket with
 //! the shared `wlr-control` types: handshake, `status`, `subscribe`, `list-outputs`
-//! (two monitors), `inspect` (reads `project.json`), `set-assignment` (with
-//! `wallpapers`), `set-wallpaper-audio`, `apply` (independent outputs only),
-//! `remove-assignment`, `start`, `stop`, `recover`,
-//! `pause`, `resume`, `desktop-policy`, `set-property`,
-//! `select-preset`, `reset-properties`, `revert-preview` and `set-settings`
-//! (properties and presets address an output). Any other command is refused
+//! (two monitors), `inspect` (reads `project.json`), `change`, `start`, `stop`,
+//! `recover`, `pause`, `resume`, `forget-output`, `preview-properties` and
+//! `revert-preview`. Any other command is refused
 //! `not-supported`. Nothing is displayed: stages advance on timers
 //! (`preparing-content` → `preparing` → `activating` → `active`); a project
 //! whose path contains `fail` ends in `failed`. The `transaction` event
@@ -16,8 +13,7 @@
 //! ends its accepted revision with `failed/superseded`.
 //!
 //! `change` keeps a settings text in memory and reads, edits and applies it with
-//! `wlr-config`, as the service does with the file; the older commands work
-//! beside it. Names are looked up in the Steam libraries and in `--library DIR`.
+//! `wlr-config`, as the service does with the file. Names are looked up in the Steam libraries and in `--library DIR`.
 //! A name that leads nowhere is `absent`, and the monitor keeps what it showed. `--refuse` refuses it too.
 //!
 //! Display processes (decision `shared/auto-topology`), as the status shows
@@ -32,16 +28,15 @@
 //! and the same wallpaper with another recipe reports `recipe-differs`.
 //! `--disconnected OUT` keeps OUT known with its assignment but unplugged
 //! (`connected: false`); `forget-output` forgets such a monitor.
-//! `--reply-delay-ms N` delays replies to `forget-output`, `remove-assignment`,
-//! `stop` and `start` by N milliseconds.
+//! `--reply-delay-ms N` delays replies to `forget-output`, `stop`, `start` and a
+//! `change` that takes a wallpaper off by N milliseconds.
 //! `--separate` starts with `shared_processes` off. `--pointer-off` starts
 //! with the global mouse switch off. A hello of another protocol version
 //! is refused `unsupported-protocol` with `supported` 4..4.
 //!
 //! Sound belongs to the wallpaper (`status.wallpapers`, keyed by the canonical
-//! base project): `set-wallpaper-audio` checks `expected_audio`, answers
-//! `applied: stored` when no enabled connected monitor shows the wallpaper and
-//! otherwise `transaction` with one `committed` per such monitor (`live` for a
+//! base project): a new sound ends in one `committed` per enabled connected
+//! monitor that shows the wallpaper (`live` for a
 //! volume between two nonzero values or mute, `first-frame` else). A record goes
 //! with the last assignment of its wallpaper. `--volume OUT=PERCENT` starts the
 //! wallpaper shown on OUT at that volume; `--sound degraded|disabled|muted`
@@ -56,11 +51,6 @@
 //! Without projects the first Workshop items found in the Steam library are
 //! assigned to the monitors (`--outputs N`: 1–5, two by default). `inspect`
 //! reports the wallpaper’s supported placement modes like the manager.
-//! `fit`/`position` are checked like the manager: `position` only with
-//! `cover`, a mode the project does not take is refused `invalid-request`.
-//! A `set-assignment` whose `expected_assignment` is not the output's
-//! assignment (compared normalized, like the manager) is refused `conflict`
-//! with the current one in `error.assignment`.
 //! `--external-change OUT=SECONDS` changes the volume of the wallpaper shown
 //! on OUT to 77 % after that many seconds, as a CLI would.
 //! `--reconfiguring OUTPUT[:PERIOD_MS]` starts OUT in a reconfiguring transition.
@@ -106,20 +96,20 @@ use anyhow::{Context, bail};
 use serde_json::Value;
 use wlr_control::protocol::{
     AnalysisState, AudioMuteReason, AudioState, AudioStatus, FrameSource, FrameStats, SoundStatus,
-    WallpaperAudio, WallpaperAudioApplied, WallpaperStatus,
+    WallpaperAudio, WallpaperStatus,
 };
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
         AbsentCode, AbsentWallpaper, Assignment, ClientFrame, DesktopMode, DesktopPolicyStatus,
-        DesktopStacking, ErrorBody, ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect,
-        LiveOutcome, LogicalGeometry, ManagerPower, ManagerSettings, Offer, OutputInfo,
-        OutputStatus, PageStatus, PauseState, PhysicalSize, PlaybackRateSupport, PowerEffect,
-        PowerMode, PowerPolicy, PowerState, Problem, ProblemCode, ProcessId, ProcessKind,
-        ProcessRestart, ProcessStatus, ProjectKind, PropertyOutcome, PropertySchema,
-        RejectedAssignment, RejectedCode, Reply, Request, RestartState, SeparateReason,
-        ServerFrame, ServerHello, SettingsChange, SharedSupport, Stage, Status, Support, Target,
-        TransactionPhase, Transform, Transition, Verdict, WallpaperCapabilities,
+        DesktopStacking, ErrorBody, ErrorCode, Event, Fit, IdlePolicy, Inspect, LiveOutcome,
+        LogicalGeometry, ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus,
+        PageStatus, PauseState, PhysicalSize, PlaybackRateSupport, PowerEffect, PowerMode,
+        PowerPolicy, PowerState, Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart,
+        ProcessStatus, ProjectKind, PropertyOutcome, PropertySchema, RejectedAssignment,
+        RejectedCode, Reply, Request, RestartState, SeparateReason, ServerFrame, ServerHello,
+        SettingsChange, SharedSupport, Stage, Status, Support, Target, TransactionPhase, Transform,
+        Transition, Verdict, WallpaperCapabilities,
     },
 };
 use wlr_gui::catalog::project::{ProjectType, read_project};
@@ -155,7 +145,7 @@ struct State {
     subscribers: Vec<Sender<Event>>,
     next_generation: u64,
     manager: ManagerSettings,
-    /// Refuse every `apply`, `set-assignment` and `change` with this code and message.
+    /// Refuse every `change` with this code and message.
     refuse: Option<(ErrorCode, String)>,
     /// X11 desktop profiles by output (`--desktop OUT=JSON`, platform X11 desktop-profile decision).
     desktop_profiles: BTreeMap<String, DesktopStacking>,
@@ -291,7 +281,7 @@ fn main() -> anyhow::Result<()> {
                     spec.split_once('=').context("--volume needs OUT=PERCENT")?;
                 start_volume.insert(output.into(), volume.parse()?);
             }
-            // Refuse apply, set-assignment and change: --refuse CODE MESSAGE.
+            // Refuse change: --refuse CODE MESSAGE.
             "--refuse" => {
                 let code = args.next().context("--refuse needs a code")?;
                 let code: ErrorCode = serde_json::from_value(Value::String(code))?;
@@ -383,7 +373,7 @@ fn main() -> anyhow::Result<()> {
             "-h" | "--help" => {
                 println!(
                     "usage: fake_manager [--socket PATH] [--library DIR]… [--one-output] [--outputs N] [--divisor] [--fit-mode MODE] [--unplugged] [--disconnected OUT] [--reply-delay-ms N] [--separate] [--pointer-off] [--fps OUT=FPS] [--volume OUT=PERCENT] [--recovery OUT] [--failed OUT] [--rate OUT=RATE] [--refuse CODE MESSAGE] [--analysis active|off|not-needed|unavailable] [--sound degraded|disabled|muted] [--desktop OUT=JSON] [--web-page OUT=JSON] [--rejected OUT] [--rejected-code CODE] [--reconfiguring OUTPUT[:PERIOD_MS]]… [--restart OUTPUT=STATE]… [PROJECT…]\n\
-                     --reply-delay-ms N delays replies to forget-output, remove-assignment, stop and start by N milliseconds.\n\
+                     --reply-delay-ms N delays replies to forget-output, stop, start and a change that takes a wallpaper off by N milliseconds.\n\
                      --recovery OUT: OUT waits for recover after its process failed before the first frame (script worker missing); --failed OUT: OUT failed.\n\
                      --reconfiguring OUTPUT[:PERIOD_MS]: Start reconfiguring on OUTPUT. Keep it on, or toggle it every PERIOD_MS milliseconds. Repeat for more outputs.\n\
                      The socket (--socket or $WLR_CONTROL_SOCKET) must be in a temporary directory."
@@ -1377,28 +1367,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
                 }
             }
         }
-        Request::SetSettings { manager } => {
-            if !offer_accepted(&mut reader, &mut writer, id)? {
-                return Ok(());
-            }
-            let (revision, moved, response) = {
-                let mut state = shared.lock().expect("state lock");
-                let moved = set_manager(&mut state, manager);
-                state.revision += 1;
-                let (moved, response) = finish_change(&mut state, moved, |_, snapshot| {
-                    reply(&mut writer, Ok(Reply::Status(snapshot)))
-                });
-                (state.revision, moved, response)
-            };
-            if !moved.is_empty() {
-                let shared = Arc::clone(shared);
-                thread::spawn(move || advance(&shared, &moved, revision));
-            }
-            response?;
-        }
-        request @ (Request::Pause { .. }
-        | Request::Resume { .. }
-        | Request::DesktopPolicy { .. }) => {
+        request @ (Request::Pause { .. } | Request::Resume { .. }) => {
             let snapshot = {
                 let mut state = shared.lock().expect("state lock");
                 match &request {
@@ -1410,182 +1379,12 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
                             }
                         }
                     }
-                    Request::DesktopPolicy { mode } => state.desktop = *mode,
                     _ => {}
                 }
                 broadcast_status(&mut state);
                 status(&state)
             };
             reply(&mut writer, Ok(Reply::Status(snapshot)))?;
-        }
-        Request::SetProperty {
-            outputs,
-            values,
-            mode,
-        } => {
-            if mode == wlr_control::protocol::ApplyMode::Commit
-                && !offer_accepted(&mut reader, &mut writer, id)?
-            {
-                return Ok(());
-            }
-            let mut state = shared.lock().expect("state lock");
-            state.revision += 1;
-            let revision = state.revision;
-            let preview = mode == wlr_control::protocol::ApplyMode::Preview;
-            for output in outputs.as_slice() {
-                if !preview && let Some(out) = state.assignments.get_mut(output) {
-                    out.desired.properties.extend(values.clone());
-                }
-                for (name, value) in &values {
-                    let target = Target::Output(output.clone());
-                    let (name, value) = (name.clone(), value.clone());
-                    broadcast(&mut state, &|_| Event::PropertyApplied {
-                        target: target.clone(),
-                        revision,
-                        name: name.clone(),
-                        value: Some(value.clone()),
-                        preview,
-                        outcome: LiveOutcome::Applied { note: None },
-                    });
-                }
-            }
-            if !preview {
-                broadcast_status(&mut state);
-            }
-            let revisions = values.keys().map(|name| (name.clone(), revision)).collect();
-            drop(state);
-            reply(
-                &mut writer,
-                Ok(Reply::Property {
-                    outcome: PropertyOutcome::Applied,
-                    revisions,
-                }),
-            )?;
-        }
-        // Drops the user values (all, or `names`) like the manager; an empty
-        // `names` is refused `invalid-request`.
-        Request::ResetProperties { outputs, names } => {
-            if names.as_ref().is_some_and(Vec::is_empty) {
-                reply(
-                    &mut writer,
-                    Err(error(ErrorCode::InvalidRequest, "names must not be empty")),
-                )?;
-                return Ok(());
-            }
-            if !offer_accepted(&mut reader, &mut writer, id)? {
-                return Ok(());
-            }
-            let mut state = shared.lock().expect("state lock");
-            let mut changed = false;
-            for output in outputs.as_slice() {
-                if let Some(out) = state.assignments.get_mut(output) {
-                    let before = out.desired.properties.len();
-                    match &names {
-                        None => out.desired.properties.clear(),
-                        Some(names) => out.desired.properties.retain(|k, _| !names.contains(k)),
-                    }
-                    changed |= out.desired.properties.len() != before;
-                }
-            }
-            if changed {
-                state.revision += 1;
-                broadcast_status(&mut state);
-            }
-            drop(state);
-            reply(
-                &mut writer,
-                Ok(Reply::Property {
-                    outcome: PropertyOutcome::Applied,
-                    revisions: BTreeMap::new(),
-                }),
-            )?;
-        }
-        Request::SelectPreset {
-            mode,
-            outputs,
-            preset,
-        } => {
-            if mode == wlr_control::protocol::ApplyMode::Commit
-                && !offer_accepted(&mut reader, &mut writer, id)?
-            {
-                return Ok(());
-            }
-            {
-                let mut state = shared.lock().expect("state lock");
-                for output in outputs.as_slice() {
-                    if let Some(out) = state.assignments.get_mut(output) {
-                        out.desired.preset.clone_from(&preset);
-                        out.desired.properties.clear();
-                    }
-                }
-                broadcast_status(&mut state);
-            }
-            reply(
-                &mut writer,
-                Ok(Reply::Property {
-                    outcome: PropertyOutcome::Reprepared,
-                    revisions: BTreeMap::new(),
-                }),
-            )?;
-        }
-        Request::SetWallpaperAudio {
-            wallpaper,
-            audio,
-            expected_audio,
-        } => {
-            let key = key_of(&wallpaper);
-            let refusal = {
-                let state = shared.lock().expect("state lock");
-                let current = audio_of(&state, &key).canonical();
-                if !wallpaper_keys(&state).contains(&key) {
-                    Some(error(
-                        ErrorCode::InvalidRequest,
-                        &format!(
-                            "wallpaper {} has no assignment and no remembered record",
-                            wallpaper.display()
-                        ),
-                    ))
-                } else if expected_audio.is_some_and(|expected| expected.canonical() != current) {
-                    let mut body = error(
-                        ErrorCode::Conflict,
-                        "the wallpaper's sound changed since the client read it",
-                    );
-                    body.audio = Some(Box::new(current));
-                    Some(body)
-                } else {
-                    None
-                }
-            };
-            if let Some(refusal) = refusal {
-                reply(&mut writer, Err(refusal))?;
-                return Ok(());
-            }
-            if !offer_accepted(&mut reader, &mut writer, id)? {
-                return Ok(());
-            }
-            let mut state = shared.lock().expect("state lock");
-            let before = audio_of(&state, &key);
-            let audio = audio.canonical();
-            save_audio(&mut state, key.clone(), audio.clone());
-            state.revision += 1;
-            let revision = state.revision;
-            let outputs = sounding(&state, &key);
-            broadcast_status(&mut state);
-            let applied = if outputs.is_empty() {
-                WallpaperAudioApplied::Stored
-            } else {
-                WallpaperAudioApplied::Transaction
-            };
-            reply(
-                &mut writer,
-                Ok(Reply::WallpaperAudio {
-                    revision,
-                    applied,
-                    outputs: outputs.clone(),
-                    status: status(&state),
-                }),
-            )?;
-            commit_sound(&mut state, &before, &audio, revision, &outputs);
         }
         Request::Change(change) => {
             // Refused before the offer; made again after it, as another client
@@ -1603,6 +1402,15 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
             }
             if !offer_accepted(&mut reader, &mut writer, id)? {
                 return Ok(());
+            }
+            let removes = change.monitors.iter().any(|monitors| {
+                monitors
+                    .set
+                    .get("wallpaper")
+                    .is_some_and(|name| name == "none")
+            });
+            if removes {
+                thread::sleep(reply_delay);
             }
             let (revision, started, response) = {
                 let mut state = shared.lock().expect("state lock");
@@ -1666,10 +1474,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
             if !reply_delay.is_zero()
                 && matches!(
                     &request,
-                    Request::ForgetOutput { .. }
-                        | Request::RemoveAssignment { .. }
-                        | Request::Stop { .. }
-                        | Request::Start { .. }
+                    Request::ForgetOutput { .. } | Request::Stop { .. } | Request::Start { .. }
                 )
             {
                 thread::sleep(reply_delay);
@@ -1680,9 +1485,8 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
             }
             let (revision, started, response) = {
                 let mut state = shared.lock().expect("state lock");
-                let (started, response) = accept_assignment_change(&mut state, request, |result| {
-                    reply(&mut writer, Ok(result))
-                });
+                let (started, response) =
+                    accept_command(&mut state, request, |result| reply(&mut writer, Ok(result)));
                 (state.revision, started, response)
             };
             if !started.is_empty() {
@@ -1923,15 +1727,6 @@ fn offer_accepted(
 }
 
 fn precheck(state: &State, request: &Request) -> Result<(), ErrorBody> {
-    if let Some((code, message)) = &state.refuse
-        && matches!(
-            request,
-            Request::Apply { .. } | Request::SetAssignment { .. }
-        )
-    {
-        return Err(error(*code, message));
-    }
-    precondition(state, request)?;
     let known = |output: &str| state.assignments.contains_key(output);
     let unknown = |set: &wlr_control::protocol::OutputSet| {
         set.as_slice().iter().find(|o| !known(o)).map(|o| {
@@ -1942,21 +1737,6 @@ fn precheck(state: &State, request: &Request) -> Result<(), ErrorBody> {
         })
     };
     match request {
-        Request::SetAssignment {
-            assignments,
-            wallpapers,
-            ..
-        } => {
-            assignments.iter().try_for_each(check_fit)?;
-            assignments.iter().try_for_each(check_assignment)?;
-            check_wallpaper_keys(state, assignments.iter(), wallpapers.keys())
-        }
-        Request::Apply { config, .. } => {
-            config.assignments.iter().try_for_each(check_fit)?;
-            config.assignments.iter().try_for_each(check_assignment)?;
-            check_wallpaper_keys(state, config.assignments.iter(), config.wallpapers().keys())
-        }
-        Request::RemoveAssignment { outputs } => unknown(outputs).map_or(Ok(()), Err),
         Request::Start { outputs } | Request::Stop { outputs } | Request::Recover { outputs } => {
             outputs.as_ref().and_then(unknown).map_or(Ok(()), Err)
         }
@@ -1983,100 +1763,7 @@ fn precheck(state: &State, request: &Request) -> Result<(), ErrorBody> {
     }
 }
 
-/// Like the manager: every `wallpapers` key needs an assignment once the
-/// command's assignments are in place, else `invalid-request`.
-fn check_wallpaper_keys<'a>(
-    state: &State,
-    assignments: impl Iterator<Item = &'a Assignment>,
-    keys: impl Iterator<Item = &'a PathBuf>,
-) -> Result<(), ErrorBody> {
-    let mut projects: BTreeMap<String, PathBuf> = state
-        .assignments
-        .iter()
-        .map(|(name, out)| (name.clone(), out.desired.project.clone()))
-        .collect();
-    for assignment in assignments {
-        projects.insert(assignment.output.clone(), assignment.project.clone());
-    }
-    let assigned: Vec<PathBuf> = projects.values().map(|p| key_of(p)).collect();
-    match keys
-        .into_iter()
-        .find(|key| !assigned.contains(&key_of(key)))
-    {
-        Some(key) => Err(error(
-            ErrorCode::InvalidRequest,
-            &format!("wallpaper {} has no assignment", key.display()),
-        )),
-        None => Ok(()),
-    }
-}
-
-/// `expected_assignment` against the output's assignment, both normalized
-/// as the GUI writes them: another one is refused `conflict` with the
-/// current one.
-fn precondition(state: &State, request: &Request) -> Result<(), ErrorBody> {
-    let Some(expected) = request.expected_assignment() else {
-        return Ok(());
-    };
-    let normal = |a: Option<&Assignment>| {
-        a.cloned().map(|mut a| {
-            wlr_gui::assign::normalize(&mut a);
-            serde_json::to_value(a).unwrap_or_default()
-        })
-    };
-    for (output, expected) in expected {
-        let current = state.assignments.get(output).map(|o| o.desired.clone());
-        if normal(expected.as_ref()) == normal(current.as_ref()) {
-            continue;
-        }
-        let mut body = error(
-            ErrorCode::Conflict,
-            "the assignment changed since the client read it",
-        );
-        body.assignment = current.map(Box::new);
-        return Err(body);
-    }
-    Ok(())
-}
-
-/// The project check, then the manager's playback-rate rule: a rate other
-/// than 1 for a wallpaper without speed control, or outside its range, is
-/// refused `invalid-request` without clamping (docs/behavior/control.md).
-fn check_assignment(assignment: &Assignment) -> Result<(), ErrorBody> {
-    check_project(&assignment.project)?;
-    let Some(rate) = assignment.playback_rate.filter(|r| !r.is_normal()) else {
-        return Ok(());
-    };
-    match inspect(&assignment.project)?.capabilities.playback_rate {
-        PlaybackRateSupport::Supported { min, max, .. } if (min..=max).contains(&rate.as_f64()) => {
-            Ok(())
-        }
-        PlaybackRateSupport::Unsupported { code, reason } => Err(error(
-            ErrorCode::InvalidRequest,
-            &format!("playback_rate {rate}: {reason} ({code})"),
-        )),
-        _ => Err(error(
-            ErrorCode::InvalidRequest,
-            &format!("playback_rate {rate} is outside the wallpaper's range"),
-        )),
-    }
-}
-
-fn check_project(project: &Path) -> Result<(), ErrorBody> {
-    match read_project(project) {
-        Ok(meta) if meta.kind == ProjectType::Application => Err(error(
-            ErrorCode::PreflightFailed,
-            "application wallpapers are never executed",
-        )),
-        Ok(_) => Ok(()),
-        Err(cause) => Err(error(
-            ErrorCode::PreflightFailed,
-            &format!("project {} cannot be read: {cause}", project.display()),
-        )),
-    }
-}
-
-fn accept_assignment_change(
+fn accept_command(
     state: &mut State,
     request: Request,
     respond: impl FnOnce(Reply) -> io::Result<()>,
@@ -2091,42 +1778,7 @@ fn accept_assignment_change(
 /// Applies a committed request and returns outputs owed a first frame.
 fn mutate(state: &mut State, request: Request) -> Vec<String> {
     let mut started = Vec::new();
-    let set = |state: &mut State, assignment: Assignment, started: &mut Vec<String>| {
-        started.push(assignment.output.clone());
-        show(state, assignment);
-    };
     match request {
-        Request::SetAssignment {
-            assignments,
-            wallpapers,
-            ..
-        } => {
-            for assignment in assignments.iter() {
-                set(state, assignment.clone(), &mut started);
-            }
-            for (key, settings) in wallpapers {
-                save_audio(state, key_of(&key), settings.audio);
-            }
-        }
-        Request::Apply { config, outputs } => {
-            for assignment in config.assignments() {
-                if outputs
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&assignment.output))
-                {
-                    set(state, assignment.clone(), &mut started);
-                }
-            }
-            for (key, settings) in config.wallpapers() {
-                save_audio(state, key_of(key), settings.audio.clone());
-            }
-        }
-        Request::RemoveAssignment { outputs } => {
-            for output in outputs.as_slice() {
-                state.assignments.remove(output);
-                state.process.remove(output);
-            }
-        }
         Request::ForgetOutput { outputs } => {
             for output in outputs.as_slice() {
                 state.assignments.remove(output);
@@ -2350,28 +2002,6 @@ fn advance_stage(state: &mut State, pending: &mut Vec<String>, revision: u64, st
     }
 }
 
-/// The manager's placement checks: `position` only with `cover`; a mode other
-/// than `cover` only where `capabilities.fit` lists it.
-fn check_fit(assignment: &Assignment) -> Result<(), ErrorBody> {
-    if !assignment.fit.accepts_position(assignment.position) {
-        return Err(error(
-            ErrorCode::InvalidRequest,
-            "position is valid only with fit cover",
-        ));
-    }
-    if assignment.fit.is_cover() {
-        return Ok(());
-    }
-    match inspect(&assignment.project)?.capabilities.fit {
-        FitSupport::Supported { modes } if modes.contains(&assignment.fit) => Ok(()),
-        FitSupport::Unsupported { reason, .. } => Err(error(ErrorCode::InvalidRequest, &reason)),
-        _ => Err(error(
-            ErrorCode::InvalidRequest,
-            "the wallpaper does not take this placement mode",
-        )),
-    }
-}
-
 fn inspect(project: &Path) -> Result<Inspect, ErrorBody> {
     let meta = read_project(project).map_err(|cause| {
         error(
@@ -2544,7 +2174,7 @@ fn schema(name: &str, body: &Value) -> Option<PropertySchema> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wlr_control::protocol::{Applied, OutputAssignments, OutputSet, PropertyValue};
+    use wlr_control::protocol::{Applied, OutputSet, PropertyValue};
     use wlr_gui::apply_truth::{Feedback, Kind, Notice, Sent, Transaction};
 
     const OUTPUT: &str = "DP-1";
@@ -2602,25 +2232,45 @@ mod tests {
         }
     }
 
-    fn assign(project: &str) -> Request {
-        Request::SetAssignment {
-            assignments: OutputAssignments::new(vec![Assignment::new(OUTPUT, project)]).unwrap(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
+    fn assign(wallpaper: &str) -> Request {
+        Request::Change(serde_json::from_value(put(wallpaper, &[OUTPUT])).unwrap())
+    }
+
+    /// `request` as `serve` does it, up to the reply.
+    fn accept(state: &mut State, request: Request) -> (u64, Status, Vec<String>) {
+        let mut reply = None;
+        let respond = |response| {
+            reply = Some(response);
+            Ok(())
+        };
+        let (started, result) = match request {
+            Request::Change(change) => {
+                let plan = plan_change(state, &change).unwrap();
+                accept_change(state, &change, plan, respond)
+            }
+            request => accept_command(state, request, respond),
+        };
+        result.unwrap();
+        match reply {
+            Some(
+                Reply::Accepted { revision, status }
+                | Reply::Changed {
+                    revision, status, ..
+                },
+            ) => (revision, status, started),
+            other => panic!("expected accepted or changed, got {other:?}"),
         }
     }
 
-    fn accept(state: &mut State, request: Request) -> (u64, Status, Vec<String>) {
-        let mut reply = None;
-        let (started, result) = accept_assignment_change(state, request, |response| {
-            reply = Some(response);
-            Ok(())
-        });
-        result.unwrap();
-        let Some(Reply::Accepted { revision, status }) = reply else {
-            panic!("expected accepted, got {reply:?}");
-        };
-        (revision, status, started)
+    /// [`library`] with `aurora` on screen, on `OUTPUT` alone if it is `connected`.
+    fn showing(tag: &str, connected: bool) -> (PathBuf, State) {
+        let (root, mut state) = library(tag);
+        if !connected {
+            state.outputs.clear();
+        }
+        let (revision, _, mut workers) = accept(&mut state, assign("aurora"));
+        complete(&mut state, &mut workers, revision);
+        (root, state)
     }
 
     fn complete(state: &mut State, workers: &mut Vec<String>, revision: u64) {
@@ -2634,28 +2284,23 @@ mod tests {
     fn replacing_stopping_removing_or_forgetting_an_output_supersedes_its_pending_revision() {
         let outputs = OutputSet::new(vec![OUTPUT.into()]).unwrap();
         for (command, desired) in [
-            (assign("/w/newer"), Some("/w/newer")),
+            (assign("clip"), Some("clip")),
             (
                 Request::Stop {
                     outputs: Some(outputs.clone()),
                 },
-                Some("/w/reject"),
+                Some("reject"),
             ),
-            (
-                Request::RemoveAssignment {
-                    outputs: outputs.clone(),
-                },
-                None,
-            ),
+            (assign("none"), None),
             (Request::ForgetOutput { outputs }, None),
         ] {
-            let replacement = matches!(command, Request::SetAssignment { .. });
+            let replacement = desired == Some("clip");
             let forget = matches!(command, Request::ForgetOutput { .. });
-            let mut state = desk(!forget);
+            let (root, mut state) = showing("superseded", !forget);
             let (_, events) = subscribe(&mut state);
-            let request = assign("/w/reject");
-            let sent = Sent::of(&request).unwrap();
+            let request = assign("reject");
             let (first, status, mut old_workers) = accept(&mut state, request);
+            let sent = Sent::held(&status, [OUTPUT.to_owned()]).unwrap();
             let mut feedback = Feedback::default();
             let batch = feedback.begin(OUTPUT.into(), Kind::Wallpaper, old_workers.iter().cloned());
             let notices = feedback.accepted_in(batch, &sent, first);
@@ -2679,7 +2324,7 @@ mod tests {
             assert_eq!(
                 out.and_then(|out| out.desired.as_ref())
                     .map(|a| a.project.as_path()),
-                desired.map(Path::new)
+                desired.map(|name| key_of(&root.join(name))).as_deref()
             );
             assert!(out.and_then(|out| out.last_rejected.as_ref()).is_none());
             if forget {
@@ -2755,17 +2400,19 @@ mod tests {
             }
             assert!(state.owed.is_empty());
             assert!(state.rejected_outputs.is_empty());
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[test]
     fn failure_uses_the_rollback_revision_only_when_intent_is_restored() {
-        for (project, rolls_back) in [("/w/reject", true), ("/w/fail", false)] {
-            let mut state = desk(true);
+        for (project, rolls_back) in [("reject", true), ("fail", false)] {
+            let (root, mut state) = showing("rollback", true);
+            let asked = key_of(&root.join(project));
             let (_, events) = subscribe(&mut state);
             let request = assign(project);
-            let sent = Sent::of(&request).unwrap();
             let (accepted, mut latest, mut workers) = accept(&mut state, request);
+            let sent = Sent::held(&latest, [OUTPUT.to_owned()]).unwrap();
             let mut feedback = Feedback::default();
             let batch = feedback.begin(OUTPUT.into(), Kind::Wallpaper, [OUTPUT.into()]);
             assert!(feedback.accepted_in(batch, &sent, accepted).is_empty());
@@ -2810,9 +2457,9 @@ mod tests {
                             assert_eq!(latest.revision, revision);
                             assert_eq!(rejection.revision, revision);
                             assert_eq!(Some(rejection.code), code);
-                            assert_eq!(rejection.project, project);
+                            assert_eq!(Path::new(&rejection.project), asked);
                             assert_eq!(output_status.stage, Stage::Active);
-                            assert_eq!(desired.project, Path::new(PREVIOUS));
+                            assert_eq!(desired.project, key_of(&root.join("aurora")));
                             assert!(matches!(notices.as_slice(), [Notice::NotApplied { .. }]));
                         } else {
                             assert_eq!(revision, accepted);
@@ -2820,7 +2467,7 @@ mod tests {
                             assert!(output_status.last_rejected.is_none());
                             assert!(output_status.last_failure.is_some());
                             assert_eq!(output_status.stage, Stage::Failed);
-                            assert_eq!(desired.project, Path::new(project));
+                            assert_eq!(desired.project, asked);
                             assert!(matches!(notices.as_slice(), [Notice::NotStarted { .. }]));
                         }
                     }
@@ -2830,11 +2477,13 @@ mod tests {
             assert_eq!(terminal_count, 1, "{project}");
             assert!(!feedback.is_waiting(batch));
             assert!(state.owed.is_empty());
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
-    /// Two monitors and the wallpapers `aurora` (a scene), `clip` (a video) and
-    /// `page` in a library folder; nothing is shown yet.
+    /// Two monitors and the wallpapers `aurora` (a scene), `clip` (a video),
+    /// `page`, `program` and two that end badly in a library folder; nothing is
+    /// shown yet.
     fn library(tag: &str) -> (PathBuf, State) {
         let root = std::env::temp_dir().join(format!("wlr-fake-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2842,6 +2491,9 @@ mod tests {
             ("aurora", "scene", "scene.json"),
             ("clip", "video", "clip.mp4"),
             ("page", "web", "index.html"),
+            ("program", "application", "run.exe"),
+            ("reject", "scene", "scene.json"),
+            ("fail", "scene", "scene.json"),
         ] {
             let project = root.join(name);
             std::fs::create_dir_all(&project).unwrap();
@@ -2912,16 +2564,12 @@ mod tests {
     }
 
     #[test]
-    fn a_change_after_an_older_command_starts_from_what_is_shown() {
-        let (root, mut state) = library("older");
-        let mut old = Assignment::new("DP-1", root.join("aurora"));
-        old.fps = Some(75);
-        let request = Request::SetAssignment {
-            assignments: OutputAssignments::new(vec![old]).unwrap(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        };
-        accept(&mut state, request);
+    fn a_change_starts_from_what_is_shown_already() {
+        let (root, mut state) = library("started");
+        // As the options of the command line leave it: not through a change.
+        let mut shown = Assignment::new("DP-1", key_of(&root.join("aurora")));
+        shown.fps = Some(75);
+        show(&mut state, shown);
         let key = key_of(&root.join("aurora"));
         let quiet = WallpaperAudio {
             volume: Some(40),
@@ -2946,6 +2594,16 @@ mod tests {
         let codes: Vec<_> = refusal.refused.iter().map(|key| &*key.code).collect();
         assert_eq!(codes, ["unknown-monitor", "unknown-key"]);
         assert_eq!(state.revision, 10);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_application_is_not_shown() {
+        let (root, mut state) = library("application");
+        let (started, _) = change(&mut state, put("program", &["DP-1"])).unwrap();
+        assert!(started.is_empty());
+        assert_eq!(state.absent["DP-1"].1.code, AbsentCode::Unsupported);
+        assert!(!state.assignments.contains_key("DP-1"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
