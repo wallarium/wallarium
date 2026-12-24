@@ -819,6 +819,30 @@ fn static_first_present_is_confirmed_once_after_the_manager_confirms() {
 }
 
 #[test]
+fn an_activated_member_reports_each_step_to_its_first_frame_once() {
+    use crate::manager::group_control::PresentStep;
+    let (member, control, events) = active_member();
+    kinds(&events);
+    let report = |step| {
+        member.reached(step);
+        kinds(&events).len()
+    };
+    assert_eq!(report(PresentStep::Picture), 1);
+    assert_eq!(report(PresentStep::Picture), 0);
+    assert_eq!(report(PresentStep::Drawn), 1);
+    assert_eq!(report(PresentStep::Target), 0, "only forward");
+    let activate = |current: FrameContext| MemberEvent::Activate {
+        sequence: current.sequence,
+        confirmation: current.confirmation,
+    };
+    command(&control, activate);
+    assert_eq!(report(PresentStep::Picture), 1, "a new activation");
+    control.unbound(0).expect("the surface went away");
+    kinds(&events);
+    assert_eq!(report(PresentStep::Drawn), 0, "not activated");
+}
+
+#[test]
 fn superseded_first_present_requests_one_frame_to_confirm_static_text() {
     use crate::scene_script_live::tests::{Project, load_live, step};
 

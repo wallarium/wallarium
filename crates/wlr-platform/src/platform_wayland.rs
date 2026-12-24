@@ -839,6 +839,9 @@ where
             if state.frame_ready {
                 schedule.permission = true;
                 state.frame_ready = false;
+                if let Some(renderer) = renderer.as_mut() {
+                    renderer.frame_requested();
+                }
             }
             if let Some(presented) = state.feedback.take() {
                 presented.apply(&mut schedule, Instant::now());

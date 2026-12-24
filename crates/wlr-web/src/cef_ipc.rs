@@ -945,6 +945,9 @@ impl RendererTermination {
         self as u64
     }
 }
+/// Starts the line in which the helper says why it gives a page up.
+pub(crate) const GIVEN_UP: &str = "page given up: ";
+
 impl std::fmt::Display for RendererTermination {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {

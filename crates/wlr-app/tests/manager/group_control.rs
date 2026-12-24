@@ -302,6 +302,7 @@ fn shared_control_all_member_variants_roundtrip_without_admission_effects() {
             }),
             Matched::FrameStats,
         ),
+        (MemberEvent::Reached(PresentStep::Drawn), Matched::Reached),
     ];
     for (event, matched) in events {
         let original = message(member, event);
@@ -664,6 +665,25 @@ fn shared_control_attach_reuses_existing_parser_and_refuses_changed_recipe() {
     // Existing initial connection/sequence/confirmation/demand zero survives.
     let initial = message(member, MemberEvent::FirstPresent(member.sent.unwrap()));
     assert_eq!(Message::parse(&initial.encode().unwrap()).unwrap(), initial);
+}
+
+#[test]
+fn every_step_to_the_first_frame_has_its_own_wire_name() {
+    let member = member("A", 1, 60);
+    let names = PresentStep::ALL.map(|step| {
+        let original = message(&member, MemberEvent::Reached(step));
+        let wire = wire(&original);
+        assert_eq!(wire["kind"], "reached");
+        assert_eq!(parse(&wire).unwrap(), original);
+        wire["data"]["step"].as_str().unwrap().to_owned()
+    });
+    assert_eq!(
+        names,
+        ["picture", "target", "drawn", "committed", "requested"]
+    );
+    let mut unknown = wire(&message(&member, MemberEvent::Reached(PresentStep::Drawn)));
+    unknown["data"]["step"] = json!("shown");
+    assert!(parse(&unknown).is_err());
 }
 
 /// A member output's measured frame rate travels as its own strict kind

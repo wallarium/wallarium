@@ -742,6 +742,7 @@ where
                         // No frame callback on X11: the next frame is due by
                         // the interval alone (decision `platform/x11-frame-pacing-randr-refresh`).
                         schedule.permission = true;
+                        renderer.frame_requested();
                         frames += 1;
                         meter.frame();
                     }

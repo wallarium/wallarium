@@ -711,6 +711,9 @@ pub trait Presenter {
     /// Called once the presenter exists and again whenever the output refresh
     /// changes. Sources may pace themselves by it; scheduling does not depend on it.
     fn frame_interval_changed(&mut self, _interval: Duration) {}
+    /// The compositor asks for the next frame of this surface. X11 has no such request:
+    /// there it follows every submitted frame.
+    fn frame_requested(&mut self) {}
     /// The measured frame rate of this surface moved (decision
     /// `protocol/status-frame-stats`): reported after its first second, then
     /// only on a move beyond the threshold and at most once per 5 s. Status

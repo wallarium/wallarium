@@ -111,6 +111,7 @@ fn candidate_group(
                 visual_receipt: None,
                 contexts: std::collections::VecDeque::new(),
                 deadline: None,
+                activation: None,
                 applied_interval: None,
                 frame_stats: None,
                 doubt: None,

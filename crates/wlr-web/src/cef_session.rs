@@ -868,6 +868,17 @@ fn last_gpu_process_line(raw: &[u8]) -> String {
     message.unwrap_or("no message").chars().take(200).collect()
 }
 
+/// Why the helper gave the page up, to stand before everything else the browser said.
+fn given_up(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    text.lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(cef_ipc::GIVEN_UP))
+        .map_or_else(String::new, |reason| {
+            reason.chars().take(200).chain("; ".chars()).collect()
+        })
+}
+
 fn first_paint_stderr_tail(raw: &[u8]) -> String {
     // Leave room for the presenter and renderer prefixes in the manager's
     // 1024-byte rejection message, including any expansion from escaping.
@@ -3568,8 +3579,9 @@ impl Instance {
         }
         if let Some((view, termination)) = self.renderer_terminated {
             return WebError::Browser(format!(
-                "CEF renderer of view {} {termination}; {}",
+                "CEF renderer of view {} {termination}; {}{}",
                 view.get(),
+                given_up(&self.diagnostics),
                 self.product_error_context(views)
             ));
         }

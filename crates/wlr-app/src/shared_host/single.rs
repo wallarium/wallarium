@@ -17,7 +17,7 @@ use crate::pipeline_store::OpenStore;
 use crate::{
     manager::{
         CommitPolicy, WorkerControl,
-        group_control::{ExpectedGroup, LaneSample, MemberEvent, Message, SentFrame},
+        group_control::{ExpectedGroup, LaneSample, MemberEvent, Message, PresentStep, SentFrame},
     },
     manager_runtime::group_runtime::PresentConfirmation,
     output_sink::Backend,
@@ -190,6 +190,15 @@ impl OutputControl {
         match self {
             Self::Group { control, index } => control.frame_stats(*index, stats),
             Self::Single(single) => single.control.frame_stats(stats),
+        }
+    }
+
+    /// The output reached a step towards its first confirmed frame (status only).
+    /// The independent protocol has no such event, so `Single` does nothing.
+    pub(crate) fn reached(&self, step: PresentStep) -> Result<()> {
+        match self {
+            Self::Group { control, index } => control.reached(*index, step),
+            Self::Single(_) => Ok(()),
         }
     }
 
