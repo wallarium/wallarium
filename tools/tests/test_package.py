@@ -64,7 +64,7 @@ class PackageUpgradeScript(unittest.TestCase):
         self.assertEqual(self.run_hook("post_upgrade", newer, newer), advice)
         self.assertEqual(self.run_hook("post_upgrade", older, newer), advice)
         self.assertLess(advice.index("systemctl --user stop wallarium.service"),
-                        advice.index("systemctl --user start wallarium.service"))
+                        advice.index("wallarium-session start"))
         self.assertNotIn("restart", advice.lower())
         self.assertIn("<name>.old-v<N>", advice)
         self.assertNotRegex(advice, r"pre[-]migration|restore[.]sh|rollback[.]sh")

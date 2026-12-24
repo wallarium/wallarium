@@ -82,6 +82,26 @@ sed -n '/allarium/p' /tmp/log | tail -n 4 | sed 's/^/     > /' | cut -c1-160
 # The restart does not hold up the update.
 for _ in $(seq 20); do after=$(unit MainPID); [ "$after" != "$before" ] && [ "$after" != 0 ] && break; sleep 1; done
 [ "$(unit ActiveState)" = active ] && [ "$before" != "$after" ] && pass "  it was restarted" || fail "  it was restarted"
+# A service that is still starting has the old engine too.
+starting() {
+	as_user systemctl --user stop wallarium.service
+	as_user systemctl --user start --no-block wallarium.service
+	for _ in $(seq 20); do [ "$(unit ActiveState)" = activating ] && break; sleep 0.2; done
+	started=$(unit InvocationID)
+	[ "$(unit ActiveState)" = activating ]
+}
+printf '[Service]\nExecStartPre=/usr/bin/sleep 8\n' | as_user tee /home/user/.config/systemd/user/wallarium.service.d/slow.conf >/dev/null
+as_user systemctl --user daemon-reload
+starting && check "restart while the service starts" /usr/lib/wallarium/running-services restart || fail "restart while the service starts"
+for _ in $(seq 25); do [ "$(unit ActiveState)" = active ] && break; sleep 1; done
+[ "$(unit ActiveState)" = active ] && [ "$(unit InvocationID)" != "$started" ] && pass "  it started anew" || fail "  it started anew"
+starting && check "stop while the service starts" /usr/lib/wallarium/running-services stop || fail "stop while the service starts"
+# To systemd a start that was cut short has failed.
+[[ "$(unit ActiveState)" =~ ^(inactive|failed)$ ]] && pass "  it does not come up" || fail "  it does not come up"
+as_user rm /home/user/.config/systemd/user/wallarium.service.d/slow.conf
+as_user systemctl --user daemon-reload
+as_user systemctl --user start wallarium.service
+after=$(unit MainPID)
 # A user whose systemd accepts calls and never answers them: the update of the system does not wait for it, the
 # others are served, and the program that runs as that user has no way to the terminal of root.
 useradd -m silent

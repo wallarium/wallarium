@@ -58,7 +58,10 @@ session and `XDG_RUNTIME_DIR` is not set, or something is wrong with the folder
   Sway, `swaybg` comes from the `output * bg ...` line of the default config; remove that line.
 - **The wallpaper is gone after logging out and in again.** The service ends with your session, so every
   login has to start it. Put `wallarium-session start` in the autostart of your desktop, as shown in
-  [Start with your session](install.md#start-with-your-session).
+  [Start with your session](install.md#start-with-your-session). If it is there, the desktop of the last
+  session may still be running without a screen, for example after the login manager was restarted while
+  Plasma was starting, and the service stays with it. In a terminal of the new session run
+  `systemctl --user stop wallarium.service`, then `wallarium-session start`.
 - **The service ends right after the start.** `journalctl --user -u wallarium.service` says why. *"nobody
   listens on the display of this session"*: it was started for a session that is over. Started from a
   console or over SSH without a desktop session, it does not start at all, and starts at your next login.
@@ -152,8 +155,9 @@ works without the tray.
 The service needs the compositor's IPC socket in its environment. `wallarium-session` passes it on
 when the compositor itself runs it; a service started in another way, for example with
 `systemctl --user start` or over SSH, does not have it. Use the autostart lines in
-[Start with your session](install.md#start-with-your-session), or run `wallarium-session start`
-once in a terminal of that session.
+[Start with your session](install.md#start-with-your-session). `wallarium-session start` leaves a
+running service as it is, so to repair this session stop the service first, in a terminal of that
+session: `systemctl --user stop wallarium.service`, then `wallarium-session start`.
 
 ## The old background flashes when the wallpaper changes on Hyprland
 
